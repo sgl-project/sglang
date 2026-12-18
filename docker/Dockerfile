@@ -749,7 +749,7 @@ assert any(e.name == 'msa' for e in entry_points(group='sglang.srt.plugins')), '
     fi
 
 # Ergo DeepGEMM for --moe-a2a-backend megamoe (python/sglang/srt/layers/moe/ergo_mega_moe.py):
-# sgl-project/DeepGEMM d66c3ad (v0.2.9) + docker/ergo/deepgemm/dg-0.2.9 patches 0001-0004, packaged by
+# sgl-project/DeepGEMM d66c3ad (v0.2.9) + docker/ergo/deepgemm/dg-0.2.9 patches 0001-0005, packaged by
 # DeepGEMM's own build_sgl_deep_gemm.sh into /dg, which PYTHONPATH puts ahead of the sgl-deep-gemm wheel.
 # libdw-dev: deep_jit/utils/exception.hpp includes elfutils/libdwfl.h (header only; _C.so does not link libdw).
 ARG ERGO_DEEPGEMM_COMMIT=d66c3ada7739c496c23638f93e0b3b3ec761adf0
@@ -762,7 +762,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     git -C /tmp/dgsrc fetch --depth 1 origin "${ERGO_DEEPGEMM_COMMIT}"; \
     git -C /tmp/dgsrc checkout --detach FETCH_HEAD; \
     git -C /tmp/dgsrc -c user.name="Ergo DeepGEMM build" -c user.email=noreply@nvidia.com am \
-        /tmp/ergo-deepgemm/0001-0003-mega-moe-ergo-base-c141bcf.patch /tmp/ergo-deepgemm/0004-mega-moe-gcmoe.patch; \
+        /tmp/ergo-deepgemm/0001-0003-mega-moe-ergo-base-c141bcf.patch /tmp/ergo-deepgemm/0004-mega-moe-gcmoe.patch \
+        /tmp/ergo-deepgemm/0005-mega-moe-small-m-gc-evict-ld0.patch; \
     cd /tmp/dgsrc && CUDA_HOME=/usr/local/cuda bash build_sgl_deep_gemm.sh; \
     python3 -m pip install --no-deps --target /dg /tmp/dgsrc/dist/sgl_deep_gemm-*.whl; \
     test -f /dg/deep_gemm/_C.so; \
@@ -770,7 +771,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     printf 'base=%s\npatched_head=%s\n' "${ERGO_DEEPGEMM_COMMIT}" "$(git -C /tmp/dgsrc rev-parse HEAD)" > /dg/ERGO_DEEPGEMM; \
     (cd /tmp/ergo-deepgemm && md5sum *.patch) >> /dg/ERGO_DEEPGEMM; \
     cd / && rm -rf /tmp/dgsrc /tmp/ergo-deepgemm
-ENV PYTHONPATH=/dg
+
+# Host-KV NUMA placement hook (inert unless HOSTMEM_L1_INTERLEAVE is set, e.g. "0,1"): a sitecustomize that
+# interleaves the server's non-scheduler processes over the given NUMA nodes while the schedulers keep their
+# GPU-local membind, so a larger HiCache host pool fits. See docker/ergo/l1_interleave/sitecustomize.py.
+COPY docker/ergo/l1_interleave/sitecustomize.py /opt/ergo/l1_interleave/sitecustomize.py
+ENV PYTHONPATH=/opt/ergo/l1_interleave:/dg
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang

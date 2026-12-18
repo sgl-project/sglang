@@ -1,0 +1,999 @@
+From e92dedf1897c7bd1aa754c87084a6353b80cf8c7 Mon Sep 17 00:00:00 2001
+From: Liqiang Lu <liqiangl@nvidia.com>
+Date: Thu, 17 Dec 2026 22:50:37 -0500
+Subject: [PATCH] 0005 small-M decode: GC deferred end barrier, green-context
+ split, evict-first weights, comm_ld0
+
+All features are default off and selected per launch by the small-M feature bits:
+
+- bit 9: green-context deferred end barrier (and test bit 11, a rank-0 delay used only for timing).
+- bit 6: green-context split of the mailbox launch; driver entry points resolved with dlsym of the
+  cuda.h names (new csrc/jit_kernels/impls/gc_green_split.hpp).
+- bit 13: evict_first_weights, with DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS bounding where it applies,
+  and DG_MEGA_MOE_SMALL_M_BLOCK_M to pick the small-M BLOCK_M.
+- bit 12 (comm_ld0): mailbox pushers and builders on the locality-domain-0 SMs first, with
+  per-launch claims after griddepcontrol.wait on their own cache lines, so any grid of one CTA per
+  SM works.
+
+Signed-off-by: Liqiang Lu <liqiangl@nvidia.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ csrc/jit_kernels/heuristics/mega_moe.hpp      |  49 ++-
+ csrc/jit_kernels/impls/gc_green_split.hpp     | 184 +++++++++++
+ .../impls/sm100_fp8_fp4_mega_moe.hpp          | 101 +++++-
+ .../impls/sm100_fp8_fp4_mega_moe.cuh          | 298 ++++++++++++++++--
+ .../include/deep_gemm/layout/mega_moe.cuh     |  30 ++
+ deep_gemm/include/deep_gemm/ptx/ld_st.cuh     |   9 +
+ deep_gemm/mega/__init__.py                    |  17 +-
+ 7 files changed, 642 insertions(+), 46 deletions(-)
+ create mode 100644 csrc/jit_kernels/impls/gc_green_split.hpp
+
+diff --git a/csrc/jit_kernels/heuristics/mega_moe.hpp b/csrc/jit_kernels/heuristics/mega_moe.hpp
+index 7cbe160..295edf7 100644
+--- a/csrc/jit_kernels/heuristics/mega_moe.hpp
++++ b/csrc/jit_kernels/heuristics/mega_moe.hpp
+@@ -212,6 +212,15 @@ static std::tuple<int, int, int, int, int, int> get_block_config_for_mega_moe(
+     // Decode-sized loads use 64 rows: real routing concentrates on a few hot experts, which smaller tiles split
+     // into several M blocks. At most 2 expected tokens keep 16, where 64 rows lose under any routing.
+     int block_m = num_expected_tokens <= 2 ? 16 : 64;
++    // gcsplit: `DG_MEGA_MOE_SMALL_M_BLOCK_M` (16 / 32, default 0 = off) replaces that 64 for small-M launches (at most
++    // `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` tokens per rank) with 2 < expected tokens per expert <= 24 (GC-MoE's choice)
++    if (block_m == 64 and num_expected_tokens <= 24 and
++        num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16)) {
++        const int small_m_block_m = deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_BLOCK_M", 0);
++        DG_HOST_ASSERT(small_m_block_m == 0 or small_m_block_m == 16 or small_m_block_m == 32);
++        if (small_m_block_m != 0)
++            block_m = small_m_block_m;
++    }
+     if (num_expected_tokens > 24) {
+         int num_blocks = static_cast<int>(std::ceil(num_covered_tokens / 240));
+         if (num_blocks == 1 and num_covered_tokens > 192 and num_experts / num_ranks < 14)
+@@ -329,14 +338,25 @@ static std::pair<int, int> get_pipeline_config_for_mega_moe(
+ 
+ // Small-M decode features of the FP8 x FP4 kernel (`kSmallMFlags`): `DG_MEGA_MOE_SMALL_M` bits 0 (concurrent
+ // combine loads), 1 (last-arriver readiness signals), 2 (early PDL trigger), 4 (mailbox dispatch) and 5 (patch 0004:
+-// GC weight prefetch; bits 6-8 reserved for the GC lanes) for launches of
++// GC weight prefetch; bit 6 = gcsplit G3 green-context split, see below) for launches of
+ // at most `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` (16) tokens per rank, and bit 3 with `DG_MEGA_MOE_PHASE_TIMERS`. Both
+ // variables are read per call. Bit 0 is dropped where the kernel cannot take it (FP8 combine, or its slot stages do
+ // not fit). Bit 4 (a different cross-rank dispatch protocol: every rank must launch the same `num_tokens`) needs at
+ // most 16 tokens per rank, the SIMT pull, no x scales and no in-kernel shared experts, 16 + `num_ranks` SMs, and its
+-// mailbox in the tail of the token-source-metadata region; it is dropped otherwise
++// mailbox in the tail of the token-source-metadata region; it is dropped otherwise. Bit 6 (gcsplit G3, green-context
++// split) needs bit 4 and is dropped without it; bit 8 is the split's internal dispatch-role bit and never taken from
++// the variable
+ static constexpr int kMegaMoEMailboxSlots = 16;
+ 
++// Patch 0004 bit 6 (gcsplit G3): SMs requested for the dispatch green context (`DG_MEGA_MOE_GC_SPLIT_SMS`, default
++// 16). The compute context takes the largest whole number of coscheduled SM units that leaves at least this many, and
++// the dispatch context gets the rest (VR: 8 -> 12 + 200, 16 -> 20 + 192, 24 -> 28 + 184)
++static int get_mega_moe_gc_split_sms() {
++    const int sms = deep_jit::get_env<int>("DG_MEGA_MOE_GC_SPLIT_SMS", 16);
++    DG_HOST_ASSERT(sms >= 8 and sms <= 64);
++    return sms;
++}
++
+ static bool is_mega_moe_mailbox_supported(const int& num_ranks, const int& num_experts_per_rank,
+                                           const int& num_max_tokens_per_rank, const int& num_tokens,
+                                           const int& hidden, const int& num_topk, const int& num_shared_experts,
+@@ -373,7 +393,20 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                            const int& num_sms = 0) {
+     uint32_t flags = 0;
+     if (num_tokens <= deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M_MAX_TOKENS", 16))
+-        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u | 128u);
++        flags = static_cast<uint32_t>(deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0)) & (23u | 32u | 64u | 128u | 512u | 4096u | 8192u);
++    // Patch 0004 bit 9 (gcmoe G4, deferred end barrier): every launch gets it, large-M ones included, since any
++    // launch may follow a mailbox launch that deferred its end barrier and must then wait for it at its start. Test
++    // bits (`DG_MEGA_MOE_GC_DEFER_TEST`, never served): 1 = bit 11, rank 0 delays its deferred cleanup by ~50 us;
++    // 3 = bits 10 + 11, also skip the start wait (UNSAFE negative control)
++    if (deep_jit::get_env<int>("DG_MEGA_MOE_SMALL_M", 0) & 512) {
++        flags |= 512u;
++        const int defer_test = deep_jit::get_env<int>("DG_MEGA_MOE_GC_DEFER_TEST", 0);
++        DG_HOST_ASSERT(defer_test == 0 or defer_test == 1 or defer_test == 3);
++        if (defer_test & 1)
++            flags |= 2048u;
++        if (defer_test & 2)
++            flags |= 1024u;
++    }
+     // Patch 0004 bit 5 (GC weight prefetch): per-CTA L2 prefetch budget in 8 KiB units in flag bits 16-23
+     // (`DG_MEGA_MOE_GC_PREFETCH_UNITS`, 0 = the kernel default of 40 = 320 KiB) and every routed task instead of the
+     // first one (`DG_MEGA_MOE_GC_PREFETCH_ALL_TASKS=1`, bit 24); read per call like the flags
+@@ -405,6 +438,16 @@ static uint32_t get_mega_moe_small_m_flags(const int& num_tokens, const int& hid
+                                                             num_tokens, hidden, num_topk, num_shared_experts,
+                                                             use_x_scales, num_sms, config))
+         flags &= ~16u;
++    if (not (flags & 16u))
++        flags &= ~64u;
++    // Small-M bit 12 (`comm_ld0`): mailbox launches without the green-context split only
++    if (not (flags & 16u) or (flags & 64u))
++        flags &= ~4096u;
++    // gcsplit: `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` (default 0 = off) gives every launch of 1 to that many tokens per
++    // rank bit 13 `evict_first_weights` (EVICT_FIRST routed weight + weight-SF loads), small-M or not: decode above
++    // the small-M limit runs the large-M kernel. Prefill sizes are untested (keep <= 256). Read per call like the flags
++    if (const int ef = deep_jit::get_env<int>("DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS", 0); ef > 0 and num_tokens > 0 and num_tokens <= ef)
++        flags |= 8192u;
+     constexpr int kNumSmallMCombineChunks = 8, kNumBarrierBytes = 8192;
+     const int chunk_bytes = hidden * static_cast<int>(sizeof(nv_bfloat16)) / kNumSmallMCombineChunks;
+     const int num_stage_bytes = (num_topk + (num_shared_experts > 0 ? 1 : 0) + 1) *
+diff --git a/csrc/jit_kernels/impls/gc_green_split.hpp b/csrc/jit_kernels/impls/gc_green_split.hpp
+new file mode 100644
+index 0000000..240908e
+--- /dev/null
++++ b/csrc/jit_kernels/impls/gc_green_split.hpp
+@@ -0,0 +1,184 @@
++#pragma once
++
++// Patch 0004 small-M bit 6 (gcsplit G3): CUDA green contexts for the MegaMoE green-context split.
++// Two green contexts per device split the SMs into a dispatch partition (the remainder of a coscheduled split, so it
++// holds the highest SM ids) and a compute partition of whole coscheduled units (so every 2-CTA cluster of a grid of
++// `compute_sms` CTAs is co-resident). Both use the balanced workqueue scope. A split launch forks the caller's stream
++// into the two green streams with events and joins them back, which works eagerly and under every stream-capture
++// mode (the kernel nodes keep their green context on replay; measured on VR, driver 620.70).
++// The driver entry points are resolved with `dlsym` on libcuda under the names `cuda.h` maps them to (deep_jit's lazy
++// driver table has none of them), so each pointer has exactly the ABI of the declaration it is cast to.
++
++#include <cuda.h>
++#include <dlfcn.h>
++
++#include <map>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include <deep_jit/backend/cuda/kernel.hpp>
++#include <deep_jit/utils/gil.hpp>
++
++#include "../../utils/exception.hpp"
++
++namespace deep_gemm::gc_split {
++
++#if CUDA_VERSION >= 13010
++
++static void* get_driver_symbol(const char* name) {
++    static void* const handle = []() {
++        void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
++        if (h == nullptr)
++            h = dlopen("libcuda.so.1", RTLD_NOW);
++        DG_HOST_ASSERT(h != nullptr);
++        return h;
++    }();
++    void* fn = dlsym(handle, name);
++    DG_HOST_ASSERT(fn != nullptr);
++    return fn;
++}
++
++// The symbol is the name after `cuda.h`'s macro mapping (e.g. `cuStreamGetCaptureInfo` -> `cuStreamGetCaptureInfo_v3`),
++// i.e. exactly what a direct call would link to, so its ABI is that of the declaration it is cast to. (Not
++// `cuGetProcAddress(name, CUDA_VERSION)`: that returns the newest variant, e.g. CUDA 13's two-argument
++// `cuCtxGetDevice_v2` for the one-argument `cuCtxGetDevice` this header declares.)
++#define DG_GC_STRINGIZE_(x) #x
++#define DG_GC_STRINGIZE(x) DG_GC_STRINGIZE_(x)
++#define DG_GC_DRIVER(name) (reinterpret_cast<decltype(&::name)>(::deep_gemm::gc_split::get_driver_symbol(DG_GC_STRINGIZE(name))))
++#define DG_GC_CHECK(expr) do { \
++    const CUresult _dg_gc_result = (expr); \
++    if (_dg_gc_result != CUDA_SUCCESS) { \
++        const char* _dg_gc_name = nullptr; \
++        DG_GC_DRIVER(cuGetErrorName)(_dg_gc_result, &_dg_gc_name); \
++        DG_HOST_UNREACHABLE(std::string("green split driver call failed: ") + #expr + " -> " + \
++                            (_dg_gc_name ? _dg_gc_name : "?")); \
++    } \
++} while (0)
++
++struct GreenSplit {
++    CUdevice device = 0;
++    int dispatch_sms = 0, compute_sms = 0;
++    CUgreenCtx green[2] = {};      // 0 dispatch, 1 compute
++    CUstream streams[2] = {};
++    CUevent fork_event = {}, join_events[2] = {};
++};
++
++// One split per (device, requested dispatch SMs), kept for the process lifetime (green streams must outlive every
++// captured graph that uses them)
++static const GreenSplit& get_green_split(const int& device_idx, const int& requested_dispatch_sms) {
++    static std::mutex mutex;
++    static std::map<std::pair<int, int>, GreenSplit> splits;
++    std::lock_guard<std::mutex> lock(mutex);
++    const auto key = std::make_pair(device_idx, requested_dispatch_sms);
++    if (const auto it = splits.find(key); it != splits.end())
++        return it->second;
++
++    CUdevice device;
++    DG_GC_CHECK(DG_GC_DRIVER(cuDeviceGet)(&device, device_idx));
++    CUdevResource whole{};
++    DG_GC_CHECK(DG_GC_DRIVER(cuDeviceGetDevResource)(device, &whole, CU_DEV_RESOURCE_TYPE_SM));
++    const unsigned alignment = whole.sm.smCoscheduledAlignment > 2 ? whole.sm.smCoscheduledAlignment : 2;
++    DG_HOST_ASSERT(requested_dispatch_sms > 0 and static_cast<unsigned>(requested_dispatch_sms) < whole.sm.smCount);
++    const unsigned compute_target = ((whole.sm.smCount - requested_dispatch_sms) / alignment) * alignment;
++    CUdevResource compute[1] = {};
++    CUdevResource dispatch{};
++    unsigned num_groups = 1;
++    DG_GC_CHECK(DG_GC_DRIVER(cuDevSmResourceSplitByCount)(compute, &num_groups, &whole, &dispatch, 0, compute_target));
++    DG_HOST_ASSERT(num_groups == 1 and compute[0].sm.smCount % 2 == 0 and dispatch.sm.smCount > 0);
++
++    // Balanced workqueue scope, when the driver has it (two green streams then do not falsely serialize)
++    CUcontext primary = nullptr;
++    DG_GC_CHECK(DG_GC_DRIVER(cuCtxGetCurrent)(&primary));
++    DG_HOST_ASSERT(primary != nullptr);
++    CUdevResource workqueue{};
++    const bool has_workqueue =
++        DG_GC_DRIVER(cuCtxGetDevResource)(primary, &workqueue, CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG) == CUDA_SUCCESS;
++    if (has_workqueue) {
++        workqueue.wqConfig.sharingScope = CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED;
++        workqueue.wqConfig.wqConcurrencyLimit = 1;
++    }
++
++    GreenSplit split;
++    split.device = device;
++    split.dispatch_sms = static_cast<int>(dispatch.sm.smCount);
++    split.compute_sms = static_cast<int>(compute[0].sm.smCount);
++    const CUdevResource* parts[2] = {&dispatch, &compute[0]};
++    for (int i = 0; i < 2; ++ i) {
++        CUdevResource resources[2] = {*parts[i], workqueue};
++        CUdevResourceDesc desc;
++        DG_GC_CHECK(DG_GC_DRIVER(cuDevResourceGenerateDesc)(&desc, resources, has_workqueue ? 2 : 1));
++        DG_GC_CHECK(DG_GC_DRIVER(cuGreenCtxCreate)(&split.green[i], desc, device, CU_GREEN_CTX_DEFAULT_STREAM));
++        DG_GC_CHECK(DG_GC_DRIVER(cuGreenCtxStreamCreate)(&split.streams[i], split.green[i], CU_STREAM_NON_BLOCKING, 0));
++        DG_GC_CHECK(DG_GC_DRIVER(cuEventCreate)(&split.join_events[i], CU_EVENT_DISABLE_TIMING));
++    }
++    DG_GC_CHECK(DG_GC_DRIVER(cuEventCreate)(&split.fork_event, CU_EVENT_DISABLE_TIMING));
++    // Creating green contexts must not change the caller's current context
++    DG_GC_CHECK(DG_GC_DRIVER(cuCtxSetCurrent)(primary));
++    return splits.emplace(key, split).first->second;
++}
++
++// Launch the dispatch role (no clusters) and the compute role (2-CTA clusters) on their green streams, forked from and
++// joined back into `stream`. Both kernels take the same arguments. The kernels are launched as `CUkernel`s (resolved
++// in each green context; the attribute is set device-wide)
++template <typename... Args>
++static void launch_green_split(const GreenSplit& split, CUstream stream,
++                               const CUlibrary& dispatch_library, const CUlibrary& compute_library,
++                               const int& num_smem_bytes, const int& num_threads,
++                               const std::optional<int>& shared_memory_mode, const Args&... args) {
++    [[maybe_unused]] deep_jit::GilScopedRelease gil_release;
++    void* kernel_args[sizeof...(Args) + 1] = {deep_jit::cuda::kernel_arg_pointer(args)..., nullptr};
++    const CUdevice device = split.device;
++    const CUlibrary libraries[2] = {dispatch_library, compute_library};
++    const int grids[2] = {split.dispatch_sms, split.compute_sms};
++    const int clusters[2] = {1, 2};
++
++    DG_GC_CHECK(DG_GC_DRIVER(cuEventRecord)(split.fork_event, stream));
++    for (int i = 0; i < 2; ++ i) {
++        CUkernel kernel = nullptr;
++        DG_GC_CHECK(DG_GC_DRIVER(cuLibraryEnumerateKernels)(&kernel, 1, libraries[i]));
++        // As deep_jit: the maximum dynamic shared memory attribute for normal launches; an oversized-shared-memory
++        // launch carries its mode attribute instead
++        if (num_smem_bytes > 0 and not shared_memory_mode.has_value()) {
++            DG_GC_CHECK(DG_GC_DRIVER(cuKernelSetAttribute)(
++                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, num_smem_bytes, kernel, device));
++        }
++        CUlaunchAttribute attributes[2] = {};
++        unsigned int num_attributes = 0;
++        if (clusters[i] > 1) {
++            auto& attribute = attributes[num_attributes ++];
++            attribute.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
++            attribute.value.clusterDim.x = clusters[i];
++            attribute.value.clusterDim.y = 1;
++            attribute.value.clusterDim.z = 1;
++        }
++#if CUDA_VERSION >= 13040
++        if (shared_memory_mode.has_value()) {
++            auto& attribute = attributes[num_attributes ++];
++            attribute.id = CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE;
++            attribute.value.sharedMemoryMode = static_cast<CUsharedMemoryMode>(*shared_memory_mode);
++        }
++#else
++        DG_HOST_ASSERT(not shared_memory_mode.has_value());
++#endif
++        CUlaunchConfig config{};
++        config.gridDimX = grids[i];
++        config.gridDimY = config.gridDimZ = 1;
++        config.blockDimX = num_threads;
++        config.blockDimY = config.blockDimZ = 1;
++        config.sharedMemBytes = num_smem_bytes;
++        config.hStream = split.streams[i];
++        config.attrs = num_attributes ? attributes : nullptr;
++        config.numAttrs = num_attributes;
++        DG_GC_CHECK(DG_GC_DRIVER(cuStreamWaitEvent)(split.streams[i], split.fork_event, 0));
++        DG_GC_CHECK(DG_GC_DRIVER(cuLaunchKernelEx)(&config, reinterpret_cast<CUfunction>(kernel), kernel_args, nullptr));
++        DG_GC_CHECK(DG_GC_DRIVER(cuEventRecord)(split.join_events[i], split.streams[i]));
++    }
++    for (int i = 0; i < 2; ++ i)
++        DG_GC_CHECK(DG_GC_DRIVER(cuStreamWaitEvent)(stream, split.join_events[i], 0));
++}
++
++#endif
++
++} // namespace deep_gemm::gc_split
+diff --git a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+index c3a5b57..ada63c4 100644
+--- a/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
++++ b/csrc/jit_kernels/impls/sm100_fp8_fp4_mega_moe.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <array>
++#include <cstdio>
+ #include <format>
+ #include <torch/torch.h>
+ 
+@@ -9,10 +11,38 @@
+ #include "../../runtime/runtime.hpp"
+ #include "../../utils/exception.hpp"
+ #include "../heuristics/mega_moe.hpp"
++#include "gc_green_split.hpp"
+ #include "runtime_utils.hpp"
+ 
+ namespace deep_gemm {
+ 
++// Small-M bit 12 (`comm_ld0`): the current GPU's locality-domain-0 SMs as 4 x 64-bit masks, from the probed
++// SM -> locality domain map (`runtime->sm_locality_domains`, set by `get_balanced_sm_locality_domains()`, which every
++// MegaMoE launch evaluates first; not the balanced map the scheduler uses). Cached per device; no SM ids are hard-coded
++static std::array<uint64_t, 4> get_mega_moe_comm_ld0_mask() {
++    static std::array<uint64_t, 4> masks[64] = {};
++    static bool cached[64] = {};
++    const int device = torch::stable::accelerator::getCurrentDeviceIndex();
++    DG_HOST_ASSERT(device >= 0 and device < 64);
++    if (not cached[device]) {
++        DG_HOST_ASSERT(runtime->sm_locality_domains.defined());
++        const auto sm_domain = runtime->sm_locality_domains.to(torch::kCPU).contiguous();
++        DG_HOST_ASSERT(sm_domain.numel() <= 256);
++        const auto* domain = sm_domain.data_ptr<uint8_t>();
++        int num_ld0 = 0;
++        for (int64_t s = 0; s < sm_domain.numel(); ++ s) {
++            if (domain[s] == 0) {
++                masks[device][s / 64] |= 1ull << (s % 64);
++                ++ num_ld0;
++            }
++        }
++        std::fprintf(stderr, "DeepGEMM MegaMoE bit 12 (comm_ld0, test): device %d, %d LD0 SMs of %ld\n",
++                     device, num_ld0, static_cast<long>(sm_domain.numel()));
++        cached[device] = true;
++    }
++    return masks[device];
++}
++
+ // `GateUpInterleaved` L1 rows interleave gate/up per row (gate 2i, up 2i+1). The descriptor loads them in
+ // the `megamoe` SMEM order: packed FP4 per 32 rows [g0 g2 .. g14 u0 u2 .. u14 g1 g3 .. g15 u1 u3 .. u15]
+ // (SMEM row 16e + 8p + q <- GMEM row 4q + 2e + p), FP8 per 16 rows [g0 .. g7 u0 .. u7]
+@@ -346,13 +376,46 @@ static void sm100_fp8_fp4_mega_moe(
+     if (cumulative_local_expert_recv_stats.has_value())
+         cumulative_local_expert_recv_stats_ptr = cumulative_local_expert_recv_stats->data_ptr<int>();
+ 
+-    const auto num_sms = get_num_sms_for_mega_moe();
++    auto num_sms = get_num_sms_for_mega_moe();
+     const auto small_m_flags = get_mega_moe_small_m_flags(
+         num_tokens, hidden, num_topk, num_shared_experts, use_fp8_combine, config,
+         num_ranks, num_experts / num_ranks, num_max_tokens_per_rank, use_x_scales, num_sms);
+ 
++    // Patch 0004 bit 6 (gcsplit G3): both roles are compiled for the compute context's SM count (the protocol constants
++    // of the two kernels then agree), the dispatch role also with bit 8 and both with the dispatch context's SM count.
++    // The split uses the whole device whatever `runtime->get_num_sms()` says. Without bit 6 the generated source is
++    // the unchanged one (no extra template argument)
++#if CUDA_VERSION >= 13010
++    const gc_split::GreenSplit* green_split = nullptr;
++    if (small_m_flags & 64u) {
++        green_split = &gc_split::get_green_split(torch::stable::accelerator::getCurrentDeviceIndex(),
++                                                 get_mega_moe_gc_split_sms());
++        num_sms = green_split->compute_sms;
++        DG_HOST_ASSERT(num_sms % 2 == 0 and num_sms >= kMegaMoEMailboxSlots * num_ranks);
++        DG_HOST_ASSERT(green_split->dispatch_sms >= num_ranks);
++    }
++#else
++    DG_HOST_ASSERT(not (small_m_flags & 64u));
++#endif
++    const auto small_m_args = [&](const uint32_t& flags) -> std::string {
++#if CUDA_VERSION >= 13010
++        if (green_split != nullptr)
++            return std::format("{}, {}", flags, green_split->dispatch_sms);
++#endif
++        // Small-M bit 12: the LD0 SM mask and the device SM count after an explicit 0 split size; any grid of one
++        // CTA per SM (the kernel claims pusher / builder slots per launch, so the free SMs may be anywhere)
++        if (flags & 4096u) {
++            const int num_device_sms = jit->device.get_num_sms();
++            DG_HOST_ASSERT(num_sms <= num_device_sms and num_device_sms <= 256);
++            const auto masks = get_mega_moe_comm_ld0_mask();
++            return std::format("{}, 0, {}ull, {}ull, {}ull, {}ull, {}", flags, masks[0], masks[1], masks[2], masks[3], num_device_sms);
++        }
++        return std::format("{}", flags);
++    };
++
+     // Compile
+-    const auto kernel = jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
++    const auto compile = [&](const uint32_t& flags) {
++        return jit->compile("sm100_fp8_fp4_mega_moe", std::format(R"(
+ #include <deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh>
+ 
+ using namespace deep_gemm;
+@@ -415,15 +478,33 @@ static void __instantiate_kernel() {{
+     config.use_simt_pull ? "true" : "false",
+     broadcast_y ? "true" : "false",
+     post_norm_per_expert_weight ? "true" : "false",
+-    small_m_flags));
++    small_m_args(flags)));
++    };
++    const auto kernel = compile(small_m_flags);
++    const int num_threads = config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads;
++
+     // Launch
+-    launch_with_shared_memory_mode(
+-        get_smem_mode_for_mega_moe(config.smem_size), kernel, {
+-            .num_smem_bytes = config.smem_size,
+-            .grid_dim = dim3(num_sms, 1, 1),
+-            .block_dim = dim3(config.num_dispatch_threads + config.num_non_epilogue_threads + config.num_epilogue_threads, 1, 1),
+-            .cluster_dim = dim3(2, 1, 1),
+-        },
++    const auto launch = [&](const auto&... args) {
++#if CUDA_VERSION >= 13010
++        if (green_split != nullptr) {
++            const auto dispatch_kernel = compile(small_m_flags | 256u);
++            gc_split::launch_green_split(
++                *green_split,
++                deep_jit::cuda::get_current_cuda_stream(torch::stable::accelerator::getCurrentDeviceIndex()),
++                dispatch_kernel->library_handle, kernel->library_handle,
++                config.smem_size, num_threads, get_smem_mode_for_mega_moe(config.smem_size), args...);
++            return;
++        }
++#endif
++        launch_with_shared_memory_mode(
++            get_smem_mode_for_mega_moe(config.smem_size), kernel, {
++                .num_smem_bytes = config.smem_size,
++                .grid_dim = dim3(num_sms, 1, 1),
++                .block_dim = dim3(num_threads, 1, 1),
++                .cluster_dim = dim3(2, 1, 1),
++            }, args...);
++    };
++    launch(
+         y.data_ptr(),
+         cumulative_local_expert_recv_stats_ptr,
+         l1_alphas, l2_alphas, l2_act_scales,
+diff --git a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+index e9bb043..737fcfc 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh
+@@ -135,6 +135,15 @@ template <
+     // `DG_MEGA_MOE_SMALL_M_MAX_TOKENS` tokens per rank (`DG_MEGA_MOE_SMALL_M`), see `kSmallMCombine` and below.
+     // Bit 3 (phase timers, `DG_MEGA_MOE_PHASE_TIMERS`) is a debug build: the stats tensor holds the stamps
+     uint32_t kSmallMFlags = 0,
++    // Patch 0004 bit 6 (gcsplit G3, green-context split): the dispatch role's grid size (its green context's SM
++    // count). Both role kernels of a split launch are built with `kNumSMs` = the compute role's grid size, so every
++    // protocol constant derived from `kNumSMs` agrees between them. 0 without bit 6 (the host then omits it)
++    uint32_t kGCSplitSMs = 0,
++    // Small-M bit 12 (`comm_ld0`): this GPU's locality-domain-0 SMs as a 256-bit mask (bit `s` =
++    // physical SM `s`, from the host's probed SM -> locality domain map). 0 without bit 12 (the host then omits them)
++    uint64_t kCommLD0Mask0 = 0, uint64_t kCommLD0Mask1 = 0, uint64_t kCommLD0Mask2 = 0, uint64_t kCommLD0Mask3 = 0,
++    // ... and the device's SM count (the grid may leave `kCommNumDeviceSMs - kNumSMs` SMs free, e.g. serving's 2 reserved SMs)
++    uint32_t kCommNumDeviceSMs = 0,
+     bool kHasShared = (kNumSharedExperts > 0),
+     // ReLU2 is not gated: one L1 output column per weight row
+     uint32_t L1_SHAPE_N = kIntermediateHidden * (kActivation == MegaMoEActivation::ReLU2 ? 1u : 2u),
+@@ -270,7 +279,27 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     //    reset-after-consume keeps every line 0 between launches, so a line never matches a stale tag. Flag bits 27-30
+     //    (`DG_MEGA_MOE_GC_LL_EPOCH_BITS`, test only) narrow the tag to that many epoch bits to exercise the wrap; bit 31
+     //    (`DG_MEGA_MOE_GC_LL_NO_RESET`, UNSAFE negative control) skips the reset
+-    //  - bits 6 and 8 are reserved for the green-context split (lane gcsplit)
++    //  - bit 6 `kGCGreenSplit` (patch 0004, gcsplit G3, mailbox launches only): the launch is split into two kernels
++    //    on disjoint SM partitions (CUDA green contexts), run concurrently: the dispatch role (bit 8 also set,
++    //    `kGCRoleDispatch`, grid `kGCSplitSMs`, no clusters) runs only the dispatch warps' push, build, count fetch
++    //    and pull (its MMA and epilogue warps exit after the prologue, no tensor memory); the compute role (bit 8
++    //    clear, grid `kNumSMs`, 2-CTA clusters) skips push, build and pull and runs the count fetch, GEMMs, combine,
++    //    cleanup and end barrier as before. They meet only through the existing global protocol (tagged route words,
++    //    count sums, per-block `l1_full_count` releases), plus `gc_split_dispatch_done`: every dispatch CTA adds 1 when
++    //    it is done, and the compute role's cleanup waits for `kGCSplitSMs` before clearing anything the dispatch role
++    //    reads (SM 0 resets it after the end grid sync). Readiness values carry the mailbox epoch and a constant grid
++    //    index (the two kernels have different `%gridid`; the epoch alone already tells launches apart). Same loads,
++    //    MMAs, accumulation and combine order: the output is bitwise the same
++    //  - bit 9 `kGCDeferredEndBarrier` (patch 0004, gcmoe G4): a mailbox launch signals its end-of-kernel NVLink
++    //    barrier (same grid sync, same signals, same counter step) but does not wait for it; it writes the counter + 1
++    //    into `gc_deferred_barrier_marker`, and the next launch of any variant built with bit 9 waits for that barrier
++    //    at its start, before its first remote write. Valid for mailbox launches only: they are push-only (no peer
++    //    reads this rank's buffers after it saw the peer's output), so nothing but the next launch's remote writes
++    //    needs the barrier, and the start wait restores exactly the old order for those. Non-mailbox launches (the
++    //    SIMT pull reads peers' input rows) keep the full barrier. The host sets bit 9 on every launch when requested
++    //    (large-M launches included, which only get the start wait). Test bits (`DG_MEGA_MOE_GC_DEFER_TEST`, never
++    //    served): bit 11 delays rank 0's workspace cleanup in deferred launches by ~50 us (opens the race the start
++    //    wait closes); bit 10 skips the start wait (UNSAFE negative control)
+     constexpr bool kGCWeightPrefetch = (kSmallMFlags & 32u) != 0;
+     constexpr bool kGCLightOutputFence = (kSmallMFlags & 128u) != 0;
+     constexpr uint32_t kGCFenceMode = (kSmallMFlags >> 25) & 3u;
+@@ -285,14 +314,62 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr uint32_t kGCDefaultPrefetchUnits = 40;
+     constexpr uint32_t kGCPrefetchUnits = ((kSmallMFlags >> 16) & 0xffu) != 0 ? ((kSmallMFlags >> 16) & 0xffu) : kGCDefaultPrefetchUnits;
+     constexpr bool kGCPrefetchAllTasks = (kSmallMFlags & (1u << 24)) != 0;
+-    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu) < 512, "Unknown small-M flags");
++    constexpr bool kGCDeferredBarrierAware = (kSmallMFlags & 512u) != 0;
++    constexpr bool kGCDeferredEndBarrier = kGCDeferredBarrierAware and kMailboxDispatch;
++    constexpr bool kGCDeferTestNoStartWait = (kSmallMFlags & 1024u) != 0;
++    constexpr bool kGCDeferTestDelayCleanup = (kSmallMFlags & 2048u) != 0;
++    DG_STATIC_ASSERT(kGCDeferredBarrierAware or (kSmallMFlags & (1024u | 2048u)) == 0, "GC defer test bits without bit 9");
++    DG_STATIC_ASSERT((kSmallMFlags & 0xffffu & ~(4096u | 8192u)) < 4096, "Unknown small-M flags");
++    // Bit 12 `kCommLD0` (default off): the mailbox pushers and builders run on the
++    // SMs of locality domain 0 first (VR microbenchmark: one-way NVLink flag latency 2.78 vs 3.22 us and LL 1.74 vs 2.08 us
++    // with the polling/sending warp on an LD0 vs an LD1 SM; in-kernel -1.7..-2.2 us/layer at 1-8 rows/rank).
++    // Works with any grid of at least `kCommNumDeviceSMs - R` CTAs, one per SM (R = SMs the grid leaves free, e.g.
++    // serving's 2 reserved SMs for the split-phase AR push kernel): which SMs are free is only known at run time, so
++    // each CTA claims a slot per launch. Dispatch warp 0 of every CTA adds 1 to the push claim counter of its SM's
++    // domain (LD0 / LD1, from %smid and the host-probed `kCommLD0Mask*`); LD0 slot s pushes pair s while s < P0 =
++    // kNumCommLD0SMs - R (at least P0 LD0 SMs host a CTA), LD1 slot s pushes pair P0 + s (one pusher per SM, the
++    // a73e4a6 LD0-first / LD1-spill order; LD1 CTAs claim only when more than P0 pairs exist). Dispatch warp 1 of
++    // every LD0 CTA adds 1 to the builder claim counter; slot s < kNumRanks builds source rank s's lists. The claims
++    // are issued right after `griddepcontrol.wait`, as non-aggregated `atom.inc` (the round trip hides behind the bit-9
++    // start wait and the dispatch prologue), on counters in their own 128-byte lines (`gc_comm_claim`, end of
++    // `MegaMoESignals`); SM 0 zeroes them after the end-of-kernel grid sync, which every CTA's dispatch warps reach
++    // after their claims, and the next launch claims only after `griddepcontrol.wait`. Same stores, lists and counts as
++    // without the bit (only which SM runs them changes): the output is bitwise the same
++    constexpr bool kCommLD0 = (kSmallMFlags & 4096u) != 0;
++    constexpr auto popc_u64 = [](uint64_t x) { uint32_t n = 0; for (; x != 0; x &= x - 1) ++ n; return n; };
++    constexpr uint32_t kNumCommLD0SMs = popc_u64(kCommLD0Mask0) + popc_u64(kCommLD0Mask1) +
++                                        popc_u64(kCommLD0Mask2) + popc_u64(kCommLD0Mask3);
++    DG_STATIC_ASSERT(not kCommLD0 or (kNumCommLD0SMs > 0 and (kSmallMFlags & 16u) != 0 and (kSmallMFlags & 64u) == 0),
++                     "Bit 12 needs the LD0 SM mask and the mailbox dispatch without the green-context split");
++    DG_STATIC_ASSERT(kCommLD0 or ((kCommLD0Mask0 | kCommLD0Mask1 | kCommLD0Mask2 | kCommLD0Mask3) == 0 and kCommNumDeviceSMs == 0),
++                     "LD0 SM mask without bit 12");
++    // Bit 13 `evict_first_weights` (gcsplit; `DG_MEGA_MOE_SMALL_M` for small-M launches, or every launch of at most
++    // `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` tokens per rank): the default routed layout's weight and weight-SF TMA loads
++    // use EVICT_FIRST instead of EVICT_NORMAL (GC-MoE's routed cache policy, dec11 41d9466). Decode streams each
++    // routed weight tile once per launch. VR L0: the first-tile latency and the GEMM span shrink and the protocol
++    // phases do not move. Bitwise the same output
++    constexpr uint64_t kRoutedWeightCacheHint = static_cast<uint64_t>((kSmallMFlags & 8192u) != 0 ?
++        cute::TMA::CacheHintSm100::EVICT_FIRST : cute::TMA::CacheHintSm100::EVICT_NORMAL);
+     DG_STATIC_ASSERT(kGCWeightPrefetch or ((kSmallMFlags >> 16) & 0x1ffu) == 0, "GC prefetch options without bit 5");
+-    DG_STATIC_ASSERT((kSmallMFlags & (64u | 256u)) == 0, "Reserved small-M bits");
++    constexpr bool kGCGreenSplit = (kSmallMFlags & 64u) != 0;
++    constexpr bool kGCRoleDispatch = kGCGreenSplit and (kSmallMFlags & 256u) != 0;
++    constexpr bool kGCRoleCompute = kGCGreenSplit and not kGCRoleDispatch;
++    DG_STATIC_ASSERT(kGCGreenSplit or ((kSmallMFlags & 256u) == 0 and kGCSplitSMs == 0), "GC split options without bit 6");
++    DG_STATIC_ASSERT(not kGCGreenSplit or (kMailboxDispatch and kGCSplitSMs >= kNumRanks and kGCSplitSMs <= kNumSMs),
++                     "The green-context split needs the mailbox dispatch and one builder SM per source rank");
++    // Readiness grid index of this launch: `%gridid` + 1, or 1 for a split launch (see bit 6)
++    const auto launch_grid_idx_plus_1 = [&]() -> uint64_t {
++        if constexpr (kGCGreenSplit) {
++            return 1;
++        } else {
++            return ptx::get_grid_idx() + 1;
++        }
++    };
+     // Grid sync counters 2 and 3 are unused by the kernel otherwise
+     constexpr uint32_t kCombineReadyArrivalIndex = 2;
+     constexpr uint32_t kOutputReadyArrivalIndex = 3;
+     uint64_t* phase_timers = kPhaseTimers ?
+-        reinterpret_cast<uint64_t*>(cumulative_local_expert_recv_stats) + sm_idx * 32 : nullptr;
++        reinterpret_cast<uint64_t*>(cumulative_local_expert_recv_stats) + (kGCRoleDispatch ? kNumSMs + sm_idx : sm_idx) * 32 : nullptr;
+     // Phase timer slots: 0 entry, 1 after the grid dependency, 2 dispatch counted, 3 after grid sync 1, 4 counts
+     // visible (dispatch NVLink barrier), 5 pull done (warp 0), 6 first L1 tile, 7 last L1 epilogue end, 8 first L2
+     // tile, 9 last L2 epilogue end, 10 GEMM loop done, 11 combine ready signalled, 12 peers ready (first combine
+@@ -532,8 +609,12 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+     constexpr uint32_t kTmemStartColOfSFB = kNumAccumTmemCols + kNumSFATmemCols;
+     DG_STATIC_ASSERT(32 <= kNumTmemCols and kNumTmemCols <= 512, "Invalid tensor memory columns");
+ 
+-    // A cluster sync is essential for 2CTA tensor memory allocation
+-    comm::cluster_sync_with_relaxed_arrive();
++    // A cluster sync is essential for 2CTA tensor memory allocation (the split's dispatch role has no clusters)
++    if constexpr (kGCRoleDispatch) {
++        __syncthreads();
++    } else {
++        comm::cluster_sync_with_relaxed_arrive();
++    }
+ 
+     // Initialization
+     if (warp_idx == 0) {
+@@ -577,18 +658,67 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         }
+         cutlass::arch::fence_barrier_init();
+     } else if (warp_idx == 3) {
+-        // Allocate tensor memory
+-        Allocator().allocate(kNumTmemCols, &shared_storage.tmem_ptr_in_smem);
++        // Allocate tensor memory (not in the split's dispatch role, which runs no MMA)
++        if constexpr (not kGCRoleDispatch)
++            Allocator().allocate(kNumTmemCols, &shared_storage.tmem_ptr_in_smem);
+     } else if (warp_idx == 4) {
+         if constexpr (kIsNVFP4)
+             math::init_nvfp4_sf_inv_lut(shared_storage.nvfp4_sf_inv_lut, lane_idx);
+     }
+-    cute::cluster_sync();
++    if constexpr (kGCRoleDispatch) {
++        __syncthreads();
++    } else {
++        cute::cluster_sync();
++    }
+ 
+     // Wait for primary kernel completion
+     cudaGridDependencySynchronize();
++    // Bit 12: per-launch claims (see the flag notes), issued right after the wait: the previous launch is complete
++    // (its SM 0 zeroed the counters), and the round trip hides behind the bit-9 start wait and the dispatch prologue
++    [[maybe_unused]] bool comm_is_ld0 = false;
++    [[maybe_unused]] uint32_t comm_push_slot = ~0u, comm_build_slot = ~0u;
++    if constexpr (kCommLD0) {
++        constexpr uint32_t kCommFreeSMs = kCommNumDeviceSMs - kNumSMs;
++        DG_STATIC_ASSERT(kCommNumDeviceSMs >= kNumSMs and kCommNumDeviceSMs <= 256, "Invalid device SM count for bit 12");
++        DG_STATIC_ASSERT(kNumCommLD0SMs >= kCommFreeSMs + kNumRanks,
++                         "Bit 12: not enough LD0 SMs surely hosting a CTA for the mailbox builders");
++        const uint32_t smid = ptx::get_sm_idx(), word = smid >> 6, bit = smid & 63u;
++        const uint64_t mask = word == 0 ? kCommLD0Mask0 : word == 1 ? kCommLD0Mask1 : word == 2 ? kCommLD0Mask2 : kCommLD0Mask3;
++        comm_is_ld0 = smid < 256 and ((mask >> bit) & 1ull) != 0;
++        // LD1 CTAs claim only when some pair spills past the LD0 slots (more than P0 pairs: > 12 rows/rank on 8 ranks)
++        constexpr uint32_t kCommSpillPairs = kNumCommLD0SMs - kCommFreeSMs;
++        const bool comm_needs_push_claim = comm_is_ld0 or cute::max(num_tokens, 1u) * kNumRanks > kCommSpillPairs;
++        // `atom.inc` (counters stay far below the bound): not warp-aggregated, so the round trip is only waited for at the
++        // first use of the slot (`atomicAdd` here is aggregated and waits right after the atomic, which df65d3d paid)
++        if (lane_idx == 0 and warp_idx == 0 and comm_needs_push_claim)
++            comm_push_slot = ptx::atom_inc_relaxed_gpu(workspace.get_gc_comm_claim_ptr(comm_is_ld0 ? 0 : 1), 0x7fffffffu);
++        if (lane_idx == 0 and warp_idx == 1 and comm_is_ld0)
++            comm_build_slot = ptx::atom_inc_relaxed_gpu(workspace.get_gc_comm_claim_ptr(2), 0x7fffffffu);
++    }
++    if constexpr (kGCDeferredBarrierAware and not kGCDeferTestNoStartWait) {
++        // Small-M bit 9: if the previous launch deferred its end-of-kernel NVLink barrier, wait for it here, before
++        // any remote write of this launch. The barrier's signal word keeps its target until this rank's next barrier
++        // on the same phase, which no peer can complete before this rank signals its next barrier (after this wait)
++        if (thread_idx == 0) {
++            const auto counter = ptx::ld_volatile(workspace.get_nvl_barrier_counter_ptr());
++            if (ptx::ld_volatile(workspace.get_gc_deferred_barrier_marker_ptr()) == counter + 1u) {
++                const auto status = (counter - 1u) & 3u;
++                const auto signal_ptr = workspace.get_nvl_barrier_signal_ptr(status & 1u);
++                const int target = (status >> 1) ? 0 : static_cast<int>(kNumRanks);
++                comm::wait_until([&]() { return ptx::ld_acq_sys(signal_ptr) == target; },
++                                 [&]() { printf("DeepGEMM deferred end barrier wait timeout: rank=%u, sm=%u, counter=%u\n",
++                                                sym_buffer.rank_idx, sm_idx, counter); });
++            }
++        }
++        __syncthreads();
++    }
+     if (thread_idx == 0)
+         stamp(1);
++    // The split's dispatch role keeps only its dispatch warps
++    if constexpr (kGCRoleDispatch) {
++        if (warp_idx >= kNumDispatchWarps)
++            return;
++    }
+     const uint32_t tmem_base = ptx::ld_shared(&shared_storage.tmem_ptr_in_smem);
+ 
+     // Task scheduler
+@@ -739,14 +869,28 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             mailbox_tag = read_mailbox_tag();
+             const uint32_t tag = mailbox_tag;
+ 
++            // Bit 12: this CTA's pair (LD0 slot s < P0 -> pair s; LD1 slot s -> pair P0 + s) and builder rank
++            [[maybe_unused]] uint32_t comm_pair_idx = ~0u;
++            if constexpr (kCommLD0) {
++                constexpr uint32_t kCommSpill = kNumCommLD0SMs - (kCommNumDeviceSMs - kNumSMs);
++                DG_STATIC_ASSERT(kMailboxSlots * kNumRanks + (kCommNumDeviceSMs - kNumSMs) <= kNumSMs,
++                                 "Bit 12: not enough SMs surely hosting a CTA for one mailbox pusher per pair");
++                comm_push_slot = __shfl_sync(0xffffffff, comm_push_slot, 0);
++                comm_build_slot = __shfl_sync(0xffffffff, comm_build_slot, 0);
++                if (warp_idx == 0)
++                    comm_pair_idx = comm_is_ld0 ? (comm_push_slot < kCommSpill ? comm_push_slot : ~0u) :
++                                    (comm_push_slot != ~0u ? kCommSpill + comm_push_slot : ~0u);
++            }
++
+             // Push: dispatch warp 0 of SM `kNumSMs - 1 - p` owns the pair `p` (token `p / kNumRanks`, destination
+             // `p % kNumRanks`): the highest SMs, as the pull hands its first rows to the lowest ones and a pusher's
+             // release holds its SM's dispatch warps. Pairs of token 0 also run without tokens, so every destination
+             // sees slot 0 with the count
+             DG_STATIC_ASSERT(kNumSMs >= kMailboxSlots * kNumRanks, "Not enough SMs for one mailbox pusher per pair");
+-            const uint32_t mailbox_pair_idx = kNumSMs - 1 - sm_idx;
+-            if (warp_idx == 0 and mailbox_pair_idx < cute::max(num_tokens, 1u) * kNumRanks) {
+-                const uint32_t token_idx = mailbox_pair_idx / kNumRanks, dst_rank_idx = mailbox_pair_idx % kNumRanks;
++            [[maybe_unused]] const uint32_t mailbox_pair_idx = kNumSMs - 1 - sm_idx;
++            const uint32_t num_mailbox_pairs = cute::max(num_tokens, 1u) * kNumRanks;
++            [[maybe_unused]] const auto push_pair = [&](const uint32_t& pair_idx) {
++                const uint32_t token_idx = pair_idx / kNumRanks, dst_rank_idx = pair_idx % kNumRanks;
+                 const bool has_token = token_idx < num_tokens;
+                 constexpr uint32_t kNumPushUint4PerLane = kNumMailboxDataBytes / (16 * 32);
+                 constexpr uint32_t kNumSFUint32PerLane = math::constexpr_ceil_div(kNumMailboxSFUint32, 32u);
+@@ -787,7 +931,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         route_word |= static_cast<uint64_t>(e + 1) << (9 * i);
+                 }
+                 if (lane_idx == kNumMailboxRouteWords)
+-                    route_word = mailbox_ready_value(tag, ptx::get_grid_idx() + 1);
++                    route_word = mailbox_ready_value(tag, launch_grid_idx_plus_1());
+                 if (lane_idx < kNumMailboxRouteWords or (lane_idx == kNumMailboxRouteWords and token_idx == 0))
+                     ptx::st_relaxed_sys(reinterpret_cast<uint64_t*>(slot + kMailboxRouteOffset) + lane_idx, route_word);
+ 
+@@ -819,6 +963,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         ptx::st_rel_sys(reinterpret_cast<uint64_t*>(slot + kMailboxMetaOffset), static_cast<uint64_t>(tag));
+                 }
+                 __syncwarp();
++            };
++            if constexpr (kGCRoleDispatch) {
++                // Split dispatch role: every dispatch warp of the `kGCSplitSMs` SMs pushes pairs, warp-major so that the
++                // first pairs spread over the SMs (the builder warps get pairs last)
++                for (uint32_t p = warp_idx * kGCSplitSMs + sm_idx; p < num_mailbox_pairs; p += kGCSplitSMs * kNumDispatchWarps)
++                    push_pair(p);
++            } else if constexpr (not kGCRoleCompute) {
++                if constexpr (kCommLD0) {
++                    // Bit 12: the claimed pair on dispatch warp 0
++                    if (warp_idx == 0 and comm_pair_idx < num_mailbox_pairs)
++                        push_pair(comm_pair_idx);
++                } else {
++                    if (warp_idx == 0 and mailbox_pair_idx < num_mailbox_pairs)
++                        push_pair(mailbox_pair_idx);
++                }
+             }
+             if (thread_idx == 0)
+                 stamp(2);
+@@ -828,8 +987,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             DG_STATIC_ASSERT(kNumDispatchWarps >= 2, "Mailbox builders use dispatch warp 1");
+             constexpr uint32_t kNumBuilderWords = kMailboxSlots * kNumMailboxRouteWords + 1;
+             constexpr uint32_t kNumBuilderWordsPerLane = math::constexpr_ceil_div(kNumBuilderWords, 32u);
+-            if (warp_idx == 1 and mailbox_pair_idx < kNumRanks) {
+-                const uint32_t src_rank_idx = mailbox_pair_idx;
++            // Split dispatch role: the last dispatch warp of SM `s` builds source rank `s`'s lists (none in the compute role)
++            // Bit 12: warp 1 of the LD0 CTA that claimed builder slot `s` builds source rank `s`'s lists
++            const bool is_mailbox_builder = kGCRoleDispatch ?
++                (warp_idx == kNumDispatchWarps - 1 and sm_idx < kNumRanks) :
++                kCommLD0 ? (warp_idx == 1 and comm_build_slot < kNumRanks) :
++                (not kGCRoleCompute and warp_idx == 1 and mailbox_pair_idx < kNumRanks);
++            if (is_mailbox_builder) {
++                const uint32_t src_rank_idx = kGCRoleDispatch ? sm_idx : kCommLD0 ? comm_build_slot : mailbox_pair_idx;
+                 const auto word_ptr = [&](const uint32_t& w) {
+                     return w < kMailboxSlots * kNumMailboxRouteWords ?
+                         reinterpret_cast<const uint64_t*>(get_mailbox_slot(src_rank_idx, w / kNumMailboxRouteWords) +
+@@ -907,8 +1072,10 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             if (thread_idx == 0)
+                 stamp(4);
+ 
+-            // Orders the epilogue (which reads `peer_grid_idx`) after the acquire above
+-            ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
++            // Orders the epilogue (which reads `peer_grid_idx`) after the acquire above (the split's dispatch role has no
++            // epilogue warps)
++            if constexpr (not kGCRoleDispatch)
++                ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+         } else {
+             // Ordered before any adder: locally by the grid sync below, across ranks by the
+             // `kBeforeDispatchPullBarrierTag` barrier every rank enters after it.
+@@ -1041,8 +1208,9 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         if constexpr (not kMailboxDispatch)
+             scheduler.fetch_expert_recv_count();
+ 
+-        constexpr uint32_t kNumGlobalWarps = kNumSMs * kNumDispatchWarps;
+-        for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; ; token_idx += kNumGlobalWarps) {
++        // The split's dispatch role pulls over its own SMs; its compute role does not pull
++        constexpr uint32_t kNumGlobalWarps = (kGCRoleDispatch ? kGCSplitSMs : kNumSMs) * kNumDispatchWarps;
++        for (uint32_t token_idx = sm_idx * kNumDispatchWarps + warp_idx; not kGCRoleCompute; token_idx += kNumGlobalWarps) {
+             // Advance expert until within the range
+             int old_expert_idx = current_expert_idx;
+             while (token_idx >= expert_end_idx) {
+@@ -1343,13 +1511,21 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+         // NOTES: it is overlapped with combine reduction epilogue
+         if (thread_idx == 0)
+             stamp(5);
++        if constexpr (kGCRoleDispatch) {
++            // Split dispatch role: done. Every dispatch warp of this CTA is past its last read of the counts and the
++            // mailbox; the compute role's cleanup waits for all `kGCSplitSMs` arrivals before clearing them
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++            if (thread_idx == 0)
++                ptx::red_add_rel(workspace.get_gc_split_dispatch_done_ptr(), 1u);
++            return;
++        }
+         ptx::sync_unaligned(kNumDispatchThreads + kNumEpilogueThreads, kDispatchWithEpilogueBarrierIdx);
+         if constexpr (kSmallMLastArriver) {
+             // The epilogue releases the barrier above without a grid sync: before cleaning the ring and expert counters,
+             // wait until every local SM's GEMM epilogue is done, i.e. until the last arriving SM has released this
+             // rank's own combine readiness (cleared by SM 0 before the dispatch NVLink barrier of this launch)
+             if (thread_idx == 0) {
+-                const auto own_grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, ptx::get_grid_idx() + 1) :
++                const auto own_grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, launch_grid_idx_plus_1()) :
+                                                              ptx::get_grid_idx() + 1;
+                 const auto ready_ptr = workspace.get_combine_ready_grid_idx_ptr(sym_buffer.rank_idx);
+                 comm::wait_until([&]() { return ptx::ld_acq_sys(ready_ptr) == own_grid_idx; },
+@@ -1357,6 +1533,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             }
+             ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
+         }
++        if constexpr (kGCRoleCompute) {
++            // Split compute role: the dispatch role must be done with the counts and lists before they are cleared
++            if (thread_idx == 0) {
++                const auto done_ptr = workspace.get_gc_split_dispatch_done_ptr();
++                comm::wait_until([&]() { return ptx::ld_acq(done_ptr) >= kGCSplitSMs; },
++                                 [&]() { printf("DeepGEMM green split dispatch-done timeout: rank=%u, sm=%u, done=%u\n",
++                                                sym_buffer.rank_idx, sm_idx, ptx::ld_volatile(done_ptr)); });
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++        }
++
++        if constexpr (kGCDeferredEndBarrier and kGCDeferTestDelayCleanup) {
++            // Small-M bit 9 test bit 11: rank 0 delays its cleanup by ~50 us (the others do not), so that the peers'
++            // next launch, if it skipped the start wait (test bit 10), would write its counts into rank 0 before rank 0
++            // cleared the previous ones
++            if (thread_idx == 0 and sym_buffer.rank_idx == 0) {
++                uint64_t start_ns, now_ns;
++                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start_ns) :: "memory");
++                do {
++                    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now_ns) :: "memory");
++                } while (now_ns - start_ns < 50000);
++            }
++            ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++        }
+ 
+         DG_STATIC_ASSERT(kNumSMs > 1, "Invalid SM count");
+         if (sm_idx == 0) {
+@@ -1415,14 +1615,48 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+             }
+         }
+ 
+-        // Wait for all ranks to finish cleaning
+-        comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
+-                             kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
+-            workspace, sym_buffer, sm_idx, thread_idx,
+-            [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
+-            /* Before the NVLink barrier, there is a grid sync; the pull barrier's waiters rely on it */ true,
+-            /* At the end of kernel does not need to sync */ false
+-        );
++        if constexpr (kGCDeferredEndBarrier) {
++            // Small-M bit 9: the end-of-kernel NVLink barrier without its wait (`comm::nvlink_barrier` minus the spin):
++            // the grid sync orders every SM's cleanup before SM 0's release signals, and the next launch waits
++            comm::grid_sync<kNumSMs, kDispatchGridSyncIndex>(
++                workspace, sm_idx, thread_idx, [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); });
++            if (sm_idx == 0) {
++                auto* counter_ptr = workspace.get_nvl_barrier_counter_ptr();
++                const auto counter = *counter_ptr;
++                const auto status = counter & 3u;
++                if (thread_idx < kNumRanks)
++                    ptx::red_add_rel_sys(sym_buffer.map(workspace.get_nvl_barrier_signal_ptr(status & 1u), thread_idx),
++                                         (status >> 1) ? -1 : 1);
++                ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx);
++                if (thread_idx == 0) {
++                    *counter_ptr = counter + 1u;
++                    *workspace.get_gc_deferred_barrier_marker_ptr() = counter + 2u;
++                    // Split compute role: every local SM passed its dispatch-done wait (grid sync above)
++                    if constexpr (kGCRoleCompute)
++                        *workspace.get_gc_split_dispatch_done_ptr() = 0;
++                }
++            }
++        } else {
++            // Wait for all ranks to finish cleaning
++            comm::nvlink_barrier<kNumRanks, kNumSMs, kNumDispatchThreads,
++                                 kDispatchGridSyncIndex, kAfterWorkspaceCleanBarrierTag>(
++                workspace, sym_buffer, sm_idx, thread_idx,
++                [=]() { ptx::sync_aligned(kNumDispatchThreads, kDispatchBarrierIdx); },
++                /* Before the NVLink barrier, there is a grid sync; the pull barrier's waiters rely on it */ true,
++                /* At the end of kernel does not need to sync */ false
++            );
++            // Split compute role: every local SM passed its dispatch-done wait (the barrier's grid sync)
++            if constexpr (kGCRoleCompute) {
++                if (sm_idx == 0 and thread_idx == 0)
++                    *workspace.get_gc_split_dispatch_done_ptr() = 0;
++            }
++        }
++        // Bit 12: every CTA's dispatch warps claimed before the end grid sync above, so SM 0 can zero the claim
++        // counters for the next launch (which claims only after `griddepcontrol.wait`)
++        if constexpr (kCommLD0) {
++            if (sm_idx == 0 and thread_idx < 3)
++                *workspace.get_gc_comm_claim_ptr(thread_idx) = 0;
++        }
+         if (thread_idx == 0)
+             stamp(15);
+     } else if (warp_idx == kNumDispatchWarps) {
+@@ -1688,13 +1922,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                         }
+                     } else {
+                         if constexpr (kPackedFP4Weights) {
+-                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4>(
++                            tma::copy_nd<BLOCK_K, LOAD_BLOCK_N, kSwizzleK64Mode, cutlass::float_e2m1_t, 4, kRoutedWeightCacheHint>(
+                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], reinterpret_cast<cutlass::float_e2m1_t*>(shared_storage.smem_b[stage_idx]), 2, k_idx, half_n_idx, half_idx, expert_idx);
+                         } else {
+-                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4>(
++                            tma::copy_nd<BLOCK_K_BYTES, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t, 4, kRoutedWeightCacheHint>(
+                                 tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], 2, k_idx, half_n_idx, half_idx, expert_idx);
+                         }
+-                        tma::copy<BLOCK_N, 1, 0>(
++                        tma::copy<BLOCK_N, 1, 0, uint32_t, false, kRoutedWeightCacheHint>(
+                             tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+                         if (is_leader_cta) {
+                             shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(SharedStorage::smem_b[0]) * kNumRoutedBTxTiles + sizeof(SharedStorage::smem_sfb[0]) * 2);
+@@ -2783,7 +3017,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
+                 cudaTriggerProgrammaticLaunchCompletion();
+         }
+ 
+-        const auto grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, ptx::get_grid_idx() + 1) :
++        const auto grid_idx = kMailboxDispatch ? mailbox_ready_value(mailbox_tag, launch_grid_idx_plus_1()) :
+                                                  ptx::get_grid_idx() + 1;
+ 
+         // Patch 0004 LL broadcast (bit 7 mode 2): the LL region is `[src rank][token][2 * hidden / 8 lines]` right before
+diff --git a/deep_gemm/include/deep_gemm/layout/mega_moe.cuh b/deep_gemm/include/deep_gemm/layout/mega_moe.cuh
+index 31a9c7b..be38904 100644
+--- a/deep_gemm/include/deep_gemm/layout/mega_moe.cuh
++++ b/deep_gemm/include/deep_gemm/layout/mega_moe.cuh
+@@ -69,6 +69,16 @@ struct alignas(128) MegaMoESignals {
+     uint32_t shared_l1_task_count[kNumDeviceLocalityDomains];
+     uint32_t shared_l2_task_count[kNumDeviceLocalityDomains];
+ 
++    // Patch 0004 small-M bit 9 (gcmoe G4, deferred end barrier): the NVLink barrier counter value + 1 written by a launch
++    // that signalled its end-of-kernel barrier without waiting; the next launch waits for that barrier at its start.
++    // In the padding before `combine_ready_grid_idx`, so the layout of every other field is unchanged
++    uint32_t gc_deferred_barrier_marker;
++
++    // Patch 0004 small-M bit 6 (gcsplit G3, green-context split): arrivals of the split dispatch role's CTAs in the
++    // current launch; the compute role's cleanup waits for all of them, its SM 0 resets it after the end grid sync.
++    // Also in the padding before `combine_ready_grid_idx`
++    uint32_t gc_split_dispatch_done;
++
+     // Combine readiness: `combine_ready_grid_idx[peer] == own grid index` means the peer's L2 writes into this
+     // rank are done. Dispatch clears readiness before its NVLink barrier because graph replays reuse grid IDs.
+     alignas(128) uint64_t combine_ready_grid_idx[kNumMaxRanks];
+@@ -91,6 +101,11 @@ struct alignas(128) MegaMoESignals {
+ 
+     // Shared-expert signals
+     uint32_t shared_l2_full_count[kNumMaxSharedL2Blocks];
++
++    // Small-M bit 12 (`comm_ld0`): per-launch claim counters (LD0 pushers, LD1 pushers, LD0 builders),
++    // one 128-byte line each, away from the launch-epoch word every dispatch warp reads at the same time (df65d3d
++    // kept them in the header line); SM 0 zeroes them after the end grid sync
++    alignas(128) uint32_t gc_comm_claim[3][32];
+ };
+ DG_STATIC_ASSERT(offsetof(MegaMoESignals, combine_ready_grid_idx) == 128, "Invalid control signal layout");
+ 
+@@ -210,6 +225,21 @@ struct Workspace {
+         return signals->shared_l2_task_count;
+     }
+ 
++    CUTLASS_DEVICE
++    uint32_t* get_gc_deferred_barrier_marker_ptr() const {
++        return &signals->gc_deferred_barrier_marker;
++    }
++
++    CUTLASS_DEVICE
++    uint32_t* get_gc_split_dispatch_done_ptr() const {
++        return &signals->gc_split_dispatch_done;
++    }
++
++    CUTLASS_DEVICE
++    uint32_t* get_gc_comm_claim_ptr(const uint32_t& i) const {
++        return &signals->gc_comm_claim[i][0];
++    }
++
+     CUTLASS_DEVICE
+     uint64_t* get_expert_send_count_ptr(const uint32_t& expert_idx = 0) const {
+         return signals->expert_send_count + expert_idx;
+diff --git a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+index b6f3c71..df88228 100644
+--- a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
++++ b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+@@ -276,6 +276,15 @@ CUTLASS_DEVICE uint32_t atom_add_relaxed_gpu(const uint32_t* ptr, const uint32_t
+     return ret;
+ }
+ 
++// Increment below `bound` (wraps to 0 at it). With a bound the counter never reaches this is a fetch-and-add of 1 that
++// ptxas does not warp-aggregate: the aggregated `atom.add` (and `atom.inc` at 0xffffffff, rewritten as one) shuffles
++// the result right after the atomic, which waits there for the round trip instead of at the result's first use
++CUTLASS_DEVICE uint32_t atom_inc_relaxed_gpu(const uint32_t* ptr, const uint32_t& bound) {
++    uint32_t ret;
++    asm volatile("atom.relaxed.gpu.global.inc.u32 %0, [%1], %2;" : "=r"(ret) : "l"(ptr), "r"(bound) : "memory");
++    return ret;
++}
++
+ CUTLASS_DEVICE void red_add_relaxed_sys(const uint32_t* ptr, const uint32_t& value) {
+     asm volatile("red.relaxed.sys.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+ }
+diff --git a/deep_gemm/mega/__init__.py b/deep_gemm/mega/__init__.py
+index 33cee6b..78faa59 100644
+--- a/deep_gemm/mega/__init__.py
++++ b/deep_gemm/mega/__init__.py
+@@ -37,8 +37,23 @@ _ACTIVATIONS = ('swiglu', 'swigluoai', 'situ', 'relu2')
+ #     `SymmBuffer(..., gather_output=True, gc_ll=True)`) and no output fence or output-ready signal is needed, else
+ #     mode 1; 3 = no fence, UNSAFE timing diagnosis only). Mode 2 test knobs: `DG_MEGA_MOE_GC_LL_EPOCH_BITS` (1-15,
+ #     narrows the LL tag to exercise the epoch wrap) and `DG_MEGA_MOE_GC_LL_NO_RESET=1` (UNSAFE negative control)
++#   - 64 `gc_green_split` (patch 0004, gcsplit G3; needs mailbox_dispatch): two CUDA green contexts split the SMs, the
++#     mailbox push/build/pull runs as its own kernel on the small one (`DG_MEGA_MOE_GC_SPLIT_SMS`, default 16
++#     requested) and GEMM + combine on the rest, forked from and joined back into the current stream with events
++#     (eager and under stream capture); same buffer, peer mapping and readiness protocol. With phase timers the
++#     dispatch kernel's stamps follow the compute kernel's (rows `compute_sms + i`)
++#   - 8192 `evict_first_weights` (gcsplit, GC-MoE's routed cache policy): routed weight and weight-SF TMA loads use
++#     EVICT_FIRST instead of EVICT_NORMAL (bitwise the same output). `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS=N` (default
++#     0 = off) also gives it to every launch of 1..N tokens per rank, small-M or not (large-M decode)
++# `DG_MEGA_MOE_SMALL_M_BLOCK_M` (16 or 32; default 0 = the heuristic): small-M launches whose expected tokens per
++# expert put them in the heuristic's 64-row decode tile (above 2, at most 24) use this BLOCK_M instead (GC-MoE's
++# tile choice; bitwise the same output: same K order per row). Read per call
+ SMALL_M_FEATURES = {'concurrent_combine': 1, 'last_arriver': 2, 'early_pdl_trigger': 4, 'mailbox_dispatch': 16,
+-                    'gc_weight_prefetch': 32, 'gc_light_output_fence': 128}
++                    'gc_weight_prefetch': 32, 'gc_green_split': 64, 'gc_light_output_fence': 128,
++                    'gc_deferred_end_barrier': 512,
++                    # small-M bit 12 `comm_ld0` (default off): mailbox pushers and builders on the
++                    # locality-domain-0 SMs first, claimed per launch (any grid of one CTA per SM)
++                    'comm_ld0': 4096, 'evict_first_weights': 8192}
+ # `DG_MEGA_MOE_PHASE_TIMERS=1` (debug): `cumulative_local_expert_recv_stats` is an int32 tensor of at least
+ # `64 * num_sms` that receives, per SM, 16 `%globaltimer` (ns) then 16 `clock64` stamps at these phase boundaries
+ MEGA_MOE_PHASE_TIMER_SLOTS = (
+-- 
+2.34.1
+
