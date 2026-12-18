@@ -109,6 +109,8 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         self.embed_tokens = None
         self.candidate_selector = None
         self.block_size = config.block_size
+        # Skips DFlashDraftModel.__init__, so set what the decode graph reads.
+        self.input_embeds_hidden_size = config.hidden_size
         self.num_context_features = len(config.dflash_config["target_layer_ids"])
         norm = GemmaRMSNorm if config.use_gemma_norm else RMSNorm
         with layer_stack():
