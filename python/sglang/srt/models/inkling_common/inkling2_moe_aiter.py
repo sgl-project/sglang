@@ -79,6 +79,21 @@ def _aiter_moe_available() -> bool:
 
 
 @functools.cache
+def takes_quantized_input() -> bool:
+    """AITER whose fused_moe takes an input MX-quantized by the caller (a1_scale, an explicit output dtype), and
+    the row quantizer that produces it (prefill sequence parallelism quantizes each rank's rows before gathering
+    them)."""
+    if not _aiter_moe_available():
+        return False
+    try:
+        import aiter.fused_moe as fused_moe
+        from aiter.ops.quant import per_1x32_mx_quant_hip  # noqa: F401
+    except ImportError:
+        return False
+    return _takes(fused_moe.fused_moe, ("a1_scale", "dtype"))
+
+
+@functools.cache
 def _front_available() -> bool:
     """AITER with everything the fused front relies on: fused_moe_2stages reading a pre-sorted, pre-quantized
     input, and the config resolver it consults."""
@@ -442,14 +457,38 @@ def forward_fused_front(experts, gate, x, combine):
     return _reduce(experts, out, x.shape[0], combine, x.dtype)
 
 
-def forward(experts, x, weights, ids, combine):
-    """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0)."""
-    from aiter import ActivationType, QuantType
+def quantize_input(experts, rows):
+    """bf16 MoE input rows MX-quantized per row (32-wide e8m0 blocks; MXFP4 for the A4W4 layers, MXFP8 for the
+    a8w8 ones) as forward's quantized input: rows are independent, so a rank may quantize only its own rows."""
+    from aiter import dtypes
+    from aiter.ops.quant import per_1x32_mx_quant_hip
+
+    return per_1x32_mx_quant_hip(
+        rows.contiguous(), scale=None, quant_dtype=experts.aiter_moe.quant_dtype,
+        scale_type=dtypes.fp8_e8m0, shuffle=False,
+    )  # fmt: skip
+
+
+def forward(experts, x, weights, ids, combine, *, quantized=None, reduce=True):
+    """All tokens' expert output, reduced over EP; combine=False wraps it as combined rows (top_k 0).
+    quantized=(q, scale) from quantize_input replaces x (then None): q (T, H / 2) fp4x2 or (T, H) fp8, scale
+    (T, H / 32) e8m0, rows unsorted; AITER then only sorts the scales. reduce=False returns this rank's bf16
+    partial sums unreduced, for a caller that reduce-scatters them."""
+    from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import fused_moe
 
     state = experts.aiter_moe
+    if quantized is None:
+        hidden, extra = x.contiguous(), {}
+    else:
+        q, scale = quantized
+        hidden = q.view(state.quant_dtype).contiguous()
+        # A pre-quantized input carries no output dtype of its own.
+        extra = dict(
+            a1_scale=scale.view(dtypes.fp8_e8m0).contiguous(), dtype=torch.bfloat16
+        )
     out = fused_moe(
-        hidden_states=x.contiguous(),
+        hidden_states=hidden,
         w1=state.w13,
         w2=state.w2,
         topk_weight=weights.float().contiguous(),
@@ -463,5 +502,9 @@ def forward(experts, x, weights, ids, combine):
         linear_beta=experts.up_cap,
         gate_mode=state.gate_mode,
         quant_dtype_a=state.quant_dtype,
+        **extra,
     )
-    return _reduce(experts, out, x.shape[0], combine, x.dtype)
+    if not reduce:
+        return out
+    dtype = torch.bfloat16 if x is None else x.dtype
+    return _reduce(experts, out, hidden.shape[0], combine, dtype)
