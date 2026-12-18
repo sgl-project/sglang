@@ -292,14 +292,21 @@ class C_ModelRunnerHook(BaseHook):
             # batch's forward and overlap with PP upstream activation waits.
             # When the H2D copy was fenced behind forward_stream (overlap
             # scheduling), H2D cannot start until the prior forward finishes.
+            # Kernel-backend H2D runs on GPU SMs and shares SM/HBM cycles with
+            # forward_stream, so layer-wise hiding does not remove its cost.
             load_start = max(now, self.simulation_ready_at) if load_fenced else now
+            effective_load_layers = (
+                1
+                if load > 0 and self.server_args.hicache_io_backend == "kernel"
+                else load_layers
+            )
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
                 prev_ready_at=self.simulation_ready_at,
                 upstream_ready_at=upstream_ready_at,
                 stage_duration=stage_duration,
                 load_duration=load,
-                load_layers=load_layers,
+                load_layers=effective_load_layers,
                 load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
             )
