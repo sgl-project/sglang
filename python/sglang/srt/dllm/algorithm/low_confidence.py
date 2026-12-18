@@ -32,6 +32,7 @@ class LowConfidence(DllmAlgorithm):
             block_mask_index = torch.where(prompt_mask, False, block_mask_index)
         done = block_mask_index.sum(dim=1) == 0
 
+        logits[..., self.mask_id] = -float("inf")
         x = torch.argmax(logits, dim=-1)
         probs = torch.nn.functional.softmax(logits, dim=-1)
         confidence = torch.gather(probs, dim=-1, index=x.unsqueeze(-1)).squeeze(-1)
