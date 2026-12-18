@@ -418,6 +418,16 @@ class TestEstimateDefaultWorkloadTiming:
         assert savings_ns == expected_ns
 
 
+class _FixedClock:
+    """Hands out `perf_counter` readings from a list, so timings are fixed."""
+
+    def __init__(self, readings):
+        self._readings = iter(readings)
+
+    def perf_counter(self):
+        return next(self._readings)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 def test_measure_h2d_bandwidth_reports_rates_it_timed():
     """The probe must report what it timed, not the fallback constants.
@@ -425,19 +435,62 @@ def test_measure_h2d_bandwidth_reports_rates_it_timed():
     Positive rates alone cannot tell those apart: the fallbacks are 24 and
     8 GiB/s, so a probe that timed nothing and returned `H2DBandwidth()`
     would pass. A median of timed copies never lands on either constant.
-    Pageable copies are the slower kind, which also catches timing one kind
-    twice or reading the two back in the wrong order. The range spans PCIe 3
-    to NVLink-C2C, so it catches a unit slip rather than a slow machine.
+    The range spans PCIe 3 to NVLink-C2C, so it catches a unit slip rather
+    than a slow machine; how the two rates compare is not asserted here,
+    since that is the hardware's business.
     """
     bandwidth = measure_h2d_bandwidth(num_bytes=16 * 1024**2, repeats=2)
 
     assert bandwidth != DEFAULT_H2D_BANDWIDTH
-    assert bandwidth.pageable_cost_multiplier() > 1
     for rate in (
         bandwidth.pinned_bytes_per_second,
         bandwidth.pageable_bytes_per_second,
     ):
         assert GIB_BYTES < rate < 2000 * GIB_BYTES
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_measure_h2d_bandwidth_divides_the_bytes_by_the_time_it_measured(monkeypatch):
+    """Fixed timings, so this pins the arithmetic and not the hardware.
+
+    Pinned copies are the faster kind, but one of them can lose a scheduling
+    race on a shared runner, so the order they come out in is not something
+    to assert against a live machine.
+    """
+    num_bytes = 4 * 1024**2
+    monkeypatch.setattr(
+        auto_residency,
+        "time",
+        _FixedClock([0.0, 0.001, 0.0, 0.001, 0.0, 0.004, 0.0, 0.004]),
+    )
+
+    bandwidth = measure_h2d_bandwidth(num_bytes=num_bytes, repeats=2)
+
+    assert bandwidth.pinned_bytes_per_second == num_bytes / 0.001
+    assert bandwidth.pageable_bytes_per_second == num_bytes / 0.004
+    assert bandwidth.pageable_cost_multiplier() == 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_measure_h2d_bandwidth_copies_from_each_kind_of_host_buffer(monkeypatch):
+    """One warmup and two timed copies per kind, host to device each time.
+
+    The rates alone cannot show which buffer a copy read or which way it
+    went, so a probe that timed one kind twice, or timed a copy that never
+    crossed the bus, would read as an ordinary slow machine.
+    """
+    copies = []
+    copy_ = torch.Tensor.copy_
+
+    def record(self, source, *args, **kwargs):
+        copies.append((source.is_pinned(), self.device.type))
+        return copy_(self, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record)
+
+    measure_h2d_bandwidth(num_bytes=4 * 1024**2, repeats=2)
+
+    assert copies == [(True, "cuda")] * 3 + [(False, "cuda")] * 3
 
 
 class TestEstimateLayerwiseLayerUses:
