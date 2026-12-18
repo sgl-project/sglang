@@ -2600,11 +2600,12 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
             (MiniMaxH3PipelineConfig(), {"model_variant": "ref2va"}, "Ref2VA"),
             (MiniMaxH3PipelineConfig(), {"model_subfolder": "Ref2VA"}, "Ref2VA"),
         ]
-        if current_platform.is_cuda():
+        if current_platform.is_cuda_static():
             # A derivative pipeline keeps its own default, not H3's FL2VA. The
             # VDN config pins hybrid_window_attn_h3, whose backend class only
             # exists on CUDA, and validation resolves it against the real
-            # platform rather than this test's patched one.
+            # platform rather than this test's patched one. The class mocks
+            # is_cuda(), so only the static enum tells the two apart here.
             cases.append(
                 (VDNH3PipelineConfig(), {"model_path": "openvdn/VDN-MiniMax-H3"}, None)
             )
