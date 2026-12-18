@@ -1,0 +1,109 @@
+"""Check the official MiniMax M3.1 expert layout and NPU launch defaults."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+import torch
+
+from sglang.srt.arg_groups.model_overrides import minimax_m3
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.quantization import minimax_m3_nvfp4 as npu
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
+
+
+@pytest.mark.parametrize("projections", [1, 2])
+def test_nvfp4_tp_shard(projections):
+    # Low nibble is +1, high nibble is -1.5. Use two different block
+    # scales per row and distinct global encode scales for gate and up.
+    experts = 9
+    packed = torch.full((experts, 2 * projections, 16), 0xB2, dtype=torch.uint8)
+    scales = (
+        torch.tensor([2.0, 4.0]).expand(*packed.shape[:2], 2).to(torch.float8_e4m3fn)
+    )
+    encode = (
+        torch.arange(1, experts * projections + 1).float().reshape(experts, projections)
+    )
+    if projections == 1:
+        encode = encode.flatten()
+
+    actual = npu._decode_experts(packed, scales, encode)
+    row = torch.tensor([2.0, -3.0] * 8 + [4.0, -6.0] * 8)
+    divisor = encode.reshape(experts, projections).repeat_interleave(2, dim=1)
+    torch.testing.assert_close(actual, (row / divisor.unsqueeze(-1)).bfloat16())
+
+
+def test_nvfp4_moe_hands_off_gate_first_to_mxfp8():
+    layer = torch.nn.Module()
+    with patch.object(npu, "is_npu_arch35", return_value=True):
+        scheme = npu.NPUMiniMaxNvfp4MoE()
+    assert not scheme.load_up_proj_weight_first
+    scheme.create_weights(
+        layer,
+        num_experts=1,
+        hidden_size=64,
+        intermediate_size_per_partition=64,
+        params_dtype=torch.bfloat16,
+        weight_loader=Mock(),
+    )
+    for prefix in ("w13", "w2"):
+        getattr(layer, f"{prefix}_weight_packed").fill_(0x22)
+        getattr(layer, f"{prefix}_weight_scale").copy_(
+            torch.ones_like(getattr(layer, f"{prefix}_weight_scale"), dtype=torch.float)
+        )
+        setattr(layer, f"{prefix}_kernel", Mock())
+    layer.w13_weight_global_scale.copy_(torch.tensor([[1.0, 2.0]]))
+    layer.w2_weight_global_scale.fill_(4.0)
+
+    scheme.process_weights_after_loading(layer)
+    assert torch.all(layer.w13_weight[:, :64] == 1.0)
+    assert torch.all(layer.w13_weight[:, 64:] == 0.5)
+    assert torch.all(layer.w2_weight == 0.25)
+    for prefix in ("w13", "w2"):
+        assert not hasattr(layer, f"{prefix}_weight_packed")
+        kernel = getattr(layer, f"{prefix}_kernel")
+        kernel.process_weights_after_loading.assert_called_once_with(layer, prefix)
+
+
+@pytest.mark.parametrize("speculative_algorithm", [None, "DSPARK"])
+def test_nvfp4_npu_defaults(speculative_algorithm):
+    args = SimpleNamespace(
+        quantization=None,
+        _quantization_explicitly_unset=False,
+        page_size=None,
+        speculative_algorithm=speculative_algorithm,
+        pp_size=1,
+        speculative_draft_model_quantization=None,
+        speculative_draft_attention_backend=None,
+        speculative_draft_kv_cache_dtype=None,
+    )
+    config = SimpleNamespace(
+        architectures=["MiniMaxM3SparseForConditionalGeneration"],
+        quantization_config={
+            "quant_method": "mxfp8",
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+        },
+    )
+    platform = SimpleNamespace(is_npu=True, is_hip=False, is_blackwell=False)
+    with (
+        patch.object(minimax_m3, "get_platform", return_value=platform),
+        envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+        envs.SGLANG_SPEC_TP_SYNC.override("rng"),
+    ):
+        overrides = minimax_m3._minimax_m3_overrides(args, config)
+    assert overrides["quantization"] == "minimax_m3_nvfp4"
+    assert overrides["page_size"] == 128
+    assert "moe_runner_backend" not in overrides
+    if speculative_algorithm:
+        assert overrides["speculative_draft_model_quantization"] == "mxfp8"
+        assert overrides["speculative_draft_attention_backend"] == "ascend"
+        assert overrides["speculative_draft_kv_cache_dtype"] == "bf16"
+    else:
+        assert "speculative_draft_model_quantization" not in overrides
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
