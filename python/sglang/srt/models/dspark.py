@@ -11,6 +11,7 @@ from torch import nn
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
+    fused_kv_norm_rope_write,
     supports_fused_kv_write_dtype,
 )
 from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
@@ -184,12 +185,16 @@ def _fused_fp8_layer_scales(radix_attn) -> Optional[_Fp8LayerScales]:
     k = (
         1.0
         if k_scale is None
-        else layer_scale_to_float(k_scale, radix_attn.k_scale_float)
+        else layer_scale_to_float(
+            layer_scale=k_scale, layer_scale_float=radix_attn.k_scale_float
+        )
     )
     v = (
         1.0
         if v_scale is None
-        else layer_scale_to_float(v_scale, radix_attn.v_scale_float)
+        else layer_scale_to_float(
+            layer_scale=v_scale, layer_scale_float=radix_attn.v_scale_float
+        )
     )
     if k is None or v is None:
         return None
@@ -1136,10 +1141,6 @@ class DSparkDraftMixin:
         if bundle is not None and (
             bundle.kv_cache_dtype == torch.bfloat16 or is_prefix_write
         ):
-            from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
-                fused_kv_norm_rope_write,
-            )
-
             if is_prefix_write:
                 locs = cache_loc_2d.reshape(-1)
                 write_commit_lens = commit_lens

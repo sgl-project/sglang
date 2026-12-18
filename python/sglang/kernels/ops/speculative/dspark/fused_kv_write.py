@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.cache_move import tl_saturate_to_fp8_range
+from sglang.kernels.ops.kvcache.cache_move import tl_scale_saturate_to_fp8
 
 _TORCH_TO_TL_DST_DTYPE = {
     torch.bfloat16: tl.bfloat16,
@@ -16,35 +16,16 @@ _TORCH_TO_TL_DST_DTYPE = {
 def supports_fused_kv_write_dtype(
     kv_cache_dtype: torch.dtype, device: torch.device
 ) -> bool:
-    """Whether Triton supports storing ``kv_cache_dtype`` on ``device``."""
+    """Whether the fused write serves a ``kv_cache_dtype`` pool on ``device``."""
     if kv_cache_dtype == torch.bfloat16:
         return True
-    if kv_cache_dtype not in _TORCH_TO_TL_DST_DTYPE or device.type != "cuda":
-        return False
-    if torch.version.hip is not None:
-        return True
-    return kv_cache_dtype == torch.float8_e4m3fn and torch.cuda.get_device_capability(
-        device
-    ) >= (8, 9)
-
-
-@triton.jit
-def _quantize_bf16_to_fp8(
-    val_bf16,
-    scale,
-    FP8_MAX: tl.constexpr,
-    DST_DTYPE: tl.constexpr,
-    SCALE_IS_TENSOR: tl.constexpr,
-):
-    val = val_bf16.to(tl.float32)
-    if SCALE_IS_TENSOR:
-        scale_f32 = scale.to(tl.bfloat16).to(tl.float32)
-        val = tl.div_rn(val, scale_f32)
-    else:
-        val = val * tl.div_rn(1.0, scale)
-    val = val.to(tl.bfloat16)
-    val = tl_saturate_to_fp8_range(val, FP8_MAX, tl.bfloat16)
-    return val.to(DST_DTYPE)
+    # FP8 is ROCm-only until measured on CUDA: there an FP8 bundle would also
+    # disable the side-stream commit-projection overlap in dspark_verify.
+    return (
+        kv_cache_dtype in _TORCH_TO_TL_DST_DTYPE
+        and device.type == "cuda"
+        and torch.version.hip is not None
+    )
 
 
 @triton.jit
@@ -127,11 +108,11 @@ def _fused_kv_norm_rope_write_kernel(
         o1 = (k1 * cos - k2 * sin).to(tl.bfloat16)
         o2 = (k2 * cos + k1 * sin).to(tl.bfloat16)
         if IS_FP8:
-            o1 = _quantize_bf16_to_fp8(
-                o1, k_scale, FP8_MAX, DST_DTYPE, K_SCALE_IS_TENSOR
+            o1 = tl_scale_saturate_to_fp8(
+                o1, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
             )
-            o2 = _quantize_bf16_to_fp8(
-                o2, k_scale, FP8_MAX, DST_DTYPE, K_SCALE_IS_TENSOR
+            o2 = tl_scale_saturate_to_fp8(
+                o2, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
             )
         tl.store(k_buf + loc * ks0 + h * D + off1, o1)
         tl.store(k_buf + loc * ks0 + h * D + off2, o2)
@@ -140,14 +121,16 @@ def _fused_kv_norm_rope_write_kernel(
                 tl.bfloat16
             )
             if IS_FP8:
-                kp = _quantize_bf16_to_fp8(
-                    kp, k_scale, FP8_MAX, DST_DTYPE, K_SCALE_IS_TENSOR
+                kp = tl_scale_saturate_to_fp8(
+                    kp, k_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, K_SCALE_IS_TENSOR
                 )
             tl.store(k_buf + loc * ks0 + h * D + pass_ar, kp)
 
         v = tl.load(row + KV + h * D + d_ar)
         if IS_FP8:
-            v = _quantize_bf16_to_fp8(v, v_scale, FP8_MAX, DST_DTYPE, V_SCALE_IS_TENSOR)
+            v = tl_scale_saturate_to_fp8(
+                v, v_scale, FP8_MAX, tl.bfloat16, DST_DTYPE, V_SCALE_IS_TENSOR
+            )
         tl.store(v_buf + loc * vs0 + h * D + d_ar, v)
 
 
