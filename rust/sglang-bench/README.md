@@ -140,9 +140,11 @@ silently dropped flag would report a benchmark nobody ran.
 - **Datasets**: `image`, `mmmu`, `mooncake`, `agentic-trace`,
   `generated-shared-prefix`, `custom`, `openai`, `longbench-v2`,
   `speed-bench`, and trace-timestamp replay.
-- Multi-turn replay, LoRA request distributions, `--cache-report`,
-  `--plot-throughput`, PD-separated profiling, and the per-stage profiler
-  options.
+- Multi-turn replay, LoRA request distributions, `--cache-report`, and
+  `--plot-throughput`.
+- Custom profiler activities, step and stage selection, `--profile-output-dir`,
+  `--profile-prefix`, and PD-separated profiling. Plain `--profile` starts and
+  stops the HTTP server's profiler with its defaults.
 
 Reach for the Python script for any of those. Both write the same result
 shape, so a mixed set of runs stays comparable.
