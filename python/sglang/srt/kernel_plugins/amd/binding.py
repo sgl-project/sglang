@@ -28,7 +28,6 @@ from sglang.kernels.plugin_kernels.amd.spec import (
     find_spec,
     spec_registered,
 )
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG as NVIDIA_FLAG
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     model_config_of,
@@ -36,6 +35,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG as NVIDIA_FLAG
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import (
