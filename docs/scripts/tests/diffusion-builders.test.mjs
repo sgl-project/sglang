@@ -49,6 +49,38 @@ test("every diffusion model uses one shared builder before model capabilities", 
   assert.ok(!walk(join(docs, "src/snippets/diffusion")).some((path) => path.endsWith("-deployment.jsx")));
 });
 
+test("action quick starts pair checkpoints with matching observations", () => {
+  const pi = get("OpenPI/Pi0.5.mdx");
+  const flux = get("FLUX/FLUX-3-Action.mdx");
+  const praxis = get("Runway/Praxis-1.mdx");
+  for (const [config, weights, model, cameras, state] of [
+    [pi, "base", "lerobot/pi05_base", ["base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"], "[0.0] * 32"],
+    [pi, "libero", "lerobot/pi05_libero_base", ["image", "image2"], "[0.0] * 8"],
+    [flux, "base", "black-forest-labs/flux-3-action-droid", ["wrist", "left", "right"], "[0.0] * 8"],
+    [praxis, "droid", "runwayml/praxis-1-droid-lerobot", ["exterior", "wrist"], "[arm]"],
+    [praxis, "yam", "runwayml/praxis-1-yam-lerobot", ["exterior", "wrist_left", "wrist_right"], "[arm + arm]"],
+  ]) {
+    const result = resolve(config, { weights });
+    assert.ok(result.flags.includes(`--model-path ${model}`));
+    assert.ok(result.flags.includes("--model-type diffusion"));
+    assert.deepEqual(result.builder.errors, []);
+    assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+    assert.ok(resolve(config, { weights, gpus_per_node: 2 }).builder.errors.length);
+    const request = curl(config, { weights });
+    assert.match(request, /\/v1\/actions\/generations/);
+    assert.deepEqual(JSON.parse(request.match(/^cameras = (.+)$/m)[1]), cameras);
+    assert.ok(request.includes(`state = ${state}\n`));
+    const metadata = { weights, request_type: "metadata" };
+    assert.match(curl(config, metadata), /\/v1\/actions\/metadata$/);
+    assert.deepEqual(resolve(config, metadata).flags, result.flags);
+  }
+  for (const weights of ["base", "fp8r", "gd", "gd-fp8r", "sd", "sd-fp8r"]) {
+    const flags = resolve(flux, { weights }).flags.filter((flag) => flag.startsWith("--model-variant"));
+    assert.deepEqual(flags, weights === "base" ? [] : [`--model-variant ${weights}`]);
+    assert.equal(curl(flux, { weights }), curl(flux));
+  }
+});
+
 test("server builder has a footer link to the CLI reference", () => {
   const shared = readFileSync(join(docs, "src/snippets/_deployment.jsx"), "utf8");
   assert.match(shared, /builderScope === "serve" && \(\s*<p className="sgd-builder-docs-tip">/);
@@ -756,8 +788,11 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
   assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
   assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
   assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
-  assert.match(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
+  assert.doesNotMatch(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
   assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border:\s*1px solid var\(--sgdb-line\);/);
   assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);
   assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
