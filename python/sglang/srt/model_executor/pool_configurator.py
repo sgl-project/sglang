@@ -756,6 +756,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_FP8,
                 QUANT_MODE_MXFP4,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
@@ -770,6 +771,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if indexer_quant_mode == QUANT_MODE_MXFP4:
                     # Packed E2M1 plus one E8M0 byte per 32 values.
                     indexer_size_per_token = index_head_dim // 2 + index_head_dim // 32
+                    element_size = 1
+                elif indexer_quant_mode == QUANT_MODE_FP8:
+                    indexer_size_per_token = index_head_dim + torch.float32.itemsize
                     element_size = 1
                 elif indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     if get_dsa_index_kpool(kvc.model_config.hf_config) > 1:

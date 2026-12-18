@@ -258,9 +258,9 @@ class Model(msgspec.Struct):
                 "Quantization recipe for the DSA lightning-indexer KV cache "
                 "(Ascend NPU only). Omit to keep the default indexer behavior. "
                 '"int8" stores INT8 keys with FP16 scales. "mxfp4" uses packed '
-                "FP4 keys with E8M0 scales on Ascend 950."
+                'FP4 keys with E8M0 scales on Ascend 950. "fp8" uses E4M3 keys with FP32 scales.'
             ),
-            choices=["int8", "mxfp4"],
+            choices=["int8", "fp8", "mxfp4"],
         ),
     ] = None
     qsa_indexer_dtype: A[

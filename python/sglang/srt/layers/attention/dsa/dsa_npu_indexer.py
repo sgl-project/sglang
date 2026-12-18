@@ -63,38 +63,36 @@ def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
 
 
 @lru_cache(maxsize=1)
-def load_npu_mxfp4_indexer_ops():
+def load_npu_v2_indexer_ops():
     try:
         from cann_ops_transformer.ops import (
             quant_lightning_indexer,
             quant_lightning_indexer_metadata,
         )
-
-        fp4_dtype = torch_npu.float4_e2m1fn_x2
-    except (ImportError, AttributeError) as exc:
+    except ImportError as exc:
         raise RuntimeError(
-            "MXFP4 indexer requires the Ascend 950 QLI V2 bindings in "
-            "cann_ops_transformer and FP4 dynamic quantization in torch-npu."
+            "The Ascend 950 V2 indexer requires cann_ops_transformer.ops."
         ) from exc
-    return fp4_dtype, quant_lightning_indexer, quant_lightning_indexer_metadata
+    return quant_lightning_indexer, quant_lightning_indexer_metadata
 
 
 def _quantize_npu_mxfp4_indexer(x, hadamard):
-    fp4_dtype, _, _ = load_npu_mxfp4_indexer_ops()
     if x.numel() == 0:
         return (
             x.new_empty((*x.shape[:-1], 64), dtype=torch.uint8),
             x.new_empty((*x.shape[:-1], 4), dtype=torch.uint8),
         )
-    packed, scale = torch_npu.npu_dynamic_mx_quant(x @ hadamard, dst_type=fp4_dtype)
+    packed, scale = torch_npu.npu_dynamic_mx_quant(
+        x @ hadamard, dst_type=torch_npu.float4_e2m1fn_x2
+    )
     return (
         packed.view(torch.uint8).reshape(*x.shape[:-1], 64),
         scale.view(torch.uint8).reshape(*x.shape[:-1], 4),
     )
 
 
-def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
-    _, _, make_metadata = load_npu_mxfp4_indexer_ops()
+def _plan_npu_v2_indexer(query, seq_lens_q, seq_lens_k, topk, quant_mode):
+    _, make_metadata = load_npu_v2_indexer_ops()
     # DSA v1 stores the cumulative ends; V2 consumes a leading zero too.
     ends_q = seq_lens_q.to(device=query.device, dtype=torch.int32)
     cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
@@ -108,7 +106,7 @@ def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
         num_heads_q=query.shape[1],
         num_heads_k=1,
         head_dim=128,
-        quant_mode=5,
+        quant_mode=quant_mode,
         topk=topk,
         mask_mode=3,
         cmp_ratio=1,
@@ -118,32 +116,17 @@ def _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk):
     return cu_q, used_k, metadata
 
 
-def _score_npu_mxfp4_indexer(
-    query,
-    key,
-    weights,
-    key_scale,
-    seq_lens_q,
-    seq_lens_k,
-    block_table,
-    topk,
-    hadamard,
-    *,
-    plan=None,
+def _score_npu_v2_indexer(
+    query, key, weights, query_scale, key_scale, block_table, topk, quant_mode, plan
 ):
-    _, score, _ = load_npu_mxfp4_indexer_ops()
-    query, query_scale = _quantize_npu_mxfp4_indexer(query, hadamard)
-    if plan is None:
-        plan = _plan_npu_mxfp4_indexer(query, seq_lens_q, seq_lens_k, topk)
+    score, _ = load_npu_v2_indexer_ops()
     cu_q, used_k, metadata = plan
     indices, *_ = score(
         query=query,
         key=key,
         weights=weights.reshape(-1, query.shape[1]).float(),
-        query_dequant_scale=query_scale.view(torch.float8_e8m0fnu).reshape(
-            *query.shape[:-1], 2, 2
-        ),
-        key_dequant_scale=key_scale.view(torch.float8_e8m0fnu).view(*key.shape[:-1], 2, 2),
+        query_dequant_scale=query_scale,
+        key_dequant_scale=key_scale,
         cu_seqlens_q=cu_q,
         cu_seqlens_k=None,
         seqused_q=None,
@@ -153,7 +136,7 @@ def _score_npu_mxfp4_indexer(
         output_idx_offset=None,
         metadata=metadata,
         topk=topk,
-        quant_mode=5,
+        quant_mode=quant_mode,
         max_seqlen_q=-1,
         mask_mode=3,
         cmp_ratio=1,
@@ -822,34 +805,53 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
-            if use_mxfp4:
+            quant_mode = getattr(pool, "indexer_v2_quant_mode", None)
+            if quant_mode is not None:
                 metadata = attn_backend.forward_metadata
                 layout = (shard is not None, bs, query.shape[:2], self.index_topk)
-                cached = metadata.mxfp4_indexer_plan
+                cached = metadata.qli_v2_plan
                 # Graph warmup and capture can traverse the same metadata object.
                 # Rebuild on the first layer of each traversal so replay records
                 # the planner and reads the current sequence lengths.
                 if cached is None or layer_id <= cached[0] or layout != cached[1]:
-                    plan = _plan_npu_mxfp4_indexer(
+                    plan = _plan_npu_v2_indexer(
                         query,
                         actual_seq_lengths_q,
                         actual_seq_lengths_kv,
                         self.index_topk,
+                        quant_mode,
                     )
                 else:
                     plan = cached[2]
-                metadata.mxfp4_indexer_plan = (layer_id, layout, plan)
-                topk_indices = _score_npu_mxfp4_indexer(
+                metadata.qli_v2_plan = (layer_id, layout, plan)
+                key_scale = pool.get_index_k_scale_buffer(layer_id)
+                if use_mxfp4:
+                    query, query_scale = _quantize_npu_mxfp4_indexer(
+                        query, pool.indexer_hadamard_128
+                    )
+                    query_scale = query_scale.view(torch.float8_e8m0fnu).reshape(
+                        *query.shape[:-1], 2, 2
+                    )
+                    key_scale = key_scale.view(torch.float8_e8m0fnu).view(
+                        *past_key_states.shape[:-1], 2, 2
+                    )
+                else:
+                    query, query_scale = _quantize_npu_indexer_activation(
+                        query,
+                        pool.indexer_hadamard_128,
+                        pool.index_k_store_dtype,
+                        pool.index_k_scale_dtype,
+                    )
+                topk_indices = _score_npu_v2_indexer(
                     query,
                     past_key_states,
                     weights,
-                    pool.get_index_k_scale_buffer(layer_id),
-                    actual_seq_lengths_q,
-                    actual_seq_lengths_kv,
+                    query_scale,
+                    key_scale,
                     block_table,
                     self.index_topk,
-                    pool.indexer_hadamard_128,
-                    plan=plan,
+                    quant_mode,
+                    plan,
                 )
             elif use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(

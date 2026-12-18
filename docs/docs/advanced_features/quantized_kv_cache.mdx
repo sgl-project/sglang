@@ -49,6 +49,8 @@ The indexer stores each 128-element key as 64 bytes of packed E2M1 plus
 four E8M0 scale bytes. It quantizes queries to the same format and uses the
 CANN QuantLightningIndexerV2 operator to select Top-K positions directly from the paged
 index cache. The main attention KV cache retains its configured dtype.
+With `--kv-cache-dtype bf16 --indexer-kv-cache-dtype fp8`, the same V2 operator
+uses E4M3 index keys with one FP32 scale per 128-element key (132 bytes).
 
 This path requires Ascend 950 FP4 dynamic quantization in `torch-npu` and the
 V2 quantized lightning indexer and metadata operators in `cann_ops_transformer.ops`. It requires

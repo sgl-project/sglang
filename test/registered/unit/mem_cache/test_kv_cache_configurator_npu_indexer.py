@@ -137,6 +137,7 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
         cases = [
             (None, torch.bfloat16, 1, 256),
             ("mxfp4", torch.bfloat16, 1, 68),
+            ("fp8", torch.bfloat16, 1, 132),
             (None, torch.bfloat16, 4, 64),
             ("int8", torch.bfloat16, 1, 130),
             (None, torch.float8_e4m3fn, 1, 132),

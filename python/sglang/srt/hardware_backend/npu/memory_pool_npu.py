@@ -13,6 +13,7 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
 from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_FP8,
     QUANT_MODE_MXFP4,
     QUANT_MODE_TOKEN_INT8,
 )
@@ -772,16 +773,25 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if index_kpool > 1 and indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
             raise ValueError("INT8 indexer KV cache is not supported with NPU KPool.")
         self.indexer_kv_store_mxfp4 = indexer_quant_mode == QUANT_MODE_MXFP4
-        if self.indexer_kv_store_mxfp4:
+        self.indexer_v2_quant_mode = (
+            indexer_quant_mode
+            if indexer_quant_mode in (QUANT_MODE_FP8, QUANT_MODE_MXFP4)
+            else None
+        )
+        if self.indexer_v2_quant_mode is not None:
             if index_head_dim != 128 or index_kpool != 1:
-                raise ValueError(
-                    "MXFP4 indexer cache requires head dim 128 and no KPool."
-                )
+                raise ValueError("V2 indexer cache requires head dim 128 and no KPool.")
             from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
-                load_npu_mxfp4_indexer_ops,
+                load_npu_v2_indexer_ops,
             )
 
-            load_npu_mxfp4_indexer_ops()
+            load_npu_v2_indexer_ops()
+            if self.indexer_kv_store_mxfp4 and not hasattr(
+                torch_npu, "float4_e2m1fn_x2"
+            ):
+                raise RuntimeError(
+                    "MXFP4 indexer requires torch-npu with FP4 dynamic quantization."
+                )
         self.index_k_storage_dim = (
             index_head_dim // 2 if self.indexer_kv_store_mxfp4 else index_head_dim
         )
@@ -888,13 +898,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             and not (kv_capability is not None and kv_capability.indexer_quant)
         )
         self.indexer_quant = (
-            self.indexer_kv_store_mxfp4
+            self.indexer_v2_quant_mode is not None
             or self.indexer_kv_store_int8
             or (kv_capability is not None and kv_capability.indexer_quant)
         )
         if self.indexer_kv_store_mxfp4:
             self.index_k_store_dtype = torch.uint8
             self.index_k_scale_dtype = torch.uint8
+        elif indexer_quant_mode == QUANT_MODE_FP8:
+            self.index_k_store_dtype = torch.float8_e4m3fn
+            self.index_k_scale_dtype = torch.float32
         elif self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16

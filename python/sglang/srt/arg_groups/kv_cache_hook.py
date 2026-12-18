@@ -439,24 +439,26 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
             "(npu_quant_lightning_indexer is a CANN op)."
         )
 
-    if cfg.indexer_kv_cache_dtype == "mxfp4":
+    if cfg.indexer_kv_cache_dtype in ("fp8", "mxfp4"):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         if not is_npu_arch35():
-            raise ValueError("--indexer-kv-cache-dtype=mxfp4 requires Ascend 950.")
+            raise ValueError(
+                f"--indexer-kv-cache-dtype={cfg.indexer_kv_cache_dtype} requires Ascend 950."
+            )
         if cfg.disaggregation_mode != "null":
             raise ValueError(
-                "MXFP4 indexer cache currently requires colocated serving."
+                f"{cfg.indexer_kv_cache_dtype.upper()} indexer cache currently requires colocated serving."
             )
         if cfg.speculative_algorithm is not None:
             raise ValueError(
-                "MXFP4 indexer cache currently requires speculative decoding off."
+                f"{cfg.indexer_kv_cache_dtype.upper()} indexer cache currently requires speculative decoding off."
             )
         if not (
             cfg.disable_prefill_cuda_graph or cfg.cuda_graph_backend_prefill == "disabled"
         ):
             raise ValueError(
-                "MXFP4 indexer cache requires eager prefill. "
+                f"{cfg.indexer_kv_cache_dtype.upper()} indexer cache requires eager prefill. "
                 "Set --cuda-graph-backend-prefill disabled."
             )
 
