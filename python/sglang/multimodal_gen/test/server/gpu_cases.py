@@ -210,18 +210,6 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             modality="image",
             extras=[
                 "--warmup-num-frames 1",
-                # Match the text shape without caching the measured prompt.
-                shlex.join(
-                    [
-                        "--warmup-sampling-params",
-                        json.dumps(
-                            {
-                                "prompt": "A blue cube on a white table, product photo.",
-                                "use_resolution_template": False,
-                            }
-                        ),
-                    ]
-                ),
                 "--component-residency transformer=resident",
             ],
         ),
@@ -568,9 +556,7 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
         DiffusionServerArgs(
             model_path="Lightricks/LTX-2.3",
             extras=[
-                "--pipeline-class-name LTX2TwoStageHQPipeline --ltx2-two-stage-device-mode original",
-                "--warmup-resolutions 1920x1088",
-                "--warmup-num-frames 17",
+                "--pipeline-class-name LTX2TwoStageHQPipeline --ltx2-two-stage-device-mode original"
             ],
             env_vars={
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
