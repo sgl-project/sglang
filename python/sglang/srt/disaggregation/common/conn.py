@@ -220,6 +220,8 @@ class PrefillServerInfo:
     required_prefill_response_num: Optional[int] = None
     header_ver: Optional[int] = None
     transport_ver: Optional[int] = None
+    # the server's PREFILL_GENERATION_HEADER when this was fetched (None: states none)
+    generation: Optional[int] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
@@ -271,16 +273,15 @@ class SendRecord:
         self.held: Optional[list] = None
 
 
-# Header of a bootstrap server's health reply: how often its prefill ranks have
-# left it (``CommonKVBootstrapServer._handle_route_delete``).
-PREFILL_RANKS_LEFT_HEADER = "X-SGLang-Prefill-Ranks-Left"
+# Header of a bootstrap server's replies: the generation of its prefill ranks, which
+# changes when they leave (a role switch). A rank's ``DELETE /route`` names its own.
+PREFILL_GENERATION_HEADER = "X-SGLang-Prefill-Generation"
 
 
-def _prefill_left_count(headers) -> Optional[int]:
-    """The count in a health reply's PREFILL_RANKS_LEFT_HEADER. None for a
-    reply without it (a server without the count, the Rust server's)."""
+def _prefill_generation_of(headers) -> Optional[int]:
+    """The generation in PREFILL_GENERATION_HEADER; None without it (the Rust server)."""
     try:
-        return int(headers[PREFILL_RANKS_LEFT_HEADER])
+        return int(headers[PREFILL_GENERATION_HEADER])
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -513,6 +514,8 @@ class CommonKVManager(BaseKVManager):
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
+            # the generation this rank registered under (None: none, or none stated)
+            self._registered_generation: Optional[int] = None
             self.register_to_bootstrap()
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
@@ -534,8 +537,6 @@ class CommonKVManager(BaseKVManager):
             self.required_prefill_response_num_table: Dict[int, int] = {}
             self.prefill_info_table: Dict[str, PrefillServerInfo] = {}
             self.heartbeat_failures: Dict[str, int] = {}
-            # bootstrap address -> PREFILL_RANKS_LEFT_HEADER of its last health reply
-            self._bootstrap_left: Dict[str, int] = {}
             self.session_pool: Dict = defaultdict(requests.Session)
             self.session_pool_lock = threading.Lock()
             self.addr_to_rooms_tracker: Dict[str, Set[int]] = defaultdict(set)
@@ -2205,6 +2206,7 @@ class CommonKVManager(BaseKVManager):
                 )
 
         self._resolve_rank_mapping(info)
+        info.generation = _prefill_generation_of(response.headers)
         self.prefill_info_table[bootstrap_addr] = info
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
@@ -2417,34 +2419,42 @@ class CommonKVManager(BaseKVManager):
 
         self._register_topology_row(url, payload)
 
-    def _prefill_ranks_left(self, bootstrap_addr: str, response) -> bool:
-        """Whether a bootstrap server's health reply says its prefill ranks left
-        since the last one (it counts how often, in PREFILL_RANKS_LEFT_HEADER).
-        A reply without the count says nothing."""
-        left = _prefill_left_count(getattr(response, "headers", None))
-        if left is None:
-            return False
-        counts = self._bootstrap_left
-        seen, counts[bootstrap_addr] = counts.get(bootstrap_addr), left
-        if seen is None or seen == left:
-            return False
-        del counts[bootstrap_addr]
-        return True
+    def _note_prefill_generation(self, bootstrap_addr: str, headers) -> None:
+        """A reply of another generation than the server's endpoints were cached under:
+        its prefill ranks left since. Drop them; their rooms bind again at the next poll."""
+        generation = _prefill_generation_of(headers)
+        info = self.prefill_info_table.get(bootstrap_addr)
+        if generation is None or info is None or generation == info.generation:
+            return
+        with self.connection_lock:
+            stale_endpoints = self._pop_cached_endpoints(bootstrap_addr)
+            info.generation = generation
+        for endpoint in stale_endpoints:
+            CommonKVReceiver.disconnect_endpoint(endpoint)
+        logger.info(
+            f"Prefill ranks of {bootstrap_addr} left (generation {generation}): "
+            f"dropped {len(stale_endpoints)} cached endpoints"
+        )
 
     def deregister_from_bootstrap(self) -> None:
-        """Tell this engine's bootstrap server that its prefill ranks are leaving (a role switch out of prefill)."""
+        """Tell this engine's bootstrap server that the prefill ranks of this rank's
+        generation are leaving (a role switch). Raises unless the server confirms it."""
+        if self._registered_generation is None:
+            return
         host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(
             self.bootstrap_host, self.bootstrap_host
         )
         if self.dist_init_addr:
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
-        try:
-            requests.delete(
-                f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route", timeout=5
-            )
-        except Exception as e:
-            logger.warning(
-                f"Prefill could not deregister from its bootstrap server: {e}"
+        response = requests.delete(
+            f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route",
+            headers={PREFILL_GENERATION_HEADER: str(self._registered_generation)},
+            timeout=5,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                "Prefill could not deregister from its bootstrap server: "
+                f"status {response.status_code}: {response.text}"
             )
 
     def _register_topology_row(self, url: str, payload: Dict) -> None:
@@ -2453,6 +2463,9 @@ class CommonKVManager(BaseKVManager):
             try:
                 response = requests.put(url, json=payload, timeout=5)
                 if response.status_code == 200:
+                    self._registered_generation = _prefill_generation_of(
+                        response.headers
+                    )
                     logger.debug("Prefill successfully registered to bootstrap server.")
                     return
                 logger.warning(
@@ -2862,10 +2875,9 @@ class CommonKVManager(BaseKVManager):
                         if response.status_code == 200:
                             self.heartbeat_failures[bootstrap_addr] = 0
                             self._on_heartbeat_success(bootstrap_addr)
-                            # the server's prefill ranks left since the last beat (the engine changed role):
-                            # what was fetched from it names endpoints that are gone
-                            if self._prefill_ranks_left(bootstrap_addr, response):
-                                self._handle_node_failure(bootstrap_addr)
+                            self._note_prefill_generation(
+                                bootstrap_addr, response.headers
+                            )
                         else:
                             logger.info(
                                 f"Attempting to reconnect to {bootstrap_addr}..."
@@ -2921,25 +2933,25 @@ class CommonKVManager(BaseKVManager):
         """Hook called on successful heartbeat. Override for backend-specific cleanup."""
         pass
 
+    def _pop_cached_endpoints(self, bootstrap_addr: str) -> Set[str]:
+        """Under connection_lock: drop a server's cached infos, return their endpoints."""
+        keys_to_remove = [
+            k for k in self.connection_pool if k.startswith(f"{bootstrap_addr}_")
+        ]
+        stale_endpoints = set()
+        for k in keys_to_remove:
+            for info in self.connection_pool.pop(k):
+                ip = info.get("rank_ip")
+                port = info.get("rank_port")
+                if ip and port:
+                    na = NetworkAddress(ip, int(port))
+                    stale_endpoints.add(na.to_tcp())
+        return stale_endpoints
+
     def _handle_node_failure(self, failed_bootstrap_addr: str):
         """Handle failure of a prefill node."""
         with self.connection_lock:
-            keys_to_remove = [
-                k
-                for k in self.connection_pool
-                if k.startswith(f"{failed_bootstrap_addr}_")
-            ]
-            # Collect TCP endpoints from cached bootstrap_infos before deletion
-            stale_endpoints = set()
-            for k in keys_to_remove:
-                for info in self.connection_pool[k]:
-                    ip = info.get("rank_ip")
-                    port = info.get("rank_port")
-                    if ip and port:
-                        na = NetworkAddress(ip, int(port))
-                        stale_endpoints.add(na.to_tcp())
-            for k in keys_to_remove:
-                del self.connection_pool[k]
+            stale_endpoints = self._pop_cached_endpoints(failed_bootstrap_addr)
             self.prefill_info_table.pop(failed_bootstrap_addr, None)
             # A prefill that a later request reaches again starts with no
             # misses; a kept count would drop it at its first missed heartbeat.
@@ -3427,6 +3439,9 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    # the generation init() bound the room under; send_metadata's arguments, for _rebind
+    _prefill_generation: Optional[int] = None
+    _sent_metadata: Optional[tuple] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3529,9 +3544,13 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         self.prefill_dp_rank = prefill_dp_rank
+        self._prefill_generation = info.generation
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
+        if self._prefill_generation != info.generation:
+            # the ranks left during the setup: cache none of it, the next poll binds again
+            self.invalidate_cached_bootstrap_infos()
         if policy == "early":
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
@@ -3567,6 +3586,13 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.conclude_state = KVPoll.Failed
             return self.conclude_state
         status = self.kv_mgr.check_status(self.bootstrap_room)
+        if (
+            status == KVPoll.WaitingForInput
+            and self._prefill_generation is not None
+            and self._prefill_generation != self.prefill_info.generation
+        ):
+            self._rebind()
+            status = self.kv_mgr.check_status(self.bootstrap_room)
         if status == KVPoll.Success and self._dropped_aux_row():
             status = KVPoll.Failed
         if status in (KVPoll.Success, KVPoll.Failed):
@@ -3588,6 +3614,13 @@ class CommonKVReceiver(BaseKVReceiver):
             if timeout is not None:
                 return timeout
         return status
+
+    def _rebind(self) -> None:
+        """Bind the room to the prefill ranks registered now and send them its metadata
+        again (an engine leaves the prefill role only when idle: the new ranks wait)."""
+        self.init(self.prefill_dp_rank)
+        if self._sent_metadata is not None and self.conclude_state != KVPoll.Failed:
+            self.send_metadata(*self._sent_metadata)
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3678,6 +3711,9 @@ class CommonKVReceiver(BaseKVReceiver):
             url = f"http://{self.bootstrap_addr}/route?prefill_dp_rank={prefill_dp_rank}&prefill_cp_rank={prefill_cp_rank}&target_tp_rank={target_tp_rank}&target_pp_rank={target_pp_rank}"
             response = _get_bootstrap_session(self.bootstrap_addr).get(url, timeout=5)
             if response.status_code == 200:
+                self.kv_mgr._note_prefill_generation(
+                    self.bootstrap_addr, response.headers
+                )
                 bootstrap_info = response.json()
                 if (
                     bootstrap_info.get("watermark_policy")
@@ -3853,6 +3889,14 @@ class CommonKVReceiver(BaseKVReceiver):
         if destination != KVTransferDestination.DEVICE:
             raise NotImplementedError("Host KV destinations are not supported")
 
+        self._sent_metadata = (
+            kv_indices,
+            aux_index,
+            state_indices,
+            decode_prefix_len,
+            destination,
+            device_kv_indices,
+        )
         self.chunk_staging_infos = []
         if (
             self.kv_mgr.enable_staging
@@ -4053,7 +4097,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ] = {}
         self.room_to_dp_rank: Dict[int, Dict[str, Union[int, float]]] = {}
         self._registered_count = 0
-        self._left = 0  # how often the prefill ranks left this server (a role switch out of prefill)
+        # how often the prefill ranks registered here left; every 200 reply carries it
+        self._generation = 0
         self.entry_cleanup_interval = (
             envs.SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL.get()
         )
@@ -4087,12 +4132,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.app.router.add_post("/query_dp_ranks", self._handle_query_dp_ranks)
         self.app.router.add_get("/health", self._handle_health_check)
 
+    def _generation_header(self) -> Dict[str, str]:
+        return {PREFILL_GENERATION_HEADER: str(self._generation)}
+
     async def _handle_health_check(self, request):
-        # The header counts how often the prefill ranks left (_handle_route_delete): a decode
-        # engine's heartbeat that sees it change drops what it had fetched from this server.
-        return web.Response(
-            text="OK", status=200, headers={PREFILL_RANKS_LEFT_HEADER: str(self._left)}
-        )
+        return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route_delete(self, request: web.Request):
         """The engine stops being a prefill engine (a role switch; this server stays up). Its ranks' KV managers
@@ -4100,12 +4144,18 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         managers have other endpoints and none of the decode engines' registrations. Without this a decode engine
         that had fetched the rows keeps sending to the old endpoints and its requests hang (seen with two engines
         a role: a prefill engine that became a decode engine and came back)."""
+        generation = _prefill_generation_of(request.headers)
+        if generation is None:
+            return web.Response(
+                text=f"Missing or invalid {PREFILL_GENERATION_HEADER}", status=400
+            )
         async with self.lock:
-            if self._registered_count:
+            # the caller's generation only: a late DELETE must not clear the next one
+            if generation == self._generation and self._registered_count:
                 self.prefill_port_table.clear()
                 self._registered_count = 0  # a fetch waits again until every rank of the next prefill stint is here
-                self._left += 1
-        return web.Response(text="OK", status=200)
+                self._generation += 1
+        return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route(self, request: web.Request):
         method = request.method
@@ -4288,7 +4338,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             f" ({self._registered_count}/{expected} registered)"
         )
 
-        return web.Response(text="OK", status=200)
+        return web.Response(text="OK", status=200, headers=self._generation_header())
 
     async def _handle_route_get(self, request: web.Request):
         prefill_dp_rank = request.query.get("prefill_dp_rank")
@@ -4356,9 +4406,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("header_vers")
             if info.transport_vers is None:
                 payload.pop("transport_vers")
-            # Decode fills in the negotiated pair; prefill never sends one.
+            # Decode fills in the negotiated pair, the generation; prefill sends neither.
             payload.pop("header_ver")
             payload.pop("transport_ver")
+            payload.pop("generation")
             if info.watermark_policy is None:
                 payload.pop("watermark_policy")
             # No state entries are stated as none, as a server that predates
@@ -4369,7 +4420,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("state_wires")
             if info.aux_item_lens is None:
                 payload.pop("aux_item_lens")
-            return web.json_response(payload, status=200)
+            return web.json_response(
+                payload, status=200, headers=self._generation_header()
+            )
 
         if not self._is_ready():
             return web.Response(
@@ -4384,6 +4437,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 bootstrap_info = self.prefill_port_table[int(prefill_dp_rank)][
                     int(prefill_cp_rank)
                 ][int(target_tp_rank)][int(target_pp_rank)]
+                headers = self._generation_header()
         except KeyError:
             return web.Response(
                 text=f"Bootstrap info not found for dp_rank={prefill_dp_rank} cp_rank={prefill_cp_rank} "
@@ -4394,7 +4448,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         payload = dataclasses.asdict(bootstrap_info)
         if self.watermark_policy is not None:
             payload["watermark_policy"] = self.watermark_policy
-        return web.json_response(payload, status=200)
+        return web.json_response(payload, status=200, headers=headers)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()

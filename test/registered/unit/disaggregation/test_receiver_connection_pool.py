@@ -146,6 +146,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         receiver.bootstrap_addr = "prefill:8998"
         receiver.prefill_info = prefill_info
         receiver.kv_mgr.prefill_info_table = prefill_info_table
+        receiver.kv_mgr._note_prefill_generation = Mock()
         receiver.invalidate_cached_bootstrap_infos()
         self.assertIs(prefill_info_table["prefill:8998"], prefill_info)
 
@@ -160,7 +161,9 @@ class TestReceiverConnectionPool(CustomTestCase):
             payload = {"rank_ip": "10.0.0.2", "rank_port": 2002}
             if remote_policy is not None:
                 payload["watermark_policy"] = remote_policy
-            resp = SimpleNamespace(status_code=200, json=lambda p=payload: dict(p))
+            resp = SimpleNamespace(
+                status_code=200, headers={}, json=lambda p=payload: dict(p)
+            )
             session = SimpleNamespace(get=lambda *args, **kwargs: resp)
             with patch(
                 "sglang.srt.disaggregation.common.conn._get_bootstrap_session",
