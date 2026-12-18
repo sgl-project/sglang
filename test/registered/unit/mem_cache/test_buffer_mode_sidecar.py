@@ -473,6 +473,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         }
         controller.mem_pool_host.size = 32
         controller.mem_pool_host.anchor_entry.host_pool = SimpleNamespace()
+        controller.mem_pool_host.write_staging_reserve.return_value = None
         controller.prefetch_tokens_occupied = 0
         ack_ids = []
 
