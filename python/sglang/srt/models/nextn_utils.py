@@ -9,7 +9,8 @@ def get_nextn_layer_prefix(config) -> str:
     return f"model.layers.{nextn_layer_id(config)}"
 
 
-class NextNWeightPrefixMixin:
-    @property
-    def required_weight_prefix(self) -> str:
-        return get_nextn_layer_prefix(self.config) + "."
+def get_nextn_weight_prefix(model) -> str | None:
+    # Subclasses must opt in because they may accept other checkpoint prefixes.
+    if "required_weight_prefix" not in vars(type(model)):
+        return None
+    return get_nextn_layer_prefix(model.config) + "."

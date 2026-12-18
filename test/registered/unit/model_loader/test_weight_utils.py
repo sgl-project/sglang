@@ -1,5 +1,6 @@
 """Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
+import inspect
 import io
 import json
 import os
@@ -130,6 +131,14 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
                     )
                     self.assertEqual(model.required_weight_prefix, prefix)
 
+            derived_cls = type("UnadaptedNextN", (cls,), {})
+            derived = derived_cls.__new__(derived_cls)
+            derived.config = SimpleNamespace(
+                num_hidden_layers=61, num_nextn_predict_layers=1
+            )
+            with self.subTest(parent=cls.__name__):
+                self.assertIsNone(derived.required_weight_prefix)
+
     def test_other_nextn_models_do_not_opt_in_to_one_prefix(self):
         from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
         from sglang.srt.models.glm5_next_nextn import (
@@ -143,8 +152,12 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
             GlmOcrForConditionalGenerationNextN,
         ):
             with self.subTest(model=cls.__name__):
-                model = cls.__new__(cls)
-                self.assertIsNone(getattr(model, "required_weight_prefix", None))
+                self.assertIsNone(
+                    inspect.getattr_static(cls, "required_weight_prefix", None)
+                )
+        self.assertIsNone(
+            Glm5NextForConditionalGenerationNextN.__dict__["required_weight_prefix"]
+        )
 
     def test_dspark_checkpoint_prefix_includes_all_stages(self):
         from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark

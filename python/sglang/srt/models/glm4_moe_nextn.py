@@ -36,7 +36,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.glm4_moe import Glm4MoeDecoderLayer, Glm4MoeForCausalLM
-from sglang.srt.models.nextn_utils import NextNWeightPrefixMixin
+from sglang.srt.models.nextn_utils import get_nextn_weight_prefix
 from sglang.srt.models.utils import npu_draft_quant_config
 from sglang.srt.runtime_context import get_parallel
 
@@ -119,7 +119,9 @@ class Glm4MoeModelNextN(nn.Module):
         return hidden_states
 
 
-class Glm4MoeForCausalLMNextN(NextNWeightPrefixMixin, Glm4MoeForCausalLM):
+class Glm4MoeForCausalLMNextN(Glm4MoeForCausalLM):
+    required_weight_prefix = property(get_nextn_weight_prefix)
+
     own_quant_config = staticmethod(npu_draft_quant_config)
 
     def __init__(

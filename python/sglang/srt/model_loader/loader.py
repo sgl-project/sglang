@@ -161,6 +161,8 @@ _is_npu = is_npu()
 
 logger = logging.getLogger(__name__)
 
+_CONSOLIDATED_SAFETENSORS_INDEX = "consolidated.safetensors.index.json"
+
 
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
@@ -626,7 +628,7 @@ class DefaultModelLoader(BaseModelLoader):
             use_safetensors = True
             allow_patterns = ["consolidated*.safetensors"]
             if index_file is not None:
-                index_file = "consolidated.safetensors.index.json"
+                index_file = _CONSOLIDATED_SAFETENSORS_INDEX
         elif load_format == LoadFormat.PT:
             allow_patterns = ["*.pt"]
         elif load_format == LoadFormat.NPCACHE:
@@ -728,9 +730,10 @@ class DefaultModelLoader(BaseModelLoader):
         if source.prefix or self.load_config.draft_model_idx is not None:
             return files
         if (
-            self.load_config.load_format == LoadFormat.AUTO
-            and source.required_weight_prefix is not None
+            source.required_weight_prefix is not None
             and source.safetensors_index_file is not None
+            and source.safetensors_index_file != _CONSOLIDATED_SAFETENSORS_INDEX
+            and self.load_config.load_format != LoadFormat.MISTRAL
         ):
             files = select_indexed_safetensors_shards(
                 files,

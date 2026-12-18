@@ -51,7 +51,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods import (
 )
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
-from sglang.srt.models.nextn_utils import NextNWeightPrefixMixin
+from sglang.srt.models.nextn_utils import get_nextn_weight_prefix
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import BumpAllocator, is_cuda, is_npu
@@ -287,7 +287,9 @@ class DeepseekModelNextN(nn.Module):
         return hidden_states
 
 
-class DeepseekV3ForCausalLMNextN(NextNWeightPrefixMixin, DeepseekV3ForCausalLM):
+class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
+    required_weight_prefix = property(get_nextn_weight_prefix)
+
     # The draft checkpoint reports the NextN architecture name.
     fused_shared_experts_architecture = "DeepseekV3ForCausalLMNextN"
 
