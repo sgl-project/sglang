@@ -336,6 +336,11 @@ def _shard_indices(
     )
 
 
+class _AllPlatformDraft(DSparkDraftModel):
+    # Stands in for DSparkMiniMaxDraftModel, which shards on every platform.
+    supports_vocab_parallel_draft_logits = True
+
+
 class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
     def _make_stub_draft(
         self,
@@ -402,6 +407,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         hip=True,
         shard_flag=True,
         spec=_DENSE_LM_HEAD_SPEC,
+        embed_dtype=torch.float32,
     ):
         """Attach on a stub TP group; returns the dtypes the vocab gathers were built with."""
         gather_dtypes = []
@@ -429,7 +435,9 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(shard_flag),
         ):
             draft.attach_shared_modules(
-                embed_tokens=torch.nn.Embedding(lm_head.org_vocab_size, 4),
+                embed_tokens=torch.nn.Embedding(
+                    lm_head.org_vocab_size, 4, dtype=embed_dtype
+                ),
                 lm_head=lm_head,
             )
         return gather_dtypes
@@ -496,18 +504,28 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
 
     def test_tp_shard_gather_dtype_matches_real_step_logits(self):
         """The W2 gather carries base_logits + bias, so its dtype must be the
-        promotion of the real projection and bias dtypes, with the backbone's
-        hidden dtype (fp32) differing from the Markov weights' (bf16)."""
+        promotion of the real projection and bias dtypes. The backbone hidden
+        dtype is the embedding's, set by the test independently of the draft."""
+        fp8_spec = SimpleNamespace(speculative_dspark_lm_head_dtype="fp8")
+        # name: (spec, lm_head weight dtype, hidden dtype, expected gather dtype)
         cases = {
-            # fp8 lm_head matmul: logits come out in the hidden dtype.
-            "fp8": (
-                SimpleNamespace(speculative_dspark_lm_head_dtype="fp8"),
+            # The fp8 lm_head matmul returns the hidden dtype.
+            "fp8_fp32_hidden": (fp8_spec, torch.bfloat16, torch.float32, torch.float32),
+            "fp8_bf16_hidden": (
+                fp8_spec,
+                torch.bfloat16,
+                torch.bfloat16,
                 torch.bfloat16,
             ),
-            # Dense matmul: logits come out in the weight dtype.
-            "dense": (_DENSE_LM_HEAD_SPEC, torch.float16),
+            # The dense matmul returns the weight dtype, whatever the hidden dtype.
+            "dense_fp32_hidden": (
+                _DENSE_LM_HEAD_SPEC,
+                torch.bfloat16,
+                torch.float32,
+                torch.bfloat16,
+            ),
         }
-        for name, (spec, weight_dtype) in cases.items():
+        for name, (spec, weight_dtype, hidden_dtype, expected) in cases.items():
             with self.subTest(name):
                 draft = self._make_stub_draft(
                     vocab_size=16, hidden_size=16, markov_dtype=torch.bfloat16
@@ -520,21 +538,23 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
                     weight_dtype=weight_dtype,
                     hidden_size=16,
                 )
-                gather_dtypes = self._attach(draft, lm_head, spec=spec)
+                gather_dtypes = self._attach(
+                    draft, lm_head, spec=spec, embed_dtype=hidden_dtype
+                )
 
                 # CPU _scaled_mm takes per-tensor scales only, so project one vocab row.
                 one_row_head = SimpleNamespace(
                     quant_method=None, weight=lm_head.weight[:1]
                 )
-                hidden = torch.ones((1, 16), dtype=draft.hidden_states_dtype)
+                hidden = torch.ones((1, 16), dtype=hidden_dtype)
                 with patch("sglang.srt.models.dspark.get_spec", return_value=spec):
                     logits = project_through_lm_head(hidden, one_row_head)
                 bias, _ = draft.markov_head.step_bias(
                     torch.tensor([1]), hidden_states=None, state=None
                 )
-                self.assertEqual(
-                    gather_dtypes, [torch.promote_types(logits.dtype, bias.dtype)]
-                )
+                real_dtype = torch.promote_types(logits.dtype, bias.dtype)
+                self.assertEqual(real_dtype, expected)
+                self.assertEqual(gather_dtypes, [expected])
 
     def test_reattach_drops_previous_layout(self):
         draft = self._make_stub_draft(vocab_size=12)
@@ -552,6 +572,42 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
             ),
         )
         self.assertIsNone(draft._base_logits_gatherer)
+
+    def test_reattach_unsharded_restores_full_vocab_bias(self):
+        draft = self._make_stub_draft(vocab_size=16)
+        self._attach(
+            draft,
+            self._make_stub_lm_head(
+                rank=1, tp_size=2, org_vocab_size=16, org_per_rank=8
+            ),
+        )
+        self.assertIsNotNone(draft.markov_head.vocab_shard)
+        self._attach(
+            draft,
+            self._make_stub_lm_head(
+                rank=1, tp_size=2, org_vocab_size=16, org_per_rank=8
+            ),
+            shard_flag=False,
+        )
+        self.assertIsNone(draft.markov_head.vocab_shard)
+        bias, _ = draft.markov_head.step_bias(
+            torch.tensor([1]), hidden_states=None, state=None
+        )
+        self.assertEqual(bias.shape, (1, 16))
+
+    def test_off_hip_all_platform_draft_keeps_unconditional_shard(self):
+        """Off ROCm a draft that shards everywhere (DSparkMiniMaxDraftModel) keeps
+        sharding layouts the ROCm path rejects, and a vocab mismatch fails startup."""
+        unaligned = self._make_stub_lm_head(
+            rank=1, tp_size=2, org_vocab_size=12, org_per_rank=6
+        )
+        draft = self._make_stub_draft(vocab_size=12, draft_cls=_AllPlatformDraft)
+        self._attach(draft, unaligned, hip=False)
+        self.assertEqual(draft.markov_head.vocab_shard.width, 6)
+
+        narrow = self._make_stub_draft(vocab_size=8, draft_cls=_AllPlatformDraft)
+        with self.assertRaisesRegex(ValueError, "org_vocab_size == markov vocab_size"):
+            self._attach(narrow, unaligned, hip=False)
 
     def test_empty_padded_tail_shard_keeps_aligned_start(self):
         # vocab=51 padded to 64 at TP=8: rank 7 owns rows [51, 51), clamped start 51.

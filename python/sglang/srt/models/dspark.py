@@ -183,8 +183,9 @@ def _lm_head_route(
 def lm_head_logits_dtype(
     lm_head: nn.Module, *, hidden_dtype: torch.dtype, hidden_device: torch.device
 ) -> Optional[torch.dtype]:
-    """The dtype project_through_lm_head returns for non-empty hidden rows;
-    None for a quant method's apply, whose output dtype is not established."""
+    """The dtype project_through_lm_head returns for non-empty hidden rows (zero
+    rows always take the dense matmul); None for a quant method's apply, whose
+    output dtype is not established."""
     route = _lm_head_route(lm_head, hidden_device=hidden_device, has_rows=True)
     if route is _LmHeadRoute.QUANT:
         return None
@@ -641,9 +642,6 @@ class DSparkDraftMixin:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
         self._base_logits_gatherer: Optional[MultimemAllGatherer] = None
-        # The loader builds the draft under the model dtype, which the backbone's
-        # residual stream, and so the hidden fed to lm_head, runs in.
-        self.hidden_states_dtype = torch.get_default_dtype()
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         if not dspark_config.require_markov():
@@ -727,10 +725,17 @@ class DSparkDraftMixin:
             or int(getattr(lm_head, "tp_size", 1)) <= 1
         ):
             return
-        if self._should_shard_markov_w2(lm_head):
+        if (
+            type(self.markov_head) is VanillaMarkov
+            and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+        ):
+            base_logits_dtype = self._markov_w2_shard_base_logits_dtype(lm_head)
+        else:
+            base_logits_dtype = None
+        if base_logits_dtype is not None:
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
-                base_logits_dtype=self._lm_head_logits_dtype(lm_head),
+                base_logits_dtype=base_logits_dtype,
                 prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
         elif (
@@ -743,13 +748,23 @@ class DSparkDraftMixin:
                 max_tokens=recommended_max_tokens(include_prefill=False)
             )
 
-    def _should_shard_markov_w2(self, lm_head: nn.Module) -> bool:
-        if (
-            type(self.markov_head) is not VanillaMarkov
-            or not envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
-        ):
-            return False
+    def _markov_w2_shard_base_logits_dtype(
+        self, lm_head: nn.Module
+    ) -> Optional[torch.dtype]:
+        """The base logits dtype for the W2 TP-shard gather; None falls back to
+        gathered base logits."""
         lm_vocab_size = int(lm_head.org_vocab_size)
+        if not is_hip():
+            # Unchanged off ROCm, where DSparkMiniMaxDraftModel shards: every
+            # layout shards, and a vocab mismatch fails startup.
+            if lm_vocab_size != self.markov_head.vocab_size:
+                raise ValueError(
+                    "DSpark markov_w2 TP-shard requires lm_head.org_vocab_size == "
+                    f"markov vocab_size, got {lm_vocab_size} vs "
+                    f"{self.markov_head.vocab_size}."
+                )
+            return lm_head.weight.dtype
+        logits_dtype = None
         if lm_vocab_size != self.markov_head.vocab_size:
             reason = (
                 f"lm_head vocab {lm_vocab_size} != markov vocab "
@@ -757,22 +772,26 @@ class DSparkDraftMixin:
             )
         elif not _markov_w2_shard_layout_fits(lm_head.shard_indices):
             reason = "added vocab rows or a non-4-aligned vocab shard"
-        elif self._lm_head_logits_dtype(lm_head) is None:
-            reason = "a quantized lm_head whose logits dtype is not established"
         else:
-            return True
-        log_info_on_rank0(
-            logger,
-            f"DSpark markov_w2 TP-shard falls back to gathered base logits: {reason}.",
-        )
-        return False
+            logits_dtype = lm_head_logits_dtype(
+                lm_head,
+                hidden_dtype=self._backbone_hidden_dtype(),
+                hidden_device=self.markov_head.markov_w1.weight.device,
+            )
+            reason = "a quantized lm_head whose logits dtype is not established"
+        if logits_dtype is None:
+            log_info_on_rank0(
+                logger,
+                f"DSpark markov_w2 TP-shard falls back to gathered base logits: {reason}.",
+            )
+        return logits_dtype
 
-    def _lm_head_logits_dtype(self, lm_head: nn.Module) -> Optional[torch.dtype]:
-        return lm_head_logits_dtype(
-            lm_head,
-            hidden_dtype=self.hidden_states_dtype,
-            hidden_device=self.markov_head.markov_w1.weight.device,
-        )
+    def _backbone_hidden_dtype(self) -> torch.dtype:
+        # forward() feeds the backbone embed_tokens output, cast to
+        # _embed_cast_dtype when configure_embed_dtype set one.
+        if self._embed_cast_dtype is not None:
+            return self._embed_cast_dtype
+        return self.embed_tokens.weight.dtype
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph
