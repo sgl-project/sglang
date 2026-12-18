@@ -2590,6 +2590,7 @@ class ModelConfig:
         optimized_quantization_methods = [
             "fp8",
             "marlin",
+            "mistral5_mx",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
