@@ -452,6 +452,24 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 self.assertEqual(failed, [])
                 self.assertEqual(list(queue.queue.items()), reqs[admitted:])
 
+    def test_prealloc_ratio_floors_at_decimal_token_boundary(self):
+        # Binary floating point puts 100 * 0.29 just below 29. A genuinely
+        # smaller ratio must still round down and leave the second request queued.
+        for ratio, admitted in ((0.29, 2), (0.289999, 1)):
+            with self.subTest(ratio=ratio):
+                reqs = [self._new_decode_req(str(i), 1) for i in range(2)]
+                reqs[0].req.origin_input_ids = [1] * 14
+                reqs[1].req.origin_input_ids = [2] * 15
+                queue = self._new_queue(reqs)
+                queue.scheduler.max_total_num_tokens = 100
+                with get_context().override_server_args(
+                    disaggregation_decode_prealloc_ratio=ratio
+                ):
+                    ready, failed = queue.move_preallocated(queue.transfer_queue.queue)
+                self.assertEqual(ready, reqs[:admitted])
+                self.assertEqual(failed, [])
+                self.assertEqual(list(queue.queue.items()), reqs[admitted:])
+
     def test_prealloc_budget_excludes_host_and_reuses_released_capacity(self):
         host, device, first, second = [
             self._new_decode_req(str(i), 1) for i in range(4)
