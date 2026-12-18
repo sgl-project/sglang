@@ -614,5 +614,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "paged_experts_replacement_policy",
+    "paged_experts_decay_half_life",
 )
 # fmt: on
