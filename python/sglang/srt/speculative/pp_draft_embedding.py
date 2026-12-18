@@ -15,11 +15,12 @@ import re
 from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple
 
 import torch
+from torch import nn
+
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from torch import nn
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig

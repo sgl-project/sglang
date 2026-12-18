@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
+
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,

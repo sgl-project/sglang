@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
@@ -27,6 +28,7 @@ from sglang.srt.layers.aux_hidden_states import (  # noqa: E402
 from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     SchedulerPPMixin,
     _pp_exchange_outputs_before_forward,
+    _pp_snapshot_forward_batch,
 )
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
@@ -248,6 +250,27 @@ class TestSchedulerBlockRelay(CustomTestCase):
         tree_round.spec_algorithm = SpeculativeAlgorithm.EAGLE
         self.assertTrue(exchanges_first(tree_round))
         self.assertFalse(exchanges_first(tree_round, is_last_rank=True))
+
+    def test_the_relayed_commit_tracks_into_the_verify_time_slots(self):
+        """Forward isolation puts back the track slots the batch had before the
+        verify, which a filter may have cleared; the snapshot the relayed commit
+        runs against keeps the ones the verify ran with."""
+
+        def snapshot(result):
+            batch = _batch(["a", "b"])
+            batch.req_pool_indices = torch.tensor([3, 5])
+            batch.mamba_track_indices = None
+            batch.copy = lambda: SimpleNamespace(mamba_track_indices=None)
+            return _pp_snapshot_forward_batch(batch, result)
+
+        verify_slots = torch.tensor([7, 9])
+        verified = GenerationBatchResult(
+            spec_verify_out_cache_loc=torch.arange(8),
+            spec_verify_mamba_track_indices=verify_slots,
+        )
+        self.assertIs(snapshot(verified).mamba_track_indices, verify_slots)
+        # A prefill round leaves the batch's own slots alone.
+        self.assertIsNone(snapshot(GenerationBatchResult()).mamba_track_indices)
 
     def test_a_relayed_block_becomes_the_requests_rows(self):
         scheduler = _scheduler()

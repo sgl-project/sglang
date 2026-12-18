@@ -377,6 +377,12 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
                 "SGLANG_ENABLE_PP_SPEC is not compatible with "
                 "--enable-return-routed-experts"
             )
+            # The two-batch-overlap layer loop skips the target-layer captures
+            # the draft reads.
+            assert not (dflash_relay and cfg.enable_two_batch_overlap), (
+                "Pipeline parallel DFLASH is not compatible with "
+                "--enable-two-batch-overlap"
+            )
         else:
             assert cfg.disaggregation_mode == "prefill", (
                 "PP + speculative decoding (MTP) is only supported on prefill nodes "

@@ -6364,6 +6364,11 @@ class Scheduler(
                                 pp_proxy_tensors=pp_proxy_tensors,
                                 is_verify=True,
                             )
+                            # Rebuilt for this verify and put back with the rest
+                            # of the batch; the relayed commit tracks into them.
+                            batch_result.spec_verify_mamba_track_indices = (
+                                batch.mamba_track_indices
+                            )
                         batch_result.can_run_cuda_graph = can_run_cuda_graph
                         # The isolation above restores batch.out_cache_loc, but
                         # this stage still has to compact its own accepted-path

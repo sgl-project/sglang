@@ -4220,6 +4220,7 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
+            enable_two_batch_overlap=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
@@ -4311,6 +4312,11 @@ class TestPipelineParallelCompat(CustomTestCase):
             with self.assertRaisesRegex(AssertionError, "DSPARK.*prefill"):
                 check_pipeline_parallel_compat(
                     self._cfg(**{**relay_cfg, "speculative_algorithm": "DSPARK"})
+                )
+            # Its layer loop skips the target-layer captures.
+            with self.assertRaisesRegex(AssertionError, "two-batch-overlap"):
+                check_pipeline_parallel_compat(
+                    self._cfg(**{**relay_cfg, "enable_two_batch_overlap": True})
                 )
 
     def test_nextn_resolves_to_eagle_and_is_allowed(self):

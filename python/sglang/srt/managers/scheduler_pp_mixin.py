@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
+
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
@@ -142,11 +143,17 @@ def _pp_routed_experts_slots(result: GenerationBatchResult) -> Optional[torch.Te
     return output.out_cache_loc
 
 
-def _pp_snapshot_forward_batch(batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+def _pp_snapshot_forward_batch(
+    batch: ScheduleBatch, result: GenerationBatchResult
+) -> Optional[ScheduleBatch]:
     if batch.spec_algorithm.is_none():
         return None
     fwd_batch = batch.copy()
     fwd_batch.req_pool_indices = batch.req_pool_indices.clone()
+    if result.spec_verify_out_cache_loc is not None:
+        # Forward isolation put back the track slots the batch had before this
+        # verify; the relayed commit needs the ones the verify ran with.
+        fwd_batch.mamba_track_indices = result.spec_verify_mamba_track_indices
     return fwd_batch
 
 
@@ -1674,7 +1681,11 @@ class SchedulerPPMixin:
             # no consumer reads, and storing it would seed the next verify
             # round with a token the model never emitted. The decode rounds
             # relay their own state, so the future_map stash is skipped.
-            if batch.contains_last_prefill_chunk:
+            # A mixed chunk is the exception: its decode rows each sampled a
+            # real token and dropped their draft, so they need a fresh root
+            # too. The chunked row rides along and is filtered out with its
+            # request before any verify round reads it.
+            if batch.contains_last_prefill_chunk or batch.forward_mode.is_mixed():
                 fwd_batch = (
                     mb_metadata.fwd_batch
                     if mb_metadata.fwd_batch is not None
@@ -2323,7 +2334,7 @@ class SchedulerPPMixin:
                     linker_load_reqs=(
                         tuple(cur_batch.reqs) if cur_batch.pp_linker_load else None
                     ),
-                    fwd_batch=_pp_snapshot_forward_batch(cur_batch),
+                    fwd_batch=_pp_snapshot_forward_batch(cur_batch, result),
                     verify_out_cache_loc=result.spec_verify_out_cache_loc,
                     fpm_timing=result.fpm_timing,
                     routed_experts_slots=_pp_routed_experts_slots(result),
