@@ -10,30 +10,21 @@
 
 namespace {
 
-enum class CpuIsa { AMX, AVX10_2 };
-
-#if defined(CPU_CAPABILITY_AVX10_2)
-// The build guard checks toolchain support; the running CPU must also support AVX10.2.
-inline bool has_avx10_2() {
-  static const bool available = __builtin_cpu_supports("avx10.2");
-  return available;
-}
-#endif
+enum class CpuIsa { AMX, AMX_FP8 };
 
 #if defined(CPU_CAPABILITY_AMX_FP8)
-// Build-time guard checks toolchain support; the running CPU must also support AMX-FP8.
 inline bool has_amx_fp8() {
-  static const bool available = __builtin_cpu_supports("amx-fp8");
+  static const bool available = __builtin_cpu_supports("avx10.2") && __builtin_cpu_supports("amx-fp8");
   return available;
 }
 #endif
 
 // Dispatch outside hot loops so the callback can use isa as a template argument.
-#if defined(CPU_CAPABILITY_AVX10_2)
+#if defined(CPU_CAPABILITY_AMX_FP8)
 #define CPU_DISPATCH_ISA(...)                 \
   [&]() -> decltype(auto) {                   \
-    if (::has_avx10_2()) {                    \
-      constexpr auto isa = ::CpuIsa::AVX10_2; \
+    if (::has_amx_fp8()) {                    \
+      constexpr auto isa = ::CpuIsa::AMX_FP8; \
       return __VA_ARGS__();                   \
     } else {                                  \
       constexpr auto isa = ::CpuIsa::AMX;     \
@@ -208,39 +199,6 @@ inline bool has_amx_fp8() {
       TORCH_CHECK(TYPE1 == TYPE2);                                     \
       CPU_DISPATCH_TYPE1_WITH_SAME_PARAM_REDUCED(TYPE1, __VA_ARGS__)   \
     }                                                                  \
-  }()
-
-// Utilities for dispatch
-#define AT_DISPATCH_OUT_TYPES(TYPE, NAME, ...)                                          \
-  AT_DISPATCH_SWITCH(                                                                   \
-      TYPE,                                                                             \
-      NAME,                                                                             \
-      AT_PRIVATE_CASE_TYPE_USING_HINT(at::ScalarType::Float, out_t, __VA_ARGS__)        \
-          AT_PRIVATE_CASE_TYPE_USING_HINT(at::ScalarType::BFloat16, out_t, __VA_ARGS__) \
-              AT_PRIVATE_CASE_TYPE_USING_HINT(at::ScalarType::Half, out_t, __VA_ARGS__))
-
-#define AT_DISPATCH_CASE_ENUM_NO_RETURN(VALUE, TYPE, HINT, ...) \
-  case VALUE: {                                                 \
-    constexpr TYPE HINT = VALUE;                                \
-    __VA_ARGS__;                                                \
-    break;                                                      \
-  }
-
-#define AT_DISPATCH_BOOL_NO_RETURN(VALUE, NAME, HINT, ...)            \
-  [&]() {                                                             \
-    switch (VALUE) {                                                  \
-      AT_DISPATCH_CASE_ENUM_NO_RETURN(true, bool, HINT, __VA_ARGS__)  \
-      AT_DISPATCH_CASE_ENUM_NO_RETURN(false, bool, HINT, __VA_ARGS__) \
-    }                                                                 \
-  }()
-
-#define AT_DISPATCH_QUANT_MODE_NO_RETURN(MODE, NAME, HINT, ...)           \
-  [&]() {                                                                 \
-    switch (MODE) {                                                       \
-      AT_DISPATCH_CASE_ENUM_NO_RETURN(PER_TENSOR, int, HINT, __VA_ARGS__) \
-      AT_DISPATCH_CASE_ENUM_NO_RETURN(PER_ROW, int, HINT, __VA_ARGS__)    \
-      AT_DISPATCH_CASE_ENUM_NO_RETURN(PER_GROUP, int, HINT, __VA_ARGS__)  \
-    }                                                                     \
   }()
 
 #define UNUSED(x) (void)(x)
@@ -504,26 +462,6 @@ inline T* conditional_data_ptr(const std::optional<at::Tensor>& opt) {
   return opt.has_value() ? opt.value().data_ptr<T>() : nullptr;
 }
 
-int64_t get_m_block(int64_t M) {
-  if (M <= 48) {
-    return M;
-  } else if (M < 64) {
-    return 32;
-  } else if (M < 96) {
-    return 64;
-  } else {
-    return 128;
-  }
-}
-
-std::tuple<bool, int64_t, int64_t, int64_t> get_m_blocking(int64_t M) {
-  bool parallel_on_M = M > 128;
-  int64_t block_m = get_m_block(M);
-  int64_t Mc = (M + block_m - 1) / block_m;
-  int64_t Mc_parallel = parallel_on_M ? Mc : 1;
-  return std::make_tuple(parallel_on_M, block_m, Mc, Mc_parallel);
-}
-
 #if defined(CPU_CAPABILITY_AVX512)
 template <typename T>
 void zero_buffer(T* data, int64_t size) {
@@ -543,29 +481,5 @@ void zero_buffer(T* data, int64_t size) {
   memset(data, 0, sizeof(T) * size);
 }
 #endif
-
-template <typename T>
-struct vnni_traits;
-template <>
-struct vnni_traits<at::Half> {
-  static constexpr int size = 2;
-};
-template <>
-struct vnni_traits<at::BFloat16> {
-  static constexpr int size = 2;
-};
-template <>
-struct vnni_traits<at::Float8_e4m3fn> {
-  static constexpr int size = 4;
-};
-template <>
-struct vnni_traits<int8_t> {
-  static constexpr int size = 4;
-};
-
-template <typename T>
-constexpr int get_vnni_size() {
-  return vnni_traits<T>::size;
-}
 
 }  // anonymous namespace

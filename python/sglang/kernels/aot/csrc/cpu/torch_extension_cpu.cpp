@@ -354,14 +354,15 @@ at::Tensor int8_scaled_mm_cpu(
     bool is_vnni);
 
 // fp8 gemm
-at::Tensor fp8_scaled_mm_cpu(
+at::Tensor fp8_scaled_mm_dispatch_cpu(
     at::Tensor& mat1,
     at::Tensor& mat2,
     at::Tensor& scales2,
     std::vector<int64_t> block_size,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale);
 
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
     at::Tensor& mat1,
@@ -700,35 +701,14 @@ void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-bool fp8_w8a8_supported_cpu();
-std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(const at::Tensor& weight, const at::Tensor& scales);
-at::Tensor float8_linear_impl(
-    const at::Tensor& input,
-    const at::Tensor& input_scales,
-    const at::Tensor& weight,
-    const at::Tensor& weight_scales,
-    const std::optional<at::Tensor>& bias,
-    at::ScalarType output_dtype);
-at::Tensor fp8_scaled_mm_with_quant(
-    const at::Tensor& act,
-    const std::optional<at::Tensor>& act_scales,
-    bool channelwise,
-    const at::Tensor& weight,
-    const at::Tensor& weight_scales,
-    const std::optional<at::Tensor>& bias,
-    at::ScalarType output_dtype);
 std::tuple<at::Tensor, at::Tensor>
-_quantize_fp8e4m3_vec(const at::Tensor& t, bool channelwise, c10::optional<at::Tensor> scale_opt);
+fp8_linear_prepack_cpu(at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only);
 #endif
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
 // will be modified in-place to avoid incorrect fusing and execution order on graph mode.
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
-#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-  m.def("quantize_fp8e4m3(Tensor input, bool channelwise, Tensor? scale_opt) -> (Tensor,Tensor)");
-  m.impl("quantize_fp8e4m3", torch::kCPU, &_quantize_fp8e4m3_vec);
-#endif
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
@@ -740,17 +720,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_sigmoid_mul_cpu", torch::kCPU, &fused_sigmoid_mul_cpu);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
-  m.def("fp8_w8a8_supported_cpu() -> bool", &fp8_w8a8_supported_cpu);
-  m.def("float8_linear_prepack_cpu(Tensor weight, Tensor scales) -> (Tensor, Tensor)");
-  m.impl("float8_linear_prepack_cpu", torch::kCPU, &float8_linear_prepack_impl);
   m.def(
-      "float8_linear_cpu(Tensor input, Tensor input_scales, Tensor weight, Tensor weight_scales, Tensor? bias, "
-      "ScalarType output_dtype) -> Tensor");
-  m.impl("float8_linear_cpu", torch::kCPU, &float8_linear_impl);
-  m.def(
-      "fp8_scaled_mm_with_quant(Tensor act, Tensor? act_scales, bool channelwise, Tensor weight, Tensor weight_scales, "
-      "Tensor? bias, ScalarType output_dtype) -> Tensor");
-  m.impl("fp8_scaled_mm_with_quant", torch::kCPU, &fp8_scaled_mm_with_quant);
+      "fp8_linear_prepack_cpu(Tensor weight, Tensor scales, int[] block_size, bool weight_only=False) -> (Tensor, "
+      "Tensor)");
+  m.impl("fp8_linear_prepack_cpu", torch::kCPU, &fp8_linear_prepack_cpu);
 #endif
 
   // norm
@@ -984,8 +957,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // fp8 gemm
   m.def(
       "fp8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, int[] block_size, Tensor? bias, ScalarType "
-      "out_dtype, bool is_vnni) -> Tensor");
-  m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+      "out_dtype, bool is_vnni, Tensor? input_scale=None) -> Tensor");
+  m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_dispatch_cpu);
   m.def(
       "fp8_per_tensor_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType "
       "out_dtype, bool is_vnni) -> Tensor");

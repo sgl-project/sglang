@@ -465,22 +465,10 @@ void tinygemm_kernel(
     bool use_brgemm,
     bool do_dequant = true);
 
-float quantize_fp8_cpu_row(const at::BFloat16* input, at::Float8_e4m3fn* output, int64_t count);
-
-void check_fp8_brgemm_cpu();
-
-// FP8 W8A8: per-row quantized activation, per-group scaled weight
-void tinygemm_kernel(
-    float* C,
-    const at::Float8_e4m3fn* A,
-    const float* scales_a,
-    const at::Float8_e4m3fn* B,
-    const float* scales_b,
-    int64_t M,
-    int64_t K,
-    int64_t lda,
-    int64_t ldc,
-    int64_t ldsa,
-    float* ukernel_buf,
-    at::BFloat16* dqA_buf,
-    at::BFloat16* dqB_buf);
+at::Tensor fp8_w8a8_gemm(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& weight_scales,
+    const std::optional<at::Tensor>& input_scale,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype);

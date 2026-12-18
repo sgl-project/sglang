@@ -21,7 +21,6 @@ import bisect
 import copy
 import itertools
 import logging
-import math
 import types
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Optional, Union
@@ -929,18 +928,9 @@ def register_fake_ops(tp_size: int):
         return mat1.new_empty(M, N, dtype=out_dtype)
 
     @register_cpu_compile_fake("fp8_scaled_mm_cpu")
-    def _(
-        mat1,
-        mat2,
-        scales2,
-        block_size,
-        bias,
-        out_dtype,
-        is_vnni,
-    ):
-        M = mat1.shape[0]
-        N = mat2.shape[0]
-        return mat1.new_empty(M, N, dtype=out_dtype)
+    def _(mat1, mat2, scales2, block_size, bias, out_dtype, is_vnni, input_scale=None):
+        n = mat2.shape[0] * mat2.shape[3] if mat2.ndim == 4 else mat2.shape[0]
+        return mat1.new_empty((*mat1.shape[:-1], n), dtype=out_dtype)
 
     @register_cpu_compile_fake("mxfp4_scaled_mm_cpu")
     def _(mat1, mat2, scales2, bias, is_vnni):
@@ -1051,53 +1041,6 @@ def register_fake_ops(tp_size: int):
         c_out = bias.shape[0] if bias is not None else weight.shape[0]
         # CPU conv3d is a patch-embedding GEMM whose D/H/W output is one.
         return x.new_empty((x.shape[0], c_out))
-
-    @register_cpu_compile_fake("float8_linear_cpu")
-    def _(
-        input,
-        input_scales,
-        weight,
-        weight_scales,
-        bias,
-        output_dtype,
-    ):
-        in_shape = input.shape
-        if weight.dim() == 4:
-            N = weight.size(0) * weight.size(-1)
-        else:
-            N = weight.size(0)
-        return input.new_empty(*in_shape[:-1], N, dtype=output_dtype)
-
-    @register_cpu_compile_fake("fp8_scaled_mm_with_quant")
-    def _(
-        input,
-        input_scales,
-        channelwise,
-        weight,
-        weight_scales,
-        bias,
-        output_dtype,
-    ):
-        in_shape = input.shape
-        if weight.dim() == 4:
-            N = weight.size(0) * weight.size(-1)
-        else:
-            N = weight.size(0)
-        return input.new_empty(*in_shape[:-1], N, dtype=output_dtype)
-
-    @register_cpu_compile_fake("quantize_fp8e4m3")
-    def _(
-        input,
-        channelwise,
-        input_scales,
-    ):
-        act_quant = input.new_empty(input.shape, dtype=torch.float8_e4m3fn)
-        scale = (
-            input.new_empty(math.prod(input.shape[:-1]), dtype=torch.float)
-            if channelwise
-            else input.new_empty(1, dtype=torch.float)
-        )
-        return act_quant, scale
 
     _CPU_COMPILE_FAKE_OPS_REGISTERED = True
 

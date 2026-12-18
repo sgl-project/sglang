@@ -1,4 +1,3 @@
-import functools
 import logging
 
 import torch
@@ -252,22 +251,3 @@ class PackWeightMethod:
             self.transpose_dims,
             is_conv1d=self.is_conv1d,
         )
-
-
-@functools.lru_cache(maxsize=None)
-def cpu_fp8_w8a8_available() -> bool:
-    """Whether FP8 linear/MoE layers should use W8A8 instead of weight-only W8A16."""
-    from sglang.kernels.ops.gemm.fp8_w8a8_cpu import fp8_w8a8_supported_cpu
-
-    return cpu_has_amx_support() and fp8_w8a8_supported_cpu()
-
-
-def cpu_fp8_w8a8_supports_shape(n: int, k: int, group_size: int) -> bool:
-    """Whether the packed W8A8 layout can represent an [n, k] weight whose scales
-    cover groups of `group_size` along K (mirrors float8_linear_prepack_cpu)."""
-    if n % 32 != 0 or group_size <= 0 or k % group_size != 0:
-        return False
-    block_k = min(group_size, 128)
-    while k % block_k != 0:
-        block_k //= 2
-    return block_k % 4 == 0 and group_size % block_k == 0

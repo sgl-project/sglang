@@ -71,16 +71,14 @@ for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
 del _name
 
 
-for _name in ("quantize_fp8e4m3_cpu", "float8_linear_prepack_cpu"):
-    register_kernel(
-        KernelSpec(
-            op=f"quantization.{_name}",
-            backend=KernelBackend.AOT,
-            target=f"sglang.kernels.ops.quantization.fp8_w8a8_cpu:{_name}",
-            capabilities=frozenset({CapabilityRequirement.CPU}),
-        )
+register_kernel(
+    KernelSpec(
+        op="quantization.fp8_linear_prepack_cpu",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.quantization.fp8_cpu:fp8_linear_prepack_cpu",
+        capabilities=frozenset({CapabilityRequirement.CPU}),
     )
-del _name
+)
 
 
 def sgl_per_token_quant_fp8(
@@ -123,31 +121,16 @@ def sgl_per_token_group_quant_8bit(
     )
 
 
-def quantize_fp8e4m3_cpu(
-    input: torch.Tensor,
-    channelwise: bool,
-    scale: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """CPU FP8 E4M3 quantization: per row over the last dim, or per tensor with ``scale``."""
-    return get_kernel("quantization.quantize_fp8e4m3_cpu", KernelBackend.AOT)(
-        input, channelwise, scale
-    )
-
-
-def float8_linear_prepack_cpu(
-    weight: torch.Tensor, scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack an [N, K] FP8 weight and its scales for the CPU W8A8 GEMM."""
-    return get_kernel("quantization.float8_linear_prepack_cpu", KernelBackend.AOT)(
-        weight, scales
+def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
+    return get_kernel("quantization.fp8_linear_prepack_cpu", KernelBackend.AOT)(
+        weight, scales, block_size, weight_only
     )
 
 
 __all__ = [
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
-    "quantize_fp8e4m3_cpu",
-    "float8_linear_prepack_cpu",
+    "fp8_linear_prepack_cpu",
 ]
 
 

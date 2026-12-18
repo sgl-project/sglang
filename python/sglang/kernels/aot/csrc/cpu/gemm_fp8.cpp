@@ -987,6 +987,53 @@ at::Tensor fp8_scaled_mm_cpu(
   return out;
 }
 
+static bool use_fp8_brgemm() {
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+  return CPU_DISPATCH_ISA([&] {
+    if constexpr (isa == CpuIsa::AMX_FP8) {
+      static const bool available = at::native::cpublas::could_pack(at::kFloat8_e4m3fn);
+      return available;
+    }
+    return false;
+  });
+#else
+  return false;
+#endif
+}
+
+std::tuple<at::Tensor, at::Tensor> fp8_linear_prepack_cpu(
+    at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only) {
+  CHECK_INPUT(weight);
+  TORCH_CHECK(weight.dim() == 2 && weight.scalar_type() == at::kFloat8_e4m3fn, "Expected a 2D E4M3 weight");
+  const auto n = weight.size(0), k = weight.size(1);
+  TORCH_CHECK(n >= TILE_N && k > 0 && scales.is_cpu(), "Expected FP8 weight N >= 16, positive K and CPU scales");
+  TORCH_CHECK(block_size.empty() || block_size.size() == 2, "Expected [block_n, block_k] or per-tensor scales");
+  const int64_t group_n = block_size.empty() ? n : block_size[0];
+  const int64_t group_k = block_size.empty() ? k : block_size[1];
+  TORCH_CHECK(group_n > 0 && group_k > 0, "FP8 scale group sizes must be positive");
+  const int64_t groups = div_up(k, group_k);
+  TORCH_CHECK(
+      block_size.empty() ? scales.numel() == 1
+                         : scales.dim() == 2 && scales.size(0) == div_up(n, group_n) && scales.size(1) == groups,
+      "Unexpected FP8 weight scale shape");
+  constexpr int64_t bn = block_size_n();
+  int64_t bk = std::min<int64_t>(128, group_k);
+  while (k % bk != 0) {
+    bk /= 2;
+  }
+  if (weight_only || !use_fp8_brgemm() || n % bn || k % group_k || bk % 4 || group_k % bk) {
+    return {convert_weight_packed(weight), scales.to(at::kFloat).contiguous()};
+  }
+
+  // Transpose whole VNNI4 lanes instead of copying four individual FP8 values.
+  auto aligned = weight.storage_offset() % 4 == 0 ? weight : weight.clone();
+  auto packed = aligned.view(at::kInt).view({n / bn, bn, k / 4}).transpose(1, 2).contiguous();
+  auto rows = scales.to(at::kFloat).reshape({-1, groups}).repeat_interleave(std::min(group_n, n), 0).narrow(0, 0, n);
+  return {
+      packed.view(at::kFloat8_e4m3fn).view({n / bn, k / bk, bk, bn}),
+      rows.view({n / bn, bn, groups}).transpose(1, 2).contiguous()};
+}
+
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
     at::Tensor& mat1,
     at::Tensor& mat2,
@@ -1046,4 +1093,51 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   });
 
   return out;
+}
+
+at::Tensor fp8_scaled_mm_dispatch_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    std::vector<int64_t> block_size,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale) {
+  TORCH_CHECK(mat1.dim() > 0 && mat1.size(-1) > 0, "FP8 linear requires a positive input feature dimension.");
+  TORCH_CHECK(mat2.dim() == 2 || mat2.dim() == 4, "Expected 2D or packed 4D FP8 weights");
+  TORCH_CHECK(
+      block_size.empty() || (block_size.size() == 2 && block_size[0] > 0 && block_size[1] > 0),
+      "Expected positive FP8 block sizes");
+  auto weight = mat2;
+  auto scales = scales2;
+  if (!is_vnni) {
+    std::tie(weight, scales) = fp8_linear_prepack_cpu(mat2, scales2, block_size, false);
+  }
+  auto sizes = mat1.sizes().vec();
+  sizes.back() = weight.dim() == 4 ? weight.size(0) * weight.size(3) : weight.size(0);
+  auto bias_f = bias;
+  if (bias) {
+    TORCH_CHECK(bias->is_cpu() && bias->dim() == 1 && bias->numel() == sizes.back(), "Expected FP8 bias of shape [N]");
+    bias_f = bias->to(at::kFloat).contiguous();
+  }
+  // Fused consumers may require VNNI2 even when AMX-FP8 is available.
+  if (weight.dim() == 4) {
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32)
+    TORCH_CHECK(use_fp8_brgemm(), "VNNI4 FP8 weights require AMX-FP8 and FP8 BRGEMM");
+    TORCH_CHECK(!input_scale || (input_scale->is_cpu() && input_scale->numel() == 1), "Expected one CPU input scale");
+    return fp8_w8a8_gemm(mat1, weight, scales, input_scale, bias_f, out_dtype);
+#else
+    TORCH_CHECK(false, "This build does not support VNNI4 FP8 weights");
+#endif
+  }
+  if (mat1.numel() == 0) {
+    return at::empty(sizes, mat1.options().dtype(out_dtype));
+  }
+  auto input = mat1.reshape({-1, mat1.size(-1)});
+  if (block_size.empty()) {
+    input = input.contiguous();
+    return fp8_per_tensor_scaled_mm_cpu(input, weight, scales, bias_f, out_dtype, true).view(sizes);
+  }
+  return fp8_scaled_mm_cpu(input, weight, scales, block_size, bias_f, out_dtype, true).view(sizes);
 }

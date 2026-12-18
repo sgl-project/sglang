@@ -15,18 +15,18 @@ from torch.nn.parameter import Parameter
 
 # Import the implementations directly: the registry wrappers resolve lazily,
 # which torch.compile cannot trace.
-from sglang.kernels.ops.gemm.fp8_w8a8_cpu import fp8_scaled_mm_with_quant_cpu
+from sglang.kernels.ops.gemm.fp8_cpu import fp8_scaled_mm_cpu
 from sglang.kernels.ops.gemm.fused_a_gemm import (
     fp8_small_m_eligible,
     fp8_small_m_linear,
 )
+from sglang.kernels.ops.quantization.fp8_cpu import fp8_linear_prepack_cpu
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
 )
-from sglang.kernels.ops.quantization.fp8_w8a8_cpu import float8_linear_prepack_cpu
 from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -36,8 +36,7 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
-    cpu_fp8_w8a8_available,
-    cpu_fp8_w8a8_supports_shape,
+    dim_is_supported,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
@@ -857,7 +856,7 @@ class Fp8LinearMethod(LinearMethodBase):
     ):
         # Models whose fused CPU kernels need 2D W8A16 weights set this to True.
         layer.cpu_w8a16_only = False
-        layer.cpu_static_w8a8 = False
+        layer.cpu_fp8_packed = False
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -966,36 +965,7 @@ class Fp8LinearMethod(LinearMethodBase):
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
-            block_n, block_k = self.weight_block_size
-            layer.use_f8f8 = (
-                cpu_fp8_w8a8_available()
-                and not layer.cpu_w8a16_only
-                and layer.weight.dim() == 2
-                and cpu_fp8_w8a8_supports_shape(
-                    layer.weight.size(0), layer.weight.size(1), block_k
-                )
-            )
-            if layer.use_f8f8:
-                layer.use_intel_amx_backend = True
-                if layer.weight_scale_inv.size(0) != layer.weight.size(0):
-                    weight_scale_inv = torch.repeat_interleave(
-                        layer.weight_scale_inv, block_n, 0
-                    )
-                    weight_scale_inv = weight_scale_inv[
-                        : layer.weight.size(0), :
-                    ].contiguous()
-                else:
-                    weight_scale_inv = layer.weight_scale_inv
-                qweight, weight_scale_inv = float8_linear_prepack_cpu(
-                    layer.weight, weight_scale_inv
-                )
-                layer.weight.data = qweight
-                layer.weight_scale_inv.data = weight_scale_inv
-            else:
-                _amx_process_weight_after_loading(layer, ["weight"])
-                layer.weight_scale_inv = torch.nn.Parameter(
-                    layer.weight_scale_inv.data, requires_grad=False
-                )
+            self._pack_cpu_linear(layer, layer.weight_scale_inv, self.weight_block_size)
             return
         else:
             # Requantize block scales to UE8M0 when DeepGEMM is the active runner.
@@ -1420,40 +1390,61 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
+    def _pack_cpu_linear(
+        self, layer: Module, scales: torch.Tensor, block_size: List[int]
+    ) -> None:
+        layer.use_intel_amx_backend = layer.weight.size(0) >= 16 and dim_is_supported(
+            layer.weight
+        )
+        if not layer.use_intel_amx_backend:
+            return
+        weight, packed_scales = fp8_linear_prepack_cpu(
+            layer.weight, scales, block_size, weight_only=layer.cpu_w8a16_only
+        )
+        layer.weight.data = weight
+        scale_param = layer.weight_scale_inv if block_size else layer.weight_scale
+        scale_param.data = packed_scales
+        layer.cpu_fp8_packed = True
+
     def restore_weights_before_loading(self, layer: Module) -> None:
-        if not _is_cpu or layer.weight.ndim != 4:
+        if not _is_cpu or not layer.cpu_fp8_packed:
             return
 
-        # Undo float8_linear_prepack_cpu's VNNI4 tiles even for layers skipped by a filtered update.
-        nc, kc, block_k, block_n = layer.weight.shape
-        n, k = nc * block_n, kc * block_k
-        layer.weight.data = (
-            layer.weight.data.view(nc, kc, block_k // 4, block_n, 4)
-            .permute(0, 3, 1, 2, 4)
-            .reshape(n, k)
-        )
-        if self.block_quant:
-            group_n, _ = self.weight_block_size
-            scales = layer.weight_scale_inv.data.transpose(1, 2).reshape(n, -1)
-            layer.weight_scale_inv.data = scales[::group_n].contiguous()
-            layer.use_f8f8 = False
-        else:
-            layer.weight_scale.data = layer.cpu_w8a8_weight_scales
-            layer.input_scale.data = layer.cpu_w8a8_input_scales
-            layer.cpu_static_w8a8 = False
-
-    def _use_cpu_static_w8a8(self, layer: Module) -> bool:
-        return (
-            _is_cpu
-            and self.quant_config.is_checkpoint_fp8_serialized
-            and self.quant_config.activation_scheme == "static"
-            and cpu_fp8_w8a8_available()
-            and not layer.cpu_w8a16_only
-            and layer.weight.dim() == 2
-            and cpu_fp8_w8a8_supports_shape(
-                layer.weight.size(0), layer.weight.size(1), layer.weight.size(1)
+        # Filtered reloads also repack untouched layers, so invert both VNNI layouts.
+        weight = layer.weight.data
+        if weight.ndim == 4:
+            nc, kc, bk, bn = weight.shape
+            n, k = nc * bn, kc * bk
+            layer.weight.data = (
+                weight.view(nc, kc, bk // 4, bn, 4).permute(0, 3, 1, 2, 4).reshape(n, k)
             )
-        )
+            if self.block_quant:
+                scales = layer.weight_scale_inv.data.transpose(1, 2).reshape(n, -1)
+                layer.weight_scale_inv.data = scales[
+                    :: self.weight_block_size[0]
+                ].contiguous()
+        else:
+            n, k = weight.shape
+            full = n // 32 * 32
+            rows = (
+                weight[:full]
+                .view(full // 32, k // 2, 32, 2)
+                .transpose(1, 2)
+                .reshape(full, k)
+            )
+            if full != n:
+                tail = (
+                    weight[full:]
+                    .view(k // 2, n - full, 2)
+                    .transpose(0, 1)
+                    .reshape(n - full, k)
+                )
+                rows = torch.cat((rows, tail))
+            layer.weight.data = rows
+        if not self.block_quant:
+            layer.weight_scale.data = layer.cpu_weight_scales
+            layer.input_scale.data = layer.cpu_input_scales
+        layer.cpu_fp8_packed = False
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
@@ -1461,9 +1452,13 @@ class Fp8LinearMethod(LinearMethodBase):
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
             if getattr(layer, "deepgemm_mxfp8_input", False):
                 layer.deepgemm_mxfp8_input = self.prepare_deepgemm_mxfp8_input(layer)
-        elif self._use_cpu_static_w8a8(layer):
-            # Persisted for apply(): prepack changes the weight shape.
-            layer.cpu_static_w8a8 = True
+        elif (
+            _is_cpu
+            and self.quant_config.is_checkpoint_fp8_serialized
+            and self.quant_config.activation_scheme == "static"
+            and layer.weight.size(0) >= 16
+            and dim_is_supported(layer.weight)
+        ):
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
@@ -1473,18 +1468,15 @@ class Fp8LinearMethod(LinearMethodBase):
                 weight_scale=layer.weight_scale.data,
                 logical_widths=layer.logical_widths,
             )
-            q_weight, packed_scale = float8_linear_prepack_cpu(
-                weight, weight_scale.repeat(weight.size(0))
-            )
             # Requantized shards share one scale; retain unset slots for fused checkpoints.
-            layer.cpu_w8a8_weight_scales = torch.where(
+            layer.cpu_weight_scales = torch.where(
                 layer.weight_scale == torch.finfo(torch.float32).min,
                 layer.weight_scale.data,
                 weight_scale,
             )
-            layer.cpu_w8a8_input_scales = layer.input_scale.data
-            layer.weight.data = q_weight
-            layer.weight_scale.data = packed_scale
+            layer.cpu_input_scales = layer.input_scale.data
+            layer.weight.data = weight
+            self._pack_cpu_linear(layer, weight_scale, [])
             layer.input_scale.data = layer.input_scale.max()
             return
         else:
@@ -1748,26 +1740,13 @@ class Fp8LinearMethod(LinearMethodBase):
                 )
 
             if use_intel_amx_backend(layer):
-                if layer.use_f8f8:
-                    return fp8_scaled_mm_with_quant_cpu(
-                        x,
-                        None,
-                        True,
-                        layer.weight,
-                        layer.weight_scale_inv,
-                        bias,
-                        x.dtype,
-                    )
-                else:
-                    return torch.ops.sgl_kernel.fp8_scaled_mm_cpu(
-                        x,
-                        layer.weight,
-                        layer.weight_scale_inv,
-                        self.weight_block_size,
-                        bias,
-                        x.dtype,
-                        True,  # is_vnni
-                    )
+                return fp8_scaled_mm_cpu(
+                    x,
+                    layer.weight,
+                    layer.weight_scale_inv,
+                    self.weight_block_size,
+                    bias,
+                )
 
             if layer.small_m_w8a16 and bias is None and not isinstance(x, tuple):
                 small_m_out = fp8_small_m_linear(layer, x)
@@ -1802,27 +1781,11 @@ class Fp8LinearMethod(LinearMethodBase):
                 bias=bias,
                 **extra_kwargs,
             )
-        if _is_cpu and layer.cpu_static_w8a8:
-            return fp8_scaled_mm_with_quant_cpu(
-                x,
-                layer.input_scale,
-                False,
-                layer.weight,
-                layer.weight_scale,
-                bias,
-                x.dtype,
-            )
 
         if use_intel_amx_backend(layer):
-            output = torch.ops.sgl_kernel.fp8_per_tensor_scaled_mm_cpu(
-                x,
-                layer.weight,
-                layer.weight_scale,
-                bias,
-                x.dtype,
-                True,  # is_vnni
+            return fp8_scaled_mm_cpu(
+                x, layer.weight, layer.weight_scale, [], bias, layer.input_scale
             )
-            return output.view(*x.shape[:-1], layer.weight.shape[0])
 
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
