@@ -466,6 +466,7 @@ mod tests {
                 },
                 peer_selector: Some("kubernetes.io/service-name=sgl-router".into()),
                 version_group_label: None,
+                port_name: None,
             })
         };
 
