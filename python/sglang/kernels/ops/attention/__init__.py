@@ -513,6 +513,15 @@ for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
             target=f"sglang.kernels.ops.attention.dsa.litetopk_prefill.{_target}",
         )
 del _fn, _backend, _target
+# DSA & KPool prefill indexer top-k via FlashTopK (CuTe DSL + Triton), SM90 and SM100.
+for _fn in ("flashtopk_fp8_indexer_topk", "flashtopk_kpool_indexer_topk"):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.CUTE_DSL,
+        spec.CUDA_SM9X_SM10X,
+        module="dsa.flashtopk.prefill",
+    )
+del _fn
 
 # Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
 # QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
