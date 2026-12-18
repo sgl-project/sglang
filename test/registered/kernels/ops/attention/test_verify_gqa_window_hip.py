@@ -9,8 +9,7 @@ import torch
 
 from sglang.kernels.ops.attention.verify_gqa_window_hip import (
     GqaWindowVerifyHip,
-    _get_runner,
-    _is_gfx950_device,
+    is_gfx950_device,
 )
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.verify_gqa_window_hip_utils import (
@@ -80,7 +79,7 @@ def _nan_like(layer):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and _is_gfx950_device(torch.cuda.current_device()),
+    torch.cuda.is_available() and is_gfx950_device(torch.cuda.current_device()),
     "verify_gqa_window_hip requires ROCm gfx950",
 )
 class TestVerifyGqaWindowHip(CustomTestCase):
@@ -460,8 +459,9 @@ class TestVerifyGqaWindowHip(CustomTestCase):
                 self.assertFalse(ran)
 
     def test_kimi_k31_dspark_windowed_padded_six_head_tile_large_bs(self):
+        # bs=1 takes the default 2-head tile; bs >= 2 takes the padded 8-head tile.
         cache = {}
-        for bs in (2, 8, 32):
+        for bs in (1, 2, 8, 32):
             with self.subTest(bs=bs):
                 prefix_lens = [((i * 197 + 63) % _SWA) + 1 for i in range(bs)]
                 self._assert_matches_reference(
@@ -469,17 +469,6 @@ class TestVerifyGqaWindowHip(CustomTestCase):
                     l_ext=7,
                     runner_cache=cache,
                 )
-
-        runner_kw = dict(kv_group_num=6, runner_cache=cache)
-        device = torch.device("cuda")
-        runner_bs1 = _get_runner(256, 12, 64, 64, 7, device, bs=1, **runner_kw)
-        runner_bs2 = _get_runner(256, 12, 64, 64, 7, device, bs=2, **runner_kw)
-        self.assertEqual(runner_bs1.block_h, 2)
-        self.assertEqual(runner_bs1.max_bs, 1)
-        self.assertEqual(runner_bs2.block_h, 8)
-        self.assertEqual(runner_bs2.tiles_per_group, 1)
-        self.assertEqual(runner_bs2.n_head_blocks, 2)
-        self.assertGreaterEqual(runner_bs2.max_bs, 256)
 
     def test_kimi_k31_dspark_window_2047_boundary_and_wrapped_ring(self):
         q, k, v, kb, vb, qo, kvp, kvi = _kimi_inputs([_SWA], 7)

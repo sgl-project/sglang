@@ -7,7 +7,7 @@ import torch
 
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.kernels.ops.attention.verify_gqa_window_hip import (
-    _is_gfx950_device,
+    is_gfx950_device,
     verify_gqa_window_hip_fwd,
 )
 from sglang.test.ci.ci_register import register_amd_ci
@@ -54,7 +54,7 @@ def _kimi_inputs(prefix_lens, l_ext=7):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and _is_gfx950_device(torch.cuda.current_device()),
+    torch.cuda.is_available() and is_gfx950_device(torch.cuda.current_device()),
     "verify_gqa_window_hip requires ROCm gfx950",
 )
 class TestVerifyGqaWindowNumericsHip(CustomTestCase):

@@ -13,12 +13,11 @@ rows in FP64. Outputs match exact FP64 softmax and P*V over FP32 Q*K logits
 (and ``extend_attention_fwd`` within BF16/FP16 tolerance except where the
 baseline's lower-precision BF16/FP16 probability rounding or FP32 accumulation
 differs, e.g. flushing tiny probabilities, rounding opposite-signed weights, or
-overflowing intermediate sums); because split counts vary with batch size and
-FP64 addition is non-associative,
-bit-identical results across batch sizes are not guaranteed under catastrophic
-cancellation (>53-bit dynamic range between cancelling terms and residuals) or
-non-finite V values (``+inf`` rescaled by an underflowing split factor may
-become ``NaN``).
+overflowing intermediate sums). Because split counts vary with batch size and
+FP64 addition is non-associative, bit-identical results across batch sizes are
+not guaranteed under catastrophic cancellation (>53-bit dynamic range between
+cancelling terms and residuals) or non-finite V values (``+inf`` rescaled by an
+underflowing split factor may become ``NaN``).
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ from sglang.srt.utils import is_hip
 
 
 @functools.lru_cache(maxsize=None)
-def _is_gfx950_device(device_index: int) -> bool:
+def is_gfx950_device(device_index: int) -> bool:
     if not is_hip():
         return False
     arch = torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
@@ -131,8 +130,8 @@ def _verify_gqa_window_prefix_stage1_hip(
     R: tl.constexpr = BLOCK_H * L_EXT
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch_i64).to(tl.int64)
-    # Workaround: num_stages=2 miscompiles int64-IV loops on gfx950 (Triton 3.7 to 3.9);
-    # drop once test_int64_kv_indptr_large_batch_parity_and_graph_replay passes uncast.
+    # Workaround: Triton 3.7.0 num_stages=2 miscompiles int64-IV loops on gfx950; test_int64_*
+    # pass uncast on Triton 3.9.0, so drop this int32 cast once the minimum Triton is >= 3.9.
     seqlen_i64 = tl.maximum(
         0, tl.load(kv_indptr + cur_batch_i64 + 1).to(tl.int64) - cur_batch_kv_start_idx
     )
@@ -1060,7 +1059,7 @@ def _devices_and_dtypes_supported(
     if device.type != "cuda":
         return False
     device_index = torch.cuda.current_device() if device.index is None else device.index
-    if not _is_gfx950_device(device_index):
+    if not is_gfx950_device(device_index):
         return False
     if any(t.device != device for t in (*tensors, *metadata)):
         return False
@@ -1160,6 +1159,7 @@ def can_handle(
     bf16_dot: bool = False,
 ) -> bool:
     """Static shape/dtype/scalar gate (no D2H sync; safe inside HIP graph capture)."""
+    # Contract: scalars are host Python values from TritonAttnBackend.forward_extend.
     return (
         is_hip()
         and _scalars_supported(

@@ -10,7 +10,7 @@ import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
 from sglang.kernels.ops.attention.verify_gqa_window_hip import (
-    _is_gfx950_device,
+    is_gfx950_device,
     verify_gqa_window_hip_fwd,
 )
 from sglang.srt.layers.attention.triton_backend_hip import is_minimax_m31_dspark_draft
@@ -72,7 +72,7 @@ def _init_dspark_gqa_fastpath(
         not model_runner.spec_algorithm.is_dspark()
         or backend.use_mla
         or not backend.use_verify_shared_kv
-        or not _is_gfx950_device(model_runner.gpu_id)
+        or not is_gfx950_device(model_runner.gpu_id)
         or is_minimax_m31_dspark_draft(model_runner.model_config.hf_config)
     ):
         return
