@@ -27,7 +27,10 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend  # noqa:
 from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
     Mxfp8CuteDslMoEMethod,
 )
-from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
+from sglang.srt.mem_cache.sdsa_kv_pool import (  # noqa: E402
+    SdsaTokenToKVPool,
+    index_key_pool_info,
+)
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
@@ -185,11 +188,8 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
         )
         from sglang.srt.mem_cache.hicache_storage import PoolName
 
-        pool = SdsaTokenToKVPool.__new__(SdsaTokenToKVPool)
-        pool.page_size = 64
-        pool.full_attention_layer_id_mapping = {0: 0, 3: 1, 7: 2}
-        pool.sdsa_index_k_buffer_pool = list(torch.zeros(3, 128, 16).unbind(0))
-        (info,) = pool.get_device_pool_infos()
+        index_k_buffer_pool = list(torch.zeros(3, 128, 16).unbind(0))
+        info = index_key_pool_info(64, (0, 3, 7), index_k_buffer_pool)
         self.assertIs(info.pool_name, PoolName.INDEXER)
         self.assertIs(info.indices_from_pool, PoolName.KV)
         self.assertEqual(info.layer_ids, (0, 3, 7))
@@ -200,7 +200,7 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
         self.assertIs(buffer_info.key_layout, IndexKeyLayout.KEY_ROWS)
         self.assertEqual(buffer_info.compress_ratio, 1)
         # One key per KV slot, viewed as [slots, 1, dim] rows without a copy.
-        for buffer, source in zip(buffer_info.buffers, pool.sdsa_index_k_buffer_pool):
+        for buffer, source in zip(buffer_info.buffers, index_k_buffer_pool):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
 

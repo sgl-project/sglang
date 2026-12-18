@@ -41,6 +41,25 @@ SDSA_INDEX_DTYPE = torch.bfloat16
 SDSA_INDEX_PAGE = 64
 
 
+def index_key_pool_info(
+    page_size: int, layer_ids: tuple[int, ...], index_k_buffers: List[torch.Tensor]
+) -> DevicePoolInfo:
+    """The index keys as an INDEXER sidecar of the KV pool. They ride its slots
+    and page rows, one key per token (compress_ratio 1), as [slots, 1, dim] rows."""
+    return DevicePoolInfo(
+        pool_name=PoolName.INDEXER,
+        indices_from_pool=PoolName.KV,
+        layer_ids=layer_ids,
+        draft_may_omit=True,
+        buffer_info=IndexKeyBufferInfo(
+            page_size=page_size,
+            compress_ratio=1,
+            key_layout=IndexKeyLayout.KEY_ROWS,
+            buffers=tuple(b.unsqueeze(1) for b in index_k_buffers),
+        ),
+    )
+
+
 class SdsaTokenToKVPool(HybridLinearKVPool):
     """Hybrid full/linear KV pool plus a per-slot SDSA index-key cache."""
 
@@ -114,22 +133,12 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
         self.mem_usage = (k_size + v_size) / GB
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
-        # Full KV is supplied by full_kv_pool. The index keys ride its slots and
-        # page rows, one key per token (compress_ratio 1), as [slots, 1, dim] rows.
+        # Full KV is supplied by full_kv_pool.
         return (
-            DevicePoolInfo(
-                pool_name=PoolName.INDEXER,
-                indices_from_pool=PoolName.KV,
-                layer_ids=tuple(self.full_attention_layer_id_mapping),
-                draft_may_omit=True,
-                buffer_info=IndexKeyBufferInfo(
-                    page_size=self.page_size,
-                    compress_ratio=1,
-                    key_layout=IndexKeyLayout.KEY_ROWS,
-                    buffers=tuple(
-                        b.unsqueeze(1) for b in self.sdsa_index_k_buffer_pool
-                    ),
-                ),
+            index_key_pool_info(
+                self.page_size,
+                tuple(self.full_attention_layer_id_mapping),
+                self.sdsa_index_k_buffer_pool,
             ),
         )
 
