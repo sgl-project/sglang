@@ -84,14 +84,13 @@ __global__ void per_token_group_quant_8bit_kernel(
   local_absmax = GroupReduceMax(local_absmax, lane_id);
 
   float y_s = local_absmax / max_8bit;
-  if constexpr (SCALE_UE8M0) {
-    y_s = exp2f(ceilf(log2f(fmaxf(y_s, 1e-10f))));
-  }
-
-  // TODO can optimize
   scale_element_t y_s_quant;
   if constexpr (SCALE_UE8M0) {
-    y_s_quant = (uint8_t)(((int)log2f(y_s)) + 127);
+    const float y_s_clamped = fmaxf(y_s, 1e-10f);
+    const uint32_t bits = __float_as_uint(y_s_clamped);
+    const uint32_t exp_bits = ((bits >> 23) & 0xffu) + ((bits & 0x7fffffu) != 0u ? 1u : 0u);
+    y_s = __uint_as_float(exp_bits << 23);
+    y_s_quant = static_cast<uint8_t>(exp_bits);
   } else {
     y_s_quant = y_s;
   }
