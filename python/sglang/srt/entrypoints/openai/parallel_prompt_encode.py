@@ -409,9 +409,10 @@ class _SegmentEncoder:
 
         with self.lock:
             for text, ids in encoded.items():
+                # Empty encodings would retain text keys without using any token budget.
                 if (
                     text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and 0 < len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
