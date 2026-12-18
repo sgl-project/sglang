@@ -11,11 +11,16 @@ side stream before it routes (``join``), so its decide sees the copied experts a
 prediction takes a page-in off the critical path; a wrong one costs its copy and its victim slot.
 
 Installed for every pair of consecutive paged MoE layers whose second one routes by plain softmax
-top-k on a single-stream residual (the routers it was measured on: Qwen3-Next, Qwen3-30B;
-hyper-connection layers with ``hc_count > 1`` and other routers are skipped and logged).
-Runs in full CUDA-graph decode captures and eager steps; not inside breakable (prefill) graphs, whose
-segments could split the fork from its join. Only on CUDA-like devices, whose graphs run a side
-stream's kernels beside the main stream's.
+top-k (the routers it was measured on: Qwen3-Next, Qwen3-30B); other routers are skipped and logged.
+A hyper-connection target (``hc_count > 1``) is skipped as well, unless both layers hand over their
+streams as below. Runs in full CUDA-graph decode captures and eager steps; not inside breakable
+(prefill) graphs, whose segments could split the fork from its join. Only on CUDA-like devices,
+whose graphs run a side stream's kernels beside the main stream's.
+
+On hyper-connection layers (Qwen4) a layer's MoE input is a gated mix of several residual streams,
+so the previous layer's MoE input is a poor stand-in for it: there the router reads the next layer's
+own FFN read (``GatedResidual.predict_mix``) of the streams the predicting layer's FFN read took,
+for single-row batches only.
 """
 
 from __future__ import annotations
@@ -66,6 +71,8 @@ class Precopy:
         margin: float = MARGIN,
         max_copies: int = MAX_COPIES,
         blocks: Optional[int] = None,
+        target_mix=None,
+        max_rows: int = 0,
     ):
         executor = method.device_executor
         r = executor.residency
@@ -96,6 +103,11 @@ class Precopy:
         self.last = torch.full((k,), -1, **i32)
         self.last_stamp = torch.zeros(1, **i32)
         self.counts = torch.zeros(4, **i32)
+        # The target's FFN read (GatedResidual), or None to route the predicting layer's MoE input;
+        # ``streams`` is what the predicting layer's FFN read took, for batches of <= max_rows rows.
+        self.target_mix = target_mix
+        self.max_rows = max_rows
+        self.streams: Optional[torch.Tensor] = None
         # Inputs a captured side stream reads: kept as long as the graphs (the caching allocator
         # tracks a block's uses on its own stream only).
         self.keep: List[torch.Tensor] = []
@@ -108,12 +120,21 @@ class Precopy:
         target's next ``join`` waits for it."""
         from sglang.kernels.ops.moe.paged_experts import paged_experts_precopy_plan
 
+        streams, self.streams = self.streams, None
+        if self.target_mix is not None and hidden_states.shape[0] > self.max_rows:
+            # Several rows (speculative verify) share one prediction from row 0, and the extra
+            # mix did not pay for itself there: no pre-copy for these batches.
+            return
         r = self.residency
         dev = torch.get_device_module(self.weight.device)
         main = dev.current_stream()
         self.stream.wait_stream(main)
+        source = hidden_states if streams is None else streams
         with device_stream_context(self.stream):
-            x = hidden_states[:1]
+            if streams is None:
+                x = hidden_states[:1]
+            else:
+                x = self.target_mix.predict_mix(streams[:1])
             if x.dtype != self.weight.dtype:
                 x = x.to(self.weight.dtype)
             torch.mm(x, self.weight.t(), out=self.router_out)
@@ -143,9 +164,9 @@ class Precopy:
             done = dev.Event()
             done.record(self.stream)
         if is_device_stream_capturing(self.weight.device):
-            self.keep.append(hidden_states)
+            self.keep.append(source)
         else:
-            hidden_states.record_stream(self.stream)
+            source.record_stream(self.stream)
         r.precopy_join = done
 
 
@@ -207,6 +228,14 @@ def _copies_ahead(store) -> bool:
     return type(store).gather is HostExpertStore.gather
 
 
+def _ffn_read(layer):
+    from sglang.srt.layers.hyperconnection import GatedResidual
+
+    # Only hyper-connection decoder layers have one.
+    read = getattr(layer, "mlp_hyper_connection", None)
+    return read if isinstance(read, GatedResidual) else None
+
+
 def install(model) -> int:
     """Before the decode graphs are captured (the executors are final): link each paged MoE layer
     with a device executor to the next one whose routing the plan can predict; return how many
@@ -223,8 +252,8 @@ def install(model) -> int:
             and method.device_executor is not None
             and hasattr(getattr(m, "gate", None), "weight")
         ):
-            moes.append((m, method, getattr(layer, "hc_count", 1)))
-    if moes and any(m.device_executor.precopy_next is not None for _, m, _ in moes):
+            moes.append((m, method, _ffn_read(layer), getattr(layer, "hc_count", 1)))
+    if moes and any(m.device_executor.precopy_next is not None for _, m, _, _ in moes):
         return len(
             precopies
         )  # linked by an earlier capture (recapture keeps the links)
@@ -238,9 +267,12 @@ def install(model) -> int:
         return 0
     stream = None
     skipped = {}
-    for (_, method, _), (nxt, nxt_method, hc_count) in zip(moes, moes[1:]):
+    for (_, method, read, _), (nxt, nxt_method, nxt_read, hc_count) in zip(
+        moes, moes[1:]
+    ):
         why = _routing_ok(nxt)
-        if why is None and isinstance(hc_count, int) and hc_count > 1:
+        mixed = read is not None and nxt_read is not None
+        if why is None and not mixed and isinstance(hc_count, int) and hc_count > 1:
             why = "a hyper-connection residual"
         if why is None and not _copies_ahead(nxt_method.device_executor.store):
             why = "a store that plans its own copies"
@@ -265,7 +297,17 @@ def install(model) -> int:
             continue
         if stream is None:
             stream = create_device_stream(weight.device)
-        pre = Precopy(nxt_method, weight.data, top_k, stream)
+        pre = Precopy(
+            method=nxt_method,
+            weight=weight.data,
+            top_k=top_k,
+            stream=stream,
+            target_mix=nxt_read if mixed else None,
+            # Single-row batches only (non-speculative decode at batch size 1).
+            max_rows=1 if mixed else 0,
+        )
+        if mixed:
+            read.precopy = pre
         method.device_executor.precopy_next = pre
         precopies.append(pre)
     if skipped:
@@ -275,17 +317,30 @@ def install(model) -> int:
         )
     if not precopies:
         return 0
-    # cuBLAS sets up its workspace for a stream on the first GEMM there: do it before any capture.
+    mixed = [p for p in precopies if p.target_mix is not None]
+    # cuBLAS sets up its workspace for a stream on the first GEMM there, and the hyper-connection
+    # read builds its kernels on first use: do both before any capture.
     with device_stream_context(stream):
         p = precopies[0]
         x = torch.zeros(
             (1, p.weight.shape[1]), dtype=p.weight.dtype, device=p.weight.device
         )
         torch.mm(x, p.weight.t(), out=p.router_out)
+        if mixed:
+            hc = mixed[0].target_mix
+            hc.predict_mix(
+                torch.zeros(
+                    (1, hc.hc_count * hc.hidden_size),
+                    dtype=hc.params_dtype,
+                    device=p.weight.device,
+                )
+            )
     stream.synchronize()
     logger.info(
-        "Paged experts: pre-copy of predicted experts into %d of %d MoE layers",
+        "Paged experts: pre-copy of predicted experts into %d of %d MoE layers "
+        "(%d from the next layer's hyper-connection read, single-row batches only)",
         len(precopies),
         len(moes),
+        len(mixed),
     )
     return len(precopies)
