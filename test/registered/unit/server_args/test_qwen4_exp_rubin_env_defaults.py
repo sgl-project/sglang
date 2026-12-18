@@ -120,6 +120,24 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
         with patch.dict(os.environ, env, clear=True):
             self.assertFalse(envs.SGLANG_GREEDY_DRAFT_FASTPATH.get())
 
+    def test_every_rubin_layout_keeps_nonbitwise_smallm_routes_off(self):
+        # Rubin _TP inherits the GB300 _TP set, where both keys are "1"; the Rubin table must win.
+        fields = (
+            envs.SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_ROUTES,
+            envs.SGLANG_ENABLE_SM107_BF16_SMALLM_NONBITWISE_LOWM_ROUTES,
+        )
+        for max_running_requests in (1, 8):
+            with self.subTest(tp_size=4, max_running_requests=max_running_requests):
+                env = _rubin_defaults(_server(4, max_running_requests))
+                for field in fields:
+                    self.assertEqual(env.get(field.name), "0")
+        # No _TP1 table sets them, so their environ defaults must be off.
+        env = _rubin_defaults(_server(1, 128))
+        with patch.dict(os.environ, env, clear=True):
+            for field in fields:
+                self.assertNotIn(field.name, env)
+                self.assertFalse(field.get())
+
 
 if __name__ == "__main__":
     unittest.main()
