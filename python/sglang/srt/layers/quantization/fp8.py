@@ -1376,6 +1376,9 @@ class Fp8LinearMethod(LinearMethodBase):
                         self.use_per_token_if_dynamic = True
                         if use_aiter_bpreshuffle_gemm(*qweight.shape):
                             qweight = shuffle_weight(qweight.contiguous(), (16, 16))
+                        else:
+                            # The rowwise fallback transposes column scales for scaled_mm.
+                            weight_scale = weight_scale.reshape(-1, 1)
                 else:
                     # per-tensor quantization
                     qweight, weight_scale = input_to_float8(layer.weight)
