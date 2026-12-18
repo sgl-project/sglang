@@ -1480,7 +1480,6 @@ class ModelRunner:
             if (
                 not getattr(m, "supports_dcp_replicated_q_proj", False)
                 or m.w_kc is None
-                or (_is_npu and m.w_kc.dtype not in (torch.bfloat16, torch.float16))
                 or (
                     use_mla_preprocess
                     and not npu_dcp.can_replicate_q_with_mla_preprocess(m)

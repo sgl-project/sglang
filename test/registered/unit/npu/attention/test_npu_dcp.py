@@ -271,8 +271,6 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         self._prepare(mlapo=True)
         self.model.modules.assert_not_called()
         for obj, field, value in (
-            (self.layer, "w_kc", self.layer.w_kc.to(torch.int8)),
-            (self.layer, "w_kc", self.layer.w_kc.to(torch.float8_e4m3fn)),
             (self.proj, "scheme", None),
             (self.proj.scheme, "is_dynamic", False),
         ):
