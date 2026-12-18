@@ -221,6 +221,26 @@ def refit(url, transport, weights, tp):
     post(url, "continue_generation")
 
 
+def eager_zero_reference(checkpoint, url, server_args, poisoned, tp):
+    # Use the same devices sequentially so TP2 + HCCL still needs only three NPUs.
+    process = popen_launch_server(
+        str(checkpoint),
+        url,
+        timeout=600,
+        other_args=[
+            *server_args,
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
+        ],
+        device="npu",
+    )
+    try:
+        refit(url, "tensor", poisoned, tp)
+        return probe(url, eager=True)
+    finally:
+        kill_process_tree(process.pid)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -274,6 +294,10 @@ def main():
     if args.eager:
         server_args += ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
     else:
+        eager_ids, eager_zero = eager_zero_reference(
+            args.checkpoint, url, server_args, poisoned, args.tp
+        )
+        url = f"http://127.0.0.1:{get_free_port_below_ephemeral()}"
         server_args += ["--cuda-graph-max-bs-decode", "1"]
     process = popen_launch_server(
         str(args.checkpoint), url, timeout=600, other_args=server_args, device="npu"
@@ -283,12 +307,29 @@ def main():
         for transport in transports:
             # Exercise both directions with the transport under test.
             refit(url, transport, poisoned, args.tp)
-            _, changed = probe(url, args.eager)
+            changed_ids, changed = probe(url, args.eager)
             prefill_delta = (changed[:, 0] - cold[:, 0]).abs().max().item()
             assert prefill_delta > args.atol, (
                 "Zeroing the GDN convolution weights did not change prefill output "
                 f"(max logprob delta: {prefill_delta:.6f})"
             )
+            if not args.eager:
+                # The final generated token is never an input to a scored step.
+                assert [ids[:-1] for ids in changed_ids] == [
+                    ids[:-1] for ids in eager_ids
+                ], f"{transport}: zero-weight decode prefixes differ from eager"
+                torch.testing.assert_close(
+                    changed[:, 1:],
+                    eager_zero[:, 1:],
+                    atol=args.atol,
+                    rtol=0,
+                    msg=lambda msg: f"{transport}: zero-weight graph decode differs from eager: {msg}",
+                )
+                print(
+                    f"{transport}: zero-weight decode max logprob delta vs eager: "
+                    f"{(changed[:, 1:] - eager_zero[:, 1:]).abs().max().item():.6f}",
+                    flush=True,
+                )
             refit(url, transport, weights, args.tp)
             hot_ids, hot = probe(url, args.eager)
             torch.testing.assert_close(hot[:, :1], cold[:, :1], atol=args.atol, rtol=0)
