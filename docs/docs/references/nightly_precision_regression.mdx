@@ -1,4 +1,6 @@
-# Nightly Precision Regression Testing
+---
+title: Nightly Precision Regression Testing
+---
 
 ## Overview
 
