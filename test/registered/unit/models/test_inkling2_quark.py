@@ -4,6 +4,7 @@ experts (EP sharding included), FP8 attention, and the model built from a config
 import copy
 import functools
 import json
+import logging
 import re
 import sys
 import tempfile
@@ -29,6 +30,9 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 VARIANTS = ("UINT4-AWQ", "MXFP4-RTN", "UINT4-AWQ-AttnFP8", "MXFP4-RTN-AttnFP8")
 EXPERT_FORMAT = {v: "uint4_awq" if v.startswith("UINT4") else "mxfp4" for v in VARIANTS}
+# the native release's MXFP8 experts, which an export may keep (with_mxfp8_layers)
+MXFP8_LAYERS = (20, 21, 22, 23)
+HIP_EXPERTS = "sglang.kernels.ops.moe.inkling2_experts_hip"
 ATTENTION_FP8_LINEARS = ("wq_du", "wk_dv", "wv_dv", "wo_ud", "gate_attn")
 BF16, F32, U8, I32 = torch.bfloat16, torch.float32, torch.uint8, torch.int32
 E4M3 = torch.float8_e4m3fn
@@ -81,6 +85,19 @@ def quantization_config(variant: str) -> dict:
         ),
         quant_method="quark",
     )
+
+
+def with_mxfp8_layers(config, layers=MXFP8_LAYERS):
+    """``config`` with the experts of ``layers`` in MXFP8, as the native release has them,
+    one layer_quant_config entry each."""
+    mxfp8 = _weight_spec("fp8_e4m3", 32, scale_format="e8m0", is_dynamic=False)
+    experts = {
+        f"model.llm.layers.{n}.mlp.experts": dict(
+            weight=dict(mxfp8), input_tensors=dict(mxfp8, is_dynamic=True)
+        )
+        for n in layers
+    }
+    return {**config, "layer_quant_config": {**config["layer_quant_config"], **experts}}
 
 
 def _layout(config) -> Inkling2QuarkLayout:
@@ -259,6 +276,67 @@ def test_deterministic_inference_is_refused_for_mxfp4_only(monkeypatch):
     with pytest.raises(ValueError, match="enable-deterministic-inference"):
         _experts(monkeypatch, "MXFP4-RTN")
     assert _experts(monkeypatch, "UINT4-AWQ").expert_format == "uint4_awq"
+
+
+@pytest.mark.parametrize(
+    "config,lines",
+    [
+        (quantization_config("UINT4-AWQ-AttnFP8"), [f"format=uint4_awq kernel={HIP_EXPERTS} attention=fp8"]),
+        (quantization_config("MXFP4-RTN"), ["format=mxfp4 kernel=aiter.fused_moe attention=bf16"]),
+        (with_mxfp8_layers(quantization_config("MXFP4-RTN")), [
+            "format=mxfp4 kernel=aiter.fused_moe attention=bf16",
+            f"format=mxfp8 layers=20,21,22,23 kernel={HIP_EXPERTS}",
+        ]),
+    ],
+    ids=["uint4-attnfp8", "mxfp4", "mxfp4-mxfp8-layers"],
+)  # fmt: skip
+def test_the_log_names_each_expert_format_and_its_kernel(caplog, config, lines):
+    with caplog.at_level(logging.INFO):
+        _layout(config)
+    prefix = "Inkling2 Quark experts: "
+    assert [m.removeprefix(prefix) for m in caplog.messages if prefix in m] == lines
+
+
+def test_mxfp8_expert_layers_are_read_from_layer_quant_config():
+    layout = _layout(with_mxfp8_layers(quantization_config("MXFP4-RTN")))
+    assert layout.expert_format == "mxfp4"
+    assert layout.mxfp8_weights == {
+        f"model.llm.layers.{n}.mlp.experts.{leaf}"
+        for n in MXFP8_LAYERS
+        for leaf in ("w13_weight", "w2_weight")
+    }
+    assert layout.quantizes_input("model.llm.layers.20.mlp.experts.w2_weight")
+    assert not layout.quantizes_input("model.llm.layers.19.mlp.experts.w2_weight")
+
+
+def _mxfp8_entry(*path_and_value):
+    return _set(
+        "layer_quant_config", "model.llm.layers.21.mlp.experts", *path_and_value
+    )
+
+
+@pytest.mark.parametrize(
+    "variant,edit",
+    [
+        ("MXFP4-RTN", _mxfp8_entry("weight", "dtype", "fp4")),
+        ("MXFP4-RTN", _mxfp8_entry("weight", "group_size", 16)),
+        ("MXFP4-RTN", _mxfp8_entry("weight", "is_dynamic", True)),
+        ("MXFP4-RTN", _mxfp8_entry("input_tensors", None)),
+        ("MXFP4-RTN", _mxfp8_entry("input_tensors", "is_dynamic", False)),
+        ("MXFP4-RTN", _mxfp8_entry("input_tensors", "dtype", "fp4")),
+        # per-layer keys only, as Quark writes them
+        ("MXFP4-RTN", lambda config: config["layer_quant_config"].update(
+            {"model.llm.layers.2*.mlp.experts": config["layer_quant_config"].pop(
+                "model.llm.layers.21.mlp.experts")})),
+        # next to UINT4 experts
+        ("UINT4-AWQ", lambda config: None),
+    ],
+)  # fmt: skip
+def test_other_per_layer_expert_specs_are_refused(variant, edit):
+    config = copy.deepcopy(with_mxfp8_layers(quantization_config(variant)))
+    edit(config)
+    with pytest.raises(ValueError, match="next to fp4 experts only"):
+        _layout(config)
 
 
 FP8_PROJECTIONS = ("wk_dv", "wv_dv", "wq_du", "gate_attn")  # kvqr.fp8, in shard order
@@ -538,17 +616,77 @@ def test_expert_parallel_sums_are_reduced_over_the_expert_group(monkeypatch):
     assert torch.equal(routed.src2dst, torch.arange(5, dtype=I32))
 
 
-@pytest.mark.parametrize("variant", VARIANTS)
-def test_config_json_to_layout_to_the_real_model(tmp_path, variant):
+def _mxfp8_export(prefix):
+    """The native MXFP8 expert tensors of one layer: E4M3 weights (no NaN codes) and
+    E8M0 scale bytes."""
+    generator = torch.Generator().manual_seed(1)
+    tensors = {}
+    for name, (n, k) in (
+        ("w13", (2 * INTERMEDIATE, HIDDEN)),
+        ("w2", (HIDDEN, INTERMEDIATE)),
+    ):
+        shape = (EXPERTS, n, k)
+        tensors[f"{prefix}{name}_weight"] = torch.randint(
+            0, 0x7F, shape, generator=generator, dtype=U8
+        ).view(E4M3)
+        tensors[f"{prefix}{name}_weight_scale"] = torch.randint(
+            100, 140, (EXPERTS, n, k // 32), generator=generator, dtype=U8
+        )
+    return tensors
+
+
+@pytest.mark.parametrize("variant", ("MXFP4-RTN",))
+def test_mxfp8_layers_load_bitwise_next_to_quark_experts(monkeypatch, variant):
+    """Layer 0 holds Quark experts and layer 1 the native MXFP8 ones, built as
+    Inkling2MoE builds them; each tensor lands bitwise in its layer, and 4-bit tensors
+    under the MXFP8 layer's names are refused."""
+    for module in (quark, moe):
+        monkeypatch.setattr(module, "get_parallel", _parallel())
+    layout = _layout(with_mxfp8_layers(quantization_config(variant), layers=(1,)))
+    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
+    nn.Module.__init__(target)
+    target.visual, target.quant_config = None, layout
+    target.llm = nn.Module()
+    target.llm.layers = nn.ModuleList([nn.Module(), nn.Module()])
+    for number, layer in enumerate(target.llm.layers):
+        layer.mlp = nn.Module()
+        layer.mlp.experts = layout.experts_class(
+            _config(), EXPERTS, f"model.llm.layers.{number}.mlp.experts.", layout
+        )
+    native = target.llm.layers[1].mlp.experts
+    assert type(target.llm.layers[0].mlp.experts) is quark.Inkling2QuarkExperts
+    assert type(native) is moe.Inkling2Experts
+    assert native.quantize_w13 and native.quantize_w2
+    tensors = {**_export(variant), **_mxfp8_export("model.llm.layers.1.mlp.experts.")}
+    weights = list(load(save(tensors)).items())  # through safetensors
+    assert target.load_weights(weights) == set(dict(target.named_parameters()))
+    for name, value in weights:
+        layer = target.llm.layers[int(name.split(".")[3])]
+        actual = getattr(layer.mlp.experts, _leaf(name))
+        assert actual.dtype == value.dtype
+        assert torch.equal(actual.view(U8), value.view(U8)), name
+    four_bit = {k.replace(".0.", ".1."): v for k, v in _export(variant).items()}
+    with pytest.raises(ValueError, match="would change checkpoint precision"):
+        target.load_weights(list({**tensors, **four_bit}.items()))
+
+
+@pytest.mark.parametrize(
+    "variant,mxfp8_layers",
+    [pytest.param(v, (), id=v) for v in VARIANTS]
+    + [pytest.param(v, MXFP8_LAYERS, id=f"{v}+MXFP8") for v in ("MXFP4-RTN",)],
+)
+def test_config_json_to_layout_to_the_real_model(tmp_path, variant, mxfp8_layers):
     """config.json of an export -> generic Quark config -> layout -> the model on the
-    meta device, with the packed experts in every layer."""
+    meta device, with the packed experts in every layer (the native ones in the MXFP8
+    layers)."""
     from sglang.srt.configs.load_config import LoadConfig
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.model_loader.weight_utils import get_quant_config
     from sglang.srt.models.inkling2 import Inkling2LoopForConditionalGeneration
     from sglang.test.parallel_groups import parallel_scope
 
-    config = {**MINI_CONFIG, "quantization_config": quantization_config(variant)}
+    quantization = with_mxfp8_layers(quantization_config(variant), mxfp8_layers)
+    config = {**MINI_CONFIG, "quantization_config": quantization}
     (tmp_path / "config.json").write_text(json.dumps(config))
     model_config = ModelConfig(str(tmp_path), trust_remote_code=False)
     assert model_config.quantization == "quark"
@@ -564,10 +702,15 @@ def test_config_json_to_layout_to_the_real_model(tmp_path, variant):
     assert layout.expert_format == EXPERT_FORMAT[variant]
     assert model.llm.logits_processor.use_fp32_lm_head
     assert len(model.llm.layers) == 24
-    for layer in model.llm.layers:
-        assert isinstance(layer.mlp.experts, quark.Inkling2QuarkExperts)
+    for number, layer in enumerate(model.llm.layers):
         # 128 experts, hidden 2304, intermediate 1152
         w13 = layer.mlp.experts.w13_weight
+        if number in mxfp8_layers:
+            assert type(layer.mlp.experts) is moe.Inkling2Experts
+            assert (w13.shape, w13.dtype) == ((128, 2304, 2304), E4M3)
+            assert layer.mlp.experts.w13_scale.shape == (128, 2304, 72)
+            continue
+        assert isinstance(layer.mlp.experts, quark.Inkling2QuarkExperts)
         assert (w13.shape, w13.dtype) == (
             ((128, 2304, 1152), U8)
             if EXPERT_FORMAT[variant] == "mxfp4"

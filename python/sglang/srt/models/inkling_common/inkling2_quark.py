@@ -3,6 +3,7 @@ config.json, the FP8 attention glue, and the routed experts (MXFP4 on aiter, UIN
 the split-K expert GEMM) on the packed tensors in checkpoint layout."""
 
 import logging
+import re
 from functools import partialmethod
 
 import torch
@@ -64,12 +65,22 @@ class Inkling2Fp8Qkvr(torch.nn.ModuleDict):
         return out, None
 
 
+def _is_mx(quark_config, weight, activation, dtypes):
+    """Quark's MXFP4 check (1x32 blocks, E8M0 scales, static weights, dynamic
+    activations) for MX specs of other element dtypes, ``dtypes`` = (weight, input)."""
+    if ((weight or {}).get("dtype"), (activation or {}).get("dtype")) != dtypes:
+        return False
+    return quark_config._is_mx_fp4(
+        {**weight, "dtype": "fp4"}, {**activation, "dtype": "fp4"}
+    )
+
+
 class Inkling2QuarkLayout(Inkling2QuantConfig):
     """Expert format and FP8 attention of a Quark export, read from config.json; not a
     registered method."""
 
     def __init__(self, quark_config):
-        # No parameter groups: the Quark path never builds NVFP4/MXFP8 Inkling2Experts.
+        # No parameter groups: the MXFP8 experts of some layers are named below.
         super().__init__({"model": {"parameter_groups": []}})
         # FP32 logits like the native release; the base class default is BF16.
         self.unembed_output_dtype = torch.float32
@@ -105,12 +116,47 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
         self.attention_fp8 = config["layer_quant_config"].get(
             "model.llm.layers.*.attn.wq_du"
         )
+        # an fp4 export may keep the native release's MXFP8 experts in some layers, one
+        # layer_quant_config entry each; Inkling2MoE builds Inkling2Experts for them
+        mxfp8_layers = []
+        for name, spec in config["layer_quant_config"].items():
+            if not name.endswith(".mlp.experts"):
+                continue
+            layer = re.fullmatch(r"model\.llm\.layers\.(\d+)\.mlp\.experts", name)
+            mxfp8 = ("fp8_e4m3", "fp8_e4m3")
+            if not (
+                layer
+                and dtype == "fp4"
+                and _is_mx(
+                    quark_config, spec.get("weight"), spec.get("input_tensors"), mxfp8
+                )
+            ):
+                raise ValueError(
+                    "Inkling2 Quark exports may give the experts of a layer the MXFP8 "
+                    "spec (fp8_e4m3 per_group 32 E8M0 weights and dynamic activations) "
+                    f"next to fp4 experts only; the export has {name}: {spec!r}"
+                )
+            mxfp8_layers.append(int(layer[1]))
+            self.mxfp8_weights |= {f"{name}.w13_weight", f"{name}.w2_weight"}
         logger.info(
             "Inkling2 Quark experts: format=%s kernel=%s attention=%s",
             self.expert_format,
             "aiter.fused_moe" if dtype == "fp4" else experts_hip.__name__,
             "fp8" if self.attention_fp8 else "bf16",
         )
+        if mxfp8_layers:
+            logger.info(
+                "Inkling2 Quark experts: format=mxfp8 layers=%s kernel=%s",
+                ",".join(map(str, sorted(mxfp8_layers))),
+                experts_hip.__name__,
+            )
+
+    def experts_class(self, config, num_experts, checkpoint_prefix, quant_config):
+        """Called by Inkling2MoE in place of a class: the native Inkling2Experts for the
+        MXFP8 experts of a layer, Inkling2QuarkExperts for the others."""
+        native = checkpoint_prefix + "w13_weight" in self.mxfp8_weights
+        cls = Inkling2Experts if native else Inkling2QuarkExperts
+        return cls(config, num_experts, checkpoint_prefix, quant_config)
 
     def attention_slot(self, name, projection, index):
         """(name, shard id) of a qkvr projection. With AttnFP8, q, k, v and gate go to
@@ -338,6 +384,3 @@ class Inkling2QuarkExperts(nn.Module):
             down, flat, (None, None, None), start, num_local, top_k, round_bf16=True
         )
         return self.finish_forward(sums, combine, x.dtype)
-
-
-Inkling2QuarkLayout.experts_class = Inkling2QuarkExperts
