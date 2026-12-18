@@ -12,19 +12,32 @@ It applies on gfx950 with the experts of every layer on AITER's fused MoE, EP ov
 to plain extend steps of MIN_TOKENS up to the chunked-prefill size (``wanted`` and ``applies``). It changes the
 numerics: one INT4 quantization per sum instead of two per all-reduce, and the attention input passes
 through FP8.
+
+The layers' reduce-scatters and gathers run on AITER's FlyDSL row-block collectives (FlyDSLQuickRsAg) where AITER
+has them and they serve the group, else on QuickRsAg (``_Comms``).
 """
 
+import logging
 from contextlib import contextmanager
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.communication import quick_rs_ag_hip
-from sglang.kernels.ops.communication.quick_rs_ag_hip import INT4, RAW, QuickRsAg
+from sglang.kernels.ops.communication.quick_rs_ag_hip import (
+    FP,
+    INT4,
+    INT6,
+    INT8,
+    RAW,
+    QuickRsAg,
+)
 from sglang.kernels.ops.quantization import inkling2_fp8_rows
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
+
+logger = logging.getLogger(__name__)
 
 # Short-convolution width - 1: the rows of history a window carries before its block.
 HALO = 3
@@ -32,12 +45,14 @@ HALO = 3
 MIN_TOKENS = 8192
 # The q / k / v gather of a global layer (3 bf16 rows per token) is the largest call on the layers' instance.
 _GATHER_ROW_BYTES = 3 * 2
+# The level names of AITER's FlyDSLQuickRsAg for QuickRsAg's level numbers.
+_AITER_LEVELS = {FP: "FP", INT8: "INT8", INT6: "INT6", INT4: "INT4", RAW: "RAW"}
 
 
 class _Comms:
-    """The layers' collectives alternate AG RS AG RS on one QuickRsAg, as it requires; the gathers of the final
-    hidden and of any captured hidden states (extra all-gathers per step) go through PyNccl, which has no
-    alternation rule."""
+    """The layers' collectives (per layer AG RS AG RS) run on AITER's FlyDSLQuickRsAg where ``_aiter_layers``
+    finds it, else on one QuickRsAg, whose calls must alternate. The gathers of the final hidden and of any
+    captured hidden states (extra all-gathers per step) go through PyNccl, which has no alternation rule."""
 
     def __init__(self, max_tokens: int, hidden: int):
         group = get_parallel().attn_tp_group
@@ -45,10 +60,53 @@ class _Comms:
         # PyNccl: exact collectives that CUDA graphs can capture (a torch.distributed collective inside a captured
         # prefill graph trips the NCCL watchdog's event queries: hipErrorCapturedEvent).
         self.pynccl = group.require_pynccl_comm("Inkling2 prefill SP")
-        self.layers = QuickRsAg(
-            group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, INT4
-        )
+        max_bytes = max_tokens * hidden * _GATHER_ROW_BYTES
+        layers = _aiter_layers(group.cpu_group, self.world, max_bytes)
+        self.layers = layers or QuickRsAg(group.cpu_group, max_bytes, INT4)
         self.max_tokens = max_tokens
+
+
+class _AiterRsAg:
+    """AITER's FlyDSLQuickRsAg (ROCm/aiter#9522) behind the QuickRsAg calls SpStep makes. Its calls need not
+    alternate. Its INT4 reduce-scatter quantizes in groups of 16 with an E5M2 scale (QuickRsAg: 32 with an fp16
+    scale), so its sums are not bitwise QuickRsAg's; the RAW gathers are exact on both."""
+
+    def __init__(self, engine):
+        self.engine = engine
+
+    def reduce_scatter(self, full: torch.Tensor, halo_rows: int = 0) -> torch.Tensor:
+        return self.engine.reduce_scatter(full, halo_rows=halo_rows)
+
+    def all_gather(self, shard: torch.Tensor, level: int) -> torch.Tensor:
+        return self.engine.all_gather(shard, level=_AITER_LEVELS[level])
+
+    def all_gather_parts(self, *parts: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return self.engine.all_gather_parts(*parts)
+
+
+def _aiter_layers(group, world: int, max_bytes: int) -> _AiterRsAg | None:
+    """AITER's FlyDSLQuickRsAg at INT4 if this AITER has it and it serves ``world`` ranks here (FlyDSL, gfx950,
+    xGMI, 2, 4 or 8 ranks), else None. Every rank decides the same: ``supported`` reads the node, and the
+    constructor raises on every rank if any rank cannot build, so all ranks fall back together."""
+    try:
+        from aiter.dist.device_communicators.flydsl_backends import FlyDSLQuickRsAg
+    except ImportError:
+        return None
+    if not FlyDSLQuickRsAg.supported(world):
+        return None
+    try:
+        engine = FlyDSLQuickRsAg(group, level=_AITER_LEVELS[INT4], max_bytes=max_bytes)
+    except Exception:
+        logger.warning(
+            "Inkling2 prefill SP: AITER's FlyDSLQuickRsAg failed to build; using QuickRsAg",
+            exc_info=True,
+        )
+        return None
+    logger.info(
+        "Inkling2 prefill SP: reduce-scatters and gathers on AITER's FlyDSLQuickRsAg (INT4, %.1f MiB inbox)",
+        engine.inbox_bytes / 2**20,
+    )
+    return _AiterRsAg(engine)
 
 
 _COMMS: _Comms | None = None
