@@ -1898,7 +1898,7 @@ class TritonAttnBackend(AttentionBackend):
         num_tokens_per_req = self._target_verify_num_tokens_per_req(
             forward_batch.spec_info
         )
-        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
+        k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv_rows()
         qv = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         ov = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
         if not (
@@ -2161,8 +2161,7 @@ class TritonAttnBackend(AttentionBackend):
             q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
             k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
             v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            k_buf, v_buf = self.kv_layers.read(layer.layer_id).kv_rows()
             if _dsv.can_handle(
                 q3,
                 k3,
@@ -2245,8 +2244,7 @@ class TritonAttnBackend(AttentionBackend):
                 k if self.use_verify_shared_kv else k.contiguous(),
                 v if self.use_verify_shared_kv else v.contiguous(),
                 o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                self.kv_layers.read(layer.layer_id).key(),
-                self.kv_layers.read(layer.layer_id).value(),
+                *self.kv_layers.read(layer.layer_id).kv_rows(),
                 self.forward_metadata.qo_indptr,
                 kv_indptr,
                 kv_indices,
