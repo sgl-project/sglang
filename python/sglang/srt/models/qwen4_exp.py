@@ -121,6 +121,7 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_model,
     get_parallel,
+    get_spec,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
@@ -2647,6 +2648,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
     capture_hc_with_aux = False
+    capture_mtp_target_hidden = False
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
@@ -2691,6 +2693,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+        self.capture_mtp_target_hidden = get_spec().speculative_algorithm is not None
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -2721,6 +2724,11 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 output.hidden_states = torch.cat(
                     (output.hidden_states, hc_hidden_states), dim=-1
                 )
+            elif (
+                self.capture_mtp_target_hidden
+                and forward_batch.capture_hidden_mode.is_full()
+            ):
+                output.mtp_target_hidden_states = hc_hidden_states
         return output
 
     def _load_qwen4_exp_ple_buffer(

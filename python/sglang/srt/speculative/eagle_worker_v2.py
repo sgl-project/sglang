@@ -196,10 +196,12 @@ def _select_target_hidden_states_for_draft(
 ) -> Optional[torch.Tensor]:
     """Select target hidden states feeding native MTP/EAGLE draft extend.
 
-    When target auxiliary hidden-state capture (DFLASH/DSPARK) is active,
-    ``logits_output.hidden_states`` holds packed aux layers while
-    ``logits_output.last_hidden_states`` holds the post-norm target output.
+    Multi-stream HC targets expose uncontracted HC streams on
+    ``mtp_target_hidden_states`` when ``hidden_states`` holds packed aux layers;
+    standard targets expose post-norm states on ``last_hidden_states``.
     """
+    if logits_output.mtp_target_hidden_states is not None:
+        return logits_output.mtp_target_hidden_states
     if logits_output.last_hidden_states is not None:
         return logits_output.last_hidden_states
     return logits_output.hidden_states

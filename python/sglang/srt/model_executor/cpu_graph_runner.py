@@ -1933,6 +1933,11 @@ class CPUGraphRunner:
                     if output.last_hidden_states is not None
                     else None
                 ),
+                mtp_target_hidden_states=(
+                    output.mtp_target_hidden_states[: self.raw_num_token]
+                    if output.mtp_target_hidden_states is not None
+                    else None
+                ),
             )
 
     def get_spec_info(self, num_tokens: int):
@@ -2521,6 +2526,10 @@ class CPUGraphRunner:
                 output.hidden_states = output.hidden_states[:raw_num_tokens]
             if output.last_hidden_states is not None:
                 output.last_hidden_states = output.last_hidden_states[:raw_num_tokens]
+            if output.mtp_target_hidden_states is not None:
+                output.mtp_target_hidden_states = output.mtp_target_hidden_states[
+                    :raw_num_tokens
+                ]
         return output
 
 

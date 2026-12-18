@@ -967,5 +967,632 @@ def test_select_target_hidden_states_for_draft_prefers_last_hidden_over_aux():
     assert _select_target_hidden_states_for_draft(out_plain) is last
 
 
+# --- Multi-stream HC target & draft adapters (Qwen4Exp & DeepSeek-V4) --------
+
+
+def test_select_target_hidden_states_prefers_mtp_target_hc_over_last_hidden():
+    aux = torch.randn(4, 12)
+    last = torch.randn(4, 4)
+    hc = torch.randn(4, 16)
+    out = LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=aux,
+        last_hidden_states=last,
+        mtp_target_hidden_states=hc,
+    )
+    assert _select_target_hidden_states_for_draft(out) is hc
+
+
+def test_dp_post_forward_mlp_sync_batch_unpads_mtp_target_hidden_states():
+    # Case 1: EXTEND (unpads to _original_num_tokens = 5)
+    fb = ForwardBatch.__new__(ForwardBatch)
+    fb.forward_mode = ForwardMode.EXTEND
+    fb.capture_hidden_mode = CaptureHiddenMode.FULL
+    fb.batch_size = 2
+    fb._original_forward_mode = None
+    fb._original_batch_size = None
+    fb._original_num_tokens = 5
+    fb.seq_lens_sum = 5
+    fb.positions = torch.arange(8)
+    fb.seq_lens = torch.tensor([3, 2, 0])
+    fb.req_pool_indices = torch.arange(3)
+    fb.req_pool_indices_cpu = None
+    fb.seq_lens_cpu = None
+    fb.spec_info = None
+
+    logits_out = LogitsProcessorOutput(
+        next_token_logits=torch.randn(8, 16),
+        hidden_states=torch.randn(8, 12),
+        last_hidden_states=torch.randn(8, 4),
+        mtp_target_hidden_states=torch.randn(8, 16),
+    )
+    fb.post_forward_mlp_sync_batch(logits_out)
+
+    assert logits_out.hidden_states.shape == (5, 12)
+    assert logits_out.last_hidden_states.shape == (5, 4)
+    assert logits_out.mtp_target_hidden_states.shape == (5, 16)
+
+    # Case 2: TARGET_VERIFY (unpads to bs * num_tokens_per_req = 4)
+    fb_verify = ForwardBatch.__new__(ForwardBatch)
+    fb_verify.forward_mode = ForwardMode.TARGET_VERIFY
+    fb_verify.capture_hidden_mode = CaptureHiddenMode.FULL
+    fb_verify.batch_size = 2
+    fb_verify._original_forward_mode = None
+    fb_verify._original_batch_size = None
+    fb_verify._original_num_tokens = 4
+    fb_verify.spec_info = SimpleNamespace(
+        spec_input_type=SpecInputType.EAGLE_VERIFY,
+        num_tokens_per_req=2,
+        is_draft_input=lambda: False,
+    )
+    logits_verify = LogitsProcessorOutput(
+        next_token_logits=torch.randn(6, 16),
+        hidden_states=torch.randn(6, 12),
+        last_hidden_states=torch.randn(6, 4),
+        mtp_target_hidden_states=torch.randn(6, 16),
+    )
+    fb_verify.post_forward_mlp_sync_batch(logits_verify)
+    assert logits_verify.hidden_states.shape == (4, 12)
+    assert logits_verify.last_hidden_states.shape == (4, 4)
+    assert logits_verify.mtp_target_hidden_states.shape == (4, 16)
+
+
+def test_graph_runners_and_swa_replay_slice_mtp_target_hidden_states():
+    from sglang.srt.model_executor.encoder_swa_replay import (
+        drop_folded_rows,
+    )
+    from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+        DecodeCudaGraphRunner,
+    )
+    from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+        PrefillCudaGraphRunner,
+    )
+
+    # 1. Non-power-of-2 batch (bs=3, draft_tokens=2 -> raw_num_token=6) replaying
+    # a bs=4 (8-token) TARGET_VERIFY decode CUDA graph.
+    captured_out = LogitsProcessorOutput(
+        next_token_logits=torch.randn(8, 16),
+        hidden_states=torch.randn(8, 12),
+        last_hidden_states=torch.randn(8, 4),
+        mtp_target_hidden_states=torch.randn(8, 16),
+    )
+    dec_runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+    dec_runner.model_runner = SimpleNamespace(device_timer=None, is_draft_worker=False)
+    dec_runner.backend = SimpleNamespace(
+        supports_shared_read_events=False,
+        replay_session=nullcontext,
+        prepare_replay=lambda _fb: True,
+        replay=lambda _key, _fb: captured_out,
+    )
+    dec_runner.model_context = nullcontext
+    dec_runner._replay_graph_key = SimpleNamespace(size=4, attention_variant="default")
+    dec_runner.ragged_verify_mode = False
+    dec_runner._process_output_after_replay = lambda out, _fb: out
+    dec_runner.is_dllm = False
+    dec_runner.raw_num_token = 6
+
+    fb_verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=3)
+    with patch(
+        "sglang.srt.model_executor.runner.decode_cuda_graph_runner.device_timer_ctx",
+        lambda *_a: nullcontext(),
+    ):
+        replayed = dec_runner.execute(fb_verify)
+    assert replayed.next_token_logits.shape == (6, 16)
+    assert replayed.hidden_states.shape == (6, 12)
+    assert replayed.last_hidden_states.shape == (6, 4)
+    assert replayed.mtp_target_hidden_states.shape == (6, 16)
+    torch.testing.assert_close(
+        replayed.mtp_target_hidden_states, captured_out.mtp_target_hidden_states[:6]
+    )
+
+    # 2. PrefillCudaGraphRunner._trim_logits_output preserves & slices mtp_target_hidden_states.
+    pre_runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+    pre_runner.model_runner = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.EAGLE)
+    pre_runner._is_full_backend = True
+    pre_runner.raw_bs = 2
+    pre_runner.raw_num_tokens = 5
+    trimmed = pre_runner._trim_logits_output(captured_out)
+    assert trimmed.next_token_logits.shape == (2, 16)
+    assert trimmed.hidden_states.shape == (5, 12)
+    assert trimmed.last_hidden_states.shape == (5, 4)
+    assert trimmed.mtp_target_hidden_states.shape == (5, 16)
+
+    # 3. encoder_swa_replay.drop_folded_rows slices mtp_target_hidden_states.
+    folded = SimpleNamespace(
+        num_rows=6,
+        keep_rows=torch.tensor([1, 2, 4, 5]),
+    )
+    folded_out = LogitsProcessorOutput(
+        next_token_logits=torch.randn(2, 16),
+        hidden_states=torch.randn(6, 12),
+        last_hidden_states=torch.randn(6, 4),
+        mtp_target_hidden_states=torch.randn(6, 16),
+    )
+    drop_folded_rows(logits_output=folded_out, folded=folded, tail_lens=None)
+    assert folded_out.hidden_states.shape == (4, 12)
+    assert folded_out.last_hidden_states.shape == (4, 4)
+    assert folded_out.mtp_target_hidden_states.shape == (4, 16)
+
+
+def test_qwen4_exp_mtp_keeps_contracted_full_states_on_last_hidden_and_hc_on_hidden():
+    from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+    stub = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+    stub.hc_count = 4
+    stub.hidden_size = 2
+
+    contracted = torch.randn(5, 2)
+    hc_states = torch.randn(5, 8)
+
+    fb_full = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        extend_seq_lens=torch.tensor([3, 2]),
+        spec_info=SimpleNamespace(select_index=None),
+    )
+    stub.capture_contracted_hidden = True
+    if True:
+        out_full = LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=contracted
+        )
+        stub._set_hc_logits_hidden_states(out_full, hc_states, fb_full)
+        assert out_full.last_hidden_states is contracted
+        assert out_full.hidden_states.shape == (2, 8)
+        torch.testing.assert_close(out_full.hidden_states, hc_states[[2, 4]])
+
+        fb_last = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.LAST,
+            extend_seq_lens=torch.tensor([3, 2]),
+            spec_info=SimpleNamespace(select_index=None),
+        )
+        out_last = LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=contracted
+        )
+        stub._set_hc_logits_hidden_states(out_last, hc_states, fb_last)
+        assert out_last.last_hidden_states is None
+        torch.testing.assert_close(out_last.hidden_states, hc_states[[2, 4]])
+
+    # When capture_contracted_hidden is False, last_hidden_states stays None.
+    stub.capture_contracted_hidden = False
+    if True:
+        out_no_cap = LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=contracted
+        )
+        stub._set_hc_logits_hidden_states(out_no_cap, hc_states, fb_full)
+        assert out_no_cap.last_hidden_states is None
+
+
+def test_deepseek_v4_nextn_real_logits_processor_and_prefill_cp_path():
+    from sglang.srt.model_executor.runner import eager_runner
+    from sglang.srt.models import deepseek_v4
+    from sglang.srt.models.deepseek_v4_nextn import DeepseekV4ForCausalLMNextN
+
+    contracted = torch.randn(4, 2)
+    pre_hc_head = torch.randn(4, 8)
+    ids = torch.zeros(4, dtype=torch.long)
+    pos = torch.arange(4, dtype=torch.long)
+
+    with (
+        published_topology(
+            enable_return_mtp_hidden_states=True,
+            disable_radix_cache=True,
+        ),
+        patch(
+            "sglang.srt.layers.logits_processor.lm_head_vp_group",
+            return_value=None,
+        ),
+    ):
+        stub = DeepseekV4ForCausalLMNextN.__new__(DeepseekV4ForCausalLMNextN)
+        nn.Module.__init__(stub)
+        stub.pp_group = SimpleNamespace(is_last_rank=True)
+        stub.capture_aux_hidden_states = False
+        stub.capture_contracted_hidden = True
+        stub.model = lambda _ids, _pos, _fb, **_kw: (contracted, pre_hc_head)
+        stub.lm_head = nn.Linear(2, 12, bias=False)
+        stub.logits_processor = LogitsProcessor(
+            SimpleNamespace(vocab_size=12), skip_all_gather=True
+        )
+        LogitsProcessor.disable_target_aux_capture(stub)
+
+        meta_full = LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            extend_seq_lens=torch.tensor([2, 2]),
+        )
+        out_full = stub.forward(ids, pos, meta_full)
+        torch.testing.assert_close(out_full.hidden_states, pre_hc_head)
+        torch.testing.assert_close(out_full.last_hidden_states, contracted)
+        assert out_full.next_token_logits.shape == (2, 12)
+
+        meta_last = LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.LAST,
+            extend_seq_lens=torch.tensor([2, 2]),
+        )
+        out_last = stub.forward(ids, pos, meta_last)
+        torch.testing.assert_close(out_last.hidden_states, pre_hc_head[[1, 3]])
+        assert out_last.last_hidden_states is None
+
+        # Prefill CP path: EagerRunner._execute_extend_cp invokes model.model(...)
+        # followed by model.postprocess_cp_output(...), bypassing model.forward(...).
+        @nullcontext
+        def _unused():
+            pass
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _fake_cp_shard(*_args):
+            yield torch.zeros(2, 2), torch.arange(2), torch.zeros(2, dtype=torch.long)
+
+        cp_fb = ForwardBatch.__new__(ForwardBatch)
+        cp_fb.input_ids = ids
+        cp_fb.positions = pos
+        cp_fb.forward_mode = ForwardMode.EXTEND
+        cp_fb.capture_hidden_mode = CaptureHiddenMode.FULL
+        cp_fb.extend_seq_lens = torch.tensor([2, 2])
+        cp_fb.extend_seq_lens_cpu = [2, 2]
+        cp_fb.extend_logprob_start_lens_cpu = [2, 2]
+        cp_fb.extend_prefix_lens_cpu = [0, 0]
+        cp_fb.return_logprob = False
+        cp_fb.top_logprobs_nums = None
+        cp_fb.token_ids_logprobs = None
+        cp_fb.input_candidate_selectors = None
+        cp_fb.extend_input_logprob_token_ids_gpu = None
+        cp_fb.next_token_logits_buffer = None
+        cp_fb.is_prefill_only = False
+        cp_fb.attn_tp_sequence_sharded = False
+        cp_fb.beam = None
+        cp_fb.global_num_tokens_gpu = None
+        cp_fb.dp_local_start_pos = None
+        cp_fb.dp_local_num_tokens = None
+        cp_fb.global_dp_buffer_len = None
+        cp_fb.global_num_tokens_for_logprob_cpu = None
+        cp_fb.global_num_tokens_for_logprob_gpu = None
+        cp_fb.mm_input_embeds = None
+        cp_fb.token_indices_to_pool = None
+        cp_fb.spec_info = None
+        cp_fb.attn_cp_metadata = object()
+
+        stub.model = lambda *_a, **_kw: (contracted[:2], pre_hc_head[:2])
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=stub))
+        with (
+            patch.object(eager_runner, "cp_shard_model_inputs", _fake_cp_shard),
+            patch.object(
+                deepseek_v4,
+                "cp_gather_after_forward",
+                side_effect=lambda _val, _fb, _stream: (contracted, pre_hc_head),
+            ),
+            patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            out_cp = eager_runner.EagerRunner._execute_extend_cp(
+                runner, cp_fb, {"input_embeds": torch.zeros(4, 2)}
+            )
+        torch.testing.assert_close(out_cp.hidden_states, pre_hc_head)
+        torch.testing.assert_close(out_cp.last_hidden_states, contracted)
+
+
+def test_qwen4_exp_and_deepseek_v4_targets_expose_mtp_target_only_with_draft():
+    from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+    from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    qwen_stub = Qwen4ExpForConditionalGeneration.__new__(
+        Qwen4ExpForConditionalGeneration
+    )
+    qwen_stub.pp_group = SimpleNamespace(is_last_rank=True)
+    qwen_stub.capture_aux_hidden_states = True
+    qwen_stub.capture_hc_with_aux = False
+    qwen_stub.capture_mtp_target_hidden = True
+    hc_target = torch.randn(3, 8)
+    qwen_stub.model = SimpleNamespace(last_hc_hidden_states=hc_target)
+    aux_layers = [torch.randn(3, 2) for _ in range(3)]
+    aux_packed = torch.cat(aux_layers, dim=-1)
+    last_contracted = torch.randn(3, 2)
+    meta_full = LogitsMetadata(
+        forward_mode=ForwardMode.EXTEND,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        extend_seq_lens=torch.tensor([3]),
+    )
+
+    # 1. Combined aux + MTP capture (speculative_algorithm == "NEXTN"):
+    # exposes mtp_target_hidden_states and leaves hidden_states_token_indices=None.
+    with (
+        published_topology(
+            enable_return_aux_hidden_states=True,
+            aux_hidden_state_capture="dspark",
+            return_aux_hidden_state_layer_ids=[1, 2, 3],
+            enable_return_mtp_hidden_states=True,
+            disable_radix_cache=True,
+        ),
+        patch(
+            "sglang.srt.layers.logits_processor.lm_head_vp_group",
+            return_value=None,
+        ),
+    ):
+        with patch(
+            "sglang.srt.models.qwen3_vl.Qwen3VLForConditionalGeneration.forward",
+            return_value=LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=aux_packed,
+                last_hidden_states=last_contracted,
+            ),
+        ):
+            out_qwen = qwen_stub.forward(
+                torch.zeros(3, dtype=torch.long), torch.arange(3), meta_full
+            )
+        assert out_qwen.hidden_states is aux_packed
+        assert out_qwen.last_hidden_states is last_contracted
+        assert out_qwen.mtp_target_hidden_states is hc_target
+
+        # DMTPWorkerV2 inference path (capture_hc_with_aux=True) keeps concatenating
+        # HC onto hidden_states and leaves mtp_target_hidden_states=None.
+        qwen_stub.capture_hc_with_aux = True
+        with patch(
+            "sglang.srt.models.qwen3_vl.Qwen3VLForConditionalGeneration.forward",
+            return_value=LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=aux_packed,
+                last_hidden_states=last_contracted,
+            ),
+        ):
+            out_dmtp = qwen_stub.forward(
+                torch.zeros(3, dtype=torch.long), torch.arange(3), meta_full
+            )
+        assert out_dmtp.hidden_states.shape == (3, 14)
+        assert out_dmtp.mtp_target_hidden_states is None
+        qwen_stub.capture_hc_with_aux = False
+
+        # Real DeepseekV4ForCausalLM._get_dspark_prefill_tail + real LogitsProcessor
+        dsv4_stub = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+        nn.Module.__init__(dsv4_stub)
+        dsv4_stub.capture_aux_hidden_states = True
+        dsv4_stub.capture_mtp_target_hidden = True
+        dsv4_stub.model = SimpleNamespace(late_layer_start=None)
+        dsv4_stub.lm_head = nn.Linear(2, 12, bias=False)
+        dsv4_stub.logits_processor = LogitsProcessor(
+            SimpleNamespace(vocab_size=12), skip_all_gather=True
+        )
+        pre_hc_head = torch.randn(3, 8)
+        out_dsv4 = dsv4_stub._postprocess_output(
+            ((last_contracted, pre_hc_head), aux_packed),
+            torch.zeros(3, dtype=torch.long),
+            meta_full,
+        )
+        torch.testing.assert_close(out_dsv4.hidden_states, aux_packed)
+        torch.testing.assert_close(out_dsv4.last_hidden_states, last_contracted)
+        assert out_dsv4.mtp_target_hidden_states is pre_hc_head
+        assert out_dsv4.hidden_states_token_indices is None
+
+    # 2. Standalone aux capture (capture_mtp_target_hidden=False when no draft):
+    # does NOT retain mtp_target_hidden_states.
+    qwen_stub.capture_mtp_target_hidden = False
+    if True:
+        with patch(
+            "sglang.srt.models.qwen3_vl.Qwen3VLForConditionalGeneration.forward",
+            return_value=LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=aux_packed,
+                last_hidden_states=last_contracted,
+            ),
+        ):
+            out_standalone = qwen_stub.forward(
+                torch.zeros(3, dtype=torch.long), torch.arange(3), meta_full
+            )
+        assert out_standalone.mtp_target_hidden_states is None
+
+
+def test_deepseek_v41_disables_decoder_swa_bounded_replay_for_aux_capture():
+    from sglang.srt.arg_groups import deepseek_v4_hook
+    from sglang.srt.arg_groups.validation_hook import handle_aux_hidden_state_capture
+    from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+
+    fake_mc = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v41"))
+    fake_cuda = SimpleNamespace(is_cuda=True, is_hip=False)
+
+    # Without aux capture, DeepSeek-V4.1 resolves enable_decoder_swa_bounded_replay=True.
+    args_plain = ServerArgs(model_path="dummy", cuda_graph_config=CudaGraphConfig())
+    with (
+        patch.object(deepseek_v4_hook, "model_config_of", return_value=fake_mc),
+        patch.object(deepseek_v4_hook, "get_platform", return_value=fake_cuda),
+    ):
+        deepseek_v4_hook.validate_deepseek_v41_features(args_plain)
+    assert (
+        deepseek_v4_hook.resolving_view(args_plain).enable_decoder_swa_bounded_replay
+        is True
+    )
+
+    # With --enable-return-aux-hidden-states, it auto-resolves to False, preventing
+    # late_layer_start from populating hidden_states_token_indices.
+    args = ServerArgs(
+        model_path="dummy",
+        enable_return_aux_hidden_states=True,
+        speculative_algorithm="DSPARK",
+        return_aux_hidden_state_layer_ids=[4, 8],
+        cuda_graph_config=CudaGraphConfig(),
+    )
+    handle_aux_hidden_state_capture(args)
+    with (
+        patch.object(deepseek_v4_hook, "model_config_of", return_value=fake_mc),
+        patch.object(deepseek_v4_hook, "get_platform", return_value=fake_cuda),
+    ):
+        deepseek_v4_hook.validate_deepseek_v41_features(args)
+    assert (
+        deepseek_v4_hook.resolving_view(args).enable_decoder_swa_bounded_replay is False
+    )
+
+    # Explicit --enable-decoder-swa-bounded-replay + --enable-return-aux-hidden-states fails fast.
+    args_explicit = ServerArgs(
+        model_path="dummy",
+        enable_return_aux_hidden_states=True,
+        speculative_algorithm="DSPARK",
+        return_aux_hidden_state_layer_ids=[4, 8],
+        enable_decoder_swa_bounded_replay=True,
+        cuda_graph_config=CudaGraphConfig(),
+    )
+    handle_aux_hidden_state_capture(args_explicit)
+    with (
+        patch.object(deepseek_v4_hook, "model_config_of", return_value=fake_mc),
+        pytest.raises(
+            ValueError,
+            match="--enable-decoder-swa-bounded-replay cannot be combined with --enable-return-aux-hidden-states",
+        ),
+    ):
+        deepseek_v4_hook.validate_deepseek_v41_features(args_explicit)
+
+
+def test_hc_target_to_qwen4_exp_mtp_to_forward_observer_closed_loop():
+    from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+    qwen_mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
+    qwen_mtp.hc_count = 4
+    qwen_mtp.hidden_size = 2
+    qwen_mtp.capture_contracted_hidden = True
+
+    raw_contracted_mtp = torch.tensor(
+        [[10.0, 11.0], [20.0, 21.0], [30.0, 31.0], [40.0, 41.0], [50.0, 51.0]]
+    )
+    raw_hc_mtp = torch.arange(40, dtype=torch.float32).reshape(5, 8)
+    target_aux = torch.randn(5, 6)
+    target_last_contracted = torch.randn(5, 2)
+    target_hc = torch.randn(5, 8)
+
+    draft_fb = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+        batch_size=2,
+        extend_seq_lens=torch.tensor([3, 2]),
+        extend_seq_lens_cpu=[3, 2],
+        return_logprob=False,
+        mm_input_embeds=None,
+        spec_info=SimpleNamespace(select_index=None),
+    )
+    seen_draft_target_hidden = {}
+
+    def _hc_draft_forward(fb):
+        seen_draft_target_hidden["value"] = batch.spec_info.hidden_states
+        out = LogitsProcessorOutput(
+            next_token_logits=torch.tensor([[0.1, 0.9, 0.0], [0.8, 0.1, 0.1]]),
+            hidden_states=raw_contracted_mtp,
+        )
+        qwen_mtp._set_hc_logits_hidden_states(out, raw_hc_mtp, fb)
+        return SimpleNamespace(logits_output=out)
+
+    observer_calls = []
+    observer = SimpleNamespace(
+        after_forward=lambda b, fb, logits, *, can_run_graph: observer_calls.append(
+            (
+                logits.hidden_states,
+                logits.last_hidden_states,
+                logits.mtp_hidden_states.clone(),
+            )
+        )
+        or "HC_OBS_OK"
+    )
+    (
+        spec_worker,
+        target_fb,
+        _unused_draft_fb,
+        _unused_aux,
+        _unused_last,
+        _unused_raw,
+        _unused_cap,
+    ) = _build_real_tp_and_eagle_workers(observer=observer)
+    spec_worker._draft_worker.draft_runner.forward = _hc_draft_forward
+    target_logits = LogitsProcessorOutput(
+        next_token_logits=torch.tensor([[0.0, 5.0, 0.0], [4.0, 0.0, 0.0]]),
+        hidden_states=target_aux,
+        last_hidden_states=target_last_contracted,
+        mtp_target_hidden_states=target_hc,
+    )
+    spec_worker._target_worker._model_runner.forward = (
+        lambda _fb, pp_proxy_tensors=None: SimpleNamespace(
+            logits_output=target_logits,
+            can_run_graph=False,
+            expert_distribution_metrics=None,
+            routed_experts_output=None,
+            indexer_topk_output=None,
+            kv_weight_version_record=None,
+        )
+    )
+
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        hicache_consumer_index=0,
+        input_ids=torch.tensor([101, 102, 103, 201, 202]),
+        spec_info=None,
+        seq_lens=torch.tensor([3, 2]),
+        extend_lens=[3, 2],
+        reqs=[
+            SimpleNamespace(is_prefill_only=False),
+            SimpleNamespace(is_prefill_only=False),
+        ],
+        chunked_req=None,
+        chunked_req_next_prompt_token=None,
+        global_num_tokens=[5],
+        global_num_tokens_for_logprob=[5],
+        return_logprob=False,
+        sampling_info=SimpleNamespace(
+            temperatures=torch.ones(2, 1),
+            top_ks=torch.full((2,), 3),
+            sampling_seeds=None,
+            grammars=None,
+        ),
+    )
+
+    fb_iter = iter([target_fb, draft_fb])
+    with (
+        published_topology(
+            enable_return_aux_hidden_states=True,
+            aux_hidden_state_capture="dflash",
+            return_aux_hidden_state_layer_ids=[1, 2, 3],
+            enable_return_mtp_hidden_states=True,
+            disable_radix_cache=True,
+        ),
+        patch(
+            "sglang.srt.managers.tp_worker.ForwardBatch.init_new",
+            side_effect=lambda *_a, **_kw: next(fb_iter),
+        ),
+        patch(
+            "sglang.srt.managers.tp_worker.is_beam_only_batch",
+            return_value=False,
+        ),
+        patch(
+            "sglang.srt.managers.tp_worker.capture_pre_sample_logits",
+            lambda *_a, **_kw: None,
+        ),
+        patch(
+            "sglang.srt.speculative.eagle_worker_v2.draft_tp_context",
+            lambda _layout: nullcontext(),
+        ),
+        patch(
+            "sglang.srt.speculative.eagle_worker_v2.draft_model_scope",
+            nullcontext,
+        ),
+        patch(
+            "sglang.srt.speculative.eagle_worker_v2.renorm_draft_probs",
+            side_effect=lambda logits, *_a: torch.softmax(logits, dim=-1),
+        ),
+    ):
+        res = spec_worker._forward_prefill_batch(batch)
+
+    # Draft extend received uncontracted [5, 8] HC target streams, NOT [5, 2] or [5, 6].
+    assert seen_draft_target_hidden["value"] is target_hc
+    # Next draft step seed kept per-request [2, 8] HC streams (rows 2 and 4).
+    torch.testing.assert_close(res.next_draft_input.hidden_states, raw_hc_mtp[[2, 4]])
+    # ForwardObserver received [5, 6] aux, [5, 2] target last_hidden, and shifted [5, 2] mtp_hidden.
+    assert len(observer_calls) == 1
+    obs_aux, obs_last, obs_mtp = observer_calls[0]
+    assert obs_aux is target_aux
+    assert obs_last is target_last_contracted
+    torch.testing.assert_close(
+        obs_mtp,
+        torch.tensor(
+            [[0.0, 0.0], [10.0, 11.0], [20.0, 21.0], [0.0, 0.0], [40.0, 41.0]]
+        ),
+    )
+    assert res.forward_auxiliary_output == "HC_OBS_OK"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

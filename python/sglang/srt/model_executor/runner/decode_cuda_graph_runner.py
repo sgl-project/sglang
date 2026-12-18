@@ -2213,6 +2213,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     if output.last_hidden_states is not None
                     else None
                 ),
+                mtp_target_hidden_states=(
+                    output.mtp_target_hidden_states[: self.raw_num_token]
+                    if output.mtp_target_hidden_states is not None
+                    else None
+                ),
             )
         else:
             assert isinstance(output, PPProxyTensors)

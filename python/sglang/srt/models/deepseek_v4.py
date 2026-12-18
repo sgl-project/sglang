@@ -232,6 +232,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_platform,
+    get_spec,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -5065,6 +5066,7 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    capture_mtp_target_hidden = False
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5154,6 +5156,7 @@ class DeepseekV4ForCausalLM(
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config)
         self.capture_aux_hidden_states = False
+        self.capture_mtp_target_hidden = get_spec().speculative_algorithm is not None
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
 
         self._routed_experts_weights_of_layer = LazyValue(
@@ -5505,6 +5508,13 @@ class DeepseekV4ForCausalLM(
         )
         if tail is not None:
             output.hidden_states_token_indices = token_indices
+        if (
+            self.capture_mtp_target_hidden
+            and pre_hc_head is not None
+            and aux_hidden_states is not None
+            and forward_batch.capture_hidden_mode.is_full()
+        ):
+            output.mtp_target_hidden_states = pre_hc_head
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

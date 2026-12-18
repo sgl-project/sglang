@@ -278,6 +278,11 @@ class LogitsProcessorOutput:
     # For in-process consumers of this output; not copied into the response path.
     mtp_hidden_states: Optional[torch.Tensor] = None
 
+    # Multi-stream hyper-connection target hidden states feeding native MTP
+    # when `hidden_states` holds packed auxiliary hidden states (Qwen4Exp,
+    # DeepSeek-V4). For in-process consumers only.
+    mtp_target_hidden_states: Optional[torch.Tensor] = None
+
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # Log probs of the output tokens. With SGLANG_RETURN_ORIGINAL_LOGPROB set,
     # they are taken before temperature is applied; otherwise after.
