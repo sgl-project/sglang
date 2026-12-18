@@ -383,6 +383,22 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
                 yield name, weight
 
         result = super().load_weights(remap_assistant_weights())
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+
+        if (
+            isinstance(self.quant_config, Fp8Config)
+            and not self.quant_config.is_checkpoint_fp8_serialized
+        ):
+            # The frozen-KV checkpoint loads only Q into the packed projection.
+            # Clear the missing shards before online FP8 computes a shared scale.
+            with torch.no_grad():
+                for layer in self.model.layers[
+                    self.model.start_layer : self.model.end_layer
+                ]:
+                    attention = layer.self_attn
+                    projection = attention.qkv_proj
+                    if isinstance(projection.quant_method, Fp8LinearMethod):
+                        projection.weight[attention.q_size :].zero_()
         if self.use_ordered_embeddings:
             self._reorder_embedding_to_centroid_order()
         return result
