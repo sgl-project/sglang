@@ -359,8 +359,10 @@ class TestPuzzleExpertLocation(CustomTestCase):
     def lora_manager(self, config, server_args, target_modules):
         """The manager a launch builds for an adapter whose PEFT config is these."""
         path = self.lora_adapter_dir(target_modules)
+        base_model = torch.nn.Linear(2, 2)
+        base_model.config = config
         return LoRAManager(
-            base_model=torch.nn.Linear(2, 2),
+            base_model=base_model,
             base_hf_config=config,
             max_device_loras=2,
             load_config=None,
@@ -1057,7 +1059,7 @@ class TestPuzzleExpertLocation(CustomTestCase):
             model_config = self.per_block_model_config(per_block_count)
             with self.subTest(reader="LoRAMemoryPool", per_block=per_block_count):
                 self.assertEqual(
-                    LoRAMemoryPool._get_num_experts(
+                    LoRAMemoryPool.get_num_routed_experts(
                         SimpleNamespace(config=model_config.hf_config)
                     ),
                     8,
