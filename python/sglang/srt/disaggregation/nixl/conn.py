@@ -373,32 +373,26 @@ class _KVXferMemSegment:
 
 
 def _kv_xfer_mem_segments(
-    src_kinds: List[str],
-    dst_kinds: List[str],
-    src_lens: List[int],
-    dst_lens: List[int],
+    src_kinds: List[str], dst_kinds: List[str]
 ) -> List[_KVXferMemSegment]:
     if len(src_kinds) != len(dst_kinds):
         raise ValueError(
             f"KV source/destination memory kind length mismatch: "
             f"src={len(src_kinds)}, dst={len(dst_kinds)}"
         )
+    if not src_kinds:
+        return []
+
     segments = []
     start = 0
+    cur = (src_kinds[0], dst_kinds[0])
     for i, pair in enumerate(zip(src_kinds, dst_kinds)):
-        # Source layouts are shared by range. Split at holes unique to this peer.
-        skip = src_lens[i] > 0 and dst_lens[i] == 0
-        if start < i and (skip or pair != (src_kinds[start], dst_kinds[start])):
-            segments.append(
-                _KVXferMemSegment(start, i, src_kinds[start], dst_kinds[start])
-            )
-            start = i
-        if skip:
-            start = i + 1
-    if start < len(src_kinds):
-        segments.append(
-            _KVXferMemSegment(start, len(src_kinds), src_kinds[start], dst_kinds[start])
-        )
+        if pair == cur:
+            continue
+        segments.append(_KVXferMemSegment(start, i, cur[0], cur[1]))
+        start = i
+        cur = pair
+    segments.append(_KVXferMemSegment(start, len(src_kinds), cur[0], cur[1]))
     return segments
 
 
@@ -1242,8 +1236,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         mem_segments = _kv_xfer_mem_segments(
             self.kv_args.kv_data_mem_kinds,
             [peer_info.dst_kv_mem_kinds[j] for j in dst_indices],
-            self.kv_args.kv_item_lens,
-            dst_item_lens,
         )
         if not mem_segments:
             raise ValueError("NIXL KV transfer has no KV memory segments")
@@ -1251,12 +1243,21 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         prepared_segments = []
         for seg in mem_segments:
             src_item_lens = self.kv_args.kv_item_lens[seg.start : seg.end]
-            num_entries = sum(1 for item_len in src_item_lens if item_len > 0)
+            dst_kv_item_lens = dst_item_lens[seg.start : seg.end]
+            # Omit the same layers on both sides while preserving each side's stride.
+            xfer_lens = [
+                src if dst else 0
+                for src, dst in zip(src_item_lens, dst_kv_item_lens, strict=True)
+            ]
+            num_entries = sum(size > 0 for size in xfer_lens)
             if num_entries == 0:
                 continue
             src_layout = _kv_segment_layout(
                 start=seg.start, end=seg.end, mem_kind=seg.src_mem_kind
             )
+            # Peers can skip different layers in the same source range.
+            if xfer_lens != src_item_lens:
+                src_layout += ":" + "".join("1" if size else "0" for size in xfer_lens)
             if not self.transport.is_prepared(remote=None, layout=src_layout):
                 self._prep_equal_tp_dlist(
                     peer_name="",
@@ -1265,6 +1266,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     kv_item_lens=src_item_lens,
                     kv_data_lens=self.kv_args.kv_data_lens[seg.start : seg.end],
                     num_slots=self._num_slots_src,
+                    kv_xfer_lens=xfer_lens,
                 )
 
             dst_num_slots = (
@@ -1272,7 +1274,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if peer_info.dst_num_slots is not None
                 else self._num_slots_src
             )
-            dst_kv_item_lens = dst_item_lens[seg.start : seg.end]
             dst_kv_data_lens = [
                 item_len * dst_num_slots for item_len in dst_kv_item_lens
             ]
@@ -1286,7 +1287,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 kv_item_lens=dst_kv_item_lens,
                 kv_data_lens=dst_kv_data_lens,
                 num_slots=peer_info.dst_num_slots,
-                kv_xfer_lens=src_item_lens,
+                kv_xfer_lens=xfer_lens,
             )
             prepared_segments.append(
                 KVXferPreparedSegment(
@@ -1739,10 +1740,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                         chunked_dst_kv_indice,
                                     )
                                 else:
-                                    kv_handles = self.send_kvcache_mixed(
+                                    self.send_kvcache_mixed(
                                         req.agent_name,
                                         src_prefill_kv_indices,
                                         chunked_dst_kv_indice,
+                                        handles=handles,
                                     )
                             elif (
                                 self.enable_kv_packing
@@ -2570,7 +2572,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         peer_name: str,
         prefill_kv_indices: npt.NDArray[np.int32],
         dst_kv_indices: npt.NDArray[np.int32],
-    ):
+        *,
+        handles: List[NixlHandle],
+    ) -> None:
+        """Track each post in the worker so a later failure drains earlier writes."""
         info = self.decode_kv_args_table[peer_name]
         segments = info.kv_xfer_segments
         assert segments is not None
@@ -2578,7 +2583,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             raise RuntimeError(f"Missing NIXL mixed KV transfer plan for {peer_name}")
 
         remote = self._peers[peer_name].remote
-        handles = []
         for seg in segments:
             src_indices = repeat_indices_over_layers(
                 prefill_kv_indices, seg.num_entries, self._num_slots_src
@@ -2599,7 +2603,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     post_msg="KVSender failed to post mixed prepped transfer",
                 )
             )
-        return handles
 
     def send_kvcache_slice_packed(
         self, peer_name, prefill_kv_indices, dst_kv_indices, pack_buffer, handles
