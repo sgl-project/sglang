@@ -62,6 +62,19 @@ class Disagg(msgspec.Struct):
         "prefill_complete retains KV on prefill until prefill finishes, then "
         "admits it on decode. Set the same policy on both roles. Default: early.",
     ] = "early"
+    disaggregation_decode_prealloc_ratio: A[
+        float,
+        "Fraction of each decode rank's total KV token capacity for early "
+        "device transfers. Range (0, 1]. The default 1.0 adds no ratio limit. "
+        "Values below 1.0 cannot be combined with a positive token budget. "
+        "A single oversized request may transfer alone.",
+    ] = 1.0
+    disaggregation_decode_prealloc_token_budget: A[
+        int,
+        "Per-decode-rank token budget for device KV awaiting PD transfer with "
+        "early allocation. A single request may exceed the budget when no "
+        "other device transfer holds tokens. Zero disables the budget.",
+    ] = 0
     disaggregation_decode_first_token_stream: A[
         Optional[str],
         Arg(

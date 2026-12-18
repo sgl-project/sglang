@@ -2235,6 +2235,48 @@ class TestLoadBalanceMethod(unittest.TestCase):
         self.assertFalse(resolution_result(server_args, "disable_radix_cache"))
 
 
+class TestPdDecodePreallocBudget(CustomTestCase):
+    def test_cli_budget_defaults_and_overrides(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        base = ["--model-path", "dummy", "--disaggregation-mode", "decode"]
+        for flags, ratio, tokens in (
+            ([], 1.0, 0),
+            (["--disaggregation-decode-prealloc-ratio", "0.25"], 0.25, 0),
+            (["--disaggregation-decode-prealloc-token-budget", "512"], 1.0, 512),
+        ):
+            with self.subTest(flags=flags):
+                args = ServerArgs.from_cli_args(parser.parse_args(base + flags))
+                handle_pd_disaggregation(args)
+                self.assertEqual(args.disaggregation_decode_prealloc_ratio, ratio)
+                self.assertEqual(
+                    args.disaggregation_decode_prealloc_token_budget, tokens
+                )
+
+    def test_invalid_budgets(self):
+        for mode, policy, ratio, tokens in (
+            ("decode", "early", 0.0, 0),
+            ("decode", "early", 1.01, 0),
+            ("decode", "early", float("nan"), 0),
+            ("decode", "early", 1.0, -1),
+            ("decode", "early", 0.5, 42),
+            ("prefill", "early", 0.5, 0),
+            ("decode", "prefill_complete", 1.0, 42),
+        ):
+            with self.subTest(mode=mode, policy=policy, ratio=ratio, tokens=tokens):
+                args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode=mode,
+                    disaggregation_decode_allocation_policy=policy,
+                    disaggregation_decode_prealloc_ratio=ratio,
+                    disaggregation_decode_prealloc_token_budget=tokens,
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "disaggregation-decode-prealloc"
+                ):
+                    handle_pd_disaggregation(args)
+
+
 class TestPdDecodeExtraSlots(CustomTestCase):
     """The in-transfer slot reserve is this worker's share of the global
     --max-running-requests, and must agree with how the request pool is sized:

@@ -24,6 +24,24 @@ The transfer engine is selected with `--disaggregation-transfer-backend`: `moonc
 
 By default, decode reserves each request's destination KV slots before prefill
 finishes. Long prefills can hold these slots while decode waits for the KV data.
+To keep chunked prefill and transfer overlapped while limiting the queue,
+set one of these options on **decode** workers using the default `early` policy.
+
+| Option | Default | Budget per decode rank |
+| --- | --- | --- |
+| `--disaggregation-decode-prealloc-ratio` | `1.0` | A fraction in `(0, 1]` of total KV token capacity. The default skips this limit. |
+| `--disaggregation-decode-prealloc-token-budget` | `0` | A fixed token count. Zero disables this limit. |
+
+For example, on a rank with 2,097,152 tokens, a ratio of `0.25` gives the same
+budget as a fixed limit of `524288`. Leave the ratio at `1.0` when setting a
+fixed limit. Fractional budgets round down to whole tokens, with a minimum of one.
+
+The budget counts request tokens awaiting device transfer, including cached
+prefixes, as in `pre-allocated usage`. Host-staged transfers are excluded.
+A request larger than the budget can transfer alone so the queue can make
+progress. Normal capacity and generation reservations still apply. Too small
+a budget can leave prefill waiting for requests to finish bootstrapping.
+
 To delay this reservation, set the following flag on **both prefill and decode**:
 
 ```bash
