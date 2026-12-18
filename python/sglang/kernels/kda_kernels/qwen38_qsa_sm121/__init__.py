@@ -9,11 +9,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# The kernel puts every query head that shares a KV head in one CTA and masks
-# the unused rows of its 16-row tile, so any GQA group of at most 16 heads over
-# one or two KV heads per rank is served by the same code path. Qwen3.8 has
-# 24Q/2KV: TP1 runs 24Q/2KV and TP2 12Q/1KV (the KDA-qualified shapes); TP4 and
-# TP8 replicate the single KV head and run 6Q/1KV and 3Q/1KV.
+# One CTA holds a whole GQA group in its 16-row tile (kernel._BLOCK_M);
+# the split scratch holds two KV-head slots per sequence (kernel._MAX_KV_HEADS).
 _MAX_QUERIES_PER_KV = 16
 _MAX_KV_HEADS = 2
 # Largest batch qualified by the extended GB10 baseline sweep.
