@@ -1219,6 +1219,83 @@ def test_the_mark_set_before_a_wait_keeps_a_pending_cast(monkeypatch):
     assert mark not in module.__dict__
 
 
+def test_the_mark_is_set_before_the_frames_are_cleared(monkeypatch):
+    """traceback.clear_frames lets through anything but a RuntimeError: it drops each
+    frame's locals, so a tensor's __del__ or a signal can leave it partway. Marking
+    after it would leave a module with tensors on the device and nothing saying so,
+    which the one-tensor readiness check reads as loaded."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+
+    def interrupted_clear_frames(_traceback):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        residency_strategies.traceback, "clear_frames", interrupted_clear_frames
+    )
+    module = _partially_movable_module()
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+
+    with pytest.raises(KeyboardInterrupt):
+        ResidentStrategy().prepare_for_use(module, use, ResidencyState())
+
+    monkeypatch.undo()
+    assert module.__dict__[residency_strategies._PARTIAL_MOVE_ATTR] is torch.bfloat16
+    assert module[0].weight.device == device
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    assert not residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+
+
+def test_a_buffer_left_on_the_device_keeps_the_mark(monkeypatch):
+    """A buffer that was already on the device is not recorded and not pointed back, so
+    a module whose parameters all went back still has state there and stays marked."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    module = _partially_movable_module()
+    module[0].scale = module[0].scale.to(device)
+    refs = _tensor_refs(module)
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+
+    with pytest.raises(torch.OutOfMemoryError):
+        ResidentStrategy().prepare_for_use(module, use, ResidencyState())
+
+    assert {tensor.device.type for tensor in module.parameters()} == {"cpu"}
+    _assert_points_at_original_tensors(
+        [ref for ref in refs if ref[3] is not module[0].scale]
+    )
+    assert module[0].scale.device == device
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+
+
+def test_a_new_pending_cast_replaces_the_one_a_failure_left(monkeypatch):
+    """The mark names the cast the module is waiting for, so a second failed cast that
+    leaves it on the device replaces the dtype of the first; keeping the older one
+    would let a use in the newer dtype take the early return on a mixed module."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    failing = _OutOfMemoryOnFirstMove()
+    failing.failures_left = 0
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), failing, torch.nn.Linear(4, 4))
+    module.to(device)
+    strategy = ResidentStrategy()
+    mark = residency_strategies._PARTIAL_MOVE_ATTR
+
+    for dtype in (torch.bfloat16, torch.float16):
+        failing.failures_left = 1
+        with pytest.raises(torch.OutOfMemoryError):
+            strategy.prepare_for_use(
+                module,
+                ComponentUse("TextEncodingStage", "text_encoder", target_dtype=dtype),
+                ResidencyState(),
+            )
+        assert module.__dict__[mark] is dtype
+
+
 @pytest.mark.parametrize("shared_pool", [False, True])
 def test_a_move_interrupted_by_ctrl_c_is_undone_like_any_other_failure(
     monkeypatch, shared_pool
