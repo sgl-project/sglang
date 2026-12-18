@@ -2165,6 +2165,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     layer.scaling,
                 )
         if output is None:
+            # gfx950 gets here only with save_kv_cache=False, as test_qsa_rocm.py does.
             output = _flydsl_sparse_prefill(
                 q_contig,
                 packed_k,

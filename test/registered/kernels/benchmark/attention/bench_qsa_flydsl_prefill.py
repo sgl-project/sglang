@@ -2,6 +2,9 @@
 prefill (SGLANG_ROCM_QSA_FLYDSL_PREFILL, ROCm/aiter#7556), with the operands
 QwenSparseAttnBackend.forward_extend hands either one, at Qwen3.8-Flash-Next's
 geometry (24 query heads, 2 KV heads, d=256, 512 blocks of 4 tokens per row).
+Since #56491, a served extend over a cached prefix reads the KV pool in place
+instead; the cases over a prefix time the packed path, which a call with
+save_kv_cache=False takes.
 
 A chunk is one call per QSA layer on one layout, new for each chunk over a prefix
 (the op plans a layout on its first call; a prefix-free chunk reuses its layout);
