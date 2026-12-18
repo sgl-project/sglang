@@ -11,6 +11,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
+from sglang.srt.arg_groups.choices import KVARN_PRESETS
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.configs.attention_execution import attention_dcp_size
@@ -536,6 +537,13 @@ class KVCacheConfigurator:
         return MemoryPoolConfig
 
     def __post_init__(self) -> None:
+        # Reject this before the SWA configurator bypasses KVarNLayout.
+        if self.is_hybrid_swa and self.kv_cache_dtype_str in KVARN_PRESETS:
+            raise ValueError(
+                "KVarN does not support hybrid SWA pools. Use a non-KVarN "
+                "KV dtype and backend, or --disable-hybrid-swa-memory for "
+                "models that support full attention without sliding windows."
+            )
         aux = self.spec_aux_config
         if (
             not self.is_draft_worker
@@ -3327,6 +3335,13 @@ class KVCacheConfigurator:
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
                 qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
+        if self.kv_cache_dtype_str in KVARN_PRESETS:
+            from sglang.srt.mem_cache.kvarn_pool import KVarNLayout, KVarNPool
+
+            full_pool_class = partial(
+                KVarNPool,
+                layout=KVarNLayout.from_config(self, len(full_attention_layer_ids)),
+            )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
                 full_pool_class,
@@ -3346,7 +3361,11 @@ class KVCacheConfigurator:
             device=self.device,
             mamba_pool=state_pool,
             enable_memory_saver=get_exec().features.enable_memory_saver,
-            enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
+            # Linear KVarN drafts commit accepted rows in place without KV copies.
+            enable_kv_cache_copy=(
+                get_spec().speculative_algorithm is not None
+                and self.kv_cache_dtype_str not in KVARN_PRESETS
+            ),
             start_layer=self.layer_info.start_layer,
             full_kv_pool_class=full_pool_class,
             quant_method=quant_method,
@@ -3442,6 +3461,22 @@ class KVCacheConfigurator:
     def _build_mha_kv_pool(
         self, *, max_total_num_tokens: int, mha_pool_class: type, quant_method=None
     ) -> KVCache:
+        if self.kv_cache_dtype_str in KVARN_PRESETS:
+            from sglang.srt.mem_cache.kvarn_pool import KVarNLayout, KVarNPool
+
+            layout = KVarNLayout.from_config(self, self.layer_info.num_effective_layers)
+            return KVarNPool(
+                max_total_num_tokens,
+                self.pool_page_size,
+                self.kv_cache_dtype,
+                layout.layers,
+                self.device,
+                layout=layout,
+                head_num=layout.heads,
+                head_dim=layout.dim,
+                start_layer=self.layer_info.start_layer,
+                end_layer=self.layer_info.end_layer,
+            )
         if self.kv_cache_dtype_str == "mxfp8":
             pool_cls = MHATokenToKVPoolMXFP8
         else:
@@ -3690,6 +3725,22 @@ class KVCacheConfigurator:
                     )
         return token_to_kv_pool_allocator
 
+    def _kvarn_prefill_reserve_gb(self) -> float:
+        # KVarNLayout already accounts for persistent attention scratch. The
+        # activation reserve in mem_fraction_static can cover transient prefill
+        # buffers, so only raise it by the shortfall. Target and draft share it.
+        if self.kv_cache_dtype_str not in KVARN_PRESETS or self.is_draft_worker:
+            return 0.0
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        if not chunk or chunk <= 0:
+            chunk = schedule.max_prefill_tokens
+        # PR #31967 budgets three hidden-state tensors per prefill token.
+        reserve_bytes = (
+            3 * chunk * self.model_config.hidden_size * self.model_dtype.itemsize
+        )
+        return reserve_bytes / (1 << 30)
+
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
         # KV pool budget = currently-free GPU memory minus the non-static runtime
         # slack (pre_model_load_memory * (1 - mem_fraction_static)). Whatever is
@@ -3709,6 +3760,8 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        kvarn_reserve_gb = self._kvarn_prefill_reserve_gb()
+        slack_gb = max(slack_gb, kvarn_reserve_gb)
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3756,6 +3809,15 @@ class KVCacheConfigurator:
             # budget at any fraction, so the fraction has to leave room for them
             # as well as for the weights.
             reserved_gb = mm_reservation_gb + draft_kv_ring_gb
+            if (
+                kvarn_reserve_gb
+                and available_gpu_memory <= reserved_gb + kvarn_reserve_gb
+            ):
+                raise ValueError(
+                    f"KVarN prefill requires {kvarn_reserve_gb:.3f} GiB of runtime "
+                    "workspace and leaves no space for KV pages. Reduce "
+                    "--chunked-prefill-size or free GPU memory."
+                )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -4423,6 +4485,18 @@ class KVCacheConfigurator:
             )
             mamba_budget_bytes = mamba_budget * (1 << 30)
 
+            # Bound automatic KVarN allocations by live requests. Apply the
+            # cap after the budget solve so verify scratch is still priced.
+            kvarn_cap = None
+            requested = get_schedule().max_running_requests
+            if (
+                getattr(self, "kv_cache_dtype_str", None) in KVARN_PRESETS
+                and requested is not None
+                and not is_pd_decode
+            ):
+                live = max(1, requested // self.attn_dp_size)
+                kvarn_cap = live * self._calculate_mamba_ratio()
+
             if reserves_spec_state:
                 ratio = self._calculate_mamba_ratio()
                 D = max_speculative_num_draft_tokens()
@@ -4465,6 +4539,8 @@ class KVCacheConfigurator:
                     max_mamba_cache_size = max(
                         max_mamba_cache_size, ratio * (capped_reqs + extra_reqs)
                     )
+                if kvarn_cap is not None:
+                    max_mamba_cache_size = min(max_mamba_cache_size, kvarn_cap)
                 get_context().override(
                     "mamba_pool.memory_budget_spec",
                     max_mamba_cache_size=max_mamba_cache_size,
@@ -4482,11 +4558,13 @@ class KVCacheConfigurator:
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot
+                slots = int(
+                    (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
+                )
+                if kvarn_cap is not None:
+                    slots = min(slots, kvarn_cap)
                 get_context().override(
-                    "mamba_pool.memory_budget",
-                    max_mamba_cache_size=int(
-                        (mamba_budget_bytes - fixed_state_bytes - per_slot) // per_slot
-                    ),
+                    "mamba_pool.memory_budget", max_mamba_cache_size=slots
                 )
 
         # Validate: max_mamba_cache_size must be positive after memory allocation.

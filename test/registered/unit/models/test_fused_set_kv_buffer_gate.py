@@ -103,6 +103,46 @@ def _hip_gate(pool, dcp_kv_mask=None) -> bool:
         )
 
 
+class TestCudaFusedStoreGate(CustomTestCase):
+    def test_bf16_kvarn_owns_its_store_even_in_a_hybrid_pool(self):
+        from sglang.srt.mem_cache.kvarn_pool import KVarNPool
+
+        router = SimpleNamespace(sub_pool=lambda name: None)
+        dense = SimpleNamespace(dtype=torch.bfloat16, layer_router=router)
+        packed = SimpleNamespace(
+            dtype=torch.bfloat16,
+            layer_router=router,
+            supports_fused_kv_store=KVarNPool.supports_fused_kv_store,
+        )
+        hybrid = SimpleNamespace(
+            dtype=torch.bfloat16, layer_router=router, full_kv_pool=packed
+        )
+        with (
+            patch.object(fused_set_kv_buffer, "_is_cuda", True),
+            patch.object(fused_set_kv_buffer, "_is_hip", False),
+            patch.object(
+                fused_set_kv_buffer,
+                "get_parallel",
+                return_value=SimpleNamespace(dcp_enabled=False),
+            ),
+            patch.object(fused_set_kv_buffer, "is_cp_active", return_value=False),
+            patch.object(fused_set_kv_buffer, "get_token_to_kv_pool") as pool,
+        ):
+            for label, value, expected in (
+                ("dense", dense, True),
+                ("kvarn", packed, False),
+                ("hybrid", hybrid, False),
+            ):
+                with self.subTest(pool=label):
+                    pool.return_value = value
+                    self.assertEqual(
+                        fused_set_kv_buffer.enable_fused_set_kv_buffer(
+                            SimpleNamespace()
+                        ),
+                        expected,
+                    )
+
+
 class TestHipFusedStoreGate(CustomTestCase):
     def test_each_layer_of_a_static_window_pool_writes_at_its_own_ids(self):
         pool = _static_window_pool()

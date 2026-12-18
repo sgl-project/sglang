@@ -97,6 +97,7 @@ class DraftBackendFactory:
 
         backend_map = {
             "flashinfer": self._create_flashinfer_decode_backend,
+            "kvarn": self._create_kvarn_decode_backend,
             "triton": self._create_triton_decode_backend,
             "intel_amx": self._create_intel_amx_decode_backend,
             "intel_xpu": self._create_intel_xpu_decode_backend,
@@ -126,6 +127,7 @@ class DraftBackendFactory:
 
         backend_map = {
             "flashinfer": self._create_flashinfer_prefill_backend,
+            "kvarn": self._create_kvarn_prefill_backend,
             "triton": self._create_triton_prefill_backend,
             "intel_amx": self._create_intel_amx_prefill_backend,
             "intel_xpu": self._create_intel_xpu_prefill_backend,
@@ -258,6 +260,26 @@ class DraftBackendFactory:
                     self.draft_model_runner, self.topk, self.speculative_num_steps
                 ),
             )
+
+    def _create_kvarn_prefill_backend(self):
+        from sglang.srt.layers.attention.kvarn_backend import KVarNAttnBackend
+
+        backend = getattr(self, "_kvarn", None)
+        if backend is None:
+            backend = getattr(self.draft_model_runner, "attn_backend", None)
+            backend = getattr(backend, "full_attn_backend", backend)
+            if not isinstance(backend, KVarNAttnBackend):
+                backend = KVarNAttnBackend(self.draft_model_runner)
+            self._kvarn = backend
+        return "kvarn", backend
+
+    def _create_kvarn_decode_backend(self):
+        from sglang.srt.layers.attention.kvarn_backend import KVarNMultiStepDraftBackend
+
+        _, backend = self._create_kvarn_prefill_backend()
+        return "kvarn", KVarNMultiStepDraftBackend(
+            backend, self.topk, self.speculative_num_steps
+        )
 
     def _create_triton_decode_backend(self):
         from sglang.srt.layers.attention.triton_backend import (

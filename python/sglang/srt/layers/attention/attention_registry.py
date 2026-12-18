@@ -42,7 +42,8 @@ if TYPE_CHECKING:
 
 ATTENTION_BACKENDS = {}
 OOT_LINEAR_ATTENTION_BACKENDS = {}
-HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
+HYBRID_GDN_SM120_BACKENDS = {"triton", "trtllm_mha", "flashinfer", "kvarn"}
+HYBRID_GDN_SM100_BACKENDS = HYBRID_GDN_SM120_BACKENDS | {"fa4"}
 
 
 def register_attention_backend(name):
@@ -304,6 +305,13 @@ def create_ernie55_backend(runner):
     from sglang.srt.layers.attention.ernie55_backend import Ernie5_5AttnBackend
 
     return Ernie5_5AttnBackend(runner)
+
+
+@register_attention_backend("kvarn")
+def create_kvarn_backend(runner):
+    from sglang.srt.layers.attention.kvarn_backend import KVarNAttnBackend
+
+    return KVarNAttnBackend(runner)
 
 
 @register_attention_backend("triton")
@@ -569,7 +577,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         if hybrid_gdn_config(runner.model_config) is not None:
             if is_blackwell():
                 if get_platform().is_sm120:
-                    allowed = {"triton", "trtllm_mha", "flashinfer"}
+                    allowed = HYBRID_GDN_SM120_BACKENDS
                 else:
                     # FlashInfer paged prefill is also valid for SM100 hybrid
                     # GDN models. In particular, quantized KV recipes use it

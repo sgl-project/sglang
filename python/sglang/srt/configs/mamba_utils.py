@@ -48,7 +48,10 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
     """
     Get mamba2 state dtype from config or environment variable.
 
-    Priority (from highest to lowest):
+    Convolution state follows FP16 model configs and otherwise defaults to
+    BF16. SGLANG_MAMBA_CONV_DTYPE takes precedence.
+
+    Temporal state priority (from highest to lowest):
     1. Environment variable SGLANG_MAMBA_SSM_DTYPE
     2. Config file (config.mamba_ssm_dtype or config.text_config.mamba_ssm_dtype)
     3. Default "float32"
@@ -65,7 +68,12 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
         "bfloat16": torch.bfloat16,
         "float16": torch.float16,
     }
-    conv_dtype = dtype_map.get(envs.SGLANG_MAMBA_CONV_DTYPE.get(), torch.bfloat16)
+    text_config = getattr(config, "text_config", None) or config
+    model_dtype = getattr(text_config, "dtype", None)
+    default_conv = (
+        torch.float16 if model_dtype in ("float16", torch.float16) else torch.bfloat16
+    )
+    conv_dtype = dtype_map.get(envs.SGLANG_MAMBA_CONV_DTYPE.get(), default_conv)
 
     # Get SSM dtype: default -> config -> env var
     ssm_dtype = torch.float32  # Step 1: Default value

@@ -707,6 +707,14 @@ class Envs:
     # ===================================================================
     # Memory pools and KV-cache sizing
     # ===================================================================
+    # KVarN page counters, NVTX ranges and startup kernel tuning.
+    SGLANG_KVARN_COUNT = EnvBool(False)
+    SGLANG_KVARN_NVTX = EnvBool(False)
+    SGLANG_KVARN_WARMUP = EnvBool(True)
+    SGLANG_KVARN_AUTOTUNE = EnvBool(True)
+    # Auto selects a split count from the context capacity and batch size.
+    SGLANG_KVARN_DECODE_SPLITS = EnvStr("auto")
+
     SGLANG_NATIVE_MOVE_KV_CACHE = EnvBool(False)
     # Must stay unset: the unified memory pool compacts only lazily, and
     # startup refuses --enable-unified-memory with it set.
@@ -2218,7 +2226,7 @@ class Envs:
     # ===================================================================
     # Mamba state and cache
     # ===================================================================
-    SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
+    SGLANG_MAMBA_CONV_DTYPE = EnvStr(None)
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
     # Kill-switch for the fused per-slot conv clear/copy kernel (MambaPool);
     # falls back to the per-conv-type Python loop.
