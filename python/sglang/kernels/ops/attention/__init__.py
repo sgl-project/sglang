@@ -416,6 +416,11 @@ register_op(
     module="unlimited_ocr_dash.attend",
 )
 register_op(
+    "attention.sam_rel_pos_attention",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+)
+register_op(
     "attention.mtp_verify_attn_fwd_asm",
     KernelBackend.JIT,
     spec.HIP_ONLY,
