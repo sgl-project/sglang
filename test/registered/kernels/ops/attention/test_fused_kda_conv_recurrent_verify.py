@@ -22,7 +22,7 @@ from sglang.srt.layers.attention.linear.kda_backend_hip import kda_chain_verify_
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=90, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: the gfx950 product-rounding boundary must stay bit-exact.
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -46,6 +46,8 @@ _CASES += [
     # and a negative safe-gate lower bound.
     (1, 6, 16, 16, 128, 128, 4, False, -5.0, False, 9),
     (16, 8, 16, 16, 128, 128, 4, False, -5.0, True, 10),
+    # Batch x value heads past 65535, the limit of CUDA grid axes 1 and 2.
+    (4097, 4, 16, 16, 16, 16, 4, False, None, False, 11),
 ]
 
 # ReplaySSM ring-write cases add HV != H shapes, which exercise the

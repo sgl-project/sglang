@@ -566,7 +566,7 @@ class RadixCache(BasePrefixCache):
                 priority=priority,
             )
         )
-        req.kv.record_insert(key_len)
+        req.kv.record_insert(key_len, result.prefix_len)
         if split_prompt:
             # Split the leaf at the prompt boundary so eviction can drop the
             # output KV without the prompt; a prefix re-insert only changes topology.
@@ -594,6 +594,10 @@ class RadixCache(BasePrefixCache):
     def checkpoint(self, req: Req, *, up_to: int):
         if self.disable:
             return
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
+            if up_to <= 0:
+                return
         token_ids = req.full_untruncated_fill_ids[:up_to]
         # Pure-SWA trees never cache what the window already evicted.
         window_evict_floor = req.kv.window_evict_floor

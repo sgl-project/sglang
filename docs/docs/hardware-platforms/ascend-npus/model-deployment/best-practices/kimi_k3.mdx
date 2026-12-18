@@ -7,21 +7,21 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for Kimi-K3 on the Ascend NPU.
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count for that instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1 | - | 20s | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32p-mix-in128k-out1-prefill-20s) |
-| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1k (99% prefix cache hit rate) | 30.0ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32p-mix-in128k-out1k-decode-prefix-30-0ms) |
+| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1 | - | 20s | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32cards-mix-in128k-out1-prefill-20s) |
+| Kimi-K3 | A3 Series Products | 32 | PD Mixed | 128k+1k (99% prefix cache hit rate) | 30.0ms | - | W4A8 INT8 | [Optimal Configuration](#kimi-k3-w4a8-32cards-mix-in128k-out1k-decode-prefix-30-0ms) |
 
 ## Optimal Configuration
 
 <a id="multi-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### Kimi-K3 W4A8 32P MIX IN128K OUT1 PREFILL 20s
+### Kimi-K3 W4A8 32Cards MIX IN128K OUT1 PREFILL 20s
 
 **Model**: Kimi-K3
 
@@ -64,9 +64,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export DEEPEP_HYBRID_DEPLOYMENT=1
@@ -115,7 +112,7 @@ do
         --disable-overlap-schedule \
         --attn-dp-size 2 \
         --enable-dp-lm-head \
-        --enable-shared-experts-attn-tp \
+        --shared-experts-tp-size 8 \
         --enable-dense-mlp-attn-tp \
         --mem-fraction-static 0.78 \
         --chunked-prefill-size 16384 \
@@ -135,10 +132,10 @@ done
 
 #### Benchmark
 
-The measured run used AISBench with the `GSM8K` fixed-length dataset; the command below is the equivalent `bench_serving` `RANDOM` reproduction.
+The measured run used AISBench with the `GSM8K` fixed-length dataset; the command below is the equivalent `server_traffic` `RANDOM` reproduction.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name random \
     --backend sglang \
     --host 127.0.0.1 \
@@ -150,7 +147,7 @@ python -m sglang.benchmark.serving \
     --random-range-ratio 1
 ```
 
-### Kimi-K3 W4A8 32P MIX IN128K OUT1K DECODE PREFIX 30.0ms
+### Kimi-K3 W4A8 32Cards MIX IN128K OUT1K DECODE PREFIX 30.0ms
 
 **Model**: Kimi-K3
 
@@ -196,9 +193,6 @@ unset ASCEND_LAUNCH_BLOCKING
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
-# Optional vendor op packages.
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/customize/bin/set_env.bash 2>/dev/null || true
-source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash 2>/dev/null || true
 
 export ASCEND_USE_FIA=1
 export DEEPEP_HCCL_BUFFSIZE=1800
@@ -250,7 +244,7 @@ do
         --tp-size 64 \
         --attn-dp-size 4 \
         --enable-dp-lm-head \
-        --enable-shared-experts-attn-tp \
+        --shared-experts-tp-size 16 \
         --enable-dense-mlp-attn-tp \
         --mamba-ssm-dtype bfloat16 \
         --mem-fraction-static 0.75 \
@@ -280,13 +274,13 @@ done
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.99`, `--dp 4` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 99% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 99% shared prefix:
 `--gsp-system-prompt-len 129761` = `int(131072 * 0.99)` is the shared prefix portion.
 `--gsp-question-len 1310` = `int(131072 * (1 - 0.99))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
     --dataset-name generated-shared-prefix \
     --backend sglang \
     --host 127.0.0.1 \
