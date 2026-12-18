@@ -34,7 +34,8 @@ S3G = sglang 182cf847d8..d1bc61c645 knobs (the measured runs used overlay d1bc61
 python only by license/docs text and the default-off `SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M`, unset in every point).
 C1 = DeepGEMM 0005 small-M bits 12819 + `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` 256 + `DG_MEGA_MOE_SMALL_M_BLOCK_M` 32.
 gate_kc_rv2 = the S3G + C1 stack on the rv2 image (CC 48 server, real AL): GSM8K 1273/1319 = 0.9651 (threshold 0.965),
-real AL 4.0745 vs golden 4.07, precision policy check PASS.
+real AL 4.0745 vs golden 4.07, precision policy check PASS. A GSM8K-only repeat on the same image and server
+gave 1276/1319 = 0.9674; pooled 2549/2638 = 0.9663.
 
 How each override was made: the point's srt-slurm lock (what ran), minus keys that only describe the cluster or the
 harness, laid over PR #2019's current base. The removed keys are cache directories, `PYTHONPATH`, sbatch
@@ -104,20 +105,28 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
 
 - Gates: CC 2, 64 (`c64`), 96 and 160 passed their gates on the code they ran. The S3G + C1 points (CC 20, 24, 28, 48,
   64 `c64_s3g`, 80) are covered by gate_kc_rv2, run on the rv2 image itself.
-- Reruns on the rv2 image (registry digest sha256:75eefb17..., this branch at f692da6273, recipes from this file, no
-  overlays or mounts), change vs the measured point:
+- Reruns on the rv2 image (registry digest sha256:75eefb17..., recipes from this file, no overlays or mounts), change
+  vs the measured point. The first six used f692da6273's file, the last five 84fba8a111's (same image):
 
   | CC | Override | x | tok/s/GPU | TTFT p90 | E2E p90 |
   |---|---|---|---|---|---|
   | 2 | `c2` | 601.9 (-1.0 %) | 7,638 (-0.9 %) | 1.10 s (+51 %) | 9.04 s (+7.4 %) |
+  | 2 | `c2` (repeat) | 606.9 (-0.1 %) | 7,525 (-2.4 %) | 0.755 s (+3.6 %) | 8.58 s (+2.0 %) |
+  | 20 | `c20` | 478.4 (-0.4 %) | 19,636 (-0.5 %) | 0.281 s (-1.3 %) | 4.65 s (-0.9 %) |
   | 24 | `c24` | 441.0 (-2.1 %) | 24,599 (-0.3 %) | 0.34 s (+7 %) | 5.00 s (+0.7 %) |
+  | 28 | `c28` | 398.2 (-0.3 %) | 28,131 (-0.2 %) | 0.226 s (+2.3 %) | 5.18 s (+0.7 %) |
   | 48 | `c48` | 339.3 (-1.3 %) | 47,121 (-0.2 %) | 0.43 s (-2 %) | 6.55 s (0.0 %) |
+  | 48 | `c48` (2nd run) | 343.2 (-0.2 %) | 47,113 (-0.2 %) | 0.448 s (+2.6 %) | not read |
   | 64 | `c64` | 223.9 (-2.8 %) | 62,345 (-0.4 %) | 0.53 s (+9 %) | 9.20 s (+5.4 %) |
+  | 64 | `c64_s3g` | 234.9 (-0.1 %) | 62,886 (-0.2 %) | 0.463 s (-2.1 %) | 8.44 s (+0.7 %) |
+  | 80 | `c80` (R) | 194.0 (-0.8 %) | 72,603 (-0.2 %) | 0.866 s (+4.1 %) | 10.75 s (+0.8 %) |
   | 96 | `c96` | 166.8 (-0.8 %) | 80,176 (-0.1 %) | 1.32 s (+11 %) | 12.60 s (+2.1 %) |
   | 160 | `c160` | 104.5 (+2.0 %) | 112,016 (+0.6 %) | 3.14 s (-4 %) | 20.98 s (-2.6 %) |
 
-  Throughput reproduces within 1 %. The CC 2 TTFT p90 rise is under investigation (the measured point ran on Rhea; the
-  code between its commit and this branch only adds default-off knobs). CC 20, 28, 64 `c64_s3g` and 80 have not been
-  rerun from this file on the rv2 image yet.
+  Every override reproduces tok/s/GPU within 2.4 % and x within 2.8 %. (R) = the run finished its window but its result
+  export hit a file-quota error; numbers recomputed from its per-request records with the official aggregation (method
+  checked against two exported runs to 0.001 %). The first CC 2 rerun's TTFT p90 is arrival-collision variance at MRR 1
+  (11-13 % of requests wait for the other conversation; TTFT p90 of the requests that do not wait is 0.27 s in every
+  run), as the repeat shows.
 - PR #2019's own points (CC 1, 24, 36, 52, 112, 176) set only vy knobs. Every knob rv2 adds is default off, so those
   points should run unchanged. Confirm on the rv2 image.
