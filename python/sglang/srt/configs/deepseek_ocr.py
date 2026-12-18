@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import torch
 from PIL import Image, ImageOps
@@ -14,6 +14,8 @@ from transformers import (
 )
 
 from sglang.srt.configs.deepseekvl2 import DeepseekV2Config, DictOutput
+from sglang.srt.configs.deepseekvl2 import ImageTransform as VL2ImageTransform
+from sglang.srt.configs.deepseekvl2 import init_vl2_tokenizer
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
 )
@@ -113,34 +115,7 @@ class VLChatProcessorOutput(DictOutput):
         return len(self.input_ids)
 
 
-class ImageTransform(object):
-    def __init__(
-        self,
-        mean: Optional[Tuple[float, float, float]] = (0.5, 0.5, 0.5),
-        std: Optional[Tuple[float, float, float]] = (0.5, 0.5, 0.5),
-        normalize: bool = True,
-    ):
-        self.mean = mean
-        self.std = std
-        self.normalize = normalize
-
-        # only load torchvision.transforms when needed
-        try:
-            import torchvision.transforms as T
-
-            # FIXME: add version check for gguf
-        except ImportError as err:
-            raise ImportError(
-                "Please install torchvision via `pip install torchvision` to use Deepseek-VL2."
-            ) from err
-
-        transform_pipelines = [T.ToTensor()]
-
-        if normalize:
-            transform_pipelines.append(T.Normalize(mean, std))
-
-        self.transform = T.Compose(transform_pipelines)
-
+class ImageTransform(VL2ImageTransform):
     def __call__(self, img):
         if isinstance(img, torch.Tensor):
             x = img
@@ -281,35 +256,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.image_transform = ImageTransform(
             mean=image_mean, std=image_std, normalize=normalize
         )
-        self.tokenizer = tokenizer
-        # must set this，padding side with make a difference in batch inference
-        self.tokenizer.padding_side = "left"
-
-        # add the pad_token as special token to use 'tokenizer.pad_token' and 'tokenizer.pad_token_id'
-        if tokenizer.pad_token is None:
-            self.tokenizer.add_special_tokens({"pad_token": pad_token})
-
-        # add image token
-        image_token_id = self.tokenizer.vocab.get(image_token)
-        if image_token_id is None:
-            special_tokens = [image_token]
-            special_tokens_dict = {"additional_special_tokens": special_tokens}
-            self.tokenizer.add_special_tokens(special_tokens_dict)
-        self.image_token_id = self.tokenizer.vocab.get(image_token)
-
-        # add five special tokens for grounding-related tasks
-        # <|ref|>, <|/ref|>, <|det|>, <|/det|>, <|grounding|>
-        special_tokens = ["<|ref|>", "<|/ref|>", "<|det|>", "<|/det|>", "<|grounding|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        # add special tokens for SFT data
-        special_tokens = ["<|User|>", "<|Assistant|>"]
-        special_tokens_dict = {"additional_special_tokens": special_tokens}
-        self.tokenizer.add_special_tokens(special_tokens_dict)
-
-        self.image_token = image_token
-        self.pad_token = pad_token
+        init_vl2_tokenizer(self, tokenizer, pad_token, image_token)
         self.add_special_token = add_special_token
         self.sft_format = sft_format
         self.mask_prompt = mask_prompt

@@ -123,6 +123,33 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
+def _empty_kv_transfer(
+    room, session, *, port=1234, aux_index=5, state_indices, required=1
+):
+    return TransferInfo(
+        room=room,
+        endpoint="127.0.0.1",
+        dst_port=port,
+        mooncake_session_id=session,
+        dst_kv_indices=np.array([], dtype=np.int32),
+        dst_aux_index=aux_index,
+        dst_state_indices=state_indices,
+        required_dst_info_num=required,
+        is_dummy=False,
+    )
+
+
+def _empty_final_chunk(room, *, aux_index=2, state_indices):
+    return TransferKVChunk(
+        room=room,
+        prefill_kv_indices=np.array([], dtype=np.int32),
+        index_slice=slice(0, 0),
+        is_last_chunk=True,
+        prefill_aux_index=aux_index,
+        state_indices=state_indices,
+    )
+
+
 class TestRequestWindowRetention(CustomTestCase):
     """DeepSeek-V4.1 encoder replay keeps SWA in per-request window rows over a
     plain paged allocator, which keeps no window pool: the window entry's kept
@@ -201,16 +228,8 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.decode_kv_args_table = {}
                     queue = FastQueue()
                     for room in (42, 43):
-                        req = TransferInfo(
-                            room=room,
-                            endpoint="127.0.0.1",
-                            dst_port=1234,
-                            mooncake_session_id=f"decode:{room}",
-                            dst_kv_indices=np.array([], dtype=np.int32),
-                            dst_aux_index=5,
-                            dst_state_indices=[[5], [5]],
-                            required_dst_info_num=1,
-                            is_dummy=False,
+                        req = _empty_kv_transfer(
+                            room, f"decode:{room}", state_indices=[[5], [5]]
                         )
                         manager.transfer_infos[room] = {req.mooncake_session_id: req}
                         manager.decode_kv_args_table[req.mooncake_session_id] = (
@@ -233,16 +252,7 @@ class TestDisaggregationWire(unittest.TestCase):
                                 dst_aux_item_lens=None,
                             )
                         )
-                        queue.put(
-                            TransferKVChunk(
-                                room=room,
-                                prefill_kv_indices=np.array([], dtype=np.int32),
-                                index_slice=slice(0, 0),
-                                is_last_chunk=True,
-                                prefill_aux_index=2,
-                                state_indices=[[2], [2]],
-                            )
-                        )
+                        queue.put(_empty_final_chunk(room, state_indices=[[2], [2]]))
                     queue.put(None)
 
                     def send_status(endpoint, parts, **kwargs):
@@ -774,32 +784,13 @@ class TestDisaggregationWire(unittest.TestCase):
         reason = f"{StateType.SWA} item length mismatch for positional entry 0"
         manager.state_layout_rejections = {"decode:42": reason}
         manager.state_strides_validated = set()
-        req = TransferInfo(
-            room=42,
-            endpoint="127.0.0.1",
-            dst_port=1234,
-            mooncake_session_id="decode:42",
-            dst_kv_indices=np.array([], dtype=np.int32),
-            dst_aux_index=5,
-            dst_state_indices=[[5]],
-            required_dst_info_num=1,
-            is_dummy=False,
-        )
+        req = _empty_kv_transfer(42, "decode:42", state_indices=[[5]])
         manager.transfer_infos = {42: {"decode:42": req}}
         manager.decode_kv_args_table = {}
         manager._send_multipart_locked = Mock()
         manager._transfer_copies = Mock(return_value=0)
         queue = FastQueue()
-        queue.put(
-            TransferKVChunk(
-                room=42,
-                prefill_kv_indices=np.array([], dtype=np.int32),
-                index_slice=slice(0, 0),
-                is_last_chunk=True,
-                prefill_aux_index=2,
-                state_indices=[[2]],
-            )
-        )
+        queue.put(_empty_final_chunk(42, state_indices=[[2]]))
         queue.put(None)
         manager.transfer_worker(queue, executor=None)
 
@@ -1219,16 +1210,8 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.request_status = {room: KVPoll.WaitingForInput for room in (21, 22)}
         manager.transfer_infos = {
             room: {
-                str(room): TransferInfo(
-                    room=room,
-                    endpoint="127.0.0.1",
-                    dst_port=5555,
-                    mooncake_session_id=str(room),
-                    dst_kv_indices=np.array([], dtype=np.int32),
-                    dst_aux_index=0,
-                    dst_state_indices=[],
-                    required_dst_info_num=1,
-                    is_dummy=False,
+                str(room): _empty_kv_transfer(
+                    room, str(room), port=5555, aux_index=0, state_indices=[]
                 )
             }
             for room in (21, 22)
@@ -1248,14 +1231,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.send_kv_status_message = Mock()
         manager.send_aux = Mock(return_value=0)
         chunks = [
-            TransferKVChunk(
-                room=room,
-                prefill_kv_indices=np.array([], dtype=np.int32),
-                index_slice=slice(0, 0),
-                is_last_chunk=True,
-                prefill_aux_index=0,
-                state_indices=None,
-            )
+            _empty_final_chunk(room, aux_index=0, state_indices=None)
             for room in (21, 22)
         ]
 
@@ -1466,16 +1442,12 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         prefill.decode_kv_args_table = {}
         for dst_rank in dst_ranks:
             session = f"decode:{dst_rank}"
-            prefill.transfer_infos[42][session] = TransferInfo(
-                room=42,
-                endpoint="127.0.0.1",
-                dst_port=1000 + dst_rank,
-                mooncake_session_id=session,
-                dst_kv_indices=np.array([], dtype=np.int32),
-                dst_aux_index=5,
-                dst_state_indices=[[5]],
-                required_dst_info_num=required_dst_info_num,
-                is_dummy=False,
+            prefill.transfer_infos[42][session] = _empty_kv_transfer(
+                42,
+                session,
+                port=1000 + dst_rank,
+                state_indices=[[5]],
+                required=required_dst_info_num,
             )
             prefill.decode_kv_args_table[session] = SimpleNamespace(
                 requires_dcp_relayout=False,
@@ -1487,16 +1459,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
             # What the bootstrap thread does with each TransferInfo.
             prefill._reject_decode_without_fan_in(session, required_dst_info_num)
         queue = FastQueue()
-        queue.put(
-            TransferKVChunk(
-                room=42,
-                prefill_kv_indices=np.array([], dtype=np.int32),
-                index_slice=slice(0, 0),
-                is_last_chunk=True,
-                prefill_aux_index=2,
-                state_indices=[[2]],
-            )
-        )
+        queue.put(_empty_final_chunk(42, state_indices=[[2]]))
         queue.put(None)
         prefill._send_multipart_locked = Mock()
         writes = Mock(return_value=0)
@@ -4927,6 +4890,16 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 ([[5, 1], [6, 2]], [[-0.5, -2.25], [-0.25, -1.75]]),
             )
 
+    @staticmethod
+    def _shared_index_config():
+        return SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["GlmMoeDsaForCausalLM"],
+                index_share_for_mtp_iteration=True,
+                index_topk=3,
+            ),
+        )
+
     def test_decode_input_requires_valid_seed_for_every_request(self):
         seeds = (
             torch.tensor([1, 2, 3], dtype=torch.int32),
@@ -4935,13 +4908,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(
-                    architectures=["GlmMoeDsaForCausalLM"],
-                    index_share_for_mtp_iteration=True,
-                    index_topk=3,
-                )
-            ),
+            model_config=self._shared_index_config(),
         )
         # The draft-input shape comes from the spec bag.
         override = get_context().override_server_args(
@@ -4999,13 +4966,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(
-                    architectures=["GlmMoeDsaForCausalLM"],
-                    index_share_for_mtp_iteration=True,
-                    index_topk=3,
-                )
-            ),
+            model_config=self._shared_index_config(),
             req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
             req_to_token_pool=SimpleNamespace(
                 req_to_token=req_to_token, row_width=req_to_token.shape[1]
@@ -5055,13 +5016,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 self._make_req(torch.tensor([0, 3, -1], dtype=torch.int32)),
             ],
             device="cpu",
-            model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(
-                    architectures=["GlmMoeDsaForCausalLM"],
-                    index_share_for_mtp_iteration=True,
-                    index_topk=3,
-                )
-            ),
+            model_config=self._shared_index_config(),
             req_pool_indices=torch.tensor([1, 1], dtype=torch.int64),
             req_to_token_pool=SimpleNamespace(
                 req_to_token=req_to_token, row_width=req_to_token.shape[1]

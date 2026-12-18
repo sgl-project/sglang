@@ -63,8 +63,38 @@ class _MockTemplateManager:
         self.jinja_template_may_reorder_tool_results = False
 
 
+def _cached_response_meta(**details):
+    return {
+        "id": "cmpl-cache-test",
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "cached_tokens": 6,
+        "cached_tokens_details": {
+            "device": 4,
+            "host": 1,
+            "storage": 1,
+            "storage_backend": "file",
+        },
+        "finish_reason": {"type": "stop", "matched": None},
+        **details,
+    }
+
+
 class ServingCompletionTestCase(unittest.TestCase):
     """Bundle all prompt/echo tests in one TestCase."""
+
+    def _collect_stream(self, adapted_request, req):
+        async def run_stream():
+            return [
+                chunk
+                async for chunk in self.sc._generate_completion_stream(
+                    adapted_request, req, self.fastapi_request
+                )
+            ]
+
+        loop = get_or_create_event_loop()
+        chunks = loop.run_until_complete(run_stream())
+        return chunks
 
     # ---------- shared test fixtures ----------
     def setUp(self):
@@ -248,16 +278,7 @@ class ServingCompletionTestCase(unittest.TestCase):
         )
         adapted_request, _ = self.sc._convert_to_internal_request(req)
 
-        async def run_stream():
-            return [
-                chunk
-                async for chunk in self.sc._generate_completion_stream(
-                    adapted_request, req, self.fastapi_request
-                )
-            ]
-
-        loop = get_or_create_event_loop()
-        chunks = loop.run_until_complete(run_stream())
+        chunks = self._collect_stream(adapted_request, req)
 
         # Assert on the payload, not just termination: a regression that
         # silently drops logprobs still produces a well-formed stream.
@@ -352,16 +373,7 @@ class ServingCompletionTestCase(unittest.TestCase):
 
                 self.sc.tokenizer_manager.generate_request = _mock_generate
 
-                async def run_stream():
-                    return [
-                        chunk
-                        async for chunk in self.sc._generate_completion_stream(
-                            adapted_request, req, self.fastapi_request
-                        )
-                    ]
-
-                loop = get_or_create_event_loop()
-                raw_chunks = loop.run_until_complete(run_stream())
+                raw_chunks = self._collect_stream(adapted_request, req)
 
                 choices = []
                 for raw in raw_chunks:
@@ -390,20 +402,7 @@ class ServingCompletionTestCase(unittest.TestCase):
         ret = [
             {
                 "text": "Cached response",
-                "meta_info": {
-                    "id": "cmpl-cache-test",
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "cached_tokens": 6,
-                    "cached_tokens_details": {
-                        "device": 4,
-                        "host": 1,
-                        "storage": 1,
-                        "storage_backend": "file",
-                    },
-                    "finish_reason": {"type": "stop", "matched": None},
-                    "weight_version": "default",
-                },
+                "meta_info": _cached_response_meta(weight_version="default"),
             }
         ]
 
@@ -523,21 +522,9 @@ class ServingCompletionTestCase(unittest.TestCase):
         async def _mock_generate_with_cached_tokens_details(*args, **kwargs):
             yield {
                 "text": "Cached response",
-                "meta_info": {
-                    "id": "cmpl-cache-test",
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "cached_tokens": 6,
-                    "cached_tokens_details": {
-                        "device": 4,
-                        "host": 1,
-                        "storage": 1,
-                        "storage_backend": "file",
-                    },
-                    "finish_reason": {"type": "stop", "matched": None},
-                    "output_token_logprobs": None,
-                    "output_top_logprobs": None,
-                },
+                "meta_info": _cached_response_meta(
+                    output_token_logprobs=None, output_top_logprobs=None
+                ),
                 "index": 0,
             }
 

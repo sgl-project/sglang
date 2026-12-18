@@ -792,6 +792,18 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config,
         )
 
+    def _nemotron_moe_args(self, model_config):
+        return SimpleNamespace(
+            quantization=None,
+            moe_runner_backend="auto",
+            moe_a2a_backend="none",
+            attention_backend=None,
+            enable_eplb=False,
+            ep_num_redundant_experts=0,
+            init_expert_location="trivial",
+            _model_config=model_config,
+        )
+
     def _nemotron_h_omni_args(self, architecture, quant_algo, quantized_layers=None):
         quantization_config = {"quant_algo": quant_algo}
         if quantized_layers is not None:
@@ -805,16 +817,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config=outer_config,
             hf_text_config=SimpleNamespace(mlp_hidden_act="relu2"),
         )
-        server_args = SimpleNamespace(
-            quantization=None,
-            moe_runner_backend="auto",
-            moe_a2a_backend="none",
-            attention_backend=None,
-            enable_eplb=False,
-            ep_num_redundant_experts=0,
-            init_expert_location="trivial",
-            _model_config=model_config,
-        )
+        server_args = self._nemotron_moe_args(model_config)
         return server_args, outer_config
 
     def test_nemotron_h_modelopt_fp8_keeps_auto_moe_on_xpu(self):
@@ -827,16 +830,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config=hf_config,
             hf_text_config=hf_config,
         )
-        server_args = SimpleNamespace(
-            quantization=None,
-            moe_runner_backend="auto",
-            moe_a2a_backend="none",
-            attention_backend=None,
-            enable_eplb=False,
-            ep_num_redundant_experts=0,
-            init_expert_location="trivial",
-            _model_config=model_config,
-        )
+        server_args = self._nemotron_moe_args(model_config)
 
         # flashinfer_cutlass is CUDA-only; XPU keeps the auto MoE runner.
         with override_platform(
@@ -870,7 +864,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         # projection reads and the bags are built from; the field still holds
         # what the caller passed.
         self.assertEqual(resolution_result(sa, "sampling_backend"), "pytorch")
-        flags = self._publish(sa)
+        self._publish(sa)
         self.assertEqual(self._leaf("sampling_backend"), "pytorch")
         # the deterministic attention fill declared a compatible backend and
         # the compatibility default-fill then had nothing to do
@@ -2209,6 +2203,21 @@ class TestNemotronDecisionStartup(CustomTestCase):
                         memory_gib * 1024**3 - static_bytes, 20 * 1024**3
                     )
 
+    def _write_decision_files(self, root):
+        (root / "decision.json").write_text(
+            json.dumps(
+                dict(
+                    labels={kind: ["A", "B"] for kind in ("choice", "score", "noul")},
+                    max_questions=512,
+                    max_input_tokens=131072,
+                    max_candidates_per_read=2,
+                )
+            )
+        )
+        (root / "decision_template.jinja").write_text(
+            "{{ decision_content }}<SPECIAL_100>"
+        )
+
     def test_explicit_memory_fraction_limits_only_default_prefill(self):
         from pathlib import Path
 
@@ -2234,21 +2243,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             Ministral3Config(
                 architectures=["NemotronForDecision"], **base_config
             ).save_pretrained(root)
-            (root / "decision.json").write_text(
-                json.dumps(
-                    dict(
-                        labels={
-                            kind: ["A", "B"] for kind in ("choice", "score", "noul")
-                        },
-                        max_questions=512,
-                        max_input_tokens=131072,
-                        max_candidates_per_read=2,
-                    )
-                )
-            )
-            (root / "decision_template.jinja").write_text(
-                "{{ decision_content }}<SPECIAL_100>"
-            )
+            self._write_decision_files(root)
             for fraction, supplied, expected in (
                 (None, None, 131072),
                 (0.88, None, 16384),
@@ -2323,7 +2318,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             ):
                 ServerArgs(model_path=str(fallback_root), device="cuda").resolve_once()
 
-    def test_rocm_is_rejected_before_causal_attention_can_run(self):
+    def _decision_inputs(self):
         config = SimpleNamespace(is_causal=False, sliding_window=None)
         args = SimpleNamespace(
             dllm_algorithm=None,
@@ -2332,6 +2327,13 @@ class TestNemotronDecisionStartup(CustomTestCase):
             attn_cp_size=1,
             dcp_size=1,
         )
+        return config, args
+
+    def _decision_overrides(self, args, config):
+        return collect_model_override_declarations("NemotronForDecision", args, config)
+
+    def test_rocm_is_rejected_before_causal_attention_can_run(self):
+        config, args = self._decision_inputs()
         for is_hip in (False, True):
             with patch(
                 "sglang.srt.arg_groups.model_overrides.nemotron_decision.get_platform",
@@ -2339,14 +2341,10 @@ class TestNemotronDecisionStartup(CustomTestCase):
             ):
                 if is_hip:
                     with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
-                        collect_model_override_declarations(
-                            "NemotronForDecision", args, config
-                        )
+                        self._decision_overrides(args, config)
                 else:
                     self.assertEqual(
-                        collect_model_override_declarations(
-                            "NemotronForDecision", args, config
-                        ),
+                        self._decision_overrides(args, config),
                         [],
                     )
                 self.assertEqual(
@@ -2385,25 +2383,15 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 ),
             ):
                 config.decision_attention_layout = "state_sees_own_question"
-                self.assertFalse(
-                    collect_model_override_declarations(
-                        "NemotronForDecision", args, config
-                    )
-                )
+                self.assertFalse(self._decision_overrides(args, config))
                 config.decision_attention_layout = "state_sees_no_questions"
                 if device == "cuda" and flashinfer:
-                    self.assertFalse(
-                        collect_model_override_declarations(
-                            "NemotronForDecision", args, config
-                        )
-                    )
+                    self.assertFalse(self._decision_overrides(args, config))
                 else:
                     with self.assertRaisesRegex(
                         ValueError, "require CUDA and FlashInfer"
                     ):
-                        collect_model_override_declarations(
-                            "NemotronForDecision", args, config
-                        )
+                        self._decision_overrides(args, config)
                 self.assertFalse(
                     collect_model_override_declarations(
                         "Ministral3ForCausalLM", args, config
@@ -2411,17 +2399,8 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 )
 
     def test_registered_guard_rejects_generation_modes(self):
-        config = SimpleNamespace(is_causal=False, sliding_window=None)
-        args = SimpleNamespace(
-            dllm_algorithm=None,
-            speculative_algorithm=None,
-            enable_prefill_cp=False,
-            attn_cp_size=1,
-            dcp_size=1,
-        )
-        self.assertEqual(
-            collect_model_override_declarations("NemotronForDecision", args, config), []
-        )
+        config, args = self._decision_inputs()
+        self.assertEqual(self._decision_overrides(args, config), [])
         for field, value in (
             ("dllm_algorithm", "LowConfidence"),
             ("speculative_algorithm", "EAGLE"),
@@ -2429,9 +2408,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
             with self.subTest(field=field):
                 invalid = SimpleNamespace(**{**vars(args), field: value})
                 with self.assertRaisesRegex(ValueError, "one bidirectional read"):
-                    collect_model_override_declarations(
-                        "NemotronForDecision", invalid, config
-                    )
+                    self._decision_overrides(invalid, config)
                 self.assertEqual(
                     collect_model_override_declarations(
                         "Ministral3ForCausalLM", invalid, config
@@ -2458,9 +2435,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 with self.subTest(allowed=overrides):
                     allowed = SimpleNamespace(**{**base, **overrides})
                     self.assertEqual(
-                        collect_model_override_declarations(
-                            "NemotronForDecision", allowed, config
-                        ),
+                        self._decision_overrides(allowed, config),
                         [],
                     )
             for overrides in (
@@ -2473,9 +2448,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     with self.assertRaisesRegex(
                         ValueError, "context parallelism or decode context parallelism"
                     ):
-                        collect_model_override_declarations(
-                            "NemotronForDecision", invalid, config
-                        )
+                        self._decision_overrides(invalid, config)
                     self.assertEqual(
                         collect_model_override_declarations(
                             "Ministral3ForCausalLM", invalid, config
@@ -2514,21 +2487,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 mask_token_id=100,
                 dtype="bfloat16",
             ).save_pretrained(root)
-            (root / "decision.json").write_text(
-                json.dumps(
-                    dict(
-                        labels={
-                            kind: ["A", "B"] for kind in ("choice", "score", "noul")
-                        },
-                        max_questions=512,
-                        max_input_tokens=131072,
-                        max_candidates_per_read=2,
-                    )
-                )
-            )
-            (root / "decision_template.jinja").write_text(
-                "{{ decision_content }}<SPECIAL_100>"
-            )
+            self._write_decision_files(root)
 
             def _make_args(**options):
                 return ServerArgs(

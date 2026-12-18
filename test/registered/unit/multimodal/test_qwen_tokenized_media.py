@@ -418,6 +418,27 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     )
                     self.assertEqual(actual, expected)
 
+    def _legacy_image_output(self, legacy_processor, images, prompt):
+        return asyncio.run(
+            legacy_processor.process_mm_data_async(
+                image_data=images,
+                input_text=prompt,
+                request_obj=GenerateReqInput(text=prompt, image_data=images),
+            )
+        )
+
+    def _token_space_args(self):
+        return ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            mm_processor_worker_num=1,
+            enable_token_space_processor=True,
+        )
+
     def test_serving_output_matches_legacy_processor(self):
         """A model moved to token space must hand the scheduler the legacy output.
 
@@ -428,16 +449,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         config = _qwen3_vl_config()
         reset_context()
         self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            mm_feature_transport="cpu",
-            mm_preprocess_cache_size_mb=0,
-            image_processor_backend="pil",
-            mm_processor_worker_num=1,
-            enable_token_space_processor=True,
-        )
+        server_args = self._token_space_args()
         publish(server_args, role="test")
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
         images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
@@ -447,13 +459,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.addCleanup(native.shutdown)
         input_ids = hf_processor.tokenizer.encode(prompt, add_special_tokens=False)
 
-        legacy = asyncio.run(
-            legacy_processor.process_mm_data_async(
-                image_data=images,
-                input_text=prompt,
-                request_obj=GenerateReqInput(text=prompt, image_data=images),
-            )
-        )
+        legacy = self._legacy_image_output(legacy_processor, images, prompt)
         served = asyncio.run(
             native.process_mm_data_async(image_data=images, input_text=input_ids)
         )
@@ -496,16 +502,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         pixel values in the model dtype, with the legacy route's bytes."""
         hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         config = _qwen3_vl_config()
-        server_args = ServerArgs(
-            model_path="dummy",
-            model_impl="sglang",
-            mm_process_config={},
-            mm_feature_transport="cpu",
-            mm_preprocess_cache_size_mb=0,
-            image_processor_backend="pil",
-            mm_processor_worker_num=1,
-            enable_token_space_processor=True,
-        )
+        server_args = self._token_space_args()
         reset_context()
         self.addCleanup(reset_context)
         publish(server_args, role="test")
@@ -528,13 +525,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         legacy_processor.bind_model_dtype(torch.bfloat16)
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|> " * 2
         images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
-        legacy = asyncio.run(
-            legacy_processor.process_mm_data_async(
-                image_data=images,
-                input_text=prompt,
-                request_obj=GenerateReqInput(text=prompt, image_data=images),
-            )
-        )
+        legacy = self._legacy_image_output(legacy_processor, images, prompt)
         served = asyncio.run(
             native.process_mm_data_async(
                 image_data=images,
@@ -552,9 +543,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         video = _process_media(native, videos=[frames])
         self.assertIs(video["pixel_values_videos"].dtype, torch.bfloat16)
 
-    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
-        """An image prompt is encoded in an io thread, so it must not reconfigure
-        the tokenizer on which other threads set padding between their own calls."""
+    def _make_image_processor(self):
         hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         reset_context()
         self.addCleanup(reset_context)
@@ -564,6 +553,12 @@ class TestQwenTokenizedMedia(CustomTestCase):
         publish(server_args, role="test")
         processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
         self.addCleanup(processor.shutdown)
+        return hf, processor
+
+    def test_image_prompt_encode_leaves_the_shared_tokenizer_alone(self):
+        """An image prompt is encoded in an io thread, so it must not reconfigure
+        the tokenizer on which other threads set padding between their own calls."""
+        hf, processor = self._make_image_processor()
         prompt = "Describe <|vision_start|><|image_pad|><|vision_end|>"
         hf.tokenizer(["Describe"], padding=True)
 
@@ -575,15 +570,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(prompt_ids, hf.tokenizer.encode(prompt))
 
     def test_epd_image_identity_tracks_its_own_mrope_grid(self):
-        hf = _make_hf_processor(Qwen3VLProcessor, 16)._processor
-        reset_context()
-        self.addCleanup(reset_context)
-        server_args = ServerArgs(
-            model_path="dummy", mm_process_config={}, mm_feature_transport="cpu"
-        )
-        publish(server_args, role="test")
-        processor = QwenVLImageProcessor(_qwen3_vl_config(), server_args, hf, None)
-        self.addCleanup(processor.shutdown)
+        _, processor = self._make_image_processor()
 
         prompt = [START, IMAGE, END, 2]
         rows = torch.arange(24, dtype=torch.float32).reshape(8, 3)
@@ -776,6 +763,30 @@ class TestQwenTokenizedMedia(CustomTestCase):
                         media["pixel_values"].untyped_storage().data_ptr(),
                     )
 
+    def _video_inputs(self, processor):
+        processor._core.strategy.video_config = {
+            "do_sample_frames": False,
+            "fps": 2.0,
+        }
+        videos = [
+            torch.arange(4 * 3 * 112 * 168)
+            .remainder(251)
+            .to(torch.uint8)
+            .reshape(4, 3, 112, 168),
+            torch.ones(2, 3, 64, 128, dtype=torch.uint8),
+        ]
+        metadata = [
+            {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
+            {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
+        ]
+        kwargs = {
+            "video_metadata": metadata,
+            "do_sample_frames": False,
+            "return_metadata": True,
+            "fps": 2.0,
+        }
+        return videos, metadata, kwargs
+
     def test_real_video_features_timestamps_and_sampling_intervals(self):
         for model_type, hf_class in (
             ("qwen2_vl", Qwen2VLProcessor),
@@ -791,27 +802,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     16 if hf_class is Qwen3VLProcessor else 14,
                     model_type=model_type,
                 )
-                processor._core.strategy.video_config = {
-                    "do_sample_frames": False,
-                    "fps": 2.0,
-                }
-                videos = [
-                    torch.arange(4 * 3 * 112 * 168)
-                    .remainder(251)
-                    .to(torch.uint8)
-                    .reshape(4, 3, 112, 168),
-                    torch.ones(2, 3, 64, 128, dtype=torch.uint8),
-                ]
-                metadata = [
-                    {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
-                    {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
-                ]
-                kwargs = {
-                    "video_metadata": metadata,
-                    "do_sample_frames": False,
-                    "return_metadata": True,
-                    "fps": 2.0,
-                }
+                videos, metadata, kwargs = self._video_inputs(processor)
                 reference = processor._processor(
                     text="<|video_pad|><|im_end|><|video_pad|>",
                     videos=videos,
@@ -871,23 +862,7 @@ class TestQwenTokenizedMedia(CustomTestCase):
             lambda: processor._processor, max_workers=2
         )
         self.addCleanup(processor._core.mm_processor_executor.shutdown)
-        processor._core.strategy.video_config = {"do_sample_frames": False, "fps": 2.0}
-        videos = [
-            torch.arange(4 * 3 * 112 * 168)
-            .remainder(251)
-            .to(torch.uint8)
-            .reshape(4, 3, 112, 168),
-            torch.ones(2, 3, 64, 128, dtype=torch.uint8),
-        ]
-        kwargs = {
-            "video_metadata": [
-                {"fps": 8.0, "total_num_frames": 8, "frames_indices": [0, 2, 4, 6]},
-                {"fps": 6.0, "total_num_frames": 6, "frames_indices": [0, 3]},
-            ],
-            "do_sample_frames": False,
-            "return_metadata": True,
-            "fps": 2.0,
-        }
+        videos, _, kwargs = self._video_inputs(processor)
         reference = processor._processor(
             text="<|video_pad|><|im_end|><|video_pad|>",
             videos=videos,

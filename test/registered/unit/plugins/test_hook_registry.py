@@ -35,6 +35,20 @@ def _make_module(**attrs):
     return mod, name
 
 
+def _doubling_module():
+    def orig(x):
+        return x * 2
+
+    return _make_module(orig=orig)
+
+
+def _identity_module():
+    def orig(x):
+        return x
+
+    return _make_module(orig=orig)
+
+
 def _cleanup_synth_modules():
     """Remove all synthetic modules from sys.modules."""
     to_del = [k for k in sys.modules if k.startswith(_SYNTH_MODULE_PREFIX)]
@@ -69,10 +83,7 @@ class TestBasicHooks(_HookTestCase):
     and the @plugin_hook decorator."""
 
     def test_around_function(self):
-        def orig(x):
-            return x * 2
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _doubling_module()
 
         def add_one(original_fn, x):
             return original_fn(x) + 1
@@ -99,10 +110,7 @@ class TestBasicHooks(_HookTestCase):
     def test_before_returning_none(self):
         """BEFORE hook returning None leaves arguments unchanged."""
 
-        def orig(x):
-            return x * 2
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _doubling_module()
 
         def before_noop(x):
             return None  # leave args unchanged
@@ -112,10 +120,7 @@ class TestBasicHooks(_HookTestCase):
         self.assertEqual(mod.orig(3), 6)  # args unchanged
 
     def test_after_function(self):
-        def orig(x):
-            return x * 2
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _doubling_module()
 
         def add_ten(result, x):
             return result + 10
@@ -125,10 +130,7 @@ class TestBasicHooks(_HookTestCase):
         self.assertEqual(mod.orig(3), 16)  # 3*2 + 10
 
     def test_replace_function(self):
-        def orig(x):
-            return x * 2
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _doubling_module()
 
         def replacement(x):
             return x * 100
@@ -250,10 +252,7 @@ class TestHookOrdering(_HookTestCase):
     """Verify REPLACE is applied first, then other hooks wrap it."""
 
     def test_replace_then_around(self):
-        def orig(x):
-            return x
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _identity_module()
 
         def repl(x):
             return x * 10
@@ -268,10 +267,7 @@ class TestHookOrdering(_HookTestCase):
         self.assertEqual(mod.orig(3), 31)
 
     def test_replace_before_after(self):
-        def orig(x):
-            return x
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _identity_module()
 
         def repl(x):
             return x * 10
@@ -356,10 +352,7 @@ class TestEdgeCases(_HookTestCase):
     """Reset, type validation, multi-AROUND onion, idempotent apply."""
 
     def test_reset(self):
-        def orig(x):
-            return x
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _identity_module()
 
         def noop(fn, x):
             return fn(x)
@@ -404,10 +397,7 @@ class TestEdgeCases(_HookTestCase):
     def test_apply_idempotent(self):
         call_count = [0]
 
-        def orig(x):
-            return x
-
-        mod, name = _make_module(orig=orig)
+        mod, name = _identity_module()
 
         def counter(fn, x):
             call_count[0] += 1

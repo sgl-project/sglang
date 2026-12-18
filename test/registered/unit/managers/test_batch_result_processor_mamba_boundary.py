@@ -269,6 +269,15 @@ class TestMambaFreedTrackIndicesCPU(unittest.TestCase):
         self.assertEqual(batch.mamba_track_indices.tolist(), [8, 0])
 
 
+def _lazy_tracking(**options):
+    return get_context().override_server_args(
+        mamba_radix_cache_strategy="extra_buffer_lazy",
+        mamba_track_interval=TRACK_INTERVAL,
+        _mamba_cache_chunk_size=TRACK_INTERVAL,
+        **options,
+    )
+
+
 class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
     """A lazy boundary evicts for its second slot first; if it still gets none
     it skips its snapshot and the keep slot is never written."""
@@ -299,11 +308,7 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
     @staticmethod
     def _prepare_decode(batch: ScheduleBatch) -> None:
         with (
-            get_context().override_server_args(
-                mamba_radix_cache_strategy="extra_buffer_lazy",
-                mamba_track_interval=TRACK_INTERVAL,
-                _mamba_cache_chunk_size=TRACK_INTERVAL,
-            ),
+            _lazy_tracking(),
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_decode",
                 return_value=torch.tensor([3], dtype=torch.int64),
@@ -332,11 +337,7 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
         self._prepare_decode(batch)
         # _prepare_decode patches out alloc_for_decode, which commits the row.
         req.kv.allocate_decode(1)
-        with get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer_lazy",
-            mamba_track_interval=TRACK_INTERVAL,
-            _mamba_cache_chunk_size=TRACK_INTERVAL,
-        ):
+        with _lazy_tracking():
             _make_processor().process_batch_result_decode(batch, _make_result())
         self.assertIsNone(req.kv.mamba_last_track_seqlen)
         self.assertEqual(
@@ -392,8 +393,8 @@ class TestMambaMixedDecodeRowAtBoundary(unittest.TestCase):
     """A decode row of a mixed forward is not tracked (`mix_with_running`), so
     a track boundary it reaches writes no snapshot."""
 
-    def test_the_boundary_drops_the_checkpoint(self):
-        req, decode = TestMambaLazyBoundaryWithoutSlot._make_lazy_batch(took=False)
+    @staticmethod
+    def _mixed_batch(req, decode):
         batch = ScheduleBatch(
             reqs=[req],
             forward_mode=ForwardMode.MIXED,
@@ -408,11 +409,12 @@ class TestMambaMixedDecodeRowAtBoundary(unittest.TestCase):
             logits_output=LogitsProcessorOutput(next_token_logits=None),
             next_token_ids=torch.tensor([4]),
         )
-        with get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer_lazy",
-            mamba_track_interval=TRACK_INTERVAL,
-            _mamba_cache_chunk_size=TRACK_INTERVAL,
-        ):
+        return batch, result
+
+    def test_the_boundary_drops_the_checkpoint(self):
+        req, decode = TestMambaLazyBoundaryWithoutSlot._make_lazy_batch(took=False)
+        batch, result = self._mixed_batch(req, decode)
+        with _lazy_tracking():
             _make_processor().process_batch_result_prefill(batch, result)
         self.assertIsNone(req.kv.mamba_last_track_seqlen)
         self.assertEqual(
@@ -422,25 +424,8 @@ class TestMambaMixedDecodeRowAtBoundary(unittest.TestCase):
     def test_without_decode_tracking_the_prompt_checkpoint_stays(self):
         req, decode = TestMambaLazyBoundaryWithoutSlot._make_lazy_batch(took=False)
         checkpoint = req.kv.mamba_last_track_seqlen
-        batch = ScheduleBatch(
-            reqs=[req],
-            forward_mode=ForwardMode.MIXED,
-            spec_algorithm=SpeculativeAlgorithm.NONE,
-            token_to_kv_pool_allocator=decode.token_to_kv_pool_allocator,
-        )
-        batch.decoding_reqs = [req]
-        batch.prefix_lens = [2 * TRACK_INTERVAL - 1]
-        batch.extend_lens = [1]
-        result = GenerationBatchResult(
-            logits_output=LogitsProcessorOutput(next_token_logits=None),
-            next_token_ids=torch.tensor([4]),
-        )
-        with get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer_lazy",
-            mamba_track_interval=TRACK_INTERVAL,
-            _mamba_cache_chunk_size=TRACK_INTERVAL,
-            disable_mamba_decode_tracking=True,
-        ):
+        batch, result = self._mixed_batch(req, decode)
+        with _lazy_tracking(disable_mamba_decode_tracking=True):
             processor = _make_processor(get_batch_result_processor_class())
             processor.process_batch_result_prefill(batch, result)
         self.assertEqual(req.kv.mamba_last_track_seqlen, checkpoint)

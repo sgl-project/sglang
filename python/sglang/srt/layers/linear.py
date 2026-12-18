@@ -42,7 +42,7 @@ from sglang.srt.layers.parameter import (
     _ColumnvLLMParameter,
 )
 from sglang.srt.layers.utils import pad_or_narrow_weight
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cpu, is_hip, is_npu
 
@@ -1844,6 +1844,30 @@ class RowParallelLinear(LinearBase):
         s += f", tp_size={tp_size}"
         s += f", reduce_results={self.reduce_results}"
         return s
+
+
+def init_gated_mlp_projections(
+    layer: nn.Module,
+    hidden_size: int,
+    intermediate_size: int,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+) -> None:
+    """Register the bias-free gate/up and down projections on a gated MLP."""
+    layer.gate_up_proj = MergedColumnParallelLinear(
+        hidden_size,
+        [intermediate_size] * 2,
+        bias=False,
+        quant_config=quant_config,
+        prefix=add_prefix("gate_up_proj", prefix),
+    )
+    layer.down_proj = RowParallelLinear(
+        intermediate_size,
+        hidden_size,
+        bias=False,
+        quant_config=quant_config,
+        prefix=add_prefix("down_proj", prefix),
+    )
 
 
 class MergedColumnParallelRepeatedLinear(LinearBase):

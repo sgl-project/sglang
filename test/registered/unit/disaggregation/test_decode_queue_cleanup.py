@@ -371,6 +371,21 @@ def _local_reduce(flags, group, op):
     return flags
 
 
+def _local_flags():
+    return patch(
+        "sglang.srt.disaggregation.decode.all_reduce_flags",
+        side_effect=_local_reduce,
+    )
+
+
+def _transfer_queue(queue):
+    transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
+    transfer.queue = queue.transfer_queue.queue
+    transfer.gloo_group = object()
+    transfer.scheduler = queue.scheduler
+    return transfer
+
+
 class _HoldingStorage:
     """The storage surface a deferred publish uses: the move count, the
     receive-row hold, and network-transfer recording (none: no rows move)."""
@@ -525,10 +540,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         entry_time.assert_called_once()
 
         allocated = queue._pending_publish[0].allocated
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ):
+        with _local_flags():
             queue.publish_pending_destinations()
 
         queue._publish_stream.wait_event.assert_called_once_with(allocated)
@@ -556,10 +568,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(
             queue.move_preallocated(queue.transfer_queue.queue), ([decode_req], [])
         )
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ):
+        with _local_flags():
             queue.publish_pending_destinations()
 
         queue._publish_stream.wait_event.assert_not_called()
@@ -647,14 +656,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
                 patch.object(torch.Tensor, "copy_", copy),
             ):
                 queue.move_preallocated(queue.transfer_queue.queue)
-            transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
-            transfer.queue = queue.transfer_queue.queue
-            transfer.gloo_group = object()
-            transfer.scheduler = queue.scheduler
-            with patch(
-                "sglang.srt.disaggregation.decode.all_reduce_flags",
-                side_effect=_local_reduce,
-            ):
+            transfer = _transfer_queue(queue)
+            with _local_flags():
                 transfer.publish_pending_metadata()
                 receiver.send_metadata.assert_not_called()
                 forward_done.query.return_value = True
@@ -704,14 +707,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         moved = queue.token_to_kv_pool_allocator
         moved.translate_kv_indices_for_transfer = lambda indices: indices + 100
-        transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        transfer.queue = queue.transfer_queue.queue
-        transfer.gloo_group = object()
-        transfer.scheduler = queue.scheduler
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ):
+        transfer = _transfer_queue(queue)
+        with _local_flags():
             transfer.publish_pending_metadata()
 
         receiver.send_metadata.assert_called_once()
@@ -740,14 +737,8 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         queue.move_preallocated(queue.transfer_queue.queue)
         queue._submit_prefill_recompute.assert_not_called()
-        transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        transfer.queue = queue.transfer_queue.queue
-        transfer.gloo_group = object()
-        transfer.scheduler = queue.scheduler
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ):
+        transfer = _transfer_queue(queue)
+        with _local_flags():
             transfer.publish_pending_metadata()
             queue._submit_prefill_recompute.assert_not_called()
             ready.query.return_value = True
@@ -768,10 +759,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual((start, end), (0, 5))
         self.assertIs(signal, queue._pending_publish[0].allocated)
         self.assertFalse(queue.has_published_destinations)
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ):
+        with _local_flags():
             queue.publish_pending_destinations()
         self.assertEqual(self.storage.holds, {})
         self.assertEqual(self.storage.ended, ["deferred"])
@@ -785,10 +773,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
         queue._pending_publish = [self._pending(released), self._pending(live)]
         queue._publish_destination = MagicMock()
 
-        with patch(
-            "sglang.srt.disaggregation.decode.all_reduce_flags",
-            side_effect=_local_reduce,
-        ) as reduce:
+        with _local_flags() as reduce:
             queue.publish_pending_destinations()
 
         self.assertEqual(
