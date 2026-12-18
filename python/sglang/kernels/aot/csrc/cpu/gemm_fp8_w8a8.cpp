@@ -344,23 +344,33 @@ void small_m_fp8(
 }
 #endif
 
+struct Fp8Input {
+  const at::Float8_e4m3fn* data;
+  const float* scales;
+  int64_t num_scales;
+  int64_t rows;
+  int64_t cols;
+};
+
+Fp8Input fp8_input(const at::Tensor& input, const at::Tensor& input_scales) {
+  CHECK_INPUT(input);
+  CHECK_INPUT(input_scales);
+  const int64_t K = input.size(-1);
+  return {
+      input.data_ptr<at::Float8_e4m3fn>(), input_scales.data_ptr<float>(), input_scales.numel(), input.numel() / K, K};
+}
+
 template <typename out_dtype, bool cpublas_can_pack, int act_quant_mode, int wei_quant_mode>
 void _float8_linear_impl(
-    const at::Tensor& input,
-    const at::Tensor& input_scales,
+    Fp8Input input,
     const at::Tensor& weight,
     const at::Tensor& weight_scales,
     const std::optional<at::Tensor>& bias,
     at::Tensor& output) {
-  // input shape = [..., K]
-  // input is per token quantized
-  CHECK_INPUT(input);
-  CHECK_INPUT(input_scales);
   CHECK_INPUT(weight);
   CHECK_INPUT(weight_scales);
-  int64_t K = input.size(-1);
-  auto input_view = input.view({-1, K});
-  int64_t M = input_view.size(0);
+  const int64_t K = input.cols;
+  const int64_t M = input.rows;
 
   // weight shape = [Nc, Kc, block_k, block_n]
   // scales shape = [Nc, G, block_n]
@@ -371,7 +381,6 @@ void _float8_linear_impl(
   TORCH_CHECK(weight.size(3) == block_n, "Float8 linear: unexpected weight shape");
   int64_t N = Nc * block_n;
   TORCH_CHECK(K == Kc * block_k, "Float8 linear: weight and input shapes mismatch");
-  auto [parallel_on_M, block_m, Mc, Mc_parallel] = get_m_blocking(M);
 
   // scales shape = [Nc, G, block_n]
   TORCH_CHECK(
@@ -384,12 +393,12 @@ void _float8_linear_impl(
   TORCH_CHECK(group_size % block_k == 0, "Float8 linear: group_size should be divisible by block_k");
   int64_t block_per_group = group_size / block_k;
   TORCH_CHECK(
-      input_scales.numel() == 1 || input_scales.numel() == M || input_scales.numel() == M * num_groups,
+      input.num_scales == 1 || input.num_scales == M || input.num_scales == M * num_groups,
       "Float8 linear: unexpected input scales shape");
   auto ldsa = act_quant_mode == PER_TENSOR ? 0 : act_quant_mode == PER_ROW ? 1 : num_groups;
 
-  const at::Float8_e4m3fn* a_ptr = input_view.data_ptr<at::Float8_e4m3fn>();
-  const float* a_scales_ptr = input_scales.data_ptr<float>();
+  const auto* a_ptr = input.data;
+  const float* a_scales_ptr = input.scales;
   const at::Float8_e4m3fn* b_ptr = weight.data_ptr<at::Float8_e4m3fn>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
   out_dtype* c_ptr = output.data_ptr<out_dtype>();
@@ -411,6 +420,7 @@ void _float8_linear_impl(
   }
 #endif
 
+  auto [parallel_on_M, block_m, Mc, Mc_parallel] = get_m_blocking(M);
   int64_t block_size = block_m * block_n;
   int64_t num_thread = at::get_num_threads();
   at::Tensor y_buffer = at::empty({num_thread, block_size}, output.options().dtype(at::kFloat));
@@ -733,7 +743,27 @@ at::Tensor fp8_scaled_mm_with_quant(
     return at::empty(sizes, act.options().dtype(output_dtype));
   }
   const auto bias = bias_as_float(bias_in);
-  // TODO: refine here to use tensor ptr and in below dispatch api.
+#if defined(CPU_CAPABILITY_AMX_FP8) && defined(CPUBLAS_BRGEMM_F8F8F32) && defined(_tile_dphf8ps)
+  // Bound stack use for single-token decode with a static activation scale.
+  constexpr int64_t kMaxStackK = 8192;
+  if (!channelwise && act_scales && act_scales->numel() == 1 && act_scales->scalar_type() == at::kFloat &&
+      act_scales->is_cpu() && act.is_cpu() && act.scalar_type() == at::kBFloat16 && act.is_contiguous() &&
+      act.dim() > 0 && act.numel() == act.size(-1) && act.numel() <= kMaxStackK && act.numel() % 64 == 0 &&
+      output_dtype == at::kBFloat16 && weight.dim() == 4 && weight_scales.numel() == weight.size(0) * BLOCK_N &&
+      fp8_w8a8_supported_cpu()) {
+    const int64_t K = act.numel();
+    alignas(64) at::Float8_e4m3fn q[kMaxStackK];
+    const float scale = *act_scales->data_ptr<float>();
+    CPU_DISPATCH_ISA(
+        [&] { quantize_row_fp8_scaled<isa>(q, scale == 0.f ? 0.f : 1.f / scale, act.data_ptr<at::BFloat16>(), K); });
+    auto sizes = act.sizes().vec();
+    sizes.back() = weight.size(0) * BLOCK_N;
+    auto output = at::empty(sizes, act.options());
+    _float8_linear_impl<at::BFloat16, true, PER_TENSOR, PER_ROW>(
+        {q, &scale, 1, 1, K}, weight, weight_scales, bias, output);
+    return output;
+  }
+#endif
   std::tuple<at::Tensor, at::Tensor> quant_act = _quantize_fp8e4m3_vec(act, channelwise, act_scales);
   auto input = std::get<0>(quant_act);
   auto input_scales = std::get<1>(quant_act);
@@ -773,7 +803,7 @@ at::Tensor fp8_scaled_mm_with_quant(
 
   AT_DISPATCH_FP8_LINEAR_KERNEL(output_dtype, cpublas_can_pack, act_quant_mode, wei_quant_mode, [&]() {
     _float8_linear_impl<out_t, can_pack, a_quant_mode, b_quant_mode>(
-        input, input_scales, weight, weight_scales, bias, output);
+        fp8_input(input, input_scales), weight, weight_scales, bias, output);
   });
   return output;
 }
@@ -826,7 +856,7 @@ at::Tensor float8_linear_impl(
 
   AT_DISPATCH_FP8_LINEAR_KERNEL(output_dtype, cpublas_can_pack, act_quant_mode, wei_quant_mode, [&]() {
     _float8_linear_impl<out_t, can_pack, a_quant_mode, b_quant_mode>(
-        input, input_scales, weight, weight_scales, bias, output);
+        fp8_input(input, input_scales), weight, weight_scales, bias, output);
   });
   return output;
 }

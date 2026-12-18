@@ -372,6 +372,25 @@ class TestGemm(CustomTestCase):
                 torch.bfloat16,
             )
 
+    def test_fp8_w8a8_single_token_static_scale(self):
+        for k, scale in ((1024, 0.0), (8192, 0.013), (8256, 0.013)):
+            with self.subTest(k=k, scale=scale):
+                x = torch.randn(1, 1, k, dtype=torch.bfloat16)
+                weight = torch.randn(64, k).to(torch.float8_e4m3fn)
+                packed, ps = torch.ops.sgl_kernel.float8_linear_prepack_cpu(
+                    weight, torch.rand(64)
+                )
+                bias = torch.randn(64, dtype=torch.bfloat16)
+                scale_tensor = torch.tensor(scale)
+                q, qs = torch.ops.sgl_kernel.quantize_fp8e4m3(x, False, scale_tensor)
+                ref = torch.ops.sgl_kernel.float8_linear_cpu(
+                    q, qs, packed, ps, bias, torch.bfloat16
+                )
+                out = torch.ops.sgl_kernel.fp8_scaled_mm_with_quant(
+                    x, scale_tensor, False, packed, ps, bias, torch.bfloat16
+                )
+                torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
     def test_fp8_w8a8_small_m_row_scales(self):
         # Three 64-byte K tiles and distinct channel scales expose tile stride errors.
         weight = torch.randint(-8, 9, (96, 192)).to(torch.float8_e4m3fn)
