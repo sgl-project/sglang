@@ -45,6 +45,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     adopt_pp_aux_hidden_states,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -1298,6 +1299,7 @@ class Qwen2MoeModel(nn.Module):
         for layer_id in self.layers_to_capture:
             setattr(self.layers[layer_id], "_is_layer_to_capture", True)
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids: torch.Tensor,

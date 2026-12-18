@@ -24,6 +24,7 @@ from sglang.srt.layers.aux_hidden_states import (  # noqa: E402
     adopt_pp_aux_hidden_states,
     pack_aux_hidden_states,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     SchedulerPPMixin,
@@ -530,7 +531,6 @@ class TestLastStageRound(CustomTestCase):
         self.assertEqual(scale(None, model=SimpleNamespace()), 1.0)
 
     def test_a_target_that_relays_too_few_captures_is_refused(self):
-        # A class can inherit the relay beside a decoder that does not do it.
         class Target(RelaysDFlashCaptures):
             pp_proxy_dspark_hidden_size = 8
 
@@ -550,8 +550,21 @@ class TestLastStageRound(CustomTestCase):
             )
 
     def test_unsupported_drafts_and_targets_are_refused(self):
-        def target(relays=True):
-            model = RelaysDFlashCaptures() if relays else SimpleNamespace()
+        class Decoder:
+            @relays_dflash_captures
+            def forward(self):
+                pass
+
+        class OwnForward(Decoder):
+            def forward(self):
+                pass
+
+        class Target(RelaysDFlashCaptures):
+            def __init__(self, decoder):
+                self.model = decoder
+
+        def target(model=None):
+            model = Target(Decoder()) if model is None else model
             return SimpleNamespace(model=model, model_config=None)
 
         def worker(target_runner=None, **overrides):
@@ -584,8 +597,27 @@ class TestLastStageRound(CustomTestCase):
             with self.subTest(overrides=overrides):
                 with self.assertRaisesRegex(ValueError, message):
                     check(worker(**overrides))
-        with self.assertRaisesRegex(ValueError, "does not relay the DFLASH"):
-            check(worker(target(relays=False)))
+        # A target class can inherit the relay beside a decoder that runs
+        # its own forward, as the vision-language and Llama 4 models do.
+        for model in (SimpleNamespace(), Target(OwnForward()), Target(None)):
+            with self.subTest(model=type(model).__name__):
+                with self.assertRaisesRegex(ValueError, "does not relay the DFLASH"):
+                    check(worker(target(model)))
+
+    def test_only_the_decoders_that_relay_are_marked(self):
+        from sglang.srt.layers.aux_hidden_states import target_relays_dflash_captures
+        from sglang.srt.models.llama4 import Llama4Model
+        from sglang.srt.models.qwen3 import Qwen3Model
+        from sglang.srt.models.qwen3_vl import Qwen3LLMModel
+
+        def relays(decoder_cls):
+            return getattr(decoder_cls.forward, "relays_dflash_captures", False)
+
+        self.assertTrue(relays(Qwen3Model))
+        # Subclasses of a marked decoder that run their own layer loop.
+        self.assertFalse(relays(Qwen3LLMModel))
+        self.assertFalse(relays(Llama4Model))
+        self.assertFalse(target_relays_dflash_captures(SimpleNamespace()))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from sglang.srt.layers.aux_hidden_states import (
     adopt_pp_aux_hidden_states,
     pp_relayed_aux_hidden_size,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.layer_boundary import (
     NORM_QUANT_READOUT,
@@ -741,6 +742,7 @@ class Qwen3Model(Qwen2Model):
             alt_stream=alt_stream,
         )
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids,

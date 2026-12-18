@@ -37,6 +37,7 @@ from sglang.srt.layers.aux_hidden_states import (
     adopt_pp_aux_hidden_states,
     pp_relayed_aux_hidden_size,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -675,6 +676,7 @@ class GptOssModel(nn.Module):
 
         self.layers_to_capture = []
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids: torch.Tensor,

@@ -33,7 +33,7 @@ from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
 )
 from sglang.srt.layers.aux_hidden_states import (
     PP_AUX_HIDDEN_STATES,
-    RelaysDFlashCaptures,
+    target_relays_dflash_captures,
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
@@ -2119,7 +2119,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 + "."
             )
         target_model = self._target_worker.model_runner.model
-        if not isinstance(target_model, RelaysDFlashCaptures):
+        if not target_relays_dflash_captures(target_model):
             raise ValueError(
                 f"{type(target_model).__name__} does not relay the DFLASH target "
                 "layers of its earlier pipeline stages to the last one."
@@ -2127,9 +2127,7 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _check_relayed_captures(self, pp_proxy_tensors) -> None:
         """The earlier stages' captures arrive as wide as the target counted
-        them. A target class can inherit ``RelaysDFlashCaptures`` and run a
-        decoder that does not relay, which would hand the draft a part of
-        its target layers."""
+        them; anything else would hand the draft a part of its target layers."""
         target_model = self._target_worker.model_runner.model
         expected = target_model.get_pp_proxy_dspark_hidden_size()
         relayed = pp_proxy_tensors.tensors.get(PP_AUX_HIDDEN_STATES)

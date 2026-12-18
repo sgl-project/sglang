@@ -36,6 +36,7 @@ from sglang.srt.layers.aux_hidden_states import (
     adopt_pp_aux_hidden_states,
     pp_relayed_aux_hidden_size,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.dual_gemm import DualGemm
 from sglang.srt.layers.layer_boundary import (
@@ -481,6 +482,7 @@ class LlamaModel(nn.Module):
             self.norm = PPMissingLayer(return_tuple=True)
         self.layers_to_capture = []
 
+    @relays_dflash_captures
     def forward(
         self,
         input_ids: torch.Tensor,

@@ -123,8 +123,8 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
 
 class RelaysDFlashCaptures:
     """A DFLASH target whose pipeline stages relay their captures on to the
-    last stage, where the draft runs: each stage's forward adopts the relayed
-    captures and sends its own on with them, and
+    last stage, where the draft runs: its decoder's forward adopts the relayed
+    captures and sends its own on with them (``relays_dflash_captures``), and
     ``set_dflash_layers_to_capture`` records how wide the relayed ones are."""
 
     # Width of the captures this stage receives (``pp_relayed_aux_hidden_size``).
@@ -133,6 +133,23 @@ class RelaysDFlashCaptures:
     def get_pp_proxy_dspark_hidden_size(self) -> int:
         """Read by the graph runners to size the proxy input they capture with."""
         return self.pp_proxy_dspark_hidden_size
+
+
+def relays_dflash_captures(forward):
+    """Mark a decoder forward that adopts the captures of its earlier pipeline
+    stages and relays its own on with them. A subclass that overrides the
+    forward does not carry the mark."""
+    forward.relays_dflash_captures = True
+    return forward
+
+
+def target_relays_dflash_captures(model) -> bool:
+    """Whether ``model`` is a ``RelaysDFlashCaptures`` target whose decoder,
+    ``model.model``, runs a forward that relays."""
+    forward = getattr(type(getattr(model, "model", None)), "forward", None)
+    return isinstance(model, RelaysDFlashCaptures) and getattr(
+        forward, "relays_dflash_captures", False
+    )
 
 
 def adopt_pp_aux_hidden_states(

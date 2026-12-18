@@ -54,6 +54,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     adopt_pp_aux_hidden_states,
     relay_pp_aux_hidden_states,
+    relays_dflash_captures,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -1941,6 +1942,7 @@ class Qwen3_5ForCausalLM(nn.Module):
     def end_layer(self) -> int:
         return self._end_layer
 
+    @relays_dflash_captures
     @torch.no_grad()
     def forward(
         self,
