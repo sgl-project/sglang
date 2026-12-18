@@ -272,6 +272,10 @@ class MHABufferInfo(msgspec.Struct, frozen=True, kw_only=True):
     # Resolve current contiguous backing at transfer time for relocatable pools.
     transfer_buffers: Callable[[], tuple[torch.Tensor, torch.Tensor]] | None = None
 
+    def get_host_pool_cls(self) -> type | None:
+        """Return a compatible host-pool class, or use SGLang's default."""
+        return None
+
     def validate(self, *, layer_ids: tuple[int, ...] | None = None) -> None:
         layers = len(self.buffers.k)
         if len(self.buffers.v) != layers or (

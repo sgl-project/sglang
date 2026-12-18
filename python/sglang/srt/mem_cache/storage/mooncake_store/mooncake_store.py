@@ -633,6 +633,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
+    _anchor_packed_page_format: str | None = None
 
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
@@ -1174,6 +1175,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
+        self._anchor_packed_page_format = getattr(
+            mem_pool_host, "l3_packed_page_format", None
+        )
         if getattr(self.mem_pool_host, "kv_buffer", None) is None:
             # Hybrid logical anchors only own allocation indices. Their physical
             # tensors are registered through register_mem_host_pool_v2().
@@ -1369,36 +1373,46 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             layout.update(enabled=False, reason="No physical L3 pools are registered")
         return layout
 
-    def _get_hybrid_page_component_keys(
-        self,
-        page_keys: List[str],
-        transfer: PoolTransfer,
-        pool_suffix: Optional[str] = None,
-    ) -> Tuple[List[str], int]:
-        # pool_suffix addresses a direct-linker entry on another PP stage.
-        if self.unified_suffixes is not None:
-            # Rank-suffixed sidecar keys would break the topology-free contract.
-            raise NotImplementedError(
-                "The unified key scheme does not support hybrid pools: "
-                f"{transfer.name} has no unified keys."
-            )
-        host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
-        if host_pool is None:
-            raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
+    def _packed_page_keys(
+        self, page_keys: list[str], page_format: str, pool: str = PoolName.KV
+    ) -> list[str]:
+        """Return one object key per contiguous KV page for rank-local MHA.
 
+        Include the pool and format ID so different byte layouts cannot share a key.
+        """
+        if (
+            self.unified_suffixes is not None
+            or self.should_split_heads
+            or self.is_mla_backend
+        ):
+            raise NotImplementedError(
+                "Packed Mooncake pages require rank-local MHA keys"
+            )
+        return [
+            f"{key}_{self.mha_suffix}_{pool}_packed_{page_format}" for key in page_keys
+        ]
+
+    def _default_hybrid_page_keys(
+        self,
+        page_keys: list[str],
+        pool_name: str,
+        host_pool: HostKVCache | DevicePoolEntry,
+        pool_suffix: Optional[str] = None,
+    ) -> tuple[list[str], int]:
+        """Return the pool's existing object keys and object count per page.
+
+        Ordinary MHA window pools use separate K and V objects; direct-linker
+        pools already use one object per page. Key order follows buffer order.
+        """
         if isinstance(host_pool, DevicePoolEntry):
-            # A direct-linker entry packs every buffer of a page into one object.
-            object_name = "k" if transfer.name == PoolName.KV else transfer.name
+            object_name = "k" if pool_name == PoolName.KV else pool_name
             if pool_suffix is None:
                 pool_suffix = getattr(self, "pool_suffixes", {}).get(
-                    transfer.name, self.mla_suffix
+                    pool_name, self.mla_suffix
                 )
             suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
-        # Suffix order must match get_page_buffer_meta() for one page, because
-        # Mooncake zips object keys with registered buffer pointers.
-        pool_name = transfer.name
         suffixes = []
         if pool_name == PoolName.KV:
             suffixes = [f"_{self.mla_suffix}_k"]
@@ -1490,6 +1504,31 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             f"{page_key}{suffix}" for page_key in page_keys for suffix in suffixes
         ]
         return component_keys, key_multiplier
+
+    def _get_hybrid_page_component_keys(
+        self,
+        page_keys: List[str],
+        transfer: PoolTransfer,
+        pool_suffix: Optional[str] = None,
+    ) -> Tuple[List[str], int]:
+        # pool_suffix addresses a direct-linker entry on another PP stage.
+        if self.unified_suffixes is not None:
+            # Rank-suffixed sidecar keys would break the topology-free contract.
+            raise NotImplementedError(
+                "The unified key scheme does not support hybrid pools: "
+                f"{transfer.name} has no unified keys."
+            )
+        host_pool = getattr(self, "registered_pools", {}).get(transfer.name)
+        if host_pool is None:
+            raise ValueError(f"Unregistered Mooncake hybrid pool: {transfer.name}")
+
+        # Pool-like entries need not implement the optional host-pool format ID.
+        page_format = getattr(host_pool, "l3_packed_page_format", None)
+        if page_format is not None:
+            return self._packed_page_keys(page_keys, page_format, transfer.name), 1
+        return self._default_hybrid_page_keys(
+            page_keys, transfer.name, host_pool, pool_suffix=pool_suffix
+        )
 
     @staticmethod
     def _request_context_from_extra_info(
@@ -1692,6 +1731,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             all_ptrs.extend(pool_ptrs)
             all_sizes.extend(pool_sizes)
 
+        # If any object uses multiple spans, Mooncake expects a list of spans
+        # for every object in the batch, including single-span packed pages.
         if any(isinstance(ptr, Sequence) for ptr in all_ptrs):
             all_ptrs = [
                 list(ptr) if isinstance(ptr, Sequence) else [ptr] for ptr in all_ptrs
@@ -1728,8 +1769,22 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         results: dict = {}
         for name, key_multiplier, start, end in prepared:
+            pool_results = io_results[start:end]
+            if (
+                not is_set
+                and getattr(self.registered_pools[name], "l3_packed_page_format", None)
+                is not None
+            ):
+                # A positive short read still leaves stale bytes in the page.
+                # Require the full span before reporting a successful restore.
+                pool_results = [
+                    got if got == (size[0] if isinstance(size, list) else size) else -1
+                    for got, size in zip(
+                        pool_results, all_sizes[start:end], strict=True
+                    )
+                ]
             results[name] = self._batch_postprocess(
-                io_results[start:end],
+                pool_results,
                 is_set_operate=is_set,
                 key_multiplier=key_multiplier,
             )
@@ -1742,10 +1797,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         key_strs: List[str],
         key_multiplier: int,
         exist_states: Optional[List[int]],
+        packed: bool | None = None,
     ) -> Tuple[List[Any], List[Any]]:
         # Only pages the store is missing need per-layer addresses. Zero
         # placeholders keep result and group offsets aligned for the rest.
-        object_indices = list(range(len(key_strs)))
+        object_indices: Sequence[int] = range(len(key_strs))
         if exist_states is not None:
             missing_pages = [
                 page
@@ -1773,9 +1829,23 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     for component in range(key_multiplier)
                 ]
 
-        selected_keys = [key_strs[i] for i in object_indices]
         ptr_list, element_size_list = host_pool.get_page_buffer_meta(host_indices)
-        if len(ptr_list) != len(selected_keys):
+        if packed is None:
+            packed = getattr(host_pool, "l3_packed_page_format", None) is not None
+        if packed:
+            # Each packed key covers one complete page, not a list of components.
+            if (
+                len(ptr_list) != len(object_indices)
+                or len(element_size_list) != len(object_indices)
+                or self._uses_multi_buffer(ptr_list)
+            ):
+                raise ValueError(
+                    "Expected one contiguous buffer per packed Mooncake page"
+                )
+            if exist_states is None:
+                return ptr_list, element_size_list
+        elif len(ptr_list) != len(object_indices):
+            selected_keys = [key_strs[i] for i in object_indices]
             ptr_list, element_size_list = self._pack_multi_buffer_meta(
                 selected_keys, ptr_list, element_size_list
             )
@@ -1902,6 +1972,18 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             else self.mem_pool_host.page_size
         )
         assert len(keys) == len(host_indices) // page_size
+        page_format = self._anchor_packed_page_format
+        if page_format is not None:
+            object_keys = self._packed_page_keys(keys, page_format)
+            ptrs, sizes = self._build_pool_buffer_meta(
+                host_pool=self.mem_pool_host,
+                host_indices=host_indices,
+                key_strs=object_keys,
+                key_multiplier=1,
+                exist_states=None,
+                packed=True,
+            )
+            return object_keys, ptrs, sizes
         if self.unified_suffixes is not None:
             return self._get_unified_buffer_meta(keys, host_indices)
         if self.is_mla_backend:
@@ -1923,7 +2005,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             where each element is 0 on success, or a negative value on error
         """
         if key_multiplier is None:
-            if self.unified_suffixes is not None:
+            if self._anchor_packed_page_format is not None:
+                key_multiplier = 1
+            elif self.unified_suffixes is not None:
                 key_multiplier = len(self.unified_suffixes)
             elif self.is_mla_backend:
                 key_multiplier = 1
@@ -1973,12 +2057,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 self._transfer_gb(buffer_sizes) / (end_time - start_time)
             )
 
-        if self.unified_suffixes is not None:
+        packed = self._anchor_packed_page_format is not None
+        if self.unified_suffixes is not None or packed:
             # Mooncake reads a shorter object into a larger buffer and reports
             # success; the rest of that chunk's span would keep stale bytes.
             get_results = [
                 result if result == size else -1
-                for result, size in zip(get_results, buffer_sizes)
+                for result, size in zip(get_results, buffer_sizes, strict=packed)
             ]
         return self._batch_postprocess(get_results, is_set_operate=False)
 
@@ -2182,7 +2267,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # Apply config prefix if available.
         keys = self._tag_keys(keys)
 
-        if self.unified_suffixes is not None:
+        page_format = self._anchor_packed_page_format
+        if page_format is not None:
+            query_keys = self._packed_page_keys(keys, page_format)
+            key_multiplier = 1
+        elif self.unified_suffixes is not None:
             # A page is a hit only when every chunk this rank owns exists.
             query_keys = self._unified_object_keys(keys)
             key_multiplier = len(self.unified_suffixes)
