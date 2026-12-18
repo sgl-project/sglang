@@ -56,8 +56,9 @@ if os.environ.get("SGLANG_Q38_HC_TRT_PTR", "1") == "1":
 else:
     from cutlass.cute.runtime import make_ptr
 
-#: Largest row count this entry is certified for: two 128-row MMA tiles.
-MAX_ROWS = 256
+#: Largest row count this entry is certified for: two 128-row MMA tiles. HCDEP
+#: (SGLANG_Q38_HC_TC_MAX_ROWS=384): three tiles on the 8-way split, for DP ranks at 65..96 requests.
+MAX_ROWS = 384 if os.environ.get("SGLANG_Q38_HC_TC_MAX_ROWS", "256") == "384" else 256
 
 #: Programmatic dependent launch (sm_90+), off with TRTLLM_ENABLE_PDL=0. Without it
 #: the grid-dependency wait and the dependents trigger are no-ops.
@@ -596,7 +597,13 @@ def precompile(k: int, rank: int, hc_count: int, device) -> None:
 
 
 
+_tc3_logged: set = set()
+
+
 def tc_first(normed, w_cat, rank, hc_count, inject_logit=True, tile=None):
     """normed [T, K] bf16, w_cat [rank + hc, K] row-major. Returns (low [T, rank], inject [T, hc])."""
     bn, ks = tile if tile is not None else _tile(normed.shape[0])
+    if normed.shape[0] > 256 and normed.shape[0] not in _tc3_logged:
+        _tc3_logged.add(normed.shape[0])
+        print(f"HCDEP_TC3_ENGAGED rows={normed.shape[0]} tile={bn}x{ks}", flush=True)
     return hc_decode_tc_first(normed, w_cat.t(), rank, hc_count, True, bn, ks, inject_logit=inject_logit)

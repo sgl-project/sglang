@@ -389,6 +389,7 @@ def _hc_inject_norm_kernel(
 
 _INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
+_INJ2 = os.environ.get("SGLANG_Q38_HC_INJ2", "0") == "1"  # HC1: norm weight before the wait (bitwise)
 
 
 def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None,
@@ -407,7 +408,7 @@ def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4,
         HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
         PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
         num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if (_HC_PDL_CHAIN if pdl_wait is None else pdl_wait)
-                                 else {}), **({"PREFETCH_W": True} if pdl_wait else {}))
+                                 else {}), **({"PREFETCH_W": True} if (pdl_wait or _INJ2) else {}))
     return hc_out, normed
 
 
@@ -437,9 +438,14 @@ def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=N
     from sglang.srt.layers.q38_dp import hc_tm64 as tm64
 
     # TRT-LLM's 64-row M tile at 5..64 rows (SGLANG_Q38_HC_TM64), bitwise the 128-row kernels.
-    t64 = tm64.takes(rows) and not _tc_tiles
+    t64x2 = tm64.takes_x2(rows) and not _tc_tiles
+    t64 = (tm64.takes(rows) or t64x2) and not _tc_tiles
+    # HCF (SGLANG_Q38_HC_MIDW) at 129..256 rows: push-reduce TC first + `wide` up/mean, bitwise the default.
+    midw = not t64 and not _tc_tiles and tm64.takes_midw(rows)
     if t64:
-        low, gate = tm64.tc_first(x, w_cat, lowrank, hc_count, inject_logit=True)
+        low, gate = tm64.tc_first(x, w_cat, lowrank, hc_count, inject_logit=True, x2=t64x2)
+    elif midw:
+        low, gate = tm64.midw_tc_first(x, w_cat, lowrank, hc_count, inject_logit=True)
     else:
         low, gate = tc_first(x, w_cat, lowrank, hc_count, inject_logit=True, tile=_tc_tiles or None)
     if w_up is not None and _UP_GATE_MEAN_TRT:
@@ -447,6 +453,8 @@ def hc_mix_tc_gate(x, w_cat, w_up_permuted_padded, hc_count, hidden_size, w_up=N
 
         if t64:
             return tm64.up_gate_mean(low, w_up, x, hc_count, _BLOCK_H, release_early=release), gate
+        if midw:
+            return tm64.midw_up_gate_mean(low, w_up, x, hc_count, release_early=release), gate
         return up_gate_mean(low, w_up, x, hc_count, release_early=release), gate
     _, up = _get_wide_tactics(min(rows, WIDE_MAX_ROWS), w_cat.shape[0], x.shape[1])
     mixed = hc_up_gate(low, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release)

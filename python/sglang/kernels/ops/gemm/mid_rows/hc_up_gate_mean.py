@@ -233,12 +233,16 @@ class HcUpGateMeanKernel:
         tm: int = 128,
         ss: bool = False,
     ):
-        assert block_h in (32, 64) and hidden % block_h == 0 and rank % 64 == 0
-        # The deferred-rstd form: bf16 out only, four epilogue warps, no early release.
+        # HCK: block_h 16 (bf16, 4 warps, not wide / fp4): twice the CTAs of 32, each output formed by the
+        # same statements (16-column epilogue tiles).
+        assert block_h in (16, 32, 64) and hidden % block_h == 0 and rank % 64 == 0
+        assert block_h != 16 or not (fp4 or wide or ss), "block_h 16: the plain bf16 kernel"
+        # The deferred-rstd form: bf16 out (HC2 K1F: also on the `wide` eight-warp epilogue).
         self.ss = bool(ss)
-        assert not (self.ss and (fp4 or wide)), "ss: the plain bf16 kernel"
+        assert not (self.ss and fp4), "ss: the bf16 kernel"
         assert not (wide and fp4), "the NVFP4 epilogue stores 32-column rows"
-        assert tm in (64, 128) and not (tm == 64 and (wide or fp4)), "64-row tiles: bf16, 4 warps"
+        # 64-row tiles: bf16; `wide` (HC2 UP_W64) splits each warp's 16 TMEM lanes' columns over two warps.
+        assert tm in (64, 128) and not (tm == 64 and fp4), "64-row tiles: bf16"
         self.tm = tm
         self.release_early = bool(release_early)
         self.bh, self.hc, self.hidden, self.rank = block_h, hc, hidden, rank
@@ -249,7 +253,7 @@ class HcUpGateMeanKernel:
         self.acc_dtype = cutlass.Float32
         self.io_dtype = cutlass.BFloat16
         self.mma_tiler = (tm, hc * block_h, 1)
-        self.epi_cols = 32
+        self.epi_cols = 16 if block_h == 16 else 32
         self.cta_group = tcgen05.CtaGroup.ONE
         self.cluster_shape_mn = (1, 1)
         self.epilogue_warp_id = (0, 1, 2, 3)
@@ -786,9 +790,17 @@ class HcUpGateMeanKernel:
                             tTR_tAcc[(None, None, None, s * halves + g)],
                             tTR_rAcc,
                         )
+                        if cutlass.const_expr(self.ss):
+                            cute.autovec_copy(gR_t[(None, None, None, s * halves + g)], rR)
                         for i in cutlass.range_constexpr(nfrag):
                             gate = _sigmoid(tTR_rAcc[i])
-                            if cutlass.const_expr(s == 0):
+                            if cutlass.const_expr(self.ss):
+                                xn = rN[i].to(self.acc_dtype) * rR[i]
+                                if cutlass.const_expr(s == 0):
+                                    tTR_rSum[i] = gate * xn
+                                else:
+                                    tTR_rSum[i] = tTR_rSum[i] + gate * xn
+                            elif cutlass.const_expr(s == 0):
                                 tTR_rSum[i] = gate * rN[i].to(self.acc_dtype)
                             else:
                                 tTR_rSum[i] = tTR_rSum[i] + gate * rN[i].to(self.acc_dtype)

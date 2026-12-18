@@ -104,6 +104,8 @@ _HC_INJECT_NORM = os.environ.get("SGLANG_Q38_HC_INJECT_NORM", "0") == "1"
 _HC_INJECT_NORM_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_INJECT_NORM_MIN_ROWS", "129"))  # above the macro / side-stream gate rows
 # L42: TRT-LLM's TC first GEMM for the L1B mix (rows <= 256), and the MoE shared-expert combine folded into inject_norm.
 _L42_TC = os.environ.get("SGLANG_Q38_HC_TC_FIRST", "0") == "1"
+# HCDEP: the TC first GEMM up to 384 rows (3 M tiles) in place of the split-K wide read at 257..384.
+_L42_TC_MAX_ROWS = 384 if os.environ.get("SGLANG_Q38_HC_TC_MAX_ROWS", "256") == "384" else 256
 _SHARED_EXPERT_FOLD = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FOLD", "0") == "1"
 # L3 hcfix: at SM103 TEP decode (1..16 rows) the L1B inject_norm is a PDL launch that waits first, releases the TC
 # first GEMM at its start and reads its norm weight before the wait; the model passes release to the L1E mixes.
@@ -1305,7 +1307,7 @@ class GatedResidual(HyperConnectionBase):
             w_cat, mask = hc_wide_weights(
                 self.input_mix_weight_down.weight.data, self.block_inject_weight.weight
             )
-            if _L42_TC and hyper_input_normed.shape[0] <= 256 and not lead:
+            if _L42_TC and hyper_input_normed.shape[0] <= _L42_TC_MAX_ROWS and not lead:
                 from sglang.kernels.ops.gemm.hc_mix_splitk import hc_mix_tc_gate
 
                 if not getattr(self, "_l42_logged", False):
