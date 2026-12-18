@@ -1340,6 +1340,16 @@ class MambaPool:
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
                 else None
             )
+            self.replayssm_pending_slot = (
+                torch.full((spec_state_size + 1,), -1, dtype=torch.int32, device=device)
+                if (
+                    enable_linear_replayssm_spec
+                    and not self.replayssm_spec_fold
+                    and not self.replayssm_is_kda
+                    and envs.SGLANG_GDN_INLINE_PREFOLD.get()
+                )
+                else None
+            )
             mem_usage_bytes = self.mamba_cache.mem_usage_bytes()
             if isinstance(self.mamba_cache, self.SpeculativeState):
                 # `intermediate_conv_window` is an as_strided view whose logical
@@ -1384,6 +1394,115 @@ class MambaPool:
                 ),
             ),
         )
+
+    def gdn_inline_prefold_width(
+        self, runner, draft_token_num: int | None = None
+    ) -> int:
+        """Return the pool's max spec width when inline GDN pre-fold is eligible, else 0."""
+        if (
+            self.replayssm_pending_slot is None
+            or self.replayssm_spec_write_pos is None
+            or self.replayssm_cache_base is None
+            or self.replayssm_is_flush is None
+            or self.replayssm_spec_fold
+            or self.replayssm_is_kda
+            or not isinstance(self.mamba_cache, self.SpeculativeState)
+            or not envs.SGLANG_GDN_INLINE_PREFOLD.get()
+        ):
+            return 0
+        args = getattr(runner, "server_args", None)
+        if getattr(args, "disable_radix_cache", None) is not True or getattr(
+            runner, "is_draft_worker", False
+        ):
+            return 0
+        state = self.mamba_cache
+        ring = state.replayssm_d
+        if (
+            ring is None
+            or state.replayssm_k is None
+            or state.temporal.dtype != torch.bfloat16
+            or ring.dtype != torch.bfloat16
+            or state.replayssm_k.dtype != torch.bfloat16
+            or state.replayssm_beta is not None
+        ):
+            return 0
+        ring_len = ring.shape[-2]
+        if ring_len < 16 or (ring_len & (ring_len - 1)) != 0:
+            return 0
+        from sglang.srt.runtime_context import get_exec, get_spec
+
+        if get_exec().mamba.enable_mamba_extra_buffer:
+            return 0
+        width = get_spec().speculative_num_draft_tokens
+        if not (0 < 2 * width <= ring_len):
+            return 0
+        if draft_token_num is not None and not (0 < draft_token_num <= width):
+            return 0
+        import triton
+
+        if not triton.knobs.language.default_fp_fusion or getattr(
+            triton.knobs.language, "force_disable_fp_fusion", False
+        ):
+            return 0
+        return width
+
+    def drain_gdn_replayssm_units(
+        self, units: torch.Tensor, slots: torch.Tensor
+    ) -> None:
+        """Fold deferred circular-ring records for ``units`` into ``temporal``."""
+        if (
+            self.replayssm_pending_slot is None
+            or self.replayssm_spec_write_pos is None
+            or units.numel() == 0
+        ):
+            return
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            drain_gdn_replayssm_rows,
+        )
+
+        drain_gdn_replayssm_rows(
+            self.get_speculative_mamba2_params_all_layers(),
+            slots,
+            units,
+            self.replayssm_spec_write_pos,
+            self.replayssm_cache_base,
+            self.replayssm_is_flush,
+            pending_slot=self.replayssm_pending_slot,
+            null_block_id=-1,
+        )
+
+    def drain_all_replayssm_history(self) -> None:
+        """Materialize every deferred ReplaySSM ring row before host backup or slot copies."""
+        wp = self.replayssm_spec_write_pos
+        pending_slot = self.replayssm_pending_slot
+        if wp is None or pending_slot is None:
+            return
+        active = (wp > 0) & (pending_slot >= 0)
+        units = torch.nonzero(active, as_tuple=False).reshape(-1)
+        if units.numel() == 0:
+            return
+        self.drain_gdn_replayssm_units(units, pending_slot[units])
+
+    def invalidate_replayssm_slots(self, slots) -> None:
+        """Reset any deferred ReplaySSM ring row pointing at physical ``slots``."""
+        wp = self.replayssm_spec_write_pos
+        pending_slot = self.replayssm_pending_slot
+        if wp is None or pending_slot is None:
+            return
+        slot_t = (
+            slots.to(device=pending_slot.device, dtype=pending_slot.dtype).reshape(-1)
+            if isinstance(slots, torch.Tensor)
+            else torch.as_tensor(
+                slots, device=pending_slot.device, dtype=pending_slot.dtype
+            ).reshape(-1)
+        )
+        if slot_t.numel() == 0:
+            return
+        match = torch.isin(pending_slot, slot_t)
+        wp.masked_fill_(match, 0)
+        self.replayssm_cache_base.masked_fill_(match, 0)
+        self.replayssm_is_flush.masked_fill_(match, 0)
+        pending_slot.masked_fill_(match, -1)
 
     def get_speculative_mamba2_params_all_layers(self) -> SpeculativeState:
         assert isinstance(self.mamba_cache, self.SpeculativeState)
@@ -1435,6 +1554,7 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        self.invalidate_replayssm_slots(indices)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1492,6 +1612,7 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
+        self.drain_all_replayssm_history()
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
@@ -1515,6 +1636,7 @@ class MambaPool:
             sibling.copy_slots(src_indices, dst_indices)
 
     def get_cpu_copy(self, indices):
+        self.drain_all_replayssm_history()
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1530,6 +1652,7 @@ class MambaPool:
         return conv_cpu, temporal_cpu
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
+        self.invalidate_replayssm_slots(indices)
         # The trailing element exists exactly when this instance registered siblings:
         # the pool that saved the copy is the pool that loads it.
         siblings_cpu = None

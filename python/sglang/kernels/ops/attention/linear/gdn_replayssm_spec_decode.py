@@ -173,6 +173,7 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    SKIP_PREFOLD_WIDTH: tl.constexpr = 0,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -227,6 +228,10 @@ def gdn_replayssm_spec_circular_kernel(
     out_mask = mask_s[:, None] & mask_v[None, :]
 
     b_wp_i = b_write_pos.to(tl.int32)
+    if SKIP_PREFOLD_WIDTH > 0 and not IS_FLUSH:
+        PREFOLD_THRESH: tl.constexpr = MAX_CACHE_LEN - 2 * SKIP_PREFOLD_WIDTH + 1
+        if (b_wp_i >= PREFOLD_THRESH) & (b_wp_i + SKIP_PREFOLD_WIDTH <= MAX_CACHE_LEN):
+            return
     cache_valid = o_c < b_write_pos
     # A row folded at its last commit has no committed history to replay; its
     # history terms would add exact zeros, so they are skipped.
@@ -1099,6 +1104,559 @@ def gdn_replayssm_compact_commit_tiled_kernel(
 
 
 @triton.jit
+def _prepare_prefold_rows(
+    h,
+    d,
+    k,
+    g,
+    dr,
+    kr,
+    slots,
+    units,
+    wp,
+    base,
+    flags,
+    pending_slot,
+    fold_rows,
+    fold_count,
+    ss: tl.constexpr,
+    su: tl.constexpr,
+    sw: tl.constexpr,
+    sb: tl.constexpr,
+    sf: tl.constexpr,
+    sp: tl.constexpr,
+    hl: tl.constexpr,
+    hs: tl.constexpr,
+    dl: tl.constexpr,
+    ds: tl.constexpr,
+    kl: tl.constexpr,
+    ks: tl.constexpr,
+    gl: tl.constexpr,
+    gs: tl.constexpr,
+    drl: tl.constexpr,
+    drs: tl.constexpr,
+    krl: tl.constexpr,
+    krs: tl.constexpr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    V: tl.constexpr,
+    K: tl.constexpr,
+    L: tl.constexpr,
+    LIMIT: tl.constexpr,
+    PREFOLD_THRESH: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    TRACK_PENDING_SLOT: tl.constexpr,
+):
+    """Build the compact inline-prefold worklist and drain oversized/flushed rows."""
+    i = tl.program_id(0)
+    s = tl.load(slots + i * ss).to(tl.int64)
+    if s <= NULL_BLOCK_ID:
+        return
+    r = tl.load(units + i * su).to(tl.int64)
+    if r < 0:
+        return
+    n = tl.load(wp + r * sw)
+    flag = tl.load(flags + r * sf)
+    if (n <= LIMIT) & (flag == 0):
+        if fold_rows is not None:
+            if n >= PREFOLD_THRESH:
+                pos = tl.atomic_add(fold_count, 1)
+                tl.store(fold_rows + pos, i)
+        return
+
+    # Drain all GDN layers before verify overwrites or a non-verify path reads
+    # the checkpoint state.
+    if n > 0:
+        b = tl.load(base + r * sb)
+        t = tl.arange(0, L)
+        phys = (b + t) & (L - 1)
+        ok = tl.arange(0, K)
+        NV: tl.constexpr = tl.cdiv(V, 32)
+        for j in range(N * HV * NV):
+            layer = (j // (NV * HV)).to(tl.int64)
+            hv = j // NV % HV
+            head = hv // (HV // H)
+            ov = j % NV * 32 + tl.arange(0, 32)
+            dst = h + layer * hl + s * hs + hv * V * K + ov[:, None] * K + ok[None, :]
+            gates = tl.load(g + layer * gl + r * gs + hv * L + phys, t < n, 0.0)
+            _compact_commit_tile(
+                tl.load(dst, ov[:, None] < V, 0.0),
+                dst,
+                gates,
+                t,
+                n,
+                phys,
+                k + layer * kl + r * ks + head * L * K,
+                kr + layer * krl + r * krs + head * L * K,
+                d + layer * dl + r * ds + hv * L * V,
+                dr + layer * drl + r * drs + hv * L * V,
+                ok,
+                ov,
+                ov < V,
+                K,
+                V,
+                HAS_RESIDUAL,
+                False,
+            )
+        tl.store(base + r * sb, (b + n) & (L - 1))
+    tl.store(wp + r * sw, 0)
+    tl.store(flags + r * sf, 0)
+    if TRACK_PENDING_SLOT:
+        tl.store(pending_slot + r * sp, -1)
+
+
+def prepare_prefold_rows(
+    state,
+    slots: torch.Tensor,
+    units: torch.Tensor,
+    wp: torch.Tensor,
+    base: torch.Tensor,
+    flags: torch.Tensor,
+    width: int,
+    fold_rows: torch.Tensor | None = None,
+    fold_count: torch.Tensor | None = None,
+    pending_slot: torch.Tensor | None = None,
+    null_block_id: int = -1,
+) -> None:
+    """Partition rows into inline-prefold worklist vs. exceptional pre-verify drains."""
+    if slots.numel() == 0:
+        if fold_count is not None:
+            fold_count.zero_()
+        return
+    has_residual = state.replayssm_rawv is not None and state.replayssm_rawk is not None
+    rawv = state.replayssm_rawv if has_residual else state.replayssm_d
+    rawk = state.replayssm_rawk if has_residual else state.replayssm_k
+    pending_buf = pending_slot if pending_slot is not None else wp
+    arrays = (
+        state.temporal,
+        state.replayssm_d,
+        state.replayssm_k,
+        state.replayssm_g,
+        rawv,
+        rawk,
+    )
+    cursors = (slots, units, wp, base, flags, pending_buf)
+    strides = tuple(x.stride(0) for x in cursors) + tuple(
+        n for x in arrays for n in x.stride()[:2]
+    )
+    layers, _, hv, v, k = state.temporal.shape
+    _, _, heads, length, _ = state.replayssm_k.shape
+    collect_fold_rows = fold_rows is not None
+    if collect_fold_rows:
+        assert fold_count is not None
+        assert fold_rows.numel() >= len(slots) and fold_count.numel() == 1
+        fold_count.zero_()
+    threshold = length - 2 * width + 1
+    limit = length - width if collect_fold_rows else threshold - 1
+    _prepare_prefold_rows[(len(slots),)](
+        *arrays,
+        *cursors,
+        fold_rows,
+        fold_count,
+        *strides,
+        layers,
+        heads,
+        hv,
+        v,
+        k,
+        length,
+        limit,
+        threshold,
+        null_block_id,
+        HAS_RESIDUAL=has_residual,
+        TRACK_PENDING_SLOT=pending_slot is not None,
+        num_warps=4,
+        num_stages=1,
+    )
+
+
+def drain_gdn_replayssm_rows(
+    state,
+    slots: torch.Tensor,
+    units: torch.Tensor,
+    wp: torch.Tensor,
+    base: torch.Tensor,
+    flags: torch.Tensor,
+    pending_slot: torch.Tensor | None = None,
+    null_block_id: int = -1,
+) -> None:
+    """Materialize any pending ReplaySSM ring entries into ``state.temporal``."""
+    if slots.numel() == 0:
+        return
+    has_residual = state.replayssm_rawv is not None and state.replayssm_rawk is not None
+    rawv = state.replayssm_rawv if has_residual else state.replayssm_d
+    rawk = state.replayssm_rawk if has_residual else state.replayssm_k
+    pending_buf = pending_slot if pending_slot is not None else wp
+    arrays = (
+        state.temporal,
+        state.replayssm_d,
+        state.replayssm_k,
+        state.replayssm_g,
+        rawv,
+        rawk,
+    )
+    cursors = (slots, units, wp, base, flags, pending_buf)
+    strides = tuple(x.stride(0) for x in cursors) + tuple(
+        n for x in arrays for n in x.stride()[:2]
+    )
+    layers, _, hv, v, k = state.temporal.shape
+    _, _, heads, length, _ = state.replayssm_k.shape
+    _prepare_prefold_rows[(len(slots),)](
+        *arrays,
+        *cursors,
+        None,
+        None,
+        *strides,
+        layers,
+        heads,
+        hv,
+        v,
+        k,
+        length,
+        0,
+        length + 1,
+        null_block_id,
+        HAS_RESIDUAL=has_residual,
+        TRACK_PENDING_SLOT=pending_slot is not None,
+        num_warps=4,
+        num_stages=1,
+    )
+
+
+@triton.jit
+def _gdn_replayssm_prefold_verify_kernel(
+    q,
+    k,
+    v,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h0,
+    d_cache,
+    k_cache,
+    g_cache,
+    rawv_cache,
+    rawk_cache,
+    query_start_loc,
+    ssm_state_indices,
+    replay_indices,
+    write_pos,
+    cache_base,
+    scale,
+    fold_rows,
+    fold_count,
+    stride_q_t: tl.constexpr,
+    stride_k_t: tl.constexpr,
+    stride_v_t: tl.constexpr,
+    stride_a_t: tl.constexpr,
+    stride_b_t: tl.constexpr,
+    stride_o_t: tl.constexpr,
+    stride_state_slot: tl.constexpr,
+    stride_d_slot: tl.constexpr,
+    stride_k_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_rawv_slot: tl.constexpr,
+    stride_rawk_slot: tl.constexpr,
+    stride_qsl: tl.constexpr,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    STRIDE_WP: tl.constexpr,
+    STRIDE_CB: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    BS: tl.constexpr,
+    BC: tl.constexpr,
+    NK: tl.constexpr,
+    BKT: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    STORE_D_RESIDUAL: tl.constexpr,
+    STORE_K_RESIDUAL: tl.constexpr,
+    DOT_PRECISION: tl.constexpr,
+):
+    """Persistent inline pre-fold + verify kernel for near-full BF16 circular rows.
+
+    Folds each compacted row's committed ring prefix into ``h0`` in place and
+    immediately projects the draft window against the freshly folded checkpoint
+    tile while it is live in registers. Keeping ``BV=32`` and computing window
+    gates after the K-loop eliminates register spills across SM80-SM120.
+    """
+    i_v = tl.program_id(0)
+    i_hv = tl.program_id(2)
+    i_h = i_hv // (HV // H)
+    o_v = i_v * BV + tl.arange(0, BV)
+    o_s = tl.arange(0, BS)
+    o_c = tl.arange(0, BC)
+    mask_v = o_v < V
+    n_fold = tl.load(fold_count)
+    for pos in range(tl.program_id(1), n_fold, tl.num_programs(1)):
+        i_n = tl.load(fold_rows + pos)
+        bos = tl.load(query_start_loc + i_n * stride_qsl).to(tl.int64)
+        eos = tl.load(query_start_loc + (i_n + 1) * stride_qsl).to(tl.int64)
+        spec_len = eos - bos
+        mask_s = o_s < spec_len
+        o_s_safe = tl.where(mask_s, o_s, 0)
+
+        state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
+        replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
+
+        p_o = o + (bos + o_s_safe[:, None]) * stride_o_t + i_hv * V + o_v[None, :]
+        b_write_pos = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int64)
+        b_cache_base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
+        out_mask = mask_s[:, None] & mask_v[None, :]
+        b_wp_i = b_write_pos.to(tl.int32)
+
+        if USE_QK_L2NORM_IN_KERNEL:
+            qnorm_acc = tl.zeros([BS], dtype=tl.float32)
+            knorm_acc = tl.zeros([BS], dtype=tl.float32)
+            for kk in range(NK):
+                o_kt = kk * BKT + tl.arange(0, BKT)
+                mask_kt = o_kt < K
+                ld = mask_s[:, None] & mask_kt[None, :]
+                qn = tl.load(
+                    q
+                    + (bos + o_s_safe[:, None]) * stride_q_t
+                    + i_h * K
+                    + o_kt[None, :],
+                    mask=ld,
+                    other=0.0,
+                ).to(tl.float32)
+                knn = tl.load(
+                    k
+                    + (bos + o_s_safe[:, None]) * stride_k_t
+                    + i_h * K
+                    + o_kt[None, :],
+                    mask=ld,
+                    other=0.0,
+                ).to(tl.float32)
+                qnorm_acc += tl.sum(qn * qn, axis=1)
+                knorm_acc += tl.sum(knn * knn, axis=1)
+            q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
+            k_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(knorm_acc + 1e-6), 0.0)
+        else:
+            q_rnorm = tl.where(mask_s, 1.0, 0.0)
+            k_rnorm = tl.where(mask_s, 1.0, 0.0)
+
+        cache_valid = o_c < b_write_pos
+        phys_c = (b_cache_base + o_c) & (MAX_CACHE_LEN - 1)
+        phys_spec = (b_cache_base + b_wp_i + o_s) & (MAX_CACHE_LEN - 1)
+        gates = tl.load(
+            g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys_c,
+            mask=cache_valid,
+            other=0.0,
+        ).to(tl.float32)
+        total = tl.sum(gates, axis=0)
+        decay = tl.where(cache_valid, tl.exp(total - tl.cumsum(gates, axis=0)), 0.0)
+        total_decay = tl.exp(total)
+        off_d = (i_hv * MAX_CACHE_LEN + phys_c[:, None]) * V + o_v[None, :]
+        valid_d = cache_valid[:, None] & mask_v[None, :]
+        updates = tl.load(
+            d_cache + replay_idx * stride_d_slot + off_d,
+            mask=valid_d,
+            other=0.0,
+        ).to(tl.float32)
+        if STORE_D_RESIDUAL:
+            updates += tl.load(
+                rawv_cache + replay_idx * stride_rawv_slot + off_d,
+                mask=valid_d,
+                other=0.0,
+            ).to(tl.float32)
+        scaled = updates * decay[:, None]
+        active_hi = scaled.to(k_cache.dtype.element_ty)
+        active_lo = (scaled - active_hi.to(tl.float32)).to(k_cache.dtype.element_ty)
+
+        hw_q = tl.zeros([BV, BS], dtype=tl.float32)
+        hw_k = tl.zeros([BV, BS], dtype=tl.float32)
+        kk_mat = tl.zeros([BS, BS], dtype=tl.float32)
+        kq_mat = tl.zeros([BS, BS], dtype=tl.float32)
+        write_k = (i_v == 0) and (i_hv == i_h * (HV // H))
+
+        for kk in range(NK):
+            o_kt = kk * BKT + tl.arange(0, BKT)
+            mask_kt = o_kt < K
+            # Finish D^T K before loading the checkpoint so only the rounded
+            # BF16 tile stays live during the draft window projections.
+            off_k = (i_h * MAX_CACHE_LEN + phys_c[:, None]) * K + o_kt[None, :]
+            valid_k = cache_valid[:, None] & mask_kt[None, :]
+            keys = tl.load(
+                k_cache + replay_idx * stride_k_slot + off_k,
+                mask=valid_k,
+                other=0.0,
+            )
+            delta = tl.dot(tl.trans(active_hi), keys)
+            delta += tl.dot(tl.trans(active_lo), keys)
+            if STORE_K_RESIDUAL:
+                low = tl.load(
+                    rawk_cache + replay_idx * stride_rawk_slot + off_k,
+                    mask=valid_k,
+                    other=0.0,
+                )
+                delta += tl.dot(tl.trans(active_hi), low)
+                delta += tl.dot(tl.trans(active_lo), low)
+            p_h0 = (
+                h0
+                + state_idx * stride_state_slot
+                + i_hv * V * K
+                + o_v[:, None] * K
+                + o_kt[None, :]
+            )
+            valid_h = mask_v[:, None] & mask_kt[None, :]
+            sc_tile = tl.load(p_h0, mask=valid_h, other=0.0)
+            sc_tile = tl.fma(sc_tile.to(tl.float32), total_decay, delta).to(
+                p_h0.dtype.element_ty
+            )
+            tl.store(p_h0, sc_tile, mask=valid_h)
+
+            q_tile = tl.load(
+                q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+                mask=mask_kt[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            k_tile = tl.load(
+                k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+                mask=mask_kt[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            q_precise = q_tile * (q_rnorm * scale)[:, None]
+            k_precise = k_tile * k_rnorm[:, None]
+            k_store_tile = k_precise.to(k_cache.dtype.element_ty)
+            k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(
+                k.dtype.element_ty
+            )
+            q_tile = q_precise.to(q.dtype.element_ty)
+            k_tile = k_store_tile
+
+            qT = tl.trans(q_tile)
+            kT = tl.trans(k_tile)
+            kk_mat += tl.dot(k_tile, kT, input_precision=DOT_PRECISION)
+            kq_mat += tl.dot(k_tile, qT, input_precision=DOT_PRECISION)
+            if STORE_K_RESIDUAL:
+                k_residual_T = tl.trans(k_residual_tile)
+                kk_mat += tl.dot(k_tile, k_residual_T, input_precision=DOT_PRECISION)
+                kk_mat += tl.dot(k_residual_tile, kT, input_precision=DOT_PRECISION)
+                kk_mat += tl.dot(
+                    k_residual_tile, k_residual_T, input_precision=DOT_PRECISION
+                )
+                kq_mat += tl.dot(k_residual_tile, qT, input_precision=DOT_PRECISION)
+
+            hw_q += tl.dot(sc_tile, qT)
+            hw_k += tl.dot(sc_tile, kT)
+            if STORE_K_RESIDUAL:
+                hw_k += tl.dot(sc_tile, k_residual_T)
+
+            if write_k:
+                # The folded prefix and draft window occupy disjoint slots mod L.
+                dst_k = (i_h * MAX_CACHE_LEN + phys_spec[:, None]) * K + o_kt[None, :]
+                valid = (
+                    mask_s[:, None]
+                    & mask_kt[None, :]
+                    & ((b_write_pos + o_s[:, None]) < MAX_CACHE_LEN)
+                )
+                if STORE_K_RESIDUAL:
+                    tl.store(
+                        rawk_cache + replay_idx * stride_rawk_slot + dst_k,
+                        k_residual_tile,
+                        valid,
+                    )
+                tl.store(
+                    k_cache + replay_idx * stride_k_slot + dst_k, k_store_tile, valid
+                )
+
+        # Compute window gates after the K-loop to avoid keeping them live across it.
+        A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+        dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+        a_s = tl.load(
+            a + (bos + o_s_safe) * stride_a_t + i_hv, mask=mask_s, other=0.0
+        ).to(tl.float32)
+        b_s = tl.load(
+            b + (bos + o_s_safe) * stride_b_t + i_hv, mask=mask_s, other=0.0
+        ).to(tl.float32)
+        x = a_s + dt_bias_val
+        softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+        g_s = tl.where(mask_s, -tl.exp(A_log_val) * softplus_x, 0.0)
+        beta_s = tl.where(mask_s, 1.0 / (1.0 + tl.exp(-b_s)), 0.0)
+        G_s = tl.cumsum(g_s, axis=0)
+        expG_s = tl.exp(G_s)
+
+        lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
+        diff_ij = G_s[:, None] - G_s[None, :]
+        A_mat = tl.where(lower, beta_s[:, None] * tl.exp(diff_ij) * kk_mat, 0.0)
+
+        b_Ai = -A_mat
+        for ii in range(2, BS):
+            row = tl.sum(tl.where((o_s == ii)[:, None], -A_mat, 0.0), axis=0)
+            row = tl.where(o_s < ii, row, 0.0)
+            row = row + tl.sum(
+                row[:, None] * tl.where((o_s < ii)[:, None], b_Ai, 0.0), axis=0
+            )
+            b_Ai = tl.where((o_s == ii)[:, None], row, b_Ai)
+        T_mat = b_Ai + (o_s[:, None] == o_s[None, :]).to(tl.float32)
+
+        p_v = v + (bos + o_s_safe[None, :]) * stride_v_t + i_hv * V + o_v[:, None]
+        v_tile = tl.load(p_v, mask=mask_v[:, None] & mask_s[None, :], other=0.0).to(
+            tl.float32
+        )
+        R_mat = beta_s[None, :] * (v_tile - expG_s[None, :] * hw_k)
+        D_spec = tl.zeros([BV, BS], dtype=tl.float32)
+        for j in tl.static_range(BS):
+            Rj = tl.sum(tl.where((o_s == j)[None, :], R_mat, 0.0), axis=1)
+            Tj = tl.sum(tl.where((o_s == j)[None, :], T_mat, 0.0), axis=1)
+            D_spec = tl.where(
+                (o_s >= j)[None, :], tl.fma(Rj[:, None], Tj[None, :], D_spec), D_spec
+            )
+
+        causalF = (o_s[:, None] <= o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
+        diff_ji = G_s[None, :] - G_s[:, None]
+        F_mat = tl.where(causalF, tl.exp(diff_ji) * kq_mat, 0.0)
+        DF = tl.zeros([BV, BS], dtype=tl.float32)
+        for j in tl.static_range(BS):
+            Dj = tl.sum(tl.where((o_s == j)[None, :], D_spec, 0.0), axis=1)
+            Fj = tl.sum(tl.where((o_s == j)[:, None], F_mat, 0.0), axis=0)
+            DF = tl.where((o_s >= j)[None, :], tl.fma(Dj[:, None], Fj[None, :], DF), DF)
+        O_tile = expG_s[None, :] * hw_q + DF
+
+        tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
+
+        spec_pos = b_write_pos + o_s
+        spec_store_mask = mask_s & (spec_pos < MAX_CACHE_LEN)
+        p_cur_d = d_cache + (
+            replay_idx * stride_d_slot
+            + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
+            + o_v[:, None]
+        )
+        d_hi = D_spec.to(p_cur_d.dtype.element_ty)
+        tl.store(
+            p_cur_d,
+            d_hi,
+            mask=mask_v[:, None] & spec_store_mask[None, :],
+        )
+        if STORE_D_RESIDUAL:
+            p_cur_v = rawv_cache + (
+                replay_idx * stride_rawv_slot
+                + (i_hv * MAX_CACHE_LEN + phys_spec[None, :]) * V
+                + o_v[:, None]
+            )
+            tl.store(
+                p_cur_v,
+                (D_spec - d_hi.to(tl.float32)).to(p_cur_v.dtype.element_ty),
+                mask=mask_v[:, None] & spec_store_mask[None, :],
+            )
+        if i_v == 0:
+            p_cur_g = (
+                g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys_spec
+            )
+            tl.store(p_cur_g, g_s, mask=spec_store_mask)
+
+
+@triton.jit
 def _finish_gdn_replayssm_circular_fold_kernel(
     write_pos,
     cache_base,
@@ -1152,6 +1710,7 @@ def _advance_gdn_spec_cursors_kernel(
     write_pos_ptr,
     cache_base_ptr,
     is_flush_ptr,
+    pending_slot_ptr,
     num_accepted_ptr,
     replay_indices_ptr,
     state_indices_ptr,
@@ -1170,6 +1729,9 @@ def _advance_gdn_spec_cursors_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    STRIDE_PS: tl.constexpr = 1,
+    INLINE_PREFOLD: tl.constexpr = False,
+    TRACK_PENDING_SLOT: tl.constexpr = False,
 ):
     offs = tl.arange(0, BLOCK)
     row_mask = offs < n_rows
@@ -1219,7 +1781,22 @@ def _advance_gdn_spec_cursors_kernel(
     # history is max_cache_len - 2*max_spec_len + 1; raise the cache length
     # for more. The pool enforces max_cache_len >= max_spec_len; below
     # 2 * max_spec_len every commit folds.
-    if FOLD_EVERY_COMMIT:
+    if INLINE_PREFOLD:
+        # Rows at or above PREFOLD_THRESH were folded inline during verify, so
+        # advance cache_base past the folded prefix and keep only this step's
+        # accepted records; rows below threshold stay within L - MAX_SPEC_LEN.
+        PREFOLD_THRESH: tl.constexpr = MAX_CACHE_LEN - 2 * MAX_SPEC_LEN + 1
+        folded = (
+            (write_pos >= PREFOLD_THRESH)
+            & (write_pos + MAX_SPEC_LEN <= MAX_CACHE_LEN)
+            & (is_flush_cur == 0)
+        )
+        new_base = tl.where(
+            folded, (cache_base + write_pos) & (CACHE_BUF_LEN - 1), cache_base
+        )
+        new_wp = tl.where(folded, total_commit, write_pos + total_commit)
+        next_is_flush = tl.zeros([BLOCK], tl.int8)
+    elif FOLD_EVERY_COMMIT:
         next_is_flush = (new_wp > 0).to(tl.int8)
     else:
         next_is_flush = ((new_wp + 2 * MAX_SPEC_LEN) > MAX_CACHE_LEN).to(tl.int8)
@@ -1227,6 +1804,9 @@ def _advance_gdn_spec_cursors_kernel(
     tl.store(write_pos_ptr + blk * STRIDE_WP, new_wp, mask=valid)
     tl.store(cache_base_ptr + blk * STRIDE_CB, new_base, mask=valid)
     tl.store(is_flush_ptr + blk * STRIDE_FL, next_is_flush, mask=valid)
+    if TRACK_PENDING_SLOT:
+        pending_slot = tl.where(new_wp > 0, state_idx.to(tl.int32), -1)
+        tl.store(pending_slot_ptr + blk * STRIDE_PS, pending_slot, mask=valid)
 
 
 # ---------------------------------------------------------------------------
@@ -1266,6 +1846,9 @@ def _launch_gdn_spec(
     bs_min,
     null_block_id,
     dot_precision,
+    prefold_width=0,
+    fold_rows=None,
+    fold_count=None,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
@@ -1361,7 +1944,68 @@ def _launch_gdn_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        SKIP_PREFOLD_WIDTH=prefold_width,
     )
+    if prefold_width and B > 0:
+        grid_y = min(B, max(64, triton.cdiv(B, 4)))
+        _gdn_replayssm_prefold_verify_kernel[(triton.cdiv(V, 32), grid_y, HV)](
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            out,
+            checkpoint_state,
+            d_cache,
+            k_cache,
+            g_cache,
+            rawv_buf,
+            rawk_buf,
+            query_start_loc,
+            ssm_state_indices,
+            replay_indices,
+            write_pos,
+            cache_base,
+            scale,
+            fold_rows,
+            fold_count,
+            q.stride(0),
+            k.stride(0),
+            v.stride(0),
+            a.stride(0),
+            b.stride(0),
+            out.stride(0),
+            checkpoint_state.stride(0),
+            d_cache.stride(0),
+            k_cache.stride(0),
+            g_cache.stride(0),
+            rawv_buf.stride(0),
+            rawk_buf.stride(0),
+            query_start_loc.stride(0),
+            ssm_state_indices.stride(0),
+            replay_indices.stride(0),
+            write_pos.stride(0),
+            cache_base.stride(0),
+            H=H,
+            HV=HV,
+            K=K,
+            V=V,
+            BV=32,
+            BS=BS,
+            BC=BC,
+            NK=2,
+            BKT=BKT,
+            MAX_CACHE_LEN=max_cache_len,
+            SOFTPLUS_THRESHOLD=20.0,
+            USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+            STORE_D_RESIDUAL=store_residual,
+            STORE_K_RESIDUAL=store_residual,
+            DOT_PRECISION=dot_precision,
+            num_warps=1,
+            num_stages=1,
+        )
 
 
 def _launch_gdn_exact_fold(
@@ -1467,6 +2111,9 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
+    prefold_width: int = 0,
+    fold_rows: torch.Tensor | None = None,
+    fold_count: torch.Tensor | None = None,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1481,6 +2128,16 @@ def gdn_replayssm_spec_decode(
     The circular history and cursors are request-keyed by ``replay_indices``;
     the checkpoint remains keyed by physical ``ssm_state_indices``.
     """
+    if prefold_width:
+        assert launch_mode == "verify" and nk == 2 and beta_cache is None
+        assert (
+            checkpoint_state.dtype == torch.bfloat16
+            and d_cache.dtype == torch.bfloat16
+            and k_cache.dtype == torch.bfloat16
+            and max_spec_len <= prefold_width
+        )
+        assert 0 < 2 * prefold_width <= max_cache_len and max_cache_len >= 16
+        assert fold_rows is not None and fold_count is not None
     if scale is None:
         scale = checkpoint_state.shape[-1] ** -0.5
     batch_size = query_start_loc.shape[0] - 1
@@ -1554,6 +2211,9 @@ def gdn_replayssm_spec_decode(
             bs_min,
             null_block_id,
             dot_precision,
+            prefold_width,
+            fold_rows,
+            fold_count,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(
@@ -1606,6 +2266,8 @@ def commit_gdn_replayssm_spec(
     fold_every_commit: bool = False,
     cache_buf_len: int | None = None,
     null_block_id: int = 0,
+    inline_prefold: bool = False,
+    pending_slot: torch.Tensor | None = None,
 ):
     """Advance request-keyed cursors once per verify step (device-only).
 
@@ -1618,10 +2280,12 @@ def commit_gdn_replayssm_spec(
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
     BLOCK = triton.next_power_of_2(max(1, n_rows))
+    pending_buf = pending_slot if pending_slot is not None else write_pos
     _advance_gdn_spec_cursors_kernel[(1,)](
         write_pos,
         cache_base,
         is_flush,
+        pending_buf,
         num_accepted,
         replay_indices,
         state_batch_indices,
@@ -1638,6 +2302,9 @@ def commit_gdn_replayssm_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        STRIDE_PS=pending_buf.stride(0),
+        INLINE_PREFOLD=inline_prefold,
+        TRACK_PENDING_SLOT=pending_slot is not None,
     )
 
 
@@ -1787,6 +2454,8 @@ def commit_gdn_replayssm_after_verify(
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
+    inline_prefold: bool = False,
+    pending_slot: torch.Tensor | None = None,
 ) -> None:
     """Commit one verify step of the compact GDN ring.
 
@@ -1800,6 +2469,14 @@ def commit_gdn_replayssm_after_verify(
         fused_conv_window_scatter_with_mask,
     )
 
+    inline_prefold = (
+        inline_prefold
+        and not fold_every_commit
+        and mamba_track_indices is None
+        and spec_state.temporal.dtype == torch.bfloat16
+        and max_spec_len is not None
+        and 0 < 2 * max_spec_len <= spec_state.replayssm_d.shape[-2]
+    )
     commit_gdn_replayssm_spec(
         write_pos=write_pos,
         cache_base=cache_base,
@@ -1811,26 +2488,29 @@ def commit_gdn_replayssm_after_verify(
         max_spec_len=max_spec_len,
         fold_every_commit=fold_every_commit,
         null_block_id=null_block_id,
+        inline_prefold=inline_prefold,
+        pending_slot=pending_slot,
     )
-    # Capacity rows fold all layers in one launch; track rows snapshot the
-    # exact crossing state without disturbing the active circular history.
-    commit_gdn_replayssm_circular(
-        checkpoint_state=spec_state.temporal,
-        d_cache=spec_state.replayssm_d,
-        k_cache=spec_state.replayssm_k,
-        g_cache=spec_state.replayssm_g,
-        d_residual_cache=spec_state.replayssm_rawv,
-        k_residual_cache=spec_state.replayssm_rawk,
-        state_batch_indices=state_batch_indices,
-        replay_indices=replay_indices,
-        write_pos=write_pos,
-        cache_base=cache_base,
-        is_flush=is_flush,
-        accept_lens=accept_lens,
-        mamba_track_indices=mamba_track_indices,
-        mamba_steps_to_track=mamba_steps_to_track,
-        null_block_id=null_block_id,
-    )
+    if not inline_prefold:
+        # Capacity rows fold all layers in one launch; track rows snapshot the
+        # exact crossing state without disturbing the active circular history.
+        commit_gdn_replayssm_circular(
+            checkpoint_state=spec_state.temporal,
+            d_cache=spec_state.replayssm_d,
+            k_cache=spec_state.replayssm_k,
+            g_cache=spec_state.replayssm_g,
+            d_residual_cache=spec_state.replayssm_rawv,
+            k_residual_cache=spec_state.replayssm_rawk,
+            state_batch_indices=state_batch_indices,
+            replay_indices=replay_indices,
+            write_pos=write_pos,
+            cache_base=cache_base,
+            is_flush=is_flush,
+            accept_lens=accept_lens,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            null_block_id=null_block_id,
+        )
     # Roll back the active conv state and snapshot its interval-crossing window.
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window

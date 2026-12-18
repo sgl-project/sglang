@@ -745,6 +745,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 f"{self.conv_states_shape[-1]=} should be less than {FLA_CHUNK_SIZE}"
             )
 
+        self._prefold_buffers = {}
+        self._prefold_active = None
+        self._prefold_graph_refs = []
         self._replayssm_verify_num_stages = (
             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
         )
@@ -1740,6 +1743,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
+                    tracking=getattr(forward_batch, "mamba_track_indices", None)
+                    is not None,
                 )
             else:
                 # Under the lossless tuple verify the pool swaps the
@@ -2169,6 +2174,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         replay_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
         draft_token_num: int,
+        tracking: bool = False,
     ) -> torch.Tensor:
         """ReplaySSM GDN spec-verify (Part B of #28511).
 
@@ -2186,6 +2192,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         """
         from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
             gdn_replayssm_spec_decode,
+            prepare_prefold_rows,
         )
 
         H, K = layer.num_k_heads, layer.head_k_dim
@@ -2201,21 +2208,70 @@ class GDNAttnBackend(MambaAttnBackendBase):
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
         out = q.new_empty(seq_len, HV, V)
-        if self._replayssm_verify_cuda and (
-            self._replayssm_target_verify_cuda(
-                layer=layer,
-                q=q,
-                k=k,
-                v=v,
-                a=a,
-                b=b,
-                out=out,
-                mamba_pool=mamba_pool,
-                layer_cache=layer_cache,
-                cache_indices=cache_indices,
-                replay_indices=replay_indices,
-                query_start_loc=query_start_loc,
-                draft_token_num=draft_token_num,
+        prefold_width = 0
+        fold_rows = fold_count = None
+        if not getattr(self, "is_draft_worker", False) and hasattr(
+            mamba_pool, "gdn_inline_prefold_width"
+        ):
+            width = mamba_pool.gdn_inline_prefold_width(
+                getattr(self, "_model_runner", None), draft_token_num
+            )
+            if width:
+                batch = query_start_loc.shape[0] - 1
+                is_first_layer = self.state_layer_indices[layer.layer_id] == 0
+                if not tracking:
+                    prefold_width = width
+                    if is_first_layer:
+                        key = (q.device, batch)
+                        bufs = self._prefold_buffers.get(key)
+                        if bufs is None:
+                            bufs = (
+                                torch.empty(batch, dtype=torch.int32, device=q.device),
+                                torch.empty(1, dtype=torch.int32, device=q.device),
+                            )
+                            if torch.cuda.is_current_stream_capturing():
+                                self._prefold_graph_refs.append(bufs)
+                            else:
+                                self._prefold_buffers[key] = bufs
+                        self._prefold_active = bufs
+                    fold_rows, fold_count = self._prefold_active
+                elif is_first_layer:
+                    self._prefold_active = None
+                if is_first_layer:
+                    # Partition near-full rows into the inline-prefold worklist
+                    # and drain any oversized/flushed (or tracking) rows before
+                    # layer 0 runs verify.
+                    prepare_prefold_rows(
+                        mamba_pool.get_speculative_mamba2_params_all_layers(),
+                        cache_indices[:batch],
+                        replay_indices,
+                        mamba_pool.replayssm_spec_write_pos,
+                        mamba_pool.replayssm_cache_base,
+                        mamba_pool.replayssm_is_flush,
+                        width,
+                        fold_rows,
+                        fold_count,
+                        pending_slot=mamba_pool.replayssm_pending_slot,
+                    )
+        if (
+            not prefold_width
+            and self._replayssm_verify_cuda
+            and (
+                self._replayssm_target_verify_cuda(
+                    layer=layer,
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    out=out,
+                    mamba_pool=mamba_pool,
+                    layer_cache=layer_cache,
+                    cache_indices=cache_indices,
+                    replay_indices=replay_indices,
+                    query_start_loc=query_start_loc,
+                    draft_token_num=draft_token_num,
+                )
             )
         ):
             return out.reshape(value.shape)
@@ -2257,6 +2313,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
             # acceptance; the active path is therefore a single launch/layer.
             launch_mode="verify",
             num_stages=self._replayssm_verify_num_stages,
+            prefold_width=prefold_width,
+            fold_rows=fold_rows,
+            fold_count=fold_count,
         )
         # Match the recurrent target_verify output shape (== value.shape).
         return out.reshape(value.shape)
