@@ -115,6 +115,7 @@ class Starcoder2Attention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
             quant_config=quant_config,
+            sliding_window_size=Starcoder2ForCausalLM.sliding_layer_window_size(config),
             prefix=f"{prefix}.attn",
         )
 
@@ -272,6 +273,20 @@ class Starcoder2Model(nn.Module):
 
 
 class Starcoder2ForCausalLM(nn.Module):
+    @staticmethod
+    def sliding_layer_window_size(config: Starcoder2Config) -> Optional[int]:
+        window = config.sliding_window
+        if window is None or window >= config.max_position_embeddings:
+            return None
+        # HF counts the current token. RadixAttention takes the left context
+        # and treats zero as unrestricted, so it cannot express a window of one.
+        if window < 2:
+            raise ValueError("StarCoder2 sliding_window must be at least 2")
+        return window - 1
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        return self.sliding_layer_window_size(self.config)
+
     def __init__(
         self,
         config: Starcoder2Config,
