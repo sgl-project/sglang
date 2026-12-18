@@ -877,7 +877,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-            if self.visual is None and "visual" in name:
+            if "visual" in name and self.visual is None:
                 continue
 
             if (

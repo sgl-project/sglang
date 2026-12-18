@@ -2537,7 +2537,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if self.visual is None and "visual" in name:
+            if "visual" in name and self.visual is None:
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2832,7 +2832,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for name, loaded_weight in weights:
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if self.visual is None and "visual" in name:
+            if "visual" in name and self.visual is None:
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")

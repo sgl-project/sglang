@@ -400,6 +400,8 @@ _SHARDED_VISION_WEIGHT_PREFIXES = (
     "audio_tokenizer.",
     "input_local_transformer.",
     "speech_embeddings.",
+    "projector.",
+    "projection.",
 )
 
 
@@ -408,6 +410,17 @@ def _should_skip_vision_weights(
 ) -> bool:
     return (model_config.is_lm_only or is_pure_pd_decode()) and not any(
         key.startswith(_SHARDED_VISION_WEIGHT_PREFIXES) for key in state_dict
+    )
+
+
+def _is_skipped_vision_weight_name(name: str) -> bool:
+    if name.startswith(_SHARDED_VISION_WEIGHT_PREFIXES):
+        return True
+    stripped = name.removeprefix("model.")
+    return (
+        stripped.startswith(_SHARDED_VISION_WEIGHT_PREFIXES)
+        or stripped.startswith("audio_")
+        or "speech_embeddings" in stripped
     )
 
 
@@ -3263,6 +3276,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
         current_platform.empty_cache()
 
         param_dict = dict(model.named_parameters())
+        skip_vision_weights = _should_skip_vision_weights(model_config, param_dict)
         stacked_quant_state_dict: Dict[str, Dict[int, Any]] = {}
         model_type = model_config.hf_config.model_type
         for quant_param_name in quant_state_dict:
@@ -3296,6 +3310,10 @@ class BitsAndBytesModelLoader(BaseModelLoader):
                 )
 
             if quant_param_name not in param_dict:
+                if skip_vision_weights and _is_skipped_vision_weight_name(
+                    non_stacked_param_name
+                ):
+                    continue
                 raise ValueError(
                     f"Parameter {quant_param_name} not found in the model."
                 )
@@ -3653,6 +3671,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
             f"finish building group for remote instance, time used: {(end_build_group_tic - start_build_group_tic):.4f}s"
         )
 
+        named_params = list(model.named_parameters())
         if load_config.tp_rank == 0:
             t = threading.Thread(
                 target=trigger_transferring_weights_request,
@@ -3661,6 +3680,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
                     load_config.remote_instance_weight_loader_seed_instance_service_port,
                     load_config.remote_instance_weight_loader_send_weights_group_ports,
                     instance_ip,
+                    [name for name, _ in named_params],
                 ),
             )
             t.start()
@@ -3668,7 +3688,7 @@ class RemoteInstanceModelLoader(BaseModelLoader):
         start_get_weights_tic = time.time()
         with set_default_torch_dtype(model_config.dtype):
             post_recv = getattr(model, "post_remote_instance_nccl_recv_tensor", None)
-            for name, tensor in model.named_parameters():
+            for name, tensor in named_params:
                 torch.distributed.broadcast(
                     tensor.data,
                     src=0,

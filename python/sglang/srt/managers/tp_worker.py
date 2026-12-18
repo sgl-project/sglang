@@ -202,6 +202,7 @@ class BaseTpWorker(ABC):
                 recv_req.master_address,
                 recv_req.ports,
                 recv_req.group_name,
+                param_names=recv_req.param_names,
             )
         )
         return success, message

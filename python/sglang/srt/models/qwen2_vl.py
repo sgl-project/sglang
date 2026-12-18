@@ -561,7 +561,7 @@ class Qwen2VLForConditionalGeneration(nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
-            if self.visual is None and "visual" in name:
+            if "visual" in name and self.visual is None:
                 continue
             if self.config.tie_word_embeddings and "lm_head.weight" in name:
                 continue

@@ -1096,6 +1096,7 @@ class AudioEncoderMixin:
     )
 
     def build_audio_encoder(self, config) -> None:
+        self.audio_tokenizer = None
         if not isinstance(config, MiMoV2AudioConfig):
             config = MiMoV2AudioConfig(**vars(config))
 
@@ -1265,9 +1266,7 @@ class AudioEncoderMixin:
         Each item.feature is either a mel tensor or a list of mel tensors
         (long audio split into chunks).
         """
-        require_vision_tower(
-            getattr(self, "audio_tokenizer", None), type(self).__name__
-        )
+        require_vision_tower(self.audio_tokenizer, type(self).__name__)
         all_mels = []
         for item in items:
             f = item.feature

@@ -40,6 +40,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # another weight file format of the same checkpoint.
     role: Literal["target", "draft"]
     draft_model_idx: Optional[int]  # layer selected from a multi-layer draft checkpoint
+    # Whether this worker omits multimodal vision/audio towers (e.g. pure PD decode).
+    skip_vision_tower: bool = False
 
     # Quantization config. Equal on every rank.
     quant_method: str  # "" for unquantized

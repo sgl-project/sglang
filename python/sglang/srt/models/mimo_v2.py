@@ -1315,6 +1315,7 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
         self._is_multimodal = vision_config is not None and audio_config is not None
         self._skip_vision = should_skip_vision_tower(config)
         self.visual = None
+        self.audio_tokenizer = None
         # Always build vision/audio encoders on non-decode workers so P can fall
         # back to local encoding when the EPD encoder is unreachable.
         if self._is_multimodal and not self._skip_vision:
@@ -1557,8 +1558,8 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
                 or self._AUDIO_WEIGHT_SUBSTRING in name
             )
 
-            if (not self._is_multimodal or self._skip_vision) and (
-                is_vision_weight or is_audio_weight
+            if (is_vision_weight or is_audio_weight) and (
+                not self._is_multimodal or self._skip_vision
             ):
                 continue
 

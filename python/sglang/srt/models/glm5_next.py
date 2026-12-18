@@ -2244,9 +2244,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if (
+            if is_visual_weight and (
                 getattr(self, "language_only", False) or self.visual is None
-            ) and is_visual_weight:
+            ):
                 continue
 
             if "language_model." in name:

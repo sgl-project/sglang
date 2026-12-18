@@ -246,7 +246,7 @@ def _load_mobius_weights_strict(
         if _is_intentional_mobius_skip(source_name, config.tie_word_embeddings):
             continue
         name = _normalize_mobius_weight_name(source_name)
-        if getattr(owner, "visual", None) is None and name.startswith("visual."):
+        if name.startswith("visual.") and owner.visual is None:
             continue
         if source_name in loaded_sources:
             raise ValueError(f"Mobius checkpoint key is duplicated: {source_name}")

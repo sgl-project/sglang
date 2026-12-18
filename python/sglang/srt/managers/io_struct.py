@@ -2495,6 +2495,9 @@ class SendWeightsToRemoteInstanceReqInput(BaseReq, kw_only=True):
     ports: str
     # The group name
     group_name: str = "weight_send_group"
+    # Optional ordered parameter names requested by the receiver (e.g. pure PD
+    # decode skipping vision towers while loading from a full seed instance).
+    param_names: Optional[List[str]] = None
 
 
 class SendWeightsToRemoteInstanceReqOutput(BaseReq, kw_only=True):

@@ -554,9 +554,9 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-            if self.thinker.visual is None and (
+            if (
                 "visual" in name or "audio_tower" in name
-            ):
+            ) and self.thinker.visual is None:
                 continue
             name = name.replace(r"model.language_model.", r"model.")
 

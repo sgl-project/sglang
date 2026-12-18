@@ -103,6 +103,7 @@ class WeightExporter:
         master_address,
         ports,
         group_name,
+        param_names: Optional[list[str]] = None,
     ):
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
@@ -135,7 +136,18 @@ class WeightExporter:
             prepare_send = getattr(
                 model, "prepare_remote_instance_nccl_send_tensor", None
             )
-            for name, weights in model.named_parameters():
+            if param_names is not None:
+                params_dict = dict(model.named_parameters())
+                missing = [name for name in param_names if name not in params_dict]
+                if missing:
+                    raise ValueError(
+                        f"Seed instance is missing {len(missing)} requested "
+                        f"parameter(s) (e.g. {missing[:5]})"
+                    )
+                named_params = [(name, params_dict[name]) for name in param_names]
+            else:
+                named_params = model.named_parameters()
+            for name, weights in named_params:
                 send_tensor = (
                     prepare_send(name, weights) if prepare_send is not None else weights
                 )

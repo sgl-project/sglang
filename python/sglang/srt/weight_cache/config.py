@@ -10,6 +10,7 @@ import os
 from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.model_config import is_multimodal_model
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
@@ -36,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_spec,
+    should_skip_vision_tower,
 )
 
 from .protocol import (
@@ -236,6 +238,13 @@ def build_load_spec(
         dtype=str(model_config.dtype),
         role="draft" if model_config.is_draft_model else "target",
         draft_model_idx=draft_model_idx,
+        skip_vision_tower=bool(
+            (
+                model_config.is_multimodal
+                or (architectures and is_multimodal_model(architectures))
+            )
+            and should_skip_vision_tower(model_config.hf_config)
+        ),
         # Quantization config.
         quant_method=quant_method,
         quant_config_hash=hash_quant_config(quant_config),
