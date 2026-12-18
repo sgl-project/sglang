@@ -297,12 +297,6 @@ pub(crate) enum InsertPhase {
     Tail,
 }
 
-/// Tree-local decisions made before components claim overlapping values.
-#[derive(Default)]
-pub(crate) struct InsertOverlapContext {
-    pub preserve_full_ids: bool,
-}
-
 /// In-flight resumable-insert state persisted across step barriers; owns its
 /// key/value/params snapshot so the walk survives across boundary calls.
 pub(crate) struct InsertWalkState<K: ChildKeyType> {
@@ -653,6 +647,8 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) evictable_host_leaves: NodeSet,
     /// Full has no device LRU; track host/device duplicates in insertion order.
     pub(crate) full_coexisting_host_nodes: NodeSet,
+    /// The leaf whose component-only copy this walk is making; host reclaim keeps its Full host copy.
+    ongoing_backup_leaf: Option<NodeIdx_>,
     pub(crate) write_back_coexist_reclaim_digest: i64,
     write_back_queued_count: usize,
     /// Present only during a device-eviction step, including its cascades.
@@ -1057,6 +1053,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             evictable_device_leaves: NodeSet::new(),
             evictable_host_leaves: NodeSet::new(),
             full_coexisting_host_nodes: NodeSet::new(),
+            ongoing_backup_leaf: None,
             write_back_coexist_reclaim_digest: 0,
             write_back_queued_count: 0,
             tracked_unbacked_tokens: None,
@@ -1098,6 +1095,36 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         tree_core
     }
 
+    /// Build a core from component drivers, validated like the Python binding.
+    pub fn with_components(
+        params: CacheInitParams,
+        components: Vec<Arc<dyn TreeComponent<K> + Send + Sync>>,
+    ) -> Self {
+        let slots: Vec<_> = components
+            .iter()
+            .map(|component| (component.component_type(), component.family()))
+            .collect();
+        if let Err(error) = Self::validate_init_params(&params, &slots) {
+            panic!("with_components: {error}");
+        }
+        Self::new_with_components_(params, components)
+    }
+
+    /// Read a live slot without checking its node ID.
+    pub fn node(&self, idx: NodeIdx_) -> &Node<K> {
+        self.arena.node(idx)
+    }
+
+    /// The arena slot of a live node.
+    pub fn resolve(&self, node_id: NodeId) -> Result<NodeIdx_, NodeAccessError> {
+        self.arena.resolve(node_id)
+    }
+
+    /// Atoms per radix page.
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
     /// Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
     /// match result.
     pub fn reset(&mut self) {
@@ -1109,6 +1136,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.evictable_device_leaves = NodeSet::new();
         self.evictable_host_leaves = NodeSet::new();
         self.full_coexisting_host_nodes = NodeSet::new();
+        self.ongoing_backup_leaf = None;
         self.write_back_coexist_reclaim_digest = 0;
         self.write_back_queued_count = 0;
         self.tracked_unbacked_tokens = None;
@@ -1125,7 +1153,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Create a keyed, parented node not yet in its parent's child map;
     /// `creation_counter` None keeps the fresh allocation stamp.
-    pub fn new_node_(
+    pub(crate) fn new_node_(
         &mut self,
         key: K,
         parent_id: NodeIdx_,
@@ -1150,7 +1178,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         )
     }
 
-    pub fn new_node_in_namespace_(
+    pub(crate) fn new_node_in_namespace_(
         &mut self,
         key: K,
         parent_id: NodeIdx_,
@@ -1737,7 +1765,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Assemble the MatchResult from the walk outputs.
-    pub fn match_post_processor_(
+    pub(crate) fn match_post_processor_(
         &mut self,
         params: &MatchPrefixParams<'_, K>,
         root_id: NodeIdx_,
@@ -1881,7 +1909,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Refresh a node's access tick and component LRU positions.
-    pub fn touch_node_(&mut self, node_id: NodeIdx_) {
+    pub(crate) fn touch_node_(&mut self, node_id: NodeIdx_) {
         let tick = self.arena.get_and_bump_access_counter();
         let node = self.arena.node_mut(node_id);
         node.last_access_counter = tick;
@@ -1899,7 +1927,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Increment hit count; check whether a write backup should be fired.
-    pub fn inc_hit_count_and_check_(&mut self, node_id: NodeIdx_) -> bool {
+    pub(crate) fn inc_hit_count_and_check_(&mut self, node_id: NodeIdx_) -> bool {
         let node = self.arena.node_mut(node_id);
         if node.evicted() {
             return false;
@@ -2141,7 +2169,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 if pause_at_overlap {
                     return InsertWalkProgress::Overlap;
                 }
-                self.insert_overlap_step_(state, InsertOverlapContext::default());
+                self.insert_overlap_step_(state);
             }
             if state.has_barrier_actions_since(flushed_len) {
                 return InsertWalkProgress::Actions;
@@ -2246,11 +2274,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.finish_insert_walk_node_(state, node_id, prefix_len);
     }
 
-    pub(crate) fn insert_overlap_step_(
-        &mut self,
-        state: &mut InsertWalkState<K>,
-        context: InsertOverlapContext,
-    ) {
+    pub(crate) fn insert_overlap_step_(&mut self, state: &mut InsertWalkState<K>) {
         let node_id = state.overlap_node_id.expect("overlap node exists");
         let prefix_len = state.overlap_prefix_len;
         let cursor = state.total_prefix_length;
@@ -2282,7 +2306,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 cursor,
                 value_slice.shallow_clone(),
                 &params,
-                context.preserve_full_ids,
                 state
                     .result
                     .as_mut()
@@ -2482,7 +2505,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
     }
 
-    /// Split `child` at `split_len`; returns the new prefix node and any split action.
+    /// Split `child` at `split_len` and return the new prefix and a split action the caller applies; resolve `child` from its `NodeId` right before the call, and never split during a suspended insert or an open eviction walk.
     pub fn split_node_(
         &mut self,
         child_id: NodeIdx_,
@@ -2496,6 +2519,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
         // The new node takes the child's prefix, link position, and stats.
         let child = self.arena.node(child_id);
+        assert!(
+            !child.write_back_queued,
+            "splitting node {child_id} while it is queued for a write-back demote"
+        );
         let parent_id = child.parent();
         let child_namespace = child.namespace.clone();
         let child_external_cache_stored = child.external_cache_stored;
@@ -2640,7 +2667,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Create a leaf holding `value` under `parent`.
-    pub fn add_new_node_(
+    pub(crate) fn add_new_node_(
         &mut self,
         parent_id: NodeIdx_,
         key: K,
@@ -2664,7 +2691,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         )
     }
 
-    pub fn add_new_node_in_namespace_(
+    pub(crate) fn add_new_node_in_namespace_(
         &mut self,
         parent_id: NodeIdx_,
         key: K,
@@ -2703,7 +2730,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Restore an evicted node's Full device value from fresh KV indices
     /// during insert.
-    pub fn unevict_node_on_insert_(
+    pub(crate) fn unevict_node_on_insert_(
         &mut self,
         node_id: NodeIdx_,
         fresh_value: &Tensor,
@@ -3017,6 +3044,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.write_back_queued_count, 0,
             "a device-eviction walk ended with queued write-back victims not demoted"
         );
+        self.ongoing_backup_leaf = None;
         self.component_by_type_(component_type)
             .evict_device_end(self);
     }
@@ -3136,7 +3164,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         );
         node.write_back_queued = true;
         self.write_back_queued_count += 1;
-        let device_len = node.device_reclaimable_value_len(FULL);
+        let device_len = self.component_reclaimable_value_len_(node_idx, FULL);
         if !copied.is_empty() {
             for covered in copied.into_iter().filter(|&covered| covered != node_idx) {
                 self.update_full_coexisting_host_tracking_(covered);
@@ -3179,6 +3207,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.tracked_unbacked_tokens = Some(0);
         let backuped = self.arena.node(node_id).backuped();
         if is_write_back && (!backuped || self.needs_incremental_component_backup_(node_id)) {
+            if backuped {
+                // Keep this leaf's Full host KV while its component-only backup runs.
+                self.ongoing_backup_leaf = Some(node_id);
+            }
             let backup = self
                 .build_backup_kv_action_(self.arena.node(node_id), /* write_back = */ true);
             result.unbacked_tokens = self.tracked_unbacked_tokens.take().unwrap();
@@ -3284,7 +3316,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Free every component layer on the node and detach it from the LRU
     /// lists and evictable leaf sets.
-    pub fn release_all_component_layers_(
+    pub(crate) fn release_all_component_layers_(
         &mut self,
         node_id: NodeIdx_,
         medium: StorageMedium,
@@ -3311,7 +3343,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Delete a device leaf that has no host backup, freeing all layers.
-    pub fn delete_unbacked_device_leaf_(
+    pub(crate) fn delete_unbacked_device_leaf_(
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
@@ -3391,6 +3423,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ) -> bool {
         let node = self.arena.node(node_id);
         !node.is_root()
+            && self.ongoing_backup_leaf != Some(node_id)
             && node.has_device_value(component_type)
             && node.has_host_value(component_type)
             && if component_type == FULL {
@@ -3440,7 +3473,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Atomically evict all components on a host leaf.
     ///
     /// All freed tokens are accumulated into *tracker*.
-    pub fn evict_host_leaf_(
+    pub(crate) fn evict_host_leaf_(
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
@@ -3508,7 +3541,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Drop a backed-up node's device value, keeping the host copy.
-    pub fn demote_(
+    pub(crate) fn demote_(
         &mut self,
         node_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
@@ -3562,7 +3595,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Cascade eviction from trigger to lower-or-equal priority components.
-    pub fn cascade_evict_(
+    pub(crate) fn cascade_evict_(
         &mut self,
         node_id: NodeIdx_,
         trigger_component_type: ComponentType,
@@ -3684,7 +3717,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Unlink a leaf from its parent.
-    pub fn remove_leaf_from_parent_(&mut self, node_id: NodeIdx_) {
+    pub(crate) fn remove_leaf_from_parent_(&mut self, node_id: NodeIdx_) {
         assert!(
             !self.arena.node(node_id).write_back_queued,
             "deleting node {node_id} while it is queued for a write-back demote"
@@ -3707,7 +3740,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Evict one component on the node and detach its LRU entries.
-    pub fn evict_component_and_detach_lru_(
+    pub(crate) fn evict_component_and_detach_lru_(
         &mut self,
         node_id: NodeIdx_,
         component_type: ComponentType,
@@ -3769,7 +3802,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     ///   - Full device present  → keep as D-leaf
     ///   - Full host present    → keep as H-leaf
     ///   - neither              → evict all remaining data, delete, continue up
-    pub fn iteratively_delete_tombstone_leaf_(
+    pub(crate) fn iteratively_delete_tombstone_leaf_(
         &mut self,
         deleted_node_parent_id: NodeIdx_,
         tracker: &mut HashMap<ComponentType, usize>,
@@ -4516,7 +4549,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Gather device value backup spec.
-    pub fn build_backup_spec_(
+    pub(crate) fn build_backup_spec_(
         &self,
         node: &Node<K>,
     ) -> (Tensor, HashMap<ComponentType, Vec<PoolTransfer>>) {
@@ -4982,7 +5015,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Build the backup action for a node; write-through also chains its
     /// unbacked ancestors.
-    pub fn build_backup_kv_action_(&self, node: &Node<K>, write_back: bool) -> BackupKV {
+    pub(crate) fn build_backup_kv_action_(&self, node: &Node<K>, write_back: bool) -> BackupKV {
         if write_back {
             return BackupKV {
                 node_ids: vec![node.id],
@@ -6112,7 +6145,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     }
 
     /// Every live node in the tree.
-    pub fn collect_all_nodes_(&self) -> Vec<NodeIdx_> {
+    pub(crate) fn collect_all_nodes_(&self) -> Vec<NodeIdx_> {
         let mut nodes: Vec<NodeIdx_> = Vec::new();
         // The visited guard keeps a corrupted (cyclic) tree from hanging the walk.
         let mut visited: HashSet<NodeIdx_> = HashSet::new();
@@ -6436,7 +6469,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
         self.insert_walk_step_(&mut state);
         if state.phase == InsertPhase::Overlap {
-            self.insert_overlap_step_(&mut state, InsertOverlapContext::default());
+            self.insert_overlap_step_(&mut state);
         }
         self.ongoing_insert_walk_state = Some(state);
         Ok(())

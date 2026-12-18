@@ -2000,7 +2000,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
-        req.kv.record_insert(page_aligned_len)
+        req.kv.record_insert(page_aligned_len, result.prefix_len)
         last_node = result.last_device_node
 
         if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
