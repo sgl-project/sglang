@@ -258,6 +258,21 @@ impl CoreOutput {
         }
         self
     }
+
+    /// Keep only what `with_cumulative_counts` reads. The streamed payload
+    /// belongs to its frame and can be dropped as soon as it is sent.
+    pub(crate) fn accumulate_stream_counts(&mut self, delta: &Self) {
+        self.completion_tokens += delta.completion_tokens;
+        if let Some(details) = delta
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.cached_tokens_details.as_ref())
+        {
+            self.extras
+                .get_or_insert_with(Default::default)
+                .cached_tokens_details = Some(details.clone());
+        }
+    }
 }
 
 /// What [`CoreOutput::append_delta`] reads of a delta, borrowed from either
@@ -668,6 +683,28 @@ mod tests {
         assert!(meta.input_top_logprobs.is_empty());
     }
 
+    #[test]
+    fn incremental_counts_do_not_retain_output_payloads() {
+        let delta = CoreOutput {
+            text: "word".into(),
+            token_ids: vec![42],
+            completion_tokens: 1,
+            extras: Some(Box::new(ChunkExtras {
+                out_lp_val: vec![-0.25],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut counts = CoreOutput::default();
+        for _ in 0..1024 {
+            counts.accumulate_stream_counts(&delta);
+        }
+        assert_eq!(counts.completion_tokens, 1024);
+        assert!(counts.token_ids.is_empty());
+        assert!(counts.text.is_empty());
+        assert!(counts.extras.is_none());
+    }
+
     /// A request's cached tokens by tier survive the fold of a frame that
     /// carries none (a scheduler abort); before any, its hits are on device.
     #[test]
@@ -701,6 +738,14 @@ mod tests {
         let mut output = CoreOutput::default();
         output.append_delta(&streamed);
         output.append_delta(&aborted);
+        let mut counts = CoreOutput::default();
+        counts.accumulate_stream_counts(&streamed);
+        counts.accumulate_stream_counts(&aborted);
+        let terminal = aborted.with_cumulative_counts(&counts);
+        assert_eq!(
+            json(&terminal.meta_info("rid", None))["cached_tokens_details"],
+            json(&output.meta_info("rid", None))["cached_tokens_details"]
+        );
         assert_eq!(
             json(&output.meta_info("rid", None))["cached_tokens_details"],
             serde_json::json!({"device": 1, "host": 2, "storage": 3, "storage_backend": "HiCacheFile"})
