@@ -5,6 +5,7 @@ Multi-modality utils
 import copy
 import hashlib
 import logging
+import math
 import mmap
 import os
 import sys
@@ -1501,7 +1502,12 @@ class ShmPointerMMData:
         tensor = None
         try:
             handle = shared_memory.SharedMemory(name=self.shm_name)
-            tensor = torch.frombuffer(handle.buf, dtype=self.dtype)
+            # The segment may be page-rounded up (e.g. macOS reports a
+            # 16 KiB size for a smaller allocation), so size the tensor
+            # from the logical shape rather than the whole buffer.
+            tensor = torch.frombuffer(
+                handle.buf, dtype=self.dtype, count=math.prod(self.shape)
+            )
             self.tensor = tensor.reshape(self.shape)
             self._shm_handle = handle
         except Exception as error:

@@ -320,6 +320,40 @@ class TestShmStorageOwnership(unittest.TestCase):
                 gc.collect()
                 self.assertTrue(torch.equal(view, source[:, ::2, ::2]))
 
+    def test_receiver_ignores_page_rounded_segment_padding(self):
+        # macOS reports shared-memory segments rounded up to a whole
+        # number of pages, so the receiver buffer can be larger than
+        # the tensor it carries. Simulate that with an oversized
+        # segment holding a small tensor at its start.
+        for dtype in [torch.uint8, torch.float32, torch.bfloat16]:
+            with self.subTest(dtype=dtype):
+                source = torch.arange(3 * 13 * 19).to(dtype).reshape(3, 13, 19)
+                segment = shared_memory.SharedMemory(create=True, size=16384)
+                try:
+                    dst = torch.frombuffer(segment.buf, dtype=torch.uint8)
+                    dst[: source.numel() * source.element_size()].copy_(
+                        source.view(torch.uint8).reshape(-1)
+                    )
+                    del dst
+                    pointer = object.__new__(ShmPointerMMData)
+                    pointer.__setstate__(
+                        {
+                            "shm_name": segment.name,
+                            "shape": source.shape,
+                            "dtype": dtype,
+                            "precomputed_hash": None,
+                        }
+                    )
+                    received = pointer.materialize()
+                    self.assertEqual(received.dtype, dtype)
+                    self.assertTrue(torch.equal(received, source))
+                finally:
+                    segment.close()
+                    try:
+                        segment.unlink()
+                    except FileNotFoundError:
+                        pass  # materialize() already unlinked it
+
 
 class TestInlineFallbackSize(CustomTestCase):
     def test_exhausted_shm_sends_each_view_at_its_logical_size(self):
