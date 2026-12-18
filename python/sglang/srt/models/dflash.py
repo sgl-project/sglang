@@ -1617,12 +1617,7 @@ class DFlashDraftModel(nn.Module):
             return all_gather(
                 self._fc_ag_comm, local, local.new_empty(local.shape[0], hidden_size)
             )
-        # Each element is one rank's value plus zeros, so the all-reduce gathers
-        # exactly (a -0.0 comes back as +0.0).
-        start, end = self.fc_tp_columns
-        full = local.new_zeros(local.shape[0], int(self.config.hidden_size))
-        full[:, start:end] = local
-        return get_parallel().tp_group.all_reduce(full)
+        return get_parallel().tp_group.all_gather(local, dim=-1)
 
     def _project_target_hidden_tp(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """``fc(target_hidden)`` with each TP rank projecting its contiguous slice of the
