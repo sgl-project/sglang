@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import pickle
 from dataclasses import dataclass
 
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_message,
+    encode_message,
+    local_types,
+)
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     CudaIpcRef,
     _map_tree,
@@ -14,6 +18,11 @@ from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
     spill_cuda_tensors,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
 
 def _require_cuda() -> None:
@@ -21,11 +30,11 @@ def _require_cuda() -> None:
         pytest.skip("CUDA is required for CUDA IPC tests")
 
 
-def test_ipc_handle_pickle_is_much_smaller_than_tensor() -> None:
+def test_ipc_handle_message_is_much_smaller_than_tensor() -> None:
     _require_cuda()
     tensor = torch.ones(16, 90, 160, device="cuda", dtype=torch.bfloat16)
     ref = CudaIpcRef.from_tensor(tensor)
-    assert len(pickle.dumps(ref)) < 2048
+    assert len(encode_message(ref)) < 2048
     rebuilt = ref.materialize()
     assert rebuilt.device.type == "cuda"
     assert rebuilt.shape == tensor.shape
@@ -93,13 +102,37 @@ def test_detach_attach_keeps_non_cuda_fields() -> None:
     assert torch.equal(restored.prompt_embeds[0], embeds[0])
 
 
+def test_cross_process_peer_metadata() -> None:
+    _require_cuda()
+    ctx = torch.multiprocessing.get_context("spawn")
+    tensor = torch.arange(80, device="cuda", dtype=torch.float32).reshape(5, 16)[1:]
+    metadata = encode_media(export_peer_tensor(tensor))
+    assert len(metadata) < 2048
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_peer_child, args=(queue, metadata))
+    proc.start()
+    try:
+        assert queue.get(timeout=45) == ((4, 16), 16.0, 79.0)
+    finally:
+        proc.join(timeout=15)
+        if proc.is_alive():
+            proc.kill()
+            proc.join()
+    assert proc.exitcode == 0
+
+
+def _peer_child(queue, payload):
+    t = open_peer_tensor(MediaDecoder().decode(payload))
+    queue.put((tuple(t.shape), float(t[0, 0]), float(t[-1, -1])))
+
+
 def test_cross_process_ipc_roundtrip() -> None:
     _require_cuda()
     ctx = torch.multiprocessing.get_context("spawn")
     tensor = torch.arange(64, device="cuda", dtype=torch.float32).reshape(4, 16)
     ref = CudaIpcRef.from_tensor(tensor)
     queue = ctx.Queue()
-    proc = ctx.Process(target=_cross_process_child, args=(queue, pickle.dumps(ref)))
+    proc = ctx.Process(target=_cross_process_child, args=(queue, encode_message(ref)))
     proc.start()
     try:
         shape, dtype, first, last = queue.get(timeout=30)
@@ -116,7 +149,7 @@ def test_cross_process_ipc_roundtrip() -> None:
 
 
 def _cross_process_child(queue, payload: bytes) -> None:
-    ref = pickle.loads(payload)
+    ref = decode_message(payload, local_types())
     rebuilt = ref.materialize()
     queue.put(
         (
@@ -154,3 +187,72 @@ def test_tree_walk_reaches_tensors_nested_in_req_extra() -> None:
         "output": ["ref"],
     }
     assert holder.extra["comfyui_control"]["input"][0] is residual
+
+
+def _check_weight_payload(payload):
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        decode_named_tensors,
+    )
+
+    pairs = dict(decode_named_tensors(payload))
+    view = pairs["view"]
+    assert view.is_cuda and view.dtype == torch.float32
+    assert view is pairs["alias"]
+    assert view.shape == (1024, 512)
+    assert (view[0, 0].item(), view[-1, -1].item()) == (512, 1025 * 512 - 1)
+    assert torch.equal(pairs["transposed"], view.T)
+    assert pairs["cpu"].device.type == "cpu"
+
+
+def test_weight_update_uses_ipc_for_cuda_only():
+    _require_cuda()
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        decode_named_tensors,
+        encode_named_tensors,
+    )
+
+    view = torch.arange(1025 * 512, device="cuda", dtype=torch.float32).view(1025, 512)[
+        1:
+    ]
+    weights = [
+        ("view", view),
+        ("alias", view),
+        ("transposed", view.T),
+        ("cpu", torch.ones(2)),
+    ]
+    inline = encode_named_tensors(weights, use_cuda_ipc=False)
+    restored = dict(decode_named_tensors(inline))
+    torch.testing.assert_close(restored["view"], view.cpu())
+    assert restored["view"] is restored["alias"]
+
+    if torch.version.cuda is None:
+        pytest.skip("CUDA IPC weight sharing is CUDA-only")
+
+    payload = encode_named_tensors(weights, output_str=True)
+    assert len(payload) < 2048
+    ctx = torch.multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=_check_weight_payload, args=(payload,))
+    proc.start()
+    proc.join(timeout=60)
+    if proc.is_alive():
+        proc.kill()
+        proc.join()
+    assert proc.exitcode == 0
+
+
+def test_weight_update_resolves_producer_gpu_uuid():
+    _require_cuda()
+    if torch.version.cuda is None:
+        pytest.skip("CUDA IPC weight sharing is CUDA-only")
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        _resolve_cuda_device,
+    )
+
+    last = torch.cuda.device_count() - 1
+    uid = str(torch.cuda.get_device_properties(last).uuid)
+    assert _resolve_cuda_device(uid) == last
+    assert _resolve_cuda_device(f"GPU-{uid.upper()}") == last
+    assert (
+        _resolve_cuda_device("00000000-0000-0000-0000-000000000000")
+        == torch.cuda.current_device()
+    )

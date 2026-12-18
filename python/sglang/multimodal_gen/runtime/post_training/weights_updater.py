@@ -72,6 +72,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
     stack_or_compose_fused_lora,
 )
+from sglang.multimodal_gen.runtime.post_training.weight_wire import SharedCudaWeight
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.weight_sync.tensor_bucket import (
@@ -207,20 +208,23 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             ]
 
         if offload_managers:
-            entries = list(weights_iter)
-            if any(shard_id is not None for _, _, shard_id in entries):
-                raise NotImplementedError(
-                    "Fused-parameter weight updates are not supported for "
-                    "layerwise-offloaded modules."
-                )
-            weight_dict = {n: w for n, w, _ in entries}
-            offloaded_names: set[str] = set()
-            for manager in offload_managers:
-                offloaded_names.update(manager.update_cpu_weights(weight_dict))
-            remaining = (
-                (n, w) for n, w in weight_dict.items() if n not in offloaded_names
-            )
-            load_weights_into_model(remaining, model_params)
+            # Stream one parameter at a time so layerwise-offloaded models do
+            # not hold all incoming weights on GPU simultaneously.
+            for name, loaded_weight, shard_id in weights_iter:
+                if shard_id is not None:
+                    raise NotImplementedError(
+                        "Fused-parameter weight updates are not supported for "
+                        "layerwise-offloaded modules."
+                    )
+                single = {name: loaded_weight}
+                handled = False
+                for manager in offload_managers:
+                    updated = manager.update_cpu_weights(single)
+                    if updated and name in updated:
+                        handled = True
+                if not handled:
+                    load_weights_into_model(((name, loaded_weight),), model_params)
+                del single, loaded_weight
         else:
             load_weights_into_model(weights_iter, model_params)
 
@@ -295,6 +299,7 @@ def _iter_module_weight_updates(
     for name, loaded_weight in weights_iter:
         if name in model_params:
             yield name, loaded_weight, None
+            del loaded_weight
             continue
 
         mapped_name, merge_index = (
@@ -302,8 +307,10 @@ def _iter_module_weight_updates(
         )
         if mapped_name in model_params:
             yield mapped_name, loaded_weight, merge_index
+            del loaded_weight
             continue
 
+        del loaded_weight
         logger.warning(
             "Skipping weight update for %s: parameter %r not found after mapping to %r",
             module_name,
@@ -352,6 +359,7 @@ def load_weights_into_model(
                         f"model={param.shape}, loaded={loaded_weight.shape}"
                     )
                 param.data.copy_(loaded_weight.to(param.dtype))
+        del entry, loaded_weight
 
 
 class WeightsUpdater:
@@ -607,7 +615,9 @@ class WeightsUpdater:
                 # what reaches here only has caches to drop.
                 module.refresh_weight_derived_caches(weights_path=None)
 
-        gc.collect()
+        # This path copies into existing parameters. Collect short-lived
+        # cycles from the update, leaving older generations to automatic GC.
+        gc.collect(0)
         torch.cuda.empty_cache()
         names = ", ".join(updated_modules)
         message = f"Updated {len(updated_modules)} modules from tensor ({names})."
@@ -861,7 +871,15 @@ class WeightsUpdater:
             return self._reconstruct_from_flattened_bucket(flattened_tensor, metadata)
 
         if isinstance(module_payload, (list, tuple)):
-            return iter(module_payload)
+            return (
+                (
+                    name,
+                    weight.materialize()
+                    if isinstance(weight, SharedCudaWeight)
+                    else weight,
+                )
+                for name, weight in module_payload
+            )
 
         raise ValueError(
             f"Unsupported module payload type for load_format={load_format}: "
@@ -869,6 +887,8 @@ class WeightsUpdater:
         )
 
     def _reconstruct_from_flattened_bucket(self, flattened_tensor: Any, metadata: Any):
+        if isinstance(flattened_tensor, SharedCudaWeight):
+            flattened_tensor = flattened_tensor.materialize()
         if not isinstance(flattened_tensor, torch.Tensor):
             raise ValueError(
                 "flattened_bucket 'flattened_tensor' must be a torch.Tensor."

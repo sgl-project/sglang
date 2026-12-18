@@ -12,6 +12,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE,
     MINIMAX_H3_REFERENCE_RESIZE_MODES,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+    MiniMaxH3ResolvedPlan,
+)
 
 _MINIMAX_H3_MAX_SIGNED_SEED = (1 << 63) - 1
 
@@ -29,6 +32,7 @@ def _optional_unit_float(value: Any, field_name: str) -> float | None:
 
 @dataclass
 class MiniMaxH3SamplingParams(SamplingParams):
+    request_extra_types: ClassVar[tuple[type, ...]] = (MiniMaxH3ResolvedPlan,)
     min_num_inference_steps: ClassVar[int] = 1
     # Single-partition releases name their partition; None infers it from
     # --model-variant or the model path.

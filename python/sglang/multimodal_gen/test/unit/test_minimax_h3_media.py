@@ -288,7 +288,10 @@ def test_video_transform_can_share_one_host_decode(monkeypatch):
         return SimpleNamespace(stderr=b"")
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(subprocess, "run", run)
     reference_encoding._reference_video_host_leader.cache_clear()
 
@@ -335,7 +338,10 @@ def test_shared_video_transform_falls_back_when_proc_fd_is_blocked(monkeypatch):
         return real_open(path, flags)
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(os, "open", guarded_open)
     reference_encoding._reference_video_host_leader.cache_clear()
@@ -377,7 +383,10 @@ def test_shared_video_transform_propagates_any_host_decode_failure(monkeypatch):
         gather_index += 1
 
     monkeypatch.setattr(reference_encoding, "get_replica_group", FakeGroup)
-    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.reference_encoding.gather_values",
+        all_gather_object,
+    )
     monkeypatch.setattr(
         reference_encoding,
         "_write_reference_video_to_fd",

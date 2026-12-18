@@ -1,7 +1,6 @@
 import asyncio
 import itertools
 import math
-import pickle
 import time
 import zlib
 from typing import Any, Callable, Optional
@@ -9,6 +8,12 @@ from typing import Any, Callable, Optional
 import zmq
 import zmq.asyncio
 
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    decode_local_reply,
+    decode_message,
+    encode_message,
+    local_types,
+)
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
     release_retained_producer_tensors,
@@ -72,6 +77,16 @@ _CONTROL_REQ_TYPES = (
 )
 
 
+def local_types_for_server(server_args):
+    from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+        resolve_sampling_params_cls,
+    )
+
+    if not vars(server_args).get("model_path"):
+        return local_types()
+    return local_types(resolve_sampling_params_cls(server_args))
+
+
 def _load_stage_result(payload: bytes) -> OutputBatch:
     from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
         load_reply,
@@ -120,6 +135,7 @@ async def run_zeromq_broker(server_args: ServerArgs):
     It listens for TCP requests from offline clients (e.g., DiffGenerator).
     """
     ctx = zmq.asyncio.Context()
+    broker_types = local_types_for_server(server_args)
     socket = ctx.socket(zmq.REP)
     broker_endpoint = f"tcp://127.0.0.1:{server_args.broker_port}"
     try:
@@ -129,13 +145,13 @@ async def run_zeromq_broker(server_args: ServerArgs):
             # transport failures must stop the broker so readiness can reject work
             payload = await socket.recv()
             try:
-                request_batch = pickle.loads(payload)
+                request_batch = decode_message(payload, broker_types)
                 logger.debug("Broker received an offline job from a client.")
                 response_batch = await async_scheduler_client.forward(request_batch)
-                response = pickle.dumps(response_batch)
+                response = encode_message(response_batch)
             except Exception as e:
                 logger.exception("Error in ZMQ Broker request: %s", e)
-                response = pickle.dumps({"status": "error", "message": str(e)})
+                response = encode_message({"status": "error", "message": str(e)})
             await socket.send(response)
     finally:
         socket.close(linger=0)
@@ -242,7 +258,7 @@ class SchedulerClient:
                 if identity is not None:
                     socket.setsockopt(zmq.IDENTITY, identity)
                 _connect_scheduler(socket, endpoint, self.server_args)
-                socket.send_pyobj(_prepare_local_payload(endpoint, batch))
+                socket.send(encode_message(_prepare_local_payload(endpoint, batch)))
                 if check_worker_health is not None:
                     # Poll so an owned worker's exit can interrupt an otherwise
                     # unbounded receive. Keep one deadline across all polls.
@@ -266,7 +282,7 @@ class SchedulerClient:
                 if getattr(self.server_args, "stage_deployment", None):
                     output_batch = _load_stage_result(socket.recv())
                 else:
-                    output_batch = socket.recv_pyobj()
+                    output_batch = decode_local_reply(socket.recv())
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
                 return output_batch
@@ -322,7 +338,7 @@ class SchedulerClient:
             ping_socket.setsockopt(zmq.RCVTIMEO, 2000)  # 2-second timeout for pings
             try:
                 _connect_scheduler(ping_socket, endpoint, self.server_args)
-                ping_socket.send_pyobj({"method": "ping"})
+                ping_socket.send(encode_message({"method": "ping"}))
                 ping_socket.recv()
             except zmq.error.Again:
                 return False
@@ -427,12 +443,14 @@ class AsyncSchedulerClient:
                 if identity is not None:
                     socket.setsockopt(zmq.IDENTITY, identity)
                 _connect_scheduler(socket, endpoint, self.server_args)
-                await socket.send(pickle.dumps(_prepare_local_payload(endpoint, batch)))
+                await socket.send(
+                    encode_message(_prepare_local_payload(endpoint, batch))
+                )
                 payload = await socket.recv()
                 output_batch = (
                     _load_stage_result(payload)
                     if getattr(self.server_args, "stage_deployment", None)
-                    else pickle.loads(payload)
+                    else decode_local_reply(payload)
                 )
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
@@ -462,7 +480,7 @@ class AsyncSchedulerClient:
             ping_socket.setsockopt(zmq.RCVTIMEO, 2000)
             try:
                 _connect_scheduler(ping_socket, endpoint, self.server_args)
-                await ping_socket.send(pickle.dumps({"method": "ping"}))
+                await ping_socket.send(encode_message({"method": "ping"}))
                 await ping_socket.recv()
             except zmq.error.Again:
                 return False

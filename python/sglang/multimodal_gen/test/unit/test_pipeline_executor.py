@@ -221,3 +221,45 @@ def test_npu_platform_inference_mode_preserves_version_counters():
 
     assert tensor._version == 0
     assert torch.is_inference_mode_enabled() is False
+
+
+def test_parallel_executor_rank0_error_preserves_error_kinds():
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+        decode_rank_data,
+        encode_rank_data,
+    )
+    from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+        local_types,
+    )
+    from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
+        RequestCancelledError,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.executors.parallel_executor import (
+        _pack_rank0_error,
+        _raise_rank0_error,
+    )
+    from sglang.multimodal_gen.runtime.utils.device_errors import (
+        DiffusionRuntimeError,
+        is_out_of_memory_error,
+        is_unrecoverable_device_error,
+    )
+
+    def rt(exc):
+        ok, payload = decode_rank_data(
+            encode_rank_data([False, _pack_rank0_error(exc)]), local_types()
+        )
+        assert ok is False
+        return payload
+
+    with pytest.raises(RequestCancelledError) as c:
+        _raise_rank0_error(rt(RequestCancelledError(["r1", "r2"])))
+    assert c.value.request_ids == ["r1", "r2"]
+    with pytest.raises(torch.OutOfMemoryError) as oom:
+        _raise_rank0_error(rt(torch.OutOfMemoryError("CUDA out of memory")))
+    assert is_out_of_memory_error(oom.value) and not is_unrecoverable_device_error(
+        oom.value
+    )
+    with pytest.raises(DiffusionRuntimeError, match="device fault"):
+        _raise_rank0_error(rt(DiffusionRuntimeError("device fault")))
+    with pytest.raises(RuntimeError, match=r"Error on rank 0 \(ValueError\): bad dim"):
+        _raise_rank0_error(rt(ValueError("bad dim")))
