@@ -197,6 +197,8 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     // prefetch distance (in k-pairs); 32 is the best point once the cvt is cheap
     constexpr int PREFETCH_SIZE_K = 32;
     constexpr int PREFETCH_SIZE_KB = 1;
+    // weights stream from DRAM: prefetch them into L2 (T1) further ahead than the L1 activation prefetch
+    constexpr int PREFETCH_B_K = 64;
 
     __m512bh va;
     __m512bh vb[COLS];
@@ -262,8 +264,8 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
           if constexpr (ROWS == 2 && COLS == 2) {
             asm("" : "+v"(b8));
           }
-          if constexpr (PREFETCH_SIZE_K > 0) {
-            _mm_prefetch(b_ptr + (k + PREFETCH_SIZE_K) * ldb2 + col * 16, _MM_HINT_T0);
+          if constexpr (PREFETCH_B_K > 0) {
+            _mm_prefetch(b_ptr + (k + PREFETCH_B_K) * ldb2 + col * 16, _MM_HINT_T1);
           }
           const __m512i hi = _mm512_shuffle_epi8(vlut, _mm512_and_si512(_mm512_srli_epi16(b8, 4), vmask_lo4));
           const __m512i lo = _mm512_and_si512(_mm512_slli_epi16(b8, 4), vmask_hi4);
