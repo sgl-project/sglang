@@ -148,14 +148,41 @@ class TestFlatAssembly(CustomTestCase):
         # shape is the literal array shape, so the b64 buffer reshapes with it.
         val = np.frombuffer(
             base64.b64decode(fields["input_top_logprobs_val_flat_b64"]),
-            dtype=np.dtype(fields["input_top_logprobs_val_flat_b64_dtype"]),
+            dtype=np.dtype(
+                fields["input_top_logprobs_val_flat_b64_dtype"]
+            ).newbyteorder("<"),
         ).reshape(fields["input_top_logprobs_shape"])
         idx = np.frombuffer(
             base64.b64decode(fields["input_top_logprobs_idx_flat_b64"]),
-            dtype=np.dtype(fields["input_top_logprobs_idx_flat_b64_dtype"]),
+            dtype=np.dtype(
+                fields["input_top_logprobs_idx_flat_b64_dtype"]
+            ).newbyteorder("<"),
         ).reshape(fields["input_top_logprobs_shape"])
         np.testing.assert_array_equal(val, np.asarray(_VAL_ROWS[1:], dtype=np.float32))
         np.testing.assert_array_equal(idx, np.asarray(_IDX_ROWS[1:], dtype=np.int32))
+
+    def test_b64_is_little_endian_for_big_endian_arrays(self):
+        """A big-endian host (s390x) holds big-endian arrays; the b64 fields
+        still carry the documented little-endian bytes."""
+        val = np.asarray(_EXACT_VAL_ROWS[1:], dtype=">f4")
+        idx = np.asarray(_IDX_ROWS[1:], dtype=">i4")
+        fields = _build_flat_top_logprobs_fields_from_arrays(
+            "output", val, idx, null_prefix=0, return_b64=True
+        )
+        np.testing.assert_array_equal(
+            np.frombuffer(
+                base64.b64decode(fields["output_top_logprobs_val_flat_b64"]),
+                dtype="<f4",
+            ).reshape(val.shape),
+            val,
+        )
+        np.testing.assert_array_equal(
+            np.frombuffer(
+                base64.b64decode(fields["output_top_logprobs_idx_flat_b64"]),
+                dtype="<i4",
+            ).reshape(idx.shape),
+            idx,
+        )
 
     def test_rejects_null_row_after_prefix(self):
         with self.assertRaisesRegex(ValueError, "leading prefix"):
@@ -355,11 +382,15 @@ class TestFlatOutputTopLogprobs(CustomTestCase):
         shape = meta_info["output_top_logprobs_shape"]
         val = np.frombuffer(
             base64.b64decode(meta_info["output_top_logprobs_val_flat_b64"]),
-            dtype=meta_info["output_top_logprobs_val_flat_b64_dtype"],
+            dtype=np.dtype(
+                meta_info["output_top_logprobs_val_flat_b64_dtype"]
+            ).newbyteorder("<"),
         ).reshape(shape)
         idx = np.frombuffer(
             base64.b64decode(meta_info["output_top_logprobs_idx_flat_b64"]),
-            dtype=meta_info["output_top_logprobs_idx_flat_b64_dtype"],
+            dtype=np.dtype(
+                meta_info["output_top_logprobs_idx_flat_b64_dtype"]
+            ).newbyteorder("<"),
         ).reshape(shape)
         np.testing.assert_array_equal(val, np.asarray(val_rows, dtype=np.float32))
         np.testing.assert_array_equal(idx, np.asarray(_IDX_ROWS[1:], dtype=np.int32))
@@ -993,7 +1024,8 @@ def _read_response(meta_info: dict):
             val, idx, weights = (
                 (
                     np.frombuffer(
-                        base64.b64decode(body[f"{key}_b64"]), body[f"{key}_b64_dtype"]
+                        base64.b64decode(body[f"{key}_b64"]),
+                        np.dtype(body[f"{key}_b64_dtype"]).newbyteorder("<"),
                     )
                     if f"{key}_b64" in body
                     else None
@@ -1371,7 +1403,7 @@ class TestCandidateWeights(_WithServerArgs):
                 dict(flat, return_flat_raw_top_logprobs_b64=True),
                 {
                     "input_top_logprobs_weights_flat_b64": base64.b64encode(
-                        weights.tobytes()
+                        weights.astype("<f4").tobytes()
                     ).decode(),
                     "input_top_logprobs_weights_flat_b64_dtype": "float32",
                 },
