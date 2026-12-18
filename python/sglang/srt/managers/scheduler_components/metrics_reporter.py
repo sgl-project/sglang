@@ -1360,11 +1360,14 @@ class SchedulerMetricsReporter:
             self.scheduler._fpm_publisher.set_idle(False)
         self._record_scheduler_time(is_idle=False, event_ns=event_ns)
 
-    def record_scheduler_idle(self) -> None:
-        """Start CPU-side idle at the current monotonic time."""
+    def record_scheduler_idle(self, event_ns: Optional[int] = None) -> None:
+        """Start CPU-side idle at event_ns (default: current monotonic time)."""
         if self.scheduler.enable_fpm:
             self.scheduler._fpm_publisher.set_idle(True)
-        self._record_scheduler_time(is_idle=True, event_ns=time.monotonic_ns())
+        self._record_scheduler_time(
+            is_idle=True,
+            event_ns=time.monotonic_ns() if event_ns is None else event_ns,
+        )
 
     def _record_scheduler_time(self, is_idle: bool, event_ns: int) -> None:
         if not (self.enable_metrics or ENABLE_METRICS_DEVICE_TIMER):
