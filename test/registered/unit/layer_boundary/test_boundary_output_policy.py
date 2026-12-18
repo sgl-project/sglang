@@ -139,6 +139,54 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                 )
             self.assertIs(selected, dp_reduce_scatterv if may_reduce_scatterv else None)
 
+    def test_moe_dp_return_reads_the_flag_one_way(self):
+        from sglang.srt.layers.layer_boundary import exit as boundary_exit
+
+        # (tp, attn_dp) -> the equal-chunk reduce-scatter needs one attention
+        # rank per DP shard.
+        expected = {
+            "auto": (False, False),
+            "ar": (False, False),
+            "rs": (True, False),
+            "rsv": (False, True),
+            "rs+rsv": (True, True),
+        }
+        for tp, attn_dp in ((4, 4), (8, 4)):
+            for mode, (rs, rsv) in expected.items():
+                for allowed in (False, True):
+                    seen = {}
+
+                    def selector(batch, **kwargs):
+                        seen.update(kwargs)
+                        return "chosen"
+
+                    with (
+                        self.subTest(tp=tp, mode=mode, allowed=allowed),
+                        patch.object(boundary_exit, "select_dp_return", selector),
+                        patch.object(
+                            boundary_exit,
+                            "get_parallel",
+                            return_value=SimpleNamespace(
+                                tp_size=tp, attn_dp_size=attn_dp
+                            ),
+                        ),
+                        patch.object(
+                            boundary_exit,
+                            "should_use_dp_reduce_scatterv",
+                            lambda: allowed,
+                        ),
+                    ):
+                        out = boundary_exit.select_moe_dp_return(None, mode)
+                    self.assertEqual(out, "chosen")
+                    self.assertEqual(
+                        seen,
+                        dict(
+                            may_reduce_scatter=rs and tp == attn_dp,
+                            may_reduce_scatterv=rsv,
+                            reduce_scatterv=rsv and allowed,
+                        ),
+                    )
+
     def test_complete_now_sums_then_only_scatters(self):
         # The operation-scheduled path (two-batch overlap) never defers: it
         # completes the sum its output owes, then only scatters, whatever the

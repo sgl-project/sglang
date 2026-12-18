@@ -104,6 +104,23 @@ def select_dp_return(
     return None
 
 
+def select_moe_dp_return(
+    forward_batch: ForwardBatch, boundary_reduction: str
+) -> Optional[Callable[[torch.Tensor, torch.Tensor, ForwardBatch], None]]:
+    """``select_dp_return`` for a MoE whose output returns over attention DP
+    under ``--boundary-reduction``. The equal-chunk reduce-scatter also needs
+    one attention rank per DP shard."""
+    parallel = get_parallel()
+    rs = boundary_reduction in ("rs", "rs+rsv")
+    rsv = boundary_reduction in ("rsv", "rs+rsv")
+    return select_dp_return(
+        forward_batch,
+        may_reduce_scatter=rs and parallel.tp_size == parallel.attn_dp_size,
+        may_reduce_scatterv=rsv,
+        reduce_scatterv=rsv and should_use_dp_reduce_scatterv(),
+    )
+
+
 def exit_facts(kind, plan, variant, path) -> ExitFacts:
     """What ``path``'s exit decides from fixed facts on ``variant``: the
     parallel configuration, the declarations and the bound path. A stage
