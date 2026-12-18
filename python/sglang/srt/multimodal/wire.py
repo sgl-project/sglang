@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local-only multimodal values and zero-copy Rust fallback buffers."""
 
+from functools import lru_cache
+from typing import ClassVar
+
 import numpy as np
 import torch
 
@@ -18,6 +21,7 @@ from sglang.srt.utils.media_wire import (
     _check_array_dtype,
     _check_buffer,
     _dtypes,
+    _field_names,
 )
 from sglang.srt.utils.msgpack_utils import (
     _decode_shm_pointer_mm_data,
@@ -108,6 +112,16 @@ class LocalDecoder(MediaDecoder):
         return super().unpack_special(tag, args)
 
 
+@lru_cache(maxsize=1)
+def _shm_mm_output_cls():
+    from sglang.srt.managers.req_types import MultimodalProcessorOutput
+
+    class _ShmMultimodalProcessorOutput(MultimodalProcessorOutput):
+        shm_model_specific_data: ClassVar[bool] = True
+
+    return _ShmMultimodalProcessorOutput
+
+
 class RingEncoder(MediaEncoder):
     def __init__(self):
         super().__init__()
@@ -129,6 +143,19 @@ class RingEncoder(MediaEncoder):
         self.buffers.append(memoryview(raw))
         return ["ring", len(self.buffers) - 1, str(obj.dtype), list(obj.shape)]
 
+    def pack_record(self, obj):
+        from sglang.srt.managers.req_types import MultimodalProcessorOutput
+
+        if isinstance(obj, MultimodalProcessorOutput):
+            # Carry shm_model_specific_data without importing VLM-only processor
+            # modules from this text-path wire codec.
+            data = {
+                k: object.__getattribute__(obj, k)
+                for k in _field_names(MultimodalProcessorOutput)
+            }
+            return ["mm_output", bool(obj.shm_model_specific_data), self.pack(data)]
+        return super().pack_record(obj)
+
 
 class RingDecoder(MediaDecoder):
     def __init__(self, buffers):
@@ -137,15 +164,11 @@ class RingDecoder(MediaDecoder):
             MultimodalProcessorOutput,
         )
         from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
-        from sglang.srt.multimodal.processors.unlimited_ocr_v2 import (
-            UnlimitedOCRV2ProcessorOutput,
-        )
 
         super().__init__(
             (
                 MultimodalDataItem,
                 MultimodalProcessorOutput,
-                UnlimitedOCRV2ProcessorOutput,
                 Modality,
                 MultimodalInputFormat,
                 KimiK3DeferredPreprocessing,
@@ -154,6 +177,18 @@ class RingDecoder(MediaDecoder):
         self.buffers = buffers
 
     def unpack_special(self, tag, args):
+        if tag == "mm_output":
+            shm_model_specific_data, data = args
+            if type(shm_model_specific_data) is not bool or type(data) is not dict:
+                raise ValueError("Invalid multimodal processor output")
+            from sglang.srt.managers.req_types import MultimodalProcessorOutput
+
+            cls = (
+                _shm_mm_output_cls()
+                if shm_model_specific_data
+                else MultimodalProcessorOutput
+            )
+            return self.restore(cls, self.unpack(data))
         if tag == "ring":
             index, name, shape = args
             if type(index) is not int or not 0 <= index < len(self.buffers):
