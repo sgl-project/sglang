@@ -2348,6 +2348,9 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
+        if get_parallel().load_balance_method == "cache_aware":
+            # The DP controller sizes each rank's routing index from this.
+            result_dict["hicache_host_tokens"] = self._hicache_host_tokens()
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None
@@ -2372,6 +2375,25 @@ class Scheduler(
                 )
             )
         return result_dict
+
+    def _hicache_host_tokens(self) -> int:
+        """Tokens of full-attention KV the HiCache host tier holds as a cache.
+
+        0 without HiCache, and in buffer_only mode, where host memory only
+        stages transfers and keeps no prefixes.
+        """
+        cache_controller = getattr(self.tree_cache, "cache_controller", None)
+        if (
+            cache_controller is None
+            or get_memory().hicache_host_memory_mode == "buffer_only"
+        ):
+            return 0
+        host_pool = cache_controller.mem_pool_host
+        # A hybrid cache groups its host pools; the anchor pool holds full KV.
+        anchor = getattr(host_pool, "anchor_entry", None)
+        if anchor is not None:
+            host_pool = anchor.host_pool
+        return int(host_pool.size)
 
     def release_host_resources(self) -> None:
         self.request_receiver.close()

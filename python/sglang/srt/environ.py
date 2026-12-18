@@ -760,6 +760,13 @@ class Envs:
     # ===================================================================
     # Scheduler token budgeting and admission
     # ===================================================================
+    # --load-balance-method cache_aware: the rank holding the longest prefix is
+    # passed over when it has more than this many requests above the least-loaded
+    # rank.
+    SGLANG_DP_CACHE_AWARE_BALANCE_THRESHOLD = EnvInt(16)
+    # --load-balance-method cache_aware: tokens per hashed prompt block in each
+    # rank's routing index.
+    SGLANG_DP_CACHE_AWARE_BLOCK_SIZE = EnvInt(64)
     SGLANG_ENABLE_WAITING_PREFIX_REFRESH = EnvBool(True)
     # PD prefill: bootstrap-queued requests each refresh also touches; 0 skips them.
     SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX = EnvInt(512)

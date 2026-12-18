@@ -37,6 +37,7 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.managers.dp_cache_aware_router import CacheAwareDPRouter
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -116,6 +117,7 @@ class LoadBalanceMethod(Enum):
     FOLLOW_BOOTSTRAP_ROOM = auto()
     TOTAL_REQUESTS = auto()
     TOTAL_TOKENS = auto()
+    CACHE_AWARE = auto()
 
     @classmethod
     def from_str(cls, method: str):
@@ -203,12 +205,16 @@ class DataParallelController:
             LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM: self.follow_bootstrap_room_scheduler,
             LoadBalanceMethod.TOTAL_REQUESTS: self.total_requests_scheduler,
             LoadBalanceMethod.TOTAL_TOKENS: self.total_tokens_scheduler,
+            LoadBalanceMethod.CACHE_AWARE: self.cache_aware_scheduler,
         }
         self.dispatching = dispatch_lookup[self.load_balance_method]
         self.refresh_load_budget_on_dispatch = self.load_balance_method in (
             LoadBalanceMethod.TOTAL_REQUESTS,
             LoadBalanceMethod.TOTAL_TOKENS,
+            LoadBalanceMethod.CACHE_AWARE,
         )
+        # Built on first dispatch, once the schedulers have reported their capacity.
+        self.cache_aware_router: CacheAwareDPRouter | None = None
 
         parallel = get_parallel()
         self.launch_dp_size: int = parallel.num_dp_ranks
@@ -391,9 +397,19 @@ class DataParallelController:
         ]
 
     def _refresh_active_workers(self) -> None:
+        previous_workers = self._active_workers
         self._active_workers = [
             i for i, active in enumerate(self.dp_active) if active and self.status[i]
         ]
+        router = getattr(self, "cache_aware_router", None)
+        if router is not None and previous_workers != self._active_workers:
+            # A recovered or replaced slot need not have the previous worker's KV.
+            # Draining alone does not change membership and preserves the index.
+            changed_slots = set(previous_workers).symmetric_difference(
+                self._active_workers
+            )
+            for slot in changed_slots:
+                router.invalidate_rank(slot)
         self._active_count_cache = len(self._active_workers)
 
     def refresh_load_budget(self):
@@ -999,6 +1015,53 @@ class DataParallelController:
             LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
         )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
+
+    def cache_aware_scheduler(self, req: Req):
+        pinned = self.maybe_external_dp_rank_routing(req)
+        tokens = getattr(req, "input_ids", None)
+        # Placeholder tokens do not identify multimodal or embedded inputs.
+        if (
+            getattr(req, "mm_inputs", None) is not None
+            or getattr(req, "input_embeds", None) is not None
+        ):
+            tokens = None
+        namespace = (
+            getattr(req, "lora_id", None),
+            getattr(req, "extra_key", None),
+            getattr(req, "cache_salt", None),
+        )
+        if pinned and tokens is None:
+            return
+        routable = self._routable_workers()
+        if not routable:
+            raise DPRoutingUnavailable(
+                "No active DP workers are available for routing."
+            )
+        if self.cache_aware_router is None:
+            with self._scheduler_init_info_lock:
+                host_tokens = min(
+                    (
+                        info.get("hicache_host_tokens", 0)
+                        for info in self._scheduler_init_infos
+                    ),
+                    default=0,
+                )
+            self.cache_aware_router = CacheAwareDPRouter(
+                num_ranks=len(self.workers),
+                capacity_tokens=self.max_total_num_tokens + host_tokens,
+                block_size=envs.SGLANG_DP_CACHE_AWARE_BLOCK_SIZE.get(),
+                balance_threshold=envs.SGLANG_DP_CACHE_AWARE_BALANCE_THRESHOLD.get(),
+            )
+        loads = self.dp_budget.total_requests
+        if pinned:
+            hashes = self.cache_aware_router.block_hashes(tokens, namespace)
+            self.cache_aware_router.record(hashes, req.routed_dp_rank)
+            return
+        target = self.cache_aware_router.route(tokens, loads, routable, namespace)
+        # Count the request at once, as DPBudget.dispatch does, so a burst
+        # between load refreshes spreads by the guard.
+        loads[target] += 1
+        sock_send(self.workers[target], req)
 
     def _redirect_if_draining(self, slot: int) -> int:
         """Move a pick from the full worker set off a draining slot, round-robin."""
