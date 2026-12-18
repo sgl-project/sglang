@@ -23,106 +23,106 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
     <tr>
       <td>W4A4 dynamic</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
     </tr>
     <tr>
       <td>W8A8 static</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
     </tr>
     <tr>
       <td>W8A8 dynamic</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
     </tr>
     <tr>
       <td>MXFP8 (<a href="https://github.com/sgl-project/sglang/pull/20922">Diffusion</a>, <a href="https://github.com/sgl-project/sglang/pull/22352">LLM dense</a>)</td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/22338">MXFP4</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/23650">MXFP4 W4A8</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/30318">MXFP4 W4A8 (ModelSlim)</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/23795">MXFP4 W4A4</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'blue'}}>WIP</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-wip">WIP</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/30319">MXFP4 W4A4 (ModelSlim)</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td>W4A4 dynamic</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td>W4A8 dynamic</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td>W8A8 dynamic</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/20922">MXFP8</a> (LLM MoE)</td>
       <td>MoE</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
     </tr>
   </tbody>
 </table>
@@ -142,23 +142,23 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
     <tr>
       <td>W4A16</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>W8A16</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>W4A16</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
   </tbody>
 </table>
@@ -178,30 +178,30 @@ GPTQ on Ascend support
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/15203">W4A16</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/15203">W8A16</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/16364">W4A16 MoE</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/16364">W8A16 MoE</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
   </tbody>
 </table>
@@ -221,30 +221,30 @@ GPTQ on Ascend support
     <tr>
       <td>W4A16</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>W8A16</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>W4A16</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>W8A16</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
   </tbody>
 </table>
@@ -264,30 +264,30 @@ Compressed-tensors (LLM Compressor) on Ascend support:
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/14504">W8A8 dynamic</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/14736">W4A8 dynamic with/without activation clip</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/12759">W4A16 MoE</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/14504">W8A8 dynamic</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
   </tbody>
 </table>
@@ -307,16 +307,16 @@ Compressed-tensors (LLM Compressor) on Ascend support:
     <tr>
       <td>All GGUF types (standard, K-quant)</td>
       <td>Linear</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
     <tr>
       <td>All GGUF types (standard, K-quant)</td>
       <td>MoE</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
     </tr>
   </tbody>
 </table>
@@ -521,17 +521,17 @@ SGLang-Diffusion supports MXFP8 online and offline quantization for diffusion mo
       <td>—</td>
       <td><code>MXFP8Config</code></td>
       <td>Online</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><code>--quantization mxfp8</code></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><code>{"--quantization mxfp8"}</code></td>
     </tr>
     <tr>
       <td>MXFP8 (W8A8)</td>
       <td><code>W8A8_MXFP8</code></td>
       <td><code>ModelSlimMXFP8Scheme</code></td>
       <td>Offline</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
+      <td><strong className="sg-status-no">x</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
       <td>auto-detected from <code>quant_model_description.json</code></td>
     </tr>
     <tr>
@@ -539,8 +539,8 @@ SGLang-Diffusion supports MXFP8 online and offline quantization for diffusion mo
       <td><code>W8A8</code></td>
       <td><code>ModelSlimW8A8Int8</code></td>
       <td>Offline</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
       <td>auto-detected from <code>quant_model_description.json</code></td>
     </tr>
     <tr>
@@ -548,8 +548,8 @@ SGLang-Diffusion supports MXFP8 online and offline quantization for diffusion mo
       <td><code>W8A8_DYNAMIC</code></td>
       <td><code>ModelSlimW8A8Int8</code></td>
       <td>Offline</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
       <td>auto-detected from <code>quant_model_description.json</code></td>
     </tr>
     <tr>
@@ -557,8 +557,8 @@ SGLang-Diffusion supports MXFP8 online and offline quantization for diffusion mo
       <td><code>W4A4_DYNAMIC</code></td>
       <td><code>ModelSlimW4A4Int4</code></td>
       <td>Offline</td>
-      <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>TBD</strong></td>
+      <td><strong className="sg-status-ok">√</strong></td>
+      <td><strong className="sg-status-tbd">TBD</strong></td>
       <td>auto-detected from <code>quant_model_description.json</code></td>
     </tr>
   </tbody>
