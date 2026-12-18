@@ -576,6 +576,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if dcp_size is None:
             dcp_size = get_parallel().attn_dcp_size
 
+        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+        if uses_sparse_mqa(model_config.hf_config):
+            from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+            return SparseMqaTokenToKVPool.bytes_per_token(
+                dtype=kv_cache_dtype, num_layers=effective_num_layers
+            )
         if kvc.modelslim_cache_layout is not None:
             cell_size = (
                 kvc.modelslim_cache_layout.bytes_per_token * effective_num_layers

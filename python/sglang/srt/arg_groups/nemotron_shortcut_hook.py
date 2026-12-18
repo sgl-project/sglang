@@ -5,21 +5,24 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
 _NVFP4_QUANTIZATIONS = ("modelopt_fp4", "modelopt_mixed")
-_CUTEDSL_QUANTIZATIONS = (*_NVFP4_QUANTIZATIONS, "mxfp8")
+_CUTEDSL_QUANTIZATIONS = (*_NVFP4_QUANTIZATIONS, "mxfp8", "mistral5_mx")
 
 
 def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     """Defaults that serve the checkpoint without backend flags; explicit flags
     take precedence."""
     model_config = model_config_of(server_args)
-    if model_config.hf_text_config.model_type != TEXT_MODEL_TYPE:
+    text_config = model_config.hf_text_config
+    if text_config.model_type not in (TEXT_MODEL_TYPE, MISTRAL_LARGE_5_TEXT_MODEL_TYPE):
         return
+    is_mistral_large_5 = text_config.model_type == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
     cfg = resolving_view(server_args)
     defaults = {}
     quantization = cfg.quantization
@@ -37,12 +40,44 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
             "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
+    if is_mistral_large_5:
+        defaults.update(_mistral_large_5_defaults(cfg, text_config))
     if cfg.speculative_algorithm is not None:
-        defaults.update(_mtp_defaults(cfg, model_config.hf_text_config))
+        defaults.update(_mtp_defaults(cfg, text_config))
     if defaults:
         declare_resolution(server_args, "nemotron_shortcut_launch_defaults", **defaults)
         logger.info("Nemotron Shortcut launch defaults: %s", defaults)
     _default_per_token_activation(moe_runner_backend, quantization)
+
+
+_MISTRAL_LARGE_5_BACKEND_FIELDS = (
+    "attention_backend",
+    "prefill_attention_backend",
+    "decode_attention_backend",
+)
+
+
+def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
+    defaults = {}
+    for field in _MISTRAL_LARGE_5_BACKEND_FIELDS:
+        backend = getattr(cfg, field)
+        if backend not in (None, "sparse_mqa"):
+            flag = "--" + field.replace("_", "-")
+            raise ValueError(
+                f"Mistral 5 attention runs on the sparse_mqa backend; got {flag} {backend}."
+            )
+    if cfg.attention_backend is None:
+        defaults["attention_backend"] = "sparse_mqa"
+    if text_config.lm_head_in_fp32 and not cfg.enable_fp32_lm_head:
+        # The checkpoint computes its unembedding logits in FP32.
+        defaults["enable_fp32_lm_head"] = True
+    if cfg.kv_cache_dtype == "auto" and text_config.dsa_fp8_kv_cache:
+        # Sparse MQA reads the checkpoint's fp8_ds_mla rows.
+        defaults["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.page_size is None:
+        # The index keys live in DeepGEMM's 64-token pages.
+        defaults["page_size"] = 64
+    return defaults
 
 
 def _mtp_defaults(cfg: Any, text_config: Any) -> dict:

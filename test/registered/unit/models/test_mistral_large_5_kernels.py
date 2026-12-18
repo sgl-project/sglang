@@ -1,5 +1,6 @@
 """Mistral 5 GPU paths: packed MXFP4 experts on FlashInfer's CuTe-DSL MoE in
-W4A8 mode vs a dequantized reference."""
+W4A8 mode, and the multi-head FP8 DSA indexer scored by DeepGEMM, each vs a
+dequantized or BF16 reference."""
 
 import types
 import unittest
@@ -10,7 +11,7 @@ from torch.nn import Parameter
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
 
 E, TOP_K, HIDDEN, INTER, CLAMP, BLOCK = 16, 4, 768, 1024, 16.0, 32
 # E2M1 magnitudes by the low three bits; bit 3 is the sign.
@@ -138,6 +139,77 @@ class TestMxfp4W4A8Experts(CustomTestCase):
                 )
             rel = ((out - ref).norm() / ref.norm()).item()
             self.assertLess(rel, 3e-2, f"{tokens} tokens, x scale {x_scale}")
+
+
+INDEX_HEADS, INDEX_DIM, INDEX_HIDDEN, PAGE = 8, 128, 512, 64
+
+
+@unittest.skipUnless(_supported(), "needs SM100 and DeepGEMM paged MQA logits")
+class TestMistralLarge5IndexerScores(CustomTestCase):
+    """The indexer's FP8 queries and folded head weights, its keys stored by the
+    sparse MQA pool and scored by the backend, vs the BF16 indexer formula."""
+
+    def test_fp8_scores_match_bf16_formula(self):
+        from sglang.srt.layers.attention.dsa.utils import resolve_num_sms
+        from sglang.srt.layers.attention.sparse_mqa_backend import fp8_mqa_scores
+        from sglang.srt.mem_cache.sparse_mqa_kv_pool import _store_fp8_index_k
+        from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
+
+        torch.manual_seed(0)
+        config = types.SimpleNamespace(
+            hidden_size=INDEX_HIDDEN,
+            index_n_heads=INDEX_HEADS,
+            index_head_dim=INDEX_DIM,
+            index_norm_eps=1e-6,
+        )
+        indexer = MistralLarge5Indexer(config, quant_config=None, prefix="indexer")
+        with torch.no_grad():
+            for name, p in indexer.named_parameters():
+                if name.endswith("bias"):
+                    p.normal_(0.0, 0.1)
+                elif p.dim() == 1:
+                    p.normal_(1.0, 0.1)
+                else:
+                    p.normal_(0.0, p.shape[-1] ** -0.5)
+        indexer = indexer.cuda().to(torch.bfloat16)
+
+        num_keys = 3000
+        hidden = torch.randn(num_keys, INDEX_HIDDEN, device="cuda").bfloat16()
+        with torch.no_grad():
+            inputs = indexer(hidden)
+            q = indexer.wq_b(indexer.q_input_norm(hidden))[0].float()
+            k = indexer.k_norm(indexer.wk(hidden)[0]).float()
+            w = indexer.weights_proj(hidden)[0].float()
+        self.assertEqual(inputs["mqa_index_q"].shape, (num_keys, 32, INDEX_DIM))
+        self.assertEqual(inputs["mqa_index_weights"].shape, (num_keys, 32))
+
+        # The request's pages sit shuffled in a larger pool; page 0 is unused.
+        num_pages = -(-num_keys // PAGE)
+        pages = torch.randperm(num_pages, device="cuda").int() + 1
+        slots = (pages[:, None] * PAGE + torch.arange(PAGE, device="cuda")).flatten()
+        buffer = torch.zeros(
+            num_pages + 1, PAGE * (INDEX_DIM + 4), dtype=torch.uint8, device="cuda"
+        )
+        _store_fp8_index_k(buffer, slots[:num_keys], inputs["mqa_index_k"])
+
+        rows = torch.tensor([0, 63, 64, 2047, 2999], device="cuda")
+        lens = (rows + 1).int()
+        scores = fp8_mqa_scores(
+            inputs["mqa_index_q"][rows],
+            inputs["mqa_index_weights"][rows],
+            buffer,
+            block_table=pages.expand(len(rows), -1).contiguous(),
+            context_lens=lens,
+            score_width=num_pages * PAGE,
+            num_sms=resolve_num_sms(),
+        )
+
+        q = q.view(num_keys, INDEX_HEADS, INDEX_DIM)
+        scale = INDEX_DIM**-0.5 * INDEX_HEADS**-0.5
+        for i, (t, n) in enumerate(zip(rows.tolist(), lens.tolist())):
+            ref = (torch.relu(q[t] @ k[:n].T) * w[t, :, None] * scale).sum(0)
+            err = (scores[i, :n] - ref).norm() / ref.norm()
+            self.assertLess(err.item(), 5e-2, f"query {t} over {n} keys")
 
 
 if __name__ == "__main__":

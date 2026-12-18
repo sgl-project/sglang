@@ -93,6 +93,7 @@ ATTENTION_BACKEND_CHOICES = [
     "flex_attention",
     "dsa",
     "qsa",
+    "sparse_mqa",
     "unlimited_ocr_v2",
     "dsv4",
     "ernie55",

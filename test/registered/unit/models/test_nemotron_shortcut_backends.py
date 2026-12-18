@@ -1,5 +1,6 @@
 """Nemotron Shortcut's serving setup on CPU: expert runner selection and
-routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, and launch defaults."""
+routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, Mistral 5 sparse MQA
+rows, kernels and gates, and launch defaults."""
 
 import os
 import unittest
@@ -15,7 +16,10 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.arg_groups import nemotron_shortcut_hook  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
-from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
+from sglang.srt.layers.attention import (  # noqa: E402
+    sdsa_backend,
+    sparse_mqa_backend,
+)
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
 )
@@ -28,6 +32,10 @@ from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
     Mxfp8CuteDslMoEMethod,
 )
 from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
+from sglang.srt.mem_cache.sparse_mqa_kv_pool import (  # noqa: E402
+    SparseMqaTokenToKVPool,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
@@ -210,6 +218,110 @@ class TestSdsaAttnBackendInit(CustomTestCase):
             self._init(_runner(num_kv_heads=2))
 
 
+_SPARSE_MQA = "sglang.srt.layers.attention.sparse_mqa_backend"
+
+
+def _batch(mode, positions, **fields):
+    return SimpleNamespace(
+        forward_mode=mode,
+        positions=torch.tensor(positions, dtype=torch.int64),
+        **fields,
+    )
+
+
+class TestSparseMqaRows(CustomTestCase):
+    def _rows(self, batch, num_rows):
+        rows = sparse_mqa_backend.query_rows(batch, num_rows)
+        self.assertEqual(rows.requests.dtype, torch.int32)
+        self.assertEqual(rows.context_lens.dtype, torch.int32)
+        return rows.requests.tolist(), rows.context_lens.tolist()
+
+    def test_decode_rows_count_keys_from_positions(self):
+        # Draft decode steps advance positions but not seq_lens.
+        batch = _batch(ForwardMode.DECODE, [9, 4, 0])
+        self.assertEqual(self._rows(batch, 3), ([0, 1, 2], [10, 5, 1]))
+
+    def test_target_verify_rows_follow_contiguous_drafts(self):
+        batch = _batch(
+            ForwardMode.TARGET_VERIFY,
+            [5, 6, 7, 2, 3, 4],
+            spec_info=SimpleNamespace(draft_token_num=3),
+        )
+        self.assertEqual(self._rows(batch, 6), ([0, 0, 0, 1, 1, 1], [6, 7, 8, 3, 4, 5]))
+
+    def test_extend_rows_map_tokens_to_their_request(self):
+        for mode in (ForwardMode.EXTEND, ForwardMode.DRAFT_EXTEND_V2):
+            batch = _batch(
+                mode,
+                [3, 4, 0, 7, 8, 9],
+                extend_seq_lens=torch.tensor([2, 1, 3]),
+                batch_size=3,
+            )
+            self.assertEqual(
+                self._rows(batch, 6), ([0, 0, 1, 2, 2, 2], [4, 5, 1, 8, 9, 10])
+            )
+
+    def test_extend_padding_rows_stay_inside_the_batch(self):
+        # Rows past the batch's tokens must not index a page table out of range.
+        batch = _batch(
+            ForwardMode.EXTEND,
+            [3, 4, 0, 0],
+            extend_seq_lens=torch.tensor([2, 1]),
+            batch_size=2,
+        )
+        self.assertEqual(self._rows(batch, 4)[0], [0, 0, 1, 1])
+
+
+class TestSparseMqaKernels(CustomTestCase):
+    def test_flashmla_when_installed_else_triton(self):
+        for installed, kernels in ((True, "flashmla"), (False, "triton")):
+            with patch(
+                "sglang.kernels.ops.attention.flash_mla_interface.has_sparse_mqa",
+                return_value=installed,
+            ):
+                self.assertEqual(sparse_mqa_backend._select_kernels(), kernels)
+
+
+class TestCreateSparseMqaBackend(CustomTestCase):
+    def _create(self, *, disagg="null", hicache=False):
+        with (
+            patch(
+                f"{_SPARSE_MQA}.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=disagg),
+            ),
+            patch(
+                f"{_SPARSE_MQA}.get_memory",
+                return_value=SimpleNamespace(enable_hierarchical_cache=hicache),
+            ),
+            patch(f"{_SPARSE_MQA}.SparseMqaAttnBackend", return_value="sparse_mqa"),
+        ):
+            return sparse_mqa_backend.create_sparse_mqa_backend(object())
+
+    def test_supported_setup_gets_sparse_mqa(self):
+        self.assertEqual(self._create(), "sparse_mqa")
+
+    def test_index_key_cache_is_not_transferred_or_offloaded(self):
+        with self.assertRaises(NotImplementedError):
+            self._create(disagg="decode")
+        with self.assertRaises(NotImplementedError):
+            self._create(hicache=True)
+
+
+class TestSparseMqaPoolBytes(CustomTestCase):
+    def test_bytes_per_token(self):
+        # A [K | V] row (bf16, or 528-byte fp8_ds_mla) plus a 132-byte FP8 index key.
+        self.assertEqual(
+            SparseMqaTokenToKVPool.bytes_per_token(dtype=torch.bfloat16, num_layers=2),
+            2 * (1024 + 132),
+        )
+        self.assertEqual(
+            SparseMqaTokenToKVPool.bytes_per_token(
+                dtype=torch.float8_e4m3fn, num_layers=2
+            ),
+            2 * (528 + 132),
+        )
+
+
 _PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
 _MODEL_PATH = "/models/checkpoint"
 
@@ -226,6 +338,12 @@ def _launch_view(**overrides):
         speculative_num_steps=None,
         speculative_eagle_topk=None,
         speculative_num_draft_tokens=None,
+        enable_fp32_lm_head=False,
+        kv_cache_dtype="auto",
+        page_size=None,
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -245,7 +363,10 @@ class TestLaunchDefaults(CustomTestCase):
     ):
         model_config = SimpleNamespace(
             hf_text_config=SimpleNamespace(
-                model_type=model_type, num_nextn_predict_layers=2
+                model_type=model_type,
+                num_nextn_predict_layers=2,
+                lm_head_in_fp32=True,
+                dsa_fp8_kv_cache=True,
             ),
             quantization=ckpt_quant,
         )
@@ -310,6 +431,40 @@ class TestLaunchDefaults(CustomTestCase):
         )
         self.assertEqual(declared, {})
         self.assertEqual(self._apply(model_type="other"), ({}, None))
+
+    def test_mistral_large_5_serves_its_mxfp4_experts_and_fp32_logits(self):
+        # The checkpoint computes the unembedding logits in FP32.
+        declared, per_token = self._apply(
+            ckpt_quant="mistral5_mx", model_type="mistral_large_5_text"
+        )
+        self.assertEqual(declared["quantization"], "mistral5_mx")
+        self.assertEqual(declared["moe_runner_backend"], "flashinfer_cutedsl")
+        self.assertTrue(declared["enable_fp32_lm_head"])
+        # Sparse MQA reads fp8_ds_mla rows and 64-token index-key pages.
+        self.assertEqual(declared["attention_backend"], "sparse_mqa")
+        self.assertEqual(declared["kv_cache_dtype"], "fp8_e4m3")
+        self.assertEqual(declared["page_size"], 64)
+        # MXFP4 experts take MXFP8 activations, not per-token NVFP4 scales.
+        self.assertIsNone(per_token)
+
+    def test_mistral_large_5_explicit_kv_cache_flags_win(self):
+        declared, _ = self._apply(
+            ckpt_quant="mistral5_mx",
+            model_type="mistral_large_5_text",
+            kv_cache_dtype="bfloat16",
+            page_size=128,
+        )
+        self.assertNotIn("kv_cache_dtype", declared)
+        self.assertNotIn("page_size", declared)
+
+    def test_mistral_large_5_rejects_other_attention_backends(self):
+        # Only the sparse MQA backend reads the sparse MQA KV pool.
+        for flags in (
+            dict(attention_backend="trtllm_mha"),
+            dict(decode_attention_backend="triton"),
+        ):
+            with self.assertRaises(ValueError, msg=str(flags)):
+                self._apply(model_type="mistral_large_5_text", **flags)
 
     def test_nvfp4_experts_on_cutedsl_default_to_per_token(self):
         self.assertEqual(self._apply()[1], "True")
