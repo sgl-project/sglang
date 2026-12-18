@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import pickle
 import secrets
@@ -11,16 +12,20 @@ from typing import (
     Callable,
     List,
     Optional,
+    Sequence,
     Union,
 )
 
+import numpy as np
 import torch
+import torch.distributed as dist
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
 
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
+from sglang.srt.managers import io_struct
 from sglang.srt.managers.io_struct import (
     AbortReq,
     BatchTokenizedEmbeddingReqInput,
@@ -73,6 +78,9 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+_RAW_FRAME_SALT_BYTES = 16
+_FILLER_SEED_MASK = (1 << 63) - 1
 
 
 def _shm_consensus_groups(parallel) -> List:
@@ -147,27 +155,181 @@ class SchedulerRequestReceiver:
         return recv_reqs
 
     def _recv_and_broadcast(self, local_reqs: Optional[List[AbortReq]]) -> List:
-        recv_reqs = self._pull_raw_reqs()
-        if recv_reqs and not self.rust_server_mode:
-            self._count_received(recv_reqs)
-        # Drawn on the first stage's leader, before any other rank sees the requests.
-        if recv_reqs is not None and get_parallel().pp_rank == 0:
-            _draw_filler_seeds(recv_reqs)
+        if self._can_forward_raw_requests():
+            recv_reqs = self._recv_and_broadcast_raw_frames(local_reqs)
+        else:
+            recv_reqs = self._pull_raw_reqs()
+            if recv_reqs and not self.rust_server_mode:
+                self._count_received(recv_reqs)
+            # Drawn on the first stage's leader, before any other rank sees the requests.
+            if recv_reqs is not None and get_parallel().pp_rank == 0:
+                _draw_filler_seeds(recv_reqs)
 
-        if self.input_blocker is not None:
-            recv_reqs = self.input_blocker.handle(recv_reqs)
+            if self.input_blocker is not None:
+                recv_reqs = self.input_blocker.handle(recv_reqs)
 
-        # The encoder-disaggregation receiver rebuilds prompts from the text
-        # after the broadcast, so it keeps every request whole.
-        if recv_reqs and self.mm_receiver is None:
-            _drop_tokenized_input_text(recv_reqs)
+            # The encoder-disaggregation receiver rebuilds prompts from the text
+            # after the broadcast, so it keeps every request whole.
+            if recv_reqs and self.mm_receiver is None:
+                _drop_tokenized_input_text(recv_reqs)
 
-        recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+            recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
 
         return self._apply_mm_receiver(recv_reqs)
+
+    def _can_forward_raw_requests(self) -> bool:
+        """All ranks decide identically whether raw ZMQ frames can be broadcast
+        directly before decoding."""
+        parallel = get_parallel()
+        if (
+            parallel.pp_size != 1
+            or self.rust_server_mode
+            or self.input_blocker is not None
+            or self.scripted_scheduler_hook is not None
+            or envs.SGLANG_TEST_SCRIPTED_RUNTIME.get()
+        ):
+            return False
+        if parallel.attn_dp_enabled:
+            return parallel.attn_tp_size > 1 or parallel.attn_cp_size > 1
+        return parallel.tp_size > 1
+
+    def _pull_raw_frames(self) -> List[zmq.Frame]:
+        frames: List[zmq.Frame] = []
+        while not self.recv_limit_reached(len(frames)):
+            try:
+                frames.append(
+                    self.recv_from_tokenizer.recv(flags=zmq.NOBLOCK, copy=False)
+                )
+            except zmq.ZMQError:
+                break
+        return frames
+
+    def _pull_and_pack_raw_frames(
+        self, local_reqs: Optional[List[AbortReq]]
+    ) -> tuple[int, int, Optional[torch.Tensor]]:
+        """Pull raw ZMQ frames on a broadcast leader and pack them with any
+        local aborts into one contiguous uint8 CPU tensor."""
+        frames: List[Any] = self._pull_raw_frames()
+        num_pulled = len(frames)
+        if local_reqs:
+            encode = _raw_frame_encoder()
+            frames.extend(encode(req) for req in local_reqs)
+        count = len(frames)
+        if count == 0:
+            return 0, 0, None
+        salt = secrets.token_bytes(_RAW_FRAME_SALT_BYTES)
+        payload = _pack_raw_frames(frames, salt)
+        # Release libzmq message buffers before the blocking collective.
+        del frames
+        return count, num_pulled, payload
+
+    def _recv_and_broadcast_raw_frames(
+        self, local_reqs: Optional[List[AbortReq]]
+    ) -> List:
+        """Pull raw ZMQ frames on each broadcast leader, broadcast the packed
+        byte buffer across peer ranks, then decode in parallel on every rank."""
+        parallel = get_parallel()
+        if parallel.attn_dp_enabled:
+            return self._recv_and_broadcast_raw_frames_dp_attn(parallel, local_reqs)
+
+        tp_group = parallel.tp_group
+        is_source = tp_group.rank == tp_group.ranks[0]
+        count, num_pulled, payload = (
+            self._pull_and_pack_raw_frames(local_reqs) if is_source else (0, 0, None)
+        )
+        count, num_pulled, payload = _broadcast_raw_buffer(
+            tp_group,
+            is_source=is_source,
+            count=count,
+            num_pulled=num_pulled,
+            payload=payload,
+            shm_kind="recv",
+            multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
+        )
+        if count == 0:
+            return []
+
+        salt, recv_reqs = _decode_raw_frames(payload, count)
+        pulled_reqs = recv_reqs[:num_pulled]
+        if is_source and num_pulled > 0:
+            self._count_received(pulled_reqs)
+        _assign_filler_seeds_from_salt(pulled_reqs, salt)
+        if self.mm_receiver is None:
+            _drop_tokenized_input_text(pulled_reqs)
+        return recv_reqs
+
+    def _recv_and_broadcast_raw_frames_dp_attn(
+        self, parallel, local_reqs: Optional[List[AbortReq]]
+    ) -> List:
+        """Broadcast raw ZMQ frames within each DP shard (attn-CP then attn-TP),
+        decode in parallel, then fan out global control requests if needed."""
+        is_shard_leader = parallel.attn_tp_rank == 0 and parallel.attn_cp_rank == 0
+        count, num_pulled, payload = (
+            self._pull_and_pack_raw_frames(local_reqs)
+            if is_shard_leader
+            else (0, 0, None)
+        )
+
+        # Match attn_cp_tp_broadcast_pyobj's two-hop order without decoding or
+        # re-serializing between the CP and TP hops.
+        if parallel.attn_cp_size > 1 and parallel.attn_tp_rank == 0:
+            cp_group = parallel.attn_cp_group
+            count, num_pulled, payload = _broadcast_raw_buffer(
+                cp_group,
+                is_source=cp_group.rank == cp_group.ranks[0],
+                count=count,
+                num_pulled=num_pulled,
+                payload=payload,
+                shm_kind="rcp",
+                multihost=False,
+            )
+        if parallel.attn_tp_size > 1:
+            attn_tp_group = parallel.attn_tp_group
+            count, num_pulled, payload = _broadcast_raw_buffer(
+                attn_tp_group,
+                is_source=attn_tp_group.rank == attn_tp_group.ranks[0],
+                count=count,
+                num_pulled=num_pulled,
+                payload=payload,
+                shm_kind="rtp",
+                multihost=False,
+            )
+
+        if count > 0:
+            salt, decoded_reqs = _decode_raw_frames(payload, count)
+            pulled_reqs = decoded_reqs[:num_pulled]
+            local_decoded = decoded_reqs[num_pulled:]
+            if is_shard_leader and num_pulled > 0:
+                self._count_received(pulled_reqs)
+            _assign_filler_seeds_from_salt(pulled_reqs, salt)
+            if self.mm_receiver is None:
+                _drop_tokenized_input_text(pulled_reqs)
+            work_reqs, shard_control_reqs = self._split_work_and_control_reqs(
+                pulled_reqs
+            )
+            if local_decoded:
+                work_reqs.extend(local_decoded)
+        else:
+            work_reqs = []
+            shard_control_reqs = []
+
+        if is_control_broadcast_local():
+            return work_reqs + shard_control_reqs
+
+        if parallel.tp_size != 1:
+            tp_group = parallel.tp_group
+            control_reqs = broadcast_pyobj(
+                shard_control_reqs if tp_group.rank == tp_group.ranks[0] else None,
+                tp_group.rank,
+                tp_group.cpu_group,
+                src=tp_group.ranks[0],
+            )
+        else:
+            control_reqs = shard_control_reqs
+        return work_reqs + control_reqs
 
     def _pull_raw_reqs(self) -> Optional[List]:
         if get_parallel().pp_rank == 0:
@@ -431,7 +593,116 @@ def _broadcast_via_exchange(
         return recv_reqs
     data = torch.empty(size, dtype=torch.uint8)
     torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
-    return pickle.loads(data.numpy().tobytes())
+    return pickle.loads(memoryview(data.numpy()))
+
+
+def _broadcast_raw_buffer(
+    group,
+    *,
+    is_source: bool,
+    count: int,
+    num_pulled: int,
+    payload: Optional[torch.Tensor],
+    shm_kind: str,
+    multihost: bool,
+) -> tuple[int, int, Optional[torch.Tensor]]:
+    """Broadcast a packed ``(count, num_pulled, uint8 payload)`` buffer from
+    ``group.ranks[0]`` to every rank in ``group``."""
+    src = group.ranks[0]
+    size = payload.numel() if (is_source and payload is not None) else 0
+
+    exchange = get_shm_exchange(
+        group=group.cpu_group,
+        kind=shm_kind,
+        multihost=multihost,
+    )
+    if exchange is not None:
+        count, num_pulled, size = exchange.allgather([count, num_pulled, size])[0]
+    else:
+        header = torch.tensor([count, num_pulled, size], dtype=torch.int64)
+        dist.broadcast(header, src=src, group=group.cpu_group)
+        count, num_pulled, size = header.tolist()
+
+    if count == 0:
+        return 0, 0, None
+
+    if not is_source:
+        payload = torch.empty(size, dtype=torch.uint8)
+    dist.broadcast(payload, src=src, group=group.cpu_group)
+    return count, num_pulled, payload
+
+
+def _raw_frame_encoder() -> Callable[[Any], bytes]:
+    if io_struct._USE_PICKLE_IPC:
+        return lambda obj: pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    return io_struct.msgpack_encode
+
+
+def _pack_raw_frames(
+    frames: Sequence[Union[zmq.Frame, bytes, bytearray, memoryview]], salt: bytes
+) -> torch.Tensor:
+    """Pack a per-poll CSPRNG salt, uint64 frame lengths, and raw frame bytes
+    into one contiguous uint8 CPU tensor."""
+    if len(salt) != _RAW_FRAME_SALT_BYTES:
+        raise ValueError(f"Expected {_RAW_FRAME_SALT_BYTES}-byte salt, got {len(salt)}")
+    buffers = [
+        frame.buffer if isinstance(frame, zmq.Frame) else frame for frame in frames
+    ]
+    lengths = np.asarray([len(buf) for buf in buffers], dtype="<u8")
+    payload = np.empty(
+        _RAW_FRAME_SALT_BYTES + lengths.nbytes + int(lengths.sum()),
+        dtype=np.uint8,
+    )
+    payload[:_RAW_FRAME_SALT_BYTES] = np.frombuffer(salt, dtype=np.uint8)
+    offset = _RAW_FRAME_SALT_BYTES
+    payload[offset : offset + lengths.nbytes] = lengths.view(np.uint8)
+    offset += lengths.nbytes
+    for buf in buffers:
+        end = offset + len(buf)
+        if end > offset:
+            payload[offset:end] = np.frombuffer(buf, dtype=np.uint8)
+        offset = end
+    return torch.from_numpy(payload)
+
+
+def _decode_raw_frames(payload: torch.Tensor, count: int) -> tuple[bytes, List[Any]]:
+    """Zero-copy slice and decode packed frames directly from the tensor buffer."""
+    view = memoryview(payload.numpy())
+    salt = bytes(view[:_RAW_FRAME_SALT_BYTES])
+    lengths = np.frombuffer(
+        view, dtype="<u8", count=count, offset=_RAW_FRAME_SALT_BYTES
+    )
+    offset = _RAW_FRAME_SALT_BYTES + count * 8
+    decode = pickle.loads if io_struct._USE_PICKLE_IPC else io_struct.msgpack_decode
+    requests: List[Any] = []
+    for length in lengths:
+        end = offset + int(length)
+        requests.append(decode(view[offset:end]))
+        offset = end
+    return salt, requests
+
+
+def _assign_filler_seeds_from_salt(recv_reqs: List, salt: bytes) -> None:
+    """Derive identical unpredictable 63-bit filler seeds across ranks from the
+    leader's per-poll CSPRNG salt."""
+    req_index = 0
+    for req in recv_reqs:
+        if isinstance(req, TokenizedGenerateReqInput):
+            tokenized_reqs = [req]
+        elif isinstance(req, BatchTokenizedGenerateReqInput):
+            tokenized_reqs = req.batch
+        else:
+            continue
+        for tokenized_req in tokenized_reqs:
+            digest = hashlib.blake2b(
+                req_index.to_bytes(8, "little"),
+                key=salt,
+                digest_size=8,
+            ).digest()
+            tokenized_req.filler_seed = (
+                int.from_bytes(digest, "little") & _FILLER_SEED_MASK
+            )
+            req_index += 1
 
 
 def _drop_tokenized_input_text(recv_reqs: List) -> None:

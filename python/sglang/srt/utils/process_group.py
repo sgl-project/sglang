@@ -112,7 +112,7 @@ def broadcast_pyobj(
         tensor_data = torch.empty(size, dtype=torch.uint8, device=device)
         dist.broadcast(tensor_data, src=src, group=dist_group)
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
+        serialized_data = memoryview(tensor_data.cpu().numpy())
         data = pickle.loads(serialized_data)
         return data
 
@@ -179,7 +179,7 @@ def point_to_point_pyobj(
         work = dist.irecv(tensor_data, src=src, group=group, tag=tag)
         work.wait()
 
-        serialized_data = bytes(tensor_data.cpu().numpy())
+        serialized_data = memoryview(tensor_data.cpu().numpy())
         data = pickle.loads(serialized_data)
         return data
 
