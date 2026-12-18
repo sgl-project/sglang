@@ -2,6 +2,8 @@
 
 use minijinja::machinery::{ast, parse};
 
+use super::thinking::{PreprocessedJinja, preprocess_hf_jinja};
+
 /// `Some(true)` is OpenAI content parts, `Some(false)` is strings. A syntax
 /// extension minijinja cannot inspect is left to the host's fallback path.
 pub(super) fn takes_content_parts(template: &str) -> Option<bool> {
@@ -11,8 +13,11 @@ pub(super) fn takes_content_parts(template: &str) -> Option<bool> {
     {
         return Some(true);
     }
+    let PreprocessedJinja::Source(src) = preprocess_hf_jinja(template, false)? else {
+        return None;
+    };
     let tree = parse(
-        template,
+        &src,
         "chat_template",
         Default::default(),
         Default::default(),
@@ -56,5 +61,47 @@ fn is_content_access(expr: &ast::Expr<'_>) -> bool {
                 && matches!(&node.subscript_expr, Expr::Const(key) if key.value.as_str() == Some("content"))
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_content_parts;
+
+    #[test]
+    fn detects_media_keywords_content_loops_and_hf_extensions() {
+        assert_eq!(takes_content_parts("{{ message.image_url }}"), Some(true));
+        assert_eq!(
+            takes_content_parts(
+                "{% for m in messages %}{% for p in m.content %}{{ p.text }}{% endfor %}{% endfor %}"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            takes_content_parts(
+                "{% for msg in messages %}{% for p in msg['content'] %}{{ p }}{% endfor %}{% endfor %}"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            takes_content_parts("{% for message in messages %}{{ message.content }}{% endfor %}"),
+            Some(false)
+        );
+        // `preprocess_hf_jinja(..., false)` rewrites `{% generation %}` and
+        // strips `{% break %}`/`{% continue %}` while leaving `{% do %}` intact
+        // for MiniJinja's parser before AST inspection.
+        assert_eq!(
+            takes_content_parts(
+                "{% for m in messages %}{% generation %}{% for p in m.content %}{% if p.stop %}{% break %}{% endif %}{{ p.text }}{% endfor %}{% endgeneration %}{% endfor %}"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            takes_content_parts(
+                "{% set xs = [] %}{% for m in messages %}{% do xs.append(m.role) %}{{ m.content }}{% endfor %}"
+            ),
+            Some(false)
+        );
+        assert_eq!(takes_content_parts("{% if unclosed"), None);
     }
 }

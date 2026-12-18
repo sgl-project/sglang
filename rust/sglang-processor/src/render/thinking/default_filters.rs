@@ -12,11 +12,21 @@ enum ScopeTag {
     With,
 }
 
+pub(in crate::render) enum PreprocessedJinja<'a> {
+    Source(Cow<'a, str>),
+    DoTag,
+}
+
 /// Rewrite HF `{% generation %}` blocks to `{% with %}` and elide Jinja2
-/// `loopcontrols` (`{% break %}` / `{% continue %}`) for MiniJinja AST parsing.
-/// Returns `None` on `{% do %}` (omitted in `template_detection.py`), malformed
-/// rewritten tags, or mismatched/unclosed `generation`/`with` blocks.
-fn preprocess_hf_jinja(source: &str) -> Option<Cow<'_, str>> {
+/// `loopcontrols` (`{% break %}` / `{% continue %}`) so MiniJinja can parse
+/// the template AST. When `stop_on_do` is true, returns `PreprocessedJinja::DoTag`
+/// on `{% do %}` (matching `template_detection.py`, which omits the `do` extension).
+/// Returns `None` on malformed rewritten tags or mismatched/unclosed
+/// `generation`/`with` blocks so callers fail closed.
+pub(in crate::render) fn preprocess_hf_jinja(
+    source: &str,
+    stop_on_do: bool,
+) -> Option<PreprocessedJinja<'_>> {
     let mut rewritten = String::new();
     let mut copied_until = 0;
     let mut scope_stack = Vec::new();
@@ -32,7 +42,7 @@ fn preprocess_hf_jinja(source: &str) -> Option<Cow<'_, str>> {
         let start = span.start_offset as usize;
         let end = span.end_offset as usize;
         let replacement = match tag {
-            "do" => return None,
+            "do" if stop_on_do => return Some(PreprocessedJinja::DoTag),
             "with" => {
                 scope_stack.push(ScopeTag::With);
                 continue;
@@ -53,6 +63,7 @@ fn preprocess_hf_jinja(source: &str) -> Option<Cow<'_, str>> {
                 }
                 Some("endwith")
             }
+            // Strip Jinja2 `loopcontrols` tags so MiniJinja can parse the AST.
             "break" | "continue" => None,
             _ => continue,
         };
@@ -74,11 +85,13 @@ fn preprocess_hf_jinja(source: &str) -> Option<Cow<'_, str>> {
     if !scope_stack.is_empty() {
         return None;
     }
-    if copied_until == 0 {
-        return Some(Cow::Borrowed(source));
-    }
-    rewritten.push_str(source.get(copied_until..)?);
-    Some(Cow::Owned(rewritten))
+    let out = if copied_until == 0 {
+        Cow::Borrowed(source)
+    } else {
+        rewritten.push_str(source.get(copied_until..)?);
+        Cow::Owned(rewritten)
+    };
+    Some(PreprocessedJinja::Source(out))
 }
 
 fn toggle_index(name: &str) -> Option<usize> {
@@ -111,7 +124,10 @@ pub(super) struct DefaultFilters {
 
 impl DefaultFilters {
     pub(super) fn parse(source: &str) -> Option<Self> {
-        let source = preprocess_hf_jinja(source)?;
+        let source = match preprocess_hf_jinja(source, true)? {
+            PreprocessedJinja::DoTag => return Some(Self::default()),
+            PreprocessedJinja::Source(source) => source,
+        };
         let tree = parse(
             &source,
             "chat_template",
