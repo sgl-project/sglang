@@ -7,6 +7,8 @@ from .paged_mqa_logits import (
     cutedsl_paged_mqa_logits,
     deepgemm_paged_mqa_logits_native,
     deepgemm_paged_mqa_logits_split,
+    gfx950_paged_mqa_logits,
+    gfx950_paged_mqa_logits_serves,
 )
 
 
@@ -24,4 +26,6 @@ __all__ = [
     "cutedsl_paged_mqa_logits",
     "deepgemm_paged_mqa_logits_native",
     "deepgemm_paged_mqa_logits_split",
+    "gfx950_paged_mqa_logits",
+    "gfx950_paged_mqa_logits_serves",
 ]
