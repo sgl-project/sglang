@@ -156,24 +156,78 @@ The InferenceX synthetic-acceptance wrapper sets the forced acceptance length. M
   (11-13 % of requests wait for the other conversation; TTFT p90 of the requests that do not wait is 0.27 s in every
   run), as the repeat shows.
 - The three points added after the reruns above:
-  - CC 74 `c74`: measured on the rv2 image itself (alias ergo-vr-rv2-f692da6273-reg = registry digest
-    sha256:75eefb17..., Hecate 1661324) with no code mounts and no `PYTHONPATH`; base + override equals its lock, so that
-    run is its reproduction (no rerun).
-  - CC 96 `c96_m96`: rerun on the rv2 image pending (Rhea job 363651).
-  - CC 168 `c168_t1`: rerun on the rv2 image pending (Rhea job 363652).
+  - CC 74 `c74`: measured on the rv2 image itself (registry digest sha256:75eefb17...) with no code mounts and no
+    `PYTHONPATH`; base + override equals its lock, so that run is its reproduction (no rerun).
+  - CC 96 `c96_m96` and CC 168 `c168_t1`: measured on vy 182cf847d8 with DeepGEMM 83e3554 mounted at `/dg`
+    (`c168_t1` also with the host-KV NUMA hook on `PYTHONPATH` and `HOSTMEM_L1_INTERLEAVE` 0,1). They count as rv2
+    points on the code check below, which shows that every optimization they use is in rv2 under the same name and
+    default; that check is the gating evidence. Confirmation reruns on the rv2 image are queued; their results will be
+    added here.
 
-  Checks run for `c96_m96` and `c168_t1`, which were measured on vy 182cf847d8 (12-18):
-  - Base + override env/args equal each point's lock (checked for all 13 overrides).
-  - Every SGLang and DeepGEMM env key in both locks is read by this branch's python or DeepGEMM 0001-0005, except
-    `SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER` and `SGLANG_DSPARK_DRAFT_KV_WINDOW`, which neither vy 182cf847d8 nor this
-    branch reads (the `c160` and `c80` overrides carry them too).
-  - DeepGEMM: the measured runs mounted 83e3554 at `/dg`; its tree (cc0d7029e287) equals d66c3ad + this branch's
-    patches 0001-0004 applied with `git am`. The image adds 0005, whose bits these points leave off (MegaMoE small-M 19,
-    no `DG_MEGA_MOE_*` keys).
-  - Every knob rv2 adds to `environ.py` defaults to off (False / 0), except `SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M`
-    (16), whose default keeps the previous epilogue table. No rv2 commit reads the environment anywhere else. The
-    l1_interleave hook returns at once when `HOSTMEM_L1_INTERLEAVE` is unset (`c96_m96` leaves it unset).
-  - Siblings on the rv2 image: `c96` (the same vy Tier-1 set: GC-MoE 160, `COMMIT_PROJ_GREEN` 24 SMs,
-    `RELEASE_PREFILL_SWA`, 672-row gathers; only MRR / PDI / chunk / host pool differ) reran at tok/s/GPU -0.1 %
-    (x -0.8 %), and `c160` at +0.6 % (x +2.0 %), in the table above.
-  - The Tier-1 keys also run on the rv2 image in `c74` and in gate_kc_rv2's server (the CC 48 keys).
+  Code check for `c96_m96` and `c168_t1` (2026-12-18):
+  - (a) Knobs and server arguments.
+    - Base + override env/args equal each point's lock (checked for all 13 overrides).
+    - `server_args.py` is byte-identical in vy 182cf847d8 and this branch. Between vy and the rv2 base b8d2b216b9 the
+      Python differs only in comments, docstrings and license headers (41 files, compared as ASTs without docstrings),
+      plus 2 added notice files.
+    - `environ.py`: 1103 definitions in vy, 1119 here; 0 changed, 0 removed, 16 added. No added knob is set by these
+      two locks.
+    - Of the locks' env keys, 93 of 114 (`c96_m96`) and 94 of 117 (`c168_t1`) are `environ.py` definitions, each with
+      the same type and default in vy and rv2. The others are runtime / library variables (NCCL, HF, PyTorch, Triton,
+      cache and temp dirs), `HOSTMEM_L1_INTERLEAVE` (the hook, see (c)), `SGLANG_OPT_PF_ATTN_KV_SPLIT` (read in
+      `trtllm_ctx_kv_split.py`, whose diff is its license header and a comment), `SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK`
+      (deprecated alias of `SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK`, unchanged), and
+      `SGLANG_OPT_ERGO_ROUTER_EARLY_TRIGGER`, `SGLANG_DSPARK_DRAFT_KV_WINDOW` and `EP_DISABLE_GIN`, which neither vy
+      nor this branch reads.
+    - Tier-1 set, the same values in both locks:
+
+      | Knob | Lock | Default (vy = rv2) |
+      |---|---|---|
+      | `SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS` | 672 | 0 |
+      | `SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS` | 1 | False |
+      | `SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_ROWS` | 672 | 0 |
+      | `SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M` | 19 | 0 |
+      | `SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS` ("SM96") | 96 | 16 |
+      | `SGLANG_OPT_ERGO_AR_NORM_FUSION_MAX_TOKENS` ("AR128") | 128 | 16 |
+      | `SGLANG_OPT_ERGO_AR_NORM_CLUSTER_ATTN_FROM_ROWS` | 96:2 | "" |
+      | `SGLANG_OPT_DSPARK_COMMIT_PROJ_GREEN` / `SGLANG_DSPARK_COMMIT_PROJ_GREEN_SMS` | 1 / 24 | False / 24 |
+      | `SGLANG_OPT_RELEASE_PREFILL_SWA` | 1 | False |
+      | `SGLANG_OPT_TRTLLM_MHA_PRIMS_TS_DRAFT` | 0 | False |
+      | `SGLANG_OPT_ERGO_GCMOE` / `SGLANG_OPT_ERGO_GCMOE_FENCE_MODE` | 160 / 2 | 0 / 1 |
+
+      "SM96" and "AR128" are read here as the MegaMoE small-M row limit and the AR + norm fusion token limit. The
+      rv2-only `SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS` (default off) is set by neither lock.
+  - (b) DeepGEMM: 83e3554's tree (cc0d7029e287) equals d66c3ad + this branch's patches 0001-0004 applied with
+    `git am`, submodule pins included (cutlass 2c85f497, deep_jit 3732a3b9). The image adds 0005, whose features are
+    MegaMoE small-M bits 6, 9, 12 and 13 plus `DG_MEGA_MOE_EVICT_FIRST_MAX_TOKENS` and `DG_MEGA_MOE_SMALL_M_BLOCK_M`.
+    These locks give small-M flags 19 | GC-MoE 160 = bits 0, 1, 4, 5, 7 and no `DG_MEGA_MOE_*` key, so 0005 stays off.
+  - (c) Non-Python image parts. The vy and rv2 images start from the same base image
+    (`lmsysorg/sglang:nightly-dev-20261213-f157ba0e`, manifest sha256:6917270d...), install the same five stock
+    FlashInfer 0.7.7 wheels (sha256-checked), and keep the base image's compiled SGLang extensions. rv2 adds only:
+    `libdw-dev` (for the DeepGEMM build); DeepGEMM built into `/dg` (the same 0001-0004 tree the measured runs mounted
+    there, plus 0005, off as in (b)); and the host-KV NUMA hook at `/opt/ergo/l1_interleave`, first on `PYTHONPATH`.
+    The hook's code is identical to the copy `c168_t1` ran with (only the license header and docstring differ), and it
+    returns at once when `HOSTMEM_L1_INTERLEAVE` is unset (`c96_m96`).
+  - (d) rv2-only commits b610ebff6b..36ab541e2f (19 commits, one of them a revert of the commit before it; 20 Python /
+    CUDA files, +829 / -38): diffed hunk by hunk, not inferred from reruns. Each change sits behind one of the 16 added
+    knobs, all off by default (`SGLANG_OPT_ERGO_QKV_GEMM_EPILOGUE_MAX_M` 16 keeps the previous epilogue table), and
+    neither lock sets any of them. With the knobs off:
+    - Logits and vocab gather (used by these points through `GATHER_COLS` 672 and `GRAPH_ALIAS`): the lm_head result
+      is still gathered after the GEMM (`gathered` is set only with `SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE` >= 2);
+      the no-copy graph output needs its own knob; `cols_result()` is the previous inline code moved into a method;
+      `cols_into_only` and `cols_first` default to False; the CUDA column gather's existing entry point calls the new
+      one with shard width 0 and offset 0, which gives the previous indices.
+    - Draft vocab gather (`ROWS` 672): `gather_into` as before; the step-logits buffer is `torch.empty` of the same
+      shape and dtype.
+    - MegaMoE routing side stream (on in these points): priority 0 is the PyTorch default; with
+      `SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP` off the top-k call is unchanged and `late_wait` is False; the new
+      route_warp and pre-dispatch template flags default to false and are left out of the JIT module names.
+    - DSpark commit projection (`COMMIT_PROJ_GREEN` on): the new split path needs a TP-split context fc
+      (`SGLANG_OPT_DSPARK_TP_CONTEXT_FC` or `SGLANG_OPT_DFLASH_TP_AUX_FC`, neither set); without one the conditions
+      are the previous ones.
+    - DFLASH two-shot (`0 < 0` is False, as before), draft graphs at local batch sizes, grammar mask side copy,
+      bitmask block, Markov w1 gather and fused draft params: each returns to the previous code when its knob is off.
+    - The router + route fused commit and its revert leave the tree unchanged.
+    The same paths also ran on the rv2 image: `c96` (the same Tier-1 set; only MRR / PDI / chunk / host pool differ)
+    reran at tok/s/GPU -0.1 % (x -0.8 %) and `c160` at +0.6 % (x +2.0 %), in the table above; `c74` and the rv2-image
+    gate server (the CC 48 keys) run the Tier-1 keys.
