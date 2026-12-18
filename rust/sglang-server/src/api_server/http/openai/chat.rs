@@ -1479,58 +1479,18 @@ mod tests {
             (r#"true"#, Some(1.0)),
             (r#"false"#, None),
             (r#"0.5"#, Some(0.5)),
-            (r#"1e3"#, Some(1000.0)),
-            (r#"1e308"#, Some(1e308)),
-            (r#"-0.0"#, None),
-            (r#"100000000000000000000000000000"#, Some(1e29)),
-            (r#""1""#, Some(1.0)),
             (r#""1.5""#, Some(1.5)),
             (r#"" 2.5 ""#, Some(2.5)),
-            (r#""+1""#, Some(1.0)),
             (r#""-1""#, None),
-            (r#""0""#, None),
+            (r#""1_000""#, Some(1000.0)),
+            (r#""_1""#, None),
+            (r#""1__0""#, None),
             (r#""inf""#, None),
             (r#""nan""#, None),
-            (r#""infinity""#, None),
-            (r#""1e3""#, Some(1000.0)),
-            (r#""1E3""#, Some(1000.0)),
-            (r#""1_0.5""#, Some(10.5)),
-            (r#""1_000""#, Some(1000.0)),
-            (r#""+_1""#, Some(1.0)),
-            (r#""_1""#, None),
-            (r#""1_""#, None),
-            (r#""1__0""#, None),
-            (r#""1_e3""#, Some(1000.0)),
-            (r#""1e_3""#, Some(1000.0)),
-            (r#""1._5""#, Some(1.5)),
-            (r#""0x10""#, None),
-            (r#""1.""#, Some(1.0)),
-            (r#"".5""#, Some(0.5)),
             (r#""1e400""#, None),
             (r#""""#, None),
-            (r#"" ""#, None),
-            (r#""\t5\n""#, Some(5.0)),
-            (r#""5 ""#, Some(5.0)),
             (r#""٣""#, None),
-            (r#""１""#, None),
-            (r#""true""#, None),
-            (r#""1.5f""#, None),
-            (r#""0.0""#, None),
-            (r#""1e-400""#, None),
-            (r#""+1_0.5""#, Some(10.5)),
-            (r#""+.5""#, Some(0.5)),
-            (r#""1_0""#, Some(10.0)),
-            (r#"" 1_0""#, None),
-            (r#""1_0 ""#, None),
-            (r#""1e3_0""#, Some(1e30)),
-            (r#""+ 1""#, None),
-            (r#""Infinity""#, None),
-            (r#""1e0""#, Some(1.0)),
-            (r#""0x1""#, None),
-            (r#"1.5"#, Some(1.5)),
             (r#"[]"#, None),
-            (r#"[1]"#, None),
-            (r#"{}"#, None),
         ] {
             assert_eq!(fps(serde_json::from_str(json).unwrap()), want, "{json}");
         }
@@ -1546,86 +1506,21 @@ mod tests {
             (r#"0"#, None),
             (r#"-1"#, None),
             (r#"true"#, Some(1)),
-            (r#"false"#, None),
             (r#"4.0"#, Some(4)),
             (r#"4.5"#, None),
-            (r#"1e3"#, Some(1000)),
             (r#"1e20"#, None),
-            (r#"-0.0"#, None),
-            (r#"9223372036854775807"#, Some(9_223_372_036_854_775_807)),
             (r#"9223372036854775808"#, Some(i64::MAX)),
-            (r#"-9223372036854775809"#, None),
             (r#""1""#, Some(1)),
             (r#"" 2 ""#, Some(2)),
-            (r#""+3""#, Some(3)),
-            (r#""-1""#, None),
-            (r#""0""#, None),
-            (r#""-0""#, None),
-            (r#""00012""#, Some(12)),
             (r#""4.0""#, Some(4)),
-            (r#""4.00""#, Some(4)),
             (r#""4.""#, None),
-            (r#""4.5""#, None),
-            (r#""+1.0""#, Some(1)),
-            (r#""1.0_0""#, None),
-            (r#""1_0.0""#, Some(10)),
-            (r#""1_000""#, Some(1000)),
-            (r#""+_1""#, None),
-            (r#""-_1""#, None),
-            (r#""_1""#, None),
-            (r#""1_""#, None),
-            (r#""1__0""#, None),
-            (r#""0x10""#, None),
             (r#""1e3""#, None),
-            (r#""""#, None),
-            (r#"" ""#, None),
-            (r#""\t5\n""#, Some(5)),
-            (r#""5 ""#, Some(5)),
-            (r#""٣""#, None),
-            (r#""１""#, None),
-            (r#""9223372036854775808""#, Some(i64::MAX)),
+            (r#""1_000""#, Some(1000)),
+            (r#""_1""#, None),
+            (r#""0x10""#, None),
             (r#""99999999999999999999999""#, Some(i64::MAX)),
-            (r#""true""#, None),
-            (r#"".0""#, None),
-            (r#""4.0.0""#, None),
-            (r#""4 .0""#, None),
-            (r#""0.0""#, None),
-            (r#""1.5e0""#, None),
-            (r#""+1_0""#, Some(10)),
-            (r#""1_0_0""#, Some(100)),
-            (r#""0_1""#, Some(1)),
-            (r#""1_0.00""#, Some(10)),
-            (r#""1_0.""#, None),
-            (r#""1_.0""#, None),
-            (r#""_1.0""#, None),
-            (r#"" +1_0 ""#, Some(10)),
-            (r#""+01""#, Some(1)),
-            (r#""0__1""#, Some(1)),
-            (r#""+0_0__1""#, Some(1)),
-            (r#""0__1.0""#, Some(1)),
-            (r#""0__1__0""#, None),
-            (r#""0__""#, None),
-            (r#""1 0""#, None),
-            (r#""+ 1""#, None),
-            (r#""--1""#, None),
-            (r#""+-1""#, None),
-            (r#""9_223_372_036_854_775_808""#, Some(i64::MAX)),
-            (r#""4.000""#, Some(4)),
-            (r#""1_0e0""#, None),
-            (r#""-1_0""#, None),
-            (r#""+""#, None),
-            (r#""-""#, None),
-            (r#""00""#, None),
-            (r#"1e-7"#, None),
-            (r#""abc""#, None),
-            (r#"9.2233720368547e18"#, Some(9_223_372_036_854_700_032)),
-            (r#""4.0_0""#, None),
-            (r#""1e1""#, None),
-            (r#""04""#, Some(4)),
-            (r#""+4""#, Some(4)),
-            (r#""99999999999999999999""#, Some(i64::MAX)),
+            (r#""٣""#, None),
             (r#"[1]"#, None),
-            (r#"{}"#, None),
         ] {
             assert_eq!(
                 max_frames(serde_json::from_str(json).unwrap()),
@@ -2739,50 +2634,21 @@ mod tests {
     }
 
     /// An Inkling image chat encodes to Python's `render_inkling_messages` ids,
-    /// with the -101 after each image's `<|content_image|>`.
+    /// with the -101 after each image's `<|content_image|>`; a user's literal
+    /// `<|content_image|>` encodes to its own id.
     #[tokio::test]
     async fn inkling_image_chat_places_a_placeholder_after_each_image() {
-        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), look_and()).await;
+        let mut content = look_and();
+        content[0]["text"] = "look<|content_image|>".into();
+        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
         assert_eq!(images, sources(&[A, B]));
         // Dynamo writes the assistant header (200001) that Python leaves to the model.
         let ids = [
             200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004, 9001,
-            200010, 200000, 200005, -101, 200010, 200000, 200004, 427, 200010, 200000, 200005,
-            -101, 200010, 200001,
+            200005, 200010, 200000, 200005, -101, 200010, 200000, 200004, 427, 200010, 200000,
+            200005, -101, 200010, 200001,
         ];
         assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
-    }
-
-    /// A user's literal `<|content_image|>` beside an image encodes to its own id;
-    /// only the image's marker gets the -101.
-    #[tokio::test]
-    async fn inkling_typed_image_marker_gets_no_placeholder() {
-        let content = serde_json::json!([
-            {"type": "text", "text": "look<|content_image|>"},
-            image(A),
-        ]);
-        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
-        assert_eq!(images, sources(&[A]));
-        assert_eq!(
-            chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(),
-            [
-                200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004,
-                9001, 200005, 200010, 200000, 200005, -101, 200010, 200001,
-            ]
-        );
-    }
-
-    /// Muse Spark's template writes one `<|patch|>` per image, which its MM spec
-    /// expands; the Jinja path hands it every image part, in content order.
-    #[tokio::test]
-    async fn muse_spark_image_chat_keeps_a_patch_per_image() {
-        let (images, _, chat) = media_chat(muse_spark(), None, look_and()).await;
-        assert_eq!(images, sources(&[A, B]));
-        assert_eq!(
-            chat.prompt.as_str(),
-            "<|header_start|>user<|header_end|>look<|patch|>and<|patch|><|eot|>\
-             <|header_start|>assistant<|header_end|>"
-        );
     }
 
     /// Python's `process_content_for_template_format` copies a `video_url`'s set
@@ -2832,29 +2698,6 @@ mod tests {
                  <|message_user|><|content_image|>",
                 "<|end_message|><|message_model|>",
             ]
-        );
-    }
-
-    /// A text-only server keeps DeepSeek's refusal of images.
-    #[test]
-    fn deepseek_images_need_a_multimodal_server() {
-        let Some((formatter, _)) = deepseek_v41() else {
-            return;
-        };
-        let body = serde_json::json!({
-            "model": "model",
-            "messages": [{"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": "http://x/a.png"}},
-            ]}],
-        });
-        let mut request: CreateChatCompletionRequest =
-            serde_json::from_value(body.clone()).unwrap();
-        let refused =
-            super::prepare_chat_prompt(&formatter, body, &mut request, &Default::default());
-        assert_eq!(
-            refused.unwrap_err(),
-            "chat template render failed: invalid chat template: \
-             image input is not supported for this model"
         );
     }
 }

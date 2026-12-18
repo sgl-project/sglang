@@ -423,25 +423,6 @@ def _resolve_inkling_fields(
     )
 
 
-def _resolve_inkling2_fields(
-    *, processor: Any, hf_config: Any
-) -> Optional[Dict[str, Any]]:
-    from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
-
-    # Inkling2MultimodalProcessor refuses to build without it; dynamo-multimodal
-    # would build a default tower.
-    if hf_config.vision_config is None:
-        logger.warning("rust server: inkling2 has no vision_config")
-        return None
-    return dict(image_token_id=IMAGE_TOKEN_ID)
-
-
-def _refuse_kimi_k3(*, processor: Any, hf_config: Any) -> None:
-    # KimiK3ImageProcessor also serves video; the Rust Kimi-K3 spec takes none.
-    logger.info("rust server: kimi_k3 video runs only on SGLang's Python processor")
-    return None
-
-
 def _resolve_muse_spark_fields(*, processor: Any, hf_config: Any) -> Dict[str, Any]:
     """The ids ``MuseSpark1xOmniMultimodalProcessor`` reads from its tokenizer
     and hands the scheduler."""
@@ -554,15 +535,6 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
         config_keys=frozenset(("image_token_id", "vision_config")),
     ),
     RustMmFamily(
-        name="inkling2",
-        mm_processor="sglang.srt.multimodal.processors.inkling2:Inkling2MultimodalProcessor",
-        model_types=frozenset(("inkling2", "inkling2_loop")),
-        # The Python processor patchifies with its own fixed image processor.
-        own_resize=True,
-        model_dir_resolver=_resolve_inkling2_fields,
-        config_keys=frozenset(("vision_config",)),
-    ),
-    RustMmFamily(
         name="muse_spark",
         mm_processor="sglang.srt.multimodal.processors.muse_spark_omni:MuseSpark1xOmniMultimodalProcessor",
         model_types=frozenset(("muse_spark",)),
@@ -581,29 +553,6 @@ RUST_MM_FAMILIES: Tuple[RustMmFamily, ...] = (
             image_token_id=hf_config.media_placeholder_token_id
         ),
         config_keys=frozenset(("media_placeholder_token_id",)),
-    ),
-    RustMmFamily(
-        name="kimi_k3",
-        mm_processor="sglang.srt.multimodal.processors.kimi_k3:KimiK3ImageProcessor",
-        model_types=frozenset(("kimi_k3", "kimi_k31")),
-        # Its CPU path runs the checkpoint's processor, which resizes with PIL bicubic.
-        image_processors={"KimiK3VisionProcessor": "pil"},
-        model_dir_resolver=_refuse_kimi_k3,
-        config_keys=frozenset(("media_placeholder_token_id",)),
-    ),
-    RustMmFamily(
-        name="gemma4",
-        mm_processor="sglang.srt.multimodal.processors.gemma4:Gemma4SGLangProcessor",
-        model_types=frozenset(("gemma4",)),
-        image_processors={
-            "Gemma4ImageProcessor": "aten_u8",
-            "Gemma4ImageProcessorPil": "pil",
-        },
-        model_dir_resolver=lambda *, processor, hf_config: dict(
-            image_token_id=hf_config.image_token_id,
-            video_token_id=hf_config.video_token_id,
-        ),
-        config_keys=frozenset(("image_token_id",)),
     ),
     RustMmFamily(
         name="llama4",

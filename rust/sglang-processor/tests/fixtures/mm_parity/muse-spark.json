@@ -1,9 +1,0 @@
-{
-  "model": "amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4",
-  "revision": "17159bf7d2e7d6c79961efe1530ff40aea608ae2",
-  "pillow": "12.3.0",
-  "model_dir": "muse-spark",
-  "cases": [
-    {"name": "rgb_333x251.jpg", "images": ["rgb_333x251.jpg"], "spec": {"family": "muse_spark", "resample": "pil", "image_token_id": 200092, "video_token_id": 200091, "vision_start_token_id": 200080, "vision_end_token_id": 200081, "audio_token_id": 200038, "audio_start_id": 201463, "audio_end_id": 201464}, "input_ids": [200022, 1556, 200023, 200092, 51212, 544, 26, 200008, 200022, 140680, 200023], "expected": {"input_ids_sha256": "b1f144e2f7f5fe9447b7b510e87315bfde1f27efe2220aa539573ac7808b6712", "num_input_ids": 120, "offsets": [[[4, 111]]], "feature_dtypes": ["float32"], "feature_shapes": [[3, 252, 336]], "feature_sha256": ["9c990885e89ed3dbf994d74ee195cc815e503d0882080acb97c052fe9be9a4f1"], "model_kwargs": [{}]}}
-  ]
-}

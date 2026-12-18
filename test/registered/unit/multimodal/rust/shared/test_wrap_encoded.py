@@ -353,153 +353,79 @@ class TestWrapEncodedNemotron(CustomTestCase):
         self.assertEqual(video.model_specific_data, {"frames_per_video": [2]})
 
 
-class TestWrapEncodedDeepseekV41(CustomTestCase):
-    """An item reaches the scheduler as ``DeepseekV41ImageProcessor``'s does: the
-    ViT grid as ``n_vit_h`` / ``n_vit_w``, which the model reads, and only the
-    image token."""
-
-    SPEC = RustMmDeepseekV41Spec(
-        feature_shm=False,
-        image_token_id=7,
-        vision_patch_size=1,
-        vision_downsample_ratio=1,
-        vision_min_pixels=0,
-        vision_max_n_token=1024,
-        vision_max_wh_ratio=None,
-    )
-
-    def test_items_carry_the_vit_grid(self):
-        counts = {"n_vit_h": 1, "n_vit_w": 2}
-        buffers = {
-            "input_ids": np.array([3, 7, 7, 7, 7, 9], dtype=np.int64),
-            "mm.feature.0": np.zeros((2, 3, 1, 1), dtype=np.uint16),
-            "mm.meta": TestWrapEncodedNemotron.meta(
-                [TestWrapEncodedNemotron.item("image", [[1, 4]], counts)]
-            ),
-        }
-        output = RustMmProcessor.wrap_encoded(self.SPEC, buffers)
-        (image,) = output.mm_items
-        self.assertEqual(image.model_specific_data, {"n_vit_h": 1, "n_vit_w": 2})
-        self.assertEqual(
-            (
-                output.im_token_id,
-                output.im_start_id,
-                output.im_end_id,
-                output.video_token_id,
-            ),
-            (7, None, None, None),
-        )
-
-
-class TestWrapEncodedModelDirFamilies(CustomTestCase):
-    def test_items_reach_the_scheduler_as_the_python_processor_builds_them(self):
-        """These families share one drain path: each item keeps its dtype, shape,
-        spans and auxiliary tensors, with the spec's token ids and no mrope."""
+class TestWrapEncodedModelKwargs(CustomTestCase):
+    def test_items_carry_scalar_and_named_kwargs_with_the_spec_ids(self):
+        """DeepSeek-V4.1's ViT grid reaches the model as the ints ``n_vit_h`` and
+        ``n_vit_w``, and a named aux tensor keeps its values; each output carries
+        only its spec's token ids, with no M-RoPE."""
         import torch
 
-        def dir_spec(family, **token_ids):
-            return RustMmModelDirSpec(
-                family=family,
-                feature_shm=False,
-                model_path="m",
-                revision=None,
-                resample="pil",
-                **token_ids,
-            )
-
         item = TestWrapEncodedNemotron.item
-        positions = np.array([[[0, 0], [1, 0], [-1, -1]]], dtype=np.int64)
-        tile = np.zeros((1, 3, 336, 336), dtype=np.uint16)
+        grid = np.array([[1, 6, 8]], dtype=np.int64)
         cases = (
-            # MuseSpark1xOmniMultimodalProcessor: a float32 [3, H, W] image.
             (
-                dir_spec(
-                    "muse_spark",
-                    image_token_id=200092,
-                    video_token_id=200091,
-                    vision_start_token_id=200080,
-                    vision_end_token_id=200081,
-                    audio_token_id=200038,
-                    audio_start_id=201463,
-                    audio_end_id=201464,
+                RustMmDeepseekV41Spec(
+                    feature_shm=False,
+                    image_token_id=7,
+                    vision_patch_size=1,
+                    vision_downsample_ratio=1,
+                    vision_min_pixels=0,
+                    vision_max_n_token=1024,
+                    vision_max_wh_ratio=None,
                 ),
-                [item("image", [[2, 3]], {})],
-                {"mm.feature.0": np.arange(12, dtype=np.float32).reshape(3, 2, 2)},
-                [(torch.float32, (3, 2, 2), [(2, 3)], {})],
-                (200092, 200080, 200081, 200091, 200038, 201463, 201464),
+                [item("image", [[1, 4]], {"n_vit_h": 1, "n_vit_w": 2})],
+                {"mm.feature.0": np.zeros((2, 3, 1, 1), dtype=np.uint16)},
+                {"n_vit_h": 1, "n_vit_w": 2},
+                (7, None, None, None),
             ),
-            # Gemma4SGLangProcessor: gemma4_mm reads the int64 [1, N, 2] positions.
             (
-                dir_spec("gemma4", image_token_id=258880, video_token_id=258884),
+                RustMmModelDirSpec(
+                    family="kimi_k25",
+                    feature_shm=False,
+                    model_path="m",
+                    revision=None,
+                    resample="pil",
+                    image_token_id=163605,
+                ),
                 [
                     {
-                        **item("image", [[5, 6]], {}),
-                        "auxiliary_tensor_names": ["image_position_ids"],
+                        **item("image", [[1, 12]], {}),
+                        "auxiliary_tensor_names": ["image_grid_thw"],
                     }
                 ],
                 {
-                    "mm.feature.0": np.zeros((1, 3, 768), dtype=np.float32),
-                    "mm.aux.0.0": positions,
+                    "mm.feature.0": np.zeros((48, 588), dtype=np.float32),
+                    "mm.aux.0.0": grid,
                 },
-                [
-                    (
-                        torch.float32,
-                        (1, 3, 768),
-                        [(5, 6)],
-                        {"image_position_ids": (torch.int64, positions.tolist())},
-                    )
-                ],
-                (258880, None, None, 258884, None, None, None),
-            ),
-            # Mllama4ImageProcessor: one bfloat16 item per tile run.
-            (
-                dir_spec(
-                    "llama4",
-                    image_token_id=200092,
-                    vision_start_token_id=200080,
-                    vision_end_token_id=200081,
-                ),
-                [item("image", [[1, 144]], {}), item("image", [[146, 289]], {})],
-                {"mm.feature.0": tile, "mm.feature.1": tile},
-                [
-                    (torch.bfloat16, (1, 3, 336, 336), [(1, 144)], {}),
-                    (torch.bfloat16, (1, 3, 336, 336), [(146, 289)], {}),
-                ],
-                (200092, 200080, 200081, None, None, None, None),
+                {"image_grid_thw": (torch.int64, grid.tolist())},
+                (163605, None, None, None),
             ),
         )
-        for spec, items, buffers, expected_items, expected_ids in cases:
-            with self.subTest(family=spec.family):
+        for spec, items, buffers, kwargs, token_ids in cases:
+            with self.subTest(spec=type(spec).__name__):
                 buffers["mm.meta"] = TestWrapEncodedNemotron.meta(items)
                 output = RustMmProcessor.wrap_encoded(spec, buffers)
+                (image,) = output.mm_items
                 self.assertEqual(
-                    [
-                        (
-                            wrapped.feature.dtype,
-                            tuple(wrapped.feature.shape),
-                            wrapped.offsets,
-                            {
-                                name: (tensor.dtype, tensor.tolist())
-                                for name, tensor in wrapped.model_specific_data.items()
-                            },
+                    {
+                        name: (
+                            (value.dtype, value.tolist())
+                            if isinstance(value, torch.Tensor)
+                            else value
                         )
-                        for wrapped in output.mm_items
-                    ],
-                    expected_items,
+                        for name, value in image.model_specific_data.items()
+                    },
+                    kwargs,
                 )
                 self.assertIsNone(output.mrope_positions)
-                self.assertIsNone(output.mrope_position_delta)
                 self.assertEqual(
                     (
                         output.im_token_id,
                         output.im_start_id,
                         output.im_end_id,
                         output.video_token_id,
-                        output.audio_token_id,
-                        output.audio_start_id,
-                        output.audio_end_id,
                     ),
-                    expected_ids,
+                    token_ids,
                 )
 
 

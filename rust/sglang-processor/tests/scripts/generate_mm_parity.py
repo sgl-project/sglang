@@ -24,7 +24,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import PIL
-import torch
 from huggingface_hub import HfApi, snapshot_download
 from PIL import Image
 from transformers import AutoConfig
@@ -179,12 +178,11 @@ CORPUS = {
 KNOWN_GAPS = {}
 
 
-def corpus_bytes(name, extra=None):
-    """The bytes of corpus image `name`, written first from `CORPUS` or `extra`."""
+def corpus_bytes(name):
     path = IMAGES / name
     if not path.exists():
         IMAGES.mkdir(parents=True, exist_ok=True)
-        path.write_bytes({**CORPUS, **(extra or {})}[name]())
+        path.write_bytes(CORPUS[name]())
     return path.read_bytes()
 
 
@@ -196,124 +194,6 @@ RESIZE_SHAPES = [
     "rgba_80x60.png",
     "large_800x600.jpg",
 ]
-
-
-def mm_server_args(**fields):
-    """The server args SGLang's multimodal processors read, on one CPU worker."""
-    defaults = dict(
-        model_impl="sglang",
-        mm_feature_transport="cpu",
-        mm_enable_dp_encoder=False,
-        image_processor_backend="auto",
-        skip_tokenizer_init=False,
-        mm_preprocess_cache_size_mb=0,
-        trust_mm_content_hashes=False,
-        tp_size=1,
-        dist_init_addr=None,
-        mm_process_config={},
-        mm_io_worker_num=1,
-        mm_processor_worker_num=1,
-        tokenizer_worker_num=1,
-        base_gpu_id=0,
-        rl_on_policy_target=None,
-        allowed_media_domains=[],
-        media_url_max_file_size_mb=64,
-    )
-    return SimpleNamespace(**{**defaults, **fields})
-
-
-def publish_server_args(model_dir, **fields):
-    publish(
-        ServerArgs(
-            model_path=str(model_dir),
-            model_impl="sglang",
-            mm_feature_transport="cpu",
-            **fields,
-        ),
-        role="tokenizer",
-    )
-
-
-def gate_spec(*, hf_config, processor, server_args=None, model_path=None):
-    """The spec SGLang's Rust MM gate resolves for a loaded processor."""
-    import_processors("sglang.srt.multimodal.processors")
-    # Skip __init__: it would load the processor again.
-    host = RustMmProcessor.__new__(RustMmProcessor)
-    host.model_config = SimpleNamespace(hf_config=hf_config, model_path=model_path)
-    host._processor = processor
-    host.server_args = server_args
-    return host.resolve_spec()
-
-
-def spec_json(spec):
-    """The spec the Rust server gets, less the host's own fields."""
-    host_fields = ("feature_shm", "model_path", "revision")
-    return {
-        key: value
-        for key, value in json.loads(spec.rust_json()).items()
-        if key not in host_fields
-    }
-
-
-def close(processor):
-    processor.io_executor.shutdown()
-    processor.cpu_executor.shutdown()
-    reset_context()
-
-
-def process(processor, input_text, images):
-    return asyncio.run(
-        processor.process_mm_data_async(
-            image_data=images,
-            input_text=input_text,
-            request_obj=SimpleNamespace(video_data=None, audio_data=None, rid="parity"),
-        )
-    )
-
-
-def dtype_name(tensor):
-    return str(tensor.dtype).removeprefix("torch.")
-
-
-def feature_sha256(feature):
-    """sha256 of a float32 or bfloat16 feature's bytes, as `rope1d_summary` hashes them."""
-    assert feature.dtype in (torch.float32, torch.bfloat16), feature.dtype
-    if feature.dtype == torch.bfloat16:
-        feature = feature.view(torch.int16)
-    return sha256(feature.numpy())
-
-
-def kwarg_record(value):
-    """A model kwarg as `rope1d_summary` records it: an int or one row by value."""
-    if isinstance(value, int):
-        return value
-    if value.ndim == 2 and value.shape[0] == 1:
-        return value.tolist()
-    return {
-        "dtype": dtype_name(value),
-        "shape": list(value.shape),
-        "sha256": sha256(value.numpy()),
-    }
-
-
-def rope1d_record(output, *, dtypes=False):
-    """The fields `rope1d_summary` in tests/mm_parity.rs compares, for 1-D positions."""
-    assert output.mrope_positions is None
-    features = [item.feature.detach().cpu().contiguous() for item in output.mm_items]
-    summary = {
-        "input_ids_sha256": sha256(np.asarray(output.input_ids, dtype="<i4")),
-        "num_input_ids": len(output.input_ids),
-        "offsets": [[list(span) for span in item.offsets] for item in output.mm_items],
-    }
-    if dtypes:
-        summary["feature_dtypes"] = [dtype_name(feature) for feature in features]
-    summary["feature_shapes"] = [list(feature.shape) for feature in features]
-    summary["feature_sha256"] = [feature_sha256(feature) for feature in features]
-    summary["model_kwargs"] = [
-        {name: kwarg_record(value) for name, value in item.model_specific_data.items()}
-        for item in output.mm_items
-    ]
-    return summary
 
 
 def cases(formats):
@@ -343,14 +223,35 @@ class PythonPath:
         mm_process_config = {"image": image_overrides} if image_overrides else {}
         if video_config:
             mm_process_config["video"] = video_config
-        server_args = mm_server_args(
-            image_processor_backend=backend, mm_process_config=mm_process_config
-        )
-        publish_server_args(
-            model_dir,
-            device="cpu",
-            mm_process_config=mm_process_config,
+        server_args = SimpleNamespace(
+            model_impl="sglang",
+            mm_feature_transport="cpu",
+            mm_enable_dp_encoder=False,
             image_processor_backend=backend,
+            skip_tokenizer_init=False,
+            mm_preprocess_cache_size_mb=0,
+            trust_mm_content_hashes=False,
+            tp_size=1,
+            dist_init_addr=None,
+            mm_process_config=mm_process_config,
+            mm_io_worker_num=1,
+            mm_processor_worker_num=1,
+            tokenizer_worker_num=1,
+            base_gpu_id=0,
+            rl_on_policy_target=None,
+            allowed_media_domains=[],
+            media_url_max_file_size_mb=64,
+        )
+        publish(
+            ServerArgs(
+                model_path=str(model_dir),
+                model_impl="sglang",
+                device="cpu",
+                mm_feature_transport="cpu",
+                mm_process_config=mm_process_config,
+                image_processor_backend=backend,
+            ),
+            role="tokenizer",
         )
         self.hf_config = AutoConfig.from_pretrained(model_dir)
         processor = get_processor(str(model_dir), image_processor_backend=backend)
@@ -366,14 +267,22 @@ class PythonPath:
 
     def rust_spec(self, server_args, processor):
         """The Dynamo `ProcessorSpec` the Rust server gets, from SGLang's own gate."""
-        spec = gate_spec(
-            hf_config=self.hf_config, processor=processor, server_args=server_args
-        )
+        import_processors("sglang.srt.multimodal.processors")
+        # Skip __init__: it would load the processor again.
+        host = RustMmProcessor.__new__(RustMmProcessor)
+        host.model_config = SimpleNamespace(hf_config=self.hf_config)
+        host._processor = processor
+        host.server_args = server_args
+        spec = host.resolve_spec()
         assert spec is not None, "SGLang's Rust MM gate rejects this checkpoint"
-        return spec_json(spec)
+        spec = json.loads(spec.rust_json())
+        del spec["feature_shm"]
+        return spec
 
     def close(self):
-        close(self.processor)
+        self.processor.io_executor.shutdown()
+        self.processor.cpu_executor.shutdown()
+        reset_context()
 
     def prompt(self, num_images):
         config = self.hf_config
@@ -388,7 +297,15 @@ class PythonPath:
         return block * num_images + text
 
     def run(self, input_ids, images):
-        output = process(processor=self.processor, input_text=input_ids, images=images)
+        output = asyncio.run(
+            self.processor.process_mm_data_async(
+                image_data=images,
+                input_text=input_ids,
+                request_obj=SimpleNamespace(
+                    video_data=None, audio_data=None, rid="parity"
+                ),
+            )
+        )
         features = [item.feature.detach().cpu().numpy() for item in output.mm_items]
         return {
             "input_ids_sha256": sha256(np.asarray(output.input_ids, dtype="<i4")),
@@ -426,52 +343,6 @@ def record(path, input_ids, images):
         return {"error": f"{type(error).__name__}: {error}"}
 
 
-def record_cases(
-    *, model, revision, cases, make_path, extra=None, model_dir=None, known_gaps=None
-):
-    """Record each case of `cases`, (name, images, placeholders, config), on the path
-    `make_path(config)` builds, and write the fixture; each case records its config,
-    and `known_gaps` maps a case name to the divergence it records."""
-    fixture = {
-        "model": model,
-        "revision": revision,
-        # Pillow's resize output changes across releases.
-        "pillow": PIL.__version__,
-        "cases": [],
-    }
-    if model_dir:
-        # The checkpoint files Rust resolves each case's spec from.
-        fixture["model_dir"] = model_dir
-    paths = {}
-    for name, image_names, placeholders, config in cases:
-        key = json.dumps(config)
-        if key not in paths:
-            paths[key] = make_path(config)
-        path = paths[key]
-        input_ids = path.prompt(placeholders)
-        images = [corpus_bytes(image, extra=extra) for image in image_names]
-        case = {
-            "name": name,
-            "images": image_names,
-            **config,
-            "spec": path.spec,
-            "input_ids": input_ids,
-            **record(path, input_ids, images),
-        }
-        gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
-        gaps += [known_gaps[name]] if name in (known_gaps or {}) else []
-        if gaps:
-            case["known_gap"] = "; ".join(gaps)
-        fixture["cases"].append(case)
-        print(name, "error" if "error" in case else "ok")
-    for path in paths.values():
-        close(path.processor)
-
-    out = FIXTURES / f"{model.split('/')[-1].lower()}.json"
-    out.write_text(dump(fixture))
-    print(f"wrote {out}")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
@@ -486,22 +357,42 @@ def main():
     model_dir = Path(
         snapshot_download(args.model, revision=revision, allow_patterns=PROCESSOR_FILES)
     )
-    record_cases(
-        model=args.model,
-        revision=revision,
-        cases=(
-            (
-                name,
-                images,
-                len(images),
-                {"image_processor_backend": backend, "image_overrides": overrides},
-            )
-            for name, images, backend, overrides in cases(args.formats)
-        ),
-        make_path=lambda config: PythonPath(
-            model_dir, config["image_processor_backend"], config["image_overrides"]
-        ),
-    )
+
+    fixture = {
+        "model": args.model,
+        "revision": revision,
+        # The PIL backend's bicubic output changes across Pillow releases.
+        "pillow": PIL.__version__,
+        "cases": [],
+    }
+    paths = {}
+    for name, image_names, backend, overrides in cases(args.formats):
+        key = (backend, repr(overrides))
+        if key not in paths:
+            paths[key] = PythonPath(model_dir, backend, overrides)
+        path = paths[key]
+        input_ids = path.prompt(len(image_names))
+        images = [corpus_bytes(image) for image in image_names]
+        case = {
+            "name": name,
+            "images": image_names,
+            "image_processor_backend": backend,
+            "image_overrides": overrides,
+            "spec": path.spec,
+            "input_ids": input_ids,
+            **record(path, input_ids, images),
+        }
+        gaps = [KNOWN_GAPS[image] for image in image_names if image in KNOWN_GAPS]
+        if gaps:
+            case["known_gap"] = "; ".join(gaps)
+        fixture["cases"].append(case)
+        print(name, "error" if "error" in case else "ok")
+    for path in paths.values():
+        path.close()
+
+    out = FIXTURES / f"{args.model.split('/')[-1].lower()}.json"
+    out.write_text(dump(fixture))
+    print(f"wrote {out}")
 
 
 if __name__ == "__main__":

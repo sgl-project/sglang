@@ -229,8 +229,8 @@ pub trait MmProcessor: Send + Sync {
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
     audio: Option<AudioInput>,
-    /// Encodes the text an expansion inserts, such as a video's timestamps or a
-    /// Kimi-K3 image's size; `None` without a tokenizer, as under `skip_tokenizer_init`.
+    /// Encodes the text an expansion inserts, such as a video's timestamps; `None`
+    /// without a tokenizer, as under `skip_tokenizer_init`.
     text: Option<ExpansionText>,
     /// A video spec and a tokenizer; without both, video is refused.
     takes_video: bool,
@@ -1462,69 +1462,6 @@ mod tests {
         let item = &output.result.items[0];
         assert_eq!(item.modality, MmModality::Audio);
         assert_eq!(item.offsets, [(2, 4)]);
-    }
-
-    /// An image-only spec whose expansion encodes text (Kimi-K3 prints each image's
-    /// size) gets the server's tokenizer, and still refuses video.
-    #[test]
-    fn image_only_spec_encodes_text_with_the_server_tokenizer() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/mm_parity/kimi-k3"
-        );
-        let (pipeline, video) = sglang_processor::spec_from_model_dir(
-            sglang_processor::MmDirFamily::KimiK3,
-            std::path::Path::new(dir),
-            Resampler::Pil,
-        )
-        .unwrap();
-        // One id per control token; every word is [UNK] (4).
-        let vocab = r#"{
-            "version": "1.0",
-            "added_tokens": [
-                {"id": 4, "content": "[UNK]", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-                {"id": 5, "content": "<|media_begin|>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-                {"id": 6, "content": "<|media_content|>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false},
-                {"id": 7, "content": "<|media_end|>", "special": true, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}
-            ],
-            "pre_tokenizer": {"type": "Whitespace"},
-            "model": {"type": "WordLevel", "vocab": {"[UNK]": 4, "<|media_begin|>": 5, "<|media_content|>": 6, "<|media_end|>": 7}, "unk_token": "[UNK]"}
-        }"#;
-        let path =
-            std::env::temp_dir().join(format!("sglang-k3-tokenizer-{}.json", std::process::id()));
-        std::fs::write(&path, vocab).unwrap();
-        let tokenizer =
-            sglang_processor::dynamo_tokenizers::Tokenizer::from_file(path.to_str().unwrap())
-                .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let tokenizer = sglang_processor::DynamoTokenizer::new(tokenizer.clone(), tokenizer);
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline,
-            video,
-            audio: None,
-        };
-        let kimi = MmContext::new(spec, Some(Arc::new(tokenizer))).unwrap();
-        let image = MmData {
-            image_data: vec![MmItem::Source("/tiny_10x10.png".into())],
-            prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../sglang-processor/tests/fixtures/mm_parity/images/tiny_10x10.png"
-            )))],
-            ..Default::default()
-        };
-        let output = kimi.processor.process(vec![9, 163605, 13], image).unwrap();
-        // `<|media_begin|>image 10x10<|media_content|>`, one feature token, `<|media_end|>`.
-        assert_eq!(output.input_ids, [9, 5, 4, 4, 6, 163605, 7, 13]);
-        let video = MmData {
-            video_data: vec![MmItem::Source("v".into())],
-            ..Default::default()
-        };
-        assert_eq!(
-            kimi.processor.check_media(&video),
-            Err("unsupported modality: this server takes no video input".into())
-        );
     }
 
     /// Two Qwen-shaped items with grid tensors, spans and M-RoPE.
