@@ -11,6 +11,7 @@
 #include <sgl_kernel/distributed/fusion.cuh>
 #include <sgl_kernel/distributed/push/kernel.cuh>
 #include <sgl_kernel/distributed/push/prologue/finalize.cuh>
+#include <sgl_kernel/distributed/push/prologue/topk_sum.cuh>
 
 #include <tvm/ffi/optional.h>
 
@@ -106,10 +107,31 @@ struct PushLauncher {
       launch<kFlags, PrologueT, EpilogueT>(comm, shape, prologue, epilogue);
     }
   }
+
+  // As `launch`, with `MULTICAST` or-ed into `kFlags` when 1-shot and the plane has a multicast VA.
+  template <uint32_t kFlags, Prologue PrologueT, Epilogue EpilogueT>
+  static void launch_with_optional_multicast(
+      CommunicatorRef comm,
+      CallShape& shape,
+      const typename PrologueT::Params& prologue,
+      const typename EpilogueT::Params& epilogue) {
+    if constexpr (kTwoShot) {
+      launch<kFlags, PrologueT, EpilogueT>(comm, shape, prologue, epilogue);
+    } else {
+      launch_multicast_if_available<kFlags, PrologueT, EpilogueT>(comm, shape, prologue, epilogue);
+    }
+  }
 };
 
 // The finalize prologue with `shared_output` added (ADD, when given) or without (NONE).
-template <typename Launcher, uint32_t kFlags, uint32_t kHiddenSize, uint32_t kTopK, typename WeightT, Epilogue Epi>
+template <
+    typename Launcher,
+    uint32_t kFlags,
+    uint32_t kHiddenSize,
+    uint32_t kTopK,
+    typename WeightT,
+    Epilogue Epi,
+    bool kTryMulticast = false>
 void launch_finalize(
     CommunicatorRef comm,
     CallShape& shape,
@@ -119,15 +141,56 @@ void launch_finalize(
     Optional<TensorView> shared_output,
     const typename Epi::Params& epi) {
   using Mode = SharedExpertMode;
+  const auto dispatch = [&]<typename Pro>(Pro*, const typename Pro::Params& pro) {
+    if constexpr (kTryMulticast) {
+      Launcher::template launch_multicast_if_available<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    } else {
+      Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    }
+  };
   if (shared_output.has_value()) {
     using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::ADD>;
     const auto pro =
         Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    dispatch(static_cast<Pro*>(nullptr), pro);
   } else {
     using Pro = FinalizeSum<kHiddenSize, kTopK, WeightT, Mode::NONE>;
     const auto pro = Pro::make_params(shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, {}, {});
-    Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    dispatch(static_cast<Pro*>(nullptr), pro);
+  }
+}
+
+// The top-k sum prologue with `shared_output` added (ADD, when given) or without (NONE).
+template <
+    typename Launcher,
+    uint32_t kFlags,
+    uint32_t kHiddenSize,
+    uint32_t kTopK,
+    Epilogue Epi,
+    bool kTryMulticast = false>
+void launch_topk_sum(
+    CommunicatorRef comm,
+    CallShape& shape,
+    TensorView partial,
+    float routed_scale,
+    Optional<TensorView> shared_output,
+    const typename Epi::Params& epi) {
+  using Mode = SharedExpertMode;
+  const auto dispatch = [&]<typename Pro>(Pro*, const typename Pro::Params& pro) {
+    if constexpr (kTryMulticast) {
+      Launcher::template launch_multicast_if_available<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    } else {
+      Launcher::template launch<kFlags, Pro, Epi>(comm, shape, pro, epi);
+    }
+  };
+  if (shared_output.has_value()) {
+    using Pro = TopKSum<kHiddenSize, kTopK, Mode::ADD>;
+    const auto pro = Pro::make_params(shape, partial, routed_scale, shared_output);
+    dispatch(static_cast<Pro*>(nullptr), pro);
+  } else {
+    using Pro = TopKSum<kHiddenSize, kTopK, Mode::NONE>;
+    const auto pro = Pro::make_params(shape, partial, routed_scale, {});
+    dispatch(static_cast<Pro*>(nullptr), pro);
   }
 }
 

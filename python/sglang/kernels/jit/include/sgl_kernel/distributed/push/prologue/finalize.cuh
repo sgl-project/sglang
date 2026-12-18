@@ -32,13 +32,6 @@ SGL_DEVICE void ld_global_16B_or_zero(V& vec, const void* ptr, bool valid) {
 
 using tvm::ffi::TensorView, tvm::ffi::Optional;
 
-/// GATED rounds the gated shared branch and the routed sum each to bf16, then adds them in bf16.
-enum class SharedExpertMode : uint32_t {
-  NONE = 0,
-  ADD = 1,    // bf16(bf16(routed) + shared)
-  GATED = 2,  // bf16(gate * shared) + bf16(routed)
-};
-
 /// The MoE finalize prologue: `sum_k weights[row, k] * gemm2_out[idx[row * kTopK + k]]` (idx -1 skipped) in fp32,
 /// rounded to bf16, then the shared expert as `kMode` says.
 template <uint32_t kHiddenSize, uint32_t kTopK, typename WeightT, SharedExpertMode kMode>

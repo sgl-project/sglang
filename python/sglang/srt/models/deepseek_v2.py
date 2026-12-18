@@ -1145,6 +1145,14 @@ class DeepseekV2MoE(nn.Module):
             or get_moe_a2a_backend().is_ascend_ops()
         )
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
+        self.supports_topk_sum_deferred_finalize = (
+            self.tp_size > 1
+            and not self.reduce_results
+            and not self._enable_a2a_moe
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and self.experts.supports_topk_sum_deferred_finalize
+        )
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
         self._moe_quant_once: Optional[bool] = None
@@ -1480,7 +1488,17 @@ class DeepseekV2MoE(nn.Module):
             return_moe_output
             and isinstance(self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod)
         )
-        if deferred_finalize:
+        topk_sum_deferred = (
+            not deferred_finalize
+            and get_forward().defer_moe_finalize
+            and not return_moe_output
+            and not leave_output_sum
+            and not use_flashinfer_trtllm_bypass
+            and self.supports_topk_sum_deferred_finalize
+            and not self.experts._dwdp_bound
+            and hidden_states.shape[0] > 0
+        )
+        if deferred_finalize or topk_sum_deferred:
             final_hidden_states = self.experts.forward_deferred_finalize(
                 hidden_states, topk_output, pre_quant_input=routed_pre_quant_input
             )
@@ -1511,6 +1529,22 @@ class DeepseekV2MoE(nn.Module):
 
         # The routed-input pre-quant was already joined inside the routed MoE apply.
         current_stream.wait_stream(self.alt_stream)
+
+        if topk_sum_deferred:
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+
+            return MoeDeferredFinalize.from_topk_sum(
+                final_hidden_states,
+                routed_scaling_factor=(
+                    1.0
+                    if self.routed_scaling_factor_fused_in_topk
+                    else self.routed_scaling_factor
+                ),
+                shared_output=shared_output,
+                reduce=sum_post_experts_output,
+            )
 
         if deferred_finalize and get_forward().defer_moe_finalize:
             # deferred_finalize excludes _shared_expert_tp1, so the shared add folds in.
@@ -1696,7 +1730,22 @@ class DeepseekV2MoE(nn.Module):
             capturing = torch.cuda.is_current_stream_capturing()
             self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
 
-        if pre_quant_input is not None:
+        topk_sum_deferred = (
+            get_forward().defer_moe_finalize
+            and not return_moe_output
+            and not leave_output_sum
+            and not skip_shared_experts
+            and self.supports_topk_sum_deferred_finalize
+            and not self.experts._dwdp_bound
+            and hidden_states.shape[0] > 0
+        )
+        if topk_sum_deferred:
+            final_hidden_states = self.experts.forward_deferred_finalize(
+                hidden_states,
+                topk_output,
+                pre_quant_input=pre_quant_input,
+            )
+        elif pre_quant_input is not None:
             final_hidden_states = self.experts(
                 hidden_states,
                 topk_output,
@@ -1707,7 +1756,7 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
-        if (
+        if not topk_sum_deferred and (
             not _is_cuda
             and not _is_musa
             and not _is_xpu
@@ -1733,6 +1782,22 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
+            )
+
+        if topk_sum_deferred:
+            from sglang.srt.layers.layer_boundary.fusions.moe_finalize import (
+                MoeDeferredFinalize,
+            )
+
+            return MoeDeferredFinalize.from_topk_sum(
+                final_hidden_states,
+                routed_scaling_factor=(
+                    1.0
+                    if self.routed_scaling_factor_fused_in_topk
+                    else self.routed_scaling_factor
+                ),
+                shared_output=shared_output,
+                reduce=sum_post_experts_output,
             )
 
         if return_moe_output or leave_output_sum:
@@ -3229,6 +3294,28 @@ class DeepseekV2DecoderLayer(nn.Module):
             from sglang.srt.layers.layer_boundary.fusions.cutedsl import CuteDSLFusion
 
             fusions = CuteDSLFusion()
+        elif not self.is_nextn:
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                CustomAllReduceFusion,
+                uses_push_plane_fusion,
+            )
+
+            if uses_push_plane_fusion():
+                defers_finalize = isinstance(self.mlp, DeepseekV2MoE) and (
+                    self.mlp.supports_topk_sum_deferred_finalize
+                    or (
+                        (
+                            self.mlp.experts.supports_deferred_finalize
+                            or self.mlp.experts.supports_routed_deferred_finalize
+                        )
+                        and self.mlp.num_fused_shared_experts == 0
+                        and not self.mlp._shared_expert_tp1
+                    )
+                )
+                fusions = CustomAllReduceFusion(
+                    hidden_size=self.config.hidden_size,
+                    defers_finalize=defers_finalize,
+                )
         attn, ffn = self.stage_facts(
             self.config, self.layer_id, is_nextn=self.is_nextn, **modules
         )
@@ -3619,6 +3706,17 @@ class DeepseekV2Model(nn.Module):
             ),
             label="DeepSeek-V3/GLM",
         )
+        self.finalize_norm = None
+        if not _use_mnnvl_cutedsl_fusion() and self.pp_group.is_last_rank:
+            from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+                install_terminal_finalize,
+                uses_push_plane_fusion,
+            )
+
+            if uses_push_plane_fusion():
+                self.finalize_norm = install_terminal_finalize(
+                    self.layers[self.start_layer : self.end_layer], self.norm
+                )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -3772,19 +3870,23 @@ class DeepseekV2Model(nn.Module):
                 proxy_tensors.tensors["topk_indices"] = topk_indices
             return proxy_tensors
         else:
-            hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             capture_final = self.end_layer in self.layers_to_capture
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.final_norm(
                     hidden_states,
                     forward_batch,
                     self.norm,
+                    finalize_norm=self.finalize_norm,
                     capture=aux_hidden_states.capture if capture_final else None,
                 )
-            elif capture_final:
-                aux_hidden_states.append(
-                    residual_batch.snapshot(hidden_states, forward_batch)
+            else:
+                hidden_states = residual_batch.complete_output(
+                    hidden_states, forward_batch
                 )
+                if capture_final:
+                    aux_hidden_states.append(
+                        residual_batch.snapshot(hidden_states, forward_batch)
+                    )
 
         if len(aux_hidden_states) == 0:
             return hidden_states
@@ -3952,6 +4054,18 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
+
+    def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            uses_push_plane_fusion,
+        )
+
+        if not _use_mnnvl_cutedsl_fusion() and uses_push_plane_fusion():
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                register_fused_all_reduce_comm,
+            )
+
+            register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
 
     @torch.no_grad()
     def forward(

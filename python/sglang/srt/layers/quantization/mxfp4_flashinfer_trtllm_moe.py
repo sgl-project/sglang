@@ -668,6 +668,10 @@ def can_fuse_all_reduce(num_tokens: int, hidden_dim: int) -> bool:
     if not _fused_all_reduce_registered:
         ar_fusion.register_comm(lease.get_communicator, world_size=lease.world_size)
         _fused_all_reduce_registered = True
-    return num_tokens <= 384 and ar_fusion.fits_push_slot(
-        lease.request.push_slot_bytes, num_tokens, hidden_dim
+    return (
+        num_tokens <= 384
+        and ar_fusion.supports_hidden_size(hidden_dim)
+        and ar_fusion.fits_push_slot(
+            lease.request.push_slot_bytes, num_tokens, hidden_dim
+        )
     )
