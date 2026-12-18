@@ -69,12 +69,23 @@ def _unregister(data_ptr: int) -> None:
 
 
 def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
-    """Page-locked host memory for the current accelerator: exact-size registered shared
-    memory (``_pin_until_freed``) on CUDA and ROCm; elsewhere the host allocator sglang's
-    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
+    """Allocate page-locked weights, mapped for kernel reads on Ascend decode graphs."""
     device = accelerator_type()
     if device in ("cuda", "hip"):
         return _pin_until_freed(shape, dtype)
+    if device == "npu":
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+
+        if check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
+            from sglang.srt.hardware_backend.npu.moe.paged_experts_graph import (
+                mapped_host_alloc,
+            )
+
+            return mapped_host_alloc(shape, dtype)
     from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 
     return ALLOC_MEMORY_FUNCS[device](

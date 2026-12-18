@@ -73,6 +73,11 @@ class RunnerContract:
         the shared one (``runner_config``: per-expert outputs); None keeps the shared one."""
         return None
 
+    def make_device_executor(self, **kwargs):
+        from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
+
+        return DeviceExecutor(contract=self, **kwargs)
+
     def check_layer(self, layer, expert_format) -> None:
         """Raise if this runner is not known to serve the layer (its expert format, its
         tensors) paged."""
