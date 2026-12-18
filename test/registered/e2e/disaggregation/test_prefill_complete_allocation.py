@@ -380,13 +380,18 @@ class TestPrefillCompleteRetry(_PrefillCompleteServer):
 
 
 class TestPrefillCompleteTimeout(_PrefillCompleteServer):
-    extra_decode_env = {"SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "3"}
+    capture_per_side_logs = True
+    extra_decode_env = {"SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "10"}
 
     def test_readiness_timeout_releases_both_sides(self):
+        recovery_prompt = "The capital of France is"
+        self.generate(recovery_prompt)
         self._flush_when_idle()
+        rid = "prefill-complete-timeout-" + uuid.uuid4().hex
+        timeout_message = "Timed out waiting for prefill completion"
         admin_post(
             self.prefill_url + "/slow_down",
-            json={"forward_sleep_time": 1.0},
+            json={"forward_sleep_time": 2.0},
             timeout=10,
         ).raise_for_status()
         start = time.monotonic()
@@ -394,7 +399,7 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
             response = requests.post(
                 self.lb_url + "/generate",
                 json={
-                    "rid": "prefill-complete-timeout-" + uuid.uuid4().hex,
+                    "rid": rid,
                     "text": "Explain how a compiler works. " * 700,
                     "sampling_params": {
                         "temperature": 0,
@@ -404,8 +409,22 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
                 },
                 timeout=30,
             )
-            self.assertIn("Timed out waiting for prefill completion", response.text)
-            self.assertLess(time.monotonic() - start, 15)
+            self.assertGreaterEqual(response.status_code, 400, response.text)
+            self.assertLess(time.monotonic() - start, 20)
+            deadline = start + 20
+            while time.monotonic() < deadline:
+                decode_log = (
+                    self._decode_stdout_buf.getvalue()
+                    + self._decode_stderr_buf.getvalue()
+                )
+                if any(
+                    rid in line and timeout_message in line
+                    for line in decode_log.splitlines()
+                ):
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail(f"Decode did not log the readiness timeout for {rid}")
         finally:
             admin_post(
                 self.prefill_url + "/slow_down",
@@ -415,7 +434,7 @@ class TestPrefillCompleteTimeout(_PrefillCompleteServer):
         # Do not explicitly abort either side: timeout handling must release
         # the source as well as the destination before cache flush can succeed.
         self._flush_when_idle()
-        self.generate("The capital of France is")
+        self.generate(recovery_prompt)
 
 
 if __name__ == "__main__":
