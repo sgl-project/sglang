@@ -12,7 +12,7 @@ sparse-MQA fallback.
 The attention kernels take 1..128 query heads, a per-row ``topk_length``, and
 mask ``-1`` / out-of-range indices without reading those rows; they return
 ``(out, max_logits, lse)`` with a natural-log LSE (``+inf`` on empty rows).
-They run on SM90 and SM100.
+They run on SM90 and SM100. BF16 also runs on gfx950.
 """
 
 import functools
@@ -814,7 +814,9 @@ def _run_sparse_mqa(
     if s_q == 0:
         return out, max_logits, lse
 
-    block_h = _block_h_for(h_q)
+    is_hip = torch.version.hip is not None
+    block_h = 16 if is_hip else _block_h_for(h_q)
+    block_n = 32 if is_hip else _BLOCK_N
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:
@@ -827,6 +829,10 @@ def _run_sparse_mqa(
     topk_len_arg = topk_length if topk_length is not None else q
     sm_scale_log2 = float(sm_scale) * LOG2E
     num_warps = 4 if block_h <= 32 else 8
+    # Match the gfx950 MFMA tile in vLLM's AMD sparse MQA reference.
+    bf16_options = (
+        {"num_stages": 1, "matrix_instr_nonkdim": 16} if is_hip else {"num_stages": 2}
+    )
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -882,12 +888,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=block_n,
                 HEAD_DIM=_HEAD_DIM,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                **bf16_options,
             )
         return out, max_logits, lse
 
@@ -955,12 +961,12 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=block_n,
             HEAD_DIM=_HEAD_DIM,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            num_stages=2,
+            **bf16_options,
         )
 
     num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV

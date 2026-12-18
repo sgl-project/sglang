@@ -14,9 +14,9 @@
 per-token head weights against one FP8 index key per token.
 
 score(t, s) = sum_h w[t, h] * relu(q[t, h] . k[s]), with q and k quantized to
-E4M3 with power-of-two scales per 128 values; the query scale and
+OCP E4M3 with power-of-two scales per 128 values; the query scale and
 (head_dim * n_heads)^-0.5 fold into w. The sparse MQA attention backend
-caches the keys and scores them with DeepGEMM's paged MQA logits.
+caches the keys and scores them with DeepGEMM on CUDA or AITER on gfx950.
 """
 
 from __future__ import annotations

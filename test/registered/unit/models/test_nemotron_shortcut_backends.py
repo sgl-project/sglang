@@ -134,6 +134,20 @@ class TestLogitSpaceRouting(CustomTestCase):
         expected = logits[0, ids[0].long()].sigmoid()
         torch.testing.assert_close(weights[0], expected / expected.sum())
 
+    def test_logit_space_ties_keep_lowest_expert_ids(self):
+        logits = torch.tensor([[2.0, 3.0, 1.0, 4.0]])
+        weights, ids = route_logit_space(
+            hidden_states=torch.zeros(1, 8),
+            gating_output=logits,
+            topk=2,
+            renormalize=True,
+            bias=4.0 - logits[0],
+            stable_ties=True,
+        )
+        self.assertEqual(ids.tolist(), [[0, 1]])
+        expected = logits[0, :2].sigmoid()
+        torch.testing.assert_close(weights[0], expected / expected.sum())
+
 
 _MODULE = "sglang.srt.layers.attention.sdsa_backend"
 
@@ -360,6 +374,8 @@ class TestLaunchDefaults(CustomTestCase):
         model_type="nemotron4_text",
         nextn=2,
         env=None,
+        hip=False,
+        gfx95=False,
         **flags,
     ):
         model_config = SimpleNamespace(
@@ -375,6 +391,11 @@ class TestLaunchDefaults(CustomTestCase):
         environ = {} if env is None else {_PER_TOKEN: env}
         with (
             patch.dict(os.environ, environ, clear=False),
+            patch.object(
+                nemotron_shortcut_hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_hip=hip, is_gfx95=gfx95),
+            ),
             patch.object(
                 nemotron_shortcut_hook,
                 "resolving_view",
@@ -471,6 +492,32 @@ class TestLaunchDefaults(CustomTestCase):
         )
         self.assertNotIn("kv_cache_dtype", declared)
         self.assertNotIn("page_size", declared)
+
+    def test_mistral_large_5_gfx950_defaults(self):
+        declared, _ = self._apply(
+            ckpt_quant="mistral5_mx",
+            model_type="mistral_large_5_text",
+            hip=True,
+            gfx95=True,
+        )
+        self.assertEqual(declared["moe_runner_backend"], "triton")
+        self.assertEqual(declared["kv_cache_dtype"], "bfloat16")
+        self.assertEqual(declared["attention_backend"], "sparse_mqa")
+        self.assertEqual(declared["page_size"], 64)
+
+    def test_mistral_large_5_rejects_unsupported_rocm_paths(self):
+        for gfx95, flags, error in (
+            (False, {}, "requires gfx950"),
+            (True, {"moe_runner_backend": "flashinfer_cutedsl"}, "requires .* triton"),
+            (True, {"speculative_algorithm": "EAGLE"}, "MTP is not supported"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                self._apply(
+                    model_type="mistral_large_5_text",
+                    hip=True,
+                    gfx95=gfx95,
+                    **flags,
+                )
 
     def test_mistral_large_5_rejects_other_attention_backends(self):
         # Only the sparse MQA backend reads the sparse MQA KV pool.

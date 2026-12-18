@@ -2606,7 +2606,7 @@ class ModelConfig:
             "minimax_m3_nvfp4",
         ]
         if is_gfx95_supported():
-            rocm_supported_quantization.append("modelopt_fp8")
+            rocm_supported_quantization.extend(("modelopt_fp8", "mistral5_mx"))
         optimized_quantization_methods = [
             "fp8",
             "marlin",

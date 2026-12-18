@@ -8,6 +8,7 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,17 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     is_mistral_large_5 = text_config.model_type == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
     cfg = resolving_view(server_args)
     defaults = {}
+    platform = get_platform()
+    mistral_rocm = is_mistral_large_5 and platform.is_hip
+    if mistral_rocm:
+        if not platform.is_gfx95:
+            raise ValueError("Mistral 5 on ROCm requires gfx950.")
+        if cfg.moe_runner_backend not in ("auto", "triton"):
+            raise ValueError(
+                "Mistral 5 on gfx950 requires --moe-runner-backend triton."
+            )
+        if cfg.speculative_algorithm is not None:
+            raise ValueError("Mistral 5 MTP is not supported on gfx950 yet.")
     quantization = cfg.quantization
     if quantization is None and not cfg._quantization_explicitly_unset:
         # The CuTe-DSL MoE check runs before the checkpoint's quantization is
@@ -37,11 +49,15 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
         # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
         # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
         moe_runner_backend = (
-            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
+            "flashinfer_cutedsl"
+            if not mistral_rocm and quantization in _CUTEDSL_QUANTIZATIONS
+            else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
+        if mistral_rocm and cfg.kv_cache_dtype == "auto":
+            defaults["kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_algorithm is not None:
         defaults.update(
             _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)

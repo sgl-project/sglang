@@ -87,7 +87,7 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -437,11 +437,16 @@ def route_logit_space(
     topk: int,
     renormalize: bool,
     bias: torch.Tensor,
+    stable_ties: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(logits + bias), weight by the unbiased sigmoid scores
     (routed_scaling_factor is applied by the caller)."""
     logits = gating_output.float()
-    topk_ids = torch.topk(logits + bias, k=topk, dim=-1, sorted=False)[1]
+    keys = logits + bias
+    if stable_ties:
+        topk_ids = keys.argsort(dim=-1, descending=True, stable=True)[:, :topk]
+    else:
+        topk_ids = torch.topk(keys, k=topk, dim=-1, sorted=False)[1]
     topk_weights = logits.gather(1, topk_ids).sigmoid()
     if renormalize:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
@@ -521,13 +526,20 @@ class NemotronShortcutMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        route = _ROUTE_BY_BIAS_SPACE[config.moe_router_bias_space]
+        if (
+            route is route_logit_space
+            and is_mistral_large_5_text_config(config)
+            and get_platform().is_gfx95
+        ):
+            route = functools.partial(route_logit_space, stable_ties=True)
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
             renormalize=config.num_experts_per_tok > 1,
             scoring_func="sigmoid",
             custom_routing_function=functools.partial(
-                _ROUTE_BY_BIAS_SPACE[config.moe_router_bias_space],
+                route,
                 bias=self.gate.e_score_correction_bias,
             ),
             routed_scaling_factor=self.routed_scaling_factor,

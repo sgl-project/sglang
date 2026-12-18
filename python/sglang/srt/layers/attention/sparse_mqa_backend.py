@@ -18,17 +18,15 @@ short contexts are exact. Per forward and layer:
 
 1. Store the tokens' ``[K | V]`` rows (BF16, or 528-byte ``fp8_ds_mla``) and
    FP8 index keys; the current tokens are causal keys of their own rows.
-2. Score each row's causal keys with DeepGEMM's ``fp8_paged_mqa_logits``.
-3. ``flashinfer.top_k_page_table_transform``: top-k positions mapped through
-   ``req_to_token`` to KV slots (-1 padded).
-4. Attend to those slots with FlashMLA's SM100 sparse-MQA kernels, or their
-   Triton port where the installed FlashMLA lacks them.
+2. Score each row's causal keys with DeepGEMM on CUDA or AITER on gfx950.
+3. Map the top-k positions to KV slots (-1 padded).
+4. Attend to those slots with FlashMLA or Triton on CUDA, or BF16 Triton on
+   gfx950.
 
 The Mistral 5 launch defaults pin ``--attention-backend sparse_mqa``.
 
-Metadata comes from the forward batch at forward time and is free of host
-syncs, so one program serves eager, CUDA-graph, target-verify and draft
-forwards alike.
+The CUDA path supports graph, target-verify and draft forwards. The gfx950
+path supports eager prefill and decode.
 """
 
 from __future__ import annotations
@@ -47,7 +45,7 @@ from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
     SparseMqaTokenToKVPool,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_memory
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -64,8 +62,12 @@ class SparseMqaRows(msgspec.Struct, frozen=True):
     context_lens: torch.Tensor  # int32 [rows]
 
 
-def _select_kernels() -> str:
-    """``flashmla`` or ``triton``: the kernels the sparse MQA backend attends with."""
+def _select_kernels(device: torch.device) -> str:
+    if torch.version.hip is not None:
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        if arch != "gfx950":
+            raise NotImplementedError("Sparse MQA on ROCm requires gfx950.")
+        return "gfx950"
     from sglang.kernels.ops.attention.flash_mla_interface import has_sparse_mqa
 
     if has_sparse_mqa():
@@ -131,11 +133,16 @@ class SparseMqaAttnBackend(AttentionBackend):
             )
         # Score columns covered by the 64-key page table of a req_to_token row.
         self.score_width = -(-self.req_to_token.shape[1] // INDEX_PAGE) * INDEX_PAGE
-        from sglang.srt.layers.attention.dsa.utils import resolve_num_sms
+        self.kernels = _select_kernels(self.req_to_token.device)
+        if self.kernels == "gfx950":
+            if get_parallel().dcp_enabled:
+                raise NotImplementedError("Sparse MQA on gfx950 does not support DCP.")
+            self.needs_cpu_seq_lens = True
+        else:
+            from sglang.srt.layers.attention.dsa.utils import resolve_num_sms
 
-        # SM100 DeepGEMM paged MQA logits take at most one row per SM.
-        self.num_sms = resolve_num_sms()
-        self.kernels = _select_kernels()
+            # SM100 DeepGEMM paged MQA logits take at most one row per SM.
+            self.num_sms = resolve_num_sms()
         self._attend = _attention_kernel(kernels=self.kernels, fp8=pool.is_fp8)
 
     # ------------------------------------------------------------------
@@ -145,7 +152,8 @@ class SparseMqaAttnBackend(AttentionBackend):
         pass
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        pass
+        if self.kernels == "gfx950":
+            raise NotImplementedError("Sparse MQA on gfx950 requires eager mode.")
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
@@ -245,7 +253,7 @@ class SparseMqaAttnBackend(AttentionBackend):
             rows.context_lens.clamp(max=self.index_topk),
             out,
         )
-        return out.view(num_rows, -1)
+        return out.flatten(1)
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
         loc = forward_batch.out_cache_loc
@@ -262,6 +270,27 @@ class SparseMqaAttnBackend(AttentionBackend):
         index_weights: torch.Tensor,
     ) -> torch.Tensor:
         """int32 [rows, index_topk] KV slots of each row's top-k keys, -1 padded."""
+        if self.kernels == "gfx950":
+            from sglang.kernels.ops.attention.dsa.sparse_mqa_hip import topk_slots
+
+            seq_lens_cpu = forward_batch.seq_lens_cpu
+            width = self.score_width
+            if seq_lens_cpu is not None and seq_lens_cpu.numel():
+                width = -(-int(seq_lens_cpu.max()) // INDEX_PAGE) * INDEX_PAGE
+            page_table = (
+                self.req_to_token[:, :width:INDEX_PAGE][forward_batch.req_pool_indices]
+                // INDEX_PAGE
+            )
+            return topk_slots(
+                index_q,
+                index_weights,
+                self.token_to_kv_pool.get_index_k_buffer(layer.layer_id),
+                page_table,
+                rows.requests,
+                rows.context_lens,
+                self.index_topk,
+            )
+
         from flashinfer import top_k_page_table_transform
 
         num_rows = rows.requests.shape[0]

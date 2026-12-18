@@ -19,11 +19,11 @@ scales, one per 128 values). These are the rows FlashMLA's SM100 sparse-MQA
 kernels and their Triton fallback read; an MLA pool with a 512-wide latent and
 no RoPE stores exactly them.
 
-Beside them sit the FP8 keys of the layer's DSA indexer in DeepGEMM's paged
-layout: each 64-slot page holds the 64 x 128 E4M3 key values, then their 64
-FP32 power-of-two scales. Both share the KV slot space, so their lifecycle
-rides the KV allocator and radix tree. PD transfer and HiCache offload carry
-neither (create_sparse_mqa_backend rejects both).
+Beside them sit the FP8 keys of the layer's DSA indexer in the paged layout
+shared by DeepGEMM and AITER without preshuffle. Each 64-slot page holds the
+64 x 128 E4M3 key values, then their 64 FP32 power-of-two scales. The KV
+allocator and radix tree manage the slots for both caches. PD transfer and
+HiCache offload do not support this layout.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from sglang.srt.mem_cache.memory_pool import (
 
 SPARSE_MQA_HEAD_DIM = 256
 FP8_ROW_BYTES = 2 * SPARSE_MQA_HEAD_DIM + 4 * (2 * SPARSE_MQA_HEAD_DIM // 128)
-# DeepGEMM's paged MQA logits read the index keys in pages of 64.
+# The paged MQA scorers read the index keys in pages of 64.
 INDEX_PAGE = 64
 INDEX_HEAD_DIM = 128
 # One E4M3 index key and its FP32 scale.
@@ -89,12 +89,14 @@ class SparseMqaTokenToKVPool(HybridLinearKVPool):
         if page_size % INDEX_PAGE != 0:
             raise ValueError(
                 f"Sparse MQA needs a KV page size that is a multiple of {INDEX_PAGE} "
-                f"(DeepGEMM's index-key pages), got {page_size}."
+                f"(the index-key page size), got {page_size}."
             )
         if dtype not in (torch.bfloat16, torch.float8_e4m3fn):
             raise ValueError(
                 f"Sparse MQA needs a bf16 or fp8_e4m3 KV cache, got {dtype}."
             )
+        if torch.version.hip is not None and dtype != torch.bfloat16:
+            raise NotImplementedError("Sparse MQA on ROCm requires BF16 attention KV.")
         self.is_fp8 = is_fp8_kv(dtype)
         rows = MLATokenToKVPool(
             size=size,
