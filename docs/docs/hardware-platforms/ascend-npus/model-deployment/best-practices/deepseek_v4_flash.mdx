@@ -7,27 +7,27 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Flash on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V4-Flash Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16p-in128k-out1k-prefix90-20ms) |
-| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation (CP off) | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16p-in128k-out1k-prefix90-off-cp-20ms) |
+| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16cards-in128k-out1k-prefix90-20ms) |
+| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation (CP off) | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16cards-in128k-out1k-prefix90-off-cp-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| DeepSeek-V4-Flash | A3 Series Products | 8 | PD Mixed | 8k+1k | 50ms | - | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-8p-in8k-out1k-50ms) |
+| DeepSeek-V4-Flash | A3 Series Products | 8 | PD Mixed | 8k+1k | 50ms | - | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-8cards-in8k-out1k-50ms) |
 
 ## Optimal Configuration
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
-### DeepSeek-V4-Flash W8A8 8P IN8K OUT1K 50ms
+### DeepSeek-V4-Flash W8A8 8Cards IN8K OUT1K 50ms
 
 **Model**: DeepSeek-V4-Flash
 
@@ -146,7 +146,7 @@ python -m sglang.benchmark.server_traffic \
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### DeepSeek-V4-Flash W8A8 1P1D 16P IN128K OUT1K PREFIX90 20ms
+### DeepSeek-V4-Flash W8A8 1P1D 16Cards IN128K OUT1K PREFIX90 20ms
 
 **Model**: DeepSeek-V4-Flash
 
@@ -365,7 +365,7 @@ sgl-router \
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 16` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
@@ -386,7 +386,7 @@ python -m sglang.benchmark.server_traffic \
     --request-rate 3
 ```
 
-### DeepSeek-V4-Flash W8A8 1P1D 16P IN128K OUT1K PREFIX90 OFF CP 20ms
+### DeepSeek-V4-Flash W8A8 1P1D 16Cards IN128K OUT1K PREFIX90 OFF CP 20ms
 
 **Model**: DeepSeek-V4-Flash
 
@@ -603,7 +603,7 @@ sgl-router \
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 16` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
 `--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 `--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
