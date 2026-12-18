@@ -102,6 +102,7 @@ class _LayoutHostPool(HostKVCache):
 def _layout_ledger() -> _SharedPageEnvelopeHostBacking:
     """A shared host layout's transfer ledger, without its pages."""
     ledger = object.__new__(_SharedPageEnvelopeHostBacking)
+    ledger._destroyed = False
     ledger.lock = threading.RLock()
     ledger._layout_condition = threading.Condition(ledger.lock)
     ledger._layout_users = 0
@@ -1034,12 +1035,9 @@ class TestDecodeRetractionBackup(CustomTestCase):
             quick = engine.submit_device_to_host([transfer], after_stream=fence)
             quick.finish_event.synchronize()
             held_running = not held.finish_event.query()
-            # What a compaction waits for before moving pages, under the ledger's lock.
-            with ledger.lock:
-                for event in ledger._begin_compaction():
-                    event.synchronize()
-                ledger._finish_compaction()
-            return held_running, held.finish_event.query()
+            # Both copies must be complete before compaction can move pages.
+            with ledger._quiesced_layout():
+                return held_running, held.finish_event.query()
 
         # First launches sync the device: warm up.
         copy_pair(held_cycles=1)

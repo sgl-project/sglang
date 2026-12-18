@@ -8,7 +8,7 @@ from typing import Any, Callable, NamedTuple, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
+from sglang.srt.mem_cache.pool_host.base import acquire_host_layouts
 from sglang.srt.utils import get_device_module
 
 logger = logging.getLogger(__name__)
@@ -165,17 +165,7 @@ class L2TransferEngine:
         start_event = self._start_event(start_event)
         ack_start, ack_finish, timing_enabled = make_timing_event_pair()
         completion = TransferCompletion(ack_start, ack_finish, timing_enabled)
-        domains = shared_host_layout_domains(t.host_pool for t in transfers)
-        acquired = []
-        try:
-            for domain in domains:
-                domain.acquire_layout()
-                acquired.append(domain)
-        except BaseException:
-            # No copies were submitted; return only the leases acquired so far.
-            for domain in reversed(acquired):
-                domain.release_layout()
-            raise
+        domains = acquire_host_layouts(t.host_pool for t in transfers)
         finish_recorded = False
         own_stream = stream in (
             self.host_to_device_stream,

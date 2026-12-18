@@ -125,6 +125,21 @@ def shared_host_layout_domains(host_pools: Iterable[object]) -> list:
     return domains
 
 
+def acquire_host_layouts(host_pools: Iterable[object]) -> list:
+    """Acquire each shared layout once, unwinding earlier leases on failure."""
+    domains = shared_host_layout_domains(host_pools)
+    if not domains:
+        return domains
+    for i, domain in enumerate(domains):
+        try:
+            domain.acquire_layout()
+        except BaseException:
+            for j in range(i - 1, -1, -1):
+                domains[j].release_layout()
+            raise
+    return domains
+
+
 @contextmanager
 def host_memory_budget_scope(budget: Union[int, tuple[int, int]]):
     """Book every pool built inside against one snapshot, not re-sampled psutil.
