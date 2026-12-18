@@ -2988,20 +2988,23 @@ class AscendAttnBackend(AttentionBackend):
                         if q_lens != kv_lens:
                             max_kv_len = max(kv_lens)
                             rows = self.req_to_token_pool.req_to_token[
-                                forward_batch.req_pool_indices, :max_kv_len
+                                forward_batch.req_pool_indices[: len(kv_lens)],
+                                :max_kv_len,
                             ]
-                            seq_lens = (
-                                metadata.seq_lens
-                                if metadata.seq_lens is not None
-                                else forward_batch.seq_lens
+                            flat_idx = torch.cat(
+                                [
+                                    torch.arange(
+                                        row_idx * max_kv_len,
+                                        row_idx * max_kv_len + kv_l,
+                                        dtype=torch.int64,
+                                    )
+                                    for row_idx, kv_l in enumerate(kv_lens)
+                                    if kv_l > 0
+                                ]
+                            ).to(device=rows.device, non_blocking=True)
+                            metadata.fa_tnd_kv_token_indices = (
+                                rows.reshape(-1).index_select(0, flat_idx)
                             )
-                            mask = (
-                                torch.arange(max_kv_len, device=rows.device).unsqueeze(
-                                    0
-                                )
-                                < seq_lens.unsqueeze(1)
-                            )
-                            metadata.fa_tnd_kv_token_indices = rows[mask]
                     if metadata.fa_tnd_kv_token_indices is None:
                         k_all = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
                         v_all = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
