@@ -81,8 +81,10 @@ def check_watermark_server_args(server_args: Any) -> None:
         )
     if cfg.dllm_algorithm is not None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
-    if cfg.disaggregation_mode != "null":
-        raise ValueError("--enable-watermark is not supported with PD disaggregation")
+    if cfg.disaggregation_mode in ("prefill", "decode") and cfg.pp_size > 1:
+        raise ValueError(
+            "--enable-watermark with PD disaggregation requires --pp-size 1"
+        )
     if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -701,6 +703,61 @@ def validate_mm_preprocessing_device(cfg: Any) -> None:
             "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
             "which preprocesses on CPU to match the trainer."
         )
+
+
+def validate_metrics_server_port(server_args: Any) -> None:
+    """Validate ``--metrics-server-port`` before model loading or dummy short-circuit."""
+    cfg = resolving_view(server_args)
+    if cfg.metrics_server_port is None:
+        return
+
+    if not (1 <= cfg.metrics_server_port <= 65535):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must be between 1 and 65535"
+        )
+    if not cfg.enable_metrics:
+        raise ValueError("--metrics-server-port requires --enable-metrics")
+    if cfg.metrics_server_port == cfg.port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --port ({cfg.port})"
+        )
+    effective_grpc_port = (
+        cfg.grpc_port if cfg.grpc_port is not None else envs.SGLANG_GRPC_PORT.get()
+    )
+    if (
+        effective_grpc_port is not None
+        and cfg.metrics_server_port == effective_grpc_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --grpc-port ({effective_grpc_port})"
+        )
+    if (
+        cfg.disaggregation_mode != "null"
+        and cfg.metrics_server_port == cfg.disaggregation_bootstrap_port
+    ):
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+            f"--disaggregation-bootstrap-port ({cfg.disaggregation_bootstrap_port})"
+        )
+    if cfg.nccl_port is not None and cfg.metrics_server_port == cfg.nccl_port:
+        raise ValueError(
+            f"--metrics-server-port ({cfg.metrics_server_port}) must differ from --nccl-port ({cfg.nccl_port})"
+        )
+    if cfg.dist_init_addr and not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get():
+        from sglang.srt.utils.network import NetworkAddress
+
+        dist_init_port = NetworkAddress.parse(cfg.dist_init_addr).port
+        if cfg.metrics_server_port == dist_init_port:
+            raise ValueError(
+                f"--metrics-server-port ({cfg.metrics_server_port}) must differ from "
+                f"--dist-init-addr port ({dist_init_port})"
+            )
+    if cfg.encoder_only:
+        raise ValueError("--metrics-server-port is not supported with --encoder-only")
+    if cfg.grpc_mode:
+        raise ValueError("--metrics-server-port is not supported with --grpc-mode")
+    if cfg.use_ray:
+        raise ValueError("--metrics-server-port is not supported with --use-ray")
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

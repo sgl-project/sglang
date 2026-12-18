@@ -446,23 +446,30 @@ def reserve_for_deepep_a2a_mb(server_args: Any) -> float:
     return 0.0
 
 
+_VLM_FIXED_RESERVE_MB = 8 * 1024
+
+
 def adjust_mem_fraction_for_vlm(
     mem_fraction_static: float,
     model_config,
     post_capture_kv_sizing: bool,
     gpu_mem,
 ) -> float:
+    fixed_reserve = (
+        mem_fraction_static - _VLM_FIXED_RESERVE_MB / gpu_mem
+        if gpu_mem is not None
+        else mem_fraction_static
+    )
     if post_capture_kv_sizing:
         # Graph and activation memory will be measured after capture, so only
         # reserve a fixed 8 GiB of VLM headroom for image-encoder execution here.
-        return (
-            mem_fraction_static - 8 * 1024 / gpu_mem
-            if gpu_mem is not None
-            else mem_fraction_static
-        )
+        return fixed_reserve
 
     vision_config = getattr(model_config.hf_config, "vision_config", None)
     if vision_config is None:
+        # DeepSeek-V4.1 flattens its vision tower into top-level fields.
+        if getattr(model_config.hf_config, "vision_n_layers", 0) > 0:
+            return fixed_reserve
         return mem_fraction_static
 
     # roughly reduce the mem_fraction_static base on params of Vit

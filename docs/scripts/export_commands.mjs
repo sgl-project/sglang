@@ -71,6 +71,7 @@ const gpuCount = (flags) => {
 
 const exportConfig = async ({ name, url }) => {
   const { config } = await load(name);
+  if (!config || typeof config.resolveCommand === "function" || !Array.isArray(config.cells)) return [];
   const engine = createEngine(config);
   const isModeDim = (spec) => (spec.options || []).some((option) => MODES.includes(option.id));
   const modeDim = [...engine.matchDimSpecs, ...engine.overlayDimSpecs].find(isModeDim);

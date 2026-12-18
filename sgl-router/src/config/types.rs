@@ -733,6 +733,16 @@ pub struct AffinityConfig {
     pub stable_pair: bool,
     pub mode: AffinityMode,
     pub balanced_by: BalancedBy,
+    /// Reorg balanced affinity: move a request off its prefix owner only when
+    /// the owner's load exceeds `load_factor` times the alternative's.
+    ///
+    /// With [`BalancedBy::PrefillTokens`] each side also carries this request's
+    /// own uncached tokens, which on the alternative is the whole prompt, so the
+    /// bar is roughly `load_factor * (alternative_waiting + prompt_tokens)` and
+    /// scales with prompt length, as does the cost of a wrong move: one full
+    /// re-prefill. The alternative comes from power-of-two, already the lighter
+    /// of two samples, so a low factor fires on ordinary variance rather than on
+    /// a hotspot. Tuning guidance lives in the DP/DPA router guide.
     pub load_factor: f64,
     /// `None` uses [`BalancedBy::default_gap`]; read through [`Self::load_gap`].
     pub load_gap: Option<u64>,
@@ -782,7 +792,7 @@ impl Default for AffinityConfig {
             stable_pair: false,
             mode: AffinityMode::Soft,
             balanced_by: BalancedBy::PrefillTokens,
-            load_factor: 2.0,
+            load_factor: 4.0,
             load_gap: None,
             session_affinity_mode: SessionAffinityMode::Bucket,
             pressure_guard: true,
@@ -975,7 +985,7 @@ pub(crate) fn is_selector_empty(selector: &str) -> bool {
 }
 
 /// Normalize validated equality terms for comparison, matching runtime whitespace
-/// and `=`/`==` handling. Term order does not affect matching.
+/// and `=`/`==` handling. Term order and repetition do not affect matching.
 fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
     let mut terms: Vec<_> = selector
         .split(',')
@@ -990,6 +1000,7 @@ fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
         })
         .collect();
     terms.sort_unstable();
+    terms.dedup();
     terms
 }
 
@@ -1313,6 +1324,20 @@ mod k8s_discovery_config_tests {
         assert!(
             matches!(err, ConfigError::IdenticalPdSelectors),
             "expected IdenticalPdSelectors, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_identical_selectors_with_repeated_terms() {
+        let err = resolve_mode(
+            None,
+            Some("app=sglang,role=prefill,app==sglang"),
+            Some("app=sglang,role=prefill"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::IdenticalPdSelectors),
+            "got {err:?}"
         );
     }
 
