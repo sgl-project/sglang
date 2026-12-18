@@ -7,7 +7,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
+import pytest
 import requests
+
+pytestmark = pytest.mark.pd_e2e
 
 
 def test_blocking_pd_with_sgl_router(tmp_path, monkeypatch):
