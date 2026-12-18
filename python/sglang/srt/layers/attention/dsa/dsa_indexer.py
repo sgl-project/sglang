@@ -222,8 +222,8 @@ class _IndexerTpSplit(NamedTuple):
     gather: bool = True  # False: rows stay local (backend ShardQ)
 
 
-if _is_cuda or _is_hip:
-    # Plain-torch graph helpers: usable wherever the split-op surface is.
+if _is_cuda or _is_hip or _is_xpu:
+    # Plain-torch graph helpers: usable wherever a prefill graph runs the indexer.
     from sglang.srt.layers.attention.dsa.head_gate import (
         logits_head_gate_graph,
         scale_head_gate_graph,
@@ -2761,6 +2761,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert act_quant is not None
         k_fp8, k_scale = act_quant(key, self.block_size, self.scale_fmt)
 
+        # A prefill graph replay pads out_cache_loc to its bucket; as in the
+        # fused store, only the leading key rows are written.
+        assert key.shape[0] <= out_cache_loc.shape[0]
+        out_cache_loc = out_cache_loc[: key.shape[0]]
         if not out_cache_loc.is_contiguous():
             out_cache_loc = out_cache_loc.contiguous()
 

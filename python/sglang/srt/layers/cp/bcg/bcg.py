@@ -336,7 +336,7 @@ def execute_prefill_cp_bcg(
         hidden_states = cp_gather_after_forward(
             hidden_states,
             static_forward_batch,
-            torch.cuda.current_stream(),
+            torch.get_device_module().current_stream(),
         )
         hidden_states = _slice_output_rows(hidden_states, raw_num_tokens)
         if aux_hidden_states is not None:
@@ -344,7 +344,9 @@ def execute_prefill_cp_bcg(
             def gather_aux(aux):
                 return _slice_output_rows(
                     cp_gather_after_forward(
-                        aux, static_forward_batch, torch.cuda.current_stream()
+                        aux,
+                        static_forward_batch,
+                        torch.get_device_module().current_stream(),
                     ),
                     raw_num_tokens,
                 )

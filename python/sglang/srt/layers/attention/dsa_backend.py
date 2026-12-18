@@ -3392,7 +3392,15 @@ class DeepseekSparseAttnBackend(
                 layer=layer,
             )
         elif dsa_impl == "intel_xpu":
-            if self.hisparse_coordinator is not None:
+            # The dense kernel attends to every key, which is DSA only while no
+            # query has more keys than index_topk; its causal mask also assumes
+            # a request's queries are its last rows, which strided interleave CP
+            # queries are not. Otherwise queries attend through their top-k rows.
+            if (
+                self.hisparse_coordinator is not None
+                or metadata.prefill_cp_sharded
+                or metadata.max_seq_len_k > self.dsa_index_topk
+            ):
                 if q_all is None:
                     q_all = concat_mla_absorb_q_general(q_nope, q_rope)
                 return self._forward_intel_xpu_sparse_prefill(
@@ -4777,13 +4785,10 @@ class DeepseekSparseAttnBackend(
         v_head_dim: int,
         topk_length: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Sparse prefill for XPU over HiSparse-translated slots.
+        """Sparse prefill for XPU: each query attends to its own top-k slots.
 
-        HiSparse holds only the swapped-in top-k rows in the device buffer, so
-        the dense path's page-indexed block table cannot address them: it is
-        built from logical locations and diverges from the device slots as soon
-        as a request takes a logical-only page. This consumes the translated
-        top-k slot list instead, which is what the swap-in actually filled.
+        Serves HiSparse (only the swapped-in top-k rows are on device), strided
+        interleave CP queries, and queries with more keys than index_topk.
         """
         from sgl_kernel.attention import flash_mla_sparse_fwd
 
@@ -4791,6 +4796,13 @@ class DeepseekSparseAttnBackend(
             # Padding helpers normally keep metadata rows aligned with q rows;
             # fall back to full-width compute if they ever diverge.
             topk_length = None
+
+        # Kernel constraint: it fuses 8 heads per workgroup, so pad the local
+        # heads (TP can leave fewer) with zero queries and drop their output.
+        num_heads = q_all.shape[1]
+        padded_heads = -(-num_heads // 8) * 8
+        if padded_heads != num_heads:
+            q_all = torch.nn.functional.pad(q_all, (0, 0, 0, padded_heads - num_heads))
 
         o, _, _ = flash_mla_sparse_fwd(
             q=q_all,
@@ -4800,7 +4812,7 @@ class DeepseekSparseAttnBackend(
             d_v=v_head_dim,
             topk_length=topk_length,
         )
-        return o
+        return o[:, :num_heads] if padded_heads != num_heads else o
 
     def _forward_aiter(
         self,
