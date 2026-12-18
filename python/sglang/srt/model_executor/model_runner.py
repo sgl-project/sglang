@@ -919,6 +919,9 @@ class ModelRunner:
             hf_config=self.model_config.hf_config,
             capture_tail_hooks=self.capture_tail_hooks,
             is_draft=self.is_draft_worker,
+            launch_provider=getattr(
+                self.server_args, "_nvidia_megakernel_provider", None
+            ),
         )
         allocate_mega_moe_buffers(self.model)
 

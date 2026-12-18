@@ -174,12 +174,20 @@ impl Runtime {
     /// unpinned.
     fn spawn_mm_pool(&self, workers: usize, ctx: Arc<crate::multi_modality::worker::MmContext>) {
         use crate::multi_modality::worker::{
-            MM_PUBLISHER_POOL, MM_WORKER_POOL, MmPublisher, MmWorker,
+            MM_PUBLISHER_POOL, MM_WORKER_POOL, MmPublisher, MmWorker, OffloadLane,
         };
         if !self.core.set_mm_processor(ctx.processor.clone()) {
-            tracing::warn!("MM workers started again; admission keeps the first processor");
+            tracing::warn!("MM workers started again; keeping the first pool");
+            return;
         }
         let workers = workers.max(1);
+        // The installed processor's limit, which admission also reads.
+        let offload = self.core.mm_offload_limit().map(|limit| {
+            OffloadLane::new(
+                self.mm_wiring.runtime.clone(),
+                limit.min(self.mm_wiring.stage_channel_cap).max(1),
+            )
+        });
         let mut threads = self.threads.lock().unwrap();
         let publishers = ctx.processor.feature_publishers();
         let publish_tx = (publishers > 0).then(|| {
@@ -216,8 +224,12 @@ impl Runtime {
                     ctx.clone(),
                     self.thread_panics.clone(),
                 );
-                match &publish_tx {
+                let worker = match &publish_tx {
                     Some(publish_tx) => worker.publishing_to(publish_tx.clone()),
+                    None => worker,
+                };
+                match &offload {
+                    Some(lane) => worker.offloading(lane.clone()),
                     None => worker,
                 }
             },
@@ -427,9 +439,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let (tokenizer_tx, tokenizer_rx) =
         flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
     // Encoding → MM worker pool. Bounded like the other stage edges so a slow
-    // pool back-pressures instead of buffering unboundedly.
-    let (mm_worker_tx, mm_worker_rx) =
-        flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
+    // pool back-pressures instead of buffering unboundedly; its own bound
+    // when `SGLANG_MM_QUEUE_CAPACITY` sets one.
+    let (mm_worker_tx, mm_worker_rx) = flume::bounded::<crate::message::request::Request>(
+        cfg.server_args
+            .mm_queue_capacity_or(cfg.rust_server_args.stage_channel_cap),
+    );
     let detokenizer_worker_num = cfg.server_args.detokenizer_worker_num;
     let mut detokenizer_tx = Vec::with_capacity(detokenizer_worker_num);
     let mut detokenizer_rx = Vec::with_capacity(detokenizer_worker_num);
@@ -590,6 +605,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             enabled: local_mm,
             tx: mm_worker_tx,
         };
+        let family_high_water = cfg.server_args.mm_family_admission_high_water;
         let mut parts = Some((tok_manager_rx, to_scheduler_tx)); // moved into the single worker
         let shutdown_rx = shutdown_rx.clone();
         spawn_pool("to-scheduler", cpus, 1, &panics, &mut threads, |_| {
@@ -603,6 +619,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 mm.clone(),
                 shutdown_rx.clone(),
             )
+            .with_family_admission(family_high_water)
         });
     }
 
@@ -639,6 +656,15 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     }
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
+    // Built here, so the MM pool can run offload futures on it; its worker
+    // and blocking threads pin on start.
+    let api_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.rust_server_args.http_api_worker_num)
+        .enable_all()
+        .on_thread_start(move || pin_current(cpus.as_ref()))
+        .build()
+        .expect("build api runtime");
+    let api_handle = api_runtime.handle().clone();
     let listeners_closed = Arc::new(AtomicBool::new(false));
     let own_listeners_closed = Arc::new(AtomicBool::new(false));
     let drain_end_gate = Arc::new(DrainEndGate::default());
@@ -669,15 +695,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
             .spawn(move || {
-                // This thread runs `block_on` (the listeners' accept loops);
-                // the runtime's worker and blocking threads pin on start.
+                // This thread runs `block_on` (the listeners' accept loops).
                 pin_current(cpus.as_ref());
-                let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder
-                    .worker_threads(cfg.rust_server_args.http_api_worker_num)
-                    .enable_all()
-                    .on_thread_start(move || pin_current(cpus.as_ref()));
-                let rt = builder.build().expect("build api runtime");
+                let rt = api_runtime;
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
@@ -687,15 +707,30 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         http_layer,
                         cfg.generate_hook.clone(),
                         cfg.generate_body_hook.clone(),
+                        cfg.keep_received_body,
                         shutdown_rx.clone(),
                         fatal_failure_tx,
                         hicache_manager,
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
+                        let kv_event_relay = cfg
+                            .server_args
+                            .deployment_info
+                            .kv_event_relay
+                            .as_ref()
+                            .map(|relay| {
+                                api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
+                            });
                         tokio::join!(
                             http,
-                            api_server::grpc::app::serve(listener, service, core, shutdown_rx)
+                            api_server::grpc::app::serve(
+                                listener,
+                                service,
+                                kv_event_relay,
+                                core,
+                                shutdown_rx
+                            )
                         );
                     } else {
                         http.await;
@@ -743,6 +778,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             tm_tx: tok_manager_tx,
             limits: tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args),
             tokenizer: mm_tokenizer,
+            runtime: api_handle,
+            stage_channel_cap: cfg.rust_server_args.stage_channel_cap,
         },
         core,
         pushed,
@@ -793,6 +830,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         }
     }
 
@@ -1309,6 +1347,62 @@ mod tests {
         rt.request_shutdown();
     }
 
+    /// A graceful drain ends the open `SubscribeKvEvents` streams, which never
+    /// end by themselves, instead of waiting out the graceful-close timeout.
+    #[test]
+    fn grpc_drain_ends_kv_event_streams() {
+        use sglang_api_types::api::v1::kv_events_client::KvEventsClient;
+        use std::time::Duration;
+
+        use crate::message::config::{DeploymentInfo, KvEventRelaySource};
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            deployment_info: DeploymentInfo {
+                // No publisher binds it: the stream stays open and idle.
+                kv_event_relay: Some(KvEventRelaySource {
+                    endpoint: format!("ipc:///tmp/sglang-test-{}", uuid::Uuid::new_v4()),
+                    block_size: 1,
+                }),
+                ..Default::default()
+            },
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        // Multi-threaded, as in `grpc_drains_with_http`.
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stream = client_runtime.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect("connect gRPC client");
+            KvEventsClient::new(channel)
+                .subscribe_kv_events(proto::SubscribeKvEventsRequest {})
+                .await
+                .expect("SubscribeKvEvents RPC")
+                .into_inner()
+        });
+
+        rt.begin_drain(false);
+        let status = client_runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), stream.message()).await
+            })
+            .expect("the drain left the KV event stream open")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        wait_drain_complete(&rt);
+        drop(stream);
+        rt.request_shutdown();
+    }
+
     /// Regression: `request_shutdown` must actually stop the API server — it joins
     /// the api thread once the listener closes, so the port stops accepting.
     /// (Previously it set an unread flag and the port kept accepting.)
@@ -1333,6 +1427,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1485,6 +1580,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1541,6 +1637,110 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// When `--metrics-server-port` runs the Python parent metrics listener,
+    /// `MetricsConfig::mount_metrics_route` is `false`: the offset-0 Rust
+    /// listener stops mounting `/metrics` (404) while still flushing frontend
+    /// samples into `PROMETHEUS_MULTIPROC_DIR`.
+    #[test]
+    fn mount_metrics_route_toggle_gates_base_listener_and_keeps_flushing() {
+        use std::io::{Read, Write};
+
+        use crate::message::config::{MetricsConfig, should_mount_metrics_listener};
+
+        // Exercise the exact `lib.rs` listener-gating helper directly.
+        let probe_dir = std::env::temp_dir();
+        let default_cfg = MetricsConfig::for_dir(&probe_dir);
+        assert!(default_cfg.mount_metrics_route);
+        let disabled_cfg = MetricsConfig {
+            mount_metrics_route: false,
+            ..MetricsConfig::for_dir(&probe_dir)
+        };
+        assert!(should_mount_metrics_listener(None, Some(&default_cfg)));
+        assert!(should_mount_metrics_listener(Some(0), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(None, Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(0), Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&disabled_cfg)));
+        assert!(should_mount_metrics_listener(None, None));
+        assert!(!should_mount_metrics_listener(Some(1), None));
+
+        for (mount_metrics_route, expected) in [(true, "200"), (false, "404")] {
+            // Exclusively create a brand-new multiproc_dir per leg (never
+            // pre-clean an existing path) so each leg owns an empty directory.
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            let dir = (0u64..1000)
+                .find_map(|attempt| {
+                    let candidate = base.join(format!(
+                        "runtime-mount-metrics-route-{pid}-{mount_metrics_route}-{attempt}"
+                    ));
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => Some(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(err) => panic!(
+                            "failed to create isolated multiproc dir {}: {err}",
+                            candidate.display()
+                        ),
+                    }
+                })
+                .expect("exhausted unique multiproc dir attempts");
+
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let metrics_cfg = MetricsConfig {
+                mount_metrics_route,
+                ..MetricsConfig::for_dir(&dir)
+            };
+            cfg.rust_server_args.metrics_listener =
+                should_mount_metrics_listener(None, Some(&metrics_cfg));
+            cfg.server_args = Arc::new(ServerArgs {
+                metrics: Some(metrics_cfg),
+                ..test_server_args()
+            });
+            let rt = start(cfg, None).expect("start runtime");
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            if !mount_metrics_route {
+                // Verify the periodic frontend flush task writes fresh `.db` files
+                // into this leg's empty `multiproc_dir` even without `/metrics`.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut wrote_nonempty_db = false;
+                while std::time::Instant::now() < deadline {
+                    if std::fs::read_dir(&dir)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .any(|e| {
+                            e.path().extension().and_then(|s| s.to_str()) == Some("db")
+                                && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                        })
+                    {
+                        wrote_nonempty_db = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert!(
+                    wrote_nonempty_db,
+                    "expected periodic frontend flush to write non-empty .db file under {}",
+                    dir.display()
+                );
+            }
+            rt.request_shutdown();
+            let status = response.split(' ').nth(1).unwrap_or_default();
+            assert_eq!(
+                status, expected,
+                "mount_metrics_route={mount_metrics_route}"
+            );
+            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
     /// Regression: a >2MB body must reach the JSON layer and fail on its
     /// *content* (unknown field → 4xx), never on size (413).
     #[test]
@@ -1564,6 +1764,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -2151,6 +2352,7 @@ mod tests {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),

@@ -35,13 +35,23 @@ register_op("moe.shared_expert_gate", KernelBackend.TRITON, spec.CUDA_SM90_PLUS)
 register_op(
     "moe.beam_decode_gemv",
     KernelBackend.TRITON,
-    capabilities=frozenset(
-        {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
-    ),
+    capabilities=spec.CUDA_SM103_ONLY,
 )
 register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
+
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="prims_ts_routes",
+    )
+del _fn
 
 register_op(
     "moe.moe_align_block_size",
@@ -272,31 +282,23 @@ del _mod, _fn
 register_op(
     "moe.multi_router_topk", KernelBackend.TRITON, spec.CUDA_ONLY, module="multi_router"
 )
-for _fn in (
-    "nvfp4_routed_quantize",
-    "nvfp4_routed_swiglu_quantize",
-    "mxfp8_routed_quantize",
-    "mxfp8_routed_swiglu_quantize",
+for _mod, _fn in (
+    ("inkling2_experts_sm120", "nvfp4_routed_quantize"),
+    ("inkling2_experts_sm120", "nvfp4_routed_swiglu_quantize"),
+    ("inkling2_experts_sm120", "mxfp8_routed_quantize"),
+    ("inkling2_experts_sm120", "mxfp8_routed_swiglu_quantize"),
+    ("inkling2_moe_lowm_sm120", "route_topk_meta_lowm"),
+    ("inkling2_moe_lowm_sm120", "route_metadata_lowm"),
+    ("inkling2_moe_lowm_sm120", "nvfp4_quant_dedup_lowm"),
+    ("inkling2_moe_lowm_sm120", "moe_combine_bf16"),
 ):
     register_op(
         f"moe.inkling2_{_fn}_sm120",
         KernelBackend.JIT,
         spec.CUDA_SM12X,
-        target=f"sglang.kernels.ops.moe.inkling2_experts_sm120:{_fn}",
+        target=f"sglang.kernels.ops.moe.{_mod}:{_fn}",
     )
-for _fn in (
-    "route_topk_meta_lowm",
-    "route_metadata_lowm",
-    "nvfp4_quant_dedup_lowm",
-    "moe_combine_bf16",
-):
-    register_op(
-        f"moe.inkling2_{_fn}_sm120",
-        KernelBackend.JIT,
-        spec.CUDA_SM12X,
-        target=f"sglang.kernels.ops.moe.inkling2_moe_lowm_sm120:{_fn}",
-    )
-del _fn
+del _mod, _fn
 
 
 for _name in ("dispatch", "grouped_w4a8_linear"):
@@ -307,11 +309,5 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
     )
 del _name
-register_kernel(
-    KernelSpec(
-        op="moe.routed_bf16_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.moe.routed_bf16_sm120:routed_bf16_sm120",
-        capabilities=_SM120,
-    )
-)
+
+register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)

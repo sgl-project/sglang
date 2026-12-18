@@ -5,7 +5,7 @@ Runtime plans/providers select implementations; this package records lazy metada
 
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.spec import KernelBackend
 
 # Triton kernels registered for inventory. Import them from their modules.
 _TRITON_KERNELS = [
@@ -80,9 +80,7 @@ for _fn in _ENGINE_CUTE_DSL_KERNELS:
         f"lora.{_fn}",
         KernelBackend.CUTE_DSL,
         module="moe.cutedsl.api",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
-        ),
+        capabilities=spec.CUDA_SM9X_SM10X,
     )
 del _fn
 

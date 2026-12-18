@@ -3995,6 +3995,14 @@ class DeepseekV4AttnBackend(
             proj = compressor.project_fused(x) if projected is None else projected
             out_loc = core.c2_out_loc
 
+        # A prefill graph break passes only live rows, while the KV and
+        # index-K locations in the shared metadata still span the bucket.
+        raw_out_loc = core.raw_out_loc
+        if extend_offsets is not None and raw_out_loc.shape[0] > pos.shape[0]:
+            raw_out_loc = raw_out_loc[: pos.shape[0]]
+            if out_loc is not None:
+                out_loc = out_loc[: pos.shape[0]]
+
         indexer = layer.indexer
         owns_k = indexer is not None and indexer.owns_k
         split_index_k = owns_k and pool.low_ratio_index_k_is_split(layer_id)
@@ -4011,7 +4019,7 @@ class DeepseekV4AttnBackend(
                 freqs_cis=freqs_cis,
                 pos=pos,
                 req=req,
-                raw_out_loc=core.raw_out_loc,
+                raw_out_loc=raw_out_loc,
                 out_loc=out_loc,
                 kv_cache=kv_cache,
                 index_k_cache=index_k_cache,
@@ -4030,7 +4038,7 @@ class DeepseekV4AttnBackend(
                 proj,
                 compressor.norm.weight.data,
                 pos,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,
@@ -4047,7 +4055,7 @@ class DeepseekV4AttnBackend(
                 compressor.norm.weight.data,
                 pos,
                 req,
-                core.raw_out_loc,
+                raw_out_loc,
                 compressor.norm.eps,
                 freqs_cis,
                 kv_cache,

@@ -188,8 +188,9 @@ deployment commands and benchmark data, see
 ## Functional verification
 
 The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
-Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
-`docker exec -it ${NAME} bash` session) and invoke the model:
+Once the logs print `The server is fired up and ready to roll!`, open another terminal on the host (or run
+`docker exec -it sglang-kimi-k2-6 bash` to enter another container session; replace the container name if you
+changed `NAME` during installation) and invoke the model:
 
 ```shell
 curl http://127.0.0.1:6688/v1/chat/completions \

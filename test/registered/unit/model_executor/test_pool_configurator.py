@@ -31,6 +31,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 KV_SIZE = 2  # bf16
 
 
+def _make_configurator(mr):
+    # Import while the caller's mock_cpu_env is active.
+    from sglang.srt.model_executor.pool_configurator import (
+        create_memory_pool_configurator,
+    )
+
+    return create_memory_pool_configurator(mr)
+
+
 def _full_per_token(mr):
     mc = mr.model_config
     return mc.get_num_kv_heads(1) * (mc.head_dim + mc.v_head_dim) * KV_SIZE
@@ -63,11 +72,7 @@ class TestDefaultConfigurator(CustomTestCase):
     def _run(self, available_bytes, page_size=1, **kwargs):
         mr = _make_model_runner(self, page_size=page_size, **kwargs)
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available_bytes, page_size)
         return mr, cfg, config
 
@@ -118,11 +123,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
     def _run(self, available_bytes, **kwargs):
         mr = self._make_swa_runner(**kwargs)
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available_bytes, get_schedule().page_size)
         return mr, cfg, config
 
@@ -169,11 +170,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         for available in (10_000_000, 256 * 1024 * 1024):
             with self.subTest(available=available):
                 with mock_cpu_env():
-                    from sglang.srt.model_executor.pool_configurator import (
-                        create_memory_pool_configurator,
-                    )
-
-                    cfg = create_memory_pool_configurator(mr)
+                    cfg = _make_configurator(mr)
                     config = cfg.calculate_pool_sizes(available, 1)
                 full_tokens = config.full_max_total_num_tokens
                 self.assertGreater(full_tokens, 0)
@@ -255,11 +252,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             include_reserved_draft_page=False,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size)
 
         full_tokens = config.full_max_total_num_tokens
@@ -300,11 +293,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         )
 
         with mock_cpu_env(kv_size=2):
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         expected_full_per_token = 576 * 2
@@ -394,11 +383,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_overlap_schedule=True,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=4)
 
         # decode_alloc = reach = 2 * max(2 pages * 4 * topk 2, 5) + 3 = 35;
@@ -430,11 +415,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_overlap_schedule=False,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         self.assertEqual(config.swa_max_total_num_tokens, 91)
@@ -461,11 +442,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_swa_num_layers = 1
 
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         full_tokens = config.full_max_total_num_tokens
@@ -491,11 +468,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disaggregation_mode="decode",
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         # disagg decode drops the prefill term: per req = 4 + 1 + 4 + 1 = 10.
@@ -520,11 +493,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disable_overlap_schedule=False,  # overlap -> 2 chunks in flight
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=4)
 
         # per req = trailing(window(8) + eviction(4) + page(4)) + decode_alloc(4)
@@ -553,11 +522,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
             disaggregation_decode_extra_slots=2,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         # active per req = 4 + 1 + 4 + 1 = 10 for the 10 running requests; the 2
@@ -598,11 +563,7 @@ class TestPerWorkerRequestSplit(CustomTestCase):
         )
         mr.attn_dp_size = 4
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(1_000_000, page_size=1)
 
         # One request per worker at 4 + 1 + 4 + 1 = 10 SWA tokens, the same
@@ -625,11 +586,7 @@ class TestAllSWAConfigurator(CustomTestCase):
             **kwargs,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available_bytes, page_size)
         return mr, cfg, config
 
@@ -667,11 +624,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_num_layers = eagle_draft_num_layers
 
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, 1)
 
         full_pt = _full_per_token(mr)
@@ -715,11 +668,7 @@ class TestEagleConfigurator(CustomTestCase):
                         mock_cpu_env(tp_size=tp_size),
                         get_parallel().override(attn_dcp_size=dcp_size),
                     ):
-                        from sglang.srt.model_executor.pool_configurator import (
-                            create_memory_pool_configurator,
-                        )
-
-                        cfg = create_memory_pool_configurator(mr)
+                        cfg = _make_configurator(mr)
                         config = cfg.calculate_pool_sizes(available, 1)
 
                     if use_mla_backend:
@@ -761,11 +710,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
 
         with mock_cpu_env(kv_size=1):
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         actual_bytes_per_token = (
@@ -807,11 +752,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_num_layers = draft_num_layers
 
         with mock_cpu_env(kv_size=1):
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         actual_bytes_per_token = (
@@ -878,11 +819,7 @@ class TestEagleConfigurator(CustomTestCase):
         mr.spec_aux_config.eagle_draft_swa_num_layers = 1
 
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             config = cfg.calculate_pool_sizes(available, page_size=1)
 
         full_tokens = config.full_max_total_num_tokens
@@ -1058,11 +995,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 draft_model_config=None,
             )
             with mock_cpu_env():
-                from sglang.srt.model_executor.pool_configurator import (
-                    create_memory_pool_configurator,
-                )
-
-                cfg = create_memory_pool_configurator(mr)
+                cfg = _make_configurator(mr)
                 config = cfg.calculate_pool_sizes(available, get_schedule().page_size)
             return config.full_max_total_num_tokens
 
@@ -1085,11 +1018,7 @@ class TestSWAPoolFloor(CustomTestCase):
             sliding_window_size=window,
         )
         with mock_cpu_env():
-            from sglang.srt.model_executor.pool_configurator import (
-                create_memory_pool_configurator,
-            )
-
-            cfg = create_memory_pool_configurator(mr)
+            cfg = _make_configurator(mr)
             return cfg.calculate_pool_sizes_from_max_tokens(max_tokens, page_size)
 
     def test_hybrid_swa_rejects_single_page_pool(self):

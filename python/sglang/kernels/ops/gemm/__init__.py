@@ -660,12 +660,5 @@ register_op(
 )
 
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
-    register_kernel(
-        KernelSpec(
-            op=f"gemm.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.gemm.hc_mix_sm120:{_fn}",
-            capabilities=_SM120,
-        )
-    )
+    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
 del _fn

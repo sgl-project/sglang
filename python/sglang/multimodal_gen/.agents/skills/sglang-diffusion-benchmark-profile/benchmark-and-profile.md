@@ -137,8 +137,7 @@ PYTHONPATH=python python3 "$BENCH_PY" \
 ```
 
 The helper defaults to eager. Add `--torch-compile` only for a labeled compile
-control. `--no-torch-compile` remains accepted for compatibility but is no
-longer required.
+control.
 
 Run one explicit quality or BCG comparator with `--quality {exact,lossless,high}` and
 `--breakable-cuda-graph`. BCG and `torch.compile` are intentionally mutually
@@ -706,8 +705,7 @@ PYTHONPATH=python python3 "$BENCH_PY" \
 ```
 
 Keep model shape, seed, and GPU topology fixed for every comparison. Save one
-reference image or video before changing code. If the active task requires
-`torch.compile` off, add `--no-torch-compile` here too.
+reference image or video before changing code.
 
 MiniMax-H3 always requires eager mode for consistency ground truth. The
 `minimax-h3-t2va` helper preset enforces it, and manual H3 profile commands

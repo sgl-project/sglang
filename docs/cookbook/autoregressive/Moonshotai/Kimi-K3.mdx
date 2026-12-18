@@ -105,8 +105,7 @@ decode attention. DCP shards the target MLA KV cache; RadixArk DSPARK's draft KV
 remains replicated. DCP relies on
 [AITER DCP support (#34432)](https://github.com/sgl-project/sglang/pull/34432) and
 the [DCP KV-free fix (#38941)](https://github.com/sgl-project/sglang/pull/38941).
-No source overlay is required for DCP. This recipe remains **Final Verification
-In Progress**; the recorded speed numbers use their original configurations and
+No source overlay is required for DCP. This recipe remains **Verifying**. The recorded speed numbers use their original configurations and
 do not validate the DCP8 recipe.
 
 ### Mamba ratio calculator
@@ -154,8 +153,7 @@ available at launch.
 
 The B300 1×8 `Unified` Low-Latency and Balanced cells are **Verified** — a speed round on the final
 weights is published below — and all four Ascend NPU cells (A3 `Unified`, `Prefill`, `Decode`, and
-950PR/DT `Unified`) are **Verified** as well. Every other cell is still marked **Final Verification
-In Progress**: the recipe runs, but its serving round on the final weights and current code is still
+950PR/DT `Unified`) are **Verified** as well. Every other cell is still marked **Verifying**: the recipe runs, but its serving round on the final weights and current code is still
 open. Accuracy has not been re-measured on any cell — re-measure before you rely on one.
 </Note>
 
@@ -419,7 +417,7 @@ K3's hybrid HiCache tiers the paged MLA KV **and** the KDA/mamba state across L1
 
 PD splits prefill and decode into separate server groups; because K3 is hybrid, the transfer moves **both** the paged MLA KV and the KDA recurrent state.
 
-- **Transfer**: the CUDA cells emit **NiXL** (RDMA); Mooncake stays selectable in the Playground. The Ascend NPU cells emit `--disaggregation-transfer-backend ascend` — the KV/KDA transfer rides the Ascend memory fabric instead (see [below](#npu-pd)).
+- **Transfer**: the CUDA cells emit **NIXL** (RDMA); Mooncake stays selectable in the Playground. The Ascend NPU cells emit `--disaggregation-transfer-backend ascend` — the KV/KDA transfer rides the Ascend memory fabric instead (see [below](#npu-pd)).
 - **Ports**: prefill `30000`, decode `30100` (derived ZMQ/dist ranges must not collide on a shared host).
 - **Decode state pool**: radix cache disabled — one slot per request; `--mamba-radix-cache-strategy` is inert. Keep `--disaggregation-decode-extra-slots` pinned: unpinned it defaults to twice the batch below 32 requests and **zero** above.
 

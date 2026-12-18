@@ -1882,7 +1882,7 @@
                 ]
               },
               {
-                "group": "Disaggregated serving",
+                "group": "Disaggregated Serving",
                 "pages": [
                   "docs/sglang-diffusion/disaggregation",
                   "docs/sglang-diffusion/disaggregation/stage-deployments",
