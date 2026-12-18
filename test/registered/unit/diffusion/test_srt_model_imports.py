@@ -9,6 +9,11 @@ these models use are not listed: they reach most srt models, and listing them
 would run diffusion on most srt layer changes.
 """
 
+import sys
+
+import pytest
+
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.ci.path_routing import (
     expand_braces,
     imported_modules,
@@ -17,6 +22,8 @@ from sglang.test.ci.path_routing import (
     module_paths,
     under,
 )
+
+register_cpu_ci(est_time=25, suite="base-a-test-cpu")
 
 ROUTED_PACKAGES = ("sglang.srt.models", "sglang.srt.layers.attention")
 
@@ -74,6 +81,30 @@ def test_diffusion_srt_models_lists_only_reached_modules():
 
 def test_diffusion_filters_include_diffusion_srt_models():
     filters = load_filters()
-    for name in ("multimodal_gen", "multimodal_gen_server"):
+    for name in ("multimodal_gen", "multimodal_gen_gpu", "multimodal_gen_server"):
         missing = [g for g in filters["diffusion_srt_models"] if g not in filters[name]]
         assert missing == [], f"{name} lacks diffusion_srt_models globs: {missing}"
+
+
+def test_metrics_smoke_excludes_direct_diffusion_imports():
+    # the smoke covers indirect SRT dependencies of LLaDA, not shared server code
+    filters = load_filters()
+    smoke = matcher(filters["diffusion_metrics"])
+    paths = module_paths()
+    directly_used = {
+        paths[dep]
+        for module in paths
+        if under(module, "sglang.multimodal_gen")
+        for dep in imported_modules(module)
+        if under(dep, "sglang.srt.observability")
+    }
+    smoke_paths = {p for p in paths.values() if smoke(p)}
+    assert "python/sglang/srt/observability/metrics_collector.py" in smoke_paths
+    assert not directly_used & smoke_paths
+    for name in ("multimodal_gen_gpu", "multimodal_gen_server"):
+        routed = matcher(filters[name])
+        assert all(routed(path) for path in directly_used | smoke_paths)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
