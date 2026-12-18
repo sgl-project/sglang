@@ -1031,7 +1031,10 @@ def _handle_dspark(server_args: ServerArgs) -> None:
     if draft_config is not None:
         _publish_dspark_mla_draft_backend(server_args, draft_config)
 
-    gamma: Optional[int] = None
+    checkpoint_gamma: Optional[int] = (
+        draft_config.resolve_gamma(default=None) if draft_config is not None else None
+    )
+
     if cfg.speculative_dspark_block_size is not None:
         if int(cfg.speculative_dspark_block_size) <= 0:
             raise ValueError(
@@ -1039,24 +1042,14 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 f"got {cfg.speculative_dspark_block_size}."
             )
         gamma = int(cfg.speculative_dspark_block_size)
-    else:
-        if draft_config is not None:
-            gamma = draft_config.resolve_gamma(default=None)
-        if gamma is None and cfg.speculative_num_draft_tokens is None:
-            gamma = DEFAULT_DSPARK_GAMMA
-            logger.warning(
-                "DSpark gamma is not set; defaulting to %d.",
-                gamma,
-            )
-
-    if gamma is not None:
-        verify_window = int(gamma) + 1
+        verify_window = gamma + 1
         if (
             cfg.speculative_num_draft_tokens is not None
             and int(cfg.speculative_num_draft_tokens) != verify_window
         ):
             raise ValueError(
-                "DSpark speculative_num_draft_tokens must equal gamma + 1 "
+                "DSpark speculative_num_draft_tokens must equal "
+                "speculative_dspark_block_size + 1 "
                 f"(= {verify_window} for gamma={gamma}), but got "
                 f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens}."
             )
@@ -1064,6 +1057,19 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             server_args,
             "_handle_dspark",
             speculative_num_draft_tokens=verify_window,
+        )
+    elif cfg.speculative_num_draft_tokens is None:
+        gamma = checkpoint_gamma
+        if gamma is None:
+            gamma = DEFAULT_DSPARK_GAMMA
+            logger.warning(
+                "DSpark gamma is not set; defaulting to %d.",
+                gamma,
+            )
+        declare_resolution(
+            server_args,
+            "_handle_dspark",
+            speculative_num_draft_tokens=int(gamma) + 1,
         )
 
     if cfg.speculative_num_draft_tokens is None:
@@ -1075,6 +1081,15 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         raise ValueError(
             "DSpark speculative_num_draft_tokens must be >= 2 (= gamma + 1), "
             f"got {cfg.speculative_num_draft_tokens}."
+        )
+    resolved_gamma = int(cfg.speculative_num_draft_tokens) - 1
+    if checkpoint_gamma is not None and resolved_gamma != int(checkpoint_gamma):
+        logger.warning(
+            "DSpark overriding draft checkpoint block_size=%d with gamma=%d "
+            "(speculative_num_draft_tokens=%d).",
+            int(checkpoint_gamma),
+            resolved_gamma,
+            int(cfg.speculative_num_draft_tokens),
         )
 
     if cfg.max_running_requests is None:

@@ -839,12 +839,14 @@ def _grouped_conv(hidden_states, delta, base, block_size, num_groups, group_size
     blocks = hidden_states.unflatten(-1, (num_groups, group_size))
     coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
     out = coefficients[:, 0] * blocks
+    if hidden_states.shape[0] == 0:
+        return out.flatten(-2)
     position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
     if block_size & (block_size - 1) == 0:
         position = position & (block_size - 1)
     else:
         position = position % block_size
-    for tap in range(1, taps):
+    for tap in range(1, min(taps, block_size)):
         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
         shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, 0)
         out = out + coefficients[:, tap] * shifted

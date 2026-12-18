@@ -164,8 +164,8 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
     Reads the *resolving* configuration, not the bags: the speculative hook
     calls this from inside resolution, where no bag exists yet -- and the
     caller swallows exceptions, so a bag read here does not fail loudly, it
-    silently drops the checkpoint's gamma and the cross-check with
-    `--speculative-num-draft-tokens` along with it.
+    silently drops the checkpoint's gamma and falls back to the default
+    gamma resolution instead.
     """
 
     resolving = resolved_view(server_args)

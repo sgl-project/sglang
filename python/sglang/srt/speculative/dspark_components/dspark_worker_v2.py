@@ -345,6 +345,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
         self.speculative_num_draft_tokens = self.verify_num_draft_tokens
         self._mask_token_id = runtime_config.mask_token_id
+        if hasattr(self.draft_model, "set_block_size"):
+            with draft_model_scope():
+                self.draft_model.set_block_size(self.query_token_num)
 
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(get_dp_tp_group())
