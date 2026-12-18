@@ -37,6 +37,10 @@ class _ServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == traffic_requests.BACKEND_API_PATHS["trt"]:
+            return self._stream_chunk({"text_output": "hi"})
+        if self.path == traffic_requests.BACKEND_API_PATHS["truss"]:
+            return self._stream_chunk({"choices": [{"text": "hi"}]})
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
@@ -46,6 +50,12 @@ class _ServerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(payload)
+
+    def _stream_chunk(self, chunk):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
 
     def do_GET(self):  # noqa: N802
         self.send_response(404)
@@ -79,7 +89,7 @@ class _BenchmarkRunTestCase(CustomTestCase):
             use_trace_timestamps=use_trace_timestamps,
             warmup_requests=0,
             disable_tqdm=True,
-            disable_stream=True,
+            disable_stream=extra_args.pop("disable_stream", True),
             disable_ignore_eos=True,
             output_file=os.path.join(self.output_dir.name, "result.jsonl"),
             **extra_args,
@@ -88,9 +98,10 @@ class _BenchmarkRunTestCase(CustomTestCase):
 
     def _benchmark(self, rows, args):
         base_url = f"http://127.0.0.1:{self.server.server_port}"
+        backend = traffic_requests.args_or_global(args).backend
         return asyncio.run(
             benchmark(
-                api_url=base_url + "/v1/chat/completions",
+                api_url=base_url + traffic_requests.BACKEND_API_PATHS[backend],
                 base_url=base_url,
                 model_id="dummy-model",
                 tokenizer=_Tokenizer(),
@@ -139,6 +150,22 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
 
 
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
+    def test_sequential_streams_do_not_overlap(self):
+        rows = [
+            DatasetRow(prompt="hello", prompt_len=1, output_len=1) for _ in range(2)
+        ]
+        for backend in ("trt", "truss"):
+            with self.subTest(backend=backend):
+                result = self._run(
+                    rows,
+                    backend=backend,
+                    disable_stream=False,
+                    max_concurrency=1,
+                    steady_state_concurrency_ratio=1.0,
+                )
+                self.assertEqual(result["completed"], 2)
+                self.assertEqual(result["steady_state"]["peak_concurrency"], 1)
+
     def test_ratio_adds_a_steady_state_report(self):
         rows = [
             DatasetRow(prompt=f"p{i}", prompt_len=1, output_len=1) for i in range(4)
