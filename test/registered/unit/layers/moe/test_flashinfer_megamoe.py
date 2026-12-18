@@ -670,6 +670,20 @@ def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
             assert torch.equal(sf.view(torch.uint8), scale_byte)
         return weights
 
+    # Init keywords the adapter may pass to FlashInfer's SM107 config classes;
+    # only the MXFP8 class takes `kind`, and an unknown keyword raises TypeError.
+    def mxfp4_config(
+        *, intermediate_size, top_k, gate_up_clamp=None, in_kernel_fc2_reduce=False
+    ):
+        return types.SimpleNamespace(
+            intermediate_size=intermediate_size,
+            top_k=top_k,
+            gate_up_clamp=gate_up_clamp,
+        )
+
+    def mxfp8_config(*, kind="mxfp8_e4m3", **kwargs):
+        return mxfp4_config(**kwargs)
+
     fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
     fake_moe_ep.MoEWeightPack = types.SimpleNamespace
     fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = preprocess
@@ -679,7 +693,7 @@ def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
         if packed_fp4
         else "Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig"
     )
-    setattr(fake_moe_ep, config_name, types.SimpleNamespace)
+    setattr(fake_moe_ep, config_name, mxfp4_config if packed_fp4 else mxfp8_config)
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
     monkeypatch.setattr(adapter, "_bind_transformed_weights", lambda *a, **kw: None)
     monkeypatch.setattr(
