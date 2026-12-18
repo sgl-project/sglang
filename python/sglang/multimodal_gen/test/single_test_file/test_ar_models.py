@@ -16,6 +16,8 @@ import os
 import unittest
 from pathlib import Path
 
+import torch
+
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.test.test_utils import (
     DEFAULT_AR_MODEL_NAME_FOR_TEST,
@@ -105,7 +107,7 @@ class ARCluster(DisaggCluster):
     def _launch_diffusion_server(self) -> None:
         gpus = self.gpu_layout["ar"]
         num_gpus = str(len(gpus))
-        log = _LOG_DIR / f"diffusion_server.log"
+        log = _LOG_DIR / "diffusion_server.log"
         self._logs["server"] = log
 
         cmd = [
@@ -128,6 +130,9 @@ class ARCluster(DisaggCluster):
             "--warmup-mode",
             "off",
         ]
+        if torch.version.hip:
+            # A cold AITER prefill build can exceed the 100s encoder read timeout.
+            cmd.extend(["--srt-encoder-timeout", "300"])
         proc = self._start_proc(cmd, log)
         try:
             wait_for_server_health(
