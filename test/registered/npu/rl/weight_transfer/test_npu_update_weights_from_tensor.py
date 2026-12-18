@@ -7,6 +7,7 @@ becomes its own test class, so new models only add a ``WeightUpdateModelCase``.
 
 import os
 import unittest
+from math import prod
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -108,6 +109,7 @@ class TestNpuNzWeightCopy(CustomTestCase):
         self.layer = SimpleNamespace(
             moe_runner_config=SimpleNamespace(is_gated=True),
             quant_method=None,
+            quant_config=None,
             use_padded_loading=False,
             use_presharded_weights=True,
         )
@@ -190,6 +192,42 @@ class TestNpuNzWeightCopy(CustomTestCase):
         # NZ pads the two 255-row projections to 512 physical rows.
         for budget in (2, 3, 4):
             self._check_stack(rows=255, windowed=True, flat_src=True, budget=budget)
+
+    def test_cpu_checkpoint_slices_preserve_adjacent_nz_experts(self):
+        from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        self.layer.use_presharded_weights = False
+        self.layer.moe_tp_size, self.layer.moe_tp_rank = 2, 1
+        for shard, shape, src_shape, dim in (
+            ("w1", (5, 512, 128), (2, 480, 128), 1),
+            ("w3", (5, 512, 128), (2, 480, 128), 1),
+            ("w2", (5, 128, 256), (128, 480), 1),
+        ):
+            with self.subTest(shard=shard):
+                expected = torch.full(shape, -1, dtype=torch.bfloat16)
+                actual = self._nz(expected)
+                addr = actual.data_ptr()
+                source = (
+                    torch.arange(prod(src_shape))
+                    .reshape(src_shape)
+                    .remainder(127)
+                    .bfloat16()
+                )
+                if shard == "w2":
+                    FusedMoE._load_w2(self.layer, actual[2], dim, shard, source)
+                    ref = expected[2]
+                else:
+                    FusedMoE._load_w13(self.layer, actual[2:4], dim, shard, source)
+                    ref = expected[2:4].chunk(2, dim)[shard == "w3"]
+                ref.narrow(dim, 0, 240).copy_(source.narrow(dim, 240, 240))
+                ref.narrow(dim, 240, 16).zero_()
+                self.assertEqual(actual.data_ptr(), addr)
+                self.assertEqual(
+                    torch.ops.npu.get_npu_format(actual),
+                    NPUACLFormat.ACL_FORMAT_FRACTAL_NZ,
+                )
+                torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 class _TensorSuite:

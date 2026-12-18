@@ -1,6 +1,7 @@
 import functools
 import logging
 import sys
+import threading
 from enum import IntEnum
 from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
@@ -483,6 +484,32 @@ def npu_format_cast(
 
 
 _NZ_CLONE_LIMIT_BYTES = 64 * 1024 * 1024
+_NZ_EXPERT_WRITE_LOCK = threading.Lock()
+
+
+def _nz_expert_blocks(full: torch.Tensor, first: int, end: int) -> torch.Tensor:
+    """Borrow complete expert blocks with an independent NZ descriptor."""
+    import torch_npu
+
+    storage = full.untyped_storage()
+    physical = torch.ops.npu.get_storage_size(full)
+    if (
+        physical < full.numel()
+        or physical % len(full)
+        or physical * full.element_size() > storage.nbytes()
+    ):
+        raise ValueError("Invalid physical storage size for Ascend NZ experts")
+    expert_bytes = physical // len(full) * full.element_size()
+    return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
+        dict(
+            dtype=full.dtype,
+            size=(end - first, *full.shape[1:]),
+            stride=full.stride(),
+            storage_offset=0,
+            npu_format=NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value,
+        ),
+        storage[first * expert_bytes : end * expert_bytes],
+    )
 
 
 def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
@@ -508,37 +535,100 @@ def _nz_expert_window(dst: torch.Tensor) -> torch.Tensor:
     first, offset = divmod(dst.storage_offset(), full.stride(0))
     row, col = divmod(offset, full.size(2))
     end = first + len(dst)
-    physical = torch.ops.npu.get_storage_size(full)
-    if (
-        col
-        or end > len(full)
-        or row + dst.size(1) > full.size(1)
-        or physical < full.numel()
-        or physical % len(full)
-        or physical * full.element_size() > storage.nbytes()
-    ):
+    if col or end > len(full) or row + dst.size(1) > full.size(1):
         return dst
 
-    expert_bytes = physical // len(full) * full.element_size()
-    window = torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
-        dict(
-            dtype=full.dtype,
-            size=(len(dst), *full.shape[1:]),
-            stride=full.stride(),
-            storage_offset=0,
-            npu_format=NPUACLFormat.ACL_FORMAT_FRACTAL_NZ.value,
-        ),
-        storage[first * expert_bytes : end * expert_bytes],
-    )
+    try:
+        window = _nz_expert_blocks(full, first, end)
+    except ValueError:
+        return dst
     window = window.narrow(1, row, dst.size(1))
     logger.info_once("Using expert-windowed NZ conversion for MoE w13 weight updates.")
     return window
 
 
-def load_moe_w13(
+def _load_cpu_bf16_nz_experts(
+    dst: torch.Tensor, src: torch.Tensor, shard_dim: int
+) -> None:
+    import torch_npu
+
+    full = torch_npu._C._tensor_construct_from_storage(dst.untyped_storage())
+    count = dst.size(0) if dst.ndim == 3 else 1
+    if (
+        full.ndim != 3
+        or full.dtype != dst.dtype
+        or not full.is_contiguous()
+        or not full.numel()
+        or full.stride(0) != full.size(1) * full.size(2)
+        or dst.stride() != full.stride()[-dst.ndim :]
+    ):
+        raise ValueError("Expected a slice of a contiguous Ascend NZ expert stack")
+    # Tensor offsets are logical; expert block offsets in storage may include padding.
+    first, offset = divmod(dst.storage_offset(), full.stride(0))
+    row, col = divmod(offset, full.size(2))
+    rows, cols = dst.shape[-2:]
+    if (
+        first + count > full.size(0)
+        or row + rows > full.size(1)
+        or col + cols > full.size(2)
+    ):
+        raise ValueError("Ascend NZ weight slice crosses an expert boundary")
+
+    # Gate and up projections can be loaded by different threads into the same
+    # expert. Enqueue each read-modify-write together on the same device stream.
+    current = torch.npu.current_stream(dst.device)
+    stream = torch.npu.default_stream(dst.device)
+    with _NZ_EXPERT_WRITE_LOCK, torch.npu.stream(stream):
+        if current != stream:
+            stream.wait_stream(current)
+        try:
+            for i in range(count):
+                block = _nz_expert_blocks(full, first + i, first + i + 1)
+                nd = torch_npu.npu_format_cast(block, NPUACLFormat.ACL_FORMAT_ND)
+                target = nd[:, row : row + rows, col : col + cols]
+                if dst.ndim == 2:
+                    _load_moe_slice(target[0], src, shard_dim)
+                else:
+                    _load_moe_slice(target, src[i : i + 1], shard_dim)
+                block.copy_(
+                    torch_npu.npu_format_cast(nd, NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+                )
+        finally:
+            if current != stream:
+                current.wait_stream(stream)
+
+
+def load_moe_weight(
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    shard_dim: int,
+    *,
+    is_w13: bool = False,
+) -> None:
+    if (
+        src.device.type == "cpu"
+        and dst.device.type == "npu"
+        and dst.dtype == torch.bfloat16
+        and dst.ndim in (2, 3)
+        and src.ndim == dst.ndim
+        and (dst.ndim == 2 or src.size(0) == dst.size(0))
+        and dst.numel()
+        and torch.ops.npu.get_npu_format(dst) == NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+    ):
+        # Direct host copies into an NZ view can overwrite other expert blocks.
+        # Keep the live parameter in NZ and use ND scratch for one expert at a time.
+        _load_cpu_bf16_nz_experts(dst, src, shard_dim)
+        return
+
+    _load_moe_slice(dst, src, shard_dim, is_w13=is_w13)
+
+
+def _load_moe_slice(
     expert_data: torch.Tensor,
     loaded_weight: torch.Tensor,
     shard_dim: int,
+    *,
+    is_w13: bool = False,
 ) -> None:
     """Zero logical padding before handling the physical NZ layout."""
     if (
@@ -552,7 +642,10 @@ def load_moe_w13(
         ).zero_()
         expert_data = expert_data.narrow(shard_dim, 0, loaded_size)
 
-    copy_moe_w13(dst=expert_data, src=loaded_weight)
+    if is_w13:
+        copy_moe_w13(dst=expert_data, src=loaded_weight)
+    else:
+        expert_data.copy_(loaded_weight)
 
 
 def copy_moe_w13(dst: torch.Tensor, src: torch.Tensor) -> None:
