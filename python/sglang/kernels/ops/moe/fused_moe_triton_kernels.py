@@ -17,6 +17,7 @@ from sglang.kernels.ops.moe.fused_moe_triton_host_copy import (
     spread_missing_expert_blocks,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
+    is_fp8_fnuz,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
     sglang_per_token_group_quant_fp8,
@@ -1186,6 +1187,480 @@ def invoke_fused_moe_kernel(
             **pdl_kwargs,
             **config,
         )
+
+
+@functools.lru_cache(maxsize=8)
+def _get_cuda_sm_count(device_index: int) -> int:
+    if not _is_cuda or not torch.cuda.is_available():
+        return 0
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+@functools.lru_cache(maxsize=8)
+def _is_sm90_or_newer(device_index: int) -> bool:
+    if not _is_cuda or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
+def select_triton_moe_splitk_fp8(
+    num_tokens: int,
+    top_k: int,
+    num_experts: int,
+    n_half: int,
+    k: int,
+    block_size_n: int = 64,
+    *,
+    num_sms: Optional[int] = None,
+    device_index: int = 0,
+) -> int:
+    """Select a Split-K factor (> 1) for low-M FP8 block-128 MoE GEMM1.
+
+    Returns ``1`` when the GEMM1 grid already saturates SM occupancy or when
+    splitting K would not amortize the fused reduce+SwiGLU+quant epilogue.
+    All arithmetic uses static integer shapes (zero device sync, CUDA-Graph safe).
+    """
+    # Low-M decode only: keeps [SPLIT_K, total_tokens, 2*I] FP32 partial sums
+    # L2-resident and guarantees zero overhead on prefill / large batches.
+    if num_tokens <= 0 or num_tokens > 8:
+        return 1
+    if n_half <= 0 or n_half % 128 != 0:
+        return 1
+    if k < 1024 or k % 128 != 0:
+        return 1
+    # Tall-K / skinny-N aspect guard: wide-N EP shards (e.g. I=2048, K=7168 ->
+    # 2*I=4096) already emit 512+ CTAs even at M=1 and have 4x larger partials.
+    if k < 4 * n_half:
+        return 1
+
+    if num_sms is None:
+        num_sms = _get_cuda_sm_count(device_index)
+    if num_sms <= 0:
+        return 1
+
+    num_k_blocks = k // 128
+    # Keep at least 4 K-blocks (512 elements) per split to amortize prologue.
+    max_split_k = min(4, num_k_blocks // 4)
+    if max_split_k < 2:
+        return 1
+
+    # Closed-form expected unique active experts under uniform top-k routing.
+    total_routes = num_tokens * top_k
+    if num_experts > 1:
+        est_active_experts = min(
+            total_routes,
+            max(
+                1,
+                round(
+                    num_experts
+                    * (1.0 - ((num_experts - 1.0) / num_experts) ** total_routes)
+                ),
+            ),
+        )
+    else:
+        est_active_experts = max(1, min(total_routes, max(num_experts, 1)))
+
+    effective_bn = 64 if block_size_n <= 64 else 128
+    num_pid_n = (2 * n_half) // effective_bn
+    est_ctas = est_active_experts * num_pid_n
+
+    # Saturate lightweight BM=16, BN=64 CTAs (~4-8 waves) without over-splitting.
+    if est_ctas <= 2 * num_sms:
+        return max_split_k
+    if est_ctas <= 8 * num_sms:
+        return max_split_k if (2 * n_half) <= 768 else 2
+    return 1
+
+
+@triton.jit
+def fused_moe_splitk_fp8_gemm1_kernel(
+    a_ptr,
+    b_ptr,
+    b_desc,
+    partial_ptr,
+    a_scale_ptr,
+    b_scale_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bk,
+    stride_bn,
+    stride_ps,
+    stride_pm,
+    stride_pn,
+    stride_asm,
+    stride_ask,
+    stride_bse,
+    stride_bsk,
+    stride_bsn,
+    group_n: tl.constexpr,
+    group_k: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    top_k: tl.constexpr,
+    c_sorted: tl.constexpr,
+    swap_ab: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+    GDC_EARLY: tl.constexpr = False,
+):
+    """Split-K FP8 block-128 GEMM1 writing FP32 partials [SPLIT_K, rows, 2*I].
+
+    Each K-split covers an exact subset of 128-element scale blocks so every
+    partial product uses the same block-128 scales as the unsplit kernel.
+    """
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+        if GDC_EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
+
+    pid_mn = tl.program_id(axis=0)
+    pid_k = tl.program_id(axis=1)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    pid_m = pid_mn // num_pid_n
+    pid_n = pid_mn % num_pid_n
+
+    num_tokens_post_padded = tl.load(num_tokens_post_padded_ptr)
+    if pid_m * BLOCK_SIZE_M >= num_tokens_post_padded:
+        return
+
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+
+    off_experts_i32 = tl.load(expert_ids_ptr + pid_m)
+    off_experts = off_experts_i32.to(tl.int64)
+    if off_experts == -1:
+        return
+
+    num_k_blocks = K // BLOCK_SIZE_K
+    k_blocks_per_split = tl.cdiv(num_k_blocks, SPLIT_K)
+    k_block_start = pid_k * k_blocks_per_split
+    k_block_end = tl.minimum(k_block_start + k_blocks_per_split, num_k_blocks)
+
+    start_offs_n = pid_n * BLOCK_SIZE_N
+    offs_bn = start_offs_n + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+
+    a_base = a_ptr + (offs_token[:, None] // top_k) * stride_am
+    a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
+
+    offs_bsn = start_offs_n // group_n
+    b_scale_base = b_scale_ptr + off_experts * stride_bse + offs_bsn * stride_bsn
+
+    if swap_ab:
+        acc = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+    else:
+        acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+    for kb in range(k_block_start, k_block_end):
+        k_start = kb * BLOCK_SIZE_K
+        a = tl.load(
+            a_base + (k_start + offs_k[None, :]) * stride_ak,
+            mask=token_mask[:, None],
+            other=0.0,
+        )
+        offs_ks = k_start // group_k
+        a_scale = tl.load(
+            a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
+        )
+        b_scale = tl.load(b_scale_base + offs_ks * stride_bsk)
+        if b_scale.dtype == tl.uint8:
+            b_scale = ue8m0_to_fp32(b_scale)
+
+        if b_desc is not None:
+            b_raw = b_desc.load([off_experts_i32, start_offs_n, k_start]).reshape(
+                BLOCK_SIZE_N, BLOCK_SIZE_K
+            )
+            b = b_raw if swap_ab else b_raw.T
+        else:
+            if swap_ab:
+                b = tl.load(
+                    b_ptr
+                    + off_experts * stride_be
+                    + offs_bn[:, None] * stride_bn
+                    + (k_start + offs_k[None, :]) * stride_bk
+                )
+            else:
+                b = tl.load(
+                    b_ptr
+                    + off_experts * stride_be
+                    + (k_start + offs_k[:, None]) * stride_bk
+                    + offs_bn[None, :] * stride_bn
+                )
+
+        if swap_ab:
+            acc += tl.dot(b, tl.trans(a, (1, 0))) * (b_scale * a_scale[None, :])
+        else:
+            acc += tl.dot(a, b) * (a_scale[:, None] * b_scale)
+
+    if swap_ab:
+        acc = tl.trans(acc, (1, 0))
+
+    offs_out_m = offs_token_id if c_sorted else offs_token
+    p_ptrs = (
+        partial_ptr
+        + pid_k.to(tl.int64) * stride_ps
+        + offs_out_m[:, None] * stride_pm
+        + offs_bn[None, :] * stride_pn
+    )
+    tl.store(p_ptrs, acc, mask=token_mask[:, None])
+
+    if USE_GDC and not GDC_EARLY:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def fused_splitk_reduce_swiglu_fp8_quant_kernel(
+    partial_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    num_valid_tokens,
+    stride_ps,
+    stride_pm,
+    stride_om,
+    stride_osm,
+    stride_osn,
+    N_HALF: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    GROUP_SIZE: tl.constexpr,
+    EXPERT_STEP: tl.constexpr,
+    C_SORTED: tl.constexpr,
+    HAS_EXPERT_FILTER: tl.constexpr,
+    HAS_SWIGLU_LIMIT: tl.constexpr,
+    SWIGLU_LIMIT: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    QUANT_EPS: tl.constexpr,
+    USE_GDC: tl.constexpr = False,
+):
+    """Reduce Split-K FP32 gate+up partials, apply SwiGLU, and block-128 quantize to FP8."""
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    row = tl.program_id(axis=0).to(tl.int64)
+    pid_n = tl.program_id(axis=1).to(tl.int64)
+
+    if C_SORTED:
+        n_pad = tl.load(num_tokens_post_padded_ptr)
+        if row >= n_pad:
+            return
+        tok = tl.load(sorted_token_ids_ptr + row)
+        if tok >= num_valid_tokens:
+            return
+
+    if HAS_EXPERT_FILTER:
+        expert_id = tl.load(expert_ids_ptr + row // EXPERT_STEP)
+        if expert_id == -1:
+            return
+
+    offs_g = pid_n * GROUP_SIZE + tl.arange(0, GROUP_SIZE).to(tl.int64)
+    gate_acc = tl.zeros((GROUP_SIZE,), dtype=tl.float32)
+    up_acc = tl.zeros((GROUP_SIZE,), dtype=tl.float32)
+    row_base = row * stride_pm
+    for s in tl.static_range(0, SPLIT_K):
+        s_base = partial_ptr + s * stride_ps + row_base
+        gate_acc += tl.load(s_base + offs_g)
+        up_acc += tl.load(s_base + N_HALF + offs_g)
+
+    if HAS_SWIGLU_LIMIT:
+        gate_acc = tl.minimum(gate_acc, SWIGLU_LIMIT)
+        up_acc = tl.maximum(tl.minimum(up_acc, SWIGLU_LIMIT), -SWIGLU_LIMIT)
+
+    y = silu_approx_f32(gate_acc) * up_acc
+
+    absmax = tl.maximum(tl.max(tl.abs(y), axis=0), QUANT_EPS)
+    scale = absmax / FP8_MAX
+    if SCALE_UE8M0:
+        scale = tl.exp2(tl.ceil(tl.log2(tl.abs(scale))))
+        y_q = tl.clamp(y / scale, FP8_MIN, FP8_MAX).to(out_fp8_ptr.dtype.element_ty)
+    else:
+        inv_scale = FP8_MAX / absmax
+        y_q = tl.clamp(y * inv_scale, FP8_MIN, FP8_MAX).to(out_fp8_ptr.dtype.element_ty)
+
+    tl.store(out_fp8_ptr + row * stride_om + offs_g, y_q)
+    tl.store(out_scale_ptr + row * stride_osm + pid_n * stride_osn, scale)
+
+
+def invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scale: Optional[torch.Tensor],
+    B_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    top_k: int,
+    config: Dict[str, Any],
+    total_tokens: int,
+    split_k: int,
+    *,
+    c_sorted: bool = False,
+    filter_expert: bool = True,
+    swiglu_limit: Optional[float] = None,
+    scale_ue8m0: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run WGMMA Split-K FP8 block-128 GEMM1 + fused reduce/SwiGLU/FP8-quant.
+
+    Returns ``(intermediate_cache2_fp8, a2_scale)`` ready to feed directly into
+    the down-projection GEMM2 without materializing BF16 intermediate caches or
+    launching separate activation / quantization kernels.
+    """
+    assert split_k > 1
+    assert B.ndim == 3 and B.shape[1] % 256 == 0 and B.shape[2] % 128 == 0
+    N = B.shape[1]
+    N_half = N // 2
+    K = B.shape[2]
+    group_n = 128
+    group_k = 128
+
+    if A.dtype == torch.float8_e4m3fn:
+        assert A_scale is not None
+    else:
+        if _is_cuda:
+            A, A_scale = sglang_per_token_group_quant_fp8(A, group_k)
+        else:
+            A, A_scale = per_token_group_quant_fp8(A, group_k)
+    assert triton.cdiv(A.shape[-1], group_k) == A_scale.shape[-1]
+    assert triton.cdiv(B.shape[-2], group_n) == B_scale.shape[-2]
+    assert triton.cdiv(B.shape[-1], group_k) == B_scale.shape[-1]
+
+    block_m = int(config["BLOCK_SIZE_M"])
+    block_n = 64
+    block_k = 128
+    num_warps = 4
+    num_stages = 3 if block_m <= 32 else 2
+    swap_ab = should_enable_swap_ab(block_m, block_n)
+
+    b_use_tma = _support_tensor_descriptor and all(
+        stride * B.element_size() % 16 == 0 for stride in B.stride()[:-1]
+    )
+    if b_use_tma:
+        _set_triton_tma_allocator()
+        b_desc = _get_b_tma_desc_cached(B, block_n, block_k)
+    else:
+        b_desc = None
+
+    use_fnuz = is_fp8_fnuz()
+    fp8_dtype = torch.float8_e4m3fnuz if use_fnuz else torch.float8_e4m3fn
+    fp8_max = 224.0 if use_fnuz else 448.0
+    fp8_min = -fp8_max
+
+    partial_buf = torch.empty(
+        (split_k, total_tokens, N), device=A.device, dtype=torch.float32
+    )
+    out_fp8 = torch.empty((total_tokens, N_half), device=A.device, dtype=fp8_dtype)
+    out_scale = torch.empty(
+        (total_tokens, N_half // group_k), device=A.device, dtype=torch.float32
+    )
+
+    pdl_supported = is_arch_support_pdl()
+    pdl_gemm1 = (
+        {"USE_GDC": True, "launch_pdl": True, "GDC_EARLY": True}
+        if pdl_supported
+        else {}
+    )
+    pdl_reduce = {"USE_GDC": True, "launch_pdl": True} if pdl_supported else {}
+
+    grid_gemm1 = (
+        triton.cdiv(sorted_token_ids.shape[0], block_m) * triton.cdiv(N, block_n),
+        split_k,
+    )
+    fused_moe_splitk_fp8_gemm1_kernel[grid_gemm1](
+        A,
+        B,
+        b_desc,
+        partial_buf,
+        A_scale,
+        B_scale,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        sorted_token_ids.shape[0],
+        topk_ids.numel(),
+        A.stride(0),
+        A.stride(1),
+        B.stride(0),
+        B.stride(2),
+        B.stride(1),
+        partial_buf.stride(0),
+        partial_buf.stride(1),
+        partial_buf.stride(2),
+        A_scale.stride(0),
+        A_scale.stride(1),
+        B_scale.stride(0),
+        B_scale.stride(2),
+        B_scale.stride(1),
+        group_n=group_n,
+        group_k=group_k,
+        BLOCK_SIZE_M=block_m,
+        BLOCK_SIZE_N=block_n,
+        BLOCK_SIZE_K=block_k,
+        SPLIT_K=split_k,
+        top_k=top_k,
+        c_sorted=c_sorted,
+        swap_ab=swap_ab,
+        num_warps=num_warps,
+        num_stages=num_stages,
+        **pdl_gemm1,
+    )
+
+    has_expert_filter = filter_expert or c_sorted
+    if has_expert_filter:
+        expert_ids_row = expert_ids if c_sorted else topk_ids.reshape(-1)
+        expert_step = block_m if c_sorted else 1
+    else:
+        expert_ids_row = expert_ids
+        expert_step = 1
+
+    grid_reduce = (total_tokens, N_half // group_k)
+    fused_splitk_reduce_swiglu_fp8_quant_kernel[grid_reduce](
+        partial_buf,
+        out_fp8,
+        out_scale,
+        sorted_token_ids,
+        expert_ids_row,
+        num_tokens_post_padded,
+        topk_ids.numel(),
+        partial_buf.stride(0),
+        partial_buf.stride(1),
+        out_fp8.stride(0),
+        out_scale.stride(0),
+        out_scale.stride(1),
+        N_HALF=N_half,
+        SPLIT_K=split_k,
+        GROUP_SIZE=group_k,
+        EXPERT_STEP=expert_step,
+        C_SORTED=c_sorted,
+        HAS_EXPERT_FILTER=has_expert_filter,
+        HAS_SWIGLU_LIMIT=swiglu_limit is not None,
+        SWIGLU_LIMIT=float(swiglu_limit) if swiglu_limit is not None else 0.0,
+        SCALE_UE8M0=scale_ue8m0,
+        FP8_MAX=fp8_max,
+        FP8_MIN=fp8_min,
+        QUANT_EPS=1e-10,
+        num_warps=4,
+        num_stages=1,
+        **pdl_reduce,
+    )
+    del partial_buf
+    return out_fp8, out_scale
 
 
 @triton.jit
