@@ -744,9 +744,6 @@ class BlackwellFusedMultiHeadAttentionForward:
             is_two_cta=True,
             two_cta_tmem_dealloc_mbar_ptr=storage.tmem_dealloc_mbar_ptr,
         )
-        tmem.allocate(self.tmem_alloc_cols)
-        tmem.wait_for_alloc()
-        tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
         # Initialize CLC state if using dynamic scheduler
         if cutlass.const_expr(self.use_clc_scheduler):
             clc_pipeline_producer_group = pipeline.CooperativeGroup(
@@ -794,9 +791,11 @@ class BlackwellFusedMultiHeadAttentionForward:
             clc = None
             clc_response_ptr = None
 
-        # Cluster arrive after barrier init
+        # Cluster arrive after barrier init with release semantics so both
+        # user mbarriers and AT_ENTRY_FRAGMENT_TMEM_CTA2_V2 reserved SMEM
+        # (0xc0..0xdf) are visible before peer 2CTA TMEM allocation.
         pipeline.pipeline_init_arrive(
-            cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True
+            cluster_shape_mn=cluster_layout_vmnk, is_relaxed=False
         )
 
         sQ = smem.allocate_tensor(
@@ -869,8 +868,12 @@ class BlackwellFusedMultiHeadAttentionForward:
             )
         work_tile = tile_sched.initial_work_tile_info()
 
-        # Cluster wait
+        # Cluster wait before 2CTA TMEM allocation so the peer CTA has finished
+        # AT_ENTRY_FRAGMENT_TMEM_CTA2_V2 init of [0xc8]/[0xd0].
         pipeline.pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
+        tmem.allocate(self.tmem_alloc_cols)
+        tmem.wait_for_alloc()
+        tmem_ptr = tmem.retrieve_ptr(self.qk_acc_dtype)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  LOAD
