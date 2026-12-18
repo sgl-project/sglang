@@ -6,9 +6,13 @@ produced token ``i + 1``, so ``n`` tokens have ``n - 1`` rows.
 
 from __future__ import annotations
 
+import os
+import shutil
+import tempfile
+import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Optional
+from typing import Optional, Union
 
 import msgspec
 import numpy as np
@@ -38,16 +42,71 @@ class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
         return rows.astype(self.dtype)
 
 
+class _RowsFile:
+    """A file of rows, removed with the last reference to it."""
+
+    def __init__(self, path: str, rows: np.ndarray):
+        rows.tofile(path)
+        self.path = path
+        self.dtype = rows.dtype
+        self.shape = rows.shape
+        weakref.finalize(self, _remove, path)
+
+
+class FileRows:
+    """Read-only rows of a file: a slice is a view, and ``np.asarray`` reads them."""
+
+    ndim = 3
+
+    def __init__(self, file: _RowsFile, start: int, stop: int):
+        self._file = file
+        self._start = start
+        self._stop = stop
+
+    def __len__(self) -> int:
+        return self._stop - self._start
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (len(self), *self._file.shape[1:])
+
+    @property
+    def base(self) -> Optional[_RowsFile]:
+        """None for a whole file, as for an array that owns its data."""
+        return None if len(self) == self._file.shape[0] else self._file
+
+    def __getitem__(self, rows: slice) -> FileRows:
+        start, stop, step = rows.indices(len(self))
+        if step != 1:
+            raise ValueError(f"file rows take contiguous slices, got step {step}")
+        return FileRows(self._file, self._start + start, self._start + max(start, stop))
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        file = self._file
+        row_items = file.shape[1] * file.shape[2]
+        rows = np.fromfile(
+            file.path,
+            dtype=file.dtype,
+            count=len(self) * row_items,
+            offset=self._start * row_items * file.dtype.itemsize,
+        ).reshape(self.shape)
+        return rows if dtype is None else rows.astype(dtype, copy=False)
+
+
+Rows = Union[np.ndarray, FileRows]
+
+
 class RouteSegment(msgspec.Struct, frozen=True, kw_only=True, eq=False):
     """Read-only rows ``[start, start + n)`` of shape ``[n, moe_layers, top_k]``."""
 
     start: int
-    routes: np.ndarray
+    routes: Rows
 
     def __post_init__(self) -> None:
         if self.start < 0 or self.routes.ndim != 3:
             raise ValueError(f"segment at {self.start} of shape {self.routes.shape}")
-        self.routes.flags.writeable = False
+        if isinstance(self.routes, np.ndarray):
+            self.routes.flags.writeable = False
 
     @property
     def end(self) -> int:
@@ -120,12 +179,27 @@ class HeldRoutesStore:
     Every TP rank runs the same admits and commits in the same order, so all ranks
     evict the same keys and force the same experts. An evicted key keeps a record
     of its last change, so a request still running for it can commit.
+
+    With ``directory``, rows are kept in files of a subdirectory of this store's
+    own instead of host memory.
     """
 
-    def __init__(self, max_tokens: int, *, max_evicted_keys: int = 1 << 16):
+    def __init__(
+        self,
+        max_tokens: int,
+        *,
+        max_evicted_keys: int = 1 << 16,
+        directory: Optional[str] = None,
+    ):
         if max_tokens <= 0:
             raise ValueError(f"max_tokens must be positive, got {max_tokens}")
         self.max_tokens = max_tokens
+        self._directory = None
+        if directory is not None:
+            os.makedirs(directory, exist_ok=True)
+            self._directory = tempfile.mkdtemp(prefix="routed_experts_", dir=directory)
+            weakref.finalize(self, shutil.rmtree, self._directory, True)
+        self._num_files = 0
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._total_tokens = 0
         # Bumped by every commit and invalidation; admissions and entries record it.
@@ -135,6 +209,14 @@ class HeldRoutesStore:
         self._evicted: OrderedDict[str, int] = OrderedDict()
         self._max_evicted_keys = max_evicted_keys
         self._forgotten_through = 0
+
+    def keep(self, rows: np.ndarray) -> Rows:
+        """``rows`` where the store keeps rows: a file of its directory, if it has one."""
+        if self._directory is None:
+            return rows
+        self._num_files += 1
+        path = os.path.join(self._directory, f"{self._num_files}.rows")
+        return FileRows(_RowsFile(path, rows), 0, len(rows))
 
     def admit(self, key: str, *, token_ids: Sequence[int], force_len: int) -> Admission:
         """The key's rows ``[0, n)`` for the largest ``n <= force_len`` whose tokens
@@ -176,7 +258,7 @@ class HeldRoutesStore:
             return True
         self._entries[key] = _Entry(
             tokens=np.array(token_ids, dtype=np.int64),
-            rows=_owning(rows),
+            rows=self._owning(rows),
             generation=self._generation,
         )
         self._total_tokens += rows.end
@@ -191,6 +273,21 @@ class HeldRoutesStore:
         self._discard(key)
         self._generation += 1
         self._remember_evicted(key, self._generation)
+
+    def _owning(self, rows: HeldRoutes) -> HeldRoutes:
+        """Copy view segments so the store never pins a larger parent array or file,
+        and keep every segment where the store keeps rows."""
+        segments = []
+        for s in rows.segments:
+            routes = s.routes
+            if routes.base is not None:
+                routes = np.array(routes)
+            if isinstance(routes, np.ndarray):
+                routes = self.keep(routes)
+            if routes is not s.routes:
+                s = RouteSegment(start=s.start, routes=routes)
+            segments.append(s)
+        return HeldRoutes(segments=tuple(segments))
 
     def _last_change(self, key: str) -> int:
         if (entry := self._entries.get(key)) is not None:
@@ -297,15 +394,11 @@ def _route_dtype(num_logical_experts: int) -> np.dtype:
     raise ValueError(f"no expert id dtype for {num_logical_experts} experts")
 
 
-def _owning(rows: HeldRoutes) -> HeldRoutes:
-    """Copy view segments so the store never pins a larger parent array."""
-    segments = []
-    for s in rows.segments:
-        owned = s.routes.base is None
-        segments.append(
-            s if owned else RouteSegment(start=s.start, routes=s.routes.copy())
-        )
-    return HeldRoutes(segments=tuple(segments))
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass  # Its directory went first, at exit.
 
 
 def _common_prefix_len(stored: np.ndarray, token_ids: Sequence[int]) -> int:
