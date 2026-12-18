@@ -1115,6 +1115,11 @@ class Engine(EngineScoreMixin, EngineBase):
 
         Returns (processes, names) for SubprocessWatchdog.
         """
+        # With token IDs, SchedulerIpcChannels sends outputs directly to the
+        # tokenizer side, bypassing both detokenizer workers and their router.
+        if get_serving().skip_tokenizer_init:
+            return [], []
+
         processes: List[mp.Process] = []
         names: List[str] = []
 
