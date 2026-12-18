@@ -5432,6 +5432,94 @@ html.dark :not(pre) > code,
   color: #f87171;
 }
 
+/* Custom theme-aware open-stroke status icons (16x16 optical grid, zero emoji font dependency). */
+.sg-st {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  vertical-align: -0.19em;
+  flex-shrink: 0;
+}
+
+.sg-st-pair {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.sg-st-pair > .sg-st {
+  vertical-align: 0;
+  margin-top: 0.16em;
+}
+
+.sg-st::before {
+  content: "";
+  display: block;
+  width: 16px;
+  height: 16px;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+.sg-st-ok {
+  color: #1a7f37;
+}
+
+.sg-st-ok::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.14'/%3E%3Cpath d='M5.25 8.2 7.1 10.05 10.85 6.05'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.14'/%3E%3Cpath d='M5.25 8.2 7.1 10.05 10.85 6.05'/%3E%3C/svg%3E");
+}
+
+.sg-st-no {
+  color: #cf222e;
+}
+
+.sg-st-no::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.13'/%3E%3Cpath d='M5.85 5.85 10.15 10.15M10.15 5.85 5.85 10.15'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.13'/%3E%3Cpath d='M5.85 5.85 10.15 10.15M10.15 5.85 5.85 10.15'/%3E%3C/svg%3E");
+}
+
+.sg-st-warn {
+  color: #b07800;
+}
+
+.sg-st-warn::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7.02 2.95a1.12 1.12 0 0 1 1.96 0l4.75 8.4a1.12 1.12 0 0 1-.98 1.67H3.25a1.12 1.12 0 0 1-.98-1.67Z' fill='%23000' fill-opacity='0.15'/%3E%3Cpath d='M8 6.35v2.75'/%3E%3Ccircle cx='8' cy='11.15' r='0.72' fill='%23000' stroke='none'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7.02 2.95a1.12 1.12 0 0 1 1.96 0l4.75 8.4a1.12 1.12 0 0 1-.98 1.67H3.25a1.12 1.12 0 0 1-.98-1.67Z' fill='%23000' fill-opacity='0.15'/%3E%3Cpath d='M8 6.35v2.75'/%3E%3Ccircle cx='8' cy='11.15' r='0.72' fill='%23000' stroke='none'/%3E%3C/svg%3E");
+}
+
+.sg-st-wip {
+  color: #b07800;
+}
+
+.sg-st-wip::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.15' stroke-dasharray='2.5 2.1'/%3E%3Cpath d='M8 5.2V8l2 1.25'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6.1' fill='%23000' fill-opacity='0.15' stroke-dasharray='2.5 2.1'/%3E%3Cpath d='M8 5.2V8l2 1.25'/%3E%3C/svg%3E");
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-st-ok {
+  color: #3fb950;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-st-no {
+  color: #f85149;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-st-warn {
+  color: #e3b341;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-st-wip {
+  color: #e3b341;
+}
+
 /* Theme-aware Home page GitHub action buttons replacing hydration-breaking buttons.github.io embeds. */
 .sg-home-gh-row {
   display: flex;

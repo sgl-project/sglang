@@ -1500,6 +1500,40 @@ const run = async () => {
       );
 
       await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
+      const statusIconsLight = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        const no = document.querySelector(".sg-st-no");
+        const warn = document.querySelector(".sg-st-warn");
+        const rawEmojis = ([...document.querySelectorAll(".prose table td")]
+          .filter((td) => /[✅❌🚧⚠]/.test(td.textContent || "")).length);
+        const maskOk = ok ? getComputedStyle(ok, "::before").maskImage : "";
+        return {
+          okCount: document.querySelectorAll(".sg-st-ok").length,
+          noCount: document.querySelectorAll(".sg-st-no").length,
+          warnCount: document.querySelectorAll(".sg-st-warn").length,
+          okW: ok ? Math.round(ok.getBoundingClientRect().width) : 0,
+          okColor: ok ? getComputedStyle(ok).color : null,
+          hasMask: maskOk.includes("data:image/svg+xml"),
+          rawEmojis,
+        };
+      });
+      await gotoPage(page, "/docs/advanced_features/attention_backend", true, ".prose table");
+      const statusIconsDarkColor = await page.evaluate(() => {
+        const ok = document.querySelector(".sg-st-ok");
+        return ok ? getComputedStyle(ok).color : null;
+      });
+      record(
+        "Support Matrix Status Icons (Round-5): custom theme-aware SVG icons render in Light/Dark with zero raw emoji",
+        statusIconsLight.okCount > 50 &&
+          statusIconsLight.noCount > 50 &&
+          statusIconsLight.warnCount === 2 &&
+          statusIconsLight.okW === 16 &&
+          statusIconsLight.hasMask &&
+          statusIconsLight.rawEmojis === 0 &&
+          statusIconsLight.okColor !== statusIconsDarkColor,
+        JSON.stringify({ ...statusIconsLight, darkOkColor: statusIconsDarkColor }),
+      );
+      await gotoPage(page, "/docs/advanced_features/attention_backend", false, ".prose table");
       await page.evaluate(() => {
         document.documentElement.style.zoom = "1.5";
       });

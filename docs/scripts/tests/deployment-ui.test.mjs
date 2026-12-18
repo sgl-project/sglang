@@ -1252,6 +1252,22 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /@container sg-content-shell \(max-width: 54rem\)\s*\{\s*#content-side-layout\s*\{\s*display:\s*none !important;\s*\}/);
   assert.match(cssSource, /\.sgd-builder-output-tabs button\s*\{[^}]*border-radius:\s*0;/);
   assert.equal((cssSource.match(/\.sg-command-visualizer \.sg-pg-cmd-title\s*\{\s*display:\s*flex;\s*flex-direction:\s*row;\s*justify-content:\s*flex-start;\s*align-items:\s*baseline;\s*min-height:\s*0;/g) || []).length, 2);
+  for (const cls of [".sg-st-ok", ".sg-st-no", ".sg-st-warn", ".sg-st-wip"]) {
+    assert.ok(cssSource.includes(`${cls}::before`), `custom.css missing ${cls}::before custom SVG mask`);
+  }
+  for (const matrixRel of [
+    "docs/advanced_features/attention_backend.mdx",
+    "docs/advanced_features/activation_monitors.mdx",
+    "docs/advanced_features/deterministic_inference.mdx",
+    "docs/advanced_features/dp_dpa_router_guide.mdx",
+    "docs/hardware-platforms/ascend-npus/reference/support_models.mdx",
+    "docs/hardware-platforms/tpu.mdx",
+    "docs/sglang-diffusion/attention_backends.mdx",
+  ]) {
+    const src = readFileSync(new URL(matrixRel, root), "utf8");
+    assert.doesNotMatch(src, /[✅❌🚧⚠]/, `${matrixRel} must use custom .sg-st icons instead of raw status emojis`);
+    assert.match(src, /className="sg-st sg-st-/, `${matrixRel} must render custom .sg-st status icons`);
+  }
   const popularModelsCfg = readFileSync(new URL("src/snippets/configs/popular-models.jsx", root), "utf8");
   for (const expectedTag of ['"14 platforms"', '"5 platforms"', '"13 platforms"', '"7 platforms"', '"9 platforms"', '"10 platforms"', '"23 platforms"']) {
     assert.ok(popularModelsCfg.includes(expectedTag), `popular-models.jsx missing ${expectedTag}`);
