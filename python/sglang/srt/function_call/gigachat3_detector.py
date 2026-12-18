@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from typing import List
+from typing import List, Optional
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -26,17 +26,47 @@ REGEX_CONTENT_PATTERN = re.compile(
     re.DOTALL,
 )
 
-NAME_REGEX = re.compile(
-    r'"name"\s*:\s*"([^"]*)"',
-    re.DOTALL,
-)
-
-ARGS_REGEX = re.compile(
-    r'"arguments"\s*:\s*(.*)',
-    re.DOTALL,
-)
-
 _JSON_DECODER = json.JSONDecoder(strict=False)
+
+
+def _find_top_level_value_start(text: str, target_key: str) -> Optional[int]:
+    """Find where a top-level key's value starts in a partial JSON object.
+
+    Skips complete sibling values so nested keys (e.g. ``arguments.name``)
+    are never mistaken for the outer tool-call field.
+    """
+    n = len(text)
+    i = 0
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "{":
+        return None
+    i += 1
+    while i < n:
+        while i < n and (text[i].isspace() or text[i] == ","):
+            i += 1
+        if i >= n or text[i] != '"':
+            return None
+        try:
+            key, i = _JSON_DECODER.raw_decode(text, i)
+        except json.JSONDecodeError:
+            return None
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n or text[i] != ":":
+            return None
+        i += 1
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            return None
+        if key == target_key:
+            return i
+        try:
+            _, i = _JSON_DECODER.raw_decode(text, i)
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 def _partial_marker_suffix_len(text: str) -> int:
@@ -152,12 +182,19 @@ class GigaChat3Detector(BaseFormatDetector):
                 logger.debug("[GigaChat3] Tool call started")
 
         json_tail = self._buffer.lstrip()
-        name_match = NAME_REGEX.search(json_tail)
-        func_name = name_match.group(1) if name_match else None
+        func_name = None
+        name_start = _find_top_level_value_start(json_tail, "name")
+        if name_start is not None:
+            try:
+                parsed_name, _ = _JSON_DECODER.raw_decode(json_tail, name_start)
+                if isinstance(parsed_name, str):
+                    func_name = parsed_name
+            except json.JSONDecodeError:
+                pass
         cur_args = None
-        args_match = ARGS_REGEX.search(json_tail)
-        if args_match:
-            raw_args = json_tail[args_match.start(1) :].lstrip()
+        args_start = _find_top_level_value_start(json_tail, "arguments")
+        if args_start is not None:
+            raw_args = json_tail[args_start:]
             try:
                 _, args_end = _JSON_DECODER.raw_decode(raw_args)
                 cur_args = raw_args[:args_end]

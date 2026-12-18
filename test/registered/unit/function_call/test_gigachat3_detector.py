@@ -112,6 +112,48 @@ class TestGigaChat3Detector(unittest.TestCase):
             [(0, "get_weather", {"city": "a } b"})],
         )
 
+    def test_outer_name_when_arguments_come_first_with_nested_name(self):
+        for outer_name, nested_name in (
+            ("get_weather", "search"),
+            ("search", "get_weather"),
+        ):
+            args = {"name": nested_name, "query": "Tokyo"}
+            payload_args_first = json.dumps(
+                {"arguments": args, "name": outer_name}, separators=(",", ":")
+            )
+            payload_name_first = json.dumps(
+                {"name": outer_name, "arguments": args}, separators=(",", ":")
+            )
+            tool_index = next(
+                i for i, tool in enumerate(self.tools) if tool.function.name == outer_name
+            )
+            for payload in (payload_args_first, payload_name_first):
+                with self.subTest(payload=payload):
+                    text = f"<|function_call|>{payload}"
+                    self.assertEqual(
+                        _parse_non_stream(text, self.tools),
+                        ("", [(tool_index, outer_name, args)]),
+                    )
+                    chunkings = [[text[:i], text[i:]] for i in range(len(text) + 1)]
+                    chunkings.extend([[text], list(text)])
+                    for chunks in chunkings:
+                        with self.subTest(chunks=chunks):
+                            normal, calls, _ = _parse_stream(chunks, self.tools)
+                            self.assertEqual(
+                                (normal, calls), ("", [(0, outer_name, args)])
+                            )
+
+        # The outer tool name must be emitted in full before any argument delta,
+        # even when the entire arguments object streams in ahead of it.
+        detector = GigaChat3Detector()
+        events = []
+        for ch in f"<|function_call|>{payload_args_first}":
+            for result in detector.parse_streaming_segments(ch, self.tools):
+                events.extend(result.calls)
+        self.assertEqual(events[0].name, outer_name)
+        self.assertEqual(events[0].parameters, "")
+        self.assertTrue(all(e.name is None for e in events[1:]))
+
 
 if __name__ == "__main__":
     unittest.main()
