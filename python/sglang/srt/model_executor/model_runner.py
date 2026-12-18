@@ -38,6 +38,7 @@ from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
     ModelImpl,
+    is_deepseek_dsa,
     is_kimi_k31,
 )
 from sglang.srt.configs.model_execution import (
@@ -1457,6 +1458,10 @@ class ModelRunner:
             )
 
         use_mla_preprocess = _is_npu and is_mla_preprocess_enabled()
+        if use_mla_preprocess and not is_deepseek_dsa(self.model_config.hf_config):
+            # Only the DSA preprocessing path consumes replicated Q weights.
+            return
+
         fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
         def absorb_weight_16bit(w: torch.Tensor, w_scale) -> Optional[torch.Tensor]:

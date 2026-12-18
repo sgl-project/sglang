@@ -159,7 +159,6 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         )
         self.layer = SimpleNamespace(
             supports_dcp_replicated_q_proj=True,
-            use_dsa=False,
             num_local_heads=2,
             has_q_b_proj=True,
             q_b_proj=self.proj,
@@ -167,12 +166,17 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
             w_scale=1.0,
             w_kc_qrep=None,
         )
+        self.hf_config = SimpleNamespace(architectures=["DeepseekV3ForCausalLM"])
+        self.model = SimpleNamespace(modules=MagicMock(return_value=[self.layer]))
 
     def _prepare(self, draft=False, mlapo=False):
         from sglang.srt.model_executor import model_runner as mr
 
-        model = SimpleNamespace(modules=lambda: [self.layer])
-        runner = SimpleNamespace(model=model, is_draft_worker=draft)
+        runner = SimpleNamespace(
+            model=self.model,
+            model_config=SimpleNamespace(hf_config=self.hf_config),
+            is_draft_worker=draft,
+        )
         parallel = SimpleNamespace(dcp_group=self.group)
         with (
             patch.object(mr, "_is_npu", True),
@@ -212,7 +216,7 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
         self.assertTrue(self.layer.w_kc_qrep.is_contiguous())
 
     def test_mla_preprocess_dynamic_int8_requires_matching_projections(self):
-        self.layer.use_dsa = True
+        self.hf_config.index_topk = 2048
         self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)
         self._prepare(mlapo=True)
         self.layer.fused_qkv_a_proj_with_mqa.scheme = self.proj.scheme
@@ -239,7 +243,7 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
             with self.subTest(rank=rank, name=name, mlapo=mlapo, prolog=prolog):
                 self.group.rank_in_group = rank
                 self.layer.has_q_b_proj = name == "q_b_proj"
-                self.layer.use_dsa = mlapo
+                self.hf_config.index_topk = 2048 if mlapo else None
                 self.layer.rotary_emb = object()
                 self.layer.quant_config = None
                 self.layer.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
@@ -265,6 +269,7 @@ class TestNpuDcpReplicatedQ(CustomTestCase):
     def test_unsupported_layers_skip_kc_copy_and_collectives(self):
         self._prepare(draft=True)
         self._prepare(mlapo=True)
+        self.model.modules.assert_not_called()
         for obj, field, value in (
             (self.layer, "w_kc", self.layer.w_kc.to(torch.int8)),
             (self.layer, "w_kc", self.layer.w_kc.to(torch.float8_e4m3fn)),

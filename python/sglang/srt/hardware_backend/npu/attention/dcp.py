@@ -27,7 +27,7 @@ def can_replicate_q_with_mla_preprocess(m) -> bool:
     """Check whether MLA preprocessing can use replicated Q for this layer."""
     from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    if not (m.use_dsa and m.has_q_b_proj):
+    if not m.has_q_b_proj:
         return False
     qkv_a, q_b = m.fused_qkv_a_proj_with_mqa, m.q_b_proj
     if isinstance(q_b.quant_method, UnquantizedLinearMethod):
