@@ -5,7 +5,7 @@ import unittest
 import torch
 
 from sglang.srt.hardware_backend.npu.kda_vmm import NpuVmmShardStore
-from sglang.srt.layers.communication.kda_dwdp.layout import UnitLayout
+from sglang.srt.layers.communication.dense_dwdp.layout import UnitLayout
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=2, suite="extra-a-test-npu")

@@ -77,6 +77,10 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
 def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
+    from sglang.srt.layers.quantization.batch_invariant_quant import (
+        use_flashinfer_bi_quantizers,
+    )
+
     weight = lm_head.weight
     cache = getattr(lm_head, "_mxfp8_weight_cache", None)
     if cache is None or cache[0].shape != weight.shape:
@@ -89,8 +93,21 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         ).contiguous()
         cache = (w_q, w_sf)
         lm_head._mxfp8_weight_cache = cache
-    h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
-    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    hidden_bf16 = hidden.to(torch.bfloat16)
+    # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
+    # batch-invariant kernels, which take the "auto" backend only.
+    batch_invariant = use_flashinfer_bi_quantizers(hidden_bf16.device)
+    h_q, h_sf = mxfp8_quantize(
+        hidden_bf16, is_sf_swizzled_layout=True, batch_invariant=batch_invariant
+    )
+    logits = mm_mxfp8(
+        h_q,
+        cache[0].t(),
+        h_sf,
+        cache[1],
+        backend="auto" if batch_invariant else "cute-dsl",
+        batch_invariant=batch_invariant,
+    )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
 
 
@@ -199,6 +216,21 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
         torch.addmm(bias, latents, weight.T) over the rank's vocab shard, for the
         sampling kernel to compute it; otherwise None."""
         return None
+
+    def fold_gemv(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """(weight, bias) when the step bias is exactly addmm(bias, latent, weight^T)
+        of step_latent's latent, for the fused step kernel; otherwise None."""
+        return None
+
+    def step_latent(
+        self,
+        prev_tokens: torch.Tensor,
+        *,
+        hidden_states: Optional[torch.Tensor],
+        state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Return this step's fold latent and next state when fold_gemv is not None."""
+        raise NotImplementedError
 
     # Step logits = softcap(base + bias), masked from step_vocab_limit on.
     step_softcap: Optional[float] = None
@@ -616,6 +648,8 @@ class DSparkDraftMixin:
     ) -> None:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
+        if hasattr(self, "configure_embed_dtype"):
+            self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
         if (
             not self.supports_vocab_parallel_draft_logits
@@ -938,6 +972,25 @@ class DSparkDraftMixin:
         }
         return self._stacked_ctx_kv_cache
 
+    def precompute_ctx_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        pool=None,
+        stacked: Optional[dict] = None,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        if stacked is None:
+            if pool is None or self._fused_kv_write_bundle(pool) is not None:
+                return None
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is None:
+                return None
+        ctx_hidden = self.project_target_hidden(target_hidden)
+        return self._project_ctx_kv_stacked(
+            ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+        )
+
     def write_target_hidden_kv(
         self,
         *,
@@ -949,14 +1002,18 @@ class DSparkDraftMixin:
         commit_lens: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         swa_loc: Optional[torch.Tensor] = None,
+        ctx_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> None:
-        ctx_hidden = (
-            target_hidden
-            if target_hidden_is_projected
-            else self.project_target_hidden(target_hidden)
-        )
+        if ctx_kv is not None:
+            ctx_hidden = None
+        else:
+            ctx_hidden = (
+                target_hidden
+                if target_hidden_is_projected
+                else self.project_target_hidden(target_hidden)
+            )
 
-        bundle = self._fused_kv_write_bundle(pool)
+        bundle = None if ctx_kv is not None else self._fused_kv_write_bundle(pool)
         if bundle is not None:
             from sglang.kernels.ops.speculative.dspark.fused_kv_write import (
                 fused_kv_norm_rope_write,
@@ -988,11 +1045,15 @@ class DSparkDraftMixin:
             )
             return
 
-        stacked = self._stacked_ctx_kv_params()
-        if stacked is not None:
-            k_all, v_all = self._project_ctx_kv_stacked(
-                ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
-            )
+        if ctx_kv is not None:
+            stacked = True
+            k_all, v_all = ctx_kv
+        else:
+            stacked = self._stacked_ctx_kv_params()
+            if stacked is not None:
+                k_all, v_all = self._project_ctx_kv_stacked(
+                    ctx_hidden=ctx_hidden, positions=positions, stacked=stacked
+                )
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if isinstance(attn, DFlashMLAAttention):

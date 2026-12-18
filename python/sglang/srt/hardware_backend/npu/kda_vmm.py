@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 import torch
 import torch.distributed as dist
 
-from sglang.srt.layers.communication.kda_dwdp.store import ShardStore
+from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
 
 logger = logging.getLogger(__name__)
 
