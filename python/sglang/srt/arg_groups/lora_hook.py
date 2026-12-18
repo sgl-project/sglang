@@ -179,6 +179,23 @@ def check_lora_server_args(server_args: Any):
             "--lora-drain-wait-threshold must be non-negative."
         )
 
+        # With --pp-size > 1, each pipeline stage runs its own scheduler process
+        # and all stages must admit the same batch. The LoRA drainer decides
+        # which adapter is "starving" from the local process clock
+        # (time.monotonic() - req.time_stats.wait_queue_entry_time), so stages
+        # can start drains at different moments, admit different requests, and
+        # the next forward pass fails with a tensor shape error (#57645).
+        if cfg.lora_drain_wait_threshold > 0.0 and cfg.pp_size > 1:
+            raise ValueError(
+                "--lora-drain-wait-threshold > 0 is not supported with "
+                f"--pp-size > 1 (got pp_size={cfg.pp_size}, "
+                f"lora_drain_wait_threshold={cfg.lora_drain_wait_threshold}). "
+                "Each pipeline stage runs its own scheduler with an independent "
+                "clock, so drain decisions can diverge between stages and cause "
+                "tensor shape mismatches. Use --tp-size > 1 instead, or set "
+                "--lora-drain-wait-threshold to 0 (the drainer is disabled)."
+            )
+
     check_lora_moe_runner_args(server_args)
 
 
