@@ -35,6 +35,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 )
 from sglang.srt.utils.device import is_hip, is_npu
 from sglang.srt.utils.invariants import Bucket, InClosedRange, Invariant, expect
+from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.vocab_gather import VocabGather
@@ -175,6 +176,8 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
 class VocabShard(msgspec.Struct, frozen=True):
     """A rank's vocab slice [start, start + width), and the gather over its group."""
 
+    # 0 when width is 0: an empty padded tail shard's clamped start is
+    # org_vocab_size, which may break the 4-aligned Philox/pointer contract.
     start: int
     width: int
     gather: VocabGather
@@ -242,6 +245,17 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     step_vocab_limit: Optional[int] = None
 
 
+def _markov_w2_shard_layout_fits(shard_indices) -> bool:
+    """Whether a TP-sharded markov_w2 can bias lm_head's local logits in place.
+
+    Philox draws run in quads of global token ids, and original and added vocab
+    rows are partitioned separately; the result is the same on every rank."""
+    return (
+        shard_indices.num_added_elements_padded == 0
+        and shard_indices.num_org_elements_padded % 4 == 0
+    )
+
+
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
@@ -257,15 +271,16 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         self.markov_w1 = nn.Embedding(self.vocab_size, self.markov_rank)
         self.markov_w2 = nn.Linear(self.markov_rank, self.vocab_size, bias=False)
 
-    def configure_tp_shard(self, *, lm_head: nn.Module, prefer_nvlink: bool) -> None:
+    def configure_tp_shard(
+        self,
+        *,
+        lm_head: nn.Module,
+        base_logits_dtype: torch.dtype,
+        prefer_nvlink: bool,
+    ) -> None:
         """Bias only this rank's lm_head vocab slice; each step then exchanges
-        per-block candidates instead of the base logits being gathered whole."""
-        if int(lm_head.org_vocab_size) != self.vocab_size:
-            raise ValueError(
-                "DSpark markov_w2 TP-shard requires lm_head.org_vocab_size == "
-                f"markov vocab_size, got {int(lm_head.org_vocab_size)} vs "
-                f"{self.vocab_size}."
-            )
+        per-block candidates instead of the base logits being gathered whole.
+        The caller checks _markov_w2_shard_layout_fits and the vocab size match."""
         tp_size = int(lm_head.tp_size)
         per_partition = int(lm_head.num_embeddings_per_partition)
         # Follow lm_head's group: attn_tp_group under a DP lm_head.
@@ -281,37 +296,20 @@ class VanillaMarkov(BaseDSparkMarkovHead):
                 f"the lm_head shard group, got {group.world_size} vs {tp_size}. "
                 "Disable SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD."
             )
-        # Philox draws run in quads of global token ids; original and added vocab
-        # rows are partitioned separately, so check org-vocab layout uniformly.
         indices = lm_head.shard_indices
-        if (
-            indices.num_added_elements_padded != 0
-            or indices.num_org_elements_padded % 4 != 0
-        ):
-            return
         start = int(indices.org_vocab_start_index)
         end = int(indices.org_vocab_end_index)
-        # Quantized lm_heads (e.g. FP8) store packed weights but emit activation-dtype
-        # logits; avoid torch.promote_types on non-standard storage dtypes.
-        base_dtype = (
-            lm_head.weight.dtype
-            if lm_head.weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            else self.markov_w1.weight.dtype
-        )
         self._w2_rows = slice(start, end)
         gather = make_vocab_gather(
             group,
             local_width=per_partition,
-            dtype=self.step_logits_dtype(base_dtype),
+            dtype=self.step_logits_dtype(base_logits_dtype),
             prefer_nvlink=prefer_nvlink,
         )
         if group.rank_in_group == 0:
             logger.info(f"DSpark markov_w2 vocab gather: {type(gather).__name__}")
-        # An empty padded tail shard has clamped start == org_vocab_size (possibly
-        # unaligned); pass 0 with width=0 so Philox/pointer assertions stay aligned.
-        shard_start = 0 if start == end else start
         self.vocab_shard = VocabShard(
-            start=shard_start, width=end - start, gather=gather
+            start=0 if start == end else start, width=end - start, gather=gather
         )
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
@@ -681,20 +679,53 @@ class DSparkDraftMixin:
             or int(getattr(lm_head, "tp_size", 1)) <= 1
         ):
             return
-        if (
-            type(self.markov_head) is VanillaMarkov
-            and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
-            and int(lm_head.org_vocab_size) == self.markov_head.vocab_size
-        ):
+        if self._should_shard_markov_w2(lm_head):
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
+                base_logits_dtype=self._base_logits_dtype(lm_head),
                 prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
             )
-        elif not getattr(lm_head, "use_attn_tp_group", False):
+        elif (
+            not getattr(lm_head, "use_attn_tp_group", False)
+            # Split org + added vocab rows need gather_and_crop_vocab's org slice.
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
             # Base logits rows are bs * gamma, within the spec-decode batch.
             self._base_logits_gatherer = MultimemAllGatherer(
                 max_tokens=recommended_max_tokens(include_prefill=False)
             )
+
+    def _should_shard_markov_w2(self, lm_head: nn.Module) -> bool:
+        if (
+            type(self.markov_head) is not VanillaMarkov
+            or not envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
+        ):
+            return False
+        lm_vocab_size = int(lm_head.org_vocab_size)
+        if lm_vocab_size != self.markov_head.vocab_size:
+            reason = (
+                f"lm_head vocab {lm_vocab_size} != markov vocab "
+                f"{self.markov_head.vocab_size}"
+            )
+        elif not _markov_w2_shard_layout_fits(lm_head.shard_indices):
+            reason = "added vocab rows or a non-4-aligned vocab shard"
+        else:
+            return True
+        log_info_on_rank0(
+            logger,
+            f"DSpark markov_w2 TP-shard falls back to gathered base logits: {reason}.",
+        )
+        return False
+
+    def _base_logits_dtype(self, lm_head: nn.Module) -> torch.dtype:
+        # A quantized head stores packed weights, so only a projection shows the
+        # dtype its logits come out in.
+        probe = torch.zeros(
+            (1, int(self.config.hidden_size)),
+            dtype=self.markov_head.markov_w1.weight.dtype,
+            device=lm_head.weight.device,
+        )
+        return project_through_lm_head(probe, lm_head).dtype
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         # Embeds with the shared target embedding INSIDE the draft graph
@@ -726,10 +757,7 @@ class DSparkDraftMixin:
         local_logits = project_through_lm_head(hidden, self.lm_head)
         if self.markov_head.vocab_shard is not None:
             return local_logits, confidence_features
-        if (
-            self._base_logits_gatherer is not None
-            and self.lm_head.shard_indices.num_added_elements_padded == 0
-        ):
+        if self._base_logits_gatherer is not None:
             full_logits = self._base_logits_gatherer(local_logits)
             return full_logits[..., : int(self.lm_head.org_vocab_size)], (
                 confidence_features
@@ -1159,7 +1187,9 @@ class DSparkDraftMixin:
 class DSparkDraftModel(DSparkDraftMixin, DFlashDraftModel):
     @property
     def supports_vocab_parallel_draft_logits(self) -> bool:
-        return is_hip()
+        # ROCm TP parity was run on DSparkDraftModel checkpoints only;
+        # a subclass opts in after its own TP parity run.
+        return is_hip() and type(self) is DSparkDraftModel
 
     def prune_to_ctx_kv_injection(self) -> None:
         self.markov_head = None

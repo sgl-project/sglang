@@ -113,6 +113,7 @@ from sglang.srt.utils.log_utils import log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.models.dspark import BaseDSparkMarkovHead
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +165,8 @@ def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
 def _should_use_sharded_accept(
     *,
     greedy_draft: bool,
-    acceptance_estimator,
-    markov_head,
+    acceptance_estimator: Optional[OnlineAcceptanceEstimator],
+    markov_head: Optional["BaseDSparkMarkovHead"],
     target_vocab_size: int,
 ) -> bool:
     return (
@@ -175,7 +176,7 @@ def _should_use_sharded_accept(
         and not block_accept_estimate_enabled()
         and markov_head is not None
         and markov_head.vocab_shard is not None
-        and int(markov_head.vocab_size) == int(target_vocab_size)
+        and markov_head.vocab_size == target_vocab_size
     )
 
 
