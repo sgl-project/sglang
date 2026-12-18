@@ -3,10 +3,12 @@ a reader builds the same model on the meta device and installs what the owner
 exported, through a transport that copies the bytes."""
 
 import copy
+import sys
 import types
 import unittest
 from collections import OrderedDict, defaultdict
-from typing import NamedTuple
+from typing import Any, NamedTuple, Optional
+from unittest import mock
 
 import msgspec
 import torch
@@ -15,6 +17,8 @@ from torch import nn
 from sglang.srt.weight_cache import load_diff
 from sglang.srt.weight_cache.load_diff import _verify_install
 from sglang.srt.weight_cache.load_diff.format import (
+    REBUILDABLE_CLASSES,
+    Local,
     Manifest,
     SnapshotError,
     decode_manifest,
@@ -255,12 +259,19 @@ class TestProcessLocal(CustomTestCase):
         constructed = load_diff.record_construction(owner)
         owner.offsets = owner.workspace.detach()  # another tensor, the same scratch
         out = export_of(owner, constructed)
-        (local,) = out.manifest.local
-        self.assertEqual(len(local.places), 2)
+        first, second = out.manifest.local
+        self.assertEqual((first.same_as, second.same_as), (None, 0))
         with torch.device("meta"):
             model = Scratch()
         install(model, out.manifest, out.storages)
-        self.assertIs(model.offsets, model.workspace)
+        # One scratch, two tensor objects, as on the owner.
+        self.assertIsNot(model.offsets, model.workspace)
+        self.assertEqual(
+            model.offsets.untyped_storage().data_ptr(),
+            model.workspace.untyped_storage().data_ptr(),
+        )
+        model.workspace.unsqueeze_(0)
+        self.assertEqual(list(model.offsets.shape), [8])
 
     def test_one_scratch_as_two_kinds_is_refused(self):
         def reinterpreted(owner):
@@ -1086,6 +1097,399 @@ class TestReaderGuards(CustomTestCase):
         bad.scratch_map["a"] = bad.scratch_map.pop("a")
         with self.assertRaises(SnapshotError):
             load_diff.export(model=bad, constructed=bad_built, spec=SPEC)
+
+
+_NT_HOME = "sglang._test_rebuildable_namedtuple"
+_nt_home = types.ModuleType(_NT_HOME)
+_nt_listed = set()
+
+
+def _nt_sglang_class(cls):
+    cls.__module__ = _NT_HOME
+    setattr(_nt_home, cls.__qualname__, cls)
+    return cls
+
+
+def _nt_rebuildable(cls):
+    _nt_listed.add((_NT_HOME, cls.__qualname__))
+    return _nt_sglang_class(cls)
+
+
+@_nt_sglang_class
+class _NtCfg(NamedTuple):
+    mult: int
+    eps: float
+
+
+@_nt_rebuildable
+class _NtHc(NamedTuple):
+    """Like DeepSeek-V4.1's HcSubLayer: refers to the layer's parameters."""
+
+    cfg: _NtCfg
+    fn: torch.Tensor
+    norm: nn.Module
+    parts: Optional[Any] = None
+
+
+@_nt_rebuildable
+class _NtDictSubclass(_NtHc):
+    """A NamedTuple subclass that forgot ``__slots__ = ()`` and has ``__dict__``."""
+
+
+class _NtForeign(NamedTuple):
+    x: int
+
+
+class _NtLayer(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fn = nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+        self.norm = nn.LayerNorm(4)
+        self.cfg = _NtCfg(2, 1e-6)
+        self.hc = _NtHc(self.cfg, self.fn, self.norm)
+        self.hc_again = None
+
+    def forward(self, x):
+        hi, lo = self.hc.parts
+        return (self.hc.norm(x) @ (hi + lo).t()).sum() * self.hc.cfg.mult
+
+
+class _NtToy(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([_NtLayer(), _NtLayer()])
+
+    def forward(self, x):
+        return sum(layer(x) for layer in self.layers)
+
+
+class TestRebuildableNamedTuple(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        imported = mock.patch.dict(sys.modules, {_NT_HOME: _nt_home})
+        imported.start()
+        cls.addClassCleanup(imported.stop)
+        added = _nt_listed - REBUILDABLE_CLASSES
+        REBUILDABLE_CLASSES.update(added)
+        cls.addClassCleanup(REBUILDABLE_CLASSES.difference_update, added)
+
+    @staticmethod
+    def _export(change=None):
+        owner = _NtToy()
+        constructed = load_diff.record_construction(owner)
+        torch.manual_seed(0)
+        for layer in owner.layers:
+            with torch.no_grad():
+                layer.fn.copy_(torch.randn(2, 4))
+            hi = layer.fn.data.bfloat16().float()
+            layer.hc = _NtHc(layer.cfg, layer.fn, layer.norm, (hi, layer.fn.data - hi))
+            layer.hc_again = layer.hc
+        if change is not None:
+            change(owner.layers[0])
+        return owner, export_of(owner, constructed)
+
+    @staticmethod
+    def _skeleton():
+        with torch.device("meta"):
+            return _NtToy()
+
+    def _owner_refused(self, change):
+        with self.assertRaises(SnapshotError) as caught:
+            self._export(change)
+        return "\n".join(caught.exception.problems)
+
+    def _reader_refused(self, edit, *, same_message=True):
+        _, out = self._export()
+        m = copy.deepcopy(out.manifest)
+        edit(m)
+        raw = encode_manifest(m)
+        snap = snapshot(out.storages, raw)
+        with self.assertRaises(SnapshotError) as caught:
+            load_diff.install(
+                skeleton=self._skeleton(),
+                manifest=snap,
+                storages=copies_of(out.storages),
+                spec=SPEC,
+            )
+        with self.assertRaises(SnapshotError) as dry:
+            load_diff.check_install(skeleton=self._skeleton(), manifest=snap, spec=SPEC)
+        if same_message:
+            self.assertEqual(dry.exception.problems, caught.exception.problems)
+        return "\n".join(dry.exception.problems)
+
+    def test_dry_run_and_round_trip_match_owner(self):
+        owner, out = self._export()
+        skel = self._skeleton()
+        load_diff.check_install(
+            skeleton=skel,
+            manifest=snapshot(out.storages, encode_manifest(out.manifest)),
+            spec=SPEC,
+        )
+        self.assertIsNone(skel.layers[0].hc.parts)
+        self.assertIsNone(skel.layers[0].hc_again)
+        self.assertTrue(all(p.is_meta for p in skel.parameters()))
+
+        install(skel, out.manifest, out.storages)
+        x = torch.randn(5, 4)
+        self.assertTrue(torch.equal(skel(x), owner(x)))
+        for layer, theirs in zip(skel.layers, owner.layers):
+            hc = layer.hc
+            self.assertIs(type(hc), _NtHc)
+            self.assertIs(layer.hc_again, hc)
+            self.assertIs(hc.cfg, layer.cfg)
+            self.assertIs(hc.fn, layer.fn)
+            self.assertIs(hc.norm, layer.norm)
+            self.assertIs(type(hc.parts), tuple)
+            for mine, other in zip(hc.parts, theirs.hc.parts):
+                self.assertTrue(torch.equal(mine, other))
+
+    def test_kept_namedtuple_referenced_from_another_place(self):
+        _, out = self._export(lambda layer: setattr(layer, "cfg_alias", layer.cfg))
+        skel = self._skeleton()
+        install(skel, out.manifest, out.storages)
+        self.assertIs(skel.layers[0].cfg_alias, skel.layers[0].cfg)
+
+    def test_rebuilt_namedtuple_and_fresh_list_inside_aliased_container(self):
+        class AliasedNested(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fn = nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+                self.norm = nn.LayerNorm(4)
+                self.cfg = _NtCfg(2, 1e-6)
+                self.alias = None
+                self.cache = [None, None]
+                self.extra = None
+
+        owner = AliasedNested()
+        built = load_diff.record_construction(owner)
+        with torch.no_grad():
+            owner.fn.copy_(torch.ones(2, 4))
+        rebuilt = _NtHc(owner.cfg, owner.fn, owner.norm, (owner.fn.data,))
+        owner.cache[0] = rebuilt
+        owner.cache[1] = [rebuilt]
+        owner.alias = owner.cache
+        owner.extra = rebuilt
+        out = export_of(owner, built)
+
+        with torch.device("meta"):
+            skel = AliasedNested()
+        install(skel, out.manifest, out.storages)
+        self.assertIs(skel.alias, skel.cache)
+        self.assertIs(type(skel.cache[0]), _NtHc)
+        self.assertIs(skel.cache[0].norm, skel.norm)
+        self.assertIs(skel.cache[0].fn, skel.fn)
+        self.assertIsInstance(skel.cache[1], list)
+        self.assertIs(skel.cache[1][0], skel.cache[0])
+        self.assertIs(skel.extra, skel.cache[0])
+
+    def test_zero_byte_and_grouped_scratch_same_as(self):
+        class ScratchDict(nn.Module):
+            _process_local_fields = frozenset({"ws", "ws2", "empty", "empty2"})
+
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.ones(2), requires_grad=False)
+                self.ws = torch.zeros(4, dtype=torch.uint8)
+                self.ws2 = None
+                self.empty = torch.zeros(0, dtype=torch.uint8)
+                self.empty2 = None
+                self.items = {}
+
+        # Out-of-order grouped scratch forces _refill() and fails closed.
+        bad = ScratchDict()
+        bad_built = load_diff.record_construction(bad)
+        bad.ws2 = bad.ws.detach()
+        bad.empty2 = bad.empty.detach()
+        bad.items["second"] = bad.ws2
+        bad.items["first"] = bad.ws
+        with self.assertRaisesRegex(SnapshotError, "outside the snapshot"):
+            load_diff.export(model=bad, constructed=bad_built, spec=SPEC)
+
+        # In-order grouped scratch + zero-byte shared scratch round-trip cleanly.
+        good = ScratchDict()
+        good_built = load_diff.record_construction(good)
+        good.ws2 = good.ws.detach()
+        good.empty2 = good.empty.detach()
+        good.items["first"] = good.ws
+        good.items["second"] = good.ws2
+        out = export_of(good, good_built)
+        with torch.device("meta"):
+            skel = ScratchDict()
+        install(skel, out.manifest, out.storages)
+        self.assertEqual(list(skel.items.keys()), ["first", "second"])
+        self.assertIs(skel.items["first"], skel.ws)
+        self.assertIs(skel.items["second"], skel.ws2)
+        self.assertIsNot(skel.ws, skel.ws2)
+        self.assertEqual(
+            skel.ws.untyped_storage().data_ptr(), skel.ws2.untyped_storage().data_ptr()
+        )
+        self.assertIsNot(skel.empty, skel.empty2)
+        self.assertEqual(
+            skel.empty.untyped_storage()._cdata, skel.empty2.untyped_storage()._cdata
+        )
+
+    def test_owner_refuses_unlisted_foreign_nondata_dict_and_cycle_namedtuples(self):
+        self.assertIn(
+            "layers.0.hc: loading left a",
+            self._owner_refused(
+                lambda layer: setattr(
+                    layer, "hc", layer.hc._replace(cfg=_NtCfg(3, 1.0))
+                )
+            ),
+        )
+        self.assertIn(
+            "_NtForeign",
+            self._owner_refused(lambda layer: setattr(layer, "hc", _NtForeign(1))),
+        )
+        self.assertIn(
+            "layers.0.hc: loading left a",
+            self._owner_refused(
+                lambda layer: setattr(layer, "hc", layer.hc._replace(parts=len))
+            ),
+        )
+
+        def set_dict_nt(layer):
+            bad = _NtDictSubclass(layer.cfg, layer.fn, layer.norm, None)
+            bad.extra = 1
+            layer.hc = bad
+
+        self.assertIn("with __dict__", self._owner_refused(set_dict_nt))
+
+        def make_cycle(layer):
+            box = []
+            hc = _NtHc(layer.cfg, layer.fn, layer.norm, box)
+            box.append(hc)
+            layer.hc = hc
+
+        self.assertIn("holds itself", self._owner_refused(make_cycle))
+
+        # Aliasing a construction-time NamedTuple subclass with __dict__ is refused.
+        class StatefulTupleModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fn = nn.Parameter(torch.zeros(2, 4), requires_grad=False)
+                self.norm = nn.LayerNorm(4)
+                self.cfg = _NtCfg(2, 1e-6)
+                self.record = _NtDictSubclass(self.cfg, self.fn, self.norm, None)
+                self.record.extra = 1
+                self.alias = None
+
+        st = StatefulTupleModel()
+        st_built = load_diff.record_construction(st)
+        st.record.extra = 2
+        st.alias = st.record
+        with self.assertRaisesRegex(SnapshotError, "with __dict__"):
+            load_diff.export(model=st, constructed=st_built, spec=SPEC)
+
+        # Unlisted NamedTuple inside an aliased container is refused (not dropped).
+        class AliasedUnlisted(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.ones(2), requires_grad=False)
+                self.alias = None
+                self.cache = [None]
+
+        au = AliasedUnlisted()
+        au_built = load_diff.record_construction(au)
+        au.cache[0] = _NtCfg(2, 1e-6)
+        au.alias = au.cache
+        with self.assertRaisesRegex(SnapshotError, "_NtCfg"):
+            load_diff.export(model=au, constructed=au_built, spec=SPEC)
+
+    def test_reader_refuses_bad_namedtuple_and_invalid_same_as(self):
+        self.assertIn(
+            "is not a class a reader makes again",
+            self._reader_refused(
+                lambda m: m.ops.append(
+                    ["set", ["", [["a", "x"]]], ["ntuple", "builtins", "tuple", []]]
+                )
+            ),
+        )
+        REBUILDABLE_CLASSES.add((_NT_HOME, "Missing"))
+        try:
+            self.assertIn(
+                "Missing does not exist here",
+                self._reader_refused(
+                    lambda m: m.ops.append(
+                        ["set", ["", [["a", "x"]]], ["ntuple", _NT_HOME, "Missing", []]]
+                    )
+                ),
+            )
+        finally:
+            REBUILDABLE_CLASSES.discard((_NT_HOME, "Missing"))
+
+        self.assertIn(
+            "wrong field count",
+            self._reader_refused(
+                lambda m: m.ops.append(
+                    ["set", ["", [["a", "x"]]], ["ntuple", _NT_HOME, "_NtHc", [1, 2]]]
+                )
+            ),
+        )
+        self.assertIn(
+            "forbidden reference source",
+            self._reader_refused(
+                lambda m: m.ops.append(
+                    [
+                        "set",
+                        ["", [["a", "x"]]],
+                        [
+                            "ntuple",
+                            _NT_HOME,
+                            "_NtHc",
+                            [
+                                ["ref", ["layers.0", [["a", "_parameters"]]]],
+                                1,
+                                2,
+                                None,
+                            ],
+                        ],
+                    ]
+                )
+            ),
+        )
+        self.assertIn(
+            "unknown module",
+            self._reader_refused(
+                lambda m: m.ops.append(
+                    [
+                        "set",
+                        ["", [["a", "x"]]],
+                        [
+                            "ntuple",
+                            _NT_HOME,
+                            "_NtHc",
+                            [1, 2, ["module", "no.such.mod"], None],
+                        ],
+                    ]
+                ),
+                same_message=False,
+            ),
+        )
+        self.assertIn(
+            "same_as",
+            self._reader_refused(
+                lambda m: m.local.extend(
+                    [
+                        Local("float32", [2], "cpu", [["", [["a", "l0"]]]], None),
+                        Local("float32", [2], "cpu", [["", [["a", "l1"]]]], 0),
+                        Local("float32", [2], "cpu", [["", [["a", "l2"]]]], 1),
+                    ]
+                )
+            ),
+        )
+        self.assertIn(
+            "same_as",
+            self._reader_refused(
+                lambda m: m.local.extend(
+                    [
+                        Local("float32", [2], "cpu", [["", [["a", "l0"]]]], None),
+                        Local("float32", [4], "cpu", [["", [["a", "l1"]]]], 0),
+                    ]
+                )
+            ),
+        )
 
 
 if __name__ == "__main__":
