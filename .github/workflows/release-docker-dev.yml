@@ -1,10 +1,9 @@
 name: Build and Push Development Docker Images
 
-# Branch qwen38-fn-rubin only: publish the Qwen3.8-Flash-Next GB300 image without the self-hosted docker build
-# runners (idle since 11-22). lmsysorg/sglang:qwen38-fn-rubin-c2f1df5 (arm64, the cu134 build of this branch at
-# c2f1df56) gets one appended layer that moves its editable /sgl-workspace/sglang checkout to SGLANG_COMMIT
-# (docker/q38fn-gb300-overlay-layer.sh refuses deletes, renames and compiled sources); the base layers stay on
-# Docker Hub, so nothing large is pulled.
+# Branch qwen38-fn-rubin only: publish the Qwen3.8-Flash-Next image (Rubin VR200 and GB300, arm64) from
+# docker/qwen38-fn-rubin.Dockerfile. It builds on lmsysorg/sglang:qwen38-fn-rubin-c2f1df5 (the cu134 runtime build of
+# this branch at c2f1df56) and replaces only the SGLang checkout, the Rust TreeCore and the Dynamo patches, so the
+# base's CUDA wheels are not rebuilt. Runs on the arm64 builder that built that base.
 
 on:
   workflow_dispatch:
@@ -13,10 +12,10 @@ on:
         description: "qwen38-fn-rubin commit to publish (full sha)"
         required: true
       tag:
-        description: "Image tag in lmsysorg/sglang, e.g. qwen38-fn-gb300-<short sha>"
+        description: "Image tag in lmsysorg/sglang, e.g. qwen38-fn-vr200-<short sha>"
         required: true
       push:
-        description: "Push to Docker Hub (false: build the layer only)"
+        description: "Push to Docker Hub (false: build and check only)"
         required: false
         type: boolean
         default: true
@@ -25,72 +24,71 @@ concurrency:
   group: q38fn-gb300-image
   cancel-in-progress: false
 
-env:
-  # arm64 manifest of lmsysorg/sglang:qwen38-fn-rubin-c2f1df5 (index sha256:a615a3826ca5...)
-  BASE_IMAGE: index.docker.io/lmsysorg/sglang@sha256:4b926c6be5aac443dd1ad86ace5138c10e520a49867e907f1dd3e0d2b48a1f0b
-  BASE_TAG: lmsysorg/sglang:qwen38-fn-rubin-c2f1df5@sha256:a615a3826ca587e788522171180a0ec7265c3f6a5c7565efa87e8322aab60c57
-  SGL_BASE: c2f1df56ee2b7c775d2d6bbe463eab9f7a7f24cd
-  CRANE_VERSION: v0.22.1
-  CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
-
 jobs:
-  append-layer:
+  build-arm64:
     if: github.repository == 'sgl-project/sglang'
-    runs-on: ubuntu-latest
+    runs-on: arm-kernel-build-node
+    timeout-minutes: 120
     permissions:
       contents: read
+    env:
+      IMAGE: lmsysorg/sglang:${{ inputs.tag }}
+      SGLANG_COMMIT: ${{ inputs.commit }}
     steps:
+      - name: Cleanup workspace (remove root-owned files from prior runs)
+        run: sudo rm -rf "$GITHUB_WORKSPACE"/* || true
+
       - name: Checkout SGLang
         uses: actions/checkout@v4
         with:
-          fetch-depth: 200
+          ref: ${{ inputs.commit }}
+          # The Dockerfile diffs HEAD against its SGL_BASE.
+          fetch-depth: 1000
           persist-credentials: false
-          path: sglang
 
       - name: Check commits
-        env:
-          SGLANG_COMMIT: ${{ inputs.commit }}
         run: |
           set -euo pipefail
-          git -C sglang cat-file -e "$SGL_BASE"
-          git -C sglang cat-file -e "$SGLANG_COMMIT"
-          git -C sglang merge-base --is-ancestor "$SGL_BASE" "$SGLANG_COMMIT"
+          SGL_BASE=$(sed -n 's/^ARG SGL_BASE=//p' docker/qwen38-fn-rubin.Dockerfile)
+          test "$(git rev-parse HEAD)" = "$SGLANG_COMMIT"
+          git cat-file -e "$SGL_BASE"
+          git merge-base --is-ancestor "$SGL_BASE" "$SGLANG_COMMIT"
 
-      - name: Build the layer
-        run: bash sglang/docker/q38fn-gb300-overlay-layer.sh sglang "${{ inputs.commit }}" layer.tar.gz
-
-      - name: Install crane
-        run: |
-          set -euo pipefail
-          curl -fsSL -o crane.tgz "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz"
-          echo "${CRANE_SHA256}  crane.tgz" | sha256sum -c -
-          tar -xzf crane.tgz crane && sudo install crane /usr/local/bin/crane && crane version
-
-      - name: Append, label and push
+      - name: Login to Docker Hub
         if: ${{ inputs.push }}
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          SGLANG_COMMIT: ${{ inputs.commit }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build image
         run: |
           set -euo pipefail
-          echo "$DOCKERHUB_TOKEN" | crane auth login index.docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
-          TMP="lmsysorg/sglang:${TAG}-unlabelled"
-          crane append -b "$BASE_IMAGE" -f layer.tar.gz -t "$TMP"
-          crane mutate "$TMP" -t "lmsysorg/sglang:${TAG}" \
-            -e SGLANG_BUILD_COMMIT="$SGLANG_COMMIT" \
-            -e SGLANG_IMAGE_TAG="lmsysorg/sglang:${TAG}" \
-            -e SGLANG_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            -l org.opencontainers.image.source="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            -l org.opencontainers.image.revision="$SGLANG_COMMIT" \
-            -l org.opencontainers.image.version="lmsysorg/sglang:${TAG}" \
-            -l ai.sglang.build.commit="$SGLANG_COMMIT" \
-            -l ai.sglang.build.branch="${GITHUB_REF_NAME}" \
-            -l ai.sglang.build.workflow_commit="${GITHUB_SHA}" \
-            -l ai.sglang.build.url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
-            -l ai.sglang.image.tag="lmsysorg/sglang:${TAG}" \
-            -l ai.sglang.base.image="$BASE_TAG"
-          DIGEST=$(crane digest "lmsysorg/sglang:${TAG}")
-          echo "lmsysorg/sglang:${TAG}@${DIGEST}" | tee -a "$GITHUB_STEP_SUMMARY"
-          crane config "lmsysorg/sglang:${TAG}" | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c["architecture"], c["os"]); print({k: v for k, v in c["config"]["Labels"].items() if "sglang" in k or "opencontainers" in k})'
+          docker buildx build \
+            --builder default \
+            --progress=plain \
+            --platform linux/arm64 \
+            -f docker/qwen38-fn-rubin.Dockerfile \
+            --build-arg SGLANG_BUILD_COMMIT="$SGLANG_COMMIT" \
+            --build-arg SGLANG_IMAGE_TAG="$IMAGE" \
+            --build-arg SGLANG_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --label ai.sglang.build.branch="${GITHUB_REF_NAME}" \
+            --label ai.sglang.build.workflow_commit="${GITHUB_SHA}" \
+            -t "$IMAGE" \
+            .
+
+      - name: Push image
+        if: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            docker push "$IMAGE" && break
+            [ "$i" -lt 5 ] || exit 1
+            echo "push failed (attempt $i), retrying in 30s"
+            sleep 30
+          done
+          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup local image
+        if: always()
+        run: docker rmi -f "$IMAGE" || true
