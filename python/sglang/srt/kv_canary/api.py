@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -93,8 +94,19 @@ def install_canary(
             "--cuda-graph-backend-decode=disabled) when canary is enabled"
         )
     # EAGLE draft worker pools rotate input_ids so slot ``p`` stores K/V for the token at position ``p+1``;
-    # target pools have no such shift. Threaded into the plan-side expected-token gather kernel.
-    kv_token_id_vs_position_offset = 1 if model_runner.is_draft_worker else 0
+    # multi-layer EAGLE's step k runner rotates them k + 1 times. Target pools have no such shift.
+    # The exact verifier applies this shift within the lane’s packed history.
+    draft_step = model_runner.draft_model_idx or 0
+    kv_token_id_vs_position_offset = (
+        1 + draft_step if model_runner.is_draft_worker else 0
+    )
+    if draft_step > 0 and config.enable_write_input_assert:
+        # Step k > 0 writes the last k rows of each window from its own guesses,
+        # which no later forward writes again; its labels record them unknown
+        # (draft_guesses), so only they skip the token check. The write-input
+        # oracle compares the ids those labels replace: under it, such a step
+        # checks no row's token.
+        config = dataclasses.replace(config, enable_verify_token_assert=False)
     storage = StaticCanaryStorage.attach(
         pool=pool,
         config=config,
@@ -126,6 +138,7 @@ def install_canary(
     )
     swa_window_size = model_runner.sliding_window_size or 0
     speculative_num_steps = int(get_spec().speculative_num_steps or 1)
+    runner_label = _runner_label(model_runner)
     manager = CanaryManager(
         config=config,
         perturb_config=perturb_config,
@@ -138,16 +151,18 @@ def install_canary(
         swa_allocator=swa_allocator,
         speculative_num_steps=speculative_num_steps,
         is_eagle_draft_decode=model_runner.is_draft_worker,
+        runner_label=runner_label,
     )
 
-    _patch_model_forward(model_runner=model_runner, manager=manager)
+    _attach_to_model_runner(model_runner=model_runner, manager=manager)
 
     # Single-line summary of every knob that controls canary behavior at boot time.
     # Disaggregation mode is included so PD logs are unambiguous about which side this is.
     logger.info(
-        "install_canary: disaggregation_mode=%s config=%s perturb_config=%s "
+        "install_canary: runner=%s disaggregation_mode=%s config=%s perturb_config=%s "
         "launch_capacities=%s n_bands=%d band_kinds=%s "
         "swa_window_size=%d speculative_num_steps=%d",
+        runner_label,
         get_disagg().disaggregation_mode,
         config,
         perturb_config,
@@ -158,6 +173,20 @@ def install_canary(
         speculative_num_steps,
     )
     return manager
+
+
+def _runner_label(model_runner: ModelRunner) -> str:
+    if not model_runner.is_draft_worker:
+        return "target"
+    if model_runner.draft_model_idx is None:
+        return "draft"
+    return f"draft_step_{model_runner.draft_model_idx}"
+
+
+def _attach_to_model_runner(
+    *, model_runner: ModelRunner, manager: CanaryManager
+) -> None:
+    _patch_model_forward(model_runner=model_runner, manager=manager)
 
 
 def _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -> None:

@@ -70,6 +70,10 @@ class PrefixStep:
     generation: int
     ends: tuple[int, ...]
     retractions: tuple[int, ...]
+    speculative: bool = False
+    # Committed output lengths immediately before this step's result. CPU
+    # launch can be ahead of the previous verify under overlap.
+    output_starts: tuple[int, ...] | None = None
     consumed: bool = False
 
 
@@ -97,10 +101,16 @@ class PrefixChecker:
             not batch.launched_reqs
             or batch.forward_mode.is_prebuilt()
             or batch.forward_mode.is_idle()
-            or not batch.spec_algorithm.is_none()
         ):
             return None
-        ends = tuple(batch.seq_lens_cpu.tolist())
+        speculative = (
+            not batch.spec_algorithm.is_none() and batch.forward_mode.is_decode()
+        )
+        ends = (
+            (-1,) * len(batch.launched_reqs)
+            if speculative
+            else tuple(batch.seq_lens_cpu.tolist())
+        )
         if len(ends) != len(batch.launched_reqs):
             raise RuntimeError("kv-canary: missing launch lengths")
         self._pending_lanes += len(ends)
@@ -109,6 +119,7 @@ class PrefixChecker:
             self.manager.prefix_generation,
             ends,
             tuple(req.retraction_count for req in batch.launched_reqs),
+            speculative=speculative,
         )
 
     def capture(
@@ -123,9 +134,12 @@ class PrefixChecker:
         # PP enqueues its local copy ahead of the stage event. Otherwise
         # take ownership on the producing stream before another replay.
         # Overlap transfers the snapshot alongside the sampled token.
-        return PrefixObservation(
-            step, async_d2h(pairs) if async_copy else pairs.clone()
-        )
+        if async_copy:
+            pairs = async_d2h(pairs)
+        elif pairs.shape[-1] == 2:
+            # Candidate ranges already own their storage.
+            pairs = pairs.clone(memory_format=torch.contiguous_format)
+        return PrefixObservation(step, pairs)
 
     def _error(self, message):
         text = f"kv-canary: prefix rank={self.rank} {message}"
@@ -159,11 +173,17 @@ class PrefixChecker:
             self._error(f"changed lane count for step={step.iteration}")
             return
         pairs = None
+        width = 0
         if payload is not None:
+            if step.speculative:
+                width = payload.pairs.shape[-1] - 2
+                if width <= 0:
+                    self._error(f"missing candidate boundaries step={step.iteration}")
+                    return
             if payload.step is not step or tuple(payload.pairs.shape) != (
                 len(self.counters),
                 len(step.ends),
-                2,
+                width + 2,
             ):
                 self._error(f"unexpected result for step={step.iteration}")
             else:
@@ -176,6 +196,30 @@ class PrefixChecker:
                 or isinstance(req.finished_reason, FINISH_ABORT)
             )
             end = step.ends[lane]
+            accepted = 0
+            if step.speculative:
+                start = (
+                    step.output_starts[lane] if step.output_starts is not None else None
+                )
+                if start is not None and start < 0:
+                    cancelled = True
+                elif start is not None:
+                    # Each retained output consumes one input, starting with
+                    # the previous sample. The new bonus is not yet in KV.
+                    visible = min(
+                        len(req.output_ids),
+                        req.finished_len
+                        if req.finished_len is not None
+                        else len(req.output_ids),
+                    )
+                    accepted = visible - start
+                    if (
+                        0 < accepted <= width
+                        and result is not None
+                        and result.accept_lens_cpu is not None
+                        and accepted <= result.accept_lens_cpu[lane]
+                    ):
+                        end = len(req.origin_input_ids) + visible - 1
             expected = None
             if not cancelled and req.input_embeds is None:
                 if req.canary_prefix is None:
@@ -185,7 +229,18 @@ class PrefixChecker:
                 )
             for band, counts in enumerate(self.counters):
                 counts["expected"] += 1
-                observed, bits = pairs[band][lane] if pairs is not None else (-2, 0)
+                observed, bits = -2, 0
+                if pairs is not None:
+                    row = pairs[band][lane]
+                    observed = row[0]
+                    if observed >= 0 and step.speculative:
+                        if not 0 < accepted <= width or observed < width:
+                            observed = -3
+                        else:
+                            observed = observed - width + accepted
+                            bits = row[1 + accepted]
+                    elif not step.speculative:
+                        bits = row[1]
                 if cancelled:
                     counts["cancelled"] += 1
                     continue

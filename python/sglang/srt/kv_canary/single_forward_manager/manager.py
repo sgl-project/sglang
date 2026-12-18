@@ -4,12 +4,14 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.kv_canary.label_rows import num_label_rows
 from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass, VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.config import CanaryConfig
+from sglang.srt.kv_canary.draft_guesses import label_tokens
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
@@ -30,6 +32,7 @@ from sglang.srt.kv_canary.single_forward_manager.data import (
 from sglang.srt.kv_canary.state import CanaryDeviceState
 from sglang.srt.kv_canary.storage.api import CanaryBand, PoolKind
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
 if TYPE_CHECKING:
@@ -97,6 +100,26 @@ class SingleForwardManager:
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
         self._num_label_rows = tuple(num_label_rows(band.labels) for band in bands)
+        # A draft step past the first (multi-layer EAGLE) writes some rows from
+        # its own guesses; with the token check on, their labels say so.
+        offsets = {band.kv_token_id_vs_position_offset for band in bands}
+        self._guess_token_offset: Optional[int] = (
+            offsets.pop()
+            if config.enable_verify_token_assert
+            and len(offsets) == 1
+            and min(offsets) > 1
+            else None
+        )
+        # Only this manager's labels can record a guess, so only its launches
+        # skip a stored unknown token; everywhere else it is a mismatch.
+        self._labels_guesses = self._guess_token_offset is not None
+        # A draft extend's window holds this many rows per request; read only
+        # where guesses are labelled.
+        self._num_draft_tokens = (
+            int(get_spec().speculative_num_draft_tokens or 0)
+            if self._labels_guesses
+            else 0
+        )
         self._info_band_index = (
             next(i for i, band in enumerate(bands) if band.kind is PoolKind.FULL)
             if fills_last_written_rows
@@ -209,6 +232,17 @@ class SingleForwardManager:
 
         plan_input.fill_from_forward_batch(forward_batch=forward_batch)
         inputs = forward_inputs(forward_batch)
+        if self._guess_token_offset is not None:
+            inputs = msgspec.structs.replace(
+                inputs,
+                input_ids=label_tokens(
+                    inputs.input_ids,
+                    inputs.positions,
+                    forward_batch=forward_batch,
+                    token_offset=self._guess_token_offset,
+                    num_draft_tokens=self._num_draft_tokens,
+                ),
+            )
         write_rows = tuple(
             rows[: inputs.out_cache_loc.shape[0]] for rows in self._workspace.write_rows
         )
@@ -249,6 +283,7 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
             )
         self._snapshot_last_written_rows(
             write_plans=write_plans,
@@ -317,6 +352,7 @@ class SingleForwardManager:
                 real_kv_hash_mode=self._config.real_kv_hash_mode,
                 enable_write_input_assert=enable_write_input_assert,
                 enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
             )
 
         verify_plan_enable_combined = _torch_reduce_minimum(

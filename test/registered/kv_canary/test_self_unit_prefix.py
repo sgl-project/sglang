@@ -157,6 +157,30 @@ class TestPrefix(CustomTestCase):
         for c in self.check.counters:
             self.assertEqual(c["mismatched"], 2)
 
+    def test_mixed_acceptance_and_terminal_cut(self):
+        # Width three. Each prior output is the root of this verify. The
+        # rejected suffix and the new bonus must not be counted as inputs.
+        reqs = []
+        observations = []
+        for i, (run, cut) in enumerate(
+            [([44], None), ([44, 55, 66], None), ([44, 55, 66], 3)]
+        ):
+            req = NS(**vars(self.req))
+            req.output_ids = [33] + run
+            req.finished_len = cut
+            reqs.append(req)
+            ids = [11, 22, 33, 44, 55]
+            observations.append([5] + [pair(ids[:n])[1] for n in range(2, 6)])
+        step = PrefixStep(
+            1, 4, (-1,) * 3, (0,) * 3, speculative=True, output_starts=(1, 1, 1)
+        )
+        payload = PrefixObservation(step, torch.tensor([observations, observations]))
+        self.check.consume(
+            NS(prefix_step=step, launched_reqs=reqs),
+            NS(prefix_observation=payload, accept_lens_cpu=[1, 3, 3]),
+        )
+        self.assertEqual([r.canary_prefix.length for r in reqs], [3, 5, 4])
+
     def test_cancel_and_rewind(self):
         self.req.retraction_count = 1
         self.consume([-2, 0])
