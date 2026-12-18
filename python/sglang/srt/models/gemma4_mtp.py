@@ -397,8 +397,15 @@ class Gemma4AssistantForCausalLM(Gemma4ForCausalLM):
                 ]:
                     attention = layer.self_attn
                     projection = attention.qkv_proj
-                    if isinstance(projection.quant_method, Fp8LinearMethod):
-                        projection.weight[attention.q_size :].zero_()
+                    if not isinstance(projection.quant_method, Fp8LinearMethod):
+                        continue
+                    weight = projection.weight
+                    if weight.dtype != projection.params_dtype or weight.shape != (
+                        projection.output_size_per_partition,
+                        projection.hidden_size,
+                    ):
+                        continue
+                    weight[attention.q_size :].zero_()
         if self.use_ordered_embeddings:
             self._reorder_embedding_to_centroid_order()
         return result
