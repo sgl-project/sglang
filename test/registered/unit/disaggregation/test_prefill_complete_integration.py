@@ -1740,16 +1740,26 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertFalse(mgr._deferred_ack_targets)
                 self.assertFalse(self.wire)
 
-    def test_rejected_transfer_without_transport_registration_preserves_room(self):
+    def test_missing_transport_registration_only_fails_accepted_receiver(self):
         mgr = self.prefill
         mgr.deferred_bootstrap.register(1, DECODE)
         mgr.update_status(1, KVPoll.Bootstrapping)
-        mgr.conclude_failure = Mock()
+        mgr.send_kv_status_message = Mock()
         mgr.drop_from_unregistered(
             WireTransfer(room=1, host="other", port=3, required_dst_info_num=1)
         )
-        mgr.conclude_failure.assert_not_called()
+        mgr.send_kv_status_message.assert_not_called()
         self.assertEqual(mgr.request_status[1], KVPoll.Bootstrapping)
+
+        host, port = DECODE
+        mgr.drop_from_unregistered(
+            WireTransfer(room=1, host=host, port=port, required_dst_info_num=1)
+        )
+        self.assertEqual(mgr.request_status[1], KVPoll.Failed)
+        mgr.send_kv_status_message.assert_called()
+        for sent in mgr.send_kv_status_message.call_args_list:
+            self.assertEqual(sent.kwargs["targets"], [DECODE])
+            self.assertEqual(sent.kwargs["status"], KVPoll.Failed)
 
     def test_split_accept_reject_isolates_metadata_and_acks_rejected_receiver(self):
         hv1 = WireVersion(header_ver=1, transport_ver=1)
