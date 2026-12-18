@@ -1313,42 +1313,56 @@ class ChatCompletionRequest(PDRoutingFields):
     @model_validator(mode="before")
     @classmethod
     def set_json_schema(cls, values):
+        if not isinstance(values, dict):
+            return values
+
         response_format = values.get("response_format")
-        if not response_format:
+        if (
+            not isinstance(response_format, dict)
+            or response_format.get("type") != "json_schema"
+            or "schema" not in response_format
+        ):
             return values
 
-        if response_format.get("type") != "json_schema":
-            return values
-
-        schema = response_format.pop("schema", None)
+        schema = response_format.get("schema")
         json_schema = response_format.get("json_schema")
 
+        new_rf = dict(response_format)
+        new_rf.pop("schema", None)
+
         if json_schema:
-            return values
+            new_values = dict(values)
+            new_values["response_format"] = new_rf
+            return new_values
 
         if schema is not None:
             if not isinstance(schema, dict):
                 raise ValueError("response_format.schema must be a JSON object")
-            name_ = schema.get("title", "Schema")
+            new_schema = dict(schema)
+            name_ = new_schema.get("title", "Schema")
             strict_ = None
             # A missing key is fine; an explicit null is as invalid as a list.
-            properties = schema.get("properties", {})
+            properties = new_schema.get("properties", {})
             if not isinstance(properties, dict):
                 raise ValueError(
                     "response_format.schema.properties must be a JSON object"
                 )
             # Only a model field's subschema doubles as the strict switch.
             if isinstance(properties.get("strict"), dict):
-                item = properties.pop("strict")
+                new_properties = dict(properties)
+                item = new_properties.pop("strict")
+                new_schema["properties"] = new_properties
                 strict_ = bool(item.get("default", False))
 
-            response_format["json_schema"] = {
+            new_rf["json_schema"] = {
                 "name": name_,
-                "schema": schema,
+                "schema": new_schema,
                 "strict": strict_,
             }
 
-        return values
+        new_values = dict(values)
+        new_values["response_format"] = new_rf
+        return new_values
 
     def continuation_prefix(self) -> str:
         """The text continue_final_message resumes: the prefix rendering took from
