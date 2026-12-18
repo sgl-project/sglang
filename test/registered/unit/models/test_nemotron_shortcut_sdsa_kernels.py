@@ -59,7 +59,6 @@ class TestSdsaSparseAttention(CustomTestCase):
         backend.index_topk = TOPK
         backend.req_to_token = self.req_to_token
         backend.score_width = width
-        backend.decode_select_enabled = False
         backend.decode_select = None
         backend.decode_select_prep = None
         backend.extend_rows = None
@@ -130,21 +129,25 @@ class TestSdsaSparseAttention(CustomTestCase):
         return requests, lens
 
     def _check_decode_select(self, r, tol=2e-2):
-        self.backend.decode_select_enabled = True
         self.backend.decode_select_prep = None  # tables are per forward
         requests, lens = self._decode_select_rows(r)
         self._check(requests, lens, tol=tol)
         self.assertIsNotNone(self.backend.decode_select_prep)  # the fused path ran
 
     def test_decode_select_decode_rows(self):
-        self._check_decode_select(1)
+        # Fewer than 8 rows (5 requests x 1 row) take the default path.
+        self.backend.decode_select_prep = None
+        requests, lens = self._decode_select_rows(1)
+        self._check(requests, lens)
+        self.assertIsNone(self.backend.decode_select_prep)
+        self._check_decode_select(2)  # 10 rows
 
     def test_decode_select_verify_rows(self):
         self._check_decode_select(3)
 
     def test_decode_select_fp8_kv_cache(self):
         self._use_fp8_cache()
-        self._check_decode_select(1, tol=5e-2)
+        self._check_decode_select(2, tol=5e-2)
         self._check_decode_select(3, tol=5e-2)
 
     def test_extend_rows_in_score_chunks(self):

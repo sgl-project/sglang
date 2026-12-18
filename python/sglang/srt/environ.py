@@ -1860,11 +1860,6 @@ class Envs:
     # (the DSV4.1 decode indexer at mixed contexts) and loses on uniform long ones.
     # Same values as off; on ties it may pick other columns.
     SGLANG_DEEP_SELECT_MULTIWAVE = EnvBool(False)
-    # Nemotron Shortcut: choose the sparse-attention keys of decode and target-verify
-    # rows with one grouped scorer per request and FlashInfer's cluster Top-K, with
-    # the per-forward tables built once and shared by all layers. Read when the
-    # attention backend is created; default OFF.
-    SGLANG_OPT_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT = EnvBool(False)
 
     # ===================================================================
     # Kernel selection and fused backends

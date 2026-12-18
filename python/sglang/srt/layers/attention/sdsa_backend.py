@@ -36,7 +36,6 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
@@ -85,7 +84,6 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
 class SdsaAttnBackend(TRTLLMHAAttnBackend):
     """TRT-LLM MHA backend whose layers attend to their SDSA top-k keys."""
 
-    decode_select_enabled = False
     decode_select = None
     # (key, tables) of the current forward, see SdsaDecodeSelect.get_prep.
     decode_select_prep: Optional[tuple] = None
@@ -122,10 +120,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
-        self.decode_select_enabled = (
-            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
-        )
-        if self.decode_select_enabled and not self.is_draft_runner:
+        if not self.is_draft_runner:
             from sglang.srt.layers.attention.sdsa_decode_select import (
                 MAX_ROWS_PER_REQUEST,
             )
@@ -355,7 +350,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         index_keys = self.index_pool.get_index_k_buffer(layer.layer_id).view(
             -1, SDSA_INDEX_PAGE, index_q.shape[-1]
         )
-        if self.decode_select_enabled and rows is not self.extend_rows:
+        if rows is not self.extend_rows:
             fast = self._decode_select_attention(
                 q, kv_cache, layer, forward_batch, index_q, index_keys, rows, out_dtype
             )

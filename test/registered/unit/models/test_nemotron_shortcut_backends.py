@@ -188,6 +188,8 @@ class TestSdsaAttnBackendInit(CustomTestCase):
     def _init(self, runner):
         def base_init(backend, model_runner):
             backend.data_type = model_runner.kv_cache_dtype
+            backend.is_draft_runner = False
+            backend.speculative_num_draft_tokens = None
 
         with (
             patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
@@ -413,7 +415,7 @@ class TestDecodeSelectPrep(CustomTestCase):
         tiny = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1)
         self.assertEqual(tiny.requests_per_chunk(8), 1)  # never below one request
 
-    def _applicable(self, rows_per_req, capturing, batch=2):
+    def _applicable(self, rows_per_req, capturing, batch=8):
         r2t = torch.zeros(batch, 4096, dtype=torch.int32)
         sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
         n = batch * rows_per_req
