@@ -14,6 +14,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      enable_nvidia_gb300:
+        description: "Add the non-blocking NVIDIA GB300 pilot to this run; existing CI selection still applies"
+        required: false
+        type: boolean
+        default: false
       force_continue_on_error:
         description: "Force continue-on-error (test scheduled CI behavior)"
         required: false
@@ -52,7 +57,8 @@ concurrency:
   #   (without it, both resolve the branch segment to 'main' and block each other)
   # - a PR keys on its number: github.head_ref is a bare branch name with no owner,
   #   so two forks using the same name would share one group and cancel each other
-  group: pr-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name || 'default' }}-${{ inputs.git_ref || 'all' }}
+  # A pilot dispatch must not cancel an ordinary manual run on the same ref.
+  group: pr-test-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref_name || 'default' }}-${{ inputs.git_ref || 'all' }}${{ github.event_name == 'workflow_dispatch' && inputs.enable_nvidia_gb300 == true && '-nvidia-gb300-pilot' || '' }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
 
 env:
@@ -537,8 +543,41 @@ jobs:
       sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
     secrets: inherit
 
-  # List every build and test job: `skipped` passes here, so an omission turns that
-  # job's failure into a green run with no tests.
+  # Manual, per-run pilot alongside the existing logical suite. It has its own
+  # visible result but is excluded from the required finish check. Ordinary PR,
+  # scheduled and reusable release runs cannot opt in. The shared health check
+  # also isolates this caller's failures from required lanes; retain its name.
+  # Per-run max-parallel is not a global pool capacity limit.
+  base-c-test-nvidia-gb300:
+    name: NVIDIA base-c-test-4-gpu-gb300
+    needs: [check-changes, call-gate, wait-for-base-a, wait-for-base-b, sgl-kernel-build-wheels, rust-ext-build-aarch64, sgl-router-build-aarch64]
+    if: >-
+      ${{ github.repository == 'sgl-project/sglang' &&
+          github.event_name == 'workflow_dispatch' &&
+          inputs.enable_nvidia_gb300 == true &&
+          !inputs.git_ref &&
+          !failure() && !cancelled() &&
+          needs.wait-for-base-a.result != 'cancelled' && needs.wait-for-base-b.result != 'cancelled' &&
+          needs.check-changes.result == 'success' && needs.call-gate.outputs.opted-in != 'false' &&
+          (needs.check-changes.outputs.main_package == 'true' || needs.check-changes.outputs.sgl_kernel == 'true') }}
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: base-c-test-4-gpu-gb300
+      runner_config: 4-gpu-gb300
+      nvidia_gb300: true
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      rust_ext_artifact: ${{ needs.rust-ext-build-aarch64.outputs.artifact_name }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+      run_timeout_minutes: '150'
+      timeout_per_file: '7200'
+      job_timeout_minutes: '240'
+    # No secret inheritance: read-only shared weights, released kernel wheels.
+
+  # List every required build and test job: `skipped` passes here, so an omission
+  # hides that job's failure. The optional NVIDIA pilot deliberately reports its
+  # result separately, without delaying or failing this required check.
   pr-test-finish:
     needs:
       [
