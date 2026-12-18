@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -4920,7 +4921,12 @@ _HPC_TUNED_CC = ((10, 7),)
 # archs whose SGLang verify serves the conv prologue (fused_conv_unsupported_reason): sm_107a, and sm_103a on the
 # sm_100a build (the prologue is plain bf16x2 / f32 arithmetic; heads per CTA from the untuned caps there)
 _FUSED_CONV_CC = ((10, 3), (10, 7))
-_HPC1_MAX_WAVES = 1.0
+# STEPJ1 SGLANG_GDN_UCACHE_HPC1_MAX_WAVES (default 1.0 = stock): cap1 below. Rubin DEP verify (16 key x 3 value
+# heads, T 4): 1.85 keeps 1 head per CTA up to 32 rows, where it beats all 3 per CTA (gfx/README.md §4); same bits.
+_HPC1_MAX_WAVES = float(os.environ.get("SGLANG_GDN_UCACHE_HPC1_MAX_WAVES", "1.0"))
+# SGLANG_GDN_UCACHE_HPC1_MIN_BATCH=B (default 0): the raised cap acts from B rows only (stock 1.0 below). In-server
+# DEP4 the raised cap wins at 24-28 rows and loses at 20-22 (stepj/README.md §5), so 24 keeps 18-23 stock.
+_HPC1_MIN_BATCH = int(os.environ.get("SGLANG_GDN_UCACHE_HPC1_MIN_BATCH", "0") or 0)
 _HPC2_MAX_WAVES = 8  # without T
 _HPC2_MAX_WAVES_MTP = 1.5  # T >= 2, round to nearest
 # T >= 2 with LCG / Philox of at most _HPC_PHILOX_FAST_ROUNDS rounds (and slower Philox at T >= 5
@@ -5039,7 +5045,7 @@ def auto_heads_per_cta(
     # flush rows first moves the caps of partial-device launches only
     ff = flush_hint == "flush_first" and not whole_device
     slow_philox = sr == "philox" and sr_rounds > _HPC_PHILOX_FAST_ROUNDS
-    cap1: float = _HPC1_MAX_WAVES
+    cap1: float = _HPC1_MAX_WAVES if batch >= _HPC1_MIN_BATCH else 1.0
     cap2: float
     if T is None:
         cap2 = _HPC2_MAX_WAVES
@@ -5048,7 +5054,7 @@ def auto_heads_per_cta(
         if T == 1 or (whole_device and T <= 4):
             cap2 = _HPC2_NO_FLUSH_ONE_WAVE
         if hpk % 2 and T >= 5:  # no hpc = 2 tier: hpc = 1 up to one wave
-            cap1 = _HPC1_MAX_WAVES
+            cap1 = _HPC1_MAX_WAVES if batch >= _HPC1_MIN_BATCH else 1.0
     elif slow_philox and not ff and not whole_device:
         cap2 = _HPC2_MAX_WAVES_PHILOX_PART[0 if T == 1 else 1 if T <= 4 else 2]
     elif slow_philox and T <= 4:

@@ -2700,6 +2700,9 @@ class Envs:
     # its own q / k / v channels before it reads them (same results); launches whose CTAs split a
     # key head keep the separate conv. Unset: on on SM107, off elsewhere (gdn_backend.py).
     SGLANG_ENABLE_GDN_UCACHE_FUSED_CONV = EnvBool(False)
+    # Verify batches below this keep the separate conv (VR200 DEP4: the fused grid of 16 x B CTAs
+    # leaves most CTA slots empty at small B and was slower there; gfx/README.md).
+    SGLANG_GDN_UCACHE_FUSED_CONV_MIN_BATCH = EnvInt(0)
     # The same flush launch applies the verify's gated RMSNorm to its output before storing it
     # (16-lane x 8-row partial sums, as the Triton norm reduces a 128-wide row; not shown bitwise).
     SGLANG_ENABLE_GDN_UCACHE_FUSED_NORM = EnvBool(False)

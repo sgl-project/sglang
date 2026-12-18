@@ -995,9 +995,11 @@ class MambaPool:
                     and enable_gdn_replayssm_ucache
                     and len(conv_state_shape) == 1
                 ):
-                    # the commit promotes the conv pool from these rows; 48 verify rows at most
+                    # the commit promotes the conv pool from these rows; the epilogue's max verify rows at most
+                    from sglang.kernels.ops.attention.q38_gdn_front.promote_x import _MAX_ROWS as _xs_rows
+
                     self.verify_conv_xsave = torch.zeros(
-                        (num_mamba_layers, 48 // speculative_num_draft_tokens,
+                        (num_mamba_layers, _xs_rows // speculative_num_draft_tokens,
                          speculative_num_draft_tokens, conv_state_shape[0][0]),
                         dtype=conv_dtype,
                         device=device,

@@ -26,7 +26,8 @@ import triton.language as tl
 
 GDN_VERIFY_CONV_EPILOGUE = os.environ.get("SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE", "0") == "1"
 # Padded verify rows the epilogue serves; outside this range the stock in_proj + conv is faster.
-_MIN_ROWS, _MAX_ROWS = 17, 48
+# DEPSTACK3: SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS=LO-HI overrides it (FOLD1 epif wins at 64 rows, loses at 96).
+_MIN_ROWS, _MAX_ROWS = (int(x) for x in (os.environ.get("SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS", "") or "17-48").split("-"))
 BLOCK_N = 2048
 
 

@@ -68,6 +68,7 @@ from sglang.srt.q38 import q38_mkgdn_rows32 as _g4
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_parallel,
     get_schedule,
     get_spec,
     mamba_cache_chunk_size,
@@ -133,6 +134,7 @@ MAX_FUSED_QKV_SPLIT_DIM = 8192
 # switch: SGLANG_X_GDN_FRONT_DISABLE=1 or SGLANG_X_GDN_FRONT_CONV_DISABLE=1.
 _GDN_FRONT_SPLIT_CONV = _Q38C_EXTEND_PATH
 logger = logging.getLogger(__name__)
+_CONV_EPI_LOGGED: set = set()
 _GDN_ALPHA_FUSED_LOGGED = [False]
 _q38_front_engaged: set[int] = set()
 # Paths ("graph", "eager") whose split q / k / v conv has logged its first use.
@@ -794,7 +796,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         if (_GDN_FUSED_VERIFY_GLUE or os.environ.get("SGLANG_Q38C_MK_GDN", "0") == "1"
                 or os.environ.get("Q38_GDN_INPROJ_CONV") == "1"):
             return "another verify front is on (fused glue / MK_GDN / Q38_GDN_INPROJ_CONV)"
-        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get():
+        # The post-verify graphs are not captured under attention DP (eagle_worker_v2 _init_post_verify_graphs).
+        if envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.get() and not get_parallel().attn_dp_enabled:
             return "the post-verify graphs would capture one commit branch"
         if pp_spec_stable_rows_enabled():
             return "PP stable spec rows"
@@ -815,7 +818,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         m = (self.forward_metadata.query_start_loc.shape[0] - 1) * 4
         from sglang.kernels.ops.attention.q38_gdn_front.promote_x import verify_conv_epilogue_rows_ok
 
-        return m if verify_conv_epilogue_rows_ok(m, 4) else 0
+        ok = verify_conv_epilogue_rows_ok(m, 4)
+        if ok and m not in _CONV_EPI_LOGGED:
+            _CONV_EPI_LOGGED.add(m)
+            logger.info("GDN_CONV_EPI_ENGAGED rows=%d fast=%s", m, os.environ.get("SGLANG_Q38_GDN_CONV_EPI_FAST", "0"))
+        return m if ok else 0
 
     def verify_inproj_conv(self, layer, x, weight):
         """(conv_out [M, C], out [M, N]): the in_proj with the verify conv as its epilogue; out[:, :C] is not
@@ -883,7 +890,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """The GdnFusedConv for this verify's flush launches, or None (the separate conv runs):
         launches whose heads per CTA split a key head (small batches) keep it."""
-        if not self._ucache_fused_conv_enabled:
+        if (
+            not self._ucache_fused_conv_enabled
+            or batch_size < envs.SGLANG_GDN_UCACHE_FUSED_CONV_MIN_BATCH.get()
+        ):
             return None
         from sglang.kernels.ops.attention.linear.gdn_ucache_rubin.gdn_replay_mtp_umma_rubin import (
             GdnFusedConv,
