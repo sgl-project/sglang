@@ -444,6 +444,103 @@ def test_batch_tokenize_failure_cancels_prior_cuda_ipc_leases(_cuda_ipc_pool):
     asyncio.run(run())
 
 
+def test_concurrent_batch_tokenize_cancellation_cancels_completed_cuda_ipc_leases(
+    _cuda_ipc_pool,
+):
+    from sglang.srt.managers.req_types import get_request_return_hidden_states_mode
+
+    pool = _cuda_ipc_pool
+    source = torch.arange(16, dtype=torch.float32)
+
+    async def run():
+        first_done = asyncio.Event()
+        second_started = asyncio.Event()
+        second_gate = asyncio.Event()
+
+        async def process_mm(*, request_obj, **kwargs):
+            if request_obj.rid.startswith("fast-"):
+                proxy = _publish_cuda_ipc_proxy(pool, source)
+                first_done.set()
+                return MultimodalProcessorOutput(
+                    input_ids=[1, 2, 3],
+                    mm_items=[
+                        MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
+                    ],
+                )
+            second_started.set()
+            await second_gate.wait()
+            proxy = _publish_cuda_ipc_proxy(pool, source + 1)
+            return MultimodalProcessorOutput(
+                input_ids=[1, 2, 3],
+                mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)],
+            )
+
+        manager = _configure_tokenizer_manager_for_mm_tokenize(
+            _manager(), pool, process_mm
+        )
+
+        with (
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(
+                    language_only=False,
+                    language_model_only=False,
+                    disaggregation_mode="null",
+                    disaggregation_transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_encoder_swa_bounded_replay=False)
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(skip_tokenizer_init=False),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_server_return_hidden_states_mode",
+                return_value=get_request_return_hidden_states_mode(False),
+            ),
+        ):
+            for idx in range(4):
+                first_done.clear()
+                second_started.clear()
+                batch_reqs = [
+                    GenerateReqInput(
+                        input_ids=[1, 2],
+                        image_data=[f"img-fast-{idx}"],
+                        rid=f"fast-{idx}",
+                        sampling_params={"max_new_tokens": 1, "n": 2},
+                    ),
+                    GenerateReqInput(
+                        input_ids=[1, 2],
+                        image_data=[f"img-slow-{idx}"],
+                        rid=f"slow-{idx}",
+                        sampling_params={"max_new_tokens": 1, "n": 2},
+                    ),
+                ]
+                parent = asyncio.create_task(
+                    manager._tokenize_batch_requests_concurrent(batch_reqs)
+                )
+                await asyncio.wait_for(first_done.wait(), timeout=5)
+                await asyncio.wait_for(second_started.wait(), timeout=5)
+                # Let the first child task finish and return its IPC proxy.
+                await asyncio.sleep(0)
+                assert pool.active_lease_count == 1
+
+                parent.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await parent
+
+                pool._pool._recycle_ready_leases_locked()
+                assert pool.active_lease_count == 0
+
+    asyncio.run(run())
+
+
 def _parallel_request(pool, proxy, n):
     manager = _manager()
     manager.canary_info_hook = None

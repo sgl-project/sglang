@@ -3063,6 +3063,39 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise
         return tokenized_objs
 
+    async def _tokenize_batch_requests_concurrent(self, sub_objs):
+        """Tokenize sub-requests concurrently, cancelling published IPC leases on error or cancel."""
+        tasks = [
+            asyncio.create_task(self._tokenize_one_request(sub_obj))
+            for sub_obj in sub_objs
+        ]
+        try:
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            drain = asyncio.gather(*tasks, return_exceptions=True)
+            while not drain.done():
+                try:
+                    await asyncio.shield(drain)
+                except asyncio.CancelledError:
+                    continue
+            drained = drain.result()
+            self._cancel_cuda_ipc_features(
+                [item for item in drained if not isinstance(item, BaseException)]
+            )
+            raise
+        first_error = next(
+            (item for item in gathered if isinstance(item, BaseException)), None
+        )
+        if first_error is not None:
+            self._cancel_cuda_ipc_features(
+                [item for item in gathered if not isinstance(item, BaseException)]
+            )
+            raise first_error
+        return gathered
+
     @staticmethod
     def _cuda_ipc_proxy_lease_key(proxy: CudaIpcTensorTransportProxy):
         return (
@@ -3570,19 +3603,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             # Tokenize all requests
             objs = [obj[i] for i in range(batch_size)]
-            gathered = await asyncio.gather(
-                *(self._tokenize_one_request(sub_obj) for sub_obj in objs),
-                return_exceptions=True,
-            )
-            first_error = next(
-                (item for item in gathered if isinstance(item, BaseException)), None
-            )
-            if first_error is not None:
-                self._cancel_cuda_ipc_features(
-                    [item for item in gathered if not isinstance(item, BaseException)]
-                )
-                raise first_error
-            tokenized_objs = gathered
+            tokenized_objs = await self._tokenize_batch_requests_concurrent(objs)
             if self.mm_processor is not None:
                 # A CUDA IPC slice is freed once one dispatch consumes it,
                 # but the warmup and each sample below dispatch these features.
