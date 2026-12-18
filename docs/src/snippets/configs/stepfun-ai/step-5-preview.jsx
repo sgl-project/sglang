@@ -140,7 +140,7 @@ export const config = {
       ],
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl", label: "NiXL" },
+        { id: "nixl", label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {
