@@ -5,13 +5,17 @@ the server pairs that up config with the `_down` config file. When the override
 dropped the down config, the tuner timed a pairing that serving never runs.
 """
 
+import importlib.util
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 
+from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig  # noqa: E402
 from sglang.srt.layers.moe.moe_runner.triton_utils import (  # noqa: E402
     override_config,
 )
@@ -66,6 +70,70 @@ class TestOverrideDownConfig(CustomTestCase):
         with override_config(UP_CONFIG):
             _, (down, _) = _resolve_configs()
         self.assertIsNone(down)
+
+
+def _load_tuner_common_utils():
+    repo_root = Path(__file__).resolve().parents[5]
+    module_path = repo_root / "benchmark/kernels/fused_moe_triton/common_utils.py"
+    spec = importlib.util.spec_from_file_location(
+        "_fused_moe_tuner_common_utils", module_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestHy4FlashTunerModelConfig(CustomTestCase):
+    """Hy4-Flash runs routed experts on `routed_expert_hidden_size` and
+    `moe_intermediate_size` with a clamped SwiGLU (`swiglu_limit`), not on the
+    full residual `hidden_size` or dense FFN `intermediate_size`."""
+
+    def _make_config(self, routed_expert_hidden_size=1536):
+        return HYV4FlashConfig(
+            architectures=["HYV4FlashForConditionalGeneration"],
+            text_config={
+                "hidden_size": 3072,
+                "routed_expert_hidden_size": routed_expert_hidden_size,
+                "intermediate_size": 13824,
+                "moe_intermediate_size": 1536,
+                "n_routed_experts": 512,
+                "num_experts_per_tok": 16,
+                "num_hidden_layers": 42,
+                "engram_layer_ids": [2, 12, 22, 32],
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "fmt": "e4m3",
+                    "weight_block_size": [128, 128],
+                },
+            },
+        )
+
+    def test_hy4_flash_uses_latent_hidden_and_moe_intermediate_size(self):
+        common_utils = _load_tuner_common_utils()
+        hf_cfg = self._make_config(routed_expert_hidden_size=1536)
+        with patch.object(common_utils, "get_config", return_value=hf_cfg):
+            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=4)
+
+        self.assertEqual(mc["num_experts"], 512)
+        self.assertEqual(mc["topk"], 16)
+        self.assertEqual(mc["hidden_size"], 1536)
+        self.assertEqual(mc["shard_intermediate_size"], 768)
+        self.assertEqual(
+            common_utils.get_config_n(mc["shard_intermediate_size"], True, False), 384
+        )
+        self.assertEqual(mc["swiglu_limit"], 10.0)
+        self.assertEqual(mc["block_shape"], [128, 128])
+        self.assertEqual(mc["num_layers"], 42)
+        self.assertEqual(mc["dense_layers"], 1)
+
+    def test_hy4_flash_without_latent_falls_back_to_hidden_size(self):
+        common_utils = _load_tuner_common_utils()
+        hf_cfg = self._make_config(routed_expert_hidden_size=None)
+        with patch.object(common_utils, "get_config", return_value=hf_cfg):
+            mc = common_utils.get_model_config("tencent/Hy4-flash-FP8", tp_size=4)
+
+        self.assertEqual(mc["hidden_size"], 3072)
+        self.assertEqual(mc["shard_intermediate_size"], 768)
 
 
 if __name__ == "__main__":

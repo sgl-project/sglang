@@ -24,7 +24,6 @@ from common_utils import (
 from ray.experimental.tqdm_ray import tqdm
 
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import clear_b_tma_desc_cache
-from sglang.srt.hf_transformers import get_config
 from sglang.srt.layers.moe.fused_moe_triton import override_config
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
@@ -89,6 +88,7 @@ def benchmark_config(
     activation: str = "silu",
     is_gated: bool = True,
     down_config: Optional[Dict[str, Any]] = None,
+    swiglu_limit: Optional[float] = None,
 ) -> float:
     # Weights here are per-call, so a cached TMA descriptor only pins the
     # previous candidate's dead w1/w2; drop them before allocating new ones.
@@ -210,17 +210,14 @@ def benchmark_config(
         topk_output.topk_ids.copy_(new_topk_output.topk_ids)
         topk_output.router_logits.copy_(new_topk_output.router_logits)
 
-    def run():
-        model_config = get_config(args.model, trust_remote_code=True)
-        architecture = model_config.architectures[0]
-        is_dsv4 = architecture == "DeepseekV4ForCausalLM"
-        moe_runner_config = MoeRunnerConfig(
-            activation=activation,
-            is_gated=is_gated,
-            inplace=True,
-            swiglu_limit=10.0 if is_dsv4 else None,
-        )
+    moe_runner_config = MoeRunnerConfig(
+        activation=activation,
+        is_gated=is_gated,
+        inplace=True,
+        swiglu_limit=swiglu_limit,
+    )
 
+    def run():
         with override_config(config, down_config=down_config):
             fused_moe(
                 x,
@@ -311,6 +308,7 @@ class BenchmarkWorker:
         block_shape: List[int],
         activation: str = "silu",
         is_gated: bool = True,
+        swiglu_limit: Optional[float] = None,
     ) -> Tuple[Dict[str, int], float]:
         torch.get_device_module().manual_seed_all(0)
         dtype_str = get_config_dtype_str(
@@ -373,6 +371,7 @@ class BenchmarkWorker:
                 # With no `_down` file the server runs down with the up config,
                 # USE_TMA included, so time exactly that.
                 down_config=down_config if down_config is not None else config,
+                swiglu_limit=swiglu_limit,
             )
         return config, kernel_time
 
@@ -393,6 +392,7 @@ class BenchmarkWorker:
         search_space: List[Dict[str, int]],
         activation: str = "silu",
         is_gated: bool = True,
+        swiglu_limit: Optional[float] = None,
     ) -> Dict[str, int]:
         best_config = None
         best_time = float("inf")
@@ -448,6 +448,7 @@ class BenchmarkWorker:
                         down_config=(
                             down_config if down_config is not None else config
                         ),
+                        swiglu_limit=swiglu_limit,
                     )
                 except (triton.runtime.autotuner.OutOfResources, RuntimeError):
                     # Some configurations may be invalid and fail to compile.
@@ -477,6 +478,7 @@ def main(args: argparse.Namespace):
     shard_intermediate_size = model_config["shard_intermediate_size"]
     activation = model_config["activation"]
     is_gated = model_config["is_gated"]
+    swiglu_limit = model_config["swiglu_limit"]
     dtype = model_config["dtype"]
     block_shape = model_config["block_shape"]
 
@@ -566,6 +568,7 @@ def main(args: argparse.Namespace):
                     search_space,
                     activation,
                     is_gated,
+                    swiglu_limit,
                 )
                 for batch_size in batch_sizes
             ],
@@ -598,6 +601,7 @@ def main(args: argparse.Namespace):
                     block_shape,
                     activation,
                     is_gated,
+                    swiglu_limit,
                 )
                 for batch_size in batch_sizes
             ],
