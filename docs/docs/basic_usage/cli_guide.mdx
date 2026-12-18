@@ -21,7 +21,7 @@ For example, on a host with one NVIDIA GB300 GPU:
 sglang serve RadixArk/DaisyRose-27B
 ```
 
-The Guide prints the Cookbook command for this model on this GPU and waits:
+In an interactive terminal, the Guide prints the Cookbook command for this model on this GPU and waits:
 
 ```text
 Mode: low-latency (default; available: low-latency, high-throughput)
@@ -49,7 +49,9 @@ The output has four parts:
 - `Mode` is the Cookbook mode of the command. The Guide uses the default one.
 - `Cookbook recipe` links to the Cookbook page with your hardware selected, so you can see where the command comes from.
 - The command is what the server starts with.
-- The last line is a prompt. The Guide waits for you here.
+- The last line is a prompt. It appears only when both standard input and standard output are terminals.
+
+If you redirect either stream or pipe the output to `tee`, the Guide starts the server without waiting for Enter. Use [`--dry-run`](#preview-the-command) to print the command and exit.
 
 Press Enter, and the server starts with the printed command. When it logs `The server is fired up and ready to roll!`, it serves the OpenAI-compatible API on the printed port. See [Sending a request](/docs/basic_usage/send_request).
 
