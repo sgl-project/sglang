@@ -1106,7 +1106,7 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
                 lm_seen.append(token_ids_len)
             )
             lm_cache._retire_loaded_flow = lambda _rid: None
-            lm_cache._submit_store = lambda _r, toks: lm_seen.append(len(toks))
+            lm_cache._submit_store = lambda _r, up_to: lm_seen.append(up_to)
             lm_cache._request_session_finish = lambda _rid: None
             with patch.object(
                 UnifiedRadixCache,

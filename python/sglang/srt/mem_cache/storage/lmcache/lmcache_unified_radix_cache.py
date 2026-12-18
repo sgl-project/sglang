@@ -292,7 +292,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         super().checkpoint(req, up_to=up_to, **kwargs)
         self._retire_loaded_flow(req.rid)
         if store_possible:
-            self._submit_store(req, req.full_untruncated_fill_ids[:up_to])
+            self._submit_store(req, up_to)
         if is_finished:
             self._request_session_finish(req.rid)
 
@@ -906,22 +906,28 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         flow.load_req = None
         flow.prefix_published = True
 
-    def _submit_store(self, req: Req, token_ids: list[int]) -> None:
+    def _submit_store(self, req: Req, up_to: int) -> None:
         key = RadixKey.from_req(
             req,
-            token_ids,
+            req.full_untruncated_fill_ids,
             is_bigram=self.tree_core.is_eagle,
-        ).page_aligned(self.page_size)
+            limit=up_to,
+        )
+        page_size = self.page_size
         chunk_size = self.lmcache_connector.chunk_size
-        aligned_len = len(key) // chunk_size * chunk_size
-        key = key[:aligned_len]
-        if len(key) == 0:
+        page_len = len(key) // page_size * page_size
+        aligned_len = page_len // chunk_size * chunk_size
+        if aligned_len == 0:
             return
+        # Slice once at the aligned boundary so matching uses a key without a limit.
+        key = key[:aligned_len]
         matched = super().match_prefix(MatchPrefixParams(key=key))
         # A single MIN gives both the shortest and longest device match.
         local_len = matched.device_prefix_len
         bounds = torch.tensor([local_len, -local_len], dtype=torch.int64, device="cpu")
-        self.lmcache_connector.parallel_all_reduce(bounds, torch.distributed.ReduceOp.MIN)
+        self.lmcache_connector.parallel_all_reduce(
+            bounds, torch.distributed.ReduceOp.MIN
+        )
         min_len, neg_max_len = bounds.tolist()
         resident_len = min_len // chunk_size * chunk_size
         if not self._pending_stores:
@@ -931,10 +937,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         store_start = self.lmcache_connector.get_store_start(req.rid, aligned_len)
         if resident_len <= store_start:
             return
-        if resident_len < aligned_len:
-            key = key[:resident_len]
         if resident_len != -neg_max_len:
             # A rank that matched farther may lack a checkpoint at this boundary.
+            key = key[:resident_len]
             matched = super().match_prefix(MatchPrefixParams(key=key))
             ready = torch.tensor(
                 [int(matched.device_prefix_len == resident_len)], device="cpu"
@@ -959,7 +964,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         try:
             operation = self.lmcache_connector.submit_store(
                 req.rid,
-                pack_token_prefix(key.token_ids, end=len(key)),
+                pack_token_prefix(key.token_ids, end=resident_len),
                 self.lmcache_connector.device_indices_by_group(
                     store_indices,
                     mamba_value=mamba_value,
