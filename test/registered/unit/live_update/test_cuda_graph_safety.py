@@ -470,6 +470,53 @@ class TestGraphSafety(CustomTestCase):
             communication=KernelCommunication.LOCAL,
         )
 
+    def test_triton_reprobe_after_cache_eviction_uses_captured_function(self):
+        import gc
+        from pathlib import Path
+
+        from sglang.kernels.ops.moe import fused_moe_triton_kernels as moe
+        from sglang.srt.live_update.cuda_graph.triton_moe import (
+            MOE_PATH,
+            build_triton_moe_swaps,
+        )
+
+        cache = moe._moe_sum_reduce_kernel.device_caches
+        isolated = patch.dict(cache, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.addCleanup(get_registry().entries)
+        x = torch.ones((4, 2, 128), device="cuda", dtype=torch.bfloat16)
+        out = torch.empty((4, 128), dtype=x.dtype, device=x.device)
+        moe.moe_sum_reduce_triton(x, out, 1.0)
+        g = torch.cuda.CUDAGraph()
+        self.addCleanup(g.reset)
+        with get_registry().scope("decode"), torch.cuda.graph(g):
+            moe.moe_sum_reduce_triton(x, out, 1.0)
+        entry = next(e for e in get_registry().entries() if e.graph() is g)
+        self.assertEqual(len(entry.triton.launches), 1)
+        (original,) = entry.triton.owners
+        source = Path(moe.__file__).read_bytes()
+        for _ in range(2):
+            # Simulate activate/undo clearing the JIT cache between probes.
+            cache.clear()
+            gc.collect()
+            swaps, targets = build_triton_moe_swaps(
+                path=MOE_PATH,
+                old_source=source,
+                new_source=source,
+                candidate=moe,
+                entries=[entry],
+                communication=KernelCommunication.LOCAL,
+            )
+            (swap,) = swaps
+            self.assertEqual(swap.old.func, original)
+            self.assertIn(swap.new.func, targets)
+            self.assertTrue(swap.canary_verified)
+            self.assertFalse(swap.mismatches)
+            out.zero_()
+            g.replay()
+            self.assertTrue(torch.equal(out, x.sum(dim=1)))
+
     def test_scratch_is_independent_but_materialize_reuses_storage(self):
         live = torch.ones((2, 8), device="cuda")[:, 1:4]
         frozen = _freeze_value(([live], 3))

@@ -56,6 +56,10 @@ from sglang.srt.live_update.cuda_graph.region_record import (
     upload_region_table,
 )
 from sglang.srt.live_update.cuda_graph.spec import GraphInventory, GraphUpdateRefused
+from sglang.srt.live_update.cuda_graph.triton_capture import (
+    TritonCapture,
+    observe_launches,
+)
 
 # Keep the original registry import path for adapters and capture decorators.
 __all__ = [
@@ -111,6 +115,9 @@ class GraphEntry:
     record_errors: dict[str, str] = field(default_factory=dict)
     # One slab per updated region; its sites occupy disjoint slices.
     scratch: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
+    # Independent of receipts: after undo or retirement the original torch
+    # executable can still be live, including underneath an installed shadow.
+    triton: TritonCapture = field(default_factory=TritonCapture, repr=False)
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -151,6 +158,7 @@ class GraphRegistry:
         self._pending_errors: dict[int, dict[str, str]] = {}
         self._pending_tables: dict[int, list[torch.Tensor]] = {}
         self._pending_host_buffers: dict[int, list[torch.Tensor]] = {}
+        self._pending_triton: dict[int, TritonCapture] = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -166,11 +174,30 @@ class GraphRegistry:
     @contextlib.contextmanager
     def scope(self, tag: str):
         self.arm()
+        outer = not self._tags
         self._tags.append(tag)
         try:
-            yield self
+            with (
+                observe_launches(self._record_triton)
+                if outer
+                else contextlib.nullcontext()
+            ):
+                yield self
         finally:
             self._tags.pop()
+            if outer:
+                self._pending_triton.clear()
+
+    def _record_triton(self, jit, compiled, args, kwargs):
+        if self._suspended or _GLOBAL_SUSPENDED:
+            return
+        raw = driver.capturing_graph(torch.cuda.current_stream().cuda_stream)
+        if raw is None:
+            return
+        capture = self._pending_triton.get(int(raw))
+        if capture is None:
+            capture = self._pending_triton[int(raw)] = TritonCapture()
+        capture.record(jit, compiled, args, kwargs)
 
     @contextlib.contextmanager
     def suspended(self):
@@ -332,6 +359,7 @@ class GraphRegistry:
 
     def _on_capture_end(self, g) -> None:
         raw = driver.as_graph(g.raw_cuda_graph())
+        triton = self._pending_triton.pop(int(raw), None)
         pending = self._pending_sites.pop(int(raw), ())
         errors = self._pending_errors.pop(int(raw), {})
         # Even a rejected site is still part of the original torch graph. Its
@@ -395,6 +423,7 @@ class GraphRegistry:
                 self._tags[-1] if self._tags else "other",
                 sites=sites,
                 record_errors=errors,
+                triton=triton or TritonCapture(),
             )
         )
 

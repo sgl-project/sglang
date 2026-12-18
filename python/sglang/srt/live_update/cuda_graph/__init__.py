@@ -35,6 +35,10 @@ Probing and verification:
     kernel_swap.py  KernelSwap construction, activation, stateful and collective canaries
     op_swap.py      OpSwap canaries for whole operators, individual stages and collectives
     region_swap.py  RegionSwap verification, dispatch templates, pointer rebinding and schedule checks
+    local_mapping.py    local canary coverage per CUfunction and launch configuration
+    triton_capture.py   compiled kernel lifetimes and frozen MoE launch records per graph
+    triton_moe.py       fused MoE and sum-reduce swap policy
+    route_warp.py       local CUDA JIT softmax routing policy
 
 Where it meets SGLang:
 
@@ -62,6 +66,14 @@ Where it meets SGLang:
   Only one collective adapter can participate per transaction. ``graph_kernels`` identifies old
   modules without launching. Only verified op/region sites owned by the adapter can cover an old launch.
   Unknown coverage (None) requires recapture for a kernel edit; an explicit empty list means no swaps.
+- Local JIT adapter policies in ``probe`` consume an already verified, staged build and the active
+  registry entries on the current rank. ``build_triton_moe_swaps`` requires a single module edit
+  with no changed host dispatch, device helper or external callers. The adapter must retain the
+  returned target objects by build digest until ``GraphStep.release_builds`` permits release.
+  Graph entries hold the original compiled kernels independently of cache eviction and undo.
+  For CUDA JIT, check ``is_local_route_warp`` on both manifests before probing, record calls as
+  ``cuda_jit/{spec_id}/run``, and pass the original CUmodules to ``build_route_warp_swaps``.
+  A refused or incomplete mapping requires recapture of the transaction, never a partial swap.
 - Any graph change marks a saved graph archive stale (``RankScheduler.invalidate_cuda_graph_archive``, Part 2.4).
 
 Replacing a static region (e.g. two ReLUs followed by RoPE):

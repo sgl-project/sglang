@@ -95,6 +95,9 @@ class TestCudaGraphUpdater(unittest.TestCase):
         forward()
         torch.cuda.synchronize()
         cls.g = torch.cuda.CUDAGraph()
+        # Do not keep the class fixture live in the process-wide registry
+        # when release/rollback tests run after this suite.
+        cls.addClassCleanup(cls.g.reset)
         with cls.reg.scope("decode"), torch.cuda.graph(cls.g):
             forward()
         cls.base = cls._run(cls)
