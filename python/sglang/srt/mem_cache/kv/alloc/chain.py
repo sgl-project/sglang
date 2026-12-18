@@ -1493,14 +1493,27 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     def cpu_copy_carries_mamba(self) -> bool:
         return self.roles.state is not None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         """Retraction backup: `Req.offload_kv_cache` hands over `req_to_token`
         rows, which hold VIRTUAL ids here; each sub-pool's view copies its
-        physical ones."""
+        physical ones. ``kv``, the request's KV record, names the window rows
+        already released (as `KVStorage.free_row` reads them), which the copy
+        skips."""
         from sglang.srt.mem_cache.kv.memory.snapshot import copy_to_cpu
 
+        released = None
+        if kv is not None:
+            lo = kv.window_dead_lo(self.page_size)
+            released = {
+                name: (lo, max(lo, kv.get_evicted_seqlen(name)))
+                for name in self.window_allocators
+            }
         return copy_to_cpu(
-            self, indices, state_indices=mamba_indices, request_row=req_pool_index
+            self,
+            indices,
+            state_indices=mamba_indices,
+            request_row=req_pool_index,
+            released=released,
         )
 
     def load_cpu_copy(
@@ -2499,6 +2512,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         self._clear_inverse_history()
 
     def clear(self) -> None:
+        if self.forward_steps is not None:
+            # A retraction copy may still read pages the clear frees.
+            self.forward_steps.wait_copies()
         for member in self.members:
             member.clear()
         if self.state is not None:

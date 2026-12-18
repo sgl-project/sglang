@@ -1885,7 +1885,7 @@ class Band:
             return False
         step, event = key
         self._pending_until_retire = self._pending_until_retire.add(
-            step, event, freed_p_pages, int(freed_p_pages.shape[0])
+            step, event, freed_p_pages, int(freed_p_pages.shape[0]), steps.copies
         )
         self._pending_host = None
         return True
@@ -2249,11 +2249,17 @@ class Band:
         cover. Reads a device tensor on the host (a stream sync)."""
         if isinstance(units, torch.Tensor):
             self._check_host_read("pages of units")
-            units = units.tolist()
+            units = units.cpu().numpy()
         rows = self.pool_page_size
+        units = np.asarray(units, dtype=np.int64).reshape(-1)
+        if unit_tokens <= rows:
+            # A unit spans one page, or two across a page boundary.
+            first = units * unit_tokens // rows
+            last = ((units + 1) * unit_tokens - 1) // rows
+            return set(np.union1d(first, last).tolist())
         return {
             page
-            for unit in np.asarray(units).reshape(-1).tolist()
+            for unit in units.tolist()
             for page in range(
                 unit * unit_tokens // rows, ((unit + 1) * unit_tokens - 1) // rows + 1
             )

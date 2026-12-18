@@ -1598,6 +1598,7 @@ class Req(ReqDllmMixin):
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
                 req_pool_index=self.kv.req_pool_idx,
+                kv=self.kv,
             ),
             mamba_cpu=(
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
