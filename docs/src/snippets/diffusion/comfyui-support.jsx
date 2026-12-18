@@ -44,6 +44,7 @@ export const ComfyUISupport = ({ model = "video", note }) => {
     "qwen-image-2.1": {
       serverNode: "SGLDiffusion Generate Image",
       integratedKey: "qwen_image21",
+      workflow: "qwen_image21_t2i_sgld.json",
     },
     ltxav: {
       serverNode: "SGLDiffusion Generate Video",
