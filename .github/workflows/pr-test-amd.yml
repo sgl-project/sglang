@@ -1020,9 +1020,6 @@ jobs:
 
       - name: Run diffusion server tests (2-GPU)
         timeout-minutes: ${{ (inputs.runner_arch || 'mi300') == 'mi300' && 180 || 150 }}
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           # AMD CI: All 2-GPU tests including LoRA
           # Tests: T2V, T2I, I2V, LoRA
@@ -1036,8 +1033,6 @@ jobs:
           # retries that TimeoutError six times, running the shard into the
           # step timeout.
           docker exec \
-            -e HF_TOKEN \
-            -e HUGGING_FACE_HUB_TOKEN \
             -e SGLANG_E2E_TOLERANCE=0.3 \
             -e SGLANG_STAGE_TIME_TOLERANCE=0.2 \
             -e SGLANG_NON_DENOISE_STAGE_TIME_TOLERANCE=0.6 \
