@@ -2,12 +2,15 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     _DpGatheredBufferWrapper,
+    dp_scatter,
+    memcpy_cpu,
     get_dp_global_num_tokens,
     get_global_dp_buffer_len,
     get_local_dp_buffer_len,
@@ -86,6 +89,100 @@ class TestSetDpBufferLenFromBatch(unittest.TestCase):
         ):
             set_dp_buffer_len_from_batch(batch)
         self.assertEqual(get_local_dp_buffer_len(), 0)
+
+
+
+class TestDpScatterFusedZeroTail(unittest.TestCase):
+    """Regression tests for fused tail zeroing in dp_scatter without full fill_(0)."""
+
+    def _run_scatter(self, local_tokens, global_tokens, batch, cp_shard_counts=None, **par):
+        fill_calls = []
+        orig_fill = torch.Tensor.fill_
+
+        def spy_fill(tensor, value):
+            fill_calls.append(tuple(tensor.shape))
+            return orig_fill(tensor, value)
+
+        with (
+            get_parallel().override(**par),
+            patch("sglang.srt.layers.dp_attention.memcpy", memcpy_cpu),
+            patch.object(torch.Tensor, "fill_", spy_fill),
+        ):
+            dp_scatter(local_tokens, global_tokens, batch, cp_shard_counts=cp_shard_counts)
+        return fill_calls
+
+    def test_unpadded_scatter_skips_fill_and_overwrites_all_rows(self):
+        global_tokens = torch.arange(32, dtype=torch.bfloat16).view(8, 4)
+        local_tokens = torch.full((4, 4), 99.0, dtype=torch.bfloat16)
+        batch = SimpleNamespace(
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+            global_num_tokens_gpu=torch.tensor([4, 4]),
+        )
+        fills = self._run_scatter(
+            local_tokens, global_tokens, batch, attn_dp_rank=1, attn_dp_size=2
+        )
+        self.assertEqual(fills, [])
+        self.assertTrue(torch.equal(local_tokens, global_tokens[4:8]))
+
+    def test_padded_scatter_zeroes_stale_tail_from_gpu_count(self):
+        global_tokens = torch.arange(32, dtype=torch.bfloat16).view(8, 4)
+        local_tokens = torch.full((4, 4), 77.0, dtype=torch.bfloat16)
+        batch = SimpleNamespace(
+            dp_local_start_pos=torch.tensor(4),
+            dp_local_num_tokens=torch.tensor(2),
+            global_num_tokens_cpu=[4, 4],
+            global_num_tokens_gpu=torch.tensor([4, 2]),
+        )
+        fills = self._run_scatter(
+            local_tokens, global_tokens, batch, attn_dp_rank=1, attn_dp_size=2
+        )
+        self.assertEqual(fills, [])
+        self.assertTrue(torch.equal(local_tokens[:2], global_tokens[4:6]))
+        self.assertTrue(
+            torch.equal(local_tokens[2:], torch.zeros((2, 4), dtype=torch.bfloat16))
+        )
+
+    def test_idle_rank_zero_tokens_clears_entire_local_buffer(self):
+        global_tokens = torch.ones((8, 4), dtype=torch.bfloat16)
+        local_tokens = torch.full((4, 4), 55.0, dtype=torch.bfloat16)
+        batch = SimpleNamespace(
+            dp_local_start_pos=torch.tensor(8),
+            dp_local_num_tokens=torch.tensor(0),
+            global_num_tokens_gpu=torch.tensor([4, 4, 0]),
+        )
+        fills = self._run_scatter(
+            local_tokens, global_tokens, batch, attn_dp_rank=2, attn_dp_size=3
+        )
+        self.assertEqual(fills, [])
+        self.assertTrue(
+            torch.equal(local_tokens, torch.zeros((4, 4), dtype=torch.bfloat16))
+        )
+
+    def test_cp_shard_counts_retains_full_zero_fill(self):
+        global_tokens = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+        local_tokens = torch.full((4, 4), 33.0, dtype=torch.bfloat16)
+        batch = SimpleNamespace(
+            dp_local_start_pos=None,
+            dp_local_num_tokens=None,
+            global_num_tokens_cpu=[2, 2],
+            global_num_tokens_gpu=torch.tensor([2, 2]),
+        )
+        fills = self._run_scatter(
+            local_tokens,
+            global_tokens,
+            batch,
+            cp_shard_counts=[1, 1],
+            attn_dp_rank=0,
+            attn_dp_size=2,
+            attn_cp_rank=0,
+            attn_cp_size=2,
+        )
+        self.assertEqual(fills, [(4, 4)])
+        self.assertTrue(torch.equal(local_tokens[:1], global_tokens[:1]))
+        self.assertTrue(
+            torch.equal(local_tokens[1:], torch.zeros((3, 4), dtype=torch.bfloat16))
+        )
 
 
 if __name__ == "__main__":
