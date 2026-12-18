@@ -3,6 +3,15 @@
 #include "vec.h"
 #include "vec_pack.h"
 
+template <typename scalar_t>
+void rmsnorm_gated_row_cpu(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    const scalar_t* __restrict__ gate,
+    const scalar_t* __restrict__ weight,
+    float eps,
+    int64_t D);
+
 namespace {
 
 // [NOTE] GDN Optimizations on AMX CPU
@@ -1132,7 +1141,10 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
     int64_t v_strideS,
     int64_t v_strideH,
     bool use_qk_l2norm_in_kernel,
-    double softplus_threshold) {
+    double softplus_threshold,
+    const scalar_t* __restrict__ norm_gate_ptr,
+    const scalar_t* __restrict__ norm_weight_ptr,
+    float norm_eps) {
   using bVec = at::vec::Vectorized<scalar_t>;
   using fVec = at::vec::Vectorized<float>;
 
@@ -1296,6 +1308,13 @@ void fused_sigmoid_gating_delta_rule_update_kernel_impl(
           o_val += state_ptr[state_offset + di * v_head_dim + dvi] * q_val * scale;
         }
         o_ptr[o_offset + dvi] = o_val;
+      }
+      if (norm_gate_ptr != nullptr) {
+        // Each item owns its whole head row, so the output gated norm runs here instead of in a separate op.
+        alignas(64) scalar_t normed[512];
+        rmsnorm_gated_row_cpu<scalar_t>(
+            normed, o_ptr + o_offset, norm_gate_ptr + o_offset, norm_weight_ptr, norm_eps, v_head_dim);
+        std::memcpy(o_ptr + o_offset, normed, v_head_dim * sizeof(scalar_t));
       }
       write_back_lines(state_ptr + state_offset, head_dim * v_head_dim);
       data_index_step(bi, batch_size, si, seq_len, ni, v_num_heads);
@@ -1681,7 +1700,10 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& cu_seqlens,
     bool use_qk_l2norm_in_kernel,
     double softplus_beta = 1.0,
-    double softplus_threshold = 20.0) {
+    double softplus_threshold = 20.0,
+    const std::optional<at::Tensor>& z = std::nullopt,
+    const std::optional<at::Tensor>& norm_weight = std::nullopt,
+    double norm_eps = 1e-6) {
   CHECK_DIM(4, q);
   CHECK_DIM(4, v);
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(q);
@@ -1720,6 +1742,13 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
   int64_t v_strideH = v.stride(2);
   at::Tensor core_attn_out = at::empty({batch_size, seq_len, v_num_heads, v_head_dim}, q.options());
   at::Tensor qk_scale_buf = at::empty({2 * batch_size, seq_len, num_heads}, at::kFloat);
+  TORCH_CHECK(z.has_value() == norm_weight.has_value(), "z and norm_weight must be given together");
+  if (z.has_value()) {
+    // z rows follow core_attn_out rows: [batch, seq, v_head]
+    CHECK_INPUT_SHAPE_DTYPE<true>(z.value(), {batch_size * seq_len * v_num_heads, v_head_dim}, q.scalar_type());
+    CHECK_INPUT_SHAPE_DTYPE<true>(norm_weight.value(), {v_head_dim}, q.scalar_type());
+    TORCH_CHECK(v_head_dim <= 512, "fused gated norm supports v_head_dim <= 512");
+  }
 
   CPU_DISPATCH_REDUCED_FLOATING_TYPES_EXT(
       q.scalar_type(), A_log.scalar_type(), "fused_sigmoid_gating_delta_rule_update_kernel_impl", [&] {
@@ -1751,7 +1780,10 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
             v_strideS,
             v_strideH,
             use_qk_l2norm_in_kernel,
-            softplus_threshold);
+            softplus_threshold,
+            z.has_value() ? z.value().data_ptr<scalar_t>() : nullptr,
+            norm_weight.has_value() ? norm_weight.value().data_ptr<scalar_t>() : nullptr,
+            static_cast<float>(norm_eps));
       });
   return core_attn_out;
 }

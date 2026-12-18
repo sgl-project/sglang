@@ -1068,11 +1068,29 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        gated_norm = None
+        if (
+            _is_cpu
+            and not use_fused_proj_conv
+            and forward_batch.forward_mode.is_decode()
+            and self.norm.norm_before_gate
+            and self.norm.group_size is None
+            and self.norm.activation in ("swish", "silu")
+            and z.shape[0] == mixed_qkv.shape[0]
+        ):
+            # The CPU decode kernel applies this gated norm per head and sets "applied".
+            gated_norm = {
+                "z": z.reshape(-1, z.shape[-1]),
+                "weight": self.norm.weight,
+                "eps": self.norm.eps,
+                "applied": False,
+            }
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **({"gated_norm": gated_norm} if gated_norm is not None else {}),
         )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
@@ -1083,6 +1101,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         else:
             core_attn_out = attn_result
         assert z is not None
+
+        if gated_norm is not None and gated_norm["applied"]:
+            core_attn_out = core_attn_out.reshape(
+                *z.shape[:-2], z.shape[-2] * z.shape[-1]
+            )
+            output, _ = self.out_proj(core_attn_out)
+            return output
 
         z_shape_og = z.shape
         # reshape input data into 2D tensor

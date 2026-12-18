@@ -1379,6 +1379,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             ssm_states=ssm_states,
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
+            gated_norm=kwargs.get("gated_norm"),
         )
 
         self._track_mamba_state_decode(

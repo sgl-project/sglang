@@ -92,6 +92,7 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        **kwargs,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
         if (
@@ -154,6 +155,7 @@ class RadixLinearAttention(nn.Module):
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **kwargs,
         )
 
     @eager_on_graph

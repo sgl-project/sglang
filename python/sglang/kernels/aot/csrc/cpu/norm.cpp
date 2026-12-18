@@ -21,6 +21,8 @@ struct NormParams {
   const void* weight{nullptr};
   const void* bias{nullptr};
 
+  NormParams() = default;
+
   explicit NormParams(const at::Tensor& input, float eps_) : ndim(input.dim()), eps(eps_) {
     TORCH_CHECK(ndim >= 2 && ndim <= 4, "Expected a 2D/3D/4D tensor, got ", ndim, "D.");
 
@@ -821,6 +823,43 @@ layernorm_cpu(const at::Tensor& input, const at::Tensor& weight, const std::opti
   });
   return output;
 }
+
+// One row of fused_rmsnorm_gated_cpu, same reduction code: callers that fuse it stay bit-identical.
+template <typename scalar_t>
+void rmsnorm_gated_row_cpu(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ input,
+    const scalar_t* __restrict__ gate,
+    const scalar_t* __restrict__ weight,
+    float eps,
+    int64_t D) {
+  NormParams p;
+  p.D = D;
+  p.eps = eps;
+  p.weight = weight;
+#if defined(CPU_CAPABILITY_AVX512)
+#define GATED_ROW_CASE(DIM)                                                                     \
+  case DIM:                                                                                     \
+    NormReduce<NormMode::RMSNormGated, scalar_t, scalar_t, DIM, false>::apply(out, input, gate, p); \
+    return
+  switch (D) {
+    GATED_ROW_CASE(32);
+    GATED_ROW_CASE(64);
+    GATED_ROW_CASE(128);
+    GATED_ROW_CASE(256);
+    GATED_ROW_CASE(512);
+    default:
+      break;
+  }
+#undef GATED_ROW_CASE
+#endif
+  NormReduceGeneric<NormMode::RMSNormGated, scalar_t, false, scalar_t, false>::apply(
+      out, input, gate, nullptr, p, static_cast<int>(D));
+}
+
+template void rmsnorm_gated_row_cpu<at::BFloat16>(
+    at::BFloat16*, const at::BFloat16*, const at::BFloat16*, const at::BFloat16*, float, int64_t);
+template void rmsnorm_gated_row_cpu<at::Half>(at::Half*, const at::Half*, const at::Half*, const at::Half*, float, int64_t);
 
 // input : {batch_size, hidden_size}
 // weight: {hidden_size}

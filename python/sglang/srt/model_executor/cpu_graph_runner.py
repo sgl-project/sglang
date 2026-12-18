@@ -1012,6 +1012,9 @@ def register_fake_ops(tp_size: int):
         use_qk_l2norm_in_kernel,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        z=None,
+        norm_weight=None,
+        norm_eps=1e-6,
     ):
         assert q.dim() == 4
         assert v.dim() == 4

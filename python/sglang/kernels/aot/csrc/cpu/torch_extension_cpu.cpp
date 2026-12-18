@@ -614,7 +614,10 @@ at::Tensor fused_sigmoid_gating_delta_rule_update_cpu(
     const at::Tensor& cu_seqlens,
     bool use_qk_l2norm_in_kernel,
     double softplus_beta = 1.0,
-    double softplus_threshold = 20.0);
+    double softplus_threshold = 20.0,
+    const std::optional<at::Tensor>& z = std::nullopt,
+    const std::optional<at::Tensor>& norm_weight = std::nullopt,
+    double norm_eps = 1e-6);
 // fused_gdn_gating
 std::tuple<at::Tensor, at::Tensor>
 fused_gdn_gating_cpu(const at::Tensor& A_log, const at::Tensor& a, const at::Tensor& b, const at::Tensor& dt_bias);
@@ -1123,7 +1126,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "fused_sigmoid_gating_delta_rule_update_cpu(Tensor A_log, Tensor dt_bias, Tensor q, Tensor k, Tensor v, Tensor "
       "a, Tensor b, Tensor(a!) initial_state_source, Tensor initial_state_indices, Tensor cu_seqlens, bool "
-      "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0) -> Tensor");
+      "use_qk_l2norm_in_kernel, float softplus_beta=1.0, float softplus_threshold=20.0, Tensor? z=None, Tensor? "
+      "norm_weight=None, float norm_eps=1e-6) -> Tensor");
   m.impl("fused_sigmoid_gating_delta_rule_update_cpu", torch::kCPU, &fused_sigmoid_gating_delta_rule_update_cpu);
   // fused_gdn_gating
   m.def("fused_gdn_gating_cpu(Tensor A_log, Tensor a, Tensor b, Tensor dt_bias) -> (Tensor, Tensor)");
