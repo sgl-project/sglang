@@ -108,6 +108,18 @@ DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
 
 
+class AdmissionAbortError(Exception):
+    """Raised by a subclass's ``_admit_ext`` to end the request on an abort
+    frame carrying ``finished_reason`` (a ``FINISH_ABORT`` dict), as the
+    scheduler ends one, instead of on a plain error."""
+
+    finished_reason: dict
+
+    def __init__(self, finished_reason: dict):
+        super().__init__(finished_reason.get("message"))
+        self.finished_reason = finished_reason
+
+
 class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     modality: str
     items: int
@@ -308,6 +320,11 @@ class RustServer:
         it. A subclass may return ``None``, no limit, which the scheduler
         clamps to what the context window leaves after the prompt."""
         return SamplingParams().max_new_tokens
+
+    @classmethod
+    def _vlm_warmup_image_base64(cls, scheduler: Scheduler) -> Optional[str]:
+        """Override to skip VLM image startup warmup when the server warms on text."""
+        return vlm_warmup_image_base64(scheduler)
 
     @classmethod
     def _vlm_warmup_prompt(cls, scheduler: Scheduler) -> Optional[str]:
@@ -568,7 +585,7 @@ class RustServer:
             else None
         )
 
-        warmup_image = vlm_warmup_image_base64(scheduler)
+        warmup_image = cls._vlm_warmup_image_base64(scheduler)
         extension = cls._load_extension()
         server = extension.Server(
             _build_server_args(
@@ -1003,7 +1020,14 @@ class RustServer:
                 type(e).__name__,
                 e,
             )
-            if "epd.handoff" in buffers and isinstance(
+            if isinstance(e, AdmissionAbortError):
+                self._push_abort_frame(
+                    AbortReq(rid=obj.rid, finished_reason=e.finished_reason),
+                    prompt_tokens=len(obj.input_ids),
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                )
+            elif "epd.handoff" in buffers and isinstance(
                 e, (ValueError, msgspec.DecodeError)
             ):
                 # The descriptor is client input, so its faults are the caller's.

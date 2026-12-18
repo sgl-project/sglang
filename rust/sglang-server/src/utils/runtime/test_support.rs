@@ -87,6 +87,7 @@ impl SchedulerlessServer {
             generate_validator: None,
             abort_hook: extensions.abort_hook,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         start(cfg, None).map(Self)
     }
