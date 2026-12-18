@@ -35,6 +35,20 @@ def init_single_process_dist(master_port: int = 29632, backend: str = "gloo"):
         initialize_model_parallel(backend=backend)
 
 
+def cuda_kernel_names(fn):
+    """The CUDA kernel names one call of ``fn`` launches (torch.profiler)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as p:
+        fn()
+        torch.cuda.synchronize()
+    return [
+        e.name for e in p.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    ]
+
+
 def setup_single_process_dist(cls):
     """Scope a local process group to a unittest class without taking over existing groups."""
     from contextlib import ExitStack

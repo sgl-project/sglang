@@ -10,14 +10,15 @@ from sglang.srt.batch_invariant_ops.batch_invariant_ops import set_batch_invaria
 from sglang.srt.environ import envs
 from sglang.srt.utils.common import calc_diff
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.layer_ut_utils import cuda_kernel_names
 from sglang.test.test_utils import CustomTestCase
 
 # Note: MI300 (gfx942) has 64KB shared memory limit but kernel needs 66KB
 # MI35x (gfx950/CDNA4) may have different limits - testing on MI35x only
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
-# B200 routes BF16 GEMMs, MXFP8 quantization and the dense MXFP8 GEMM
-# through FlashInfer's batch-invariant kernels.
-register_cuda_ci(est_time=30, stage="nightly", runner_config="4-gpu-b200")
+# B200 routes BF16 GEMMs, MXFP8 quantization and the dense MXFP8 and per-tensor
+# FP8 GEMMs through FlashInfer's batch-invariant kernels.
+register_cuda_ci(est_time=40, stage="nightly", runner_config="4-gpu-b200")
 register_amd_ci(est_time=10, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 
 device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
@@ -26,20 +27,6 @@ torch.set_default_device(device_type)
 # Just to get the logging out of the way
 with set_batch_invariant_mode(True):
     pass
-
-
-def _cuda_kernel_names(fn):
-    """The CUDA kernel names one call of ``fn`` launches (torch.profiler)."""
-    from torch.profiler import ProfilerActivity, profile
-
-    fn()
-    torch.cuda.synchronize()
-    with profile(activities=[ProfilerActivity.CUDA]) as p:
-        fn()
-        torch.cuda.synchronize()
-    return [
-        e.name for e in p.events() if e.device_type == torch.autograd.DeviceType.CUDA
-    ]
 
 
 class TestBatchInvariantOps(CustomTestCase):
@@ -227,7 +214,7 @@ class TestBatchInvariantOps(CustomTestCase):
             for m in (64, 257):
                 torch.testing.assert_close(outs[m][:1], outs[1], rtol=0, atol=0)
             for m in (1, 64, 257):
-                names = _cuda_kernel_names(
+                names = cuda_kernel_names(
                     lambda: fp8_utils.flashinfer_mxfp8_blockscaled_linear(
                         x[:m], w_q, w_sf, backend="cute-dsl"
                     )
@@ -286,12 +273,66 @@ class TestBatchInvariantOps(CustomTestCase):
                 ):
                     pinned = lin(x, w_q, w_sf, backend="cute-dsl", pin_tactic=True)
                     out = lin(x, w_q, w_sf, backend="cute-dsl")
-                    names = _cuda_kernel_names(
+                    names = cuda_kernel_names(
                         lambda: lin(x, w_q, w_sf, backend="cute-dsl")
                     )
             torch.testing.assert_close(out, pinned, rtol=0, atol=0)
             bi_kernels = [k for k in names if "batch_invariant" in k]
             self.assertFalse(bi_kernels, bi_kernels)
+
+    def test_flashinfer_fp8_per_tensor_batch_invariance(self):
+        """On SM100-family parts the deterministic mode runs the per-tensor FP8
+        linear on FlashInfer's batch-invariant GEMM at every row count, a biased
+        call at the row count of the bias epilogue included, so a row's bits do
+        not depend on the batch it is in. cuBLAS picks its kernel from the row
+        count, so the previous call's bits do. The opt-out launches no
+        batch-invariant kernel."""
+        from sglang.srt.batch_invariant_ops.flashinfer_support import (
+            flashinfer_bi_supported,
+        )
+        from sglang.srt.layers.quantization import fp8_utils
+
+        if not flashinfer_bi_supported(torch.cuda.current_device(), "bmm_fp8"):
+            self.skipTest("FlashInfer batch-invariant FP8 GEMM is unavailable")
+
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        K, N = 4096, 256
+        epilogue_rows = fp8_utils._FP8_BIAS_EPILOGUE_MIN_ROWS
+        x = torch.randn(epilogue_rows, K, dtype=torch.bfloat16, generator=generator)
+        weight = torch.randn(N, K, dtype=torch.bfloat16, generator=generator)
+        bias = torch.randn(N, dtype=torch.bfloat16, generator=generator)
+        input_scale = x.abs().max().float() / 448.0
+        weight_scale = weight.abs().max().float() / 448.0
+        # [K, N] column-major, as the ModelOpt FP8 method stores the weight.
+        w_q = (weight.float() / weight_scale).to(torch.float8_e4m3fn).t()
+
+        def linear(m, bias=None):
+            return fp8_utils.apply_fp8_linear_bmm_flashinfer(
+                input=x[:m],
+                weight=w_q,
+                weight_scale=weight_scale,
+                input_scale=input_scale,
+                bias=bias,
+            )
+
+        def bi_kernels(fn):
+            return {k for k in cuda_kernel_names(fn) if "batch_invariant" in k}
+
+        with set_batch_invariant_mode(True):
+            for b in (None, bias):
+                ref = linear(1, b)
+                for m in (1, 64, 257, epilogue_rows):
+                    with self.subTest(m=m, biased=b is not None):
+                        torch.testing.assert_close(
+                            linear(m, b)[:1], ref, rtol=0, atol=0
+                        )
+                        self.assertEqual(len(bi_kernels(lambda: linear(m, b))), 1)
+            out = linear(257)
+            with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+                self.assertFalse(bi_kernels(lambda: linear(257)))
+        x_q, _ = fp8_utils.static_quant_fp8(x[:257], input_scale, repeat_scale=False)
+        expected = (x_q.float() * input_scale) @ (w_q.float() * weight_scale)
+        self.assertLess(calc_diff(out, expected), 1e-5)
 
     def test_flashinfer_bf16_batch_invariance(self):
         """On SM100-family parts, mm and addmm in batch-invariant mode run
