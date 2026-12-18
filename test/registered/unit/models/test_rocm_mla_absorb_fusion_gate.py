@@ -141,7 +141,7 @@ class _Gfx1250Case(CustomTestCase):
         return attn._fuse_rope_for_gfx1250_mla(forward_batch or _batch())
 
 
-class TestGfx1250RopePlacement(_Gfx1250Case):
+class TestRocmRopePlacement(_Gfx1250Case):
     def run_core(self, attn, forward_batch):
         """Returns whether core took the fused kernel."""
         calls = []
@@ -167,6 +167,46 @@ class TestGfx1250RopePlacement(_Gfx1250Case):
         # The fused kernel writes the cache, so the backend must not write it again.
         self.assertEqual(attn.attn_mqa.save_kv_cache, attn.save_kv_cache and not calls)
         return bool(calls)
+
+    def test_gfx95_rope_and_kv_ownership(self):
+        for flag in ("_use_aiter", "_use_aiter_gfx95", "_is_gfx95_supported"):
+            self.patch_attr(forward_mla_rocm, flag, True)
+        self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", False)
+        kernel = SimpleNamespace(
+            dsa_decode_backend="triton", dsa_prefill_backend="triton"
+        )
+        self.patch_attr(
+            forward_mla_rocm, "get_exec", lambda: SimpleNamespace(kernel=kernel)
+        )
+        separate = SimpleNamespace(
+            cos_cache=object(), sin_cache=object(), is_neox_style=False
+        )
+        batch = _batch(out_cache_loc=torch.arange(2))
+        for backend in ("dsa", "aiter"):
+            for rope in (_rope(), separate):
+                for owner in (False, True):
+                    with self.subTest(
+                        backend=backend, separate=rope is separate, owner=owner
+                    ):
+                        attn = _RocmAttn(
+                            current_attention_backend=backend,
+                            use_dsa=backend == "dsa",
+                            rotary_emb=rope,
+                            save_kv_cache=owner,
+                            is_dcp_mla_decode_phase=lambda batch: False,
+                        )
+                        fused = self.run_core(attn, batch)
+                        self.assertEqual(fused, owner and rope is separate)
+                        self.assertNotEqual(attn._applies_rope_in_prepare(batch), fused)
+
+    def test_aiter_dcp_consumer_preserves_provider_cache(self):
+        self.patch_attr(forward_mla_rocm, "_use_aiter", True)
+        layers = mock.Mock()
+        self.patch_attr(forward_mla_rocm, "get_kv_layers", layers)
+        attn = _RocmAttn(dcp_size=2, save_kv_cache=False)
+        attn.attn_mqa_for_dcp_decode = attn.attn_mqa
+        self.assertFalse(self.run_core(attn, _batch()))
+        layers.assert_not_called()
 
     def test_shared_kv_write_ownership(self):
         """Shared-KV consumers must preserve provider rows on both decode routes."""

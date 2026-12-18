@@ -182,6 +182,11 @@ def pcg_dsa_indexer_prefill_split(
             if indexer.use_dsa_indexer_fusion
             else indexer._get_logits_head_gate(x, q_scale)
         )
+        # The fused path already applies SSMax in _get_q_k_bf16.
+        if not indexer.use_dsa_indexer_fusion:
+            weights = indexer._apply_ssmax_to_head_gates(
+                weights, positions, forward_batch
+            )
     # Store K cache + ragged top-k, sliced to the unpadded count and writing into
     # the static padded topk_result buffer (the graph contract). Mirrors the eager
     # path's store + _get_topk_ragged.

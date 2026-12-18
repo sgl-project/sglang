@@ -2612,6 +2612,7 @@ class DeepseekV2AttentionMLA(
                 rope_scaling=rope_scaling,
                 is_neox_style=is_neox_style,
                 device=get_device().device,
+                require_cos_sin_cache=getattr(config, "lerope", False),
             )
 
             if rope_scaling and rope_scaling.get("apply_yarn_scaling", True):

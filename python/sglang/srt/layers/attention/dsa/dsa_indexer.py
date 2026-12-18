@@ -376,6 +376,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.skip_rope = rope_head_dim == 0
         self.apply_hadamard = getattr(config, "index_apply_hadamard", True)
         self.bf16_head_gate = getattr(config, "index_bf16_head_gate", False)
+        use_ssmax = getattr(config, "indexer_ssmax_scaling", False)
+        if use_ssmax and _is_npu:
+            raise NotImplementedError("The NPU indexer does not support SSMax.")
+        # The fused NoPE kernels compute the gate without the SSMax factor.
+        if (
+            use_ssmax
+            and self.skip_rope
+            and self.bf16_head_gate
+            and index_head_dim == block_size == 128
+            and (_is_cuda or _use_aiter_gfx95)
+        ):
+            raise NotImplementedError(
+                "The fused BF16 NoPE gate does not support SSMax."
+            )
         k_norm_eps = getattr(config, "index_k_norm_eps", None)
         self.hidden_size = hidden_size
         self.n_heads = index_n_heads
@@ -475,6 +489,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 ),
                 **k_norm_eps_kwargs,
             )
+        nope_flags = getattr(config, "indexer_nope_layer_flags", None)
         self.rotary_emb = (
             None
             if self.skip_rope
@@ -486,6 +501,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 rope_scaling=rope_scaling,
                 is_neox_style=is_neox_style,
                 device=get_device().device,
+                # IdentityRotaryEmbedding also reads the combined table.
+                require_cos_sin_cache=getattr(config, "lerope", False)
+                or (nope_flags is not None and bool(nope_flags[layer_id])),
             )
         )
         if self.use_aiter_fused_fp8_writer and not (
@@ -510,12 +528,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.softmax_scale = self.head_dim**-0.5
         self.ssmax_scaling_s: Optional[nn.Parameter] = None
         self.ssmax_scaling_b: Optional[nn.Parameter] = None
-        if config is not None and getattr(config, "indexer_ssmax_scaling", False):
-            if not self.use_dsa_indexer_fusion:
-                raise NotImplementedError(
-                    "Indexer SSMax scaling is only implemented for the fused CUDA "
-                    "DSA indexer (unset SGLANG_DISABLE_DSA_INDEXER_FUSION)."
-                )
+        if use_ssmax:
             self.ssmax_scaling_s = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
@@ -596,6 +609,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # torch's build lock -- for models the shape gate then rejects anyway.
         self.use_gfx950_fused_indexer = (
             not self.use_dsa_indexer_fusion
+            # The fused decode kernels compute the head gate themselves, without
+            # the per-position SSMax factor.
+            and self.ssmax_scaling_s is None
             and gfx950_shape_ok
             and gfx950_weights_ok
             and gfx950_fused_indexer_runtime_ok()
@@ -859,7 +875,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if self.ssmax_scaling_s is None:
             return weights_raw
         log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
+        # A graph can pad positions beyond the last gate row.
+        log1p_pos = log1p_pos[: weights_raw.shape[0]]
         factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
+        # Unfused gates include a final dimension for the query scale.
+        if weights_raw.ndim == 3:
+            factor = factor.unsqueeze(-1)
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
     def _fused_k_weights(
@@ -930,6 +951,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             weights_raw = weights_raw[:num_tokens]
             positions = positions[:num_tokens]
             out_cache_loc = out_cache_loc[:num_tokens]
+        weights_raw = self._apply_ssmax_to_head_gates(
+            weights_raw, positions, forward_batch
+        )
         if out_cache_loc.dtype != torch.int64:
             out_cache_loc = out_cache_loc.to(torch.int64)
         if not out_cache_loc.is_contiguous():
@@ -1227,7 +1251,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         if not self.skip_rope:
-            q_rope, k_rope = self.rotary_emb(positions, q_rope, k_rope)
+            q_rope, k_rope = self._apply_rotary_emb(positions, q_rope, k_rope)
 
             self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
@@ -1298,7 +1322,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 dummy_q_rope = torch.empty_like(k_rope)
             else:
                 dummy_q_rope = k_rope
-            _, k_rope = self.rotary_emb(positions, dummy_q_rope, k_rope)
+            _, k_rope = self._apply_rotary_emb(positions, dummy_q_rope, k_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
         key = self._maybe_rotate(key)
 
@@ -1452,6 +1476,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         current_stream.wait_stream(self.alt_stream)
         return q_fp8, weights
+
+    def _apply_rotary_emb(
+        self, positions: torch.Tensor, q_rope: torch.Tensor, k_rope: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # SGLang's native rope variants (used instead of aiter's when LeRoPE
+        # rewrites the cos/sin table) need an explicit head axis on both inputs;
+        # aiter's rope infers it from the flat layout.
+        if not _is_hip or hasattr(self.rotary_emb, "cos_cache"):
+            return self.rotary_emb(positions, q_rope, k_rope)
+        squeeze_q = q_rope.dim() == 2
+        squeeze_k = k_rope.dim() == 2
+        q_out, k_out = self.rotary_emb(
+            positions,
+            q_rope.unsqueeze(1) if squeeze_q else q_rope,
+            k_rope.unsqueeze(1) if squeeze_k else k_rope,
+        )
+        return (
+            q_out.squeeze(1) if squeeze_q else q_out,
+            k_out.squeeze(1) if squeeze_k else k_out,
+        )
 
     def _fused_q_quant(
         self, q: torch.Tensor, weights_raw: torch.Tensor, positions: torch.Tensor
@@ -3027,6 +3071,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._scale_head_gates(weights_raw, q_scale)
             else:
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
+                weights = self._apply_ssmax_to_head_gates(
+                    weights, positions, forward_batch
+                )
         else:
             query, key, weights_raw = self._get_q_k_bf16(
                 q_lora,
@@ -3134,6 +3181,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 weights = self._apply_q_scale_and_softmax_scale(weights, q_scale)
             else:
                 weights = self._get_logits_head_gate(x_for_gate, q_scale)
+            if not self.use_dsa_indexer_fusion:
+                weights = self._apply_ssmax_to_head_gates(
+                    weights, positions, forward_batch
+                )
 
         if _is_cuda or _is_hip or _is_xpu:
             # In piecewise/breakable CUDA graph, any access to seq_lens_cpu

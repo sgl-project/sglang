@@ -651,6 +651,8 @@ class DeepseekMLARocmForwardMixin:
     """
 
     save_kv_cache: bool = True
+    # Opt in when the model owns query, latent KV, and top-k preparation.
+    use_rocm_q_latent_hook: bool = False
 
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
@@ -865,19 +867,30 @@ class DeepseekMLARocmForwardMixin:
                             self.layer_id, prev_topk_indices
                         )
         else:
-            if q_replicate_active:
-                q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
-                    -1,
-                    self.num_local_heads * self.dcp_size,
-                    self.qk_head_dim,
+            if self.use_rocm_q_latent_hook:
+                q, latent_cache, k_nope, topk_indices = (
+                    self.prepare_q_latent_without_q_lora(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        q_replicate_active=q_replicate_active,
+                        prev_topk_indices=prev_topk_indices,
+                    )
                 )
             else:
-                q = self.q_proj(hidden_states)[0].view(
-                    -1, self.num_local_heads, self.qk_head_dim
-                )
-            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
-            k_nope = latent_cache[..., : self.kv_lora_rank]
-            k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
+                if q_replicate_active:
+                    q = a16w16_linear(hidden_states, self.q_b_proj_qrep_weight).view(
+                        -1,
+                        self.num_local_heads * self.dcp_size,
+                        self.qk_head_dim,
+                    )
+                else:
+                    q = self.q_proj(hidden_states)[0].view(
+                        -1, self.num_local_heads, self.qk_head_dim
+                    )
+                latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+                k_nope = latent_cache[..., : self.kv_lora_rank]
+                k_nope = self.kv_a_layernorm(k_nope).unsqueeze(1)
 
         q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
 
@@ -1055,11 +1068,9 @@ class DeepseekMLARocmForwardMixin:
                     not _use_aiter
                     or not _is_gfx95_supported
                     or self.use_dsa
-                    or (
-                        self.current_attention_backend
-                        not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
-                        and self.current_attention_backend != "aiter"
-                    )
+                    # The AITER path reaches this point only if core cannot fuse RoPE.
+                    or self.current_attention_backend
+                    not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
                 )
             )
         )
@@ -1208,12 +1219,13 @@ class DeepseekMLARocmForwardMixin:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             if llama_4_scaling is not None:
                 q[..., : self.kv_lora_rank] *= llama_4_scaling
-            get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
-                self.attn_mqa,
-                KVWriteLoc.for_batch(forward_batch),
-                k_nope,
-                k_pe,
-            )
+            if save_kv_cache:
+                get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
+                    self.attn_mqa,
+                    KVWriteLoc.for_batch(forward_batch),
+                    k_nope,
+                    k_pe,
+                )
             if forward_batch.forward_mode.is_target_verify():
                 k_window = torch.cat([k_nope, k_pe], dim=-1)
                 v_window = k_nope
@@ -1434,13 +1446,23 @@ class DeepseekMLARocmForwardMixin:
         # The asm owned attention returns a natural-log LSE.
         return is_mla_dcp_lse_base_on_e(self.current_attention_backend) or asm_q8
 
+    def _can_fuse_aiter_rope_cache(self: DeepseekV2AttentionMLA) -> bool:
+        # The fused kernel always writes KV. A consumer shares its provider's
+        # cache and must leave those rows intact. LeRoPE uses a combined table.
+        return (
+            _use_aiter_gfx95
+            and self.save_kv_cache
+            and hasattr(self.rotary_emb, "cos_cache")
+            and hasattr(self.rotary_emb, "sin_cache")
+        )
+
     def _skip_rope_for_dsa_tilelang_fused(self: DeepseekV2AttentionMLA) -> bool:
         """
         Check if we should skip rope and use fused rope+cache path for TileLang/Triton DSA on gfx95.
         """
         # The fused write targets the unsharded loc and its core path takes no LSE.
         return (
-            _use_aiter_gfx95
+            self._can_fuse_aiter_rope_cache()
             and self.dcp_size == 1
             and self.current_attention_backend == "dsa"
             and (
@@ -1469,19 +1491,8 @@ class DeepseekMLARocmForwardMixin:
         )
 
     def _skip_rope_for_aiter_fused_mla(self: DeepseekV2AttentionMLA) -> bool:
-        """
-        Skip rope in prepare and let the fused kernel in forward_absorb_rocm_core handle it,
-        when running aiter-backend MLA on gfx95 (i.e., the `else` branch in
-        forward_absorb_rocm_core that calls fused_qk_rope_cat_and_cache_mla).
-
-        A layer without a rotary_emb has nothing to fuse: that branch reads
-        rotary_emb.cos_cache, so skipping the standalone rope there ends in
-        AttributeError on None. Kimi-K3 has such layers.
-        """
-        # NoPE models (rotary_emb=None, e.g. Kimi-K3) have no rope for the
-        # fused kernel to apply; keep both prepare and core on the plain path.
+        """Defer RoPE to the AITER MLA kernel only when it can write KV."""
         return (
-            _use_aiter_gfx95
-            and self.current_attention_backend == "aiter"
-            and self.rotary_emb is not None
+            self.current_attention_backend == "aiter"
+            and self._can_fuse_aiter_rope_cache()
         )

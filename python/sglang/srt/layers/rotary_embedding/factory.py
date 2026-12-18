@@ -413,9 +413,16 @@ def get_rope_wrapper(
     dtype: Optional[torch.dtype] = None,
     partial_rotary_factor: float = 1.0,
     device: Optional[str] = None,
+    *,
+    require_cos_sin_cache: bool = False,
 ):
     if device != "cpu":
-        use_aiter_rope = _use_aiter and not _keeps_sglang_rope_modules()
+        # LeRoPE needs a combined table. AITER stores two separate tables.
+        use_aiter_rope = (
+            _use_aiter
+            and not require_cos_sin_cache
+            and not _keeps_sglang_rope_modules()
+        )
         wrapper = aiter_get_rope if use_aiter_rope else get_rope
         return wrapper(
             head_size,
