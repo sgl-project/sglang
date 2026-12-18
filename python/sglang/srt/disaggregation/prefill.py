@@ -1319,11 +1319,9 @@ class SchedulerDisaggregationPrefillMixin:
             == "prefill_complete"
         ):
             return
-        bootstrapped = [req for req in self.waiting_queue if not req.pending_bootstrap]
-        unreserved = [
-            *(req for req in self.waiting_queue if req.pending_bootstrap),
-            *self.disagg_prefill_bootstrap_queue.queue,
-        ]
+        queued = [*self.waiting_queue, *self.disagg_prefill_bootstrap_queue.queue]
+        bootstrapped = [req for req in queued if not req.pending_bootstrap]
+        unreserved = [req for req in queued if req.pending_bootstrap]
         # The two queues hold every live owner of a parked hit. A hit of another
         # handle is left over from an ended attempt: it leads the line, where
         # the next drain drops it.
