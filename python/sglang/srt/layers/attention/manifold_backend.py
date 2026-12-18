@@ -218,6 +218,7 @@ class ManifoldAttnBackend(AttentionBackend):
         )
         self._evict_meta_cpu = torch.zeros((_MAX_EVICT_FLUSH, 5), dtype=torch.int32)
         self._layer_tail_pools: list[PagedTailPool] = []
+        self._cg_max_bs: int = 0
         self.forward_metadata: ManifoldForwardMetadata | None = None
 
         # Attach 0-byte post-RoPE Cauchy-Schwarz QK-norm weights & hybrid flags
@@ -289,6 +290,9 @@ class ManifoldAttnBackend(AttentionBackend):
             layer._mkv_sink_cursor = 0
             layer._mkv_blk_to_sink = None
             layer._mkv_blk_to_sink_cpu = {}
+            self._ensure_sink_map(
+                layer, self._get_kv_buffer(layer.layer_id).shape[0], device
+            )
         else:
             layer._mkv_sink_slots = 0
             layer._mkv_sink_k = None
@@ -298,12 +302,13 @@ class ManifoldAttnBackend(AttentionBackend):
 
         # On-demand slab-backed 64-token exact BF16 recent-token tail pool
         if self.page_size >= _TAIL_SUB_BLK:
+            init_tail = min(self._tail_slots, max(16, self._cg_max_bs + 4))
             pool = PagedTailPool(
                 max_slots=self._tail_slots,
                 num_kv_heads=Hk,
                 head_dim=D,
                 device=device,
-                init_slots=min(self._tail_slots, 16),
+                init_slots=init_tail,
             )
             layer._mkv_tail_pool = pool
             self._layer_tail_pools.append(pool)
@@ -391,6 +396,40 @@ class ManifoldAttnBackend(AttentionBackend):
         self._block_table_buf[:bs, :n_pages].copy_(pages)
         return self._block_table_buf[:bs, :n_pages]
 
+    def get_cuda_graph_seq_len_fill_value(self) -> int:
+        return 1
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        self._cg_max_bs = max(self._cg_max_bs, int(max_bs))
+        if max_bs > self._block_table_buf.shape[0]:
+            self._block_table_buf = torch.zeros(
+                (max_bs + 16, self.max_pages), dtype=torch.int32, device=self.device
+            )
+            self._seq_lens_buf = torch.zeros(
+                (max_bs + 16,), dtype=torch.int32, device=self.device
+            )
+            self._tail_slot_ids_buf = torch.zeros(
+                (max_bs + 16,), dtype=torch.int32, device=self.device
+            )
+        if max_bs + 4 > self._tail_slots:
+            self._tail_slots = max_bs + 4
+            self._tail_alloc = _TailSlotAllocator(self._tail_slots)
+        self._block_table_buf[:max_bs].zero_()
+        self._tail_slot_ids_buf[:max_bs].copy_(
+            torch.arange(max_bs, dtype=torch.int32, device=self.device)
+        )
+        self._evict_meta_buf.fill_(-1)
+        needed = min(self._tail_slots, max_bs + 4)
+        for pool in self._layer_tail_pools:
+            pool.ensure_slots(needed)
+
+    def on_after_cuda_graph_warmup(self) -> None:
+        self._tail_alloc = _TailSlotAllocator(self._tail_slots)
+        self._evict_meta_buf.fill_(-1)
+        for pool in self._layer_tail_pools:
+            pool.owner_blk.fill_(-1)
+            pool.valid_sub.fill_(-1)
+
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ) -> None:
@@ -402,9 +441,15 @@ class ManifoldAttnBackend(AttentionBackend):
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
         if in_capture:
             max_seq_len = self.max_context_len
+            self._block_table_buf[:bs, : self.max_pages].zero_()
             block_table = self._block_table_buf[:bs, : self.max_pages]
+            self._tail_slot_ids_buf[:bs].copy_(
+                torch.arange(bs, dtype=torch.int32, device=self.device)
+            )
             tail_slot_ids = self._tail_slot_ids_buf[:bs]
             self._evict_meta_buf.fill_(-1)
+            for pool in self._layer_tail_pools:
+                pool.ensure_slots(min(self._tail_slots, bs + 4))
             self.forward_metadata = ManifoldForwardMetadata(
                 block_table=block_table,
                 seq_lens=seq_lens_view,
