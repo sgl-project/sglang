@@ -316,6 +316,8 @@ class TestHipDpPrefillGraphWarning(CustomTestCase):
             enable_prefill_cp=False,
             moe_a2a_backend="none",
             enable_decoder_swa_bounded_replay=False,
+            enable_lora=False,
+            lora_paths=None,
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41")
