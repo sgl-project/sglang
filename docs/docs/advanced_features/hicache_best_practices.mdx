@@ -205,15 +205,17 @@ Runtime attachment requires the `page_unified` layout, the `unified` key scheme,
 ```bash Command
 # Host memory is only a staging buffer between the GPU and the storage backend
 --hicache-host-memory-mode buffer_only
---hicache-storage-backend mooncake     # required in buffer_only mode
+--hicache-storage-backend mooncake
 ```
 
 With the default `--hicache-host-memory-mode cache`, the host pool is a persistent L2 tier.
 With `buffer_only`, it only stages pages moving between the GPU and L3, so it can be much smaller (the default `--hicache-ratio` is 1.2 instead of 2.0).
-Every reuse that misses the GPU pool is then served from L3.
+Every reuse that misses the GPU pool is then served from L3. Set an L3 backend when you start the server.
+
+With decode context parallelism (`--dcp-size > 1`), use an MLA model with the `file` or `mooncake` L3 backend. The host pool must use a supported MLA layout (`layer_first`, `page_first`, or `page_first_direct`) and the default `rank-suffix` storage key scheme. Size the staging pool in logical tokens. At DCP=4, 1,280 physical host rows per rank provide 5,120 logical tokens.
 
 **Anchor lock.** When an L3 hit is staged, the device prefix it extends (its anchor) is pinned from I/O commit until the request consumes the hit, so eviction cannot discard the anchor and waste the fetch.
-`SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP` (default `0.5`) bounds the tokens these pins may hold on each rank:
+`SGLANG_HICACHE_BUFFER_ANCHOR_LOCK_CAP` (default `0.5`) bounds the logical tokens these pins may hold:
 
 ```text
 anchor_lock_cap_tokens = max(0, min(CAP * device_pool_tokens, device_pool_tokens - context_length))
