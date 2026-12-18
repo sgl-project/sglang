@@ -183,7 +183,7 @@ sgl-eval run gsm8k \\
 
     // ----- Card: "PD Disaggregation" -----
     // Validated as 1P1D at TP2 / EP2 per role on one 4-GPU GB300 tray (Mooncake
-    // over NVLink) and on one MI350X node (NiXL). H200 and TPU7x have not been
+    // over NVLink) and on one MI350X node (NIXL). H200 and TPU7x have not been
     // run with PD roles.
     pdDisagg: {
       modes: [
@@ -201,9 +201,9 @@ sgl-eval run gsm8k \\
           ],
           envWhen: { hw: ["gb300"] },
           // Over TCP on ROCm, Mooncake changed decode log-probabilities against a
-          // colocated server; NiXL matched it token for token.
+          // colocated server; NIXL matched it token for token.
           hide: { hw: ["mi350x", "mi355x"] } },
-        { id: "nixl", label: "NiXL",
+        { id: "nixl", label: "NIXL",
           hide: { hw: ["h200", "gb300", "rtxpro6000", "rtx5090", "dgx-spark", "tpu7x"] } },
       ],
       router: {
@@ -226,7 +226,7 @@ sgl-eval run gsm8k \\
         { id: null,       label: "Auto" },
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
