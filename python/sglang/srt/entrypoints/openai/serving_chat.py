@@ -224,52 +224,30 @@ class _WebSearchUsage(msgspec.Struct):
 
     def add_response(self, usage: UsageInfo | None) -> int:
         """Add a non-streaming turn's usage, returning its completion tokens."""
-        if usage is None:
-            return 0
-        self.prompt_tokens += usage.prompt_tokens or 0
-        self.completion_tokens += usage.completion_tokens or 0
-        self.reasoning_tokens += usage.reasoning_tokens or 0
-        details = usage.prompt_tokens_details
-        if details is not None:
-            self._add_prompt_details(
-                cached_tokens=details.cached_tokens,
-                image_tokens=details.image_tokens,
-                audio_tokens=details.audio_tokens,
-                video_tokens=details.video_tokens,
-            )
-        return usage.completion_tokens or 0
+        return self.add_stream_chunk(None if usage is None else usage.model_dump())
 
     def add_stream_chunk(self, usage: dict[str, Any] | None) -> int:
-        """Add a streaming turn's terminal usage, returning its completion tokens."""
+        """Add one turn's terminal usage, returning its completion tokens."""
         if usage is None:
             return 0
-        self.prompt_tokens += usage.get("prompt_tokens") or 0
         turn_completion_tokens = usage.get("completion_tokens") or 0
+        self.prompt_tokens += usage.get("prompt_tokens") or 0
         self.completion_tokens += turn_completion_tokens
         completion_details = usage.get("completion_tokens_details") or {}
-        self.reasoning_tokens += completion_details.get("reasoning_tokens") or 0
+        self.reasoning_tokens += (
+            completion_details.get("reasoning_tokens")
+            or usage.get("reasoning_tokens")
+            or 0
+        )
         prompt_details = usage.get("prompt_tokens_details")
         if prompt_details is not None:
-            self._add_prompt_details(
-                cached_tokens=prompt_details.get("cached_tokens"),
-                image_tokens=prompt_details.get("image_tokens"),
-                audio_tokens=prompt_details.get("audio_tokens"),
-                video_tokens=prompt_details.get("video_tokens"),
+            self.cached_tokens = (self.cached_tokens or 0) + (
+                prompt_details.get("cached_tokens") or 0
             )
+            self.image_tokens += prompt_details.get("image_tokens") or 0
+            self.audio_tokens += prompt_details.get("audio_tokens") or 0
+            self.video_tokens += prompt_details.get("video_tokens") or 0
         return turn_completion_tokens
-
-    def _add_prompt_details(
-        self,
-        *,
-        cached_tokens: int | None,
-        image_tokens: int | None,
-        audio_tokens: int | None,
-        video_tokens: int | None,
-    ) -> None:
-        self.cached_tokens = (self.cached_tokens or 0) + (cached_tokens or 0)
-        self.image_tokens += image_tokens or 0
-        self.audio_tokens += audio_tokens or 0
-        self.video_tokens += video_tokens or 0
 
     def to_usage_info(self) -> UsageInfo:
         return UsageProcessor.calculate_token_usage(
@@ -277,9 +255,9 @@ class _WebSearchUsage(msgspec.Struct):
             completion_tokens=self.completion_tokens,
             reasoning_tokens=self.reasoning_tokens,
             cached_tokens=(
-                PromptTokensDetails(cached_tokens=self.cached_tokens)
-                if self.cached_tokens is not None
-                else None
+                None
+                if self.cached_tokens is None
+                else PromptTokensDetails(cached_tokens=self.cached_tokens)
             ),
             image_tokens=self.image_tokens,
             audio_tokens=self.audio_tokens,
@@ -787,18 +765,20 @@ class OpenAIServingChat(OpenAIServingBase):
         self, request: ChatCompletionRequest, raw_request: Request | None
     ) -> ORJSONResponse | None:
         """The error response for a request web search cannot serve, else None."""
-        if self.web_search_backend is None:
-            return self.create_error_response(MISSING_BACKEND_ERROR)
-        if not self.tool_call_parser:
-            return self.create_error_response(MISSING_TOOL_PARSER_ERROR)
-        if get_disagg().disaggregation_mode != "null":
-            return self.create_error_response(
-                "web_search_options is not supported with prefill-decode disaggregation"
-            )
-        if request.n and request.n > 1:
-            return self.create_error_response(
-                "web_search_options is only supported with n=1"
-            )
+        for unservable, message in (
+            (self.web_search_backend is None, MISSING_BACKEND_ERROR),
+            (not self.tool_call_parser, MISSING_TOOL_PARSER_ERROR),
+            (
+                get_disagg().disaggregation_mode != "null",
+                "web_search_options is not supported with prefill-decode disaggregation",
+            ),
+            (
+                bool(request.n and request.n > 1),
+                "web_search_options is only supported with n=1",
+            ),
+        ):
+            if unservable:
+                return self.create_error_response(message)
         if request.input_ids is not None:
             return self.create_error_response(
                 "web_search_options cannot be combined with input_ids: the "
@@ -830,11 +810,8 @@ class OpenAIServingChat(OpenAIServingBase):
     def _web_search_per_generation_field(
         request: ChatCompletionRequest, raw_request: Request | None
     ) -> str | None:
-        """The requested per-generation echo the hidden web turns cannot serve.
-
-        The token ids count as asked for by the x-sglext header or the server
-        default too, which _convert_to_internal_request applies only later.
-        """
+        """The requested per-generation echo the hidden web turns cannot serve;
+        the header and the server default count, applied only at conversion."""
         headers = raw_request.headers if raw_request is not None else {}
         serving = get_serving()
         asked = {
@@ -911,7 +888,7 @@ class OpenAIServingChat(OpenAIServingBase):
         tokens: _WebTokenBudget,
         rid: str | None,
     ) -> ChatCompletionRequest:
-        """Build the chat request for a continuation turn of the web tool loop."""
+        """The chat request a continuation turn of the web tool loop runs."""
         session = request._web_tools
         # The built-ins stay declared even on a wrap-up turn that hides them
         # from the prompt: a parser that meets a name it does not know leaks
@@ -953,11 +930,8 @@ class OpenAIServingChat(OpenAIServingBase):
         allow_builtins: bool,
         tokens: _WebTokenBudget,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-        """The request pair turn ``turn`` generates from.
-
-        Turn 0 is the one the base handler already converted; a continuation
-        turn is converted the way OpenAIServingBase converts a request.
-        """
+        """The request pair turn ``turn`` generates from; turn 0 is the one the
+        base handler already converted."""
         if turn == 0:
             return adapted_request, request
         turn_request = self._web_turn_request(
@@ -1085,8 +1059,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Renames a client call whose id numbers the hidden web calls too.
 
         Kimi-K2 ids carry the call's ordinal in the conversation, which the
-        caller replays without the turns it never saw; None for every other
-        parser, whose ids are opaque.
+        caller replays without the turns it never saw; None elsewhere.
         """
         if self.tool_call_parser != "kimi_k2":
             return None
@@ -1266,9 +1239,8 @@ class OpenAIServingChat(OpenAIServingBase):
                                 end_usage = choice["usage"]
 
                         delta = choice.get("delta") or {}
-                        # StreamDelta always serializes reasoning_content, so a
-                        # delta carrying nothing reaches us as
-                        # {"reasoning_content": null} on every wire but K3.
+                        # StreamDelta always serializes reasoning_content, so an
+                        # empty delta reaches us as {"reasoning_content": null}.
                         if not any(value is not None for value in delta.values()):
                             continue
 
@@ -1289,8 +1261,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         internal_content = choice.get("internal_content")
                         if delta.get("tool_calls"):
                             # A held-back opening carries this frame's token
-                            # ids, which are released with the delta they
-                            # belong to rather than with the frame holding it.
+                            # ids, released with the delta they belong to.
                             visible_calls, internal_content = tool_calls.feed(
                                 delta["tool_calls"], internal_content=internal_content
                             )
@@ -1374,10 +1345,11 @@ class OpenAIServingChat(OpenAIServingBase):
             ),
         )
         if session.client_include_usage:
+            # Empty choices array as per OpenAI spec.
             usage_chunk = ChatCompletionStreamResponse(
                 id=stream_id,
                 created=created,
-                choices=[],  # Empty choices array as per OpenAI spec
+                choices=[],
                 model=request.model,
                 usage=final_usage,
             )
@@ -1743,12 +1715,9 @@ class OpenAIServingChat(OpenAIServingBase):
         return "chatcmpl-"
 
     def _prompt_tools(self, request: ChatCompletionRequest) -> list[dict] | None:
-        """The tools the chat template renders.
-
-        This can be a subset of ``request.tools``, which drives tool-call
-        parsing instead: a web-search wrap-up turn hides the built-in tools
-        whose calls it still has to parse, and muse renders its own list.
-        """
+        """The tools the chat template renders, which can be a subset of
+        ``request.tools``: those drive tool-call parsing instead, as a
+        web-search wrap-up turn needs for the built-ins it must swallow."""
         if not isinstance(request.tool_choice, str):
             return [
                 item.model_dump()

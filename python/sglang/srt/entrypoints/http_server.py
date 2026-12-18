@@ -424,11 +424,6 @@ async def lifespan(fast_api_app: FastAPI):
     )
 
     # Launch tool server
-    from sglang.srt.entrypoints.search.backend import (
-        create_web_search_backend,
-        native_web_search_enabled,
-    )
-
     tool_server = None
     if get_serving().tool_server == "demo":
         from sglang.srt.entrypoints.openai.tool_server import DemoToolServer
@@ -439,14 +434,19 @@ async def lifespan(fast_api_app: FastAPI):
 
         tool_server = MCPToolServer()
         await tool_server.add_tool_server(get_serving().tool_server)
-    elif native_web_search_enabled():
-        from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+    else:
+        from sglang.srt.entrypoints.search.backend import native_web_search_enabled
 
-        tool_server = NativeToolServer()
+        if native_web_search_enabled():
+            from sglang.srt.entrypoints.openai.tool_server import NativeToolServer
+
+            tool_server = NativeToolServer()
 
     # web_search_options on /v1/chat/completions serves any tool-calling model,
     # so it runs the configured backend directly instead of the harmony tool
     # server, and owns that client's lifetime.
+    from sglang.srt.entrypoints.search.backend import create_web_search_backend
+
     web_search_backend = create_web_search_backend()
     fast_api_app.state.openai_serving_chat.web_search_backend = web_search_backend
 
