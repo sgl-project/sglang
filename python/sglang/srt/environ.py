@@ -1739,6 +1739,9 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # Read-only roots of prebuilt CuTe DSL objects (os.pathsep-separated),
+    # laid out like SGLANG_CUTE_AOT_CACHE_DIR and searched after it.
+    SGLANG_CUTE_AOT_PREBUILT_DIRS = EnvStr(None)
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks

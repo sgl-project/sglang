@@ -5,6 +5,11 @@ Compiled objects persist under ``SGLANG_CUTE_AOT_CACHE_DIR`` (default
 ``{SGLANG_CACHE_DIR}/cute_aot``) and are shared across process restarts. Set
 the variable to an empty string to keep compilation process-local. The
 directory must be trusted: cached object files are loaded into the process.
+
+Installed packages can ship prebuilt objects: ``SGLANG_CUTE_AOT_PREBUILT_DIRS``
+and the entry points of the ``sglang.cute_aot_prebuilt`` group name read-only
+roots laid out like the cache directory. A persistent cache searches them after
+its own directory and before compiling; nothing is ever written to them.
 """
 
 import ctypes
@@ -98,6 +103,63 @@ def _resolve_target_arch() -> str:
     cuda = current_arch().cuda
     assert cuda is not None
     return f"sm_{cuda.major}{cuda.minor}"
+
+
+#: Entry-point group of installed packages that ship prebuilt CuTe objects. Each
+#: entry point loads a callable returning a directory laid out like
+#: ``SGLANG_CUTE_AOT_CACHE_DIR`` (``<fingerprint>/<name>/<key hash>.o``).
+PREBUILT_ENTRY_POINT_GROUP = "sglang.cute_aot_prebuilt"
+
+_packaged_roots: tuple[Path, ...] | None = None
+
+
+def clear_packaged_roots() -> None:
+    """Forget the resolved packaged roots (tests; a process resolves them once)."""
+    global _packaged_roots
+    _packaged_roots = None
+
+
+def packaged_roots() -> tuple[Path, ...]:
+    """Read-only roots searched after the cache directory: the directories in
+    ``SGLANG_CUTE_AOT_PREBUILT_DIRS`` (``os.pathsep``-separated), then those the
+    ``sglang.cute_aot_prebuilt`` entry points of installed packages name.
+
+    An object is found only under the fingerprint and key hash this process
+    computes, so it was exported from the same sources, versions and target
+    architecture under the same compile key.
+    """
+    global _packaged_roots
+    if _packaged_roots is not None:
+        return _packaged_roots
+    from sglang.srt.environ import envs
+
+    roots: list[Path] = []
+    for item in (envs.SGLANG_CUTE_AOT_PREBUILT_DIRS.get() or "").split(os.pathsep):
+        if item:
+            roots.append(Path(item).expanduser())
+    try:
+        from importlib.metadata import entry_points
+
+        found = entry_points(group=PREBUILT_ENTRY_POINT_GROUP)
+    except Exception as error:  # noqa: BLE001 -- metadata problems must not break loads
+        logger.warning(
+            "Cannot list %s entry points: %s", PREBUILT_ENTRY_POINT_GROUP, error
+        )
+        found = ()
+    for entry_point in sorted(found, key=lambda ep: ep.name):
+        try:
+            roots.append(Path(entry_point.load()()))
+        except Exception as error:  # noqa: BLE001 -- a broken package is skipped
+            logger.warning(
+                "Ignoring prebuilt CuTe package %s: %s", entry_point.name, error
+            )
+    _packaged_roots = tuple(root for root in roots if root.is_dir())
+    if _packaged_roots:
+        logger.info(
+            "Prebuilt CuTe objects are looked up in %s",
+            ", ".join(str(root) for root in _packaged_roots),
+        )
+    return _packaged_roots
 
 
 # Pre-load cute DSL runtime libraries with RTLD_GLOBAL so that their symbols
@@ -231,7 +293,9 @@ class JITPersistentCache(JITCache):
 
     ``cache_path`` may be a path or a zero-argument callable returning one; a
     callable is resolved on first storage access, so constructing a cache at
-    import time never probes the GPU or hashes sources.
+    import time never probes the GPU or hashes sources. ``packaged_paths``
+    (likewise a sequence or a callable returning one) are read-only directories
+    with the layout of ``cache_path``, searched after it on a miss.
     """
 
     EXPORT_FUNCTION_PREFIX = "func"
@@ -242,10 +306,13 @@ class JITPersistentCache(JITCache):
         cache_path: Path | Callable[[], Path],
         *,
         enable_tvm_ffi: bool = True,
+        packaged_paths: Sequence[Path] | Callable[[], Sequence[Path]] = (),
     ):
         super().__init__()
         self._cache_path_source = cache_path
         self._resolved_cache_path: Path | None = None
+        self._packaged_paths_source = packaged_paths
+        self._resolved_packaged_paths: tuple[Path, ...] | None = None
         self.enable_tvm_ffi = enable_tvm_ffi
 
     @property
@@ -256,6 +323,14 @@ class JITPersistentCache(JITCache):
             path.mkdir(parents=True, exist_ok=True)
             self._resolved_cache_path = path
         return self._resolved_cache_path
+
+    @property
+    def packaged_paths(self) -> tuple[Path, ...]:
+        if self._resolved_packaged_paths is None:
+            source = self._packaged_paths_source
+            paths = source() if callable(source) else source
+            self._resolved_packaged_paths = tuple(Path(path) for path in paths)
+        return self._resolved_packaged_paths
 
     def __setitem__(self, key: CompileKeyType, fn: CallableFunction) -> None:
         JITCache.__setitem__(self, key, fn)
@@ -278,6 +353,7 @@ class JITPersistentCache(JITCache):
         Try to load a function from persistent storage into in-memory cache.
         Returns True if loaded successfully, False if not found on disk.
         Holds a shared lock during loading to prevent concurrent writes.
+        On a miss, the packaged directories are searched next.
         """
         sha256_hex = self._key_to_hash(key)
         obj_path = self.cache_path / f"{sha256_hex}.o"
@@ -307,6 +383,29 @@ class JITPersistentCache(JITCache):
                 logger.debug("Cache miss on disk for key hash %s", sha256_hex)
         if invalid_inode is not None:
             self._discard_invalid_object(sha256_hex, obj_path, invalid_inode)
+        return self._try_load_from_packages(key, sha256_hex)
+
+    def _try_load_from_packages(self, key: CompileKeyType, sha256_hex: str) -> bool:
+        """Load the object from the first packaged directory that holds one.
+
+        Packaged directories are read-only: no lock is taken, and an object
+        that fails to load is skipped, never removed (a compile follows and is
+        stored in ``cache_path``, which is searched first).
+        """
+        for directory in self.packaged_paths:
+            obj_path = directory / f"{sha256_hex}.o"
+            if not obj_path.is_file():
+                continue
+            try:
+                fn = _load_object(
+                    obj_path, self.EXPORT_FUNCTION_PREFIX, self.enable_tvm_ffi
+                )
+            except Exception as error:
+                logger.warning("Invalid packaged object %s: %s", obj_path, error)
+                continue
+            logger.debug("Loaded compiled function from package: %s", obj_path)
+            JITCache.__setitem__(self, key, fn)
+            return True
         return False
 
     def _discard_invalid_object(
@@ -404,7 +503,8 @@ def get_jit_cache(
 
     When persistent caching is enabled, artifacts are namespaced under a
     source fingerprint directory so that code or dependency changes
-    automatically invalidate stale entries.
+    automatically invalidate stale entries. The same relative directory under
+    each of ``packaged_roots()`` is searched after the cache directory.
     """
     if cache_dir is _UNSET_CACHE_DIR:
         from sglang.srt.environ import envs
@@ -414,16 +514,25 @@ def get_jit_cache(
         logger.debug("Persistent cache disabled, using in-memory JIT cache")
         return JITCache()
 
-    def resolve_cache_path() -> Path:
+    def resolve_relative_path() -> Path:
         paths = (str(Path(__file__).resolve()),) + tuple(
             str(Path(path).resolve()) for path in source_paths
         )
-        path = Path(cache_dir).expanduser() / _compute_source_fingerprint(
-            paths, enable_tvm_ffi, _resolve_target_arch()
+        path = Path(
+            _compute_source_fingerprint(paths, enable_tvm_ffi, _resolve_target_arch())
         )
-        if name:
-            path = path / name
+        return path / name if name else path
+
+    def resolve_cache_path() -> Path:
+        path = Path(cache_dir).expanduser() / resolve_relative_path()
         logger.debug("Creating persistent JIT cache at %s", path)
         return path
 
-    return JITPersistentCache(resolve_cache_path, enable_tvm_ffi=enable_tvm_ffi)
+    def resolve_packaged_paths() -> tuple[Path, ...]:
+        return tuple(root / resolve_relative_path() for root in packaged_roots())
+
+    return JITPersistentCache(
+        resolve_cache_path,
+        enable_tvm_ffi=enable_tvm_ffi,
+        packaged_paths=resolve_packaged_paths,
+    )
