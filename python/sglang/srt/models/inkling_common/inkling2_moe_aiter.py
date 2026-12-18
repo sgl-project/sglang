@@ -20,6 +20,7 @@ layout; the scale parameters keep their checkpoint dtype (e8m0 has the same widt
 
 import functools
 import inspect
+import logging
 from types import SimpleNamespace
 
 import torch
@@ -32,6 +33,8 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.device import is_gfx95_supported, is_hip
+
+logger = logging.getLogger(__name__)
 
 # e2m1 code -> value (bit 3 is the sign)
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -285,12 +288,14 @@ def prepare(experts):
         scale.data = scales.contiguous().view(scale.dtype)
     del converted
     torch.cuda.empty_cache()
-    return SimpleNamespace(
+    state = SimpleNamespace(
         w13=layout.w13, w2=layout.w2,
         w13_scale=_scale_view(experts, "w13"), w2_scale=_scale_view(experts, "w2"),
         expert_mask=_expert_mask(experts), gate_mode=layout.gate_mode,
         quant_dtype=layout.quant_dtype, front=front,
     )  # fmt: skip
+    state.flydsl_decode = _flydsl_decode(experts, state)
+    return state
 
 
 def reprepare(experts, staged):
@@ -390,6 +395,73 @@ def _front_state(experts, state):
     return FrontState(experts.w13_weight.device, num_local)
 
 
+@functools.cache
+def _flydsl_decode_available() -> bool:
+    """FlyDSL and the AITER FlyDSL helpers that the FlyDSL decode MoE's kernels build on."""
+    try:
+        from sglang.kernels.ops.moe import inkling2_flydsl_decode  # noqa: F401
+    except ImportError as err:
+        logger.warning(
+            "SGLANG_INKLING2_FLYDSL_DECODE is set, but inkling2_flydsl_decode does not import (%r)",
+            err,
+        )  # fmt: skip
+        return False
+    return True
+
+
+def _flydsl_decode(experts, state) -> bool:
+    """SGLANG_INKLING2_FLYDSL_DECODE: whether decode batches of the layer run the FlyDSL decode MoE
+    (inkling2_flydsl_decode: routing, sort, MXFP4 quantization and both expert GEMMs in one or two launches) in place
+    of the fused front and AITER's two stages, on the same prepared tensors. Only where the fused front runs, and
+    only the shape the kernel covers: an EP8 rank of Inkling-2-Small's MXFP4 layers on gfx950 (48 of 384 experts,
+    hidden 4608, intermediate 2304, caps 4 / 25; top-8 as every fused-front batch). Its kernels compile and its
+    persistent state is allocated here, at load, never inside a graph capture. That state is per GPU and token
+    bucket, shared by every layer: one call per bucket may be in flight at a time."""
+    if not envs.SGLANG_INKLING2_FLYDSL_DECODE.get():
+        return False
+    covered = (
+        state.front is not None
+        and state.gate_mode == "separated"
+        and tuple(state.w13.shape) == (48, 2 * 2304, 4608 // 2)
+        and tuple(state.w2.shape) == (48, 4608, 2304 // 2)
+        and experts.num_global_experts == 384
+        and (experts.gate_cap, experts.up_cap) == (4.0, 25.0)
+        and torch.cuda.get_device_properties(state.w13.device).gcnArchName.split(":")[0] == "gfx950"
+        and _flydsl_decode_available()
+    )  # fmt: skip
+    if covered:
+        _warm_flydsl_decode(experts, state)
+    logger.info_once(
+        "SGLANG_INKLING2_FLYDSL_DECODE: decode batches of the %s expert layers with w13 %s %s",
+        "MXFP4" if state.gate_mode == "separated" else "MXFP8", tuple(state.w13.shape),
+        "run the FlyDSL decode MoE" if covered else "keep AITER's path",
+    )  # fmt: skip
+    return covered
+
+
+def _warm_flydsl_decode(experts, state):
+    """One call per token bucket (1, 2, 4, 8 and 16) on placeholder inputs: each bucket's first call compiles its
+    kernels and allocates the persistent state that its later calls and graph replays share. The router partials
+    are one per 1024 of hidden, as Inkling2Gate.partials hands decode batches over; another count compiles on its
+    first call."""
+    from sglang.kernels.ops.moe.inkling2_flydsl_decode import moe_decode
+
+    device, hidden = state.w13.device, state.w2.shape[1]
+    num_experts, groups = experts.num_global_experts, -(-hidden // 1024)
+    weights = (state.w13, state.w13_scale, state.w2, state.w2_scale)
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    scale = torch.ones((), dtype=torch.float32, device=device)
+    for tokens in (1, 2, 4, 8, 16):
+        x = torch.zeros(tokens, hidden, dtype=torch.bfloat16, device=device)
+        partials = torch.zeros(
+            groups, tokens, num_experts, dtype=torch.float32, device=device
+        )
+        moe_decode(
+            weights, x, partials, bias, scale, 1.0, 0, num_experts, torch.empty_like(x)
+        )
+    torch.cuda.synchronize(device)
+
+
 def uses_fused_front(experts, gate, x) -> bool:
     """Decode-size batches take the fused front (inkling2_aiter_front) in place of route_topk + AITER's sort and
     activation quantization, where the layer has one and the gate is its kind (top-8 with a bias)."""
@@ -414,9 +486,23 @@ def _reduce(experts, out, tokens, combine, dtype):
     return out.to(dtype)
 
 
+def _forward_flydsl_decode(experts, gate, x, combine):
+    """forward_fused_front on the FlyDSL decode MoE (_flydsl_decode): the same routing inputs, prepared tensors and
+    EP reduction. The kernel writes every row of its output, zeros for tokens without a local expert."""
+    from sglang.kernels.ops.moe.inkling2_flydsl_decode import moe_decode
+
+    state = experts.aiter_moe
+    out = moe_decode(
+        (state.w13, state.w13_scale, state.w2, state.w2_scale), x, gate.partials(x), gate.bias, gate._one,
+        gate.route_scale, experts.ep_rank * state.w13.shape[0], experts.num_global_experts, torch.empty_like(x),
+    )  # fmt: skip
+    return _reduce(experts, out, x.shape[0], combine, x.dtype)
+
+
 def forward_fused_front(experts, gate, x, combine):
     """forward() with the router's top-k, AITER's sort and the input quantization from the fused front; same
-    experts and stage-1 / stage-2 kernels (block_m 32), same EP reduction."""
+    experts and stage-1 / stage-2 kernels (block_m 32), same EP reduction. Layers that _flydsl_decode covers run the
+    FlyDSL decode MoE instead."""
     from aiter import ActivationType, QuantType, dtypes
     from aiter.fused_moe import fused_moe_2stages
 
@@ -424,6 +510,8 @@ def forward_fused_front(experts, gate, x, combine):
 
     state = experts.aiter_moe
     x = x.contiguous()
+    if state.flydsl_decode:
+        return _forward_flydsl_decode(experts, gate, x, combine)
     qdtype = state.quant_dtype
     weights, ids, sorted_ids, sorted_w, sorted_e, nvalid, q, scales, moe_buf = fused_front(
         state=state.front, partials=gate.partials(x), bias=gate.bias, global_scale=gate._one,
