@@ -51,35 +51,50 @@ struct ipm_smem {
 // under sglang's tvm-ffi load_jit (which uses plain c++ for the final
 // link step and so cannot satisfy cuSolverDx's device-link requirement).
 //
-// For the typical LPLB shape (N <= 32) the algorithm is dwarfed by the
-// cuBLASDx GEMMs.
+// Deferred-normalization variant: the trailing Schur updates use the raw
+// (unnormalized) column entries -- update value raw_i * raw_j / pivot is
+// algebraically the same as dividing both columns by sqrt(pivot) first --
+// so the per-pivot normalize barrier disappears. Off-diagonals are
+// normalized once after all pivots, giving N + 2 block barriers per
+// factorization instead of 3 * N. The packed triangular index decode
+// (sqrtf on FP32-exact coordinates) iterates only the consumed
+// lower-triangle entries instead of scanning N * N with a predicate. The
+// decode needs 8 * idx + 1 exactly representable in FP32, which holds for
+// N <= 64; ipm_solve rejects larger NC at compile time (all LPLB shapes
+// are <= 40).
+// The same restructure measured 1.25x on the IPM kernel of a MUSA port
+// of this solver.
 template <int N, int BLOCK_DIM>
 __device__ __forceinline__ void cholesky_factor(float a[N][N]) {
   const int tid = threadIdx.x;
   for (int k = 0; k < N; k++) {
-    if (tid == 0) {
-      // Clamp the pivot away from zero before sqrtf. Numerical drift in
-      // the IPM iterations can push a[k][k] slightly negative on
-      // otherwise-PSD matrices, which would produce NaN and propagate
-      // through the rest of the solve. The convergence check at the end
-      // of the kernel writes 0.5 on non-convergence regardless.
-      a[k][k] = sqrtf(fmaxf(a[k][k], 1e-12f));
-    }
-    __syncthreads();
-    const float pivot = a[k][k];
-    for (int i = k + 1 + tid; i < N; i += BLOCK_DIM) {
-      a[i][k] /= pivot;
-    }
-    __syncthreads();
-    // Schur complement: a[i][j] -= a[i][k] * a[j][k] for j>k, i>=j
-    for (int idx = tid; idx < N * N; idx += BLOCK_DIM) {
-      const int i = idx / N, j = idx % N;
-      if (j > k && i >= j && i < N) {
-        a[i][j] -= a[i][k] * a[j][k];
-      }
+    const float pivot = fmaxf(a[k][k], 1e-12f);
+    const int trailing = N - k - 1;
+    // Schur complement on the trailing triangle: a[i][j] -= (a[i][k] /
+    // pivot) * a[j][k] for j > k, i >= j. Only the trailing triangle is
+    // touched, so no thread writes an entry another thread reads here.
+    for (int idx = tid; idx < trailing * (trailing + 1) / 2; idx += BLOCK_DIM) {
+      const int row = static_cast<int>((sqrtf(static_cast<float>(8 * idx + 1)) - 1.f) * 0.5f);
+      const int col = idx - row * (row + 1) / 2;
+      const int i = row + k + 1, j = col + k + 1;
+      a[i][j] -= (a[i][k] / pivot) * a[j][k];
     }
     __syncthreads();
   }
+  // Columns still hold raw pivot-relative values: normalize off-diagonals
+  // by their COLUMN's final diagonal (L[i][j] = raw_ij / sqrt(D_j)) before
+  // overwriting the diagonal with sqrt(pivot).
+  for (int idx = tid; idx < N * (N - 1) / 2; idx += BLOCK_DIM) {
+    const int row = static_cast<int>((sqrtf(static_cast<float>(8 * idx + 1)) - 1.f) * 0.5f);
+    const int col = idx - row * (row + 1) / 2;
+    const int i = row + 1, j = col;  // lower triangle: i > j
+    a[i][j] /= sqrtf(fmaxf(a[j][j], 1e-12f));
+  }
+  __syncthreads();
+  for (int i = tid; i < N; i += BLOCK_DIM) {
+    a[i][i] = sqrtf(fmaxf(a[i][i], 1e-12f));
+  }
+  __syncthreads();
 }
 
 // Solve L L^T x = b in-place on b, where L is the lower triangle of a
@@ -246,6 +261,7 @@ __global__ void ipm_solve_kernel(
 template <int NC, int NV, int BLOCK_DIM, int SM_VER, int NUM_ITERS>
 void ipm_solve(tvm::ffi::TensorView A, tvm::ffi::TensorView b, tvm::ffi::TensorView c, tvm::ffi::TensorView result) {
   using namespace host;
+  static_assert(NC <= 64, "the packed triangular index decode is FP32-exact only up to NC=64");
 
   SymbolicDevice device_;
   TensorMatcher({NC, NV}).with_dtype<float>().with_device<kDLGPU>(device_).verify(A);

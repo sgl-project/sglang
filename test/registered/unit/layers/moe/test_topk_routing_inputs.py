@@ -447,7 +447,7 @@ class TestTopKRoutingInputs(CustomTestCase):
         weights = torch.tensor([[0.8, 0.2]]).repeat(4, 1)
         solved = []
 
-        def solve(routed_ids):
+        def solve(routed_ids, num_token_non_padded=None):
             self.assertEqual(routed_ids.tolist(), [[0], [1], [2], [3]])
             solved.append(routed_ids.clone())
             return torch.ones(4, 1)
@@ -505,7 +505,7 @@ class TestTopKRoutingInputs(CustomTestCase):
                 captured = {}
 
                 def solver(layer_id):
-                    def solve(ids):
+                    def solve(ids, num_token_non_padded=None):
                         self.assertEqual(ids.tolist(), [[0, 1]] * 4)
                         solved.append(layer_id)
                         return torch.ones((4, 1))
@@ -565,7 +565,7 @@ class TestTopKRoutingInputs(CustomTestCase):
             def __init__(self):
                 self.participations = []
 
-            def solve(self, ids):
+            def solve(self, ids, num_token_non_padded=None):
                 self.participations.append(tuple(ids.shape))
 
         solver = Solver()

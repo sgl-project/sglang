@@ -44,6 +44,7 @@ _LPLB_SUPPORTED_MODEL_ARCHS: frozenset[str] = frozenset(
         "DeepseekV2ForCausalLM",
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
+        "DeepseekV4ForCausalLM",
         "MistralLarge3ForCausalLM",
         "MistralLarge3ForCausalLMEagle",
         "Glm4MoeLiteForCausalLM",
@@ -77,6 +78,20 @@ def set_global_lplb_solver(layer_id: int, solver: LPLBSolver):
 def clear_global_lplb_solvers():
 
     get_resources().lplb_solvers.clear()
+
+
+def _count_local_logical_experts(
+    topk_ids: torch.Tensor,
+    num_logical: int,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Backwards-compat alias of the shared torch oracle in
+    ``sglang.test.kernels.lplb`` (kept for the registered CPU tests)."""
+    from sglang.test.kernels.lplb import count_local_logical_experts_reference
+
+    return count_local_logical_experts_reference(
+        topk_ids, num_logical, num_token_non_padded
+    )
 
 
 class LPLBSolver:
@@ -216,8 +231,22 @@ class LPLBSolver:
         self._log2phy_prob = torch.empty(
             log2phy.shape, dtype=torch.float32, device=device
         )
+        # Persistent count buffer: [:num_logical] holds the per-logical counts
+        # for the EP all-reduce, the tail slot absorbs dropped ids on the
+        # device. Zeroed at the top of every solve().
+        self._counts = torch.zeros(
+            self.num_logical + 1, dtype=torch.int32, device=device
+        )
+        # Resolved once (the backend depends on the runtime device, so the
+        # import stays lazy); solve() reads this instead of re-importing
+        # every MoE-layer forward.
+        self._kernel_backend = None
 
-    def solve(self, topk_ids: torch.Tensor) -> torch.Tensor:
+    def solve(
+        self,
+        topk_ids: torch.Tensor,
+        num_token_non_padded: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Full LPLB pipeline: count -> all-reduce -> LP solve -> return log2phy_prob.
 
@@ -231,26 +260,30 @@ class LPLBSolver:
         Args:
             topk_ids: (num_tokens, topk) int32 tensor of logical expert IDs.
                       Can be empty (shape (0, topk)) for idle ranks.
+                      Padded rows may hold -1 (the router's padding sentinel)
+                      or stale ids; both are dropped from the counts.
+            num_token_non_padded: optional int32 scalar tensor (0-dim or
+                      single-element) bounding the real rows; rows past it
+                      are dropped even when they hold stale in-range ids.
 
         Returns:
             log2phy_prob: (num_logical, max_copies) float32 probability tensor.
         """
-        device = topk_ids.device
+        # Step 1: Count local tokens per logical expert in one fused launch
+        # (padded rows and -1 sentinels dropped on the device; see
+        # cuda_solver.count_local_logical_experts). The kernel is a no-op on
+        # the empty topk_ids of a DP-attention idle rank, which still reaches
+        # the all-reduce with zeroed counts.
+        if self._kernel_backend is None:
+            from sglang.srt.eplb.lplb_backend import get_lplb_backend
 
-        # Step 1: Count local tokens per logical expert.
-        # topk_ids comes from the router and is by construction in
-        # [0, num_logical), so we can scatter_add directly without filtering.
-        # Boolean masking + numel() (the previous defensive form) forced a
-        # GPU->host sync on every forward pass via aten::nonzero and a
-        # tensor-shape read; scatter_add on the flattened tensor is async
-        # and a no-op when topk_ids is empty (DP-attention idle rank case).
-        local_counts = torch.zeros(self.num_logical, dtype=torch.int32, device=device)
-        flat_ids = topk_ids.flatten()
-        local_counts.scatter_add_(
-            0,
-            flat_ids.long(),
-            torch.ones_like(flat_ids, dtype=torch.int32),
+            self._kernel_backend = get_lplb_backend()
+        backend = self._kernel_backend
+        self._counts.zero_()
+        backend.count_local_logical_experts(
+            self._counts, topk_ids, num_token_non_padded
         )
+        local_counts = self._counts[: self.num_logical]
 
         # Step 2: All-reduce to get global counts across all EP ranks.
         # All EP ranks must participate — empty-token ranks contribute zeros.
@@ -259,11 +292,11 @@ class LPLBSolver:
         # On Ascend NPU the dedicated ``allreduce_group`` is preferred: DeepEP
         # owns the moe_ep group's HCCL communication domain and an all-reduce
         # there would contend with it (and hang the DeepEP path).
-        # GroupCoordinator.all_reduce may be in-place (pynccl) or out-of-place
-        # (ca_comm / pymscclpp / ...) depending on tensor size; small tensors
-        # like ours (~num_logical * 4 B) typically take the out-of-place path,
-        # so we must capture the return value.
-        global_counts = local_counts.float()
+        # int32 counts bypass the float-only custom communicators (ca_comm,
+        # pymscclpp, torch symm-mem), landing on pynccl or torch.distributed
+        # -- both in-place and NCCL-native for int32. Capture the return
+        # value regardless: GroupCoordinator.all_reduce may run out-of-place.
+        global_counts = local_counts
         if self.allreduce_group is not None:
             # Dedicated raw process group; the collective is in-place.
             torch.distributed.all_reduce(global_counts, group=self.allreduce_group)

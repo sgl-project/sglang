@@ -17,6 +17,14 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="lplb.count_local_logical_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.lplb.cuda_solver:count_local_logical_experts",
+        capabilities=CUDA_ONLY,
+    )
+)
 for _fn in ("prep_lp_inputs", "extract_log2phy_prob", "dispatch_probability"):
     register_kernel(
         KernelSpec(

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BLOCK_DIM = 256
-# Per-element kernels (post-LP dispatch) saturate easily — also 256.
+# Per-element kernels (post-LP dispatch) saturate easily -- also 256.
 DISPATCH_BLOCK_DIM = 256
 DEFAULT_NUM_ITERS = 5
 
@@ -114,6 +114,50 @@ def solve_ipm(
 
 
 @cache_once
+def _count_module(num_logical: int, block_dim: int) -> Module:
+    args = make_cpp_args(num_logical, block_dim)
+    return load_jit(
+        "lplb_lp_count",
+        *args,
+        cuda_files=["lplb/lp_count.cuh"],
+        cuda_wrappers=[("lp_count", f"lp_count<{args}>")],
+    )
+
+
+def count_local_logical_experts(
+    counts: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> None:
+    """Count router tokens per logical expert into ``counts`` in one launch.
+
+    ``counts`` is a pre-allocated ``(num_logical + 1,)`` int32 buffer whose
+    tail slot absorbs dropped ids (the -1 padding sentinel and rows past
+    ``num_token_non_padded``); the caller slices off the tail after the
+    all-reduce. ``counts`` must already be zeroed -- a single
+    ``zero_()`` (or in-graph memset) covers the whole buffer including the
+    tail.
+
+    The padding bound is read on the device, so the kernel is CUDA-graph
+    capturable with the bound's value changing between replays.
+    """
+    if topk_ids.numel() == 0:
+        # Idle DP-attention rank: counts stay zeroed and the rank still
+        # reaches the all-reduce.
+        return
+    num_logical = counts.shape[0] - 1
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(torch.int32)
+    module = _count_module(num_logical, DISPATCH_BLOCK_DIM)
+    flat_ids = topk_ids.reshape(-1)
+    if not flat_ids.is_contiguous():
+        # A column slice (shared-expert slots dropped) is non-contiguous;
+        # reshape() would silently materialize a copy via a slow path.
+        flat_ids = flat_ids.contiguous()
+    module.lp_count(counts, flat_ids, num_token_non_padded, topk_ids.shape[-1])
+
+
+@cache_once
 def _prep_module(
     nc: int,
     nv: int,
@@ -145,7 +189,7 @@ def prep_lp_inputs(
 
     Writes into the caller-provided ``A_full`` (last column only), ``b``,
     and ``t1`` buffers. ``A_full``'s first ``NV-1`` columns must already
-    hold ``A_base.copy_()`` from solver init — this kernel does not touch
+    hold ``A_base.copy_()`` from solver init -- this kernel does not touch
     them.
     """
     nc, nv = A_full.shape

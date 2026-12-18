@@ -123,6 +123,9 @@ def prep_lp_inputs(
     A_base_row_sum: torch.Tensor,
 ) -> None:
     """Build the IPM inputs in place, matching ``cuda_solver.prep_lp_inputs``."""
+    if global_counts.dtype == torch.int32:
+        # The count path produces int32; the Triton op consumes float.
+        global_counts = global_counts.float()
     _ops().lp_prep(
         A_full,
         b,
@@ -185,3 +188,25 @@ def dispatch_probability(
     return _ops().dispatch_probability(
         topk_ids, log2phy_prob, log2phy_map, random_vals, impl=_IMPL
     )
+
+
+def count_local_logical_experts(
+    counts: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> None:
+    """Count router tokens per logical expert into ``counts`` (in place).
+
+    Torch-composed mirror of ``cuda_solver.count_local_logical_experts``:
+    ``counts`` is ``(num_logical + 1,)`` int32 with the tail slot absorbing
+    dropped ids; ``counts[:num_logical]`` feeds the EP all-reduce.
+    """
+    num_logical = counts.shape[0] - 1
+    ids = topk_ids.to(torch.int64)
+    if num_token_non_padded is not None:
+        rows = torch.arange(
+            ids.shape[0], dtype=num_token_non_padded.dtype, device=ids.device
+        )
+        ids = ids.masked_fill((rows >= num_token_non_padded).unsqueeze(1), -1)
+    ids = torch.where(ids >= 0, ids, num_logical).reshape(-1)
+    counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
