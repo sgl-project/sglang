@@ -276,10 +276,6 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         moe_ep_size=1,
         smallm=False,
     ):
-        scheme = object.__new__(QuarkW4A4MXFp4MoE)
-        scheme.dequantization_config = None
-        scheme.quantize_shared_expert_online = False
-        scheme.is_checkpoint_mxfp4_serialized = serialized
         layer = torch.nn.Module()
         layer.moe_runner_config = MoeRunnerConfig(**(runner or {}))
         layer.use_presharded_weights = False
@@ -288,6 +284,8 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
         kernel = SimpleNamespace(enable_amd_monokernel=monokernel)
         with (
             patch.dict(os.environ, env or {}),
+            # The constructor checks gfx95 for online quantization.
+            patch.object(quark_moe, "is_gfx95_supported", return_value=gfx95),
             patch.object(quark_moe, "_use_aiter_moe_layout", True),
             patch.object(quark_moe, "_is_gfx95", gfx95),
             patch.object(quark_moe, "_aiter_k3_opt", False),
@@ -303,6 +301,11 @@ class TestQuarkMxfp4MoEFlydslPadding(CustomTestCase):
             ),
             patch.object(smallm_moe_gfx950, "smallm_moe_enabled", return_value=smallm),
         ):
+            scheme = QuarkW4A4MXFp4MoE(
+                weight_config={"qscheme": "per_group"},
+                input_config={"qscheme": "per_group", "is_dynamic": True},
+                is_checkpoint_mxfp4_serialized=serialized,
+            )
             scheme.create_weights(
                 layer,
                 num_experts=2,
