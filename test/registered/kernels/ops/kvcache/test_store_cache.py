@@ -5,7 +5,12 @@ import pytest
 import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
-from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
+from sglang.kernels.ops.kvcache.kvcache import (
+    can_use_store_cache,
+    store_cache,
+    store_cache_rows,
+)
+from sglang.kernels.ops.kvcache.paged_rows import row_index
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=28, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -164,6 +169,67 @@ def test_store_cache_asymmetric(k_dim: int, v_dim: int, dtype: torch.dtype) -> N
     untouched[indices] = False
     assert torch.all(k_cache[untouched] == k_before[untouched])
     assert torch.all(v_cache[untouched] == v_before[untouched])
+
+
+_PAGES, _PAGE, _HEADS = 8, 16, 2
+
+
+def _arenas(placement: str, k_dim: int, v_dim: int) -> tuple[torch.Tensor, ...]:
+    tokens, k_row, v_row = _PAGES * _PAGE, _HEADS * k_dim, _HEADS * v_dim
+    if placement == "flat":
+        return (
+            torch.randn(tokens, _HEADS, k_dim, dtype=DTYPE, device=DEVICE),
+            torch.randn(tokens, _HEADS, v_dim, dtype=DTYPE, device=DEVICE),
+        )
+    if placement == "token_major":
+        return (torch.randn(tokens, k_row + v_row + 16, dtype=DTYPE, device=DEVICE),)
+    span = _PAGE * (k_row + v_row)
+    return (torch.randn(_PAGES, span + 16, dtype=DTYPE, device=DEVICE),)
+
+
+def _cache_views(placement: str, arenas, k_dim: int, v_dim: int):
+    """The K and V caches of one placement's arenas: flat buffers, the columns
+    of (page, token)-major entries, or the regions of (page, layer)-major pages."""
+    tokens, k_row, v_row = _PAGES * _PAGE, _HEADS * k_dim, _HEADS * v_dim
+    if placement == "flat":
+        return arenas
+    (arena,) = arenas
+    if placement == "token_major":
+        return (
+            arena[:, :k_row].view(tokens, _HEADS, k_dim),
+            arena[:, k_row : k_row + v_row].view(tokens, _HEADS, v_dim),
+        )
+    span = _PAGE * (k_row + v_row)
+    return (
+        arena[:, : _PAGE * k_row].view(_PAGES, _PAGE, _HEADS, k_dim),
+        arena[:, _PAGE * k_row : span].view(_PAGES, _PAGE, _HEADS, v_dim),
+    )
+
+
+@pytest.mark.parametrize("placement", ["flat", "token_major", "layer_major"])
+@pytest.mark.parametrize("k_dim,v_dim", [(64, 64), (64, 32)])
+def test_store_cache_rows_writes_only_the_token_rows(
+    placement: str, k_dim: int, v_dim: int
+) -> None:
+    """Rows reach their token through a flat, (page, token)-major or (page,
+    layer)-major view; the padding slot and every other byte keep their value."""
+    gen = torch.Generator(device=DEVICE).manual_seed(k_dim + v_dim)
+    # The padding slot 0 first, then 39 distinct real slots.
+    real = torch.randperm(_PAGES * _PAGE - 1, generator=gen, device=DEVICE)[:39] + 1
+    indices = torch.cat([real.new_zeros(1), real])
+    k = torch.randn(40, _HEADS, k_dim, generator=gen, device=DEVICE).to(DTYPE)
+    v = torch.randn(40, _HEADS, v_dim, generator=gen, device=DEVICE).to(DTYPE)
+    arenas = _arenas(placement, k_dim, v_dim)
+    expected = tuple(arena.clone() for arena in arenas)
+    k_want, v_want = _cache_views(placement, expected, k_dim, v_dim)
+    k_want[row_index(k_want, indices[1:])] = k[1:]
+    v_want[row_index(v_want, indices[1:])] = v[1:]
+
+    k_cache, v_cache = _cache_views(placement, arenas, k_dim, v_dim)
+    store_cache_rows(k, v, k_cache, v_cache, indices)
+
+    for arena, want in zip(arenas, expected):
+        assert torch.equal(arena, want)
 
 
 def test_can_use_store_cache() -> None:
