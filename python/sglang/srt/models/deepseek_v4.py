@@ -1610,7 +1610,8 @@ class MQALayer(MqaAttentionBase):
         self.mega_wq_b_permuted = False
         if self.use_mega_attention:
             self.wo_b.deepgemm_mxfp8_input = (
-                self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+                self.wo_b.weight.dtype != torch.bfloat16
+                and self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
             )
             if self.fuse_wqa_wkv:
                 self.wqkv_a.deepgemm_mxfp8_input = True
