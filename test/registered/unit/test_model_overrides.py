@@ -2852,6 +2852,27 @@ class TestJinaOCRDtypeGuard(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "bfloat16"):
             self._declare(text_dtype="float16", top_dtype="bfloat16", dtype="auto")
 
+    def test_the_sm80_hint_appears_only_when_the_fallback_changed_the_dtype(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._declare(dtype="float16")
+        self.assertNotIn("sm80", str(ctx.exception))
+
+    def test_bfloat16_on_a_gpu_below_sm80_is_rejected(self):
+        # The runner downgrades such a GPU to float16 after this check would pass.
+        import torch
+
+        with patch(
+            "sglang.srt.model_executor.model_runner_components.load_model_utils"
+            ".legacy_gpu_dtype",
+            return_value=torch.float16,
+        ):
+            for dtype in ("auto", "bfloat16"):
+                with (
+                    self.subTest(dtype=dtype),
+                    self.assertRaisesRegex(ValueError, "sm80"),
+                ):
+                    self._declare(dtype=dtype)
+
     def test_dp_attention_is_rejected(self):
         # The target and draft embeddings reduce across the whole TP group, but
         # DP-attention ranks serve different tokens.

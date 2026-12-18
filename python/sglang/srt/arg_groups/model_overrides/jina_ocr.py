@@ -20,12 +20,17 @@ def _jina_ocr_overrides(server_args: Any, hf_config: Any) -> dict:
             "Jina-OCR does not support DP attention: its target and draft "
             "embeddings reduce across the whole TP group."
         )
-    # The inherited DeepSeek-OCR encoder casts local crops to bfloat16. Resolve the
-    # dtype from the text config, as ModelConfig does.
-    dtype = _get_and_verify_dtype(get_hf_text_config(hf_config), cfg.dtype)
-    if dtype != torch.bfloat16:
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        legacy_gpu_dtype,
+    )
+
+    requested = _get_and_verify_dtype(get_hf_text_config(hf_config), cfg.dtype)
+    effective = legacy_gpu_dtype(cfg.device) or requested
+    if effective != torch.bfloat16:
+        hint = " GPUs below sm80 run float16." if effective != requested else ""
         raise ValueError(
             "Jina-OCR requires bfloat16 dtype; "
-            f"got {dtype} (from --dtype {cfg.dtype!r})."
+            f"got {effective} (from --dtype {cfg.dtype!r}, resolved to {requested})."
+            + hint
         )
     return {}

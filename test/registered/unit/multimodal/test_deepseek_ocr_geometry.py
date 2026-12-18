@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
 from PIL import Image
 from transformers import ProcessorMixin
 
@@ -67,6 +68,48 @@ class TestDeepseekOcrGeometry(CustomTestCase):
 
         for accepted in (None, [], ["a.png"]):
             require_single_image(image_data=accepted)
+
+    def test_jina_rejects_two_pages_bundled_in_one_processor_output(self):
+        # Engine.generate can hand over one already-processed dict that bundles
+        # every page's crops, so len(image_data) alone reports a single page.
+        def bundle(spatial_crop):
+            return {
+                "format": "processor_output",
+                "images_spatial_crop": torch.tensor(spatial_crop),
+            }
+
+        with self.assertRaisesRegex(ValueError, "one image per request"):
+            require_single_image(image_data=[bundle([[[2, 2], [2, 2]]])])
+
+        for accepted in (bundle([[[2, 2]]]), bundle([[2, 2]])):
+            require_single_image(image_data=[accepted])
+
+        # The global views are one per page, so they count pages on their own.
+        def with_views(num_views, *, shape=(3, 8, 8)):
+            return {
+                "format": "processor_output",
+                "pixel_values": torch.zeros(num_views, *shape),
+            }
+
+        with self.assertRaisesRegex(ValueError, "one image per request"):
+            require_single_image(image_data=[with_views(2)])
+        require_single_image(image_data=[with_views(1)])
+
+    def test_jina_rejects_an_unreadable_processor_output_as_a_value_error(self):
+        # A hand-built dict whose page fields are not tensors must fail as a bad
+        # request, not as a TypeError that surfaces as a server error.
+        for field, value in (
+            ("images_spatial_crop", "abc"),
+            ("images_spatial_crop", [[2, 2], [2]]),
+            ("pixel_values", object()),
+        ):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ValueError, "processor_output"),
+            ):
+                require_single_image(
+                    image_data=[{"format": "processor_output", field: value}]
+                )
 
 
 if __name__ == "__main__":
