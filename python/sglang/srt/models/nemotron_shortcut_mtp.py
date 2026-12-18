@@ -44,6 +44,7 @@ from sglang.srt.models.nemotron_shortcut import (
     nemotron_shortcut_expert_params_mapping,
     warn_unloaded_params,
 )
+from sglang.srt.platforms import current_platform
 
 # Checkpoint prefix of the one repeated MTP layer.
 _MTP_PREFIX = "model.language_model.mtp.layers.0."
@@ -157,7 +158,7 @@ class NemotronShortcutForCausalLMMTP(nn.Module):
     def set_embed_and_head(self, embed, head):
         del self.embed_tokens.weight
         self.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
 
     def set_lm_head_from_target(self, target_lm_head: nn.Module) -> None:
         self.lm_head = target_lm_head
