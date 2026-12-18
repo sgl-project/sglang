@@ -365,6 +365,8 @@ class DiffusionTestCase:
     reference_quality: str | None = None
     # ... and must change once the server's LoRA adapter is deactivated
     run_lora_effect_check: bool = False
+    # Reported as SKIPPED with this reason; its server is never started.
+    skip_reason: str | None = None
 
     def lead_case(self) -> DiffusionTestCase:
         """The lead request as a case named "<id>_lead" (its golden's name)."""
@@ -959,6 +961,18 @@ TI2V_sampling_params = DiffusionSamplingParams(
     direct_url_test=True,
 )
 
+# Wan I2V keeps the input image's aspect ratio inside the pixel budget: the square CI image
+# at the 640x384 budget of the T2V smoke comes back as 496x496.
+CONVROT_INT8_I2V_CI_sampling_params = DiffusionSamplingParams(
+    prompt=TI2V_sampling_params.prompt,
+    image_path=TI2V_sampling_params.image_path,
+    direct_url_test=True,
+    output_size="496x496",
+    num_frames=17,
+    # "exact" is the level the H100 baselines were measured at.
+    extras={"num_inference_steps": 12, "seed": 0, "quality": "exact"},
+)
+
 SANA_WM_TI2V_CI_sampling_params = DiffusionSamplingParams(
     prompt=TI2V_sampling_params.prompt,
     image_path=TI2V_sampling_params.image_path,
@@ -1238,6 +1252,8 @@ def _make_modelopt_ci_case(
     env_vars: dict[str, str] | None = None,
     run_consistency_check: bool = False,
     run_perf_check: bool = False,
+    min_input_first_frame_psnr: float | None = None,
+    skip_reason: str | None = None,
 ) -> DiffusionTestCase:
     return DiffusionTestCase(
         case_id,
@@ -1251,6 +1267,8 @@ def _make_modelopt_ci_case(
         run_perf_check=run_perf_check,
         run_consistency_check=run_consistency_check,
         run_component_accuracy_check=False,
+        min_input_first_frame_psnr=min_input_first_frame_psnr,
+        skip_reason=skip_reason,
     )
 
 
