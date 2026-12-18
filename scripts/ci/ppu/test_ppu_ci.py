@@ -449,10 +449,15 @@ class TestPPUShellScripts(unittest.TestCase):
             self.assertEqual(res.stdout, "15/15\n")
             self.assertEqual(res.stderr, "")
 
-            # 2) Valid private root: masks path, archives logs with 0700/0600, skips symlinks.
+            # 2) Valid private root (with pre-existing 0755 shared prefix): masks path,
+            # archives logs with strict 0700/0600 on run/board/job dirs, skips symlinks.
             valid_base = Path(tmp) / "valid"
             private_root = valid_base / "private-results"
-            private_root.mkdir(parents=True)
+            shared_logs = private_root / "sglang/logs"
+            shared_logs.mkdir(parents=True)
+            private_root.chmod(0o755)
+            (private_root / "sglang").chmod(0o755)
+            shared_logs.chmod(0o755)
             res = run_step(
                 valid_base, {"PPU_CI_PRIVATE_RESULTS_ROOT": str(private_root)}
             )
@@ -474,12 +479,14 @@ class TestPPUShellScripts(unittest.TestCase):
                 (archived / "_setup/setup-123-1.log").read_text(),
             )
             self.assertFalse((archived / "ppu-job-1/linked.log").exists())
+            self.assertEqual(archived.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual(archived.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((archived / "ppu-job-1").stat().st_mode & 0o777, 0o700)
             self.assertEqual(
                 (archived / "ppu-job-1/monitor.log").stat().st_mode & 0o777, 0o600
             )
 
-            # 3) Adversarial / invalid roots warn generically without failing or leaking.
+            # 3) Adversarial / invalid roots and permissive existing dirs warn generically.
             for case in (
                 "relative",
                 "dotdot",
@@ -490,12 +497,17 @@ class TestPPUShellScripts(unittest.TestCase):
                 "inside_workspace",
                 "symlink_subdir",
                 "bad_board_dotdot",
+                "world_writable_root",
+                "group_writable_shared_base",
+                "permissive_run_dir",
+                "permissive_job_dir",
             ):
                 with self.subTest(case=case):
                     cbase = Path(tmp) / f"bad-{case}"
                     target = cbase / "escape-target"
                     target.mkdir(parents=True)
                     extra_case_env = {}
+                    check_empty = target
                     if case == "relative":
                         bad_root = "relative/results"
                     elif case == "dotdot":
@@ -517,11 +529,61 @@ class TestPPUShellScripts(unittest.TestCase):
                     elif case == "bad_board_dotdot":
                         real_root = cbase / "real-root"
                         real_root.mkdir(parents=True)
+                        real_root.chmod(0o700)
                         bad_root = str(real_root)
                         extra_case_env["PPU_CI_BOARD"] = ".."
+                    elif case == "world_writable_root":
+                        real_root = cbase / "real-root"
+                        real_root.mkdir(parents=True)
+                        real_root.chmod(0o777)
+                        bad_root = str(real_root)
+                        check_empty = real_root
+                    elif case == "group_writable_shared_base":
+                        real_root = cbase / "real-root"
+                        shared = real_root / "sglang/logs/sglang"
+                        shared.mkdir(parents=True)
+                        real_root.chmod(0o755)
+                        (real_root / "sglang").chmod(0o755)
+                        (real_root / "sglang/logs").chmod(0o755)
+                        shared.chmod(0o775)
+                        bad_root = str(real_root)
+                        check_empty = shared
+                    elif case == "permissive_run_dir":
+                        real_root = cbase / "real-root"
+                        run_dir = real_root / "sglang/logs/sglang/123-1"
+                        run_dir.mkdir(parents=True)
+                        real_root.chmod(0o755)
+                        (real_root / "sglang").chmod(0o755)
+                        (real_root / "sglang/logs").chmod(0o755)
+                        (real_root / "sglang/logs/sglang").chmod(0o755)
+                        run_dir.chmod(0o755)
+                        bad_root = str(real_root)
+                        check_empty = run_dir
+                    elif case == "permissive_job_dir":
+                        real_root = cbase / "real-root"
+                        job_dst = (
+                            real_root / "sglang/logs/sglang/123-1/ZW-M890P/ppu-job-1"
+                        )
+                        job_dst.mkdir(parents=True)
+                        real_root.chmod(0o755)
+                        for p in (
+                            real_root / "sglang",
+                            real_root / "sglang/logs",
+                            real_root / "sglang/logs/sglang",
+                        ):
+                            p.chmod(0o755)
+                        for p in (
+                            real_root / "sglang/logs/sglang/123-1",
+                            real_root / "sglang/logs/sglang/123-1/ZW-M890P",
+                        ):
+                            p.chmod(0o700)
+                        job_dst.chmod(0o755)
+                        bad_root = str(real_root)
+                        check_empty = job_dst
                     else:
                         real_root = cbase / "real-root"
                         real_root.mkdir(parents=True)
+                        real_root.chmod(0o700)
                         (real_root / "sglang").symlink_to(
                             target, target_is_directory=True
                         )
@@ -545,7 +607,52 @@ class TestPPUShellScripts(unittest.TestCase):
                     )
                     self.assertNotIn(bad_root, unmasked + res.stderr)
                     self.assertNotIn("::error::injected", res.stdout + res.stderr)
-                    self.assertEqual(list(target.iterdir()), [])
+                    self.assertEqual(list(check_empty.iterdir()), [])
+
+            # 4) Mid-loop and last-file copy/chmod failures must abort the archival subshell
+            # and emit the generic warning (proving set -e is active inside the subshell).
+            for fail_tool, fail_match in (
+                ("cp", "monitor.log"),
+                ("chmod", "stage.log"),
+            ):
+                with self.subTest(fail_tool=fail_tool, fail_match=fail_match):
+                    fbase = Path(tmp) / f"fail-{fail_tool}"
+                    private_root = fbase / "private-results"
+                    private_root.mkdir(parents=True)
+                    private_root.chmod(0o700)
+                    shim_dir = fbase / "shims"
+                    shim_dir.mkdir(parents=True)
+                    real_bin = subprocess.check_output(
+                        ["which", fail_tool], text=True
+                    ).strip()
+                    shim = shim_dir / fail_tool
+                    shim.write_text(
+                        "#!/usr/bin/env bash\n"
+                        f'for arg in "$@"; do [[ "$arg" == *{fail_match}* ]] && exit 1; done\n'
+                        f'exec "{real_bin}" "$@"\n'
+                    )
+                    shim.chmod(0o755)
+                    res = run_step(
+                        fbase,
+                        {
+                            "PPU_CI_PRIVATE_RESULTS_ROOT": str(private_root),
+                            "PATH": f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                        },
+                    )
+                    unmasked = res.stdout.replace(f"::add-mask::{private_root}\n", "")
+                    self.assertIn(
+                        "::warning::Private cluster log archival skipped or failed",
+                        unmasked,
+                    )
+                    self.assertNotIn(str(private_root), unmasked + res.stderr)
+                    if fail_tool == "cp":
+                        # monitor.log sorts before stage.log; aborting on monitor.log skips stage.log.
+                        self.assertFalse(
+                            (
+                                private_root
+                                / "sglang/logs/sglang/123-1/ZW-M890P/ppu-job-1/stage.log"
+                            ).exists()
+                        )
 
     def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()

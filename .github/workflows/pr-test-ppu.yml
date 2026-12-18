@@ -366,10 +366,26 @@ jobs:
             if [[ "$PPU_CI_PRIVATE_RESULTS_ROOT" != *[[:cntrl:]]* ]]; then
               printf '::add-mask::%s\n' "$PPU_CI_PRIVATE_RESULTS_ROOT"
             fi
+            # Run archival outside `||` so `set -e` stays active inside the subshell.
+            archive_rc=0
+            set +e
             (
               set -euo pipefail
               umask 077
               shopt -s nullglob
+              dir_mode() {
+                stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+              }
+              check_dir() {
+                local path=$1 strict=$2 mode
+                [[ -d "$path" && ! -L "$path" ]] || exit 1
+                mode=$(dir_mode "$path")
+                if [[ "$strict" == 1 ]]; then
+                  [[ -O "$path" && "$mode" == "700" ]] || exit 1
+                else
+                  [[ "$mode" == "700" || "$mode" == "755" ]] || exit 1
+                fi
+              }
               root="$PPU_CI_PRIVATE_RESULTS_ROOT"
               case "$root" in
                 /*) ;;
@@ -381,9 +397,11 @@ jobs:
               while [[ "$root" == */ && "$root" != "/" ]]; do
                 root="${root%/}"
               done
-              [[ "$root" != "/" && -d "$root" && ! -L "$root" && -d "$LOG_DIR" && ! -L "$LOG_DIR" ]] || exit 1
+              [[ "$root" != "/" && -d "$LOG_DIR" && ! -L "$LOG_DIR" ]] || exit 1
+              check_dir "$root" 0
               root_real=$(cd "$root" && pwd -P)
               [[ "$root_real" != "/" ]] || exit 1
+              check_dir "$root_real" 0
               [[ -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" && -n "${GITHUB_WORKSPACE:-}" && -d "$GITHUB_WORKSPACE" ]] || exit 1
               for ephemeral in "$RUNNER_TEMP" "$GITHUB_WORKSPACE"; do
                 eph_real=$(cd "$ephemeral" && pwd -P)
@@ -397,11 +415,17 @@ jobs:
               [[ "${GITHUB_RUN_ID:-}" =~ ^[0-9]+$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[0-9]+$ ]] || exit 1
               [[ "${PPU_CI_BOARD:-}" =~ ^[A-Za-z0-9._-]+$ && "$PPU_CI_BOARD" != "." && "$PPU_CI_BOARD" != ".." ]] || exit 1
               cur="$root_real"
-              for seg in sglang logs sglang "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "$PPU_CI_BOARD"; do
+              for seg in sglang logs sglang; do
                 cur="$cur/$seg"
                 [[ ! -L "$cur" ]] || exit 1
                 mkdir -m 0700 -- "$cur" 2>/dev/null || true
-                [[ -d "$cur" && ! -L "$cur" ]] || exit 1
+                check_dir "$cur" 0
+              done
+              for seg in "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" "$PPU_CI_BOARD"; do
+                cur="$cur/$seg"
+                [[ ! -L "$cur" ]] || exit 1
+                mkdir -m 0700 -- "$cur" 2>/dev/null || true
+                check_dir "$cur" 1
               done
               for meta in source-sha.txt summary-counts.txt; do
                 [[ -f "$out/$meta" && ! -L "$out/$meta" ]] || continue
@@ -417,7 +441,7 @@ jobs:
                 dst_sub="$cur/$sub_name"
                 [[ ! -L "$dst_sub" ]] || exit 1
                 mkdir -m 0700 -- "$dst_sub" 2>/dev/null || true
-                [[ -d "$dst_sub" && ! -L "$dst_sub" ]] || exit 1
+                check_dir "$dst_sub" 1
                 for f in "$sub"/*.log; do
                   [[ -f "$f" && ! -L "$f" ]] || continue
                   base=$(basename -- "$f")
@@ -427,7 +451,12 @@ jobs:
                   chmod 0600 "$dst"
                 done
               done
-            ) >/dev/null 2>&1 || echo '::warning::Private cluster log archival skipped or failed'
+            ) >/dev/null 2>&1
+            archive_rc=$?
+            set -e
+            if (( archive_rc != 0 )); then
+              echo '::warning::Private cluster log archival skipped or failed'
+            fi
           fi
 
       - name: Upload runtime diagnostics
