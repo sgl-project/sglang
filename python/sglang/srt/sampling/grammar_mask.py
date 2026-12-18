@@ -63,7 +63,20 @@ def build_grammar_mask(
         for row, grammar in enumerate(grammars)
         if grammar and not grammar.finished and not grammar.is_terminated()
     ]
-    first_grammar.fill_vocab_mask_batched(entries, vocab_mask)
+    dispatcher = next(
+        (
+            entry.grammar
+            for entry in entries
+            if getattr(
+                type(entry.grammar),
+                "fill_vocab_mask_batched",
+                BaseGrammarObject.fill_vocab_mask_batched,
+            )
+            is not BaseGrammarObject.fill_vocab_mask_batched
+        ),
+        first_grammar,
+    )
+    dispatcher.fill_vocab_mask_batched(entries, vocab_mask)
 
     vocab_mask = first_grammar.move_vocab_mask(vocab_mask, device)
     return GrammarMask(first_grammar, vocab_mask)
