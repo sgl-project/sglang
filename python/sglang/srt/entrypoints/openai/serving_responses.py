@@ -804,6 +804,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         bootstrap_port=request.bootstrap_port,
                         bootstrap_room=request.bootstrap_room,
                         routed_dp_rank=effective_routed_dp_rank,
+                        routing_key=self.extract_routing_key(raw_request),
                         disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
                         # background+stream streams on this connection, so don't detach.
                         background=request.background and not request.stream,
@@ -3905,6 +3906,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 session_id=adapted_request.session_id,
                 extra_key=adapted_request.extra_key,
                 cache_salt=adapted_request.cache_salt,
+                routing_key=adapted_request.routing_key,
+                routed_dp_rank=adapted_request.routed_dp_rank,
                 return_logprob=adapted_request.return_logprob,
                 logprob_start_len=adapted_request.logprob_start_len,
                 top_logprobs_num=adapted_request.top_logprobs_num,

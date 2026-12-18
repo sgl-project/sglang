@@ -1812,6 +1812,30 @@ def test_harmony_browser_result_continues_a_non_streaming_response():
     assert browser.calls == ["browser.search"]
 
 
+def test_responses_preserves_routing_across_tool_calls():
+    serving = _browsing_serving(
+        _FakeBrowserTool(),
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _harmony_turn_ids(
+            Message.from_role_and_content(Role.ASSISTANT, "Done.").with_channel("final")
+        ),
+    )
+    manager = serving.tokenizer_manager
+    manager.generate_request = Mock(wraps=manager.generate_request)
+    raw_request = SimpleNamespace(
+        headers={"x-sgl-routing-key": "session-a", "x-data-parallel-rank": "0"},
+        state=SimpleNamespace(),
+    )
+    request = _browse_request(routed_dp_rank=1)
+    asyncio.run(serving.create_responses(request, raw_request))
+
+    turns = [call.args[0] for call in manager.generate_request.call_args_list]
+    assert len(turns) == 2
+    for turn in turns:
+        assert turn.routing_key == "session-a"
+        assert turn.routed_dp_rank == 0
+
+
 def test_an_undispatched_tool_call_is_not_reported_as_completed():
     """A call the server refuses - the request never declared the tool, or it
     spent its max_tool_calls budget - must not come back as a completed call
