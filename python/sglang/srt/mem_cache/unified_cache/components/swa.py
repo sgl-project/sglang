@@ -71,6 +71,9 @@ class SWAComponent(TreeComponent):
     """
 
     family = TREE_WINDOW
+    # A registered window component can keep Full IDs stable across recovery
+    # when other state is indexed by those IDs.
+    preserve_full_ids_on_recovery = False
     # The window-boundary uuids mark the node's older edge, which a split moves
     # to the parent; both tiers migrate with it.
     split_boundary_keys = ("uuid", "host_uuid")
@@ -431,9 +434,7 @@ class SWAComponent(TreeComponent):
             )
             self._publish_window(node=node, cache_actions=cache_actions)
             return
-        # A locked SWA tombstone also has Full locked, so only an unlocked
-        # Full value can be replaced by the incoming ids.
-        if full_cd.lock_ref > 0:
+        if full_cd.lock_ref > 0 or self.preserve_full_ids_on_recovery:
             cache_actions.append(
                 RecoverSWAWithLockedFull(
                     node.id, old_full, incoming_full, component_type=self.component_type
@@ -1522,7 +1523,7 @@ class SWAComponent(TreeComponent):
             self._set_swa(action.kept_full, action.incoming_full)
             return
         if isinstance(action, RecoverSWAWithLockedFull):
-            # Keep the locked full; hand the node the INCOMING ids' swa pages,
+            # Keep the existing Full IDs; hand the node the incoming SWA pages,
             # freeing only the incoming full, then store the swa on the node.
             swa_value = self._set_swa(action.kept_full, action.incoming_full)
             storage.release_rehomed_owner_rows(action.incoming_full)

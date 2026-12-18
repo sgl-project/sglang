@@ -28,9 +28,11 @@ a prefix `match_prefix` cannot honor and trips
 """
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams, InsertResult
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.kv.storage import _page_pairs
@@ -201,6 +203,50 @@ class TestOwnershipTransfer(_RecoverTestBase):
 
 
 class TestRecoverActionHandler(_RecoverTestBase):
+    def test_unlocked_recovery_can_keep_full_ids(self):
+        """An unlocked node can accept window rows without adopting their Full IDs."""
+
+        class StableWindow(SWAComponent):
+            preserve_full_ids_on_recovery = True
+
+        allocator = _StaticAllocRecorder()
+        component = StableWindow.__new__(StableWindow)
+        component.cache = _Cache(allocator)
+        component.tree_core = _StubTreeCore()
+        component._independent = False
+        kept = torch.tensor([3, 1])
+        incoming = torch.tensor([5, 6])
+        allocator.full_to_swa_index_mapping[kept] = 0
+        allocator.full_to_swa_index_mapping[incoming] = torch.tensor([9, 8])
+        full = SimpleNamespace(value=kept.clone(), lock_ref=0)
+        node = SimpleNamespace(
+            id=7,
+            key=[1, 2],
+            parent=None,
+            component_data={
+                ComponentType.FULL: full,
+                _SWA: SimpleNamespace(value=None),
+            },
+        )
+        result = InsertResult(prefix_len=0, adopted_ranges={})
+        actions = []
+        consumed_from = component.update_component_on_insert_overlap(
+            node, 2, 0, incoming, InsertParams(), result, actions
+        )
+
+        self.assertEqual(consumed_from, 0)
+        self.assertEqual(full.value.tolist(), kept.tolist())
+        self.assertEqual(result.adopted_ranges, {_SWA: [(0, 2)]})
+        (action,) = actions
+        component.apply_component_action(action)
+        mapping = allocator.full_to_swa_index_mapping
+        self.assertEqual(mapping[kept].tolist(), [9, 8])
+        self.assertEqual(mapping[incoming].tolist(), [0, 0])
+        self.assertEqual([ids.tolist() for ids in allocator.freed_full], [[5, 6]])
+        self.assertEqual(allocator.freed_via_inner, [])
+        ((node_id, slot, value),) = component.tree_core.set_calls
+        self.assertEqual((node_id, slot, value.tolist()), (7, _SWA, [9, 8]))
+
     def test_recovery_sets_a_live_device_value_and_frees_only_the_full_side(self):
         """Bug regression: recovery must give the node a LIVE swa value and
         return only the incoming ids' FULL side, allocating and freeing no swa

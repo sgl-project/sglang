@@ -93,8 +93,10 @@ class RebuildFullToSWAMapping(ComponentAction, frozen=True):
 
 
 class RecoverSWAWithLockedFull(ComponentAction, frozen=True):
-    """Recover an SWA tombstone whose full is locked: keep the locked full, remap it
-    onto the incoming full's SWA translation, and free only the incoming full."""
+    """Recover an SWA tombstone without replacing the node's Full IDs.
+
+    Transfer the incoming SWA mapping and free only the incoming Full rows.
+    """
 
     node_id: NodeId
     kept_full: torch.Tensor
