@@ -75,6 +75,8 @@ def _server_args(ext, port: int):
         default_priority_value=None,
         enable_request_header_overrides=False,
         enable_request_decompression=False,
+        mm_family_admission_high_water=0.0,
+        mm_queue_capacity=0,
         health_generate_headers={},
         incremental_streaming_output=False,
         disaggregation_mode=ext.DisaggregationMode.Null,
