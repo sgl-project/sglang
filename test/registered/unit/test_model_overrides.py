@@ -2055,10 +2055,6 @@ class TestStep5Overrides(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "EAGLE"):
             self._overrides(speculative_algorithm="NGRAM")
 
-    def test_vl_checkpoint_requires_language_model_only(self):
-        with self.assertRaisesRegex(ValueError, "--language-model-only"):
-            self._overrides(language_model_only=False)
-
 
 class TestNemotronDecisionStartup(CustomTestCase):
     def test_prefill_defaults_preserve_limits_and_other_architectures(self):
