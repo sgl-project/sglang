@@ -100,6 +100,26 @@ _K19_FUSED = os.environ.get("SGLANG_QSA_K19_FUSED", "1").strip() == "1"
 _K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
 _K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
 _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
+# SGLANG_QSA_K19_APPEND (bit mask, 0 = production): 1 = the append epilogue stages each 128-key tile once per warp
+# (one ballot for all the thread's rows) in a shared-memory ring and compacts it into the same per-row segments in
+# batches (same candidates in the same order); 4 = the fused select issues each warp's eight candidate loads together
+# (same reads, same order). Both leave every output bit unchanged. 16 / 32 / 64 are timing probes with a wrong
+# output (see FloorPrefillTopK.__init__).
+_K19_APPEND = int(os.environ.get("SGLANG_QSA_K19_APPEND", "0"))
+_K19_RING = 128
+# SGLANG_QSA_K19_FBSKIP=1 (fused select only): the fused kernel counts the rows it sends to N2 on the device; the
+# compaction pack and N2 read that count and do nothing when it is 0 (no host sync; output unchanged).
+_K19_FBSKIP = os.environ.get("SGLANG_QSA_K19_FBSKIP", "0").strip() == "1"
+# SGLANG_QSA_K19_WIDE_MIN_ROWS=N (0 = off): calls with at least N query rows use cfg 32,4,4 (half the K traffic per
+# row; faster on 32K-row calls, slower on 16K-row ones). Same output at either cfg.
+_K19_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_QSA_K19_WIDE_MIN_ROWS", "0"))
+_K19_WIDE_CFG = (32, 4, 4)
+
+
+def _k19_now():
+    return _K19_APPEND, _K19_CFG, _K19_FBSKIP, _K19_WIDE_MIN_ROWS
+
+
 _K19_FALLBACK_CTAS = 32
 # SGLANG_QSA_K38_FB=1 launches the N2 skip-empty fallback with one CTA per SM (at most one per eight-row
 # window) instead of 32; SGLANG_QSA_K38_FB_CTAS=<n> overrides the count. The selection is unchanged.
@@ -312,11 +332,15 @@ class StreamPrefillTopK:
         skip_empty: bool = False,
         fallback_ctas: int = _K19_FALLBACK_CTAS,
         compact: bool = False,
+        count_slot: bool = False,
     ):
         self.debug_scores = debug_scores
         self.fallback_ctas = fallback_ctas
         # Compacted fallback rows; row_map[i] is compacted row i's original row (q read, selected written)
         self.compact = compact and skip_empty
+        # complete_blocks[rows] holds the flagged-row count (written by the previous kernel): 0 skips every window,
+        # and compacted rows bound the windows to the flagged ones
+        self.count_slot = count_slot and skip_empty
         # Fallback: only rows with complete > 0 are selected and written; a small
         # persistent grid walks the eight-row windows and skips windows without such rows.
         self.skip_empty = skip_empty
@@ -2191,7 +2215,15 @@ class StreamPrefillTopK:
             # per lane (four windows per warp) into window_flags, then only flagged windows run.
             grid_x, _, _ = cute.arch.grid_dim()
             lane = cute.arch.lane_idx()
-            num_windows = cute.ceil_div(query.shape[0], self.query_group)
+            num_windows = cutlass.Int32(cute.ceil_div(query.shape[0], self.query_group))
+            if cutlass.const_expr(self.count_slot):
+                flagged_rows = cute.make_tensor(complete_blocks.iterator + query.shape[0], cute.make_layout((1,)))[0]
+                if cutlass.const_expr(self.compact):
+                    flagged_rows = cutlass.min(flagged_rows, query.shape[0])
+                    num_windows = (flagged_rows + self.query_group - 1) // self.query_group
+                else:
+                    if flagged_rows == 0:
+                        num_windows = cutlass.Int32(0)
             n_mine = cutlass.Int32(0)
             if block_idx < num_windows:
                 n_mine = (num_windows - block_idx + grid_x - 1) // grid_x
@@ -3074,15 +3106,16 @@ def _operands(query: torch.Tensor, keys: torch.Tensor):
 
 def _get_compiled(query, keys, request_starts, complete, selected, debug_out,
                   pipeline_config, enable_pdl: bool, debug: bool, skip_empty: bool = False,
-                  fallback_ctas: int = _K19_FALLBACK_CTAS, compact: bool = False):
+                  fallback_ctas: int = _K19_FALLBACK_CTAS, compact: bool = False, count_slot: bool = False):
     fp8 = query.dtype is torch.uint8
-    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty, fallback_ctas, compact)
+    key = (query.device.index, pipeline_config, enable_pdl, debug, fp8, skip_empty, fallback_ctas, compact) + (
+        ("count_slot",) if count_slot else ())
     compiled = _COMPILED.get(key)
     if compiled is None:
         k_stages, stream_tile = pipeline_config
         op = StreamPrefillTopK(
             enable_pdl, "ragged", _QUERY_GROUP, k_stages, stream_tile, debug_scores=debug,
-            fp8=fp8, skip_empty=skip_empty, fallback_ctas=fallback_ctas, compact=compact,
+            fp8=fp8, skip_empty=skip_empty, fallback_ctas=fallback_ctas, compact=compact, count_slot=count_slot,
         )
         compiled = cute.compile(
             op,
@@ -3139,6 +3172,7 @@ def select_blocks(
     skip_empty: bool = False,
     fallback_ctas: int = _K19_FALLBACK_CTAS,
     row_map: torch.Tensor | None = None,
+    count_slot: bool = False,
 ) -> torch.Tensor:
     """Top-512 block ids per row, [rows, 512] int32 (-1 padded; any order).
 
@@ -3148,7 +3182,8 @@ def select_blocks(
     [rows] int32, the row's visible blocks (<= capacity). Ties at the boundary
     keep the smallest block ids. ``debug_out`` [rows, capacity] fp32 also
     receives every score of rows with more than 512 blocks (tests). With
-    ``skip_empty`` only rows with complete > 0 are selected and written (into ``out``).
+    ``skip_empty`` only rows with complete > 0 are selected and written (into ``out``); with ``count_slot``
+    also complete[rows] (one int32 past the rows) holds the number of such rows, and 0 skips every window.
     SGLANG_QSA_K19_FLOOR_SELECT=1 routes e4m3 calls to the floor selection."""
     rows = query.shape[0]
     if (
@@ -3183,6 +3218,7 @@ def select_blocks(
         skip_empty,
         fallback_ctas,
         row_map is not None,
+        count_slot,
     )
     compiled(
         query,
@@ -3313,6 +3349,41 @@ def _k19_mul_bits(bits: cutlass.Int32, factor_hex: str, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _k19_ld_u64(pointer: cute.Pointer, *, loc=None, ip=None):
+    # Side effects keep a batch of these ahead of the branches and stores that use them (no sinking, no
+    # store-load alias stall), so a warp has all its candidate loads in flight at once.
+    result = _llvm.inline_asm(
+        cutlass.Int64.mlir_type,
+        [pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+        "ld.global.b64 $0, [$1];",
+        "=l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int64(result)
+
+
+@dsl_user_op
+def _k19_ld_hi(pointer: cute.Pointer, *, loc=None, ip=None):
+    """High word (the score bits) of a candidate, see _k19_ld_u64."""
+    result = _llvm.inline_asm(
+        cutlass.Int32.mlir_type,
+        [pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
+        "ld.global.b32 $0, [$1+4];",
+        "=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=_llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(result)
+
+
+@dsl_user_op
 def _k19_rank_target(nvalid: cutlass.Int32, blocks: cutlass.Int32, z_hex: str, *, loc=None, ip=None):
     """ceil(mu + z * sqrt(mu)) + 1 with mu = 512 * nvalid / blocks (fp32, approximate sqrt / div)."""
     result = _llvm.inline_asm(
@@ -3397,8 +3468,21 @@ def _k19_find_top(hist: cute.Tensor, base, bins_per_lane: cutlass.Constexpr, nbi
 class FloorPrefillTopK:
     def __init__(self, query_group: int, epi_wgs: int, k_stages: int, mode: int, cap: int = _K19_CAND,
                  sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = False,
-                 fuse_select: bool = False):
+                 fuse_select: bool = False, append: int = 0):
         assert query_group in (8, 16, 32)
+        # append & 1 (mode 5 only): ring staging of any-row-kept keys, see _stage_rows / _flush_ring
+        self.append = append & 1 if mode == 5 and not pair else 0
+        # append & 4: batched candidate loads in the fused select
+        self.sel_batch = bool(append & 4)
+        # timing-only probes (wrong output; ncu phase costs): 16 = main loop without the append work,
+        # 32 = no fused select (fallback rows cleared)
+        self.null_epi = bool(append & 16)
+        self.skip_sel = bool(append & 32)
+        # 64 = no UMMA on the stream subtiles (the accumulator stages still cycle)
+        self.skip_mma = bool(append & 64)
+        # 256 (fused select only): each row sent to N2 adds 1 to fallback[rows] (zeroed by the caller), which the
+        # pack and N2 read to skip their work when no row falls back (SGLANG_QSA_K19_FBSKIP)
+        self.fb_count = bool(append & 256) and fuse_select and mode == 5
         # pair: the epilogue takes two subtiles per step (four accumulator stages) for more ILP
         self.pair = pair
         self.acc_stages = 4 if pair else _K19_ACC_STAGES
@@ -3429,6 +3513,11 @@ class FloorPrefillTopK:
         self.tmem_cols = self.mma_n * self.acc_stages
         assert self.tmem_cols <= 512
         self.hist_words = 256 + 8  # padded 256-bin floor histogram per warp
+        self.ring = _K19_RING
+        self.ring_pairs = self.rows_per_wg // 2
+        if self.append:
+            # the ring lives in the sample buffer, dead between the floor and the select
+            assert self.epi_warps * self.ring * (self.ring_pairs * 8 + 4) <= query_group * _K19_SAMPLES * 2
 
     @cute.jit
     def __call__(
@@ -3622,6 +3711,69 @@ class FloorPrefillTopK:
                     row_counts[r] += cutlass.Int32(cute.arch.popc(mask))
 
     @cute.jit
+    def _stage_rows(self, register_scores, umins, frontiers, block, lower, ring_u, ring_w, slot0, n,
+                    check_frontier: cutlass.Constexpr):
+        """append 1: a key kept by any of the thread's rows is written once (its packed relu-sums and block) to
+        the warp's ring at its ballot rank; returns the warp's new ring fill."""
+        packs = cute.make_rmem_tensor((self.ring_pairs,), cutlass.Uint64)
+        keep = cutlass.Boolean(False)
+        for pair in cutlass.range_constexpr(self.ring_pairs):
+            base = cutlass.const_expr(pair * 2 * _HEADS)
+            packed = _k19_relu_sums(
+                register_scores[base], register_scores[base + 1],
+                register_scores[base + 2], register_scores[base + 3],
+                register_scores[base + 4], register_scores[base + 5],
+                register_scores[base + 6], register_scores[base + 7],
+            )
+            packs[pair] = packed
+            for member in cutlass.range_constexpr(2):
+                r = cutlass.const_expr(pair * 2 + member)
+                if cutlass.const_expr(member == 0):
+                    ubits = cutlass.Int32(cutlass.Uint32(packed))
+                else:
+                    ubits = cutlass.Int32(cutlass.Uint32(packed >> cutlass.Uint64(32)))
+                k = ubits >= umins[r]
+                if cutlass.const_expr(check_frontier):
+                    k = k and block < frontiers[r]
+                keep = keep or k
+        mask = cutlass.Uint32(cute.arch.vote_ballot_sync(keep))
+        slot = slot0 + n + cutlass.Int32(cute.arch.popc(mask & lower))
+        if keep:
+            for pair in cutlass.range_constexpr(self.ring_pairs):
+                ring_u[pair * (self.epi_warps * self.ring) + slot] = packs[pair]
+            ring_w[slot] = block
+        return n + cutlass.Int32(cute.arch.popc(mask))
+
+    @cute.jit
+    def _flush_ring(self, ring_u, ring_w, slot0, n, umins, frontiers, row_counts, segments, lower, lane):
+        """append 1: the ring's keys (tile, then lane order) go to each row's segment exactly as append 0 writes
+        them: per row a ballot over 32 ring entries, rank = position, overflow keeps rewriting the last slot."""
+        cute.arch.sync_warp()
+        for i0 in cutlass.range(0, n, 32):
+            i = i0 + lane
+            valid = i < n
+            slot = slot0 + cutlass.min(i, n - 1)
+            blk = ring_w[slot]
+            for pair in cutlass.range_constexpr(self.ring_pairs):
+                packed = ring_u[pair * (self.epi_warps * self.ring) + slot]
+                for member in cutlass.range_constexpr(2):
+                    r = cutlass.const_expr(pair * 2 + member)
+                    if cutlass.const_expr(member == 0):
+                        ubits = cutlass.Int32(cutlass.Uint32(packed))
+                    else:
+                        ubits = cutlass.Int32(cutlass.Uint32(packed >> cutlass.Uint64(32)))
+                    keep = valid and ubits >= umins[r] and blk < frontiers[r]
+                    mask = cutlass.Uint32(cute.arch.vote_ballot_sync(keep))
+                    position = cutlass.min(
+                        row_counts[r] + cutlass.Int32(cute.arch.popc(mask & lower)), cutlass.Int32(self.seg - 1)
+                    )
+                    row_segment = segments[r]
+                    if keep:
+                        row_segment[position] = (cutlass.Int64(ubits) << cutlass.Int64(32)) | cutlass.Int64(blk)
+                    row_counts[r] += cutlass.Int32(cute.arch.popc(mask))
+        cute.arch.sync_warp()
+
+    @cute.jit
     def _sample_rows(self, register_scores, frontiers, block, index, samples, row0):
         for pair in cutlass.range_constexpr(self.rows_per_wg // 2):
             base = cutlass.const_expr(pair * 2 * _HEADS)
@@ -3694,7 +3846,7 @@ class FloorPrefillTopK:
         return _k19_umin(floor16 << 16)
 
     @cute.jit
-    def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane):
+    def _select_row(self, cand, counts, row, blocks, umin, selected, fallback, hist, hbase, ties, tbase, lane, rows):
         """CandidateSelect's exact top-512 for one row (one warp), on this CTA's just-written (L2-resident)
         candidates; 512 score bins of 2^-9 relative width over one octave above F (top bin open)."""
         lower = cute.arch.lanemask_lt()
@@ -3729,14 +3881,22 @@ class FloorPrefillTopK:
             for j in cutlass.range_constexpr(nbins // 32):
                 hist[hbase + _k19_pad(lane * (nbins // 32) + j)] = cutlass.Int32(0)
             cute.arch.sync_warp()
+            batch_hi = cute.make_rmem_tensor((8,), cutlass.Int32)
+            batch_v = cute.make_rmem_tensor((8,), cutlass.Int64)
             for s in cutlass.range_constexpr(_K19_SEGS):
                 c = seg_counts[s]
                 view = segs[s]
                 for i0 in cutlass.range(0, c, step):
+                    if cutlass.const_expr(self.sel_batch):
+                        for u in cutlass.range_constexpr(8):
+                            batch_hi[u] = _k19_ld_hi(view.iterator + cutlass.min(i0 + u * 32 + lane, c - 1))
                     for u in cutlass.range_constexpr(8):
                         i = i0 + u * 32 + lane
-                        v = view[cutlass.min(i, c - 1)]
-                        score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
+                        if cutlass.const_expr(self.sel_batch):
+                            score_bits = _k19_mul_bits(batch_hi[u], _K19_SCALE_HEX)
+                        else:
+                            v = view[cutlass.min(i, c - 1)]
+                            score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
                         if i < c:
                             b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(nbins - 1))
                             cute.arch.atomic_add(
@@ -3753,9 +3913,15 @@ class FloorPrefillTopK:
                     c = seg_counts[s]
                     view = segs[s]
                     for i0 in cutlass.range(0, c, step):
+                        if cutlass.const_expr(self.sel_batch):
+                            for u in cutlass.range_constexpr(8):
+                                batch_v[u] = _k19_ld_u64(view.iterator + cutlass.min(i0 + u * 32 + lane, c - 1))
                         for u in cutlass.range_constexpr(8):
                             i = i0 + u * 32 + lane
-                            v = view[cutlass.min(i, c - 1)]
+                            if cutlass.const_expr(self.sel_batch):
+                                v = batch_v[u]
+                            else:
+                                v = view[cutlass.min(i, c - 1)]
                             score_bits = _k19_mul_bits(cutlass.Int32(v >> cutlass.Int64(32)), _K19_SCALE_HEX)
                             blk = cutlass.Int32(v & cutlass.Int64(0xFFFFFFFF))
                             b = cutlass.min((score_bits - base) >> 14, cutlass.Int32(nbins - 1))
@@ -3795,6 +3961,9 @@ class FloorPrefillTopK:
                 redo = blocks
         if lane == 0:
             fallback[row] = redo
+            if cutlass.const_expr(self.fb_count):
+                if redo > 0:
+                    cute.arch.atomic_add(fallback.iterator + rows, cutlass.Int32(1), sem="relaxed", scope="gpu")
 
     @cute.jit
     def _run_group(
@@ -3951,13 +4120,23 @@ class FloorPrefillTopK:
                 acc_handle = acc_producer.acquire_and_advance()
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                 for mma_k in cutlass.range_constexpr(cute.size(k_fragment, mode=[2])):
-                    cute.gemm(
-                        tiled_mma,
-                        tAcc[None, None, None, acc_handle.index],
-                        k_fragment[None, None, mma_k, k_handle.index],
-                        q_desc[None, None, mma_k, 0],
-                        tAcc[None, None, None, acc_handle.index],
-                    )
+                    if cutlass.const_expr(self.skip_mma):
+                        if tile_idx < sample_subtiles:
+                            cute.gemm(
+                                tiled_mma,
+                                tAcc[None, None, None, acc_handle.index],
+                                k_fragment[None, None, mma_k, k_handle.index],
+                                q_desc[None, None, mma_k, 0],
+                                tAcc[None, None, None, acc_handle.index],
+                            )
+                    else:
+                        cute.gemm(
+                            tiled_mma,
+                            tAcc[None, None, None, acc_handle.index],
+                            k_fragment[None, None, mma_k, k_handle.index],
+                            q_desc[None, None, mma_k, 0],
+                            tAcc[None, None, None, acc_handle.index],
+                        )
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
                 acc_handle.commit()
                 k_handle.release()
@@ -4067,20 +4246,52 @@ class FloorPrefillTopK:
                         self._append_rows(second_scores, umins, frontiers, row_counts, index + _MMA_M, lower,
                                           segments, True)
                     subtile += 2
-            while subtile < full_subtiles:
-                acc_handle = acc_consumer.wait_and_advance()
-                cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
-                cute.arch.fence_view_async_tmem_load()
-                acc_handle.release()
-                index = subtile * _MMA_M + key_row
-                if cutlass.const_expr(self.mode != 4):
+            if cutlass.const_expr(self.append > 0):
+                ring_entries = cutlass.const_expr(self.epi_warps * self.ring)
+                ring_u = cute.make_tensor(
+                    cute.recast_ptr(samples.iterator, dtype=cutlass.Uint64),
+                    cute.make_layout((self.ring_pairs * ring_entries,)),
+                )
+                ring_w = cute.make_tensor(
+                    cute.recast_ptr(samples.iterator + self.ring_pairs * ring_entries * 4, dtype=cutlass.Int32),
+                    cute.make_layout((ring_entries,)),
+                )
+                slot0 = warp_idx * self.ring
+                fill = cutlass.Int32(0)
+                while subtile < full_subtiles:
+                    acc_handle = acc_consumer.wait_and_advance()
+                    cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_handle.release()
+                    index = subtile * _MMA_M + key_row
                     if (subtile + 1) * _MMA_M <= tail_start:
-                        self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
-                                          segments, False)
+                        fill = self._stage_rows(register_scores, umins, frontiers, index, lower, ring_u, ring_w,
+                                                slot0, fill, False)
                     else:
-                        self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
-                                          segments, True)
-                subtile += 1
+                        fill = self._stage_rows(register_scores, umins, frontiers, index, lower, ring_u, ring_w,
+                                                slot0, fill, True)
+                    if fill > self.ring - 32:
+                        self._flush_ring(ring_u, ring_w, slot0, fill, umins, frontiers, row_counts, segments,
+                                         lower, lane)
+                        fill = cutlass.Int32(0)
+                    subtile += 1
+                if fill > 0:
+                    self._flush_ring(ring_u, ring_w, slot0, fill, umins, frontiers, row_counts, segments, lower, lane)
+            else:
+                while subtile < full_subtiles:
+                    acc_handle = acc_consumer.wait_and_advance()
+                    cute.copy(tmem_copy, tSrc[None, None, None, None, acc_handle.index], register_scores)
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_handle.release()
+                    index = subtile * _MMA_M + key_row
+                    if cutlass.const_expr(self.mode != 4 and not self.null_epi):
+                        if (subtile + 1) * _MMA_M <= tail_start:
+                            self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
+                                              segments, False)
+                        else:
+                            self._append_rows(register_scores, umins, frontiers, row_counts, index, lower,
+                                              segments, True)
+                    subtile += 1
             if cutlass.const_expr(self.mode == 1):
                 for r in cutlass.range_constexpr(self.rows_per_wg):
                     if row_counts[r] > 0:
@@ -4106,8 +4317,13 @@ class FloorPrefillTopK:
                 for item in cutlass.range_constexpr((self.query_group + self.epi_warps - 1) // self.epi_warps):
                     r = warp_idx + item * self.epi_warps
                     if r < self.query_group and r < valid_rows:
-                        self._select_row(cand, counts, row_base + r, row_completes[r], row_umins[r], selected,
-                                         fallback, sel_hist, warp_idx * 528, sel_ties, warp_idx * _K19_TIES, lane)
+                        if cutlass.const_expr(self.skip_sel):
+                            if lane == 0:
+                                fallback[row_base + r] = cutlass.Int32(0)
+                        else:
+                            self._select_row(cand, counts, row_base + r, row_completes[r], row_umins[r],
+                                             selected, fallback, sel_hist, warp_idx * 528, sel_ties,
+                                             warp_idx * _K19_TIES, lane, query.shape[0])
 
 
 class CandidateSelect:
@@ -4324,17 +4540,18 @@ _K19_COMPILED = {}
 def k19_compiled(query, keys, request_starts, complete, floors, counts, cand, selected, fallback,
                  query_group: int, epi_wgs: int, k_stages: int, mode: int,
                  sample_stride: int = 16, sample_off: int = 3, z: float = 4.5, pair: bool = None,
-                 fuse_select: bool = False):
+                 fuse_select: bool = False, append: int = None):
     """query / keys: uint8 views of e4m3 (see _operands); floors [rows] int32 (u_min bits);
     counts [rows, 4] int32; cand [rows, cap] int64 (4 segments of cap / 4)."""
     cap = int(cand.shape[1])
     pair = _K19_PAIR if pair is None else pair
+    append = _K19_APPEND if append is None else append
     key = (query.device.index, query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
-           fuse_select)
+           fuse_select, append)
     compiled = _K19_COMPILED.get(key)
     if compiled is None:
         op = FloorPrefillTopK(query_group, epi_wgs, k_stages, mode, cap, sample_stride, sample_off, z, pair,
-                              fuse_select)
+                              fuse_select, append)
         compiled = cute.compile(
             op,
             _meta(query, 2),
@@ -4379,16 +4596,21 @@ def k19_sample_stride(capacity: int) -> int:
 
 
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
-                      sample_cfg=None, fuse_select=None, compact=None):
+                      sample_cfg=None, fuse_select=None, compact=None, append=None, fbskip=None):
     """select_blocks' result via the floor selection: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
-    cfg = tuple(cfg or _K19_CFG)
+    append_now, cfg_now, fbskip_now, wide_min_rows = _k19_now()
+    if cfg is None and 0 < wide_min_rows <= query.shape[0]:
+        cfg = _K19_WIDE_CFG
+    cfg = tuple(cfg or cfg_now)
+    append = append_now if append is None else append
+    fbskip = fbskip_now if fbskip is None else fbskip
     if not _K19_LOGGED[0]:
         _K19_LOGGED[0] = True
         logger.info(
-            "QSA prefill K19 floor select: on (cfg=%s fused=%d fuse_select=%d pdl=%d), first call rows=%d "
-            "capacity=%d (SGLANG_QSA_K19_FLOOR_SELECT)",
-            cfg, _K19_FUSED, _K19_FUSE_SELECT, _K19_PDL, query.shape[0], capacity,
+            "QSA prefill K19 floor select: on (cfg=%s fused=%d fuse_select=%d pdl=%d append=%d fbskip=%d), first call "
+            "rows=%d capacity=%d (SGLANG_QSA_K19_FLOOR_SELECT)",
+            cfg, _K19_FUSED, _K19_FUSE_SELECT, _K19_PDL, append, fbskip, query.shape[0], capacity,
         )
     query_group, epi_wgs, k_stages = cfg[:3]
     pair = bool(cfg[3]) if len(cfg) > 3 else None
@@ -4400,18 +4622,25 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
     counts = torch.empty((rows, _K19_SEGS), dtype=torch.int32, device=device)
     cand = torch.empty((rows, _K19_CAND), dtype=torch.int64, device=device)
     selected = torch.empty((rows, _TOPK), dtype=torch.int32, device=device)
-    fallback = torch.empty(rows, dtype=torch.int32, device=device)
+    fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
+    fbskip = fbskip and _K19_FUSED and sample_cfg is None and fuse_select
+    if fbskip:
+        # fallback[rows] counts the rows sent to N2 (append bit 256 in the fused kernel)
+        fallback = torch.empty(rows + 1, dtype=torch.int32, device=device)
+        fallback[rows:].zero_()
+        append |= 256
+    else:
+        fallback = torch.empty(rows, dtype=torch.int32, device=device)
     s0, s1 = int(q.stride(0)), int(q.stride(1))
     args = (q, k, request_starts, complete, floors, counts, cand, selected, fallback)
-    fuse_select = _K19_FUSE_SELECT if fuse_select is None else fuse_select
     stats = (_K38_STATS or _K38_DUMP) and not torch.cuda.is_current_stream_capturing()
     if stats:
         events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
         events[0].record()
     if _K19_FUSED and sample_cfg is None:
         # one kernel: sample + floor, then append (and, with fuse_select, the exact select) per query group
-        k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, pair=pair, fuse_select=fuse_select)(
-            *args, s0, s1)
+        k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, pair=pair, fuse_select=fuse_select,
+                     append=append)(*args, s0, s1)
     else:
         fuse_select = False
         sample_group, sample_wgs, sample_stages = sample_cfg or _K19_SAMPLE_CFG
@@ -4422,13 +4651,16 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
             cand, counts, complete, floors, selected, fallback)
     if stats:
         events[1].record()
+    if fbskip:
+        fallback = fallback[:rows]
     if compact if compact is not None else _K38_COMPACT:
-        fb_starts, fb_complete, row_map = k38_compact_rows(request_starts, fallback)
+        fb_starts, fb_complete, row_map = k38_compact_rows(request_starts, fallback, counted=fbskip)
         select_blocks(query, keys, fb_starts, fb_complete, capacity, out=selected, skip_empty=True,
-                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), row_map=row_map)
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), row_map=row_map,
+                      count_slot=fbskip)
     else:
         select_blocks(query, keys, request_starts, fallback, capacity, out=selected, skip_empty=True,
-                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device))
+                      enable_pdl=_K19_PDL, fallback_ctas=k38_fallback_ctas(device), count_slot=fbskip)
     if stats:
         events[2].record()
         _k38_record(query, keys, request_starts, complete, capacity, stride, counts, fallback, selected, events)
@@ -4448,9 +4680,12 @@ def k19_warmup(device: torch.device) -> None:
     query_group, epi_wgs, k_stages = _K19_CFG[:3]
     sample_group, sample_wgs, sample_stages = _K19_SAMPLE_CFG
     args = (q, k, i32, i32, i32, counts, cand, selected, i32)
+    fbskip = _K19_FBSKIP and _K19_FUSED and _K19_FUSE_SELECT
     for stride in (16, 32, 64):
         if _K19_FUSED:
-            k19_compiled(*args, query_group, epi_wgs, k_stages, 5, stride, fuse_select=_K19_FUSE_SELECT)
+            for cfg in ((_K19_CFG[:3],) + ((_K19_WIDE_CFG,) if _K19_WIDE_MIN_ROWS > 0 else ())):
+                k19_compiled(*args, *cfg, 5, stride, fuse_select=_K19_FUSE_SELECT,
+                             append=_K19_APPEND | (256 if fbskip else 0))
         else:
             k19_compiled(*args, sample_group, sample_wgs, sample_stages, 4, stride)
     if not _K19_FUSED:
@@ -4459,21 +4694,67 @@ def k19_warmup(device: torch.device) -> None:
         k19_select_compiled(cand, counts, i32, i32, selected, i32)
     for capacity in (8192, 32768):
         _get_compiled(q, k, i32, i32, selected, _dummy_debug(device.index or 0),
-                      _overlap_pipeline(capacity), _K19_PDL, False, True, k38_fallback_ctas(device), _K38_COMPACT)
+                      _overlap_pipeline(capacity), _K19_PDL, False, True, k38_fallback_ctas(device), _K38_COMPACT,
+                      fbskip)
     if _K38_COMPACT:
         k38_compact_rows(i32, i32)
+        if fbskip:
+            k38_compact_rows(i32[:7], i32[:7], counted=True)
 
 
-def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor):
+def k38_compact_rows(request_starts: torch.Tensor, fallback: torch.Tensor, counted: bool = False):
     """Flagged rows (fallback > 0) packed to the front in row order, without a host sync: (starts, complete, row_map)
-    of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program."""
+    of the packed rows; the tail has complete 0 (skipped), row_map 0 and row 0's start. One Triton program.
+    counted: fallback[rows] (one past the view) holds the flagged-row count; at 0 nothing is packed, and the count of
+    packed rows goes to complete[rows] for N2's count_slot either way."""
     rows = fallback.shape[0]
     # Row pitch padded to 32 so each output starts 128-B aligned: the select kernel is compiled with 16-B aligned
     # int32 operands (TVM-FFI rejects out[1] / out[2] at offsets 4 * rows / 8 * rows when rows % 4 != 0).
-    pitch = -(-rows // 32) * 32
+    pitch = -(-(rows + counted) // 32) * 32
     out = torch.empty((3, pitch), dtype=torch.int32, device=fallback.device)
-    _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
+    if counted:
+        _k38_pack_counted()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
+    else:
+        _k38_pack()[(1,)](fallback, request_starts, out[0], out[1], out[2], rows, BLOCK=4096, num_warps=8)
     return out[0, :rows], out[1, :rows], out[2, :rows]
+
+
+@functools.lru_cache(maxsize=None)
+def _k38_pack_counted():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def pack_counted(fallback_ptr, starts_ptr, out_starts_ptr, out_complete_ptr, row_map_ptr, rows,
+                     BLOCK: tl.constexpr):
+        # _k38_pack's body, run only when the fused kernel counted a flagged row
+        flagged = tl.load(fallback_ptr + rows)
+        if flagged > 0:
+            offs = tl.arange(0, BLOCK)
+            carry = 0
+            for base in range(0, rows, BLOCK):
+                idx = base + offs
+                live = idx < rows
+                fb = tl.load(fallback_ptr + idx, mask=live, other=0)
+                flag = (fb > 0).to(tl.int32)
+                pos = carry + tl.cumsum(flag, 0) - flag
+                keep = live & (flag > 0)
+                tl.store(row_map_ptr + pos, idx, mask=keep)
+                tl.store(out_complete_ptr + pos, fb, mask=keep)
+                tl.store(out_starts_ptr + pos, tl.load(starts_ptr + idx, mask=keep, other=0), mask=keep)
+                carry += tl.sum(flag, 0)
+            first = tl.load(starts_ptr)
+            for base in range(0, rows, BLOCK):
+                idx = base + offs
+                tail = (idx < rows) & (idx >= carry)
+                tl.store(row_map_ptr + idx, tl.zeros_like(idx), mask=tail)
+                tl.store(out_complete_ptr + idx, tl.zeros_like(idx), mask=tail)
+                tl.store(out_starts_ptr + idx, tl.zeros_like(idx) + first, mask=tail)
+            tl.store(out_complete_ptr + rows, carry)
+        else:
+            tl.store(out_complete_ptr + rows, flagged)
+
+    return pack_counted
 
 
 @functools.lru_cache(maxsize=None)
