@@ -126,6 +126,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
+        owned_draft_depths: Optional[Sequence[int]] = None,
     ):
         self._is_dummy = isinstance(buffer_info, MLAHostAllocation)
         if _is_xpu and not self._is_dummy:
@@ -185,12 +186,22 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             self._device_layer_num = buffer_info.device_layer_num
             self._target_layer_indices = buffer_info.layer_indices
             self._draft_layer_num = len(draft_buffer_infos)
+            draft_depths = (
+                tuple(range(self._draft_layer_num))
+                if owned_draft_depths is None
+                else tuple(owned_draft_depths)
+            )
+            if len(draft_depths) != self._draft_layer_num:
+                raise ValueError(
+                    f"MLA owned_draft_depths={draft_depths} must match "
+                    f"draft_buffer_infos count={self._draft_layer_num}"
+                )
+            self._draft_controller_ids = tuple(
+                self._device_layer_num + d for d in draft_depths
+            )
             slots = (
                 *buffer_info.layer_indices,
-                *range(
-                    self._device_layer_num,
-                    self._device_layer_num + self._draft_layer_num,
-                ),
+                *self._draft_controller_ids,
             )
             self._buffer_index_by_layer = {layer: i for i, layer in enumerate(slots)}
             self._host_layer_by_controller = dict(
@@ -198,8 +209,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
             self._host_layer_by_controller.update(
                 {
-                    self._device_layer_num + i: target_layer_num + i
-                    for i in range(self._draft_layer_num)
+                    cid: target_layer_num + i
+                    for i, cid in enumerate(self._draft_controller_ids)
                 }
             )
             self._size_per_token = (
@@ -697,6 +708,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         # checked at construction; keep in step with their branches.
         _kvcacheio_ops = MLA_KVCACHEIO_OPS
 
+    def owns_transfer_layer(self, layer_id: int, *, is_draft: bool = False) -> bool:
+        if self._is_dummy:
+            return False
+        return layer_id in self._host_layer_by_controller
+
     def load_to_device_per_layer(
         self,
         device_pool,
@@ -708,7 +724,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         is_draft: bool = False,
     ):
         assert not self._is_dummy, "load on a dummy (non-src MLA) host pool"
-        if not is_draft and layer_id not in self._target_layer_indices:
+        if layer_id not in self._host_layer_by_controller:
             return
         host_indices = maybe_dcp_kernel_indices(
             host_indices, self.dcp_size, self.dcp_rank
@@ -1143,11 +1159,11 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                 self._backup_from_device_per_layer(
                     host_indices, device_indices, layer_id, io_backend
                 )
-            for draft_layer_id in range(self._draft_layer_num):
+            for cid in self._draft_controller_ids:
                 self._backup_from_device_per_layer(
                     host_indices,
                     device_indices,
-                    self._device_layer_num + draft_layer_id,
+                    cid,
                     io_backend,
                     is_draft=True,
                 )

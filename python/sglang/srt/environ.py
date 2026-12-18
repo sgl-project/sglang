@@ -1015,6 +1015,26 @@ class Envs:
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
+    # Opt-in host-memory deduplication for MLA/DSA HiCache pools (supports kernel
+    # IO backend, attention CP, sparse DSA indexers, and packed MTP/EAGLE drafts).
+    SGLANG_ENABLE_MLA_HOST_DEDUP = EnvBool(False)
+    # Stripe MLA/DSA host cache layers across attention-TP ranks for pure L2
+    # dedup, balancing host DRAM and unlocking parallel TPx PCIe H2D transfers.
+    SGLANG_MLA_DEDUP_LAYER_STRIPE = EnvBool(True)
+    # Use intra-node zero-SM NVLink Copy Engine P2P broadcast (cudaMemcpyPeerAsync
+    # over CUDA IPC rings) in MLAHostDedupBroadcaster, falling back to NCCL when
+    # multi-node or P2P access is unavailable.
+    SGLANG_MLA_DEDUP_P2P_CE = EnvBool(False)
+    # Fail fast instead of falling back to NCCL if SGLANG_MLA_DEDUP_P2P_CE=1
+    # cannot initialize the P2P Copy Engine transport.
+    SGLANG_MLA_DEDUP_P2P_CE_STRICT = EnvBool(False)
+    # Ring slot count per sender rank for MLA dedup P2P Copy Engine pipelining.
+    SGLANG_MLA_DEDUP_P2P_SLOTS = EnvInt(8)
+    # Per-slot staging size in MiB for MLA dedup P2P Copy Engine broadcasts.
+    SGLANG_MLA_DEDUP_P2P_SLOT_MB = EnvInt(16)
+    # Watchdog timeout (seconds) waiting for peer CPU enqueue in P2P CE transport
+    # (<= 0 disables timeout).
+    SGLANG_MLA_DEDUP_P2P_TIMEOUT_S = EnvFloat(60.0)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)

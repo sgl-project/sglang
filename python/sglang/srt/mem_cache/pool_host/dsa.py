@@ -260,6 +260,11 @@ class DSAIndexerPoolHost(HostKVCache):
     def _draft_host_layer(self, layer_id: int) -> int:
         return self._device_to_host_layer[layer_id]
 
+    def owns_transfer_layer(self, layer_id: int, *, is_draft: bool = False) -> bool:
+        if getattr(self, "_is_dummy", False):
+            return False
+        return layer_id in self._device_to_host_layer
+
     def init_kv_buffer(self):
         alloc_func = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
         self.index_k_device_ptrs = torch.tensor(
@@ -375,7 +380,7 @@ class DSAIndexerPoolHost(HostKVCache):
         *,
         is_draft: bool = False,
     ):
-        if not is_draft and not self._is_device_layer_owned(device_pool, layer_id):
+        if layer_id not in self._device_to_host_layer:
             return
         assert not getattr(self, "_is_dummy", False), (
             "load on a dummy (non-src DSA) host pool"

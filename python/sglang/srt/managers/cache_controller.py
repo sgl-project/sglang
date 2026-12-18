@@ -375,6 +375,8 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 
 
 class HiCacheController:
+    # Default for controllers built without __init__ (e.g. unit test stubs).
+    mla_host_dedup_ctx: Optional[Any] = None
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
 
@@ -397,9 +399,11 @@ class HiCacheController:
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
+        mla_host_dedup_ctx: Optional[Any] = None,
     ):
         self.tp_group = tp_group
         self.host_memory_mode = host_memory_mode
+        self.mla_host_dedup_ctx = mla_host_dedup_ctx
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
         self.kv_storage = kv_storage
@@ -475,7 +479,9 @@ class HiCacheController:
         self.forward_on_fence_stream = False
         self.ack_write_queue: List[HiCacheAck] = []
 
-        self.l2_transfer_engine = L2TransferEngine(io_backend)
+        self.l2_transfer_engine = L2TransferEngine(
+            io_backend, mla_host_dedup_ctx=mla_host_dedup_ctx
+        )
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -1328,6 +1334,33 @@ class HiCacheController:
     ) -> list[L2Transfer]:
         return self._l2_transfers(host_indices, device_indices, pool_transfers)
 
+    @contextmanager
+    def _h2d_dedup_stream(self):
+        """Serialize NCCL MLA host-dedup H2D onto the forward stream when needed.
+
+        Cross-GPU NCCL collectives launched on a separate side stream can AB-BA
+        deadlock on SM occupancy against full-SM cooperative compute kernels
+        executing concurrently on the forward stream. When zero-SM NVLink Copy
+        Engine P2P transport is active, H2D stays async on host_to_device_stream
+        with full layerwise overlap.
+        """
+        if (
+            self.mla_host_dedup_ctx is None
+            or not self.mla_host_dedup_ctx.needs_forward_stream_serialization
+        ):
+            yield self.l2_transfer_engine.host_to_device_stream
+            return
+        target_stream = (
+            self.load_fence_stream
+            if self.load_fence_stream is not None
+            else device_module.current_stream()
+        )
+        with (
+            device_module.stream(target_stream),
+            self.l2_transfer_engine.on_current_stream(),
+        ):
+            yield target_stream
+
     def start_loading(self) -> int:
         if len(self.load_queue) == 0:
             return -1
@@ -1339,7 +1372,11 @@ class HiCacheController:
         producer_event = self.layer_done_counter.events[producer_id]
         producer_event.start_event.record()
 
-        if self.load_fence_stream is not None:
+        serialize_dedup = (
+            self.mla_host_dedup_ctx is not None
+            and self.mla_host_dedup_ctx.needs_forward_stream_serialization
+        )
+        if not serialize_dedup and self.load_fence_stream is not None:
             # in overlap scheduling, reclaimed pages might still be written by the forward thread
             # therefore a fence is needed for loading thread to prevent memory corruption
             # todo: it's possible to use a finer-grained fence
@@ -1350,12 +1387,13 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
-        completion = self.l2_transfer_engine.submit_host_to_device(
-            transfers,
-            start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
-            transfer_layer_id_max=self.transfer_layer_id_max,
-        )
+        with self._h2d_dedup_stream():
+            completion = self.l2_transfer_engine.submit_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
+            )
 
         if self.kv_storage is not None:
             self.kv_storage.record_host_transfer(

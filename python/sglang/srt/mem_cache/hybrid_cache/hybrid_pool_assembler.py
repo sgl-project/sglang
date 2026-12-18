@@ -5,8 +5,10 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -34,8 +36,10 @@ from sglang.srt.mem_cache.memory_pool_host import (
     DeepSeekV4StateHostPool,
     LogicalHostPool,
 )
+from sglang.srt.mem_cache.mla_host_dedup import maybe_create_mla_host_dedup_context
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_size
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -43,7 +47,10 @@ from sglang.srt.mem_cache.pool_host.mha import (
     MHATokenToKOnlyPoolHost,
     get_mha_host_pool_cls,
 )
-from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mla import (
+    MLAHostAllocation,
+    MLATokenToKVPoolHost,
+)
 from sglang.srt.mem_cache.pool_host.npu_host_memory import (
     reserve_dsv4_paged_host_memory,
 )
@@ -146,6 +153,45 @@ def _mha_host_inputs(pool, info, drafts=()):
     )
 
 
+def _compute_full_mla_host_token_capacity(
+    *,
+    kv_pool: Any,
+    page_size: int,
+    mtp_draft_device_pools: tuple[Any, ...] = (),
+    host_size: Optional[float] = None,
+    override_kv_cache_dim: Optional[int] = None,
+) -> int:
+    """Compute identical logical host token capacity across striped dedup ranks."""
+    host_input = kv_pool.get_device_pool_infos()[0].buffer_info
+    resolved_dim = (
+        override_kv_cache_dim
+        if override_kv_cache_dim is not None
+        else kv_pool.kv_cache_dim
+    )
+    target_layer_num = (
+        (kv_pool.layer_num + kv_pool.layer_shard_size - 1)
+        // kv_pool.layer_shard_size
+        if kv_pool.layer_shard_enabled
+        else kv_pool.layer_num
+    )
+    full_layer_num = target_layer_num + len(mtp_draft_device_pools)
+    full_size_per_token = resolved_dim * host_input.dtype.itemsize * full_layer_num
+    parallel = get_parallel()
+    dcp_size = parallel.attn_dcp_size if parallel.dcp_enabled else 1
+    phys_page_size = page_size // dcp_size
+    memory = get_memory()
+    eff_host_size = memory.hicache_size if host_size is None else host_size
+    device_cap = _device_capacity_tokens(kv_pool)
+    if eff_host_size > 0:
+        raw_tokens = sync_fixed_hicache_size(
+            int(eff_host_size * 1e9 // full_size_per_token), eff_host_size
+        )
+    else:
+        raw_tokens = int(device_cap * memory.hicache_ratio)
+    page_num = raw_tokens // phys_page_size + 1
+    return page_num * phys_page_size
+
+
 def build_kv_host_pool(
     *,
     kv_pool: Any,
@@ -153,6 +199,10 @@ def build_kv_host_pool(
     host_size: Optional[float] = None,
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
+    is_dummy: bool = False,
+    owned_target_layers: Optional[tuple[int, ...]] = None,
+    owned_draft_depths: Optional[tuple[int, ...]] = None,
+    host_token_capacity: Optional[int] = None,
 ):
     host_input = kv_pool.get_device_pool_infos()[0].buffer_info
     use_mla = isinstance(host_input, MLABufferInfo)
@@ -186,18 +236,65 @@ def build_kv_host_pool(
             kwargs["head_group_num"] = geometry.page_unified_layout.head_group_num
     if override_kv_cache_dim is not None:
         kwargs["override_kv_cache_dim"] = override_kv_cache_dim
+    if host_token_capacity is not None:
+        kwargs["host_token_capacity"] = host_token_capacity
     if use_mla:
+        target_layer_num = geometry.target_layer_num
+        if is_dummy:
+            resolved_dim = (
+                override_kv_cache_dim
+                if override_kv_cache_dim is not None
+                else host_input.kv_cache_dim
+            )
+            draft_layer_num = len(mtp_draft_device_pools)
+            host_input = MLAHostAllocation(
+                dtype=host_input.dtype,
+                kv_lora_rank=host_input.kv_lora_rank,
+                qk_rope_head_dim=host_input.qk_rope_head_dim,
+                kv_cache_dim=resolved_dim,
+                size_per_token=resolved_dim
+                * host_input.dtype.itemsize
+                * (target_layer_num + draft_layer_num),
+                draft_layer_num=draft_layer_num,
+                packed_fp8=host_input.packed_fp8,
+            )
+            draft_buffer_infos = ()
+        else:
+            if owned_target_layers is not None:
+                pos_by_layer = {
+                    lid: pos for pos, lid in enumerate(host_input.layer_indices)
+                }
+                positions = [pos_by_layer[lid] for lid in owned_target_layers]
+                sliced_buffers = tuple(host_input.buffers[p] for p in positions)
+                host_input = msgspec.structs.replace(
+                    host_input,
+                    buffers=sliced_buffers,
+                    data_ptrs=(
+                        torch.tensor(
+                            [b.data_ptr() for b in sliced_buffers],
+                            dtype=host_input.data_ptrs.dtype,
+                            device=host_input.data_ptrs.device,
+                        )
+                        if host_input.data_ptrs is not None
+                        else None
+                    ),
+                    layer_indices=tuple(owned_target_layers),
+                )
+                target_layer_num = len(owned_target_layers)
+            draft_buffer_infos = tuple(
+                pool.get_device_pool_infos()[0].buffer_info
+                for pool in mtp_draft_device_pools
+            )
+            if owned_draft_depths is not None:
+                kwargs["owned_draft_depths"] = owned_draft_depths
         kwargs.update(
             device_capacity_tokens=_device_capacity_tokens(kv_pool),
             start_layer=kv_pool.start_layer,
             end_layer=kv_pool.end_layer,
-            draft_buffer_infos=tuple(
-                pool.get_device_pool_infos()[0].buffer_info
-                for pool in mtp_draft_device_pools
-            ),
+            draft_buffer_infos=draft_buffer_infos,
             layer_shard_enabled=kv_pool.layer_shard_enabled,
             write_back_staging=kv_pool.hicache_write_back_staging,
-            target_layer_num=geometry.target_layer_num,
+            target_layer_num=target_layer_num,
         )
     else:
         kwargs.update(mha_kwargs)
@@ -284,6 +381,7 @@ def _build_cache_controller(
     storage_backend_extra_config: Optional[dict],
     enable_storage_metrics: bool,
     kv_storage=None,
+    mla_host_dedup_ctx: Optional[Any] = None,
 ) -> HybridCacheController:
     memory = get_memory()
     return HybridCacheController(
@@ -305,6 +403,7 @@ def _build_cache_controller(
         enable_storage_metrics=enable_storage_metrics,
         host_memory_mode=memory.hicache_host_memory_mode,
         kv_storage=kv_storage,
+        mla_host_dedup_ctx=mla_host_dedup_ctx,
     )
 
 
@@ -1906,27 +2005,98 @@ def build_unified_host_stack(
     )
 
 
-def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
-    root_host_pool = build_kv_host_pool(
-        kv_pool=config.root,
-        page_size=config.transfer_page_size,
-        mtp_draft_device_pools=config.packed_draft_device_pools,
-    )
+def build_host_pool_group(
+    *,
+    config: HostPoolGroupConfig,
+    is_dummy: bool = False,
+    mla_host_dedup_ctx: Optional[Any] = None,
+) -> HostPoolGroup:
+    if (
+        not is_dummy
+        and mla_host_dedup_ctx is not None
+        and mla_host_dedup_ctx.layer_stripe_enabled
+    ):
+        bcast = mla_host_dedup_ctx.broadcaster
+        synced_cap = _compute_full_mla_host_token_capacity(
+            kv_pool=config.root,
+            page_size=config.transfer_page_size,
+            mtp_draft_device_pools=config.packed_draft_device_pools,
+        )
+        owned_kv = bcast.owned_target_kv_layers
+        owned_drafts = bcast.owned_draft_depths
+        if not owned_kv and not owned_drafts:
+            root_host_pool = build_kv_host_pool(
+                kv_pool=config.root,
+                page_size=config.transfer_page_size,
+                mtp_draft_device_pools=config.packed_draft_device_pools,
+                is_dummy=True,
+                host_token_capacity=synced_cap,
+            )
+        else:
+            root_host_pool = build_kv_host_pool(
+                kv_pool=config.root,
+                page_size=config.transfer_page_size,
+                mtp_draft_device_pools=tuple(
+                    config.packed_draft_device_pools[d] for d in owned_drafts
+                ),
+                owned_target_layers=owned_kv,
+                owned_draft_depths=owned_drafts,
+                host_token_capacity=synced_cap,
+            )
+    else:
+        root_host_pool = build_kv_host_pool(
+            kv_pool=config.root,
+            page_size=config.transfer_page_size,
+            mtp_draft_device_pools=config.packed_draft_device_pools,
+            is_dummy=is_dummy,
+        )
     return HostPoolGroup(
-        _build_pool_entries(config=config, root_host_pool=root_host_pool)
+        _build_pool_entries(
+            config=config,
+            root_host_pool=root_host_pool,
+            is_dummy=is_dummy,
+            mla_host_dedup_ctx=mla_host_dedup_ctx,
+        )
     )
 
 
 def _build_sidecar_host_pool(
-    *, config: HostPoolConfig, root: Any, root_host_pool: Any
+    *,
+    config: HostPoolConfig,
+    root: Any,
+    root_host_pool: Any,
+    is_dummy: bool = False,
+    mla_host_dedup_ctx: Optional[Any] = None,
 ) -> DSAIndexerPoolHost | QSAIndexerPoolHost:
     if config.buffer_info.key_layout is IndexKeyLayout.KEY_ROWS:
         return _build_qsa_indexer_host_pool(
             config=config, root_host_pool=root_host_pool
         )
+    buffer_info = config.buffer_info
+    layer_mapping = config.device_to_host_layer
+    sidecar_dummy = is_dummy
+    if (
+        not sidecar_dummy
+        and mla_host_dedup_ctx is not None
+        and mla_host_dedup_ctx.layer_stripe_enabled
+        and config.pool_name == PoolName.INDEXER
+    ):
+        bcast = mla_host_dedup_ctx.broadcaster
+        owned_keys = set(bcast.owned_target_idx_layers) | {
+            root.layer_num + d for d in bcast.owned_draft_depths
+        }
+        selected = [lid for lid in layer_mapping if lid in owned_keys]
+        if not selected:
+            sidecar_dummy = True
+        else:
+            sliced_bufs = tuple(
+                buffer_info.buffers[layer_mapping[lid]] for lid in selected
+            )
+            buffer_info = msgspec.structs.replace(buffer_info, buffers=sliced_bufs)
+            layer_mapping = {lid: i for i, lid in enumerate(selected)}
     host = DSAIndexerPoolHost(
-        config.buffer_info,
-        layer_mapping=config.device_to_host_layer,
+        buffer_info,
+        layer_mapping=layer_mapping,
         target_device_layer_num=root.layer_num,
         # A replicated index-K spans every rank's slots, so the host mirror
         # pages the widened transfer indices untranslated. A sharded one does
@@ -1947,6 +2117,7 @@ def _build_sidecar_host_pool(
         # mirror spends one page per rank, a replicated one spends dcp_size.
         storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
+        is_dummy=sidecar_dummy,
         io_backend=root_host_pool.io_backend,
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer
@@ -1996,6 +2167,8 @@ def _build_pool_entries(
     root_host_pool: Any,
     root_host_evict_fn: Optional[Callable[[int], Any]] = None,
     device_translate: Optional[Callable[[Any], Any]] = None,
+    is_dummy: bool = False,
+    mla_host_dedup_ctx: Optional[Any] = None,
 ) -> list[PoolEntry]:
     """``device_translate`` maps controller ids to rows of ``config.root`` (a
     unified owner's view), which every entry here indexes."""
@@ -2014,7 +2187,11 @@ def _build_pool_entries(
     ]
     for sidecar in config.sidecars:
         host_pool = _build_sidecar_host_pool(
-            config=sidecar, root=config.root, root_host_pool=root_host_pool
+            config=sidecar,
+            root=config.root,
+            root_host_pool=root_host_pool,
+            is_dummy=is_dummy,
+            mla_host_dedup_ctx=mla_host_dedup_ctx,
         )
         entries.append(
             build_pool_entry(
@@ -2802,7 +2979,22 @@ class _KvStrategy(StackStrategy):
             transfer_page_size=params.page_size,
             packed_draft_device_pools=params.mtp_draft_device_pools,
         )
-        host_pool_group = build_host_pool_group(config=config)
+        mla_host_dedup_ctx = maybe_create_mla_host_dedup_context(
+            kv_cache=kvcache,
+            tp_group=params.tp_cache_group,
+            attn_cp_group=params.attn_cp_cache_group,
+            attn_tp_group=params.attn_tp_cache_group,
+            storage_backend=storage_backend,
+            enabled=envs.SGLANG_ENABLE_MLA_HOST_DEDUP.get(),
+            packed_draft_device_pools=params.mtp_draft_device_pools,
+        )
+        host_pool_group = build_host_pool_group(
+            config=config,
+            is_dummy=(
+                mla_host_dedup_ctx is not None and mla_host_dedup_ctx.is_dummy_rank
+            ),
+            mla_host_dedup_ctx=mla_host_dedup_ctx,
+        )
         cache_controller = _build_cache_controller(
             params=params,
             host_pool_group=host_pool_group,
@@ -2814,6 +3006,7 @@ class _KvStrategy(StackStrategy):
             model_name=model_name,
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
+            mla_host_dedup_ctx=mla_host_dedup_ctx,
         )
         return StackBuildResult(
             host_pool_group=host_pool_group,
