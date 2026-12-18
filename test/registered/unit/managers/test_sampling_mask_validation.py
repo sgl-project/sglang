@@ -24,6 +24,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
+        self.manager.mm_processor = None
         self.manager.is_single_token_read = False
         self.manager.decision_packing_error = None
         self.manager.max_req_len = 128
