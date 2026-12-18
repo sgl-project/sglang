@@ -118,6 +118,10 @@ from sglang.srt.utils.network import (
 
 logger = logging.getLogger(__name__)
 
+# Connect budget for the retract rebootstrap POST: an unreachable prefill must
+# fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
+REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
+
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -1875,11 +1879,12 @@ class CommonKVManager(BaseKVManager):
         self, kv_receiver: CommonKVReceiver, prefill_url: str, payload: dict
     ) -> None:
         rid = payload.get("rid")
+        connect_timeout = min(REBOOTSTRAP_CONNECT_TIMEOUT_S, self.waiting_timeout)
         try:
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,
-                timeout=self.waiting_timeout,
+                timeout=(connect_timeout, self.waiting_timeout),
             )
             if response.status_code >= 400:
                 logger.error(
