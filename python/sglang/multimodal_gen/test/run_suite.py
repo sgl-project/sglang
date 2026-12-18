@@ -7,4 +7,7 @@ CUDA lanes reach the same runner through ``test/run_suite.py`` and
 from sglang.multimodal_gen.test.runner.diffusion_suite_runner import main
 
 if __name__ == "__main__":
-    main()
+    from sglang.test.ci.runner_cpu import sample_runner
+
+    with sample_runner():
+        main()

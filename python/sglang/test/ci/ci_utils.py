@@ -11,6 +11,7 @@ from typing import Callable, Dict, List, Optional, Union
 from sglang.srt.debug_utils import cuda_coredump
 from sglang.srt.utils.process import kill_process_tree
 from sglang.test.ci.ci_register import CIRegistry
+from sglang.test.ci.runner_cpu import sample_runner
 
 # Configure logger to output to stdout
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -218,6 +219,7 @@ def derive_timeout_per_file(est_time: float) -> float:
     return max(est * DERIVED_TIMEOUT_FACTOR, est + DERIVED_TIMEOUT_SLACK)
 
 
+@sample_runner()
 def run_unittest_files(
     files: Union[List[TestFile], List[CIRegistry]],
     timeout_per_file: Optional[float] = None,
