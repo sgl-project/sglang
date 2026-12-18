@@ -27,7 +27,6 @@ from sglang.srt.layers.quantization.marlin_utils import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -48,8 +47,6 @@ __all__ = [
     "NPUCompressedTensorsW4A16Int4DynamicMoE",
 ]
 
-_is_hip = is_hip()
-_is_cuda = is_cuda()
 
 _use_aiter = use_aiter()
 
@@ -391,9 +388,12 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         )
         replace_tensor("w2_weight_packed", marlin_w2_qweight)
         # Repack scales
+        # w13 K is hidden_size (same formula as w2 below); the packed weight's
+        # shape[2] is the *output* dim and must never be used as size_k here.
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            layer.w13_weight_scale.shape[1]
+            * (self.group_size if self.group_size != -1 else self.packed_factor),
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )
