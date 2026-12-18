@@ -399,6 +399,167 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         )
         self.assertTrue(torch.equal(self.batch.input_ids, self.original))
 
+    def test_bcg_prepare_populates_live_moe_token_bound_and_uneven_gather(self):
+        from sglang.srt.layers.cp.bcg.bcg import (
+            PrefillCPBCGInput,
+            execute_prefill_cp_bcg,
+        )
+
+        global_hidden = torch.arange(40, dtype=torch.float32).reshape(10, 4)
+        rank_outputs = {}
+        rank_cp_inputs = {}
+        rank_batches = {}
+        for rank in range(4):
+            with cp_context(4, rank, lengths=(16,), prefix_lengths=(0,)) as (
+                strategy,
+                batch,
+            ):
+                backend = NS(is_none=lambda: False)
+                model = NS(
+                    get_input_embeddings=lambda: (
+                        lambda ids: ids[:, None].float().expand(-1, 4)
+                    ),
+                    capture_aux_hidden_states=False,
+                    pp_group=NS(is_last_rank=True),
+                    lm_head=object(),
+                    logits_processor=Mock(
+                        side_effect=lambda ids, h, *_a, **_k: (ids, h)
+                    ),
+                )
+                runner = NS(
+                    max_num_tokens=16,
+                    device="cpu",
+                    model_runner=NS(
+                        model=model,
+                        model_config=NS(hidden_size=4),
+                        dtype=torch.float32,
+                        prefill_attention_backend_str="dsv4",
+                    ),
+                )
+
+                def prepare_metadata(fb, s=strategy):
+                    fb.attn_cp_metadata = s.build_metadata(
+                        len(fb.input_ids), None, fb.extend_seq_lens_cpu
+                    )
+                    pad_logical_token_to_physical(fb.attn_cp_metadata)
+
+                batch.out_cache_loc = torch.arange(16)
+                batch.extend_num_tokens = 16
+                batch.num_token_non_padded = None
+                with (
+                    patch(BCG + ".get_cp_strategy", return_value=strategy),
+                    patch(
+                        "sglang.srt.layers.cp.bcg.bcg.get_cp_strategy_kind",
+                        return_value=strategy.kind,
+                    ),
+                    patch(BCG + ".get_moe_a2a_backend", return_value=backend),
+                    patch(BCG + ".prepare_cp_forward", side_effect=prepare_metadata),
+                ):
+                    cp_input = PrefillCPBCGInput.create(runner)
+                    cp_input.prepare(runner, batch, static_num_tokens=16, capture=True)
+                    captured_ptr = cp_input.num_token_non_padded.data_ptr()
+                    self.assertIs(
+                        batch.attn_cp_metadata.moe_local_token_count,
+                        cp_input.num_token_non_padded,
+                    )
+                    self.assertEqual(int(cp_input.num_token_non_padded.item()), 4)
+
+                    # Replay an uneven 10-token live batch inside the 16-token bucket:
+                    # ranks 0..1 own 3 live logical tokens, ranks 2..3 own 2.
+                    padded_ids = torch.zeros(16, dtype=torch.int64)
+                    padded_ids[:10] = torch.arange(100, 110)
+                    batch.input_ids = padded_ids
+                    batch.positions = torch.arange(16)
+                    batch.extend_seq_lens_cpu = [10]
+                    batch.extend_num_tokens = 10
+                    batch.num_token_non_padded = None
+                    cp_input.prepare(runner, batch, static_num_tokens=16, capture=False)
+
+                    expected_live = 3 if rank < 2 else 2
+                    self.assertEqual(
+                        cp_input.num_token_non_padded.data_ptr(), captured_ptr
+                    )
+                    self.assertEqual(
+                        int(batch.num_token_non_padded.item()), expected_live
+                    )
+                    self.assertIs(
+                        strategy.moe_num_token_non_padded(batch),
+                        cp_input.num_token_non_padded,
+                    )
+                    self.assertEqual(int(batch.attn_cp_metadata.total_seq_lens), 16)
+                    self.assertEqual(int(cp_input.live_cp_metadata.total_seq_lens), 10)
+                    self.assertEqual(
+                        cp_input.live_cp_metadata.per_rank_logical_token,
+                        [3, 3, 2, 2],
+                    )
+
+                    local_buf = torch.zeros((3, 4), dtype=torch.float32)
+                    local_slice = global_hidden[rank::4]
+                    local_buf[: local_slice.shape[0]] = local_slice
+                    rank_outputs[rank] = local_buf
+                    rank_cp_inputs[rank] = cp_input
+                    rank_batches[rank] = batch
+
+        # Verify execute_prefill_cp_bcg gathers uneven live shards without rank mismatch.
+        for rank in range(4):
+            with cp_context(4, rank, lengths=(10,), prefix_lengths=(0,)) as (
+                strategy,
+                live_batch,
+            ):
+                live_batch.input_ids = torch.arange(100, 110)
+                static_batch = rank_batches[rank]
+                cp_input = rank_cp_inputs[rank]
+                cp_input.live_local_tokens = 3
+                model = NS(
+                    capture_aux_hidden_states=True,
+                    pp_group=NS(is_last_rank=True),
+                    lm_head=object(),
+                    logits_processor=Mock(
+                        side_effect=lambda ids, h, _lm, _meta, aux, **_k: (
+                            ids,
+                            h,
+                            aux,
+                        )
+                    ),
+                )
+                runner = NS(
+                    prefill_cp_bcg_input=cp_input,
+                    model_runner=NS(model=model),
+                    _prefill_forward_context=lambda *_a, **_k: nullcontext(),
+                    backend=NS(
+                        replay=lambda *_a, **_k: (
+                            rank_outputs[rank],
+                            [rank_outputs[rank]],
+                        )
+                    ),
+                )
+                with (
+                    simulated_collective(
+                        strategy,
+                        NS(attn_cp_metadata=cp_input.live_cp_metadata),
+                        global_hidden,
+                    ),
+                    patch(
+                        "sglang.srt.layers.cp.bcg.bcg.get_parallel",
+                        return_value=NS(attn_cp_rank=rank, attn_cp_size=4),
+                    ),
+                    patch(
+                        "sglang.srt.layers.cp.bcg.bcg.torch.cuda.current_stream",
+                        return_value=None,
+                    ),
+                ):
+                    ids_out, gathered_out, aux_out = execute_prefill_cp_bcg(
+                        runner,
+                        live_batch,
+                        static_batch,
+                        static_num_tokens=16,
+                        raw_num_tokens=10,
+                    )
+                torch.testing.assert_close(ids_out, torch.arange(100, 110))
+                torch.testing.assert_close(gathered_out, global_hidden)
+                torch.testing.assert_close(aux_out[0], global_hidden)
+                self.assertEqual(int(static_batch.attn_cp_metadata.total_seq_lens), 16)
+
 
 if __name__ == "__main__":
     unittest.main()
