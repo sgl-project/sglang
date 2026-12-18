@@ -266,7 +266,7 @@ class TestTileLangDSABatchInvariant(CustomTestCase):
 
         torch.manual_seed(11)
         heads, d_v = 64, 256
-        # 2,112 = GLM-5.3's 2,048 selected keys plus its padded tail columns: 33 blocks.
+        # 2,112 = GLM-5.3-Flash's 2,048 selected keys plus its padded tail columns: 33 blocks.
         for topk, use_fp8 in itertools.product((2048, 2112), (False, True)):
             with (
                 self.subTest(topk=topk, use_fp8=use_fp8),

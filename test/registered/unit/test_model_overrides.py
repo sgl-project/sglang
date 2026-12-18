@@ -918,7 +918,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _deterministic_attention_backend(view)
 
     def test_deterministic_dsa_runs_without_the_radix_cache(self):
-        """An accepted dsa setup on an absorbed-MLA model (GLM-5.3) must neither be
+        """An accepted dsa setup on an absorbed-MLA model (GLM-5.3-Flash) must neither be
         refused nor keep the radix cache: an extend from a cached prefix is not yet
         verified to give a cold run's bits there."""
         from sglang.srt.arg_groups import attention_hook
@@ -928,7 +928,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             enable_deterministic_inference=True,
             enable_aiter_allreduce_fusion=False,
             enable_mixed_chunk=False,
-            model_path="zai-org/GLM-5.3",
+            model_path="amd/GLM-5.3-Flash-Quark-MXFP4",
             attention_backend="dsa",
             tp_size=1,
         )

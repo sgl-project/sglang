@@ -102,7 +102,7 @@ _BATCH_INVARIANT_MAX_GROUPS = 4
 
 def _batch_invariant_inner_iter(ni: int) -> int:
     """The smallest divisor of ni that leaves at most _BATCH_INVARIANT_MAX_GROUPS
-    groups (ni is 33 for GLM-5.3's 2,048 + tail index columns, so not a power of 2)."""
+    groups (ni is 33 for GLM-5.3-Flash's 2,048 + tail index columns, so not a power of 2)."""
     lowest = -(-ni // _BATCH_INVARIANT_MAX_GROUPS)
     return next(d for d in range(lowest, ni + 1) if ni % d == 0)
 
