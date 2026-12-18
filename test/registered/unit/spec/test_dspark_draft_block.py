@@ -482,7 +482,7 @@ class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
         self.assertIsNone(draft.markov_head.vocab_shard)
 
     def test_dspark_subclass_keeps_whole_vocab_on_hip(self):
-        """Only DSparkDraftModel, the one architecture evaluated end-to-end, shards on ROCm."""
+        """Subclasses of DSparkDraftModel do not inherit ROCm sharding automatically."""
         draft = self._make_stub_draft(vocab_size=16, draft_cls=Qwen3DSparkModel)
         lm_head = self._make_stub_lm_head(
             rank=1, tp_size=2, org_vocab_size=16, org_per_rank=8
