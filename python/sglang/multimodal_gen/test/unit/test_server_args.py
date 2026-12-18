@@ -274,10 +274,25 @@ class TestSchedulerEndpoints(unittest.TestCase):
         for name, value in (
             ("disagg_role", RoleType.SERVER),
             ("disagg_mode", True),
+            ("stage_deployment", "deployment.json"),
             ("nnodes", 2),
         ):
             with self.subTest(name=name), patch.object(args, name, value):
                 self.assertFalse(args._scheduler_port_is_ephemeral())
+
+    def test_stage_worker_scheduler_port_is_left_to_the_os(self):
+        """Only the coordinator of a stage deployment is dialed at its scheduler
+        port. Workers started together on a host would otherwise probe the same
+        range and can draw the same port."""
+        args = _from_dict_without_model_resolution({"model_path": "test/model"})
+        with patch.object(args, "stage_deployment", "deployment.json"):
+            self.assertFalse(args._scheduler_port_is_ephemeral())
+            for selector in ("stage_role", "stage_node"):
+                with (
+                    self.subTest(selector=selector),
+                    patch.object(args, selector, "text"),
+                ):
+                    self.assertTrue(args._scheduler_port_is_ephemeral())
 
 
 class TestServerArgsPathExpansion(_CudaPlatformTestCase):
@@ -3750,6 +3765,48 @@ class TestPerRoleParallelism(unittest.TestCase):
 
     def _from_dict(self, kwargs):
         return _from_dict_without_model_resolution(kwargs)
+
+    def test_stage_role_rebuilds_defaults_and_isolates_model_config(self):
+        def config(kwargs):
+            if "pipeline_config" in kwargs:
+                return kwargs["pipeline_config"]
+            return (
+                ZImagePipelineConfig()
+                if kwargs["model_path"] == "/image"
+                else WanT2V480PConfig()
+            )
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", side_effect=config),
+            patch.object(ServerArgs, "_model_default_uses_cfg", return_value=True),
+            mock_cuda_platform(),
+        ):
+            source = ServerArgs.from_kwargs(
+                model_path="/video",
+                stage_deployment="pools.json",
+                num_gpus=2,
+                attention_backend="TORCH_SDPA",
+                disagg_timeout=17,
+            )
+            worker = source.for_stage_role("text", num_gpus=1)
+            self.assertEqual(worker.num_gpus, 1)
+            self.assertEqual(
+                worker.tp_size * worker.sp_degree * worker.cfg_parallel_degree, 1
+            )
+            self.assertEqual(worker.attention_backend, "TORCH_SDPA")
+            self.assertIsNot(worker.pipeline_config, source.pipeline_config)
+            image = source.for_stage_role("image", model_path="/image", num_gpus=1)
+            self.assertIsInstance(image.pipeline_config, ZImagePipelineConfig)
+            self.assertIsInstance(source.pipeline_config, WanT2V480PConfig)
+            self.assertFalse(image.is_arg_explicitly_set("attention_backend"))
+            self.assertEqual(image.disagg_timeout, 17)
+            self.assertEqual(image.stage_deployment, "pools.json")
+            overridden = source.for_stage_role(
+                "image", model_path="/image", pipeline_config=image.pipeline_config
+            )
+            self.assertIsNot(overridden.pipeline_config, image.pipeline_config)
+            self.assertEqual(source.num_gpus, 2)
+            self.assertIsNone(source.stage_role)
 
     def test_role_derivation_recalculates_automatic_topology(self):
         with (
