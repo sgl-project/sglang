@@ -48,6 +48,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -268,6 +269,7 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
         )
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         self._compiled_fn = None
         self._compile_config = None
         self._language_model = None
