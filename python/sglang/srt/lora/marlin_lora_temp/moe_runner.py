@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.layers.moe.utils import select_marlin_block_size_m
 from sglang.srt.lora.marlin_lora_temp.policy import (
     use_post_reduce_down_delta,
 )
@@ -325,9 +326,11 @@ def fused_experts_experimental_sgl_marlin_lora(
     )
     staged_down_shrink = two_stream and (factored_shared_outer or post_reduce_down)
 
-    for block_size_m in [8, 16, 32, 48, 64]:
-        if M * topk / E / block_size_m < 0.9:
-            break
+    block_size_m = select_marlin_block_size_m(
+        M,
+        topk,
+        global_experts if ep_active else E,
+    )
 
     gate_up_delta = None
     lora_event = None
