@@ -474,10 +474,11 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
 
     /// Mamba data stays on the original leaf; the new prefix node gets none.
     /// Evict shallow Mamba device checkpoints beyond the per-path cap on the
-    /// tail's root path; Full KV, host backups, the tail, forks, locked nodes,
-    /// and device leaves are preserved (a best-effort soft cap). With
-    /// `mamba_path_cap_counts_host`, host copies count toward the cap too and
-    /// a capped state loses its host copy unless that copy is locked or in flight.
+    /// tail's root path; Full KV, host backups, the tail, forks (or the nearest
+    /// state ancestor above a stateless fork), locked nodes, and device leaves
+    /// are preserved (a best-effort soft cap). With `mamba_path_cap_counts_host`,
+    /// host copies count toward the cap too and a capped state loses its host
+    /// copy unless that copy is locked or in flight.
     fn evict_excess_path_states(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
@@ -490,8 +491,9 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             return;
         };
         let count_host = tree_core.mamba_path_cap_counts_host;
-        // Mamba-value holders on the root path, tail-first.
-        let mut holders: Vec<NodeIdx_> = Vec::new();
+        // (node, protects_fork): holders on the root path, tail-first.
+        let mut holders: Vec<(NodeIdx_, bool)> = Vec::new();
+        let mut seen_fork_below = false;
         let mut cursor = Some(tail_node_id);
         while let Some(node_id) = cursor {
             let node = tree_core.arena.node(node_id);
@@ -501,7 +503,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             let host_holder =
                 (self.mamba_host_only_checkpoint || count_host) && node.has_host_value(MAMBA);
             if node.has_device_value(MAMBA) || host_holder {
-                holders.push(node_id);
+                holders.push((node_id, seen_fork_below));
+                seen_fork_below = false;
+            } else if node.children.len() > 1 {
+                seen_fork_below = true;
             }
             cursor = node.parent;
         }
@@ -511,13 +516,13 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         }
         // Cache-level apply: the counts are not reported, only the frees.
         let mut tracker: HashMap<ComponentType, usize> = HashMap::new();
-        for &node_id in holders.iter().rev() {
+        for &(node_id, protects_fork) in holders.iter().rev() {
             if excess == 0 || node_id == tail_node_id {
                 break;
             }
             let node = tree_core.arena.node(node_id);
             let has_device = node.has_device_value(MAMBA);
-            if node.device_lock_ref(MAMBA) > 0 || node.children.len() != 1 {
+            if node.device_lock_ref(MAMBA) > 0 || node.children.len() != 1 || protects_fork {
                 continue;
             }
             // With count_host, a host copy in flight (backup or load-back) also stays.
