@@ -35,6 +35,23 @@ class TestGumbelContextBudget(CustomTestCase):
             self.assertEqual(state.context_history_positions.shape, (expected,))
         self.assertEqual(WatermarkDetector("1").max_contexts, 4096)
 
+    def test_pd_handoff_compares_effective_budget(self):
+        def settings(budget, width):
+            features = ExecFeatures(watermark_max_contexts=budget)
+            engine = adapter.make_engine(
+                features,
+                max_num_reqs=1,
+                max_contexts_per_req=width,
+                vocab_size=8,
+                device="cpu",
+            )
+            return engine.handoff_settings(features)
+
+        prefill = settings(8192, 4096)
+        self.assertEqual(prefill, settings(4096, 8192))
+        self.assertNotEqual(prefill, settings(8192, 8192))
+        self.assertNotEqual(prefill, settings(2048, 4096))
+
     def test_retracted_request_and_detector_cross_4096(self):
         budget = 4100
         args = ServerArgs(
@@ -64,7 +81,7 @@ class TestGumbelContextBudget(CustomTestCase):
             output_ids=output,
             sampling_params=SimpleNamespace(watermark=None, top_k=2),
         )
-        history = adapter._retracted_context_hashes(req, features)
+        history = adapter._committed_context_hashes(req, features)
         self.assertEqual(len(history), budget - 1)
         slot = torch.tensor([0])
         state.init_from_prompt(slot, [[output[-1]]], [history])
@@ -104,7 +121,7 @@ class TestGumbelContextBudget(CustomTestCase):
         self.assertTrue(result.prefix_limit_reached)
         self.assertEqual(result, detect(output + [0], **kwargs))
         req.output_ids = output + [0]
-        self.assertEqual(len(adapter._retracted_context_hashes(req, features)), budget)
+        self.assertEqual(len(adapter._committed_context_hashes(req, features)), budget)
 
     def test_invalid_budgets(self):
         for value in (True, 0, -1, 1.5, "8192"):

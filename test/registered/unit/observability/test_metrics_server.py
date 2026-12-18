@@ -253,7 +253,7 @@ class TestDedicatedMetricsServer(CustomTestCase):
                 ):
                     # Set serving_chat_class on tokenizer_manager stub so OpenAI handlers initialize cleanly.
                     http_server._global_state.tokenizer_manager = SimpleNamespace(
-                        serving_chat_class=lambda *a, **kw: None,
+                        serving_chat_class=lambda *a, **kw: SimpleNamespace(),
                         server_args=sa,
                     )
                     asyncio.run(run_lifespan())
