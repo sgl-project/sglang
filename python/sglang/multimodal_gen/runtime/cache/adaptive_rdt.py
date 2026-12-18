@@ -24,24 +24,24 @@ class AdaptiveRDT:
         self.ratio = None
         self.ema_lambda = 0.9
         self.ema_ratio = None
-        self.records = []
-        self.decisions = []
         self.tp_sp_group = None
 
     def capture_input(self, module, args, output):
-
         self.current_x = output.detach().clone()
         if self.prev_x is not None:
-            self.delta_x = self.global_mean_abs(self.prev_x.float() - self.current_x.float())
+            self.delta_x = self.global_mean_abs(
+                self.prev_x.float() - self.current_x.float()
+            )
 
             if self.current_g is not None and self.current_scale is not None:
-                self.B += (self.current_g * self.delta_x) / (self.current_scale + self.eps)
+                self.B += (self.current_g * self.delta_x) / (
+                    self.current_scale + self.eps
+                )
         self.prev_x = self.current_x.clone()
 
     def capture_output(self, module, args, output):
-        
         self.current_y = output.detach().clone()
-        if (self.anchor_x is not None and self.anchor_y is not None):
+        if self.anchor_x is not None and self.anchor_y is not None:
             dy = self.global_mean_abs(self.current_y.float() - self.anchor_y.float())
             dx = self.global_mean_abs(self.current_x.float() - self.anchor_x.float())
             self.current_g = dy / (dx + self.eps)
@@ -54,7 +54,7 @@ class AdaptiveRDT:
 
     def global_mean_abs(self, tensor):
         sum_elem = tensor.abs().sum()
-        num_elem = torch.tensor(tensor.numel(),device=tensor.device)
+        num_elem = torch.tensor(tensor.numel(), device=tensor.device)
         if self.tp_sp_group is not None:
             dist.all_reduce(sum_elem, op=dist.ReduceOp.SUM, group=self.tp_sp_group)
             dist.all_reduce(num_elem, op=dist.ReduceOp.SUM, group=self.tp_sp_group)
@@ -65,15 +65,15 @@ class AdaptiveRDT:
         if self.tp_sp_group is not None:
             dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=self.tp_sp_group)
         return tensor
-    
-    def observe_prediction(self, r_hat, buffer, step):
+
+    def observe_prediction(self, r_hat, buffer):
         if r_hat is None or not torch.is_tensor(self.last_B):
             return
         assert r_hat.shape == buffer.shape == self.current_y.shape
 
         error = self.global_sum((r_hat.float() - buffer.float()).pow(2).sum())
         norm_y = self.global_sum(self.current_y.float().pow(2).sum())
-        self.current_error = (error / (norm_y + self.eps))
+        self.current_error = error / (norm_y + self.eps)
 
         self.ratio = torch.where(
             self.last_B > self.eps,
@@ -86,39 +86,22 @@ class AdaptiveRDT:
                 + (1 - self.ema_lambda) * self.ratio
             )
         else:
-            average = self.ema_lambda * self.ema_ratio + (1 - self.ema_lambda) * self.ratio
+            average = (
+                self.ema_lambda * self.ema_ratio + (1 - self.ema_lambda) * self.ratio
+            )
             average = torch.where(torch.isfinite(self.ema_ratio), average, self.ratio)
-            self.ema_ratio = torch.where(torch.isfinite(self.ratio), average, self.ema_ratio)
+            self.ema_ratio = torch.where(
+                torch.isfinite(self.ratio), average, self.ema_ratio
+            )
 
-        desired_rdt = (self.initial_rdt / (self.ema_ratio + self.eps)).clamp(min=0.01, max=1.0)
+        desired_rdt = (self.initial_rdt / (self.ema_ratio + self.eps)).clamp(
+            min=0.01, max=1.0
+        )
         self.rdt = torch.where(
-            torch.isfinite(self.ema_ratio), desired_rdt,
+            torch.isfinite(self.ema_ratio),
+            desired_rdt,
             torch.full_like(self.ema_ratio, self.initial_rdt),
         )
-        self.records.append((step, self.last_B, self.current_error, self.ratio, self.ema_ratio, self.rdt))
-
-    def flush(self, logger):
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        if self.decisions:
-            values = torch.stack([torch.stack(row[3:]) for row in self.decisions]).cpu().tolist()
-            for (step, mode, reason, *_), (B, rdt) in zip(self.decisions, values):
-                print(
-                    f"[AdaptiveRDT decision] rank={rank} step={step} mode={mode} "
-                    f"reason={reason} B={B:g} rdt_used={rdt:g}",
-                    flush=True,
-                )
-            self.decisions.clear()
-        if not self.records:
-            return
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        values = torch.stack([torch.stack(row[1:]) for row in self.records]).cpu().tolist()
-        for (step, *_), (B, E, ratio, ema, rdt) in zip(self.records, values):
-            print(
-                f"[AdaptiveRDT] rank={rank} step={step} "
-                f"B={B:g} E={E:g} ratio={ratio:g} ema={ema:g} rdt={rdt:g}",
-                flush=True,
-            )
-        self.records.clear()
 
     def reset(self):
         self.prev_x = None
@@ -135,5 +118,3 @@ class AdaptiveRDT:
         self.ratio = None
         self.ema_ratio = None
         self.rdt = self.initial_rdt
-        self.records = []
-        self.decisions = []
