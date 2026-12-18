@@ -25,9 +25,7 @@ export const config = {
     { id: "gguf",  label: "GGUF Q4_K" },
   ],
 
-  // Python only: no published image carries sglang#59492 yet. Restore "docker" and
-  // add `dockerImages` once one does.
-  runModes: ["python"],
+  runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
 
   strategies: [
     { id: "standard", label: "Standard" },
@@ -72,6 +70,7 @@ export const config = {
   placeholders: {
     HOST_IP:    { target: "command", label: "Bind host",         default: "0.0.0.0" },
     PORT:       { target: "command", label: "Bind port",         default: "30000" },
+    HF_TOKEN:   { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
     DRAFT_PATH: { target: "command", label: "DFlash-2 draft (BF16)", default: "meta-models/Muse-Glimmer-1.5-30B-assistant" },
     NVFP4_DRAFT_PATH: { target: "command", label: "DFlash-2 draft (NVFP4)", default: "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant" },
     CURL_HOST:  { target: "curl",    label: "Server host",       default: "localhost" },
@@ -93,6 +92,16 @@ export const config = {
   --num-prompts {{NUM_PROMPTS}} --max-concurrency {{MAX_CONCURRENCY}} \\
   --flush-cache`,
     numPromptsByConc: { 1: 8, 16: 32, 64: 128, 256: 512, 1024: 2048, 4096: 4096 },
+  },
+
+  // Built from sglang#59492 (refs/pull/59492/head); rebuild when that PR moves.
+  dockerImages: {
+    b200:        "lmsysorg/sglang:dev-muse-glimmer-15",
+    h200:        "lmsysorg/sglang:dev-muse-glimmer-15",
+    rtx5090:     "lmsysorg/sglang:dev-muse-glimmer-15",
+    rtxpro6000:  "lmsysorg/sglang:dev-muse-glimmer-15",
+    // GB10 needs the aarch64 manifest under this tag.
+    "dgx-spark": "lmsysorg/sglang:dev-muse-glimmer-15",
   },
 
   github: {
