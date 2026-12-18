@@ -32,9 +32,19 @@ SHAPES = {
     (6144, 4096): ((16, 2), (48, 4)),
 }
 SHAPES_TWO_STEP = {
-    (4096, 4096): ((65, 128, "p32hq4"), (129, 255, "p32h2q4")),
+    (4096, 4096): (
+        (256, 256, "hq_e3RQD"),
+        (65, 128, "p32hq4"),
+        (129, 255, "p32h2q4"),
+    ),
     (2048, 4096): ((145, 256, "p32hq4"),),
     (4096, 1536): (
+        (65, 67, "hq_e3QD"),
+        (69, 128, "hq_e3QD"),
+        (197, 197, "hq_e3RQD"),
+        (205, 205, "hq_e3RQD"),
+        (225, 225, "hq_e3RQD"),
+        (235, 235, "hq_e3RQD"),
         (70, 89, "g5"),
         (90, 128, "p32hq4"),
         (129, 144, "g5"),
@@ -44,12 +54,30 @@ SHAPES_TWO_STEP = {
         (256, 256, "hb_e2"),
     ),
     (4096, 3072): (
+        (65, 71, "hq_e3QD"),
+        (74, 74, "hq_e3QD"),
+        (77, 79, "hq_e3QD"),
+        (83, 85, "hq_e3QD"),
+        (87, 88, "hq_e3QD"),
+        (91, 96, "hq_e3QD"),
+        (99, 101, "hq_e3QD"),
+        (106, 106, "hq_e3QD"),
+        (110, 110, "hq_e3QD"),
+        (116, 117, "hq_e3QD"),
+        (119, 119, "hq_e3QD"),
+        (123, 123, "hq_e3QD"),
+        (126, 126, "hq_e3QD"),
+        (128, 128, "hq_e3QD"),
+        (256, 256, "hq_e3RQD"),
         (65, 128, "p32hq4"),
         (129, 191, "p32h2q4"),
         (192, 192, "hb_e2"),
         (193, 255, "p32h2q4"),
     ),
     (6144, 4096): (
+        (66, 66, "hq_e3QD"),
+        (68, 68, "hq_e3QD"),
+        (161, 191, "hq_e3RQD"),
         (49, 96, "p32hq4"),
         (97, 160, "p32h2q4"),
         (193, 232, "p32h2"),
@@ -58,6 +86,7 @@ SHAPES_TWO_STEP = {
 }
 _TWO_STEP_CO = "smallm_fp8_bs_gfx942_two_step.co"
 _TWO_STEP_HB_CO = "smallm_fp8_bs_gfx942_two_step_hb.co"
+_TWO_STEP_QKP_CO = "smallm_fp8_bs_gfx942_two_step_qkp.co"
 _TWO_STEP_GEMM = {
     "g5": (16, 64, 256),
     "p32hq4": (32, 64, 256),
@@ -65,6 +94,8 @@ _TWO_STEP_GEMM = {
     "p32h": (32, 64, 256),
     "p32h2": (32, 64, 128),
     "hb_e2": (32, 64, 256),
+    "hq_e3QD": (32, 64, 256),
+    "hq_e3RQD": (64, 64, 256),
 }
 _fns = {}
 logger = logging.getLogger(__name__)
@@ -138,7 +169,11 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         return None
     fn = _fns.get(key)
     if fn is None:
-        if gemm and gemm.startswith("hb_"):
+        if gemm and gemm.startswith("hq_"):
+            cos = (_TWO_STEP_QKP_CO, _TWO_STEP_HB_CO)
+            rows = _TWO_STEP_GEMM[gemm][0]
+            names = (f"m3l_qkp_m{rows}_k{K}", f"m3l_hb_{gemm[3:]}_k{K}")
+        elif gemm and gemm.startswith("hb_"):
             cos = (_TWO_STEP_CO, _TWO_STEP_HB_CO)
             names = (f"m3l_tk_qk_k{K}", f"m3l_{gemm}_k{K}")
         elif gemm:
@@ -168,11 +203,12 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     stream = torch.cuda.current_stream().cuda_stream
     if gemm:
-        q = torch.empty(M, K, dtype=torch.float8_e4m3fnuz, device=x.device)
+        rows, cols, threads = _TWO_STEP_GEMM[gemm]
+        q_rows = (M + rows - 1) // rows * rows if gemm.startswith("hq_") else M
+        q = torch.empty(q_rows, K, dtype=torch.float8_e4m3fnuz, device=x.device)
         xs = torch.empty(M, K // 128, dtype=torch.float32, device=x.device)
         qargs = QuantArgs(x.data_ptr(), q.data_ptr(), xs.data_ptr(), M)
         fn[0].launch((K // 128, (M + 15) // 16), qargs, stream, block=64)
-        rows, cols, threads = _TWO_STEP_GEMM[gemm]
         gargs = GemmArgs(
             q.data_ptr(),
             xs.data_ptr(),
