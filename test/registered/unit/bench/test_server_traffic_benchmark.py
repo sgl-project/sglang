@@ -2,24 +2,33 @@
 
 import argparse
 import asyncio
+import itertools
 import json
 import os
+import random
 import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import patch
+
+import numpy as np
 
 from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
+from sglang.benchmark.datasets.generated_shared_prefix import (
+    sample_generated_shared_prefix_requests,
+)
+from sglang.benchmark.options import LoraArgs
 from sglang.benchmark.server_traffic import benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 # Gap between the two trace rows; far above the stub server's response time.
 TRACE_GAP_MS = 400.0
@@ -38,6 +47,7 @@ class _ServerHandler(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.arrivals.append((body["messages"][0]["content"], arrival))
+        self.server.models.append(body["model"])
         message = {"role": "assistant", "content": "hi"}
         choice = {"index": 0, "message": message, "finish_reason": "length"}
         usage = {"completion_tokens": 1, "prompt_tokens": 1}
@@ -59,11 +69,18 @@ class _Tokenizer:
     def encode(self, text, add_special_tokens=False):
         return text.split()
 
+    def get_vocab(self):
+        return {f"v{i}": i for i in range(64)}
+
+    def decode(self, ids):
+        return " ".join(f"v{i}" for i in ids)
+
 
 class _BenchmarkRunTestCase(CustomTestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ServerHandler)
         self.server.arrivals = []
+        self.server.models = []
         self.server.flushes = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -136,6 +153,79 @@ class TestServerTrafficCiCacheFlush(_BenchmarkRunTestCase):
                 self.server.flushes.clear()
                 self._run([row], backend="sglang-oai-chat")
                 self.assertEqual(len(self.server.flushes), flushes)
+
+
+class TestServerTrafficLoraSampling(_BenchmarkRunTestCase):
+    def test_dataset_cache_does_not_change_adapter_assignments(self):
+        """Cold and warm dataset caches must send the same prompts to each adapter."""
+        self.addCleanup(random.setstate, random.getstate())
+        self.addCleanup(np.random.set_state, np.random.get_state())
+        cache = Path(self.output_dir.name) / "dataset.pkl"
+        runs = []
+        for _ in range(2):
+            random.seed(42)
+            np.random.seed(42)
+            with patch(
+                "sglang.benchmark.datasets.generated_shared_prefix.get_gen_prefix_cache_path",
+                return_value=cache,
+            ):
+                rows = sample_generated_shared_prefix_requests(
+                    num_groups=2,
+                    prompts_per_group=16,
+                    system_prompt_len=16,
+                    question_len=8,
+                    output_len=8,
+                    range_ratio=1.0,
+                    tokenizer=_Tokenizer(),
+                    seed=42,
+                )
+            self.server.arrivals.clear()
+            self.server.models.clear()
+            result = self._run(
+                rows,
+                backend="vllm-chat",
+                lora_name=["adapter-a", "adapter-b", "adapter-c"],
+                seed=42,
+                max_concurrency=1,
+            )
+            self.assertEqual(result["completed"], len(rows))
+            runs.append((list(self.server.arrivals), list(self.server.models)))
+        self.assertEqual(
+            [prompt for prompt, _ in runs[0][0]],
+            [prompt for prompt, _ in runs[1][0]],
+        )
+        self.assertEqual(runs[0][1], runs[1][1])
+
+
+class TestLoraSampling(CustomTestCase):
+    def test_sampling_is_independent_of_global_rng_draws(self):
+        """Adapter draws must neither consume nor depend on request-timing RNG state."""
+        self.addCleanup(random.setstate, random.getstate())
+        self.addCleanup(np.random.set_state, np.random.get_state())
+        for distribution in ("uniform", "skewed", "distinct"):
+            with self.subTest(distribution=distribution):
+                args = LoraArgs(
+                    lora_name=["adapter-a", "adapter-b", "adapter-c"],
+                    lora_request_distribution=distribution,
+                )
+                reference = list(itertools.islice(args.sample_lora_names(seed=42), 32))
+                samples = args.sample_lora_names(seed=42)
+                actual = []
+                for _ in reference:
+                    random.random()
+                    np.random.random()
+                    python_state = random.getstate()
+                    numpy_state = np.random.get_state()
+                    actual.append(next(samples))
+                    self.assertEqual(random.getstate(), python_state)
+                    np.testing.assert_equal(np.random.get_state(), numpy_state)
+                self.assertEqual(actual, reference)
+                other_seed = list(itertools.islice(args.sample_lora_names(seed=43), 32))
+                if distribution == "distinct":
+                    self.assertEqual(actual[:6], args.lora_name * 2)
+                    self.assertEqual(actual, other_seed)
+                else:
+                    self.assertNotEqual(actual, other_seed)
 
 
 class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
