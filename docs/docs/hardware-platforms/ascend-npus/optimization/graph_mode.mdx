@@ -1,0 +1,242 @@
+---
+title: "Graph Mode"
+metatags:
+  description: "How SGLang captures and replays decode graphs on Ascend NPU: enabling graph mode, sizing the capture list, updating graph inputs at replay, profiling a graph, and troubleshooting capture failures"
+---
+
+Decode is launch-bound: every step launches hundreds of small kernels for a batch that is
+often only a handful of requests. **Graph mode** records the whole decode step once and
+replays it as a single device-side call, removing that per-step launch overhead.
+
+On Ascend NPU, SGLang captures with `torch.npu.NPUGraph` — the NPU counterpart of CUDA
+Graphs — through a dedicated backend. This page covers what that backend does, how to turn
+it on and size it, how graph inputs are updated between replays, how to profile a graph, and
+what the common capture failures mean.
+
+<Note>
+
+Graph mode is a **decode-side** optimization. Prefill graphs exist but are off by default on
+Ascend; leave them off unless you have measured a prefill launch bottleneck.
+
+</Note>
+
+## How Graph Mode Works on Ascend
+
+SGLang does not capture one graph for all batch sizes. It captures **one graph per decode
+batch shape**, then at serving time picks the smallest captured graph that fits the live
+batch and pads up to it.
+
+The Ascend **decode** implementation lives in
+[`npu_cudagraph_backend.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py)
+and is selected automatically whenever the device is `npu` — for decode, the backend name
+you pass for CUDA (`full` / `breakable`) does not change this, because only the full-graph
+style is wired for NPU decode today.
+
+Prefill is different: NPU ships a separate
+[`BreakableNPUGraphBackend`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py)
+and accepts **only** `breakable`, so `breakable` is not ignored on NPU — it is the one
+prefill style that works. See [Prefill Graphs](#prefill-graphs).
+
+The lifecycle has four stages:
+
+| Stage | What happens | Where it runs |
+|---|---|---|
+| **Warmup** | The decode step runs twice outside capture so kernels are loaded and one-time setup is paid before recording | Startup |
+| **Capture** | `torch.npu.graph(...)` records the step into a `torch.npu.NPUGraph`; all graphs share one memory pool handle | Startup |
+| **Replay** | The recorded graph is replayed for a matching batch shape; no Python-side kernel launches | Every decode step |
+| **Input update** | KV lengths are rebound onto the recorded graph before replay, so one graph serves many sequence lengths | Every replay |
+
+Two details matter in practice:
+
+- **Graphs share a pool.** Every captured graph allocates out of the same
+  `graph_pool_handle()`, so the pool is sized for the **largest** captured batch, not the sum
+  of all graphs. This is why raising the capture ceiling costs memory roughly linearly in the
+  largest batch size, not in the number of graphs.
+- **Capture is streamed.** Capture happens on a dedicated capture stream; if the release/resume
+  memory saver is enabled, the capture is routed through it so graph buffers can be released
+  and re-acquired like any other pool.
+
+## Enabling Graph Mode
+
+Graph mode is on by default for decode. The only thing you normally set is the **capture
+ceiling** — how large a batch the graphs cover:
+
+```bash
+python -m sglang.launch_server \
+  --model-path <model> \
+  --cuda-graph-max-bs-decode 64
+```
+
+Batches larger than the ceiling do not fail; they run **eager**. That is the trade-off: a
+higher ceiling buys lower per-step latency across more concurrency, at the cost of graph pool
+memory.
+
+### Choosing the capture ceiling
+
+| Situation | What to set | Why |
+|---|---|---|
+| Latency-sensitive online serving | `--cuda-graph-max-bs-decode` at or slightly above your expected peak concurrency | Every request inside the ceiling avoids launch overhead |
+| Throughput-oriented offline batches | A small ceiling (or `--disable-decode-cuda-graph`) | Large batches are compute-bound; graphs buy little and cost memory |
+| Memory-constrained deployment | Lower the ceiling first, then `--mem-fraction-static` | Graph pool competes with KV cache for the same device memory |
+| Debugging a numerical difference | `--disable-decode-cuda-graph` | Confirms whether the difference comes from the graph path |
+
+### Explicit capture lists
+
+If you know your traffic, capture exactly the batch sizes you serve instead of a bucketed
+list:
+
+```bash
+python -m sglang.launch_server \
+  --model-path <model> \
+  --cuda-graph-bs-decode 1 2 4 8 16 32
+```
+
+An explicit list replaces the default bucketing. Sizes that no live batch can reach are
+wasted pool memory, and a batch that fits no captured size runs eagerly — so keep the list
+dense at low batch sizes, where launch overhead dominates.
+
+### Disabling graph mode per phase
+
+```bash
+# Decode only (keeps prefill eager)
+--disable-decode-cuda-graph
+
+# Prefill only
+--disable-prefill-cuda-graph
+```
+
+<Note>
+
+On Ascend, `--disable-prefill-cuda-graph` is usually redundant — the default prefill backend
+is `disabled` off CUDA, so prefill graphs start off. It is still the right switch to set
+explicitly in a script you share with CUDA users.
+
+</Note>
+
+### Prefill graphs
+
+Prefill graphs are **opt-in** on NPU and use a different backend. Enable them with:
+
+```bash
+--cuda-graph-backend-prefill breakable
+```
+
+`breakable` is the **only** prefill backend NPU accepts; passing `full` or `disabled` to
+`--cuda-graph-backend-prefill` raises `NPU prefill graph only supports 'breakable'`. The
+capture splits the prefill forward at eager break points rather than recording it as one
+graph, which is why the checks below apply.
+
+Two constraints are enforced at startup, before any capture happens:
+
+- **`--enable-torch-compile` is incompatible.** Breakable capture depends on the eager break
+  points that `torch.compile` would fuse away, so the combination fails with
+  `breakable NPU prefill graph does not support torch.compile`. Disable one of the two.
+  NPU *decode* still compiles through `NPUGraphRunner`, so turning compile off for prefill
+  does not cost you decode compilation.
+- **With the `ascend_ops` MoE backend, prefill must be `allgather`.** The `alltoallv` path
+  sizes its buffers from live per-expert counts read on the host, which a captured segment
+  cannot do. Since `alltoallv` is the default (`--moe-ascend-ops-config` defaults to
+  `{"prefill": "alltoallv"}`), opt in explicitly:
+
+  ```bash
+  --moe-a2a-backend ascend_ops \
+  --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+  --cuda-graph-backend-prefill breakable
+  ```
+
+  With the default `alltoallv` prefill, enabling breakable prefill fails with
+  `breakable NPU prefill graph requires ascend_ops prefill=allgather`.
+
+## Updating Graph Inputs at Replay
+
+A captured graph has its inputs **baked in**. KV sequence lengths change every step, so
+before each replay SGLang rebinds the new lengths onto the recorded graph with
+`NPUGraph.update(...)` and only then replays.
+
+The rebind is asynchronous: the update is submitted to a worker, the replay is issued, and
+the update future is awaited afterwards. A device event fences consecutive replays so a
+graph never replays against a half-updated binding.
+
+Two behaviours follow from this and are worth knowing when you read a trace:
+
+- **The attribute name depends on the model.** Most models update
+  `actual_seq_lengths_kv`. Models whose attention consumes BSND-shaped lengths
+  (MiMoV2 / MiMoV2-Flash / Step3.5, and DSpark target-verify with
+  `SGLANG_NPU_USE_FIAS_V2_BSND=1`) update `actual_seq_kvlen` instead.
+- **Some runners skip the update.** Runners that keep their own metadata (EAGLE draft
+  extend, DFlash) update a different attribute; the backend picks the name per runner type
+  and raises `TypeError: Unsupported NPU graph update runner` if it meets an unknown one.
+
+If you see stale KV lengths after a replay, the usual cause is a model whose attention
+expects the other attribute name — check the two names above before suspecting the graph
+itself.
+
+## Profiling Graph Mode
+
+Graph replay hides per-kernel launch events from a naive timeline, so profiling a
+graph-mode server needs one extra step: **capture the trace with graph replay enabled, then
+filter the timeline by the replay call** rather than by individual kernels.
+
+SGLang's built-in PyTorch Profiler integration works on the NPU graph path; see
+[Performance Profiling](./profiling.mdx) for the endpoint workflow and
+`SGLANG_TORCH_PROFILER_DIR`. When reading the resulting trace:
+
+- The decode step appears as a small number of **replay** entries, each followed by the
+  kernels the graph contains — not as a flat list of launches.
+- **Capture-time** kernels appear once, at startup, and are not part of steady-state
+  latency. Exclude the first few steps from any average.
+- A step that shows individual kernels instead of a replay is a step that ran **eager** —
+  its batch size was outside the capture list. Widen the list or the ceiling before
+  comparing configurations.
+
+For operator-level attribution inside the graph, use the same Ascend PyTorch Profiler flow
+as the eager path; the graph only changes how launches appear, not how operators are
+attributed.
+
+## Troubleshooting
+
+### `capture_bs=[]` assertion at startup
+
+```text
+AssertionError: capture_bs=[]
+```
+
+Every candidate batch size was filtered out, so the capture list is empty. On Ascend the
+filter is batch-size **alignment**: with attention DP or a MoE all-to-all backend, decode
+batches are rounded up to an alignment, and a ceiling smaller than one alignment step leaves
+nothing to capture. Raise `--cuda-graph-max-bs-decode` to at least the alignment and to a
+multiple of it, or remove the feature that imposes the alignment.
+
+### Graph update stream conflicts
+
+```text
+Too many captured graphs cause a conflict in the graph mode update stream.
+```
+
+Each graph is placed on its own stream and the number of streams is bounded, so a very large
+capture list can exhaust them. CANN 8.5 + TorchNPU 2.8 and later resolve this; on older
+stacks, keep the number of captured graphs at 10 or fewer. See
+[the FAQ entry](../faq.mdx) for the full trace.
+
+### `TASK_QUEUE_ENABLE=2` during capture
+
+```text
+Do not support TASK_QUEUE_ENABLE = 2 during NPU graph capture
+```
+
+Level `2` of the task queue is incompatible with capture. Use level `0` or `1`, or restrict
+level `2` to roles that capture no graphs (for example a prefill-only role with prefill
+graphs disabled).
+
+### Out of NPU memory after raising the ceiling
+
+Graph pool memory is taken from the same device memory as the KV cache. Lower
+`--cuda-graph-max-bs-decode` first, then `--mem-fraction-static`; see
+[Out of NPU memory](../faq.mdx) for the allocation-time error and the `npu-smi info` check.
+
+## Related
+
+- [Parameter Tuning](./parameter_tuning.mdx) — where graph knobs sit relative to the rest of
+  the decode configuration.
+- [Performance Profiling](./profiling.mdx) — the profiler workflow used above.
+- [Troubleshooting and FAQ](../faq.mdx) — the full error catalogue for Ascend NPU.
