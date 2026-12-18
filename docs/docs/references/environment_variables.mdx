@@ -85,7 +85,7 @@ SGLang supports various environment variables that can be used to configure its 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | The maximum number of dispatched tokens on each GPU | `"128"` |
-| `SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | The maximum number of dispatched tokens on each GPU for --moe-a2a-backend=flashinfer_nvlink_one_sided | Not set (the larger of `--chunked-prefill-size` and `4096`) |
+| `SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | The maximum number of dispatched tokens on each GPU for `--moe-a2a-backend=flashinfer_nvlink_one_sided` | Not set (the larger of `--chunked-prefill-size` and `4096`) |
 | `SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE` | FlashInfer NVFP4 MegaMOE cross-rank combine wire format. Supported values are `bf16`, `mxfp8`, and `nvfp4`. Quantized formats are incompatible with `SGLANG_FLASHINFER_MEGAMOE_IN_KERNEL_FC2_REDUCE=1`. | `"bf16"` |
 | `SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK` | Per-rank FlashInfer MegaMOE symmetric-workspace token capacity. A value of `0` derives the capacity from the runtime token limits. | `0` |
 | `SGLANG_FLASHINFER_MEGAMOE_DECODE_MAX_TOKENS_PER_RANK` | Per-rank token capacity of an extra, smaller FlashInfer MegaMOE workspace for decode-only forwards of ModelOpt NVFP4 MoE layers, including `nvfp4_online`; other MegaMOE quantizations ignore it with a startup warning. Either `0` (off) or `0 < capacity < main capacity`, where the main capacity is `SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK` or its derived value. Startup rejects a negative value, or one not below a positive `SGLANG_FLASHINFER_MEGAMOE_MAX_TOKENS_PER_RANK`; when that variable is `0` or unset, the main capacity is derived and the check runs when the first MegaMOE layer is built. A forward uses it only when no DP rank extends and every EP rank's batch fits; otherwise it uses the main workspace. Unused (logged once) when MegaMoE startup autotuning runs, since the tuned capacity profiles already serve small batches; it takes effect with `--disable-flashinfer-autotune` or `--flashinfer-autotune-skip-ops flashinfer_megamoe`. | `0` |
@@ -303,7 +303,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
-| `SGLANG_TOOL_STRICT_LEVEL` | Controls the strictness level of tool call parsing and validation. &lt;br&gt;**Level 0**: Off - No strict validation &lt;br&gt;**Level 1**: Function strict - Enables structural tag constraints for all tools (even if none have `strict=True` set) &lt;br&gt;**Level 2**: Parameter strict - Enforces strict parameter validation for all tools, treating them as if they all have `strict=True` set | `0` |
+| `SGLANG_TOOL_STRICT_LEVEL` | Controls the strictness level of tool call parsing and validation.<br />**Level 0**: Off - No strict validation<br />**Level 1**: Function strict - Enables structural tag constraints for all tools (even if none have `strict=True` set)<br />**Level 2**: Parameter strict - Enforces strict parameter validation for all tools, treating them as if they all have `strict=True` set | `0` |
 | `SGLANG_DEFAULT_THINKING` | Enable model thinking/reasoning output by default. | `false` |
 | `SGLANG_MAX_THINK_TOKENS` | Cap on thinking tokens. Negative means unlimited; `0` or greater caps the count. | `-1` |
 
