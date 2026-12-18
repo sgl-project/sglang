@@ -277,7 +277,7 @@ class TestMistralLarge4DPAttention(CustomTestCase):
         lm_head = SimpleNamespace(tp_size=4, use_attn_tp_group=False, org_vocab_size=32)
 
         with get_context().override_server_args():
-            # 1) TP>1 + W2 TP shard enabled: shards the RNN head on lm_head, no gatherer.
+            # TP>1 + W2 TP shard enabled: shards the RNN head on lm_head, no gatherer.
             model, shard_calls = _make_model()
             with (
                 envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True),
@@ -316,47 +316,29 @@ class TestMistralLarge4DPAttention(CustomTestCase):
             )
             self.assertEqual(conf.shape, (2, 64))
 
-            # 2) TP>1 + W2 TP shard off + regular TP lm_head: allocates _base_logits_gatherer.
-            model, shard_calls = _make_model()
-            with (
-                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
-                patch.object(
-                    dspark_mod,
-                    "MultimemAllGatherer",
-                    lambda **kwargs: SimpleNamespace(**kwargs),
-                ),
-                patch.object(dspark_mod, "recommended_max_tokens", return_value=256),
-            ):
-                model.attach_shared_modules(embed_tokens=embed, lm_head=lm_head)
-            self.assertEqual(shard_calls, [])
-            self.assertIsNotNone(model._base_logits_gatherer)
-
-            # 3) TP>1 + W2 TP shard off + DP-attn lm_head: no gatherer.
-            model, shard_calls = _make_model()
-            dp_lm_head = SimpleNamespace(
-                tp_size=4, use_attn_tp_group=True, org_vocab_size=32
+            cases = (
+                (4, False, False, True),
+                (4, True, False, False),
+                (1, False, True, False),
             )
-            with (
-                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
-                patch.object(
-                    dspark_mod,
-                    "MultimemAllGatherer",
-                    lambda **kwargs: SimpleNamespace(**kwargs),
-                ),
-            ):
-                model.attach_shared_modules(embed_tokens=embed, lm_head=dp_lm_head)
-            self.assertEqual(shard_calls, [])
-            self.assertIsNone(model._base_logits_gatherer)
-
-            # 4) Replicated / DP4 draft_tp_context lm_head (tp_size=1): skips both paths.
-            model, shard_calls = _make_model()
-            tp1_lm_head = SimpleNamespace(
-                tp_size=1, use_attn_tp_group=False, org_vocab_size=32
-            )
-            with envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(True):
-                model.attach_shared_modules(embed_tokens=embed, lm_head=tp1_lm_head)
-            self.assertEqual(shard_calls, [])
-            self.assertIsNone(model._base_logits_gatherer)
+            for tp_size, dp_head, shard, expect_gather in cases:
+                with (
+                    self.subTest(tp_size=tp_size, dp_head=dp_head, shard=shard),
+                    envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(shard),
+                    patch.object(dspark_mod, "MultimemAllGatherer"),
+                    patch.object(
+                        dspark_mod, "recommended_max_tokens", return_value=256
+                    ),
+                ):
+                    model, shard_calls = _make_model()
+                    head = SimpleNamespace(
+                        tp_size=tp_size, use_attn_tp_group=dp_head, org_vocab_size=32
+                    )
+                    model.attach_shared_modules(embed_tokens=embed, lm_head=head)
+                    self.assertEqual(shard_calls, [])
+                    self.assertEqual(
+                        model._base_logits_gatherer is not None, expect_gather
+                    )
 
 
 class TestMistralLarge4DSparkRNNHead(CustomTestCase):
@@ -555,8 +537,48 @@ class TestMistralLarge4DSparkWeightReload(CustomTestCase):
         _, w_q2, w_sf2 = dspark_mod._mxfp8_weight_cache[head.markov_w2]
         self.assertIs(w_q2, w_q)
         self.assertIs(w_sf2, w_sf)
-        bf16 = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
+
+        def bf16(t):
+            return t.to(torch.bfloat16).float()
+
         torch.testing.assert_close(bias, bf16(latent) @ bf16(new_w[128:]).t())
+
+    def test_target_only_update_refreshes_shared_mxfp8_head_in_place(self):
+        """Captured draft graphs must see the new target head through the original buffers."""
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        draft = _ml4_dspark_draft()
+        head = draft.lm_head = nn.Linear(32, 128, bias=False)
+        worker = SimpleNamespace(_hosts_draft=True, draft_model=draft)
+        weight = head.weight
+        packed = torch.zeros_like(weight)
+        scales = torch.zeros(128, 1)
+        dspark_mod._mxfp8_weight_cache[head] = (
+            dspark_mod._weight_cache_key(weight),
+            packed,
+            scales,
+        )
+        updated = torch.ones_like(weight)
+        default_weight_loader(weight, updated)
+        with patch.object(
+            dspark_mod,
+            "_mxfp8_quantize_weight",
+            side_effect=lambda w: (
+                w.detach().clone(),
+                w.detach().amax(1, keepdim=True),
+            ),
+        ):
+            DSparkWorkerV2.refresh_weight_copies(SimpleNamespace(_hosts_draft=False))
+            DSparkWorkerV2.refresh_weight_copies(worker)
+
+        _, cached_weight, cached_scales = dspark_mod._mxfp8_weight_cache[head]
+        self.assertIs(cached_weight, packed)
+        self.assertIs(cached_scales, scales)
+        torch.testing.assert_close(packed, updated)
+        torch.testing.assert_close(scales, torch.ones_like(scales))
 
     def test_dspark_lm_head_dtype_none_keeps_native_on_sm100_ml4(self):
         from sglang.srt.arg_groups import speculative_hook

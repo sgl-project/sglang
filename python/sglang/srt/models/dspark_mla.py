@@ -420,6 +420,8 @@ _STACKED_MLP_WEIGHTS = (
     ("gate_up_proj", "up_proj", 1),
 )
 _HEAD_PREFIXES = ("markov_head.", "confidence_head.")
+# The target's modules, attached after the first load; a reload finds them here.
+_TARGET_PREFIXES = ("embed_tokens.", "lm_head.")
 
 
 class MistralDSparkMLADraftModel(DFlashDraftModel):
@@ -461,7 +463,7 @@ class MistralDSparkMLADraftModel(DFlashDraftModel):
 
         missing = []
         for name in params_dict:
-            if name.startswith(_HEAD_PREFIXES):
+            if name.startswith(_HEAD_PREFIXES + _TARGET_PREFIXES):
                 continue
             shards = loaded_shards.get(name, set())
             if None in shards:
@@ -581,7 +583,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
             if target_hidden_is_projected
             else self.project_target_hidden(target_hidden)
         )
-        stacked_kv_a_weight = getattr(self, "_stacked_kv_a_weight", None)
+        stacked_kv_a_weight = self._stacked_kv_a_weight
         latent_pe_all = (
             None
             if stacked_kv_a_weight is None
@@ -591,7 +593,7 @@ class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
                 lambda x: F.linear(x, stacked_kv_a_weight),
             )
         )
-        kv_a_width = getattr(self, "_stacked_kv_a_width", 0)
+        kv_a_width = self._stacked_kv_a_width
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             if latent_pe_all is not None:

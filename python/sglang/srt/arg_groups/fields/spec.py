@@ -31,7 +31,7 @@ class Spec(msgspec.Struct):
     # -------------------------------------------------------------------------
     speculative_algorithm: A[
         Optional[str],
-        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. Or any name registered via `SpeculativeAlgorithm.register`.",
+        "Speculative algorithm. Builtins: EAGLE, EAGLE3, NEXTN, STANDALONE, NGRAM, DFLASH, DSPARK, UNO. DSPINE uses the DFLASH runtime. Or any name registered via `SpeculativeAlgorithm.register`.",
     ] = None
     uno_lora_path: A[Optional[str], "Path to the UNO draft LoRA checkpoint."] = None
     speculative_draft_model_path: A[
@@ -193,9 +193,9 @@ class Spec(msgspec.Struct):
             "window + verify-block rows. On for an all-sliding-window MLA draft on "
             "trtllm_mla / cutedsl_mla, for an all-sliding-window MHA draft on "
             "trtllm_mha / fa3 / fa4, and for the Mistral Large 4 DSpark draft on "
-            "SM100 with trtllm_mha (outside PD unless set explicitly), unless "
-            "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0. Under PD, both roles must "
-            "resolve it the same way.",
+            "SM100 with trtllm_mha. Set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 "
+            "to disable. Under PD, both roles must agree. To enable the ring for "
+            "Mistral Large 4, set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 on both roles.",
             no_cli=True,
             resolvable=True,
         ),
@@ -265,6 +265,8 @@ class Spec(msgspec.Struct):
         Optional[bool],
         Arg(no_cli=True),
     ] = None
+    # Preserve DSPINE checkpoint selection after resolving it to the DFLASH runtime.
+    _allow_legacy_dspine: A[bool, Arg(no_cli=True, resolvable=True)] = False
     enable_multi_layer_eagle: A[
         bool,
         Arg(

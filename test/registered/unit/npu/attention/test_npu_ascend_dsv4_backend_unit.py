@@ -376,8 +376,12 @@ class TestSupportsPrefillGraphCapture(CustomTestCase):
                 backend._supports_dsv4_prefill_graph_capture()
 
     def test_supported(self):
-        backend = _methods_backend(is_draft_worker=False)
-        parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1)
+        backend = _methods_backend(
+            is_draft_worker=False,
+            _dsv4_is_v41_model=True,
+            _dsv41_candidate_source_layer=-1,
+        )
+        parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1, pp_size=1)
         with (
             patch.object(dsv4, "check_cuda_graph_backend", return_value=True),
             patch.object(dsv4, "is_npu_arch35", return_value=True),
@@ -2851,10 +2855,12 @@ class TestInitForwardMetadata(CustomTestCase):
 class TestBreakablePrefillGraphHooks(CustomTestCase):
     def test_capture_allocates_capacity_metadata(self):
         backend = _replay_backend()
+        backend._dsv4_is_v41_model = False
         backend.init_forward_metadata = MagicMock()
         forward_batch: Any = SimpleNamespace(
             batch_size=dsv4.MAX_PREFILL_GRAPH_REQS,
             can_run_tbo=False,
+            max_seq_len_override=None,
             positions=torch.zeros(4, 1, dtype=torch.int32),
         )
 
