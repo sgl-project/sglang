@@ -229,6 +229,7 @@ def _check_standalone_draft_weight_resume():
     )
     from sglang.srt.models.muse_spark import bind_hopper_post_load_hook
     from sglang.srt.runtime_context import get_context, get_parallel
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
     device = torch.device("cuda", 0)
@@ -244,6 +245,7 @@ def _check_standalone_draft_weight_resume():
         manager = SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=target)),
             draft_worker=SimpleNamespace(model_runner=SimpleNamespace(model=draft)),
+            spec_algorithm=SpeculativeAlgorithm.STANDALONE,
             memory_saver_adapter=TorchMemorySaverAdapter.create(enable=True),
             is_fully_idle=lambda **_: True,
             flush_cache=lambda: True,
