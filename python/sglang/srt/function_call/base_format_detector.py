@@ -278,6 +278,8 @@ class BaseFormatDetector(ABC):
             # This happens when we've already sent the tool name and now need to stream arguments incrementally
             else:
                 cur_arguments = current_tool_call.get("arguments")
+                if cur_arguments is None and is_current_complete:
+                    cur_arguments = {}
                 res = StreamingParseResult()
 
                 if cur_arguments is not None:
