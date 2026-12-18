@@ -79,6 +79,8 @@ _BM = 128
 _BN = 128
 # The union pass keeps a bitmap of the request's context in shared memory (2 words per 32 positions).
 _MAX_KV = 786432
+# SGLANG_Q38_UNION_BLOCKS (PKERN7): see prefill_select.
+_UNION_BLOCKS = os.environ.get("SGLANG_Q38_UNION_BLOCKS", "0").strip() == "1"
 _state = {"logged": False, "checked": 0, "fallback": set()}
 
 try:
@@ -199,11 +201,27 @@ def _build_module(rows: int):
 _MODULES: dict = {}
 
 
-def build_unions(indices, cu_q, kv_lens, cu_k, *, groups, rows, kv_max, oob):
-    """The JIT union pass: (tok [G * nt] int32, mask [G * nt / 128 * rows * 4] int32, meta [G * 4] int32, nt)."""
-    module = _MODULES.get(rows)
+def _build_module_k57(rows: int):
+    from sglang.kernels.jit.utils import load_jit, make_cpp_args
+
+    args = make_cpp_args(rows)
+    logger.info("QSA union prefill: K57 build from the block ids (qsa_union_prefill_k57.cuh) (SGLANG_Q38_UNION_BLOCKS)")
+    return load_jit(
+        "qsa_union_prefill_k57",
+        *args,
+        cuda_files=["elementwise/qsa_union_prefill_k57.cuh"],
+        cuda_wrappers=[("build", f"QsaUnionPrefillBuildK57<{args}>::run")],
+    )
+
+
+def build_unions(indices, cu_q, kv_lens, cu_k, *, groups, rows, kv_max, oob, blocks=None):
+    """The JIT union pass: (tok [G * nt] int32, mask [G * nt / 128 * rows * 4] int32, meta [G * 4] int32, nt).
+    ``blocks`` = (block ids, qpos, seqlen) of the select that wrote ``indices`` (prefill_select.take_blocks): the K57
+    build reads them in place of ``indices``, with the same outputs."""
+    key = (rows, blocks is not None)
+    module = _MODULES.get(key)
     if module is None:
-        module = _MODULES[rows] = _build_module(rows)
+        module = _MODULES[key] = _build_module_k57(rows) if blocks is not None else _build_module(rows)
     topk = indices.shape[1]
     nt = union_capacity(rows, topk, kv_max)
     words = bitmap_words(kv_max)
@@ -212,7 +230,7 @@ def build_unions(indices, cu_q, kv_lens, cu_k, *, groups, rows, kv_max, oob):
     mask = torch.empty(groups * (nt // _BN) * rows * 4, dtype=torch.int32, device=dev)
     meta = torch.empty(groups * 4, dtype=torch.int32, device=dev)
     module.build(
-        indices,
+        *(blocks if blocks is not None else (indices,)),
         cu_q.to(torch.int64),
         kv_lens.to(torch.int32),
         cu_k.to(torch.int64),
@@ -527,8 +545,13 @@ def union_prefill(q, packed_k, packed_v, indices, cu_q, cu_k, kv_lens, scale, *,
     groups = group_count(extend_lens, rows)
     if q.shape[0] == 0 or groups == 0:
         return torch.empty_like(q) if out is None else out
+    blocks = None
+    if _UNION_BLOCKS:
+        from sglang.srt.layers.attention.qsa import prefill_select
+
+        blocks = prefill_select.take_blocks(indices)
     tok, mask, meta, nt = build_unions(
-        indices, cu_q, kv_lens, cu_k, groups=groups, rows=rows, kv_max=kv_max, oob=packed_k.shape[0]
+        indices, cu_q, kv_lens, cu_k, groups=groups, rows=rows, kv_max=kv_max, oob=packed_k.shape[0], blocks=blocks
     )
     if ROWTILE:
         from sglang.srt.layers.attention.qsa import union_prefill_rowtile as rowtile
