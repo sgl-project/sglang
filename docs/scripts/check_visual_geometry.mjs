@@ -1632,6 +1632,26 @@ const run = async () => {
         JSON.stringify(sbA11yR5),
       );
 
+      await page.setViewportSize({ width: 520, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-Flash-Next", false, ".sg-pg-cmd-title");
+      const pgStackTitleR5 = await page.evaluate(() => {
+        const title = document.querySelector(".sg-pg-cmd-title");
+        const span = title && title.querySelector("span");
+        const card = title && title.closest(".sg-pg-cmd-card");
+        const cmdHead = card && card.querySelector(".sg-cmd-head");
+        const cs = title ? getComputedStyle(title) : null;
+        return {
+          jc: cs ? cs.justifyContent : null,
+          minH: cs ? cs.minHeight : null,
+          leftDelta: span && cmdHead ? +Math.abs(span.getBoundingClientRect().left - cmdHead.getBoundingClientRect().left).toFixed(2) : 99,
+        };
+      });
+      record(
+        "Playground Stacked Command Header (Round-5): left-aligned with card content and zero excess min-height",
+        pgStackTitleR5.jc === "flex-start" && pgStackTitleR5.minH === "0px" && pgStackTitleR5.leftDelta <= 2,
+        JSON.stringify(pgStackTitleR5),
+      );
+
       await ctx.close();
     }
   } finally {

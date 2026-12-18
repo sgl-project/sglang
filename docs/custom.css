@@ -2365,7 +2365,9 @@ html.dark .sg-command-visualizer .sg-modal-head,
   .sg-command-visualizer .sg-pg-cmd-title {
     display: flex;
     flex-direction: row;
+    justify-content: flex-start;
     align-items: baseline;
+    min-height: 0;
     gap: 8px;
     padding-top: 0;
     font-size: 13px;
@@ -2968,7 +2970,9 @@ body:has(.sg-modal-backdrop) #content-area {
   .sg-command-visualizer .sg-pg-cmd-title {
     display: flex;
     flex-direction: row;
+    justify-content: flex-start;
     align-items: baseline;
+    min-height: 0;
     gap: 8px;
     padding-top: 0;
     font-size: 13px;

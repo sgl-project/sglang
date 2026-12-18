@@ -1251,6 +1251,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /#content-container\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*sg-content-shell;/);
   assert.match(cssSource, /@container sg-content-shell \(max-width: 54rem\)\s*\{\s*#content-side-layout\s*\{\s*display:\s*none !important;\s*\}/);
   assert.match(cssSource, /\.sgd-builder-output-tabs button\s*\{[^}]*border-radius:\s*0;/);
+  assert.equal((cssSource.match(/\.sg-command-visualizer \.sg-pg-cmd-title\s*\{\s*display:\s*flex;\s*flex-direction:\s*row;\s*justify-content:\s*flex-start;\s*align-items:\s*baseline;\s*min-height:\s*0;/g) || []).length, 2);
   const popularModelsCfg = readFileSync(new URL("src/snippets/configs/popular-models.jsx", root), "utf8");
   for (const expectedTag of ['"14 platforms"', '"5 platforms"', '"13 platforms"', '"7 platforms"', '"9 platforms"', '"10 platforms"', '"23 platforms"']) {
     assert.ok(popularModelsCfg.includes(expectedTag), `popular-models.jsx missing ${expectedTag}`);
