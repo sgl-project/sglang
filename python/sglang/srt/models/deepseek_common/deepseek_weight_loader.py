@@ -120,7 +120,8 @@ def expert_input_scale_has_destination(
 NVFP4_CKPT_FP8_ATTN_QUANT_MODULES = ["q_b_proj"]
 
 
-def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
+def clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Snapshot marked views before the RunAI streamer reuses their storage."""
     if getattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, False):
         return tensor.clone().detach()
     return tensor
@@ -208,7 +209,7 @@ def _load_fused_indexer_wk(
     # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
     is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
     if not is_scale and loaded_weight.dtype != torch.float8_e4m3fn:
-        rows = _clone_if_runai_streamed_tensor(loaded_weight)
+        rows = clone_if_runai_streamed_tensor(loaded_weight)
     else:
         rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)
         if rows is None:
