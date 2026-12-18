@@ -20,13 +20,11 @@ if TYPE_CHECKING:
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
-register_kernel(
-    KernelSpec(
-        op="gemm.low_latency_mxfp8_linear",
-        backend=KernelBackend.PLUGIN,
-        target="sglang.kernels.plugin_kernels.nvidia.deepseek_v41.mxfp8:low_latency_mxfp8_linear",
-        capabilities=CUDA_SM10X,
-    )
+register_op(
+    "gemm.low_latency_mxfp8_linear",
+    KernelBackend.PLUGIN,
+    spec.CUDA_SM10X,
+    target="sglang.kernels.plugin_kernels.nvidia.deepseek_v41.mxfp8:low_latency_mxfp8_linear",
 )
 
 
