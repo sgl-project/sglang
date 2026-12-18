@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import stat
 import threading
 import time
 import uuid
@@ -23,6 +24,31 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
+
+DEFAULT_FILE_STORAGE_DIR = "/tmp/hicache"
+
+
+def ensure_file_storage_dir(path: str) -> None:
+    """Create the file backend's storage root.
+
+    The shared /tmp default is kept private to this user and refused when it is
+    a symlink or another user owns it: whoever controls it could read the stored
+    KV pages, plant pages that are served as cache hits, or point eviction and
+    clear() at other files.
+    """
+    if os.path.abspath(path) != DEFAULT_FILE_STORAGE_DIR:
+        os.makedirs(path, exist_ok=True)
+        return
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        raise RuntimeError(
+            f"HiCache file storage directory {path} is a symlink or is owned by "
+            "another user; set --file-storage-path or "
+            "SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR to a directory you own."
+        )
+    if st.st_mode & 0o077:
+        os.chmod(path, 0o700)
 
 
 @dataclass
@@ -1061,7 +1087,9 @@ class HiCacheFile(HiCacheStorage):
         self.tp_config_suffix = self.config_suffix
 
     def __init__(
-        self, storage_config: HiCacheStorageConfig, file_path: str = "/tmp/hicache"
+        self,
+        storage_config: HiCacheStorageConfig,
+        file_path: str = DEFAULT_FILE_STORAGE_DIR,
     ):
         self.file_path = (
             envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.get()
@@ -1073,9 +1101,13 @@ class HiCacheFile(HiCacheStorage):
         tp_rank = storage_config.tp_rank
         attn_cp_rank = storage_config.attn_cp_rank
 
-        if not os.path.exists(self.file_path) and tp_rank == 0 and attn_cp_rank == 0:
-            os.makedirs(self.file_path, exist_ok=True)
-            logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
+        if tp_rank == 0 and attn_cp_rank == 0:
+            created = not os.path.exists(self.file_path)
+            ensure_file_storage_dir(self.file_path)
+            if created:
+                logger.info(
+                    f"Created HiCacheFile storage directory at {self.file_path}"
+                )
 
         # Metadata cache positive lookup toggle & TTL
         enable_cache_raw = None
