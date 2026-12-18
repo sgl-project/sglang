@@ -463,6 +463,7 @@ class TestDcpQProjection(CustomTestCase):
         ):
             for replicate in (False, True):
                 m = _module(
+                    use_dsa=True,
                     dcp_size=2,
                     quant_config=None,
                     rotary_emb=SimpleNamespace(),
@@ -488,7 +489,7 @@ class TestDcpQProjection(CustomTestCase):
                 self.assertIsNone(m.q_b_proj_qrep_weight)
                 self.assertIsNone(prep.q_b_proj_qrep_weight)
                 self.assertEqual(prep.qkv_a_proj.weight.untyped_storage().nbytes(), 0)
-                expected = weight if replicate else m.q_b_proj.weight
+                expected = weight if replicate else weight[:_HEAD_DIM]
                 torch.testing.assert_close(prep.q_b_proj_weight, expected.T)
 
     def test_mlaprolog_reuses_replicated_weights_across_idle_and_decode(self):
@@ -555,9 +556,7 @@ class TestDcpQProjection(CustomTestCase):
             dcp_size=2,
             skip_topk=True,
             q_b_proj_qrep=None,
-            q_b_proj_qrep_weight=weight,
             w_kc=kc.unsqueeze(0),
-            w_kc_qrep=torch.stack([kc, 2 * kc]),
             kv_a_proj_with_mqa=lambda x: (kv, None),
             fused_qkv_a_proj_with_mqa=lambda x: (torch.cat([x, kv], dim=1), None),
         )
@@ -573,9 +572,13 @@ class TestDcpQProjection(CustomTestCase):
         group.all_gather.side_effect = lambda x, dim: torch.cat([x, peer], dim=dim)
         backend = SimpleNamespace(uses_dcp_partial_attention=MagicMock())
         modes = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
-        cases = ((False, True), (True, True), (True, False))  # (enabled, use_partial)
-        for dsa, mode, (enabled, use_partial) in product((False, True), modes, cases):
-            backend.uses_dcp_partial_attention.return_value = use_partial
+        # Keep replicas loaded in the disabled case to isolate the runtime flag.
+        cases = ("replicate", "disabled", "unprepared", "local")
+        for dsa, mode, case in product((False, True), modes, cases):
+            backend.uses_dcp_partial_attention.return_value = case != "local"
+            prepared = case != "unprepared"
+            m.q_b_proj_qrep_weight = weight if prepared else None
+            m.w_kc_qrep = torch.stack([kc, 2 * kc]) if prepared else None
             m.use_dsa = dsa
             m.q_lora_rank = _Q_LORA if dsa else None
             m.q_proj = None if dsa else local
@@ -586,11 +589,9 @@ class TestDcpQProjection(CustomTestCase):
             batch = _forward_batch(forward_mode=mode, npu_dsa_token_shard_plan=None)
             group.all_gather.reset_mock()
             with (
-                self.subTest(
-                    dsa=dsa, mode=mode, enabled=enabled, use_partial=use_partial
-                ),
+                self.subTest(dsa=dsa, mode=mode, case=case),
                 mod.runtime_context.get_parallel().override(
-                    dcp_group=group, dcp_replicate_q_proj=enabled
+                    dcp_group=group, dcp_replicate_q_proj=case != "disabled"
                 ),
                 patch.object(
                     mod.forward_context, "get_attn_backend", return_value=backend
@@ -605,9 +606,9 @@ class TestDcpQProjection(CustomTestCase):
             ):
                 result = prepare(m, torch.arange(_TOKENS), x, batch, None, False)
                 self.assertEqual(
-                    group.all_gather.call_count, int(use_partial and not enabled)
+                    group.all_gather.call_count, int(case in ("disabled", "unprepared"))
                 )
-                heads = pe.size(1) if use_partial else m.num_local_heads
+                heads = m.num_local_heads if case == "local" else pe.size(1)
                 torch.testing.assert_close(result[0], pe[:, :heads])
                 torch.testing.assert_close(result[2], expected[:, :heads])
 
