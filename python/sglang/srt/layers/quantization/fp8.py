@@ -1859,6 +1859,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # they never call create_moe_runner, so moe_runner_config is unset.
         self._owns_moe_runner = False
         self._moe_runner_backend = None
+        self.use_flashinfer_batch_invariant = False
+        self._bi_state = None
         # The configured MoE runner of the layer this method is built for.
         self._configured_runner_backend = get_moe_runner_backend()
         # lora_marlin: the LoRA MoE runner serves the experts W8A16 from Marlin tiles.
@@ -2917,6 +2919,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(layer, self.moe_runner_config)
         if not self._stages_deepgemm_scales():
             return
         for p in ("w13", "w2"):
@@ -3103,10 +3107,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q, w13_s = _quantize_for_deepgemm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_for_deepgemm(layer.w2_weight.data)
-            elif uses_trtllm_gen_layout or get_moe_runner_backend().is_lora():
-                # Match FlashInfer TRT-LLM MoE test contracts:
+            elif (
+                uses_trtllm_gen_layout
+                or self.use_flashinfer_batch_invariant
+                or get_moe_runner_backend().is_lora()
+            ):
+                # Match FlashInfer TRT-LLM / BI MoE contracts:
                 # 1) quantize in canonical (non-swizzled) scale layout, and
-                # 2) do row/layout shuffling in align_mxfp8_moe_weights_for_flashinfer_trtllm.
+                # 2) do row/layout shuffling in the backend's post-load step.
                 w13_q, w13_s = _quantize_with_flashinfer_trtllm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_with_flashinfer_trtllm(layer.w2_weight.data)
             else:
@@ -3118,6 +3126,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 or get_moe_a2a_backend().is_megamoe()
                 or get_moe_runner_backend().is_cutlass()
                 or uses_trtllm_gen_layout
+                or self.use_flashinfer_batch_invariant
                 or get_moe_runner_backend().is_lora()
             ):
                 # Keep serialized per-32 UE8M0 scales. MegaMoE re-lays them out later.
@@ -3393,6 +3402,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         if get_moe_runner_backend().is_hpc_ops():
             self._prepare_hpc_ops_weights(layer)
+
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(layer, self.moe_runner_config)
+            if "dispatcher" in layer._modules and layer.dispatcher is not None:
+                layer.dispatcher.set_quant_config({})
+            return
 
         if hasattr(layer, "dispatcher"):
             from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -3676,6 +3691,59 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 "Fp8MoEMethod has no %s path; using triton for its fp8 experts.",
                 configured_backend.name,
             )
+
+        if moe_runner_backend.is_flashinfer_batch_invariant():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                DIRECT_WEIGHT_UPDATE_ERROR,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
+            )
+            from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+            bi_mode = (
+                "mxfp8"
+                if self.use_mxfp8
+                else ("deepseek_fp8" if self.block_quant else "fp8_per_tensor")
+            )
+            if self.is_fp4_expert:
+                reason = "FP4-packed experts inside Fp8MoEMethod are not supported"
+            elif (
+                bi_mode == "fp8_per_tensor"
+                and self.quant_config.is_checkpoint_fp8_serialized
+                and self.quant_config.activation_scheme != "static"
+            ):
+                reason = (
+                    "FP8 per-tensor batch-invariant MoE requires static activation "
+                    "scales (activation_scheme='static')"
+                )
+            else:
+                reason = flashinfer_bi_layer_unsupported_reason(
+                    moe_runner_config=moe_runner_config,
+                    mode=bi_mode,
+                    with_bias=self.with_bias,
+                    device=layer.w13_weight.device,
+                    weight_block_size=self.weight_block_size,
+                )
+            if reason is None:
+                self.use_flashinfer_batch_invariant = True
+                self._bi_state = FlashInferBiLayerState(bi_mode)
+                if moe_runner_config.is_gated:
+                    layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
+                self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+                self._owns_moe_runner = True
+                return
+            if is_moe_runner_backend_explicit(
+                MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            ):
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                    f"this FP8 MoE layer: {reason}"
+                )
+            logger.warning_once(
+                "FlashInfer batch-invariant MoE does not support this FP8 layer "
+                f"({reason}); falling back to the triton MoE runner."
+            )
+            moe_runner_backend = MoeRunnerBackend.TRITON
 
         if (
             moe_runner_backend.is_deep_gemm()
@@ -4048,6 +4116,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 num_local_experts=layer.num_local_experts,
                 intermediate_size=layer.intermediate_size_per_partition,
             )
+        elif self.runner.runner_backend.is_flashinfer_batch_invariant():
+            assert self._bi_state is not None
+            quant_info = self._bi_state.build_quant_info(layer)
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
         elif self.runner.runner_backend.is_triton():

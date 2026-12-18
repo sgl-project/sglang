@@ -1949,10 +1949,10 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 self.assertEqual(self._resolved(sm101, "moe_runner_backend"), "triton")
 
-            # Checkpoint-owned quantization (server_args.quantization left None,
-            # e.g. MiMoV2 FP8 or compressed-tensors FP8) is NOT misclassified as
-            # BF16: it keeps its FP8 runner and rejects explicit
-            # flashinfer_batch_invariant.
+            # Supported quantized MoE methods (fp8, mxfp8, modelopt_fp8,
+            # modelopt_fp4, mxfp4) also resolve auto -> flashinfer_batch_invariant,
+            # whereas unsupported quant methods (e.g. compressed-tensors) keep
+            # their non-BI runner and reject explicit flashinfer_batch_invariant.
             mimo_fp8_extra = {
                 **moe_extra,
                 "hybrid_layer_pattern": [1, 1],
@@ -1966,10 +1966,23 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
             self.assertEqual(
                 self._resolved(mimo_fp8_det, "moe_runner_backend"),
-                "flashinfer_trtllm",
+                "flashinfer_batch_invariant",
             )
+            for quant_name in ("fp8", "mxfp8", "modelopt_fp8", "modelopt_fp4", "mxfp4"):
+                q_det = self._construct(
+                    "Qwen3MoeForCausalLM",
+                    "qwen3_moe",
+                    config_extra=moe_extra,
+                    quantization=quant_name,
+                    enable_deterministic_inference=True,
+                )
+                self.assertEqual(
+                    self._resolved(q_det, "moe_runner_backend"),
+                    "flashinfer_batch_invariant",
+                    quant_name,
+                )
             ct_fp8_extra = {**moe_extra, "quantization_config": self._FP8_QUANT}
-            with self.assertRaisesRegex(ValueError, "unquantized bfloat16 MoE only"):
+            with self.assertRaisesRegex(ValueError, "supports quantization in"):
                 self._construct(
                     "Qwen3MoeForCausalLM",
                     "qwen3_moe",
@@ -2005,9 +2018,9 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 (
                     {
                         "enable_deterministic_inference": True,
-                        "quantization": "fp8",
+                        "quantization": "awq",
                     },
-                    "unquantized bfloat16 MoE only",
+                    "supports quantization in",
                 ),
                 (
                     {

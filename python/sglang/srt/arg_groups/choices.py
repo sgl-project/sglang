@@ -231,6 +231,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
     "deep_gemm",
+    "flashinfer_batch_invariant",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
     "flashinfer_prims_ts",

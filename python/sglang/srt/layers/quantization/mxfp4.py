@@ -432,6 +432,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     use_deepgemm_mxfp4_w4a16_valu = False
     use_deepgemm_mxfp4_w4a16_mma = False
     use_prims_ts: bool = False
+    use_flashinfer_batch_invariant: bool = False
 
     def __init__(
         self,
@@ -463,6 +464,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or self.is_sail_deepgemm_moe_runner_backend_enabled()
         )
         self.use_prims_ts = get_moe_runner_backend().is_flashinfer_prims_ts()
+        self.use_flashinfer_batch_invariant = (
+            get_moe_runner_backend().is_flashinfer_batch_invariant()
+        )
+        self._bi_state = None
         # MegaMoE calls DeepGEMM directly instead of going through the selected
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
@@ -584,7 +589,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 intermediate_size_per_partition_after_pad
                 - layer.intermediate_size_per_partition
             )
-        elif self.use_deep_gemm or self.use_mega_moe or self.use_prims_ts:
+        elif (
+            self.use_deep_gemm
+            or self.use_mega_moe
+            or self.use_prims_ts
+            or self.use_flashinfer_batch_invariant
+        ):
             # Every DeepGEMM flavor consumes the checkpoint layout directly
             # (packed e2m1 K-major + ue8m0 g32 scales); SAIL's grouped GEMM is
             # the "nopad" variant, so padding here would shift its N and K.
@@ -799,8 +809,28 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return bool(self.use_deep_gemm_w4a8 and not self.use_mega_moe)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if self._bi_state is not None:
+            self._bi_state.restore_before_loading(
+                layer,
+                self.moe_runner_config,
+                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+            )
+            return
         if not self._stages_deepgemm_scales():
             return
+
+    def maybe_restore_flashinfer_bi_w13_for_load(
+        self,
+        layer: torch.nn.Module,
+        param: torch.nn.Parameter,
+    ) -> None:
+        if self._bi_state is not None:
+            self._bi_state.maybe_restore_for_param_load(
+                layer,
+                param,
+                self.moe_runner_config,
+                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+            )
         from sglang.srt.layers.quantization.fp8_utils import stage_deepgemm_ue8m0_scale
 
         for p in ("w13", "w2"):
@@ -815,6 +845,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # Resolve MORI dtype overrides and build the EPv2 op before KV cache
             # sizing. No weight_dtype keeps bf16 dispatch, the validated default here.
             layer.dispatcher.set_quant_config({})
+
+        if self._bi_state is not None:
+            self._bi_state.prepare_after_loading(
+                layer,
+                self.moe_runner_config,
+                gate_up_interleaved=self.moe_runner_config.gate_up_interleaved,
+            )
+            return
 
         if self.use_deepgemm_mxfp4_w4a16_mma:
             from sglang.kernels.ops.quantization.sail_mxfp4 import (
@@ -1831,6 +1869,52 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_deep_gemm()
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+        elif moe_runner_backend.is_flashinfer_batch_invariant():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_batch_invariant import (
+                DIRECT_WEIGHT_UPDATE_ERROR,
+                FlashInferBiLayerState,
+                flashinfer_bi_layer_unsupported_reason,
+            )
+            from sglang.srt.layers.moe.utils import is_moe_runner_backend_explicit
+
+            if self.flashinfer_mxfp4_moe_precision == "bf16":
+                reason: Optional[str] = (
+                    "MXFP4 x BF16 (W4A16) requires FlashInfer >= 0.7.9"
+                )
+                bi_mode = "mxfp4_mxfp8"
+            else:
+                bi_mode = (
+                    "mxfp4"
+                    if self.flashinfer_mxfp4_moe_precision == "fp4"
+                    else "mxfp4_mxfp8"
+                )
+                reason = flashinfer_bi_layer_unsupported_reason(
+                    moe_runner_config=moe_runner_config,
+                    mode=bi_mode,
+                    with_bias=self.with_bias,
+                    device=layer.w13_weight.device,
+                )
+            if reason is None:
+                self._bi_state = FlashInferBiLayerState(bi_mode)
+                if moe_runner_config.is_gated:
+                    layer._direct_weight_update_error = DIRECT_WEIGHT_UPDATE_ERROR
+                self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+            elif is_moe_runner_backend_explicit(
+                MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
+            ):
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_batch_invariant cannot serve "
+                    f"this MXFP4 MoE layer: {reason}"
+                )
+            else:
+                from sglang.srt.utils.log_utils import print_warning_once
+
+                print_warning_once(
+                    "FlashInfer batch-invariant MoE does not support this MXFP4 "
+                    f"layer ({reason}); falling back to the triton MoE runner."
+                )
+                self.use_flashinfer_batch_invariant = False
+                self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
         elif moe_runner_backend.is_flashinfer_prims_ts():
             from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_plans import (
                 validate_prims_ts_capabilities,
@@ -1994,6 +2078,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             StandardCombineInput,
         )
         from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+        if self._bi_state is not None:
+            return self.runner.run(
+                dispatch_output, self._bi_state.build_quant_info(layer)
+            )
 
         if self.use_prims_ts:
             from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (

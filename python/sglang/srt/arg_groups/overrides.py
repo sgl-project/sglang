@@ -1414,14 +1414,25 @@ def _effective_moe_quantization(view: Any) -> Optional[str]:
         return None
 
 
-def _is_unquantized_bf16_moe_model(view: Any) -> bool:
+_SUPPORTED_BI_MOE_QUANTIZATIONS: tuple[Optional[str], ...] = (
+    None,
+    "fp8",
+    "mxfp8",
+    "modelopt_fp8",
+    "modelopt_fp4",
+    "mxfp4",
+)
+
+
+def _is_bi_moe_candidate_model(view: Any) -> bool:
     import torch
 
     from sglang.srt.arg_groups.lora_hook import _has_routed_experts
     from sglang.srt.connector import ConnectorType
     from sglang.srt.utils.common import parse_connector_type
 
-    if _effective_moe_quantization(view) is not None:
+    effective_quant = _effective_moe_quantization(view)
+    if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
         return False
     if parse_connector_type(view.model_path) == ConnectorType.INSTANCE:
         return False
@@ -1431,7 +1442,9 @@ def _is_unquantized_bf16_moe_model(view: Any) -> bool:
         return False
     if not _has_routed_experts(model_config):
         return False
-    return model_config.dtype == torch.bfloat16
+    if effective_quant is None:
+        return model_config.dtype == torch.bfloat16
+    return True
 
 
 @register_post_process
@@ -1441,7 +1454,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
 
     effective_quant = _effective_moe_quantization(view)
 
-    # FlashInfer's TRT-LLM BF16 MoE has no batch-invariance contract.
+    # FlashInfer's TRT-LLM MoE has no batch-invariance contract.
     if effective_quant is None and view.moe_runner_backend == "flashinfer_trtllm":
         if record_of(view).moe_runner_backend != "auto":
             raise ValueError(
@@ -1452,23 +1465,25 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
     if record_of(view).moe_runner_backend != "auto" or view.moe_runner_backend not in (
         "auto",
         "flashinfer_trtllm",
+        "flashinfer_mxfp4",
     ):
         return {}
 
     if (
         envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
         and view.rl_on_policy_target is None
-        and effective_quant is None
+        and effective_quant in _SUPPORTED_BI_MOE_QUANTIZATIONS
         and view.moe_a2a_backend == "none"
         and view.ep_size == 1
         and not view.enable_eplb
         and _flashinfer_bi_moe_platform_reason() is None
         and not _lora_targets_moe_experts(view)
-        and _is_unquantized_bf16_moe_model(view)
+        and _is_bi_moe_candidate_model(view)
     ):
         logger.info(
-            "Use flashinfer_batch_invariant as MoE runner backend for BF16 MoE "
-            "under deterministic inference."
+            "Use flashinfer_batch_invariant as MoE runner backend for %s MoE "
+            "under deterministic inference.",
+            "BF16" if effective_quant is None else effective_quant,
         )
         return {"moe_runner_backend": "flashinfer_batch_invariant"}
 

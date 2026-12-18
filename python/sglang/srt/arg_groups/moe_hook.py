@@ -213,6 +213,7 @@ def handle_moe_kernel_config(server_args: Any):
 
     if view.moe_runner_backend == "flashinfer_batch_invariant":
         from sglang.srt.arg_groups.overrides import (
+            _SUPPORTED_BI_MOE_QUANTIZATIONS,
             _effective_moe_quantization,
             _flashinfer_bi_moe_platform_reason,
             _lora_targets_moe_experts,
@@ -229,10 +230,12 @@ def handle_moe_kernel_config(server_args: Any):
                 f"--moe-runner-backend flashinfer_batch_invariant {platform_reason}."
             )
         effective_quant = _effective_moe_quantization(view)
-        if effective_quant is not None:
+        if effective_quant not in _SUPPORTED_BI_MOE_QUANTIZATIONS:
             raise ValueError(
-                "--moe-runner-backend flashinfer_batch_invariant currently supports "
-                f"unquantized bfloat16 MoE only, got quantization={effective_quant!r}."
+                "--moe-runner-backend flashinfer_batch_invariant supports "
+                "quantization in "
+                f"{list(_SUPPORTED_BI_MOE_QUANTIZATIONS)}, "
+                f"got quantization={effective_quant!r}."
             )
         if view.moe_a2a_backend != "none":
             raise ValueError(
