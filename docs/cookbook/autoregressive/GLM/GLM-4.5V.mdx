@@ -38,9 +38,10 @@ The GLM-4.5V offers models in various sizes and architectures, optimized for dif
 
 **Interactive Command Generator**: Use the interactive configuration generator below to customize your deployment settings. Select your hardware platform, model size, quantization method, and other options to generate the appropriate launch command.
 
-import { GLM45VDeployment } from "/src/snippets/autoregressive/glm-45v-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/zai-org/glm-45v.jsx";
 
-<GLM45VDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 - **TTFT Optimization** : Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, which significantly improves TTFT. This consumes additional memory and may require adjusting `--mem-fraction-static` and/or `--max-running-requests`. (additional memory is proportional to image size * number of images in current running requests.)

@@ -613,6 +613,7 @@ POSITIONAL_FIELD_ORDER = (
     "dsv41_lora_can_fuse_wqa_wkv",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "metrics_server_port",
     "moe_topk_norm_calibration",
     "moe_k_train",
 )
