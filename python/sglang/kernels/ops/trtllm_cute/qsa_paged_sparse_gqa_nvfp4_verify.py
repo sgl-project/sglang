@@ -51,6 +51,7 @@ an SM.
 from __future__ import annotations
 
 import functools
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -59,6 +60,8 @@ import cutlass.cute.nvgpu.tcgen05 as tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 from cutlass import const_expr
+from cutlass._mlir.dialects import llvm as _llvm
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cute.typing import Float32, Int32, Int64
@@ -198,6 +201,36 @@ def _layout(rpr: int, group: int, width: int, bt_width: int, tpb: int, splits: i
 def _sigmoid_fast(x):
     """1 / (1 + 2^(-x log2 e)) on ex2.approx and rcp.approx (relative error ~1e-6)."""
     return cute.arch.rcp_approx(1.0 + cute.math.exp2(-x * LOG2E, fastmath=True))
+
+
+# QSAD1 (NUM9 ruling 10): SGLANG_QSAD_GATE_EXACT=1 applies the gate as Triton's fused_sigmoid_mul compiles
+# attn * tl.sigmoid(g) (mul by -log2 e, ex2.approx.f32, add.f32, div.full.f32, mul.f32; no ftz), bit for bit.
+_GATE_EXACT = os.environ.get("SGLANG_QSAD_GATE_EXACT", "0") == "1"
+
+
+@dsl_user_op
+def _gate_mul_exact(a, g, *, loc=None, ip=None):
+    return Float32(
+        _llvm.inline_asm(
+            Float32.mlir_type,
+            [Float32(a).ir_value(loc=loc, ip=ip), Float32(g).ir_value(loc=loc, ip=ip)],
+            "{\n.reg .f32 t;\nmul.f32 t, $2, 0fBFB8AA3B;\nex2.approx.f32 t, t;\nadd.f32 t, t, 0f3F800000;\n"
+            "div.full.f32 t, 0f3F800000, t;\nmul.f32 $0, $1, t;\n}",
+            "=f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+def _gate_mul(a, g):
+    """a * sigmoid(g): Triton's exact sequence with SGLANG_QSAD_GATE_EXACT=1, else _sigmoid_fast."""
+    if _GATE_EXACT:
+        return _gate_mul_exact(a, g)
+    return a * _sigmoid_fast(g)
 
 
 def _tree_fmax(vals):
@@ -1419,8 +1452,8 @@ class _VerifyKernel:
                     g4 = gregs[j]
                     res = [
                         _bf2_pack(
-                            _bf2_lo(a4[e]) * _sigmoid_fast(_bf2_lo(g4[e])),
-                            _bf2_hi(a4[e]) * _sigmoid_fast(_bf2_hi(g4[e])),
+                            _gate_mul(_bf2_lo(a4[e]), _bf2_lo(g4[e])),
+                            _gate_mul(_bf2_hi(a4[e]), _bf2_hi(g4[e])),
                         )
                         for e in range(4)
                     ]
@@ -1550,7 +1583,7 @@ class _RowMergeKernel:
                         gx = _bf2_lo(gws[j][e // 2])
                     else:
                         gx = _bf2_hi(gws[j][e // 2])
-                    merged = _round_bf16(merged) * _sigmoid_fast(gx)
+                    merged = _gate_mul(_round_bf16(merged), gx)
                 res.append(merged)
             if (tidx + MERGE_THREADS * j < n_c) & (c0 + tidx + MERGE_THREADS * j < n_all):
                 stg2(

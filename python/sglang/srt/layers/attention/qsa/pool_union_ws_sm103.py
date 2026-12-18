@@ -50,6 +50,7 @@ import torch
 import triton
 
 from sglang.srt.layers.attention.qsa import pool_union_decode as union
+from sglang.srt.layers.attention.qsa import verify_topk as _verify_topk
 from sglang.srt.layers.attention.qsa.pool_decode import LAST_KERNEL, LOG2E, _num_sms, _qsa_write_new_kv
 from sglang.srt.layers.attention.qsa.pool_decode import FUSED_FP8_KV_WRITE, write_new_kv_e4m3
 
@@ -679,12 +680,41 @@ def _trt_verify_tables(k_cache, req_to_token, row_requests, rows, width, page, d
     return ent[1], ent[2]
 
 
+# QSAF3 (12-15): SGLANG_Q38_QSAF_TRT_BLKSEL (default 0) skips the token expansion launch: TRT's grouped kernel builds
+# each request's union straight from the top-k's [rows, 512] block ids (same token sets, so the same union, tiles and
+# output, bitwise). 1: the union after the PDL wait; 2: the first pass's union + resolve before it, only where the
+# caller's new-K/V write is the launch in front (`kv_written`). Needs the L51 glue and int32 positions / lengths.
+_BLKSEL = int(os.environ.get("SGLANG_Q38_QSAF_TRT_BLKSEL", "0") or 0)
+_BLKSEL_LOGGED: set = set()
+
+
 def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices, sequence_lens, query_positions, width,
-                scale, ratio, out):
+                scale, ratio, out, kv_written=False, gate=None):
     rows, (kv_heads, dim), page = q3.shape[0], k_cache.shape[1:], _TRT_PAGE
     npages = k_cache.shape[0] // page
     kc = k_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
     vc = v_cache[: npages * page].view(npages, page, kv_heads, dim).permute(0, 2, 1, 3)
+    if (_BLKSEL and _L51_GLUE and ratio == 4 and block_indices.dtype == torch.int32 and block_indices.is_contiguous()
+            and query_positions.dtype == sequence_lens.dtype == torch.int32
+            and query_positions.is_contiguous() and sequence_lens.is_contiguous()):
+        table, ridx = _trt_verify_tables(k_cache, req_to_token, row_requests, rows, width, page, q3.device)
+        ib = block_indices.shape[1]
+        if not _trt_v.takes_grouped(q3, kc, table, block_indices, page, width, width=ib * ratio + ratio - 1):
+            return None
+        pre = _BLKSEL >= 2 and kv_written
+        bm = _verify_topk.bitmap_for(block_indices) if _verify_topk._QSAV6_BM else None
+        if (rows, pre, bm is not None) not in _BLKSEL_LOGGED:
+            _BLKSEL_LOGGED.add((rows, pre, bm is not None))
+            logger.info("QSAF3 BLKSEL engaged rows=%d width=%d requests=%d pre_wait=%s qsav6_bm=%s", rows, width,
+                        rows // width, pre, bm is not None)
+        res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, block_indices, ridx, page, scale, width,
+                                                   output_gate=gate, block_positions=query_positions,
+                                                   block_lengths=sequence_lens, block_ratio=ratio, pre_wait=pre,
+                                                   block_bitmap=bm)
+        if out is None:
+            return res.view(rows, -1)
+        out.copy_(res.view(rows, -1))
+        return out
     if _L51_GLUE:
         table, ridx = _trt_verify_tables(k_cache, req_to_token, row_requests, rows, width, page, q3.device)
         sel = _trt_expand(block_indices, query_positions, sequence_lens, compress_ratio=ratio,
@@ -708,7 +738,7 @@ def _trt_verify(q3, k_cache, v_cache, req_to_token, row_requests, block_indices,
         _TRT_LOGGED.add(rows)
         logger.info("L38 TRT grouped verify engaged rows=%d width=%d requests=%d plan=%s", rows, width, rows // width,
                     _trt_v.plan_launch(rows // width, kv_heads, sel.shape[1], _num_sms(q3.device)))
-    res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, sel, ridx, page, scale, width)
+    res = _trt_v.fp8_sparse_gqa_verify_grouped(q3, kc, vc, table, sel, ridx, page, scale, width, output_gate=gate)
     if out is None:
         return res.view(rows, -1)
     out.copy_(res.view(rows, -1))

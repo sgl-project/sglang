@@ -133,6 +133,12 @@ def _pf_caststore_on() -> bool:
     return _PF_CASTSTORE
 
 
+# SGLANG_Q38_DRAFT_KV_DEFER (default off, read once): ELFOLD's draft-decode half alone
+# (BF16 k/v into _qsa_fused_kv_prepare), for renders whose DRAFT_ENTRY_CAT refuses ELFOLD's entry fold.
+_DRAFT_KV_DEFER = os.environ.get("SGLANG_Q38_DRAFT_KV_DEFER", "0") == "1"
+_DRAFT_KV_DEFER_LOGGED = set()
+
+
 def _l44_elfold_once(part, rows):
     if (part, rows) not in _L44_ELFOLD_LOGGED:  # once per row count, at graph capture
         _L44_ELFOLD_LOGGED.add((part, rows))
@@ -219,6 +225,8 @@ def _qsa_attn_tp1() -> bool:
     """TP1 attention: whole-model TP 1, or attention-DP ranks with attention TP 1 (SGLANG_Q38_QSA_GROUP_ATTN_TP)."""
     p = get_parallel()
     return (p.attn_tp_size if _QSA_GROUP_ATTN_TP else p.tp_size) == 1
+
+
 _L57_TRT_TOPK_CHECK = int(os.environ.get("SGLANG_L57_TRT_TOPK_CHECK", "0") or 0)
 _l57_check_done = []
 _l57_trts_logged = set()
@@ -2139,7 +2147,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and forward_batch.forward_mode.is_target_verify()
             )
             or (
-                _L44_ELFOLD
+                (_L44_ELFOLD or _DRAFT_KV_DEFER)
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
                 and not (_K14_MTP_POOL_DECODE and _k14_tp_ok())
@@ -2376,6 +2384,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
             _l44_elfold_once("cast", rows)
+        elif _DRAFT_KV_DEFER and k.dtype != kc.dtype and mode.is_decode() and rows not in _DRAFT_KV_DEFER_LOGGED:
+            _DRAFT_KV_DEFER_LOGGED.add(rows)  # once per row count, at graph capture
+            logger.info("DRAFT_KV_DEFER_ENGAGED rows=%d", rows)
         if k14:
             # MTP draft decode read straight from the FP8 pool (no packed copy).
             row_requests = metadata.row_req_pool_indices
@@ -4137,10 +4148,39 @@ class QwenSparseMultiStepDraftBackend:
             backend.set_mtp_shared_sparse_indices(state)
 
     def init_forward_metadata(self, forward_batch):
+        num_padding = 0
+        if (
+            forward_batch.global_num_tokens_cpu is not None
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            # The eager draft forward is DP-padded after this plan; plan the padded
+            # rows here as the graph replay does (pool row 0, slot 0, length 1).
+            bs = forward_batch.batch_size
+            padded_bs = (
+                forward_batch.mlp_sync_padded_num_tokens(self.model_runner) // self.topk
+            )
+            num_padding = padded_bs - bs
+            if num_padding > 0:
+                forward_batch = self._pad_plan_batch(forward_batch, padded_bs)
         for step, backend in enumerate(self.attn_backends):
             backend.init_forward_metadata(
-                self._make_step_forward_batch(forward_batch, step)
+                self._make_step_forward_batch(forward_batch, step, num_padding)
             )
+
+    def _pad_plan_batch(self, forward_batch, padded_bs: int):
+        """A planning copy padded with the values prepare_mlp_sync_batch appends."""
+        bs = forward_batch.batch_size
+        pad = forward_batch._pad_tensor_to_size
+        plan = copy(forward_batch)
+        plan.batch_size = padded_bs
+        plan.req_pool_indices = pad(forward_batch.req_pool_indices, padded_bs)
+        plan.seq_lens = pad(forward_batch.seq_lens, padded_bs, value=1)
+        if forward_batch.seq_lens_cpu is not None:
+            plan.seq_lens_cpu = pad(forward_batch.seq_lens_cpu, padded_bs, value=1)
+        plan.positions = pad(forward_batch.positions, padded_bs * self.topk)
+        width = forward_batch.out_cache_loc.numel() // bs
+        plan.out_cache_loc = pad(forward_batch.out_cache_loc, padded_bs * width)
+        return plan
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         self._draft_graph_metadata_args = {}

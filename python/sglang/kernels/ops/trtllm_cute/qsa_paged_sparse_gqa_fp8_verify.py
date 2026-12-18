@@ -37,6 +37,7 @@ max moves differently. A target has to call it.
 
 from __future__ import annotations
 
+import os
 from typing import NamedTuple, Optional
 
 import cutlass
@@ -47,6 +48,7 @@ import torch
 from cutlass import const_expr
 from cutlass.cute.nvgpu import OperandMajorMode
 from cutlass.cute.runtime import from_dlpack
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -71,6 +73,7 @@ from sglang.kernels.ops.trtllm_cute.qsa_paged_sparse_gqa_nvfp4_decode import (  
     _ptr,
     _sts1,
     _sts4,
+    _unpack,
 )
 
 from .qsa_nvfp4_verify_ptx import ctz, groups8, popc, red_or_shared, spread4
@@ -87,6 +90,19 @@ LOG2E = 1.4426950408889634
 
 
 @dsl_user_op
+def _red_add_shared(saddr, v, *, loc=None, ip=None):
+    _asm(
+        T.i32(),
+        [_ir(saddr, Int32, loc, ip), _ir(v, Int32, loc, ip)],
+        "{ red.shared.add.s32 [$1], $2; mov.u32 $0, 0; }",
+        "=r,r,r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
 def _red_max_shared(saddr, v, *, loc=None, ip=None):
     _asm(
         T.i32(),
@@ -98,6 +114,80 @@ def _red_max_shared(saddr, v, *, loc=None, ip=None):
         side=True,
     )
 
+
+@dsl_user_op
+def _ldg4p(gaddr, pred, *, loc=None, ip=None):
+    """Four int32 words at `gaddr` (16-byte aligned) through L2 only (`.cg`: TK writes them in the launch two
+    places in front), or zeros where `pred` is 0."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 4),
+        [_ir(gaddr, cutlass.Int64, loc, ip), _ir(pred, cutlass.Int32, loc, ip)],
+        "{ .reg .pred p; setp.ne.s32 p, $5, 0; mov.b32 $0, 0; mov.b32 $1, 0; mov.b32 $2, 0; mov.b32 $3, 0; "
+        "@p ld.global.cg.v4.b32 {$0, $1, $2, $3}, [$4]; }",
+        "=&r,=&r,=&r,=&r,l,r",
+        loc,
+        ip,
+        side=True,
+    )
+    return _unpack(res, 4, cutlass.Int32, loc, ip)
+
+
+@dsl_user_op
+def _ldg1cg(gaddr, *, loc=None, ip=None):
+    return cutlass.Int32(
+        _asm(T.i32(), [_ir(gaddr, cutlass.Int64, loc, ip)], "ld.global.cg.b32 $0, [$1];", "=r,l", loc, ip,
+             side=True)
+    )
+
+
+@dsl_user_op
+def _cp_async(saddr, gaddr, nbytes: int, *, loc=None, ip=None):
+    """cp.async of `nbytes` (4 or 8) bytes, cached at all levels."""
+    _asm(
+        T.i32(),
+        [_ir(saddr, cutlass.Int32, loc, ip), _ir(gaddr, cutlass.Int64, loc, ip)],
+        "{ cp.async.ca.shared.global [$1], [$2], " + str(nbytes) + "; mov.u32 $0, 0; }",
+        "=r,r,l",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    _asm(T.i32(), [], "{ cp.async.wait_all; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+
+
+@dsl_user_op
+def _shr_u(x, n, *, loc=None, ip=None):
+    """Logical right shift of an int32 by a runtime amount in 0..31."""
+    return cutlass.Int32(
+        _asm(T.i32(), [_ir(x, cutlass.Int32, loc, ip), _ir(n, cutlass.Int32, loc, ip)], "shr.b32 $0, $1, $2;",
+             "=r,r,r", loc, ip)
+    )
+
+
+def _nth_bit(x, k):
+    """Position of set bit number `k` (0-based, ascending) of the int32 `x`; `k` below popc(x)."""
+    pos = cutlass.Int32(0)
+    for wd in (16, 8, 4, 2, 1):
+        c = popc(x & ((1 << wd) - 1))
+        take = k >= c
+        k = cutlass.Int32(cutlass.select_(take, k - c, k))
+        x = cutlass.Int32(cutlass.select_(take, _shr_u(x, cutlass.Int32(wd)), x))
+        pos = cutlass.Int32(cutlass.select_(take, pos + wd, pos))
+    return pos
+
+
+#: QSAV6 compact front (`bm` bit 0, compile time): the verify reads the TK's per-row key bitmaps
+#: ([rows, BM_STRIDE] int32: bit b of word w = key 32 w + b chosen; word BM_NWORD = the row's key count) in place of
+#: the block ids. Bit 1: the request's block-table row is staged in shared memory for the resolve. Bit 2: the key
+#: words, the scalars and the table row load in one round (every word below BM_NWORD; the TK zero-fills its rows).
+BM_NWORD = 2048
+BM_STRIDE = BM_NWORD + 4
+#: bm flags the routed entry uses when a caller passes `block_bitmap` (SGLANG_Q38_QSAV6_BM_FLAGS; bit 0 is implied).
+_BM_FLAGS = int(os.environ.get("SGLANG_Q38_QSAV6_BM_FLAGS", "3") or 3) | 1
 
 HEAD_DIM = 256
 #: MMA rows a CTA (T verify rows x the KV head's q heads) and positions a tile.
@@ -259,8 +349,23 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         req64,
         gated,
         pdl,
+        blk_ib=0,
+        blk_ratio=4,
+        pre=False,
+        bm=0,
     ):
         lay = _layout(rpr, group, width, bt_width, tpb, 1 if tail else splits)
+        # QSAV6 compact front (`BM_NWORD`): block-id mode, wide plan, the rows' key words in the f16 K slots
+        # (16 bytes a word), group words / prefix counts / block-table row in the V slots.
+        assert not bm or (blk_ib and lay is not None and lay.wide and lay.ngw <= BM_NWORD and rpr <= 4)
+        assert not bm or bt_width * 4 <= KV_SLOTS_BYTES // 2 - 8 * BM_NWORD
+        self.bm = bm
+        # QSAF3 (SGLANG_Q38_QSAF_TRT_BLKSEL): blk_ib > 0 reads the top-k's [rows, blk_ib] block ids (plus each row's
+        # query position and sequence length) instead of the expanded selection: the same token sets, so the
+        # same union, plan and output. pre: the first pass's union + resolve run before the PDL wait.
+        assert not blk_ib or (blk_ratio == 4 and width == blk_ib * blk_ratio + blk_ratio - 1)
+        assert not pre or blk_ib
+        self.blk_ib, self.blk_ratio, self.pre = blk_ib, blk_ratio, pre
         assert lay is not None, "no shared-memory plan for this geometry (see `_layout`)"
         self.T = rpr
         self.group, self.kvh, self.width, self.tpb = group, kv_heads, width, tpb
@@ -315,11 +420,14 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         part_ptr: cute.Pointer,
         lse_ptr: cute.Pointer,
         gate_ptr: cute.Pointer,
+        pos_ptr: cute.Pointer,
+        len_ptr: cute.Pointer,
         rows: cutlass.Int32,
         gate_stride: cutlass.Int32,
         n_whole: cutlass.Int32,
         tail_row0: cutlass.Int32,
         n_ctas: cutlass.Int32,
+        n_req: cutlass.Int32,
         stream,
     ):
         def qk():
@@ -375,7 +483,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 
         self.shared_storage = SharedStorage
         bt = cute.make_tensor(
-            bt_ptr, cute.make_layout((self.num_requests, self.bt_width), stride=(self.bt_width, 1))
+            bt_ptr,
+            cute.make_layout(
+                (n_req if self.num_requests is None else self.num_requests, self.bt_width),
+                stride=(self.bt_width, 1),
+            ),
         )
         req = cute.make_tensor(req_ptr, cute.make_layout((rows,), stride=(1,)))
         gs = cute.make_tensor(gs_ptr, cute.make_layout((3,), stride=(1,)))
@@ -400,6 +512,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
             part_ptr.toint(),
             lse_ptr.toint(),
             gate_ptr.toint(),
+            pos_ptr.toint(),
+            len_ptr.toint(),
             rows,
             gate_stride,
             n_whole,
@@ -491,6 +605,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         s_bt,
         mBT,
         clr,
+        pos_base,
+        len_base,
     ):
         rpr: cutlass.Constexpr = self.T
         nw: cutlass.Constexpr = self.nw
@@ -498,9 +614,13 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         ntok: cutlass.Constexpr = 32 * self.nw
         n_q: cutlass.Constexpr = -(-width // 4)  # four-column quads a row
         n_i: cutlass.Constexpr = -(-n_q // THREADS)
-        # the highest selected token of the pass collects in scan word 31
+        # the highest selected token of the pass collects in scan word 31 (block-id mode: words 24.. count each
+        # row's valid block ids)
         if tidx == 0:
             _sts1(s_scan + 124, cutlass.Int32(0))
+            if const_expr(self.blk_ib > 0):
+                for t in cutlass.range_constexpr(rpr):
+                    _sts1(s_scan + 96 + 4 * t, cutlass.Int32(0))
         cute.arch.sync_threads()
         if const_expr(self.wide):
             if clr != 0:
@@ -515,6 +635,31 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     idx = tidx + i * THREADS
                     if idx < rpr * nw:
                         _sts1(s_bm + idx * 4, cutlass.Int32(0))
+        if const_expr(self.blk_ib > 0):
+            hi_tok = self._union_blk_bits(
+                act, lead, r0, rows, sel_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT,
+                pos_base, len_base,
+            )
+        else:
+            hi_tok = self._union_tok_bits(act, lead, r0, rows, sel_base, tidx, s_bm, s_bm2, s_bt, mBT)
+        if hi_tok != 0:
+            _red_max_shared(s_scan + 124, hi_tok)
+        cute.arch.sync_threads()
+        if const_expr(self.wide):
+            n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
+        else:
+            n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
+        return n_ug
+
+    @cute.jit
+    def _union_tok_bits(self, act, lead, r0, rows, sel_base, tidx, s_bm, s_bm2, s_bt, mBT):
+        """The rows' token bits from the expanded selection (columns 4q .. 4q + 3 a quad); the request's
+        block-table row into `s_bt`. Returns the highest selected token this thread saw."""
+        rpr: cutlass.Constexpr = self.T
+        width: cutlass.Constexpr = self.width
+        ntok: cutlass.Constexpr = 32 * self.nw
+        n_q: cutlass.Constexpr = -(-width // 4)
+        n_i: cutlass.Constexpr = -(-n_q // THREADS)
         # thread: columns 4q .. 4q + 3 of each row (one selected group in an expanded selection);
         # every load first, then one bit set a distinct word
         toks = []
@@ -566,14 +711,85 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for i in cutlass.range_constexpr(n_bt):
             if tidx + i * THREADS < self.bt_width:
                 _sts1(s_bt + (tidx + i * THREADS) * 4, btv[i])
-        if hi_tok != 0:
-            _red_max_shared(s_scan + 124, hi_tok)
+        return hi_tok
+
+    @cute.jit
+    def _union_blk_bits(
+        self, act, lead, r0, rows, blk_base, tidx, warp, lane, s_bm, s_bm2, s_scan, s_bt, mBT, pos_base, len_base
+    ):
+        """QSAF3: the rows' token bits straight from the top-k's block ids, with the expansion's rules
+        (`_expand_qsa_block_indices_kernel`): column c's block b gives tokens 4b .. 4b + 3 below the row's
+        sequence length when c is below the row's valid-block count; then the tail tokens
+        floor((qpos + 1) / 4) * 4 .. qpos below the sequence length. A block's four tokens share one bitmap word
+        (one red.or). Returns the highest selected token this thread saw."""
+        rpr: cutlass.Constexpr = self.T
+        ib: cutlass.Constexpr = self.blk_ib
+        ntok: cutlass.Constexpr = 32 * self.nw
+        n_b: cutlass.Constexpr = -(-ib // THREADS)
+        bks = []
+        lens = []
+        poss = []
+        for t in cutlass.range_constexpr(rpr):
+            rr = cutlass.Int64(cutlass.min(r0 + t, rows - 1))
+            row_blk = blk_base + rr * (ib * 4)
+            for i in cutlass.range_constexpr(n_b):
+                bks.append(_ldg1(row_blk + cutlass.Int64(cutlass.min(tidx + i * THREADS, ib - 1) * 4)))
+            lens.append(_ldg1(len_base + rr * 4))
+            poss.append(_ldg1(pos_base + rr * 4))
+        n_bt: cutlass.Constexpr = 0 if self.wide else -(-self.bt_width // THREADS)
+        btv = [mBT[lead, cutlass.min(tidx + i * THREADS, self.bt_width - 1)] for i in range(n_bt)]
+        # each row's valid-block count (the expansion's valid_block_count)
+        for t in cutlass.range_constexpr(rpr):
+            cnt = cutlass.Int32(0)
+            for i in cutlass.range_constexpr(n_b):
+                cnt = cnt + cutlass.Int32(
+                    cutlass.select_((tidx + i * THREADS < ib) & (bks[t * n_b + i] >= 0), cutlass.Int32(1), cutlass.Int32(0))
+                )
+            cnt = cute.arch.warp_reduction_sum(cnt)
+            if lane == 0:
+                if cnt != 0:
+                    _red_add_shared(s_scan + 96 + 4 * t, cnt)
         cute.arch.sync_threads()
-        if const_expr(self.wide):
-            n_ug = self._union_wide_scan(tidx, warp, lane, s_bm, s_bm2, s_scan, s_ug)
-        else:
-            n_ug = self._union_scan(tidx, warp, lane, s_bm, s_scan, s_ug)
-        return n_ug
+        hi_tok = cutlass.Int32(0)
+        for t in cutlass.range_constexpr(rpr):
+            live_t = ((act >> t) & 1) != 0
+            vbc = _lds1(s_scan + 96 + 4 * t)
+            sl = lens[t]
+            for i in cutlass.range_constexpr(n_b):
+                c = tidx + i * THREADS
+                b = bks[t * n_b + i]
+                okb = live_t & (c < ib) & (c < vbc) & (b >= 0)
+                tok0 = b * 4
+                m = cutlass.Int32(0)
+                for u in cutlass.range_constexpr(4):
+                    tk = tok0 + u
+                    m = m | cutlass.Int32(
+                        cutlass.select_(okb & (tk < sl) & (tk < ntok), cutlass.Int32(1 << u), cutlass.Int32(0))
+                    )
+                if m != 0:
+                    red_or_shared(self._bm_row(s_bm, s_bm2, t) + (b >> 3) * 4, m << ((b & 7) * 4))
+                    hi_tok = cutlass.max(hi_tok, tok0 + popc(m) - 1)
+            if tidx == t:
+                vis = poss[t] + 1
+                ts = (vis // 4) * 4
+                tc = vis - ts
+                mt = cutlass.Int32(0)
+                for o in cutlass.range_constexpr(3):
+                    tk = ts + o
+                    mt = mt | cutlass.Int32(
+                        cutlass.select_(
+                            live_t & (o < tc) & (tk < sl) & (tk >= 0) & (tk < ntok),
+                            cutlass.Int32(1 << o),
+                            cutlass.Int32(0),
+                        )
+                    )
+                if mt != 0:
+                    red_or_shared(self._bm_row(s_bm, s_bm2, t) + (ts >> 5) * 4, mt << (ts & 31))
+                    hi_tok = cutlass.max(hi_tok, ts + popc(mt) - 1)
+        for i in cutlass.range_constexpr(n_bt):
+            if tidx + i * THREADS < self.bt_width:
+                _sts1(s_bt + (tidx + i * THREADS) * 4, btv[i])
+        return hi_tok
 
     @cute.jit
     def _union_scan(self, tidx, warp, lane, s_bm, s_scan, s_ug):
@@ -688,6 +904,229 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         cute.arch.sync_threads()
 
     @cute.jit
+    def _bt_stage(self, s_btc, mBT, lead, npg, tidx):
+        """cp.async of block-table row `lead`'s first `npg` pages into `s_btc` (8-byte chunks when the row width is even)."""
+        bt_row = mBT.iterator.toint() + cutlass.Int64(lead) * (self.bt_width * 4)
+        if const_expr(self.bt_width % 2 == 0):
+            for i in cutlass.range_constexpr(-(-(self.bt_width // 2) // THREADS)):
+                c = tidx + i * THREADS
+                if c * 2 < npg:
+                    _cp_async(s_btc + c * 8, bt_row + cutlass.Int64(c * 8), 8)
+        else:
+            for i in cutlass.range_constexpr(-(-self.bt_width // THREADS)):
+                c = tidx + i * THREADS
+                if c < npg:
+                    _cp_async(s_btc + c * 4, bt_row + cutlass.Int64(c * 4), 4)
+
+    @cute.jit
+    def _front_bm(
+        self, act, lead, kvh, r0, rows, bm_base, split, nsplit, tidx, warp, lane, s_scan, s_tab, mBT, s_k16, s_v16,
+        pos_base, len_base,
+    ):
+        """QSAV6 compact front: `_union` + `_resolve`'s tables (block-id mode) from the top-k's per-row key bitmaps.
+        Key b is tokens 4b .. 4b + 3, one four-token group, so the union's group words are the OR of the rows' key
+        words (masked to the keys below the row's top-k length and sequence length) plus the tail groups; one
+        scan gives each word's prefix count, and each table slot finds its group by a binary search over them."""
+        rpr: cutlass.Constexpr = self.T
+        ngw: cutlass.Constexpr = self.ngw
+        ntok: cutlass.Constexpr = 32 * self.nw
+        tmax: cutlass.Constexpr = self.tmax
+        n_rs: cutlass.Constexpr = -(-(tmax * GPT) // THREADS)
+        wpt: cutlass.Constexpr = 8  # key words a thread
+        s_rw = s_k16
+        s_gw = s_v16
+        s_pre = s_v16 + 4 * BM_NWORD
+        s_btc = s_v16 + 8 * BM_NWORD
+        ks0, ks1, ks2 = self.ks
+        one: cutlass.Constexpr = (self.bm & 4) != 0
+        w0 = tidx * wpt
+        if const_expr(one and (self.bm & 2)):
+            self._bt_stage(s_btc, mBT, lead, cutlass.Int32(self.bt_width), tidx)
+        rbs = []
+        lens = []
+        poss = []
+        nks = []
+        for t in cutlass.range_constexpr(rpr):
+            rr = cutlass.Int64(cutlass.min(r0 + t, rows - 1))
+            rbs.append(bm_base + rr * (BM_STRIDE * 4))
+            lens.append(_ldg1(len_base + rr * 4))
+            poss.append(_ldg1(pos_base + rr * 4))
+            nks.append(_ldg1cg(bm_base + rr * (BM_STRIDE * 4) + BM_NWORD * 4))
+        raw = []
+        if const_expr(one):
+            # bit 2: every word below BM_NWORD in the same round as the scalars (the TK zero-fills its rows)
+            for t in cutlass.range_constexpr(rpr):
+                for j in cutlass.range_constexpr(wpt // 4):
+                    raw.extend(
+                        _ldg4p(rbs[t] + cutlass.Int64((w0 + 4 * j) * 4), cutlass.Int32(w0 + 4 * j < BM_NWORD))
+                    )
+        kmaxs = []
+        tgs = []
+        mts = []
+        wmax = cutlass.Int32(0)
+        for t in cutlass.range_constexpr(rpr):
+            live_t = ((act >> t) & 1) != 0
+            sl = lens[t]
+            km = cutlass.max(cutlass.min(cutlass.min(nks[t], (sl + 3) >> 2), cutlass.Int32(32 * ngw)), 0)
+            km = cutlass.Int32(cutlass.select_(live_t, km, cutlass.Int32(0)))
+            vis = poss[t] + 1
+            ts = (vis // 4) * 4
+            tc = vis - ts
+            mt = cutlass.Int32(0)
+            for o in cutlass.range_constexpr(3):
+                tk = ts + o
+                mt = mt | cutlass.Int32(
+                    cutlass.select_(
+                        live_t & (o < tc) & (tk < sl) & (tk >= 0) & (tk < ntok),
+                        cutlass.Int32(1 << o),
+                        cutlass.Int32(0),
+                    )
+                )
+            tg = ts >> 2
+            kmaxs.append(km)
+            tgs.append(tg)
+            mts.append(mt)
+            wt = cutlass.Int32(cutlass.select_(mt != 0, (tg >> 5) + 1, cutlass.Int32(0)))
+            wmax = cutlass.max(wmax, cutlass.max((km + 31) >> 5, wt))
+        if const_expr(not one):
+            if const_expr(self.bm & 2):
+                # the pages the union can reach, under the key loads
+                npg = cutlass.min(cutlass.Int32(self.bt_width), (wmax * 128 + self.tpb - 1) // self.tpb)
+                self._bt_stage(s_btc, mBT, lead, npg, tidx)
+            # key words 8 tidx .. 8 tidx + 7 of every row, below the row's limit
+            for t in cutlass.range_constexpr(rpr):
+                wl = (kmaxs[t] + 31) >> 5
+                for j in cutlass.range_constexpr(wpt // 4):
+                    raw.extend(
+                        _ldg4p(rbs[t] + cutlass.Int64((w0 + 4 * j) * 4), cutlass.Int32(w0 + 4 * j < wl))
+                    )
+        gws = []
+        for k in cutlass.range_constexpr(wpt):
+            w = w0 + k
+            rw = []
+            gw = cutlass.Int32(0)
+            for t in cutlass.range_constexpr(rpr):
+                lim = kmaxs[t] - 32 * w
+                m = cutlass.Int32(
+                    cutlass.select_(
+                        lim >= 32,
+                        cutlass.Int32(-1),
+                        cutlass.select_(lim <= 0, cutlass.Int32(0), (cutlass.Int32(1) << lim) - 1),
+                    )
+                )
+                x = raw[t * wpt + k] & m
+                rw.append(x)
+                gw = gw | x | cutlass.Int32(
+                    cutlass.select_(
+                        (mts[t] != 0) & ((tgs[t] >> 5) == w), cutlass.Int32(1) << (tgs[t] & 31), cutlass.Int32(0)
+                    )
+                )
+            rw += [cutlass.Int32(0)] * (4 - rpr)
+            if w < wmax:
+                _sts4(s_rw + w * 16, rw[0], rw[1], rw[2], rw[3])
+            gws.append(gw)
+        cnts = [popc(gws[k]) for k in range(wpt)]
+        tot = cnts[0]
+        for k in cutlass.range_constexpr(1, wpt):
+            tot = tot + cnts[k]
+        incl = tot
+        for o in (1, 2, 4, 8, 16):
+            up = cute.arch.shuffle_sync_up(incl, offset=o)
+            if lane >= o:
+                incl = incl + up
+        if lane == 31:
+            _sts1(s_scan + warp * 4, incl)
+        cute.arch.sync_threads()
+        wsum = cutlass.Int32(0)
+        wtot = cutlass.Int32(0)
+        if lane < THREADS // 32:
+            wv = _lds1(s_scan + lane * 4)
+            wtot = wv
+            if lane < warp:
+                wsum = wv
+        before = cute.arch.warp_reduction_sum(wsum)
+        n_all = cute.arch.warp_reduction_sum(wtot)
+        run = before + incl - tot
+        for k in cutlass.range_constexpr(wpt):
+            w = w0 + k
+            if w < wmax:
+                _sts1(s_gw + w * 4, gws[k])
+                _sts1(s_pre + w * 4, run)
+            run = run + cnts[k]
+        if const_expr(self.bm & 2):
+            _cp_async_wait_all()
+        cute.arch.sync_threads()
+        n_ug = cutlass.min(n_all, self.ug_max)
+        n_tiles = (n_ug + GPT - 1) // GPT
+        n_loc = cutlass.Int32(
+            cutlass.select_(split < n_tiles, (n_tiles - split + nsplit - 1) // nsplit, cutlass.Int32(0))
+        )
+        s_roff = s_tab + self.t_roff * 4
+        s_gmask = s_tab + self.t_gmask * 4
+        s_bits = s_tab + self.t_bits * 4
+        wtop = cutlass.max(wmax - 1, 0)
+        for i in cutlass.range_constexpr(n_rs):
+            slot = tidx + i * THREADS
+            kl = slot // GPT
+            ugi = (split + kl * nsplit) * GPT + slot % GPT
+            # the largest word whose prefix count is <= ugi holds union group ugi
+            wq = cutlass.Int32(0)
+            for st in (1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+                cand = wq + st
+                pv = _lds1(s_pre + cutlass.min(cand, wtop) * 4)
+                wq = cutlass.Int32(cutlass.select_((cand < wmax) & (pv <= ugi), cand, wq))
+            kth = ugi - _lds1(s_pre + wq * 4)
+            bit = _nth_bit(_lds1(s_gw + wq * 4), kth)
+            gid = wq * 32 + bit
+            pidx = cutlass.min((gid * 4) // self.tpb, self.bt_width - 1)
+            if const_expr(self.bm & 2):
+                page = _lds1(s_btc + pidx * 4)
+            else:
+                page = mBT[lead, pidx]
+            rws = _lds4(s_rw + wq * 16)
+            mw = cutlass.Int32(0)
+            for t in cutlass.range_constexpr(rpr):
+                lim = cutlass.min(lens[t], cutlass.Int32(ntok)) - gid * 4
+                tokm = cutlass.Int32(
+                    cutlass.select_(
+                        lim >= 4,
+                        cutlass.Int32(0xF),
+                        cutlass.select_(lim <= 0, cutlass.Int32(0), (cutlass.Int32(1) << lim) - 1),
+                    )
+                )
+                nib = cutlass.Int32(cutlass.select_(((rws[t] >> bit) & 1) != 0, tokm, cutlass.Int32(0)))
+                nib = nib | cutlass.Int32(cutlass.select_(gid == tgs[t], mts[t], cutlass.Int32(0)))
+                mw = mw | (spread4(nib) << t)
+            okp = (kl < n_loc) & (ugi < n_ug) & (page >= 0) & (page < self.num_pages)
+            pg64 = cutlass.Int64(cutlass.max(page, 0))
+            sl0 = (gid * 4) % self.tpb
+            roff = (pg64 * ks0 + cutlass.Int64(kvh * ks1 + sl0 * ks2)) >> self.roff_sh
+            roff = cutlass.Int32(cutlass.select_(okp, cutlass.Int32(roff), cutlass.Int32(-1)))
+            mw = cutlass.Int32(cutlass.select_(okp, mw, cutlass.Int32(0)))
+            if slot < tmax * GPT:
+                _sts1(s_roff + slot * 4, roff)
+                _sts1(s_gmask + slot * 4, mw)
+        cute.arch.sync_threads()
+        for i in cutlass.range_constexpr(-(-(tmax * rpr) // THREADS)):
+            w = tidx + i * THREADS
+            if w < tmax * rpr:
+                kl = w // rpr
+                t = w % rpr
+                lo = cutlass.Int32(0)
+                hi = cutlass.Int32(0)
+                for gq in cutlass.range_constexpr(GPT):
+                    nb = (_lds1(s_gmask + (kl * GPT + gq) * 4) >> t) & 0x01010101
+                    nb = (nb | (nb >> 7) | (nb >> 14) | (nb >> 21)) & 0xF
+                    if const_expr(gq < 8):
+                        lo = lo | (nb << (4 * gq))
+                    else:
+                        hi = hi | (nb << (4 * (gq - 8)))
+                _sts1(s_bits + w * 8, lo)
+                _sts1(s_bits + w * 8 + 4, hi)
+        cute.arch.sync_threads()
+        return n_loc
+
+    @cute.jit
     def _pass_tiles(
         self,
         act,
@@ -708,43 +1147,53 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         s_k16,
         s_v16,
         clr,
+        pos_base,
+        len_base,
     ):
         """Union + resolve of one pass; returns the CTA's local tile count."""
-        s_bm = s_raw + self.u_bm
-        s_bm2 = s_bm
-        if const_expr(self.wide):
-            s_bm = s_k16
-            s_bm2 = s_v16
-        s_ug = s_raw + self.u_ug
-        s_bt = s_raw + self.u_bt
-        n_ug = self._union(
-            act,
-            lead,
-            r0,
-            rows,
-            sel_base,
-            tidx,
-            warp,
-            lane,
-            s_bm,
-            s_bm2,
-            s_scan,
-            s_ug,
-            s_bt,
-            mBT,
-            clr,
-        )
-        n_tiles = (n_ug + GPT - 1) // GPT
-        n_loc = cutlass.Int32(
-            cutlass.select_(
-                split < n_tiles,
-                (n_tiles - split + nsplit - 1) // nsplit,
-                cutlass.Int32(0),
+        if const_expr(self.bm):
+            n_loc = self._front_bm(
+                act, lead, kvh, r0, rows, sel_base, split, nsplit, tidx, warp, lane, s_scan, s_tab, mBT, s_k16,
+                s_v16, pos_base, len_base,
             )
-        )
-        self._resolve(
-            lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_bm, s_bm2, s_ug, s_tab, s_bt, mBT
-        )
+        else:
+            s_bm = s_raw + self.u_bm
+            s_bm2 = s_bm
+            if const_expr(self.wide):
+                s_bm = s_k16
+                s_bm2 = s_v16
+            s_ug = s_raw + self.u_ug
+            s_bt = s_raw + self.u_bt
+            n_ug = self._union(
+                act,
+                lead,
+                r0,
+                rows,
+                sel_base,
+                tidx,
+                warp,
+                lane,
+                s_bm,
+                s_bm2,
+                s_scan,
+                s_ug,
+                s_bt,
+                mBT,
+                clr,
+                pos_base,
+                len_base,
+            )
+            n_tiles = (n_ug + GPT - 1) // GPT
+            n_loc = cutlass.Int32(
+                cutlass.select_(
+                    split < n_tiles,
+                    (n_tiles - split + nsplit - 1) // nsplit,
+                    cutlass.Int32(0),
+                )
+            )
+            self._resolve(
+                lead, kvh, split, nsplit, n_loc, n_ug, tidx, s_bm, s_bm2, s_ug, s_tab, s_bt, mBT
+            )
         return n_loc
 
     @cute.kernel
@@ -770,6 +1219,8 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         part_base: cutlass.Int64,
         lse_base: cutlass.Int64,
         gate_base: cutlass.Int64,
+        pos_base: cutlass.Int64,
+        len_base: cutlass.Int64,
         rows: cutlass.Int32,
         gate_stride: cutlass.Int32,
         n_whole: cutlass.Int32,
@@ -937,43 +1388,40 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
         for t in cutlass.range_constexpr(rpr):
             row = r0 + t
             xr = cutlass.Int64(mReq[cutlass.min(row, rows - 1)])
-            okr = (row < rows) & (xr >= 0) & (xr < self.num_requests)
+            n_req = mBT.shape[0] if self.num_requests is None else self.num_requests
+            okr = (row < rows) & (xr >= 0) & (xr < n_req)
             rq[t] = cutlass.Int32(cutlass.select_(okr, cutlass.Int32(xr), cutlass.Int32(-1)))
             handled = handled | cutlass.Int32(
                 cutlass.select_(okr, cutlass.Int32(0), cutlass.Int32(1 << t))
             )
         full = (1 << rpr) - 1
         scale_log2 = Float32(self.scale_log2) * mGs[1]
-        # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once)
-        if const_expr(self.wide):
-            for i_pw in cutlass.range(-(-self.nw // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < self.nw:
-                    for t_pw in cutlass.range_constexpr(rpr):
-                        _sts1(
-                            self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
-                            cutlass.Int32(0),
-                        )
-        else:
-            for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
-                idx_pw = tidx + i_pw * THREADS
-                if idx_pw < rpr * self.nw:
-                    _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
-        if const_expr(self.pdl):
-            cute.arch.griddepcontrol_wait()
-        n_done_pw = cutlass.Int32(0)
-        neg_inf = -Float32.inf
-        row_max = neg_inf
-        row_sum = Float32(0.0)
-        q_pending = cutlass.Int32(1)
-        g = cutlass.Int32(0)
-        n_pass = cutlass.Int32(0)
-        for _pass in cutlass.range(rpr):
+        # prewait: the first pass's bitmaps cleared here (`_union` skips its clear once); the compact front has none
+        if const_expr(not self.bm):
+            if const_expr(self.wide):
+                for i_pw in cutlass.range(-(-self.nw // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < self.nw:
+                        for t_pw in cutlass.range_constexpr(rpr):
+                            _sts1(
+                                self._bm_row(s_k16, s_v16, t_pw) + idx_pw * 4,
+                                cutlass.Int32(0),
+                            )
+            else:
+                for i_pw in cutlass.range_constexpr(-(-(rpr * self.nw) // THREADS)):
+                    idx_pw = tidx + i_pw * THREADS
+                    if idx_pw < rpr * self.nw:
+                        _sts1(s_raw + self.u_bm + idx_pw * 4, cutlass.Int32(0))
+        # QSAF3 pre: the first pass's union + resolve before the PDL wait. The caller asks for it only when the launch
+        # in front is the new-K/V write, which releases this launch after its own wait: the block ids, positions,
+        # lengths, block table and request rows read here were all written before it.
+        n_loc_pre = cutlass.Int32(0)
+        if const_expr(self.pre):
             if handled != full:
-                lead, act = self._pass_rows(rq, handled)
-                n_loc = self._pass_tiles(
-                    act,
-                    lead,
+                lead_pre, act_pre = self._pass_rows(rq, handled)
+                n_loc_pre = self._pass_tiles(
+                    act_pre,
+                    lead_pre,
                     kvh,
                     r0,
                     rows,
@@ -989,8 +1437,70 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
                     mBT,
                     s_k16,
                     s_v16,
-                    n_done_pw,
+                    cutlass.Int32(0),
+                    pos_base,
+                    len_base,
                 )
+        if const_expr(self.pdl):
+            cute.arch.griddepcontrol_wait()
+        n_done_pw = cutlass.Int32(0)
+        neg_inf = -Float32.inf
+        row_max = neg_inf
+        row_sum = Float32(0.0)
+        q_pending = cutlass.Int32(1)
+        g = cutlass.Int32(0)
+        n_pass = cutlass.Int32(0)
+        for _pass in cutlass.range(rpr):
+            if handled != full:
+                lead, act = self._pass_rows(rq, handled)
+                if const_expr(self.pre):
+                    n_loc = n_loc_pre
+                    if n_done_pw != 0:
+                        n_loc = self._pass_tiles(
+                            act,
+                            lead,
+                            kvh,
+                            r0,
+                            rows,
+                            sel_base,
+                            split,
+                            nsplit,
+                            tidx,
+                            warp,
+                            lane,
+                            s_raw,
+                            s_scan,
+                            s_tab,
+                            mBT,
+                            s_k16,
+                            s_v16,
+                            n_done_pw,
+                            pos_base,
+                            len_base,
+                        )
+                else:
+                    n_loc = self._pass_tiles(
+                        act,
+                        lead,
+                        kvh,
+                        r0,
+                        rows,
+                        sel_base,
+                        split,
+                        nsplit,
+                        tidx,
+                        warp,
+                        lane,
+                        s_raw,
+                        s_scan,
+                        s_tab,
+                        mBT,
+                        s_k16,
+                        s_v16,
+                        n_done_pw,
+                        pos_base,
+                        len_base,
+                    )
                 n_done_pw = n_done_pw + 1
                 if warp >= DQ_WARP0:
                     self.dequant_tiles(
@@ -1238,6 +1748,11 @@ class _VerifyKernel(_Nvfp4VerifyKernel):
 _COMPILED: dict = {}
 #: (floor, geometry) pairs whose every reachable launch plan is compiled.
 _PLANNED: set = set()
+# J2 (DEPSTACK3): the block table's request count is a runtime argument, not a compile constant, so one compile
+# per launch plan serves every batch size (graph capture compiled each captured size's plans again: ~350 s a boot).
+# A plan a later, larger batch needs compiles on its first call (once, not per size). Bitwise by construction.
+_DYN_REQ = os.environ.get("SGLANG_Q38_QSA_VERIFY_DYN_REQ", "0") == "1"
+_DYN_REQ_PLAN_GROUPS = int(os.environ.get("SGLANG_Q38_QSA_VERIFY_DYN_REQ_PLAN_GROUPS", "0") or 0)
 
 
 def plan_splits(n_groups: int, kv_heads: int, width: int, num_sms: int) -> int:
@@ -1300,6 +1815,7 @@ def _plan(
     rows_per_request,
     min_groups: Optional[int] = None,
     one_row: bool = False,
+    width: Optional[int] = None,
 ):
     """(splits, layout) of the grouped kernel for this call, or None where the per-row kernel
     takes it: fewer groups than the floor (`min_groups`, `MIN_GROUPS` by default), one row a
@@ -1317,7 +1833,7 @@ def _plan(
     kv_heads = k_cache.shape[1]
     if not _roff_fits(k_cache.shape[0], k_cache.stride()[:3], kv_heads, tokens_per_block):
         return None
-    width = selected_tokens.shape[1]
+    width = selected_tokens.shape[1] if width is None else int(width)
     splits = plan_splits(-(-rows // rpr), kv_heads, width, _num_sms(q.device.index or 0))
     layout = _layout(
         rpr, num_q_heads // kv_heads, width, block_table.shape[1], tokens_per_block, splits
@@ -1334,6 +1850,7 @@ def takes_grouped(
     rows_per_request,
     min_groups: Optional[int] = None,
     one_row: bool = False,
+    width: Optional[int] = None,
 ):
     """Whether `fp8_sparse_gqa_verify` runs this call on the grouped kernel (else on the
     per-row kernel), from `min_groups` groups (`MIN_GROUPS` by default). With `one_row`, whether
@@ -1351,6 +1868,7 @@ def takes_grouped(
         rows_per_request,
         min_groups,
         one_row,
+        width,
     )
     return plan is not None
 
@@ -1391,9 +1909,15 @@ def fp8_sparse_gqa_verify_grouped(
     pdl: bool = True,
     splits: Optional[int] = None,
     min_groups: Optional[int] = None,
+    block_positions: Optional[torch.Tensor] = None,
+    block_lengths: Optional[torch.Tensor] = None,
+    block_ratio: int = 4,
+    pre_wait: bool = False,
+    block_bitmap: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """The grouped kernel (and the merge with more than one split), whatever the row count;
-    `splits` overrides the plan. `fp8_sparse_gqa_verify` is the routed entry. The first call of
+    `splits` overrides the plan. `block_bitmap` (block-id mode): the top-k's per-row key bitmaps (`BM_NWORD`), read
+    by the compact front in place of the ids where the plan allows it. `fp8_sparse_gqa_verify` is the routed entry. The first call of
     a geometry compiles the plans of `min_groups` (`MIN_GROUPS` by default) up to the block
     table's rows groups: the floor a caller routes from (`takes_grouped(..., min_groups)`).
     """
@@ -1417,6 +1941,18 @@ def fp8_sparse_gqa_verify_grouped(
     assert request_indices.is_contiguous() and request_indices.dtype in (torch.int32, torch.int64)
     group = num_q_heads // num_kv_heads
     width = selected_tokens.shape[1]
+    # QSAF3: selected_tokens = the top-k's [rows, ib] block ids (positions / lengths int32 per row); the plan is
+    # the expanded selection's (width ib * ratio + ratio - 1), so the union, tiles and output are the same.
+    blk_ib = 0
+    if block_positions is not None:
+        assert block_ratio == 4 and block_lengths is not None
+        assert block_positions.dtype == block_lengths.dtype == torch.int32
+        assert block_positions.is_contiguous() and block_lengths.is_contiguous()
+        assert block_positions.shape[0] >= rows and block_lengths.shape[0] >= rows
+        blk_ib = width
+        width = blk_ib * block_ratio + block_ratio - 1
+    else:
+        pre_wait = False
     out = torch.empty((rows, num_q_heads, head_dim), dtype=torch.bfloat16, device=q.device)
     if rows == 0:
         return out
@@ -1428,9 +1964,21 @@ def fp8_sparse_gqa_verify_grouped(
         splits, n_whole = plan_launch(n_groups, num_kv_heads, width, _num_sms(q.device.index or 0))
     n_splits = max(1, min(MAX_SPLITS, int(splits)))
     tail = n_whole is not None
-    assert (
-        _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits) is not None
-    ), "no shared-memory plan for this geometry: route through fp8_sparse_gqa_verify"
+    lay = _layout(rpr, group, width, block_table.shape[1], tpb, 1 if tail else n_splits)
+    assert lay is not None, "no shared-memory plan for this geometry: route through fp8_sparse_gqa_verify"
+    bm = 0
+    if (
+        block_bitmap is not None
+        and blk_ib
+        and lay.wide
+        and lay.ngw <= BM_NWORD
+        and rpr <= 4
+        and block_table.shape[1] * 4 <= KV_SLOTS_BYTES // 2 - 8 * BM_NWORD
+    ):
+        assert block_bitmap.dtype == torch.int32 and block_bitmap.is_contiguous()
+        assert block_bitmap.shape[0] >= rows and block_bitmap.shape[1] == BM_STRIDE
+        bm = _BM_FLAGS
+    sel_arg = block_bitmap if bm else selected_tokens
     use_pdl = bool(pdl and get_env_enable_pdl())
     unit = _unit_scales(q.device)
     gated = output_gate is not None
@@ -1457,13 +2005,16 @@ def fp8_sparse_gqa_verify_grouped(
         tail,
         float(softmax_scale),
         num_pages,
-        tuple(block_table.shape),
+        (-1, block_table.shape[1]) if _DYN_REQ else tuple(block_table.shape),
         tuple(k_cache.stride()[:3]),
         (0, 0),
         tuple(q.stride()[:2]),
         req64,
         gated,
         use_pdl,
+        blk_ib,
+        bool(pre_wait),
+        bm,
     )
     if merged > 0:
         part = torch.empty(
@@ -1476,7 +2027,7 @@ def fp8_sparse_gqa_verify_grouped(
     gate_stride = output_gate.stride(0) if gated else 0
     compile_args = (
         # read with scalar loads: a row slice of the selection needs no copy
-        from_dlpack(selected_tokens, assumed_align=4).mark_layout_dynamic(leading_dim=1),
+        from_dlpack(sel_arg, assumed_align=4).mark_layout_dynamic(leading_dim=1),
         _ptr(q, cutlass.BFloat16),
         _ptr(k_cache, cutlass.Uint8),
         _ptr(v_cache, cutlass.Uint8),
@@ -1489,11 +2040,14 @@ def fp8_sparse_gqa_verify_grouped(
         _ptr(part, cutlass.Float32),
         _ptr(lse, cutlass.Float32),
         _ptr(gate_t, cutlass.BFloat16),
+        _ptr(block_positions if blk_ib else q, cutlass.Int32, 4),
+        _ptr(block_lengths if blk_ib else q, cutlass.Int32, 4),
         cutlass.Int32(rows),
         cutlass.Int32(gate_stride),
         cutlass.Int32(n_whole),
         cutlass.Int32(tail_row0),
         cutlass.Int32(n_ctas),
+        cutlass.Int32(block_table.shape[0]),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
     merge_args = (
@@ -1514,13 +2068,17 @@ def fp8_sparse_gqa_verify_grouped(
         scale=float(softmax_scale),
         num_pages=num_pages,
         bt_width=block_table.shape[1],
-        num_requests=block_table.shape[0],
+        num_requests=None if _DYN_REQ else block_table.shape[0],
         k_strides=tuple(k_cache.stride()[:3]),
         ks_strides=(0, 0),
         q_strides=tuple(q.stride()[:2]),
         req64=req64,
         gated=gated,
         pdl=use_pdl,
+        blk_ib=blk_ib,
+        blk_ratio=block_ratio,
+        pre=bool(pre_wait),
+        bm=bm,
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
@@ -1529,7 +2087,7 @@ def fp8_sparse_gqa_verify_grouped(
     if splits_given is None and (floor,) + key[:5] + key[7:] not in _PLANNED:
         _PLANNED.add((floor,) + key[:5] + key[7:])
         # A group is one request's rows: at most a block-table row's worth of them.
-        max_groups = block_table.shape[0]
+        max_groups = max(block_table.shape[0], _DYN_REQ_PLAN_GROUPS) if _DYN_REQ else block_table.shape[0]
         for plan_splits_, plan_tail in reachable_plans(
             max_groups, num_kv_heads, width, _num_sms(q.device.index or 0), floor
         ):
@@ -1545,7 +2103,7 @@ def fp8_sparse_gqa_verify_grouped(
                 _compile_merge(num_q_heads, plan_splits_, gated, use_pdl, merge_args)
     fn = _compile_verify(key, kern_kw, compile_args)
     fn(
-        selected_tokens,
+        sel_arg,
         q.data_ptr(),
         k_cache.data_ptr(),
         v_cache.data_ptr(),
@@ -1558,11 +2116,14 @@ def fp8_sparse_gqa_verify_grouped(
         part.data_ptr(),
         lse.data_ptr(),
         gate_t.data_ptr(),
+        (block_positions if blk_ib else q).data_ptr(),
+        (block_lengths if blk_ib else q).data_ptr(),
         rows,
         gate_stride,
         n_whole,
         tail_row0,
         n_ctas,
+        block_table.shape[0],
     )
     if merged <= 0:
         return out
