@@ -1408,60 +1408,82 @@ class DeepseekV2MoE(nn.Module):
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
         )
 
-        # router_logits: (num_tokens, n_experts)
-        if _is_hip:
-            router_logits, router_logits_partials = _hip_moe.forward_gate(
-                self,
-                hidden_states,
-                gemm_output_zero_allocator,
-                fused_gate=not use_flashinfer_trtllm_bypass and not use_vision_topk,
-            )
-        else:
-            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-            router_logits_partials = None
-        if use_flashinfer_trtllm_bypass:
-            topk_output = self.topk.forward_cuda(hidden_states, router_logits)
-        else:
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
-                )
-        # Issued after the router so the main chain stays on the main stream at replay.
-        routed_pre_quant_input = pre_quant_input
-        if should_quant_routed_input_mxfp8:
-            with torch.cuda.stream(self.routed_quant_stream):
-                x_q, x_sf = self.experts.quant_method.quantize_routed_input(
-                    hidden_states, routed_hidden_size(self.experts)
-                )
-                ready = self.routed_quant_stream.record_event()
-            routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
-        elif should_quant_routed_input_nvfp4:
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                Nvfp4RoutedInputPreQuant,
-                quantize_hidden_states_fp4,
-            )
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_EXPERT_FFN,
+            STAGE_MOE_FINALIZE,
+            STAGE_MOE_ROUTING,
+            prof_op,
+            prof_stage,
+        )
 
-            with torch.cuda.stream(self.routed_quant_stream):
-                x_q, x_sf = quantize_hidden_states_fp4(
-                    hidden_states, self.experts.w13_input_scale_quant, enable_pdl=False
+        # router_logits + topk + routed input pre-quant under one coarse routing stage
+        with prof_stage(STAGE_MOE_ROUTING, layer_id=self.layer_id):
+            with prof_op(STAGE_MOE_ROUTING, "router_fc", layer_id=self.layer_id):
+                if _is_hip:
+                    router_logits, router_logits_partials = _hip_moe.forward_gate(
+                        self,
+                        hidden_states,
+                        gemm_output_zero_allocator,
+                        fused_gate=not use_flashinfer_trtllm_bypass
+                        and not use_vision_topk,
+                    )
+                else:
+                    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                    router_logits_partials = None
+            if use_flashinfer_trtllm_bypass:
+                topk_output = self.topk.forward_cuda(hidden_states, router_logits)
+            else:
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
-                ready = self.routed_quant_stream.record_event()
-            routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    with prof_op(
+                        STAGE_MOE_ROUTING, "vision_topk", layer_id=self.layer_id
+                    ):
+                        topk_output = vision_topk(
+                            self,
+                            router_logits,
+                            input_ids_global,
+                        )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
+            # Issued after the router so the main chain stays on the main stream at replay.
+            routed_pre_quant_input = pre_quant_input
+            if should_quant_routed_input_mxfp8:
+                with (
+                    torch.cuda.stream(self.routed_quant_stream),
+                    prof_op(STAGE_MOE_ROUTING, "moe_act_quant", layer_id=self.layer_id),
+                ):
+                    x_q, x_sf = self.experts.quant_method.quantize_routed_input(
+                        hidden_states, routed_hidden_size(self.experts)
+                    )
+                    ready = self.routed_quant_stream.record_event()
+                routed_pre_quant_input = Mxfp8RoutedInputPreQuant(x_q, x_sf, ready)
+            elif should_quant_routed_input_nvfp4:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    Nvfp4RoutedInputPreQuant,
+                    quantize_hidden_states_fp4,
+                )
+
+                with (
+                    torch.cuda.stream(self.routed_quant_stream),
+                    prof_op(STAGE_MOE_ROUTING, "moe_act_quant", layer_id=self.layer_id),
+                ):
+                    x_q, x_sf = quantize_hidden_states_fp4(
+                        hidden_states,
+                        self.experts.w13_input_scale_quant,
+                        enable_pdl=False,
+                    )
+                    ready = self.routed_quant_stream.record_event()
+                routed_pre_quant_input = Nvfp4RoutedInputPreQuant(x_q, x_sf, ready)
         deferred_finalize = (
             has_shared_output
             and not self._shared_expert_tp1
@@ -1502,7 +1524,11 @@ class DeepseekV2MoE(nn.Module):
 
         # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
         # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
-        with torch.cuda.stream(self.alt_stream):
+        with (
+            torch.cuda.stream(self.alt_stream),
+            prof_stage(STAGE_EXPERT_FFN, layer_id=self.layer_id),
+            prof_op(STAGE_EXPERT_FFN, "shared_experts", layer_id=self.layer_id),
+        ):
             shared_output = self._forward_shared_experts(
                 hidden_states,
                 gemm_output_zero_allocator,
@@ -1535,24 +1561,28 @@ class DeepseekV2MoE(nn.Module):
                 shared_is_replicated=self._shared_expert_tp1,
             )
 
-        if deferred_finalize:
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                finalize_flashinfer_trtllm_deferred_output,
-            )
+        with (
+            prof_stage(STAGE_MOE_FINALIZE, layer_id=self.layer_id),
+            prof_op(STAGE_MOE_FINALIZE, "moe_finalize", layer_id=self.layer_id),
+        ):
+            if deferred_finalize:
+                from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                    finalize_flashinfer_trtllm_deferred_output,
+                )
 
-            final_hidden_states = finalize_flashinfer_trtllm_deferred_output(
-                final_hidden_states,
-                shared_output,
-            )
-        else:
-            final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
-                self.experts,
-                final_hidden_states,
-                None if self._shared_expert_tp1 else shared_output,
-                self.routed_scaling_factor,
-            )
-        if self.reduce_results:
-            final_hidden_states = post_experts_all_reduce(final_hidden_states)
+                final_hidden_states = finalize_flashinfer_trtllm_deferred_output(
+                    final_hidden_states,
+                    shared_output,
+                )
+            else:
+                final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
+                    self.experts,
+                    final_hidden_states,
+                    None if self._shared_expert_tp1 else shared_output,
+                    self.routed_scaling_factor,
+                )
+            if self.reduce_results:
+                final_hidden_states = post_experts_all_reduce(final_hidden_states)
         # TP1 shared experts are replicated: add them after this block's
         # all-reduce, or on TP rank 0 only when the stage boundary sums.
         if self._shared_expert_tp1 and self._adds_replicated_output():
@@ -2827,16 +2857,20 @@ class DeepseekV2AttentionMLA(
         llama_4_scaling: Optional[torch.Tensor] = None,
         prev_topk_indices: Optional[torch.Tensor] = None,
     ):
-        s = self.forward_prepare(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-            input_on_attn_tp_slices=input_on_attn_tp_slices,
-            llama_4_scaling=llama_4_scaling,
-            prev_topk_indices=prev_topk_indices,
-        )
-        return self.forward_core(s)
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
+        with prof_op(STAGE_ATTENTION, "qkv_rope_prepare", layer_id=self.layer_id):
+            s = self.forward_prepare(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=input_on_attn_tp_slices,
+                llama_4_scaling=llama_4_scaling,
+                prev_topk_indices=prev_topk_indices,
+            )
+        with prof_op(STAGE_ATTENTION, "attn_core", layer_id=self.layer_id):
+            return self.forward_core(s)
 
     def forward_prepare(
         self,
@@ -3303,66 +3337,106 @@ class DeepseekV2DecoderLayer(nn.Module):
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
-        hidden_states_orig = residual_access.buffer(hidden_states)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-            quant_format=self._resolve_gfx95_quant_format(),
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_ATTENTION,
+            STAGE_DENSE_FFN,
+            STAGE_MOE_FINALIZE,
+            prof_op,
+            prof_stage,
         )
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-            if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
-                assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
-                    self.attn_boundary.plan.variant_for(forward_batch)
-                    is BatchVariant.ORDINARY
-                ), "CP decode weight dispatch disagrees with the boundary sum"
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                zero_allocator=zero_allocator,
-                llama_4_scaling=llama_4_scaling,
-                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-                prev_topk_indices=prev_topk_indices,
-            )
-        if isinstance(hidden_states, tuple):
-            hidden_states, topk_indices = hidden_states
-        else:
-            topk_indices = None
-        get_attn_tp_context().clear_attn_inputs()
-
-        if not self.prefetch_kv_after_mlp:
-            maybe_prefetch_next_full_attention_kv(
-                forward_batch, next_full_attention_layer_id
-            )
-
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-
-        if isinstance(self.mlp, DeepseekV2MLP):
-            gemm_output_zero_allocator = None
-
-        if (
-            isinstance(self.mlp, DeepseekV2MoE)
-            and not self.mlp.experts.moe_runner_config.inplace
-            and not torch.compiler.is_compiling()
-            # A deferred MoE finalize handoff from the previous layer is no buffer.
-            and isinstance(hidden_states_orig, torch.Tensor)
-        ):
-            from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
-
-            _mlp_ctx = moe_output_buffer_ctx(hidden_states_orig)
-        else:
-            _mlp_ctx = nullcontext()
-
-        with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
-            hidden_states = self.mlp(
+        hidden_states_orig = residual_access.buffer(hidden_states)
+        with prof_stage(STAGE_ATTENTION, layer_id=self.layer_id):
+            hidden_states = self.attn_boundary.prepare(
                 hidden_states,
                 forward_batch,
-                gemm_output_zero_allocator,
+                capture_gathered=captured_last_layer_outputs,
+                quant_format=self._resolve_gfx95_quant_format(),
             )
-        hidden_states = ffn_exit.finish(hidden_states)
+
+            with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
+                    assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
+                        self.attn_boundary.plan.variant_for(forward_batch)
+                        is BatchVariant.ORDINARY
+                    ), "CP decode weight dispatch disagrees with the boundary sum"
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    zero_allocator=zero_allocator,
+                    llama_4_scaling=llama_4_scaling,
+                    input_on_attn_tp_slices=(
+                        self.attn_boundary.input_on_attn_tp_slices
+                    ),
+                    prev_topk_indices=prev_topk_indices,
+                )
+            if isinstance(hidden_states, tuple):
+                hidden_states, topk_indices = hidden_states
+            else:
+                topk_indices = None
+            get_attn_tp_context().clear_attn_inputs()
+
+            if not self.prefetch_kv_after_mlp:
+                maybe_prefetch_next_full_attention_kv(
+                    forward_batch, next_full_attention_layer_id
+                )
+
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+
+        from sglang.srt.observability.stage_op_profiler import STAGE_MOE_ROUTING
+
+        is_dense_mlp = isinstance(self.mlp, DeepseekV2MLP)
+        dense_stage_ctx = (
+            prof_stage(STAGE_DENSE_FFN, layer_id=self.layer_id)
+            if is_dense_mlp
+            else nullcontext()
+        )
+        with dense_stage_ctx:
+            prep_ctx = (
+                nullcontext()
+                if is_dense_mlp
+                else prof_stage(STAGE_MOE_ROUTING, layer_id=self.layer_id)
+            )
+            with prep_ctx:
+                hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+            if is_dense_mlp:
+                gemm_output_zero_allocator = None
+
+            if (
+                isinstance(self.mlp, DeepseekV2MoE)
+                and not self.mlp.experts.moe_runner_config.inplace
+                and not torch.compiler.is_compiling()
+                # A deferred MoE finalize handoff from the previous layer is no buffer.
+                and isinstance(hidden_states_orig, torch.Tensor)
+            ):
+                from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
+
+                _mlp_ctx = moe_output_buffer_ctx(hidden_states_orig)
+            else:
+                _mlp_ctx = nullcontext()
+
+            with self.ffn_boundary.exit(forward_batch) as ffn_exit, _mlp_ctx:
+                if is_dense_mlp:
+                    with prof_op(STAGE_DENSE_FFN, "mlp", layer_id=self.layer_id):
+                        hidden_states = self.mlp(
+                            hidden_states,
+                            forward_batch,
+                            gemm_output_zero_allocator,
+                        )
+                else:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        gemm_output_zero_allocator,
+                    )
+            fin_stage = STAGE_DENSE_FFN if is_dense_mlp else STAGE_MOE_FINALIZE
+            with (
+                prof_stage(fin_stage, layer_id=self.layer_id),
+                prof_op(fin_stage, "ffn_finish", layer_id=self.layer_id),
+            ):
+                hidden_states = ffn_exit.finish(hidden_states)
 
         if self.prefetch_kv_after_mlp:
             maybe_prefetch_next_full_attention_kv(

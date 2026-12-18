@@ -388,8 +388,18 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
+            from sglang.srt.observability.stage_op_profiler import (
+                prof_graph_replay_segment,
+                profile_recording_enabled,
+            )
+
+            prof_active = profile_recording_enabled()
             for i, seg in enumerate(self._segments):
-                seg.replay()
+                if prof_active:
+                    with prof_graph_replay_segment(i):
+                        seg.replay()
+                else:
+                    seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()
         finally:

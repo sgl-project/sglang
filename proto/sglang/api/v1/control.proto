@@ -42,6 +42,9 @@ message StartProfileRequest {
   optional string profile_prefix = 10;
   optional StringList profile_stages = 11;
   bool detailed_annotations = 12;
+  // Trace serialization format: "chrome" (default `.trace.json.gz`) or
+  // "perfetto" (`.pftrace` via `torch.profiler.profile.export_perfetto_trace`).
+  optional string trace_format = 13;
 }
 
 message StopProfileRequest {}

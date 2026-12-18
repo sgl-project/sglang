@@ -369,8 +369,18 @@ class Qwen3Attention(nn.Module):
         return self._fused_kv_scales
 
     def forward_prepare_native(self, positions, hidden_states, forward_batch):
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
+        layer_id = self.attn.graph_layer_id
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=layer_id):
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        with prof_op(STAGE_ATTENTION, "qk_norm_rope", layer_id=layer_id):
+            return self._apply_qk_norm_rope_native(
+                qkv, q, k, v, positions, forward_batch
+            )
+
+    def _apply_qk_norm_rope_native(self, qkv, q, k, v, positions, forward_batch):
 
         if (
             self.use_table_qk_norm_rope
@@ -459,7 +469,19 @@ class Qwen3Attention(nn.Module):
     ):
         """Decode-only fused path; KV is already in the paged cache when this
         returns, so the caller must pass save_kv_cache=False to attn."""
-        qkv, _ = self.qkv_proj(hidden_states)
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
+        layer_id = self.attn.graph_layer_id
+        with prof_op(STAGE_ATTENTION, "qkv_projection", layer_id=layer_id):
+            qkv, _ = self.qkv_proj(hidden_states)
+        with prof_op(STAGE_ATTENTION, "qk_norm_rope_kv_cache", layer_id=layer_id):
+            return self._run_aiter_fused_qk_norm_rope(
+                qkv, positions, forward_batch, k_cache, v_cache
+            )
+
+    def _run_aiter_fused_qk_norm_rope(
+        self, qkv, positions, forward_batch, k_cache, v_cache
+    ):
         q = aiter_fused_qk_norm_rope_set_kv(
             qkv,
             self.q_norm,
@@ -529,8 +551,13 @@ class Qwen3Attention(nn.Module):
             q = q.to(torch.bfloat16)
             k = k.to(torch.bfloat16)
 
+        from sglang.srt.observability.stage_op_profiler import STAGE_ATTENTION, prof_op
+
         attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
-        output, _ = self.o_proj(attn_output)
+        with prof_op(
+            STAGE_ATTENTION, "o_projection", layer_id=self.attn.graph_layer_id
+        ):
+            output, _ = self.o_proj(attn_output)
         return output
 
 
@@ -675,47 +702,56 @@ class Qwen3DecoderLayer(nn.Module):
         if post_residual_addition is not None:
             # The fused fp8 norm does not apply the addition.
             attn_quant = ""
+        from sglang.srt.observability.stage_op_profiler import (
+            STAGE_ATTENTION,
+            STAGE_DENSE_FFN,
+            prof_stage,
+        )
+
+        layer_id = self.self_attn.attn.graph_layer_id
         # Self Attention
         # quant_format goes only to a read that quantizes; other paths are called
         # as for an unquantized model.
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            post_residual_addition=post_residual_addition,
-            capture=capture_output,
-            **({"quant_format": attn_quant} if attn_quant else {}),
-        )
-        num_tokens = (
-            hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
-        ).shape[0]
-        if num_tokens != 0:
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
+        with prof_stage(STAGE_ATTENTION, layer_id=layer_id):
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                post_residual_addition=post_residual_addition,
+                capture=capture_output,
+                **({"quant_format": attn_quant} if attn_quant else {}),
             )
+            num_tokens = (
+                hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            ).shape[0]
+            if num_tokens != 0:
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+            hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
 
         # Fully Connected
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            **({"quant_format": ffn_quant} if ffn_quant else {}),
-            cache=(
-                [self.mlp.gate_up_proj.weight, self.mlp.down_proj.weight]
-                if _is_npu
-                and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
-                and (
-                    hasattr(self.mlp.gate_up_proj, "weight")
-                    and hasattr(self.mlp.down_proj, "weight")
-                )
-                else None
-            ),
-        )
-        hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
-        if _is_npu and get_cmo_stream():
-            wait_cmo_stream()
-        hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
+        with prof_stage(STAGE_DENSE_FFN, layer_id=layer_id):
+            hidden_states = self.ffn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                **({"quant_format": ffn_quant} if ffn_quant else {}),
+                cache=(
+                    [self.mlp.gate_up_proj.weight, self.mlp.down_proj.weight]
+                    if _is_npu
+                    and check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                    and (
+                        hasattr(self.mlp.gate_up_proj, "weight")
+                        and hasattr(self.mlp.down_proj, "weight")
+                    )
+                    else None
+                ),
+            )
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
+            if _is_npu and get_cmo_stream():
+                wait_cmo_stream()
+            hidden_states = self.ffn_boundary.finish(hidden_states, forward_batch)
         return hidden_states
 
 

@@ -851,6 +851,7 @@ def run_one_case(
             profile_prefix=trace_prefix,
             start_step=bench_args.profile_start_step,
             admin_api_key=admin_api_key,
+            trace_format=bench_args.profile_format,
         )
 
     # Get metrics before the request (for cache hit rate calculation)
