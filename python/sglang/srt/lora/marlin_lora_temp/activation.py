@@ -45,7 +45,7 @@ def _silu_mul_add_delta_kernel(
     N,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
     cols = block * BLOCK + tl.arange(0, BLOCK)
     mask = cols < N
