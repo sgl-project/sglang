@@ -458,19 +458,23 @@ class BaseModelLoader(ABC):
 
 
 _DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
-    {"enable_multithread_load", "num_threads", "load_only_local_experts"}
+    {"enable_multithread_load", "num_threads"}
+)
+# Formats that read the checkpoint through the safetensors iterators.
+_SAFETENSORS_ITERATOR_FORMATS = frozenset(
+    {
+        LoadFormat.AUTO,
+        LoadFormat.SAFETENSORS,
+        LoadFormat.MISTRAL,
+        LoadFormat.FLASH_RL,
+        LoadFormat.PRESHARDED,
+        LoadFormat.LAYERED,
+    }
 )
 _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
-    "max_inflight_bytes": frozenset(
-        {
-            LoadFormat.AUTO,
-            LoadFormat.SAFETENSORS,
-            LoadFormat.MISTRAL,
-            LoadFormat.FLASH_RL,
-            LoadFormat.PRESHARDED,
-            LoadFormat.LAYERED,
-        }
-    ),
+    "max_inflight_bytes": _SAFETENSORS_ITERATOR_FORMATS,
+    # Only the safetensors iterators leave other ranks' experts unread.
+    "load_only_local_experts": _SAFETENSORS_ITERATOR_FORMATS,
     "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
 }
 
@@ -530,7 +534,9 @@ def _validate_default_loader_extra_config(
         return
 
     allowed_keys = default_loader_allowed_extra_config_keys(load_format)
-    if not isinstance(extra_config.get("load_only_local_experts", True), bool):
+    if "load_only_local_experts" in allowed_keys and not isinstance(
+        extra_config.get("load_only_local_experts", True), bool
+    ):
         raise ValueError(
             "load_only_local_experts in --model-loader-extra-config must be a boolean"
         )
@@ -1036,8 +1042,10 @@ class DefaultModelLoader(BaseModelLoader):
         """Selects the tensors of routed experts other ranks store, which the
         safetensors iterators then hand over unread. Draft models read all."""
         extra_config = self.load_config.model_loader_extra_config
-        if model_config.is_draft_model or not extra_config.get(
-            "load_only_local_experts", True
+        if (
+            model_config.is_draft_model
+            or self.load_config.load_format not in _SAFETENSORS_ITERATOR_FORMATS
+            or not extra_config.get("load_only_local_experts", True)
         ):
             return None
         return other_rank_experts(model)
@@ -1068,19 +1076,15 @@ class DefaultModelLoader(BaseModelLoader):
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
+        defer_read = self._other_rank_experts(model, model_config)
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(
-            primary_weights,
-            defer_read=self._other_rank_experts(model, model_config),
-        )
+        yield from self._get_weights_iterator(primary_weights, defer_read=defer_read)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(
-                source, defer_read=self._other_rank_experts(model, model_config)
-            )
+            yield from self._get_weights_iterator(source, defer_read=defer_read)
 
     def resolve_model_weights(
         self,
@@ -1204,13 +1208,14 @@ class DefaultModelLoader(BaseModelLoader):
         """Load real checkpoint values into a capture-ready model."""
 
         def weights_iterator():
+            defer_read = self._other_rank_experts(model, model_config)
             for resolved_source in resolved_sources:
                 yield from self._get_weights_iterator(
                     resolved_source.source,
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
-                    defer_read=self._other_rank_experts(model, model_config),
+                    defer_read=defer_read,
                 )
 
         with set_default_torch_dtype(model_config.dtype):
