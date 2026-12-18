@@ -137,6 +137,54 @@ class TestTileLangDSAZeroRope(CustomTestCase):
             with self.subTest(use_fp8=use_fp8):
                 self._assert_matches_torch(use_fp8=use_fp8, d_v=512, d_tail=64)
 
+    @unittest.skipUnless(is_sm90_supported(), "SM90 prefill tile")
+    def test_cuda_bf16_eight_head_prefill_tile_matches_stock_bits(self):
+        from sglang.kernels.ops.attention.dsa import tilelang_kernel
+
+        torch.manual_seed(7)
+        tokens, heads, d_v, topk = 1024, 8, 512, 2112
+        q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
+        kv = torch.randn(4096, 1, d_v, device="cuda", dtype=torch.bfloat16)
+        indices = torch.randint(
+            4096, (tokens, 1, topk), device="cuda", dtype=torch.int32
+        )
+        indices[..., 2051:] = -1
+        indices[0, :, 1:] = -1
+        indices[1] = -1
+        indices[2, :, :2048] = -1
+        scale = 256**-0.5
+        factory = tilelang_kernel.sparse_attention_fwd_kernel_v1
+        # With two KV tiles, TileLang can alias the reduction workspace and scores.
+        for rows, width, expected_threads in (
+            (1024, 128, 128),
+            (1023, topk, 256),
+            (1024, topk, 128),
+        ):
+            with self.subTest(rows=rows, topk=width):
+                indices_slice = indices[:rows, :, :width].contiguous()
+                stock = factory(heads, d_v, 0, width, sm_scale=scale)
+                with mock.patch.object(
+                    tilelang_kernel, "sparse_attention_fwd_kernel_v1", wraps=factory
+                ) as dispatch:
+                    result = tilelang_kernel.tilelang_sparse_fwd(
+                        q[:rows], kv, indices_slice, scale
+                    )
+                self.assertEqual(
+                    dispatch.call_args.kwargs.get("threads", 256), expected_threads
+                )
+                expected = stock(q[None, :rows], kv[None], indices_slice[None])
+                # Compare BF16 bits, including masked-row NaNs and signed zeros.
+                torch.testing.assert_close(
+                    result.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
+                )
+                if rows == tokens and width == topk:
+                    reference = _torch_sparse_attention(
+                        q[::128], kv, indices[::128], scale, d_v
+                    )
+                    torch.testing.assert_close(
+                        result[0, ::128], reference, atol=0.04, rtol=0.04
+                    )
+
     @unittest.skipUnless(is_sm90_supported(), "CUDA BF16 split dispatch is SM90-only")
     def test_cuda_bf16_split_gate_scales_with_heads(self):
         """Split cost grows with tokens * padded heads, so 64/128-head ranks must stop splitting at 16/8 tokens, not 64."""

@@ -31,6 +31,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.layers.attention.vision_utils import (
+    attend_packed_segments_batched,
+)
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
@@ -287,6 +290,11 @@ class SDPAImpl(AttentionImpl):
             return output[:, :, :query_len].transpose(1, 2).contiguous()
         return output.transpose(1, 2)
 
+    def _attend_into(self, q, k, v, out) -> None:
+        # same call as forward, written in place instead of copied
+        if not self.forward_into(q, k, v, out, None):
+            out.copy_(self.forward(q, k, v, None))
+
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -349,25 +357,38 @@ class SDPAImpl(AttentionImpl):
             if cu_seqlens_host is not None
             else tuple(int(item) for item in cu_seqlens.tolist())
         )
-        lengths = {stop - start for start, stop in zip(bounds[:-1], bounds[1:])}
-        covers_query = bounds[0] == 0 and bounds[-1] == query.shape[0]
-        if (
-            type(self) is not SDPAImpl
-            and query.device.type != "mps"
-            and covers_query
-            and len(lengths) == 1
-            and 0 not in lengths
+        if type(self) is not SDPAImpl:
+            lengths = {stop - start for start, stop in zip(bounds[:-1], bounds[1:])}
+            if (
+                query.device.type != "mps"
+                and bounds[0] == 0
+                and bounds[-1] == query.shape[0]
+                and len(lengths) == 1
+                and 0 not in lengths
+            ):
+                # Subclasses (cuDNN SDPA) never take the native varlen op above, so
+                # equal segments (e.g. packed CFG pairs) run as one batch instead.
+                segments = len(bounds) - 1
+                output = self.forward(
+                    query.reshape(segments, -1, *query.shape[1:]),
+                    key.reshape(segments, -1, *key.shape[1:]),
+                    value.reshape(segments, -1, *value.shape[1:]),
+                    None,
+                )
+                return output.reshape(query.shape)
+        elif (
+            len(bounds) > 3
+            and not self.allow_cudnn_sdp
+            and not self.dropout
+            and query.is_cuda
         ):
-            # Subclasses (cuDNN SDPA) never take the native varlen op above, so
-            # equal segments (e.g. packed CFG pairs) run as one batch instead.
-            segments = len(bounds) - 1
-            output = self.forward(
-                query.reshape(segments, -1, *query.shape[1:]),
-                key.reshape(segments, -1, *key.shape[1:]),
-                value.reshape(segments, -1, *value.shape[1:]),
-                None,
+            # cuDNN subclasses and allow_cudnn_sdp may pick a kernel whose
+            # arithmetic depends on the batch shape, so only plain SDPA batches
+            output = attend_packed_segments_batched(
+                query, key, value, bounds, self._attend_into
             )
-            return output.reshape(query.shape)
+            if output is not None:
+                return output
         output = torch.empty_like(query)
         for start, stop in zip(bounds[:-1], bounds[1:]):
             if start == stop:
@@ -467,8 +488,9 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
         )
         self._is_sm100 = capability is not None and capability[0] == 10
         self._is_sm103 = capability == (10, 3)
+        self._is_sm120 = capability is not None and capability[0] == 12
         # Set once cuDNN SDPA raised for this layer; permanently pins the
-        # fail-safe FA path so we do not retry a failing kernel every step.
+        # fail-safe path so we do not retry a failing kernel every step.
         self._cudnn_failed = False
         if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
             set_fa_ver(4)
@@ -481,7 +503,10 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             prefix=f"{prefix}.cudnn",
             **extra_impl_args,
         )
-        self.fa_impl = FlashAttentionImpl(
+        # SM12.x falls back to Torch SDPA (PyTorch's FA2 kernel), its previous
+        # default: the FA4 CuTe kernels run slower than both there.
+        fallback_cls = SDPAImpl if self._is_sm120 else FlashAttentionImpl
+        self.fa_impl = fallback_cls(
             num_heads=num_heads,
             head_size=head_size,
             causal=causal,
@@ -522,6 +547,13 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                     return True
             short_side, long_side = sorted((query.shape[1], key.shape[1]))
             return short_side >= 128 or long_side < 128
+        if self._is_sm120:
+            # SM12.x: cuDNN's sm120 SDPA kernel beats PyTorch's FA2 kernel on
+            # dense non-causal diffusion attention, self- and cross-attn (a
+            # MiniMax-H3 DiT step on 2x RTX PRO 6000 TP2 is 4.3% faster end to
+            # end). Like sm_100's tile-sized shapes, this does not depend on the
+            # request quality: there is no sub-tile kernel to keep apart here.
+            return True
         if query.shape[1] != key.shape[1]:
             return False
         return query.shape[-1] == 64 and query.shape[1] == 1024 and query.shape[0] >= 4
@@ -554,11 +586,15 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                 return self.cudnn_impl.forward(query, key, value, attn_metadata)
             except RuntimeError as e:
                 # cuDNN raises "No available kernel" for some shapes; pin the
-                # FA fail-safe path for this layer and keep going.
+                # fail-safe path for this layer and keep going.
                 logger.warning_once(
-                    "cuDNN SDPA failed (%s); falling back to FlashAttention for %s.",
+                    "cuDNN SDPA failed (%s); falling back to %s for %s.",
                     e,
+                    type(self.fa_impl).__name__,
                     type(self).__name__,
                 )
                 self._cudnn_failed = True
+        if self._is_sm120:
+            # SDPAImpl takes no FA-only keywords, as when Torch SDPA was the default
+            return self.fa_impl.forward(query, key, value, attn_metadata)
         return self.fa_impl.forward(query, key, value, attn_metadata, **kwargs)
