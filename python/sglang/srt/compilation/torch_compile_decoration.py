@@ -15,6 +15,7 @@ because the two paths have different lifecycle requirements.
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 
 import torch
@@ -25,7 +26,42 @@ from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
+logger = logging.getLogger(__name__)
 _is_hip = is_hip()
+_logged_mode_override = False
+
+_BATCH_INVARIANT_COMPILE_OPTIONS: dict[str, object] = {
+    "deterministic": True,
+    "max_autotune": False,
+    "max_autotune_gemm": False,
+    "max_autotune_pointwise": False,
+    "max_autotune_gemm_backends": "ATEN",
+    "coordinate_descent_tuning": False,
+    "split_reductions": False,
+    "combo_kernels": False,
+    "triton.autotune_pointwise": False,
+    "triton.cudagraphs": False,
+}
+
+
+def is_batch_invariant_compile() -> bool:
+    if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
+        return True
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    return is_batch_invariant_mode_enabled()
+
+
+def get_batch_invariant_compile_options() -> dict[str, object]:
+    """Inductor options that keep compiled graphs batch-invariant across static
+    CUDA-graph buckets while leaving torch.compile active."""
+    import torch._inductor.config
+
+    opts = dict(_BATCH_INVARIANT_COMPILE_OPTIONS)
+    # Inductor's batch_invariant landed in torch 2.13; ROCm extras still pin 2.11/2.12.
+    if "batch_invariant" in torch._inductor.config.get_config_copy():
+        opts["batch_invariant"] = True
+    return opts
 
 
 def _to_torch(model: torch.nn.Module, reverse: bool, num_tokens: int) -> None:
@@ -53,10 +89,29 @@ def patch_model(
         if enable_compile:
             _to_torch(model, reverse=False, num_tokens=num_tokens)
             backup_ca_comm = tp_group.ca_comm
+            compile_kwargs: dict[str, object] = {
+                "dynamic": _is_hip and envs.SGLANG_TORCH_DYNAMIC_SHAPE.get(),
+            }
+            if is_batch_invariant_compile():
+                global _logged_mode_override
+                if (
+                    not _logged_mode_override
+                    and envs.SGLANG_TORCH_COMPILE_MODE.is_set()
+                ):
+                    logger.info(
+                        "Ignoring SGLANG_TORCH_COMPILE_MODE=%s in deterministic mode; "
+                        "using batch-invariant Inductor compile options.",
+                        envs.SGLANG_TORCH_COMPILE_MODE.get(),
+                    )
+                    _logged_mode_override = True
+                # Pin Inductor to ATEN GEMMs and deterministic/batch-invariant options
+                # instead of max-autotune across static CUDA-graph buckets.
+                compile_kwargs["options"] = get_batch_invariant_compile_options()
+            else:
+                compile_kwargs["mode"] = envs.SGLANG_TORCH_COMPILE_MODE.get()
             yield torch.compile(
                 torch.no_grad()(model.forward),
-                mode=envs.SGLANG_TORCH_COMPILE_MODE.get(),
-                dynamic=_is_hip and envs.SGLANG_TORCH_DYNAMIC_SHAPE.get(),
+                **compile_kwargs,
             )
         else:
             yield model.forward
@@ -70,7 +125,9 @@ def set_torch_compile_config() -> None:
     import torch._dynamo.config
     import torch._inductor.config
 
-    torch._inductor.config.coordinate_descent_tuning = True
+    # Scope deterministic Inductor flags to patch_model(options=...) so toggling
+    # mode does not leak globals; only coordinate_descent_tuning is global here.
+    torch._inductor.config.coordinate_descent_tuning = not is_batch_invariant_compile()
     torch._inductor.config.triton.unique_kernel_names = True
     torch._inductor.config.fx_graph_cache = True
 
