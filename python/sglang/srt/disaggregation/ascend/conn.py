@@ -27,6 +27,7 @@ _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
 
 
 class AscendKVManager(MooncakeKVManager):
+    supports_prefill_dcp_relayout = False
     # Reuses Mooncake's messages but has no export codec of its own yet.
     supported_versions = LEGACY_VERSIONS
 

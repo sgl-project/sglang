@@ -64,7 +64,7 @@ class TestRegisterToBootstrap(CustomTestCase):
                 manager = self._make_manager()
                 manager.attn_dp_size = 2
                 manager.attn_dp_rank = dp_rank
-                manager.attn_tp_size = 2
+                manager.attn_tp_size = manager.dcp_size = 2
                 manager.attn_tp_rank = tp_rank
                 manager.local_ip = local_ip
                 manager.bootstrap_host = local_ip
@@ -74,6 +74,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         topology_by_registry = {}
         for put_call in mock_put.call_args_list:
             payload = put_call.kwargs["json"]
+            self.assertEqual(payload["dcp_size"], 2)
             topology_by_registry.setdefault(put_call.args[0], {})[
                 (payload["attn_dp_rank"], payload["attn_tp_rank"])
             ] = (payload["rank_ip"], payload["rank_port"])
@@ -170,6 +171,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.attn_cp_rank = 0
         mgr.attn_dp_size = 1
         mgr.attn_dp_rank = 0
+        mgr.dcp_size = 1
         mgr.pp_size = 1
         mgr.pp_rank = 0
         mgr.system_dp_size = 1

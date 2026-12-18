@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp_topology import tp_head_owners
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
 )
@@ -63,10 +64,8 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     bind_thread_to_device,
-    build_dcp_token_transfer_plan,
     contiguous_runs,
     contiguous_units,
-    dcp_pack_windows,
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -1865,8 +1864,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
     ) -> int:
-        physical_page_size = self.kv_args.page_size
-
         if dst_kv_item_lens and len(dst_kv_item_lens) != len(dst_kv_ptrs):
             raise ValueError("PD DCP destination KV lengths must match its buffers")
         src_layer_ids = self.kv_args.kv_layer_ids
@@ -1897,16 +1894,18 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         num_draft = self.kv_args.num_draft_entries
         num_target = len(src_kv_ptrs) - num_draft
 
-        plan = build_dcp_token_transfer_plan(
+        plan = self._build_dcp_plan(
             prefill_kv_indices,
             dst_kv_indices,
-            physical_page_size=physical_page_size,
-            dcp_size=dst_dcp_size,
-            dcp_rank=dst_dcp_rank,
+            dst_dcp_size=dst_dcp_size,
+            dst_dcp_rank=dst_dcp_rank,
+            dst_tp_rank=dst_tp_rank,
+            dst_attn_tp_size=dst_attn_tp_size,
             src_page_offset=src_page_offset,
             decode_prefix_len=decode_prefix_len,
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
+            include_head_sliced_draft=True,
         )
         if plan.empty():
             return 0
@@ -1940,6 +1939,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 token_bytes=dcp_token_item_lens,
                 dst_kv_item_lens=dst_kv_item_lens,
                 dst_dcp_size=dst_dcp_size,
+                dst_dcp_rank=dst_dcp_rank,
                 dst_tp_rank=dst_tp_rank,
                 dst_attn_tp_size=dst_attn_tp_size,
                 draft_rows_collapsed=draft_rows_collapsed,
@@ -1967,6 +1967,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     draft_slices = [
                         s for s in draft_slices if s.src_token_bytes < s.dst_token_bytes
                     ]
+
+        if not entry_copies and not draft_slices:
+            return 0
 
         def send_draft_slices(slices: List[_DcpDraftSlice]) -> int:
             batch_size = self.max_transfer_batch_indices
@@ -2068,6 +2071,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         token_bytes: Sequence[int],
         dst_kv_item_lens: Optional[List[int]],
         dst_dcp_size: int,
+        dst_dcp_rank: int = 0,
         dst_tp_rank: int,
         dst_attn_tp_size: Optional[int],
         draft_rows_collapsed: bool,
@@ -2084,8 +2088,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = contiguous_units(
-            plan.draft_src_token_indices, plan.draft_dst_token_indices
+        units = None
+        src_draft_collapsed = self.kv_args.draft_rows_dcp_collapsed
+        roles = (
+            self._dcp_peer_roles(
+                dst_tp_rank=dst_tp_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_dcp_size=dst_dcp_size,
+                dst_dcp_rank=dst_dcp_rank,
+            )
+            if self.dcp_size > 1
+            else None
+        )
+        send_replicated = (
+            draft_rows_collapsed
+            or src_draft_collapsed
+            or roles is None
+            or roles.sends_replicated_kv
         )
         copies, slices = [], []
         for entry in draft_entries:
@@ -2099,6 +2118,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if remainder or dst_width <= 0:
                     raise ValueError("Invalid PD DCP draft destination token width")
             if src_width == dst_width:
+                if not send_replicated:
+                    continue
                 if pack_collapsed:
                     slices.append(
                         _DcpDraftSlice(
@@ -2111,6 +2132,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         )
                     )
                 else:
+                    if units is None:
+                        units = contiguous_units(
+                            plan.draft_src_token_indices, plan.draft_dst_token_indices
+                        )
                     copies.append(
                         _DcpEntryCopy(
                             src=src_keys[entry],
@@ -2134,12 +2159,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise ValueError(
                     "PD DCP draft head slicing requires destination TP size"
                 )
+            local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+            dst_tp_in_group = dst_tp_rank % dst_attn_tp_size
+            if local_tp_rank not in tp_head_owners(
+                self.attn_tp_size, dst_attn_tp_size, dst_tp_in_group
+            ):
+                continue
             src_span = src_width * self.attn_tp_size
             dst_span = dst_width * dst_attn_tp_size
-            src_rank = (self.kv_args.engine_rank % self.attn_tp_size) // max(
-                1, src_span // dst_span
-            )
-            dst_rank = dst_tp_rank // max(1, dst_span // src_span)
+            src_rank = local_tp_rank // max(1, src_span // dst_span)
+            dst_rank = dst_tp_in_group // max(1, dst_span // src_span)
             slices.append(
                 _DcpDraftSlice(
                     entry=entry,
@@ -2646,7 +2675,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if self._should_skip_cp_replicated_state_transfer():
             skip_state = True
 
-        if not self.is_hybrid_mla_backend:
+        # DCP ownership is resolved at registration and in the token planner.
+        if not self.is_hybrid_mla_backend or self.dcp_size > 1:
             return skip_kv, skip_state
 
         if info is not None and self.attn_tp_size > info.dst_attn_tp_size:
@@ -2801,6 +2831,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
                 else:
+                    if (
+                        target_rank_registration_info is not None
+                        and not self._is_state_tp_owner(
+                            dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                        )
+                    ):
+                        continue
                     rc = (
                         self._send_mamba_state(
                             req,
@@ -2929,18 +2969,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             "prefill and decode entries: "
                             f"{layout_mismatches}"
                         )
-                if has_heterogeneous_attn_tp and is_replicated_state:
-                    local_tp_rank_in_group = (
-                        self.kv_args.engine_rank % self.attn_tp_size
-                    )
-                    if not should_send_replicated_state(
-                        src_attn_tp_size=self.attn_tp_size,
-                        dst_attn_tp_size=(
-                            target_rank_registration_info.dst_attn_tp_size
-                        ),
-                        local_tp_rank_in_group=local_tp_rank_in_group,
+                if is_replicated_state and target_rank_registration_info is not None:
+                    if self.dcp_size > 1 and (
+                        self.is_mla_backend or self.is_hybrid_mla_backend
                     ):
-                        continue
+                        if not self._should_send_dcp_replicated_state(
+                            st,
+                            dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                            dst_dcp_size=target_rank_registration_info.dst_dcp_size,
+                        ):
+                            continue
+                    elif has_heterogeneous_attn_tp:
+                        local_tp_rank_in_group = (
+                            self.kv_args.engine_rank % self.attn_tp_size
+                        )
+                        if not should_send_replicated_state(
+                            src_attn_tp_size=self.attn_tp_size,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                            local_tp_rank_in_group=local_tp_rank_in_group,
+                        ):
+                            continue
                 src_indices = list(indices)
                 dst_indices_local = list(dst_indices)
                 if st == StateType.DSA and get_parallel().enable_kv_cache_sharding:
@@ -3279,6 +3332,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 local_tp_rank_in_group=local_tp_rank_in_group,
                 conv_shard_groups=conv_shard_groups,
             )
+            if not blocks:
+                continue
             copies.append(
                 Copy(
                     src=src_keys[i],
@@ -3655,17 +3710,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 if self._dcp_pack_buffers
                                 else None
                             )
-                            if kv_chunk.num_kv_tokens is None:
-                                raise ValueError(
-                                    "PD DCP transfer requires num_kv_tokens"
-                                )
                             decode_prefix_len = req.decode_prefix_len or 0
-                            windows = dcp_pack_windows(
-                                kv_chunk.index_slice.start or 0,
-                                kv_chunk.num_kv_tokens,
-                                page_size=self.kv_args.page_size,
-                                max_tokens=self._dcp_pack_max_tokens,
-                            )
+                            windows = self._dcp_pack_windows(kv_chunk)
                             # Synchronous: the pack buffer is free for the next window.
                             for pages, src_page_offset, num_kv_tokens in windows:
                                 ret = self.send_kvcache_dcp(
@@ -3854,6 +3900,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 and self._is_aux_writer(
                                     dst_tp_rank=target_rank_registration_info.dst_tp_rank,
                                     dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                    dst_dcp_size=(
+                                        target_rank_registration_info.dst_dcp_size
+                                        if self.dcp_size > 1
+                                        else 1
+                                    ),
                                 )
                                 else 0
                             )
@@ -4087,6 +4138,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size,
             decode_kv_args.dst_dcp_rank,
+            dst_tp_rank=decode_kv_args.dst_tp_rank,
+            dst_attn_tp_size=decode_kv_args.dst_attn_tp_size,
         )
         if decode_kv_args.requires_dcp_relayout:
             num_entries = len(self.kv_args.kv_item_lens)
