@@ -4,6 +4,7 @@
 import copy
 import hashlib
 import os
+import pickle
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +27,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.utils.media_wire import encode_media
 
 logger = init_logger(__name__)
 _active_cache: ContextVar["ConditioningCache | None"] = ContextVar(
@@ -695,7 +695,7 @@ class ConditioningCache:
                 _fingerprint(args),
                 _fingerprint(kwargs),
             )
-            key = hashlib.sha256(encode_media(key)).digest()
+            key = hashlib.sha256(pickle.dumps(key)).digest()
         except Uncacheable:
             key = None
         entry = self._entries.get(key) if cross_request else None

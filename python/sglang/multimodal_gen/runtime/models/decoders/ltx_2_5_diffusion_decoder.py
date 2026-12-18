@@ -33,7 +33,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.srt.utils.media_collectives import gather_values
 
 _is_cuda = current_platform.is_cuda()
 
@@ -910,7 +909,7 @@ def _all_gather_tiles(
     world_size = dist.get_world_size(group=group)
     local_meta = [(i, tuple(t.shape)) for i, t in zip(local_indices, local_tiles)]
     meta: list = [None] * world_size
-    gather_values(
+    dist.all_gather_object(
         meta,
         (local_tiles[0].dtype if local_tiles else None, local_meta),
         group=group,

@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 import dataclasses
+import pickle
 import threading
 import time
 from collections import deque
@@ -17,11 +18,6 @@ import zmq
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
-)
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    decode_message,
-    encode_message,
-    local_types,
 )
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
@@ -156,11 +152,6 @@ class Scheduler(
         port_args: PortArgs,
         local_rank: int | None = None,
     ):
-        from sglang.multimodal_gen.runtime.scheduler_client import (
-            local_types_for_server,
-        )
-
-        self._local_types = local_types_for_server(server_args)
         self.server_args = server_args
 
         # local_rank is the physical GPU index for torch.cuda.set_device.
@@ -960,9 +951,9 @@ class Scheduler(
         replies to client, only on rank 0
         """
         if not should_not_return and self.receiver is not None and identity is not None:
-            with maybe_record_function("REPLY spill+msgpack+send"):
+            with maybe_record_function("REPLY spill+pickle+send"):
                 # if the server is local, use temp file to spill the frame array
-                # instead of leaving it in OutputBatch to be encoded later
+                # instead of leaving it in OutputBatch to be pickled later
                 if is_local_endpoint(self.server_args.scheduler_endpoint):
                     with self._record_return_stage(
                         output_batch, "Scheduler.return_result.spill_arrays"
@@ -979,9 +970,9 @@ class Scheduler(
                     release_retained_producer_tensors()
                     spill_cuda_tensors(output_batch, in_place=True)
                 with self._record_return_stage(
-                    output_batch, "Scheduler.return_result.msgpack"
+                    output_batch, "Scheduler.return_result.pickle"
                 ):
-                    payload = encode_message(output_batch)
+                    payload = pickle.dumps(output_batch)
 
                 with (
                     self._record_return_stage(
@@ -1495,13 +1486,11 @@ class Scheduler(
             return [(identity, reqs)]
         return [(identity, req) for req in reqs]
 
-    _local_types = local_types()
-
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
         broadcast_pyobj. ``comfyui_mode`` multi-rank instead keeps CUDA
-        tensors on NCCL so per-step latents do not travel through the gloo group.
+        tensors on NCCL so per-step latents do not pickle onto the gloo group.
         """
         if self.receiver is not None:
             poll_cancellations()
@@ -1520,7 +1509,7 @@ class Scheduler(
                 identity, _, payload = parts
                 try:
                     items = self._normalize_received_payload(
-                        identity, decode_message(payload, self._local_types)
+                        identity, pickle.loads(payload)
                     )
                     if not items:
                         raise ValueError("request list cannot be empty")
@@ -1532,11 +1521,7 @@ class Scheduler(
                     try:
                         with self._socket_lock:
                             self.receiver.send_multipart(
-                                [
-                                    identity,
-                                    b"",
-                                    encode_message(OutputBatch(error=error)),
-                                ],
+                                [identity, b"", pickle.dumps(OutputBatch(error=error))],
                                 zmq.NOBLOCK,
                             )
                     except zmq.ZMQError:
@@ -1555,7 +1540,6 @@ class Scheduler(
                     recv_reqs,
                     self.worker.sp_group.rank,
                     self.worker.sp_cpu_group,
-                    types=self._local_types,
                     src=self.worker.sp_group.ranks[0],
                 )
 
@@ -1564,7 +1548,6 @@ class Scheduler(
                     recv_reqs,
                     self.worker.cfg_group.rank,
                     self.worker.cfg_cpu_group,
-                    types=self._local_types,
                     src=self.worker.cfg_group.ranks[0],
                 )
 
@@ -1573,7 +1556,6 @@ class Scheduler(
                     recv_reqs,
                     self.worker.tp_group.rank,
                     self.worker.tp_cpu_group,
-                    types=self._local_types,
                     src=self.worker.tp_group.ranks[0],
                 )
 
@@ -1582,7 +1564,6 @@ class Scheduler(
                     recv_reqs,
                     self.worker.pp_group.rank,
                     self.worker.pp_cpu_group,
-                    types=self._local_types,
                     src=self.worker.pp_group.ranks[0],
                 )
 

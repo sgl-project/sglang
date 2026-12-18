@@ -1,5 +1,6 @@
 import multiprocessing as mp
 import os
+import pickle
 import signal
 import sys
 import time
@@ -14,10 +15,7 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import ShutdownR
 
 
 def _startup_worker(spec):
-    from sglang.multimodal_gen.runtime.managers.config_wire import ConfigDecoder
-
-    config = spec.server_args
-    outcome = ConfigDecoder(config.bindings).decode(config.data).outcome
+    outcome = pickle.loads(spec.server_args._pickle).outcome
     if spec.rank == 11:
         if outcome == "exit":
             os._exit(23)

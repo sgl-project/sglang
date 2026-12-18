@@ -8,10 +8,6 @@ from collections.abc import Iterable
 import torch
 from torch.distributed.tensor import DTensor
 
-from sglang.multimodal_gen.runtime.distributed.rank_wire import (
-    broadcast_values,
-    gather_to_rank,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     iter_materialized_weights,
 )
@@ -81,7 +77,7 @@ class TensorUpdateChecker:
             gathered_tensors: list[torch.Tensor | None] | None = (
                 [None] * tp_world_size if tp_rank == 0 else None
             )
-            gather_to_rank(
+            torch.distributed.gather_object(
                 (
                     _materialize_local_tensor(local_named_tensors[name])
                     if name in local_named_tensors
@@ -165,7 +161,7 @@ class TensorUpdateChecker:
                 )
 
         final_result_holder = [final_result]
-        broadcast_values(
+        torch.distributed.broadcast_object_list(
             final_result_holder,
             src=tp_root_rank,
             group=tp_cpu_group,

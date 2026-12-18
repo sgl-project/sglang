@@ -16,12 +16,6 @@ from sglang.multimodal_gen.runtime import (
     ipc_array,
 )
 from sglang.multimodal_gen.runtime import scheduler_client as scheduler_client_module
-from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
-    decode_local_reply,
-    decode_message,
-    encode_message,
-    local_types,
-)
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
@@ -66,17 +60,15 @@ def test_session_release_reaches_owner_over_zmq(client_type):
         async def serve(replica):
             socket, cache = servers[replica], caches[replica]
             while True:
-                request = decode_message(await socket.recv(), local_types())
+                request = await socket.recv_pyobj()
                 released = None
                 if isinstance(request, ReleaseRealtimeSessionReq):
                     released = cache.release(request.session_id)
                 else:
                     for req in request:
                         cache.attach(req)
-                await socket.send(
-                    encode_message(
-                        OutputBatch(output={"replica": replica, "released": released})
-                    )
+                await socket.send_pyobj(
+                    OutputBatch(output={"replica": replica, "released": released})
                 )
 
         async def forward(request):
@@ -152,8 +144,8 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
         "truncated": b"",
         "protocol": b"\x80\xff.",
         "module": b"cnot_installed_sglang_extension\nMissingRequest\n.",
-        "empty": encode_message([]),
-        "cuda": encode_message({"tensor": bad_ref}),
+        "empty": pickle.dumps([]),
+        "cuda": pickle.dumps({"tensor": bad_ref}),
     }[invalid]
     context = zmq.Context()
     receiver = context.socket(zmq.ROUTER)
@@ -174,7 +166,7 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
     try:
         before = Req(sampling_params=SamplingParams(prompt="before"))
         after = Req(sampling_params=SamplingParams(prompt="after"))
-        for message in (encode_message([before]), payload, encode_message([after])):
+        for message in (pickle.dumps([before]), payload, pickle.dumps([after])):
             client.send_multipart([b"", message])
         if reply_blocked:
             scheduler.receiver = MagicMock(wraps=receiver)
@@ -187,10 +179,10 @@ def test_scheduler_isolates_invalid_messages_and_replies(invalid, reply_blocked)
             assert client.poll(1000)
             reply = client.recv_multipart()
             assert reply[0] == b""
-            result = decode_local_reply(reply[1])
+            result = pickle.loads(reply[1])
             assert isinstance(result, OutputBatch)
             assert result.error.startswith("Invalid scheduler request:")
-        client.send_multipart([b"", encode_message([after])])
+        client.send_multipart([b"", pickle.dumps([after])])
         assert scheduler.recv_reqs()[0][1].prompt == "after"
     finally:
         client.close(linger=0)
@@ -269,14 +261,14 @@ def test_server_warmup_reaches_every_replica_without_skewing_round_robin(
 
 
 def test_sync_scheduler_client_converts_configured_seconds_to_milliseconds():
-    response = {"status": "ok"}
+    response = object()
     socket = MagicMock()
-    socket.recv.return_value = encode_message(response)
+    socket.recv_pyobj.return_value = response
     client = SchedulerClient()
     client.context = SimpleNamespace(socket=lambda _socket_type: socket)
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=2)
 
-    assert client._forward_one("tcp://scheduler", "request", None) == response
+    assert client._forward_one("tcp://scheduler", object(), None) is response
 
     socket.setsockopt.assert_any_call(zmq.RCVTIMEO, 2000)
     socket.poll.assert_not_called()
@@ -296,22 +288,22 @@ def test_sync_scheduler_client_worker_failure_interrupts_wait_without_deadline()
     with pytest.raises(RuntimeError, match="Scheduler worker exited"):
         client._forward_one(
             "tcp://scheduler",
-            "request",
+            object(),
             None,
             check_worker_health=check_worker_health,
         )
 
-    socket.send.assert_called_once()
+    socket.send_pyobj.assert_called_once()
     socket.poll.assert_called_once_with(1000, zmq.POLLIN)
-    socket.recv.assert_not_called()
+    socket.recv_pyobj.assert_not_called()
     socket.close.assert_called_once_with()
 
 
 def test_sync_scheduler_client_can_wait_across_multiple_health_polls():
-    response = {"status": "ok"}
+    response = object()
     socket = MagicMock()
     socket.poll.side_effect = [0, 0, zmq.POLLIN]
-    socket.recv.return_value = encode_message(response)
+    socket.recv_pyobj.return_value = response
     client = SchedulerClient()
     client.context = SimpleNamespace(socket=lambda _socket_type: socket)
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
@@ -320,17 +312,17 @@ def test_sync_scheduler_client_can_wait_across_multiple_health_polls():
     assert (
         client._forward_one(
             "tcp://scheduler",
-            "request",
+            object(),
             None,
             check_worker_health=check_worker_health,
         )
-        == response
+        is response
     )
 
     assert check_worker_health.call_count == 3
     assert socket.poll.call_args_list == [call(1000, zmq.POLLIN)] * 3
-    socket.send.assert_called_once()
-    socket.recv.assert_called_once_with()
+    socket.send_pyobj.assert_called_once()
+    socket.recv_pyobj.assert_called_once_with()
     socket.close.assert_called_once_with()
 
 
@@ -352,7 +344,7 @@ def test_sync_scheduler_client_health_polls_share_one_transport_deadline(monkeyp
     with pytest.raises(TimeoutError, match="did not respond"):
         client._forward_one(
             "tcp://scheduler",
-            "request",
+            object(),
             timeout_ms=2500,
             check_worker_health=check_worker_health,
         )
@@ -363,8 +355,8 @@ def test_sync_scheduler_client_health_polls_share_one_transport_deadline(monkeyp
         call(500, zmq.POLLIN),
     ]
     assert clock.now == 2.5
-    socket.send.assert_called_once()
-    socket.recv.assert_not_called()
+    socket.send_pyobj.assert_called_once()
+    socket.recv_pyobj.assert_not_called()
     socket.close.assert_called_once_with()
 
 
@@ -404,12 +396,12 @@ def test_async_scheduler_client_has_no_transport_deadline_by_default():
     response = {"status": "ok"}
     socket = MagicMock()
     socket.send = AsyncMock()
-    socket.recv = AsyncMock(return_value=encode_message(response))
+    socket.recv = AsyncMock(return_value=pickle.dumps(response))
     client = AsyncSchedulerClient()
     client.context = SimpleNamespace(socket=lambda _socket_type: socket)
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
-    result = asyncio.run(client._forward_one("tcp://scheduler", "request", None))
+    result = asyncio.run(client._forward_one("tcp://scheduler", object(), None))
 
     assert result == response
     recv_timeout_calls = [
@@ -434,7 +426,7 @@ def test_scheduler_client_rejects_invalid_override_and_closes_socket(
     client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
     with pytest.raises(ValueError, match="timeout_ms must be None"):
-        client._forward_one("tcp://scheduler", "request", timeout_ms=invalid_timeout_ms)
+        client._forward_one("tcp://scheduler", object(), timeout_ms=invalid_timeout_ms)
 
     socket.close.assert_called_once_with()
 
@@ -452,11 +444,11 @@ def test_async_scheduler_client_waits_for_delayed_response():
         async def reply():
             await server.recv()
             await asyncio.sleep(0.02)
-            await server.send(encode_message({"status": "ok"}))
+            await server.send(pickle.dumps({"status": "ok"}))
 
         reply_task = asyncio.create_task(reply())
         try:
-            result = await client._forward_one(endpoint, "request", timeout_ms=1000)
+            result = await client._forward_one(endpoint, object(), timeout_ms=1000)
             await reply_task
             assert result == {"status": "ok"}
         finally:
@@ -478,7 +470,7 @@ def test_async_scheduler_client_honors_explicit_deadline():
 
         try:
             with pytest.raises(TimeoutError, match="did not respond"):
-                await client._forward_one(endpoint, "request", timeout_ms=10)
+                await client._forward_one(endpoint, object(), timeout_ms=10)
         finally:
             server.close(linger=0)
             context.destroy(linger=0)
@@ -496,7 +488,7 @@ def test_async_scheduler_client_closes_socket_when_cancelled():
         client.server_args = SimpleNamespace(scheduler_rpc_timeout=None)
 
         task = asyncio.create_task(
-            client._forward_one("tcp://scheduler", "request", timeout_ms=None)
+            client._forward_one("tcp://scheduler", object(), timeout_ms=None)
         )
         await asyncio.sleep(0)
         task.cancel()
@@ -562,7 +554,7 @@ def test_broker_closes_socket_and_context(monkeypatch, failure):
             ]
         elif failure == "send":
             socket.recv.side_effect = [
-                encode_message("request"),
+                pickle.dumps("request"),
                 asyncio.CancelledError(),
             ]
             socket.send = AsyncMock(side_effect=zmq.ZMQError(zmq.ENOTSOCK))
@@ -658,7 +650,7 @@ def test_reply_file_lifetime(monkeypatch, tmp_path, sync, outcome):
                     payload = (
                         b"bad pickle"
                         if outcome == "bad_pickle"
-                        else encode_message(output)
+                        else pickle.dumps(output)
                     )
                     await server.send_multipart([identity, b"", payload])
                 await finish()
@@ -691,14 +683,12 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
             run_zeromq_broker(SimpleNamespace(broker_port=port))
         )
         try:
-            payload = (
-                b"invalid pickle" if failure == "decode" else encode_message("bad")
-            )
+            payload = b"invalid pickle" if failure == "decode" else pickle.dumps("bad")
             await socket.send(payload)
-            error = decode_local_reply(await asyncio.wait_for(socket.recv(), 5))
+            error = pickle.loads(await asyncio.wait_for(socket.recv(), 5))
             assert error["status"] == "error" and error["message"]
-            await socket.send(encode_message("next"))
-            reply = decode_local_reply(await asyncio.wait_for(socket.recv(), 5))
+            await socket.send(pickle.dumps("next"))
+            reply = pickle.loads(await asyncio.wait_for(socket.recv(), 5))
             assert reply == {"request": "next"}
             assert not broker.done()
         finally:
@@ -713,7 +703,7 @@ def test_broker_serves_next_request_after_job_error(monkeypatch, failure):
 @pytest.mark.parametrize("sync", [True, False])
 def test_stage_scheduler_rejects_non_result_replies(sync):
     socket = MagicMock()
-    payload = encode_message({"unexpected": True})
+    payload = pickle.dumps({"unexpected": True})
     if sync:
         socket.recv.return_value = payload
         client = SchedulerClient()
@@ -727,7 +717,7 @@ def test_stage_scheduler_rejects_non_result_replies(sync):
     )
     with pytest.raises(ValueError, match="Invalid deployment scheduler reply"):
         if sync:
-            client._forward_one("tcp://scheduler", "request", None)
+            client._forward_one("tcp://scheduler", object(), None)
         else:
-            asyncio.run(client._forward_one("tcp://scheduler", "request", None))
-    socket.recv.assert_called_once()
+            asyncio.run(client._forward_one("tcp://scheduler", object(), None))
+    socket.recv_pyobj.assert_not_called()

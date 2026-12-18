@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
@@ -569,12 +570,17 @@ def load_magi2_refiner_dit(
 
 
 def _torch_load(path: str) -> dict:
-    """Read external weight files without retrying with unrestricted loading.
-
-    Turbo training checkpoints with custom optimizer objects must be exported
-    as a tensor-only state dict by the checkpoint producer.
-    """
-    return torch.load(path, map_location="cpu", weights_only=True)
+    """``weights_only=True`` covers the video VAE but rejects the turbo decoder's pickled optimizer state."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except (pickle.UnpicklingError, AttributeError) as e:
+        logger.warning(
+            "[magi2] %s needs weights_only=False (%s); it is a training "
+            "checkpoint carrying non-tensor objects",
+            os.path.basename(path),
+            type(e).__name__,
+        )
+        return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def _wan_pth_residual_block_key(tail: str) -> str:

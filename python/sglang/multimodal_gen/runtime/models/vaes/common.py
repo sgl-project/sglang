@@ -33,7 +33,6 @@ from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.srt.utils.media_collectives import gather_values
 
 
 @lru_cache(maxsize=1)
@@ -395,7 +394,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         all_gather_single(
             gathered_results.view(-1), padded_results, group=sp_group.device_group
         )
-        gather_values(
+        dist.all_gather_object(
             gathered_dim_metadata, local_dim_metadata, group=sp_group.cpu_group
         )
         gathered_dim_metadata = cast(list[list[torch.Size]], gathered_dim_metadata)
