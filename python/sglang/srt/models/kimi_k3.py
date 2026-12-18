@@ -189,6 +189,7 @@ if _is_gfx95:
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
+        prepare_merged_stage1_weights_hip,
     )
     from sglang.srt.models.kimi_k3_amd.moe import (
         KimiK3MoEHip,
@@ -3157,78 +3158,16 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             return AttnForwardMethod.MLA
         return method
 
-    def prepare_merged_stage1_weights(self) -> None:
-        """Give a wide AMD monokernel one weight for the four input projections.
-
-        Install the views after loading and before the plugin records pointers.
-        Ordinary forwards continue to use the four projections separately.
-        """
-        if not (
-            _is_gfx95
-            and get_exec().kernel.enable_amd_monokernel
-            and self.use_output_gate
-            and self.use_dsa
-            and self.has_fused_proj
-            and not self.indexer.use_gfx950_fused_indexer
-            and self.indexer.rocm_nope_prologue is not None
-            and self.indexer.rocm_nope_prologue.k_gate_weight is not None
-            and self.indexer.ssmax_scaling_s is None
-        ):
-            return
-        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-
-        projections = (
-            self.fused_qkv_a_proj_with_mqa,
-            self.g_proj,
-            self.indexer.wk,
-            self.indexer.weights_proj,
-        )
-        if not all(
-            isinstance(proj.quant_method, UnquantizedLinearMethod)
-            and proj.weight.dtype == torch.bfloat16
-            and proj.weight.ndim == 2
-            and proj.weight.shape[1] == projections[0].weight.shape[1]
-            for proj in projections
-        ):
-            return
-        dims = tuple(proj.weight.shape[0] for proj in projections)
-        merged = torch.cat([proj.weight.detach() for proj in projections])
-        for proj, view in zip(projections, merged.split(dims)):
-            proj.weight.data = view
-        self.indexer.rocm_nope_prologue.k_gate_weight = merged[sum(dims[:2]) :]
-        self._merged_stage1_w = merged
-        self._merged_stage1_dims = dims
-
     def prepare_qkv_latent(self, hidden_states, forward_batch):
         if self._stage1_parts is not None:
             return self._stage1_parts[0]
         return super().prepare_qkv_latent(hidden_states, forward_batch)
 
-    def _use_stage1(self, stage1, hidden_states, forward_batch):
-        # The wide launch supplies [qkv_a | output gate | index key | head gates].
-        # Its output cannot be used as the original hidden states on a fallback.
-        dims = self._merged_stage1_dims
-        if (
-            dims is None
-            or stage1.shape != (hidden_states.shape[0], sum(dims))
-            or stage1.dtype != torch.bfloat16
-            or stage1.device != self._merged_stage1_w.device
-            or not forward_batch.forward_mode.is_target_verify()
-            or not self.indexer.rocm_nope_prologue.applies(
-                hidden_states, forward_batch, is_in_breakable_cuda_graph(), False
-            )
-        ):
-            raise ValueError("incompatible Kimi monokernel Stage 1 input")
-        if "_mono_pre" in self.__dict__ or "_mono_pre" in self.indexer.__dict__:
-            raise RuntimeError("conflicting monokernel projection inputs")
-        # Keep the original consumer strides, including on a partial bucket.
-        qkv, gate, key, weights = (part.contiguous() for part in stage1.split(dims, -1))
-        self._stage1_parts = (qkv, gate)
-        self.indexer.__dict__["_mono_pre"] = {"k": key, "w": weights}
-
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        if self._stage1_parts is not None:
+            return
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
@@ -3265,10 +3204,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     ):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
-            if self._stage1_parts is None:
-                self._fork_output_gate(hidden_states)
-            else:
-                self._gate_pending_stream = None
+            self._fork_output_gate(hidden_states)
         return super().forward(
             positions, hidden_states, forward_batch, zero_allocator, **kwargs
         )
@@ -3286,21 +3222,24 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         assert not self._return_pre_o_proj, "forward_pre_o_proj is not re-entrant"
         stage1 = self.__dict__.pop("_precomputed_stage1", None)
         if stage1 is not None:
-            self._use_stage1(stage1, hidden_states, forward_batch)
+            from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import use_stage1_hip
+
+            self._stage1_parts = use_stage1_hip(
+                self, stage1, hidden_states, forward_batch
+            )
         self._return_pre_o_proj, self._pre_o_proj_out = True, None
         try:
             self.forward(
                 positions, hidden_states, forward_batch, zero_allocator, **kwargs
             )
-            out = self._pre_o_proj_out
+            if self._pre_o_proj_out is None:
+                raise RuntimeError("MLA forward returned without reaching o_proj")
+            return self._pre_o_proj_out
         finally:
             self._return_pre_o_proj, self._pre_o_proj_out = False, None
             if stage1 is not None:
                 self.indexer.__dict__.pop("_mono_pre", None)
                 self._stage1_parts = self._gate_hidden_states = None
-        if out is None:
-            raise RuntimeError("MLA forward returned without reaching o_proj")
-        return out
 
 
 def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
@@ -4658,7 +4597,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                 and layer.self_attn.indexer is not None
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
-                layer.self_attn.prepare_merged_stage1_weights()
+                if _is_gfx95:
+                    prepare_merged_stage1_weights_hip(layer.self_attn)
                 # MI355X, 140k keys: ~0.6 ms/layer unsplit at 512 rows vs ~0.16 ms at 64
                 layer.self_attn.indexer.tp_split_min_rows = 64 if _is_gfx95 else 1024
 

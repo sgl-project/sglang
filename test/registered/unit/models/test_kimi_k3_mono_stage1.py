@@ -7,12 +7,12 @@ from unittest.mock import patch
 
 import torch
 
-import sglang.srt.models.kimi_k3 as kimi_k3
 from sglang.srt.layers.dp_attention import initialize_dp_attention_flags
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+from sglang.srt.models.kimi_k3_amd import kimi_k3_hip
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -79,11 +79,8 @@ def _linears(attn):
 
 
 def _prepare(attn, monokernel: bool):
-    with (
-        patch.object(kimi_k3, "_is_gfx95", True),
-        published_topology(enable_amd_monokernel=monokernel),
-    ):
-        attn.prepare_merged_stage1_weights()
+    with published_topology(enable_amd_monokernel=monokernel):
+        kimi_k3_hip.prepare_merged_stage1_weights_hip(attn)
 
 
 def _run(attn, stage1, *, verify=True):
@@ -91,7 +88,7 @@ def _run(attn, stage1, *, verify=True):
         forward_mode=ForwardMode.TARGET_VERIFY if verify else ForwardMode.EXTEND
     )
     attn.__dict__["_precomputed_stage1"] = stage1
-    with patch.object(kimi_k3, "is_in_breakable_cuda_graph", return_value=False):
+    with patch.object(kimi_k3_hip, "is_in_breakable_cuda_graph", return_value=False):
         return attn.forward_pre_o_proj(
             positions=None,
             hidden_states=stage1,
