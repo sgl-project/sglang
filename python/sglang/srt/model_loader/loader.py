@@ -169,6 +169,16 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
         return
 
+    quant_method = getattr(module, "quant_method", None)
+    if (
+        isinstance(quant_method, QuantizeMethodBase)
+        and not quant_method.post_load_device_staging
+    ):
+        # The method opted out: its hooks read the weights where they live, and staging
+        # the module on the device and back would only cost bandwidth.
+        yield module
+        return
+
     with stage_module_for_post_load(
         module,
         target_device,
@@ -1263,12 +1273,6 @@ class DefaultModelLoader(BaseModelLoader):
             # to be on the global target device. This scope is for the
             # case where cpu offloading is used, where we will move the
             # parameters onto device for processing and back off after.
-            if (
-                isinstance(quant_method, QuantizeMethodBase)
-                and not quant_method.post_load_device_staging
-            ):
-                quant_method.process_weights_after_loading(module)
-                continue
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)

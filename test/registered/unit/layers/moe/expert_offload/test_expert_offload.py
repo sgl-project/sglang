@@ -1,11 +1,14 @@
 """CPU unit tests for the Ascend expert offload package: cache/eviction, predictor,
-device-budget policies, and transfer event/stream safety with a fake stream API."""
+device-budget policies, transfer event/stream safety with a fake stream API, and the
+method's host-store / device-slot setup."""
 
 import contextlib
 import unittest
 from typing import List, Tuple
+from unittest.mock import patch
 
 import torch
+import torch.nn as nn
 
 from sglang.srt.layers.moe.expert_offload.budget import (
     BudgetRequest,
@@ -67,6 +70,7 @@ class _FakeStreamApi:
         self.created: List[_FakeStream] = []
         self.events: List[_FakeEvent] = []
         self.copies: List[Tuple[str, object]] = []
+        self.sources: List[object] = []
         self.scope_stream = None
 
     def current_stream(self):
@@ -94,6 +98,7 @@ class _FakeStreamApi:
     def copy_many(self, pairs):
         for dst, src in pairs:
             self.copies.append((self.scope_stream.name, dst))
+            self.sources.append(src)
 
 
 def _tables(num_slots: int, num_experts: int = 8):
@@ -554,6 +559,114 @@ class TestTransferEngine(CustomTestCase):
         engine.h2d_async([(0, 1)])
         # A closed engine lazily opens fresh streams if called again.
         self.assertEqual(len(api.created), 4)
+
+
+def _npu_method():
+    # The method module imports the MoE dispatch and quantization layers, which the
+    # cache, predictor and transfer cases do not need; the cases using it import it.
+    from sglang.srt.layers.moe.expert_offload import npu_method
+
+    return npu_method
+
+
+class TestInitialResidentLoad(CustomTestCase):
+    """A fresh cache counts experts 0..K-1 as resident. Their pages must reach the
+    device when the layer first runs, not inside process_weights_after_loading: sharded
+    loaders call that hook before the checkpoint fills the host store, so a copy issued
+    there leaves the slots holding uninitialized weights for the rest of the run."""
+
+    def setUp(self):
+        get_offload_manager().reset()
+
+    def tearDown(self):
+        get_offload_manager().reset()
+
+    @staticmethod
+    def _unloaded_layer(num_experts=4):
+        # The host store a loader hands to the hook: allocated, not yet written.
+        nm = _npu_method()
+        layer = nn.Module()
+        layer.layer_id = 0
+        layer.top_k = 2
+        for name, shape in (
+            ("w13_weight", (num_experts, 2, 2)),
+            ("w2_weight", (num_experts, 2, 1)),
+        ):
+            layer.register_parameter(
+                name,
+                nn.Parameter(torch.full(shape, float("nan")), requires_grad=False),
+            )
+        method = nm.NpuExpertOffloadMoEMethod()
+        method.num_experts = num_experts
+        return method, layer
+
+    @staticmethod
+    def _post_load(method, layer, api):
+        # The hook sizes and allocates on the NPU; a CPU test substitutes the device,
+        # the pinned host store and the stream API.
+        nm = _npu_method()
+
+        def engine_with_fake_api(**kwargs):
+            return TransferEngine(**kwargs, api=api)
+
+        with (
+            patch.object(nm, "_requested_num_resident", return_value=2),
+            patch.object(nm, "_current_npu_device", return_value=torch.device("cpu")),
+            patch.object(nm, "_pin", new=lambda tensor: tensor),
+            patch.object(nm, "TransferEngine", new=engine_with_fake_api),
+        ):
+            method.process_weights_after_loading(layer)
+
+    def test_resident_pages_are_copied_from_the_loaded_host_store(self):
+        api = _FakeStreamApi()
+        method, layer = self._unloaded_layer()
+        self._post_load(method, layer, api)
+        self.assertEqual(method.cache.resident, {0: 0, 1: 1})
+        # Nothing was copied while the host store still held uninitialized memory.
+        self.assertEqual(api.copies, [])
+        # A sharded loader writes the checkpoint into the host store after the hook.
+        w13 = torch.arange(16, dtype=torch.float32).reshape(4, 2, 2)
+        w2 = torch.arange(8, dtype=torch.float32).reshape(4, 2, 1)
+        layer.w13_weight.data.copy_(w13)
+        layer.w2_weight.data.copy_(w2)
+        method._load_initial_residents()
+        self.assertEqual(
+            [(stream, dst.data_ptr()) for stream, dst in api.copies],
+            [
+                ("transfer0", method.device_tables[name][slot].data_ptr())
+                for slot in (0, 1)
+                for name in ("w13", "w2")
+            ],
+        )
+        self.assertEqual(len(api.sources), 4)
+        tables = {"w13": w13, "w2": w2}
+        for src, (name, expert) in zip(
+            api.sources, (("w13", 0), ("w2", 0), ("w13", 1), ("w2", 1))
+        ):
+            self.assertTrue(torch.equal(src, tables[name][expert]))
+
+    def test_resident_pages_are_copied_once_per_load(self):
+        api = _FakeStreamApi()
+        method, layer = self._unloaded_layer()
+        self._post_load(method, layer, api)
+        method._load_initial_residents()
+        method._load_initial_residents()
+        self.assertEqual(len(api.copies), 4)
+        # A reload runs the hook again on the new weights, which arms a fresh copy.
+        w13 = torch.randn(4, 2, 2)
+        w2 = torch.randn(4, 2, 1)
+        layer.w13_weight.data.copy_(w13)
+        layer.w2_weight.data.copy_(w2)
+        self._post_load(method, layer, api)
+        self.assertEqual(len(api.copies), 4)
+        api.sources.clear()
+        method._load_initial_residents()
+        self.assertEqual(len(api.copies), 8)
+        tables = {"w13": w13, "w2": w2}
+        for src, (name, expert) in zip(
+            api.sources, (("w13", 0), ("w2", 0), ("w13", 1), ("w2", 1))
+        ):
+            self.assertTrue(torch.equal(src, tables[name][expert]))
 
 
 if __name__ == "__main__":

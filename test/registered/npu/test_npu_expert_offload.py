@@ -67,6 +67,22 @@ def _reference(x, ids, weights, w13, w2):
     return out
 
 
+def _make_steps(gate):
+    """Inputs and routings of the steps, shared by all modes and the reference."""
+    torch.manual_seed(123)
+    steps = []
+    for _ in range(STEPS):
+        x = torch.randn(TOKENS, HIDDEN, dtype=DTYPE) * 0.5
+        logits = x.float() @ gate.float().T
+        ids1 = torch.topk(logits, k=TOP_K, dim=-1).indices
+        weights1 = torch.gather(torch.softmax(logits, dim=-1), 1, ids1)
+        # Fixed experts for layer 0: expert 0 is resident from the start, 3 never is.
+        ids0 = torch.tensor([[0, 3]] * TOKENS, dtype=torch.long)
+        weights0 = torch.full((TOKENS, TOP_K), 0.5)
+        steps.append((x, ids1, weights1, ids0, weights0))
+    return steps
+
+
 class TestNpuExpertOffload(CustomTestCase):
     def setUp(self):
         self._saved_env = {
@@ -96,7 +112,7 @@ class TestNpuExpertOffload(CustomTestCase):
             else:
                 os.environ[key] = value
 
-    def _run(self, predictor: str, w13, w2, gate):
+    def _run(self, predictor: str, w13, w2, gate, load_before_hook: bool = True):
         page_bytes = (2 * INTERMEDIATE * HIDDEN + HIDDEN * INTERMEDIATE) * 2
         # Budget fits (K + S) slots per layer plus one spare page, so EqualShare gives K.
         total_pages = NUM_LAYERS * (NUM_RESIDENT + NUM_STAGING) + 1
@@ -120,9 +136,17 @@ class TestNpuExpertOffload(CustomTestCase):
                 intermediate_size_per_partition=INTERMEDIATE,
                 params_dtype=DTYPE,
             )
-            layer.w13_weight.data = w13[layer_id].clone()
-            layer.w2_weight.data = w2[layer_id].clone()
-            method.process_weights_after_loading(layer)
+            if load_before_hook:
+                layer.w13_weight.data = w13[layer_id].clone()
+                layer.w2_weight.data = w2[layer_id].clone()
+                method.process_weights_after_loading(layer)
+            else:
+                # A sharded loader runs the hook before the host store is written.
+                layer.w13_weight.data.fill_(float("nan"))
+                layer.w2_weight.data.fill_(float("nan"))
+                method.process_weights_after_loading(layer)
+                layer.w13_weight.data.copy_(w13[layer_id])
+                layer.w2_weight.data.copy_(w2[layer_id])
             layers.append(layer)
             methods.append(method)
         for method in methods:
@@ -132,22 +156,12 @@ class TestNpuExpertOffload(CustomTestCase):
                 method.metrics()["device_bytes"], (NUM_RESIDENT + NUM_STAGING) * page_bytes
             )
 
-        torch.manual_seed(123)
-        steps = []
-        for _ in range(STEPS):
-            steps.append(torch.randn(TOKENS, HIDDEN, dtype=DTYPE) * 0.5)
+        steps = _make_steps(gate)
 
         outputs = []
         layer0_outputs = []
         elapsed = 0.0
-        for x in steps:
-            ids1 = torch.topk(x.float() @ gate.float().T, k=TOP_K, dim=-1).indices
-            weights1 = torch.softmax(x.float() @ gate.float().T, dim=-1)
-            weights1 = torch.gather(weights1, 1, ids1)
-            ids0 = torch.tensor(
-                [[0, 3]] * TOKENS, dtype=torch.long
-            )  # fixed cold experts for layer 0
-            weights0 = torch.full((TOKENS, TOP_K), 0.5)
+        for x, ids1, weights1, ids0, weights0 in steps:
             torch.npu.synchronize()
             t0 = time.perf_counter()
             h = x.npu()
@@ -243,6 +257,20 @@ class TestNpuExpertOffload(CustomTestCase):
             f"hit rate {total_pf['cache_hit_rate']:.3f}, "
             f"prefetch accuracy {total_pf['prefetch_accuracy']:.3f}"
         )
+
+    def test_weights_written_after_post_load_hook(self):
+        # Sharded loaders call process_weights_after_loading before the checkpoint fills
+        # the host store; the layers must then compute with the loaded weights.
+        w13, w2, gate = _make_weights(seed=11)
+        outputs, layer0_outputs, _, _, _ = self._run(
+            "none", w13, w2, gate, load_before_hook=False
+        )
+        for step, layer0, out in zip(_make_steps(gate), layer0_outputs, outputs):
+            x, ids1, weights1, ids0, weights0 = step
+            ref0 = _reference(x, ids0, weights0, w13[0], w2[0])
+            self.assertLess((layer0 - ref0).abs().max().item(), 0.05)
+            ref1 = _reference(layer0, ids1, weights1, w13[1], w2[1])
+            self.assertLess((out - ref1).abs().max().item(), 0.05)
 
 
 if __name__ == "__main__":

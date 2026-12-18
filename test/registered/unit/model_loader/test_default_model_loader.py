@@ -2,17 +2,19 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import safetensors.torch
 import torch
+import torch.nn as nn
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -303,6 +305,46 @@ class TestDefaultModelLoader(CustomTestCase):
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
                 )
+
+    def test_post_load_hooks_skip_staging_for_a_method_that_opts_out(self):
+        """A method with post_load_device_staging=False must not be moved to the target
+        device around either post-load hook, including on a weight reload."""
+
+        class HookMethod(QuantizeMethodBase):
+            def __init__(self, staging):
+                self.post_load_device_staging = staging
+                self.calls = []
+
+            def apply(self, layer, *args, **kwargs):
+                raise NotImplementedError
+
+            def process_weights_after_loading(self, layer):
+                self.calls.append("process")
+
+            def restore_weights_before_loading(self, layer):
+                self.calls.append("restore")
+
+        model = torch.nn.Module()
+        for name, staging in (("host", False), ("packed", True)):
+            child = nn.Module()
+            child.register_parameter("weight", nn.Parameter(torch.ones(1)))
+            child.quant_method = HookMethod(staging)
+            model.add_module(name, child)
+        target = torch.device("cuda")
+        staged = []
+
+        @contextmanager
+        def stage(module, device, **kwargs):
+            staged.append((module, device))
+            yield
+
+        with patch.object(loader_mod, "stage_module_for_post_load", stage):
+            DefaultModelLoader.postprocess_weights(model, target)
+            DefaultModelLoader.restore_weights_before_loading(model, target)
+
+        self.assertEqual(staged, [(model.packed, target), (model.packed, target)])
+        self.assertEqual(model.host.quant_method.calls, ["process", "restore"])
+        self.assertEqual(model.packed.quant_method.calls, ["process", "restore"])
 
 
 class TestModelOptLoaderSelection(CustomTestCase):

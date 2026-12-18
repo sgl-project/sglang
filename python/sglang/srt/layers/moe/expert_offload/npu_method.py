@@ -46,6 +46,10 @@ def _requested_num_resident() -> Optional[int]:
     return None if requested == "auto" else requested
 
 
+def _current_npu_device() -> torch.device:
+    return torch.device("npu", torch.npu.current_device())
+
+
 def _pin(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.is_pinned():
         return tensor
@@ -77,6 +81,8 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         self.device: Optional[torch.device] = None
         self.step = 0
         self._registered = False
+        # (expert, slot) pages of a fresh cache that are not on the device yet.
+        self._initial_loads: tuple[tuple[int, int], ...] = ()
 
     # ------------------------------------------------------------------ setup
     def create_weights(
@@ -153,7 +159,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         self.num_resident = num_resident
         self.num_staging = num_staging
         self.num_slots = num_resident + num_staging
-        self.device = torch.device("npu", torch.npu.current_device())
+        self.device = _current_npu_device()
         self.device_tables = {
             name: torch.zeros(
                 (self.num_slots,) + tuple(table.shape[1:]),
@@ -174,9 +180,9 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
             device_tables=self.device_tables,
             wait_sample=config.wait_sample,
         )
-        # The cache starts with experts 0..K-1 resident; fill their slots before first use.
-        initial = [(e, self.cache.resident[e]) for e in range(num_resident)]
-        self.engine.h2d_async(initial)
+        # Sharded loaders run this hook before the checkpoint fills the host store, so
+        # the pages of the experts the cache starts with are copied at the first step.
+        self._initial_loads = tuple(self.cache.resident.items())
         manager.register_layer(self.layer_id, self)
         self._registered = True
 
@@ -236,6 +242,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         topk_weights, topk_ids = _drop_invalid_routes(topk_weights, topk_ids)
         if x.shape[0] == 0:
             return StandardCombineInput(hidden_states=torch.empty_like(x))
+        self._load_initial_residents()
         manager = get_offload_manager()
         ctx = PredictContext(
             layer_id=self.layer_id,
@@ -269,6 +276,12 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         self.step += 1
         self._prefetch_overlap(prediction=prediction)
         return StandardCombineInput(hidden_states=out)
+
+    def _load_initial_residents(self) -> None:
+        if not self._initial_loads:
+            return
+        loads, self._initial_loads = self._initial_loads, ()
+        self.engine.h2d_async(loads)
 
     def _run_wave(self, *, wave, x, topk_weights, topk_ids, multi_wave):
         if wave.loads:
@@ -361,6 +374,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
             self.engine = None
         self.device_tables = {}
         self.cache = None
+        self._initial_loads = ()
         if self._registered:
             self._registered = False
 

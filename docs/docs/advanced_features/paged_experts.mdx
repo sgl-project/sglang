@@ -432,6 +432,11 @@ writes a slot first waits on the slot's previous event, and `close()` releases t
 The compute stream waits only on transfer events; the host reads routed ids and predicted
 ids once per layer.
 
+Loading a model moves no expert weights to the device. A fresh cache counts experts `0..K-1`
+as resident and copies their pages at each layer's first step, once the checkpoint has filled
+host memory. A weight reload runs the post-load hook again without staging the expert weights
+on the device.
+
 ### Configuration
 
 - **`--paged-experts-num-resident K|auto`**: resident experts per MoE layer. On NPU, `auto`
