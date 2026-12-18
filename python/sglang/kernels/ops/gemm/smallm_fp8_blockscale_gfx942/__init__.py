@@ -28,8 +28,8 @@ SHAPES = {
 }
 Tile = collections.namedtuple(
     "Tile",
-    "min_m max_m co block_n threads d quant_in_kernel per_m kt",
-    defaults=(False,),
+    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m qz",
+    defaults=(None, 16, None),
 )
 SHAPES_TILED = {
     (7168, 2048): (
@@ -76,7 +76,45 @@ SHAPES_TILED = {
         Tile(
             17, 32, "smallm_fp8_bs_gfx942_n2560_k4096_m32.co", 32, 512, 2, False, False
         ),
-        Tile(33, 128, "smallm_fp8_bs_gfx942_n2560_k4096.co", 16, 256, 4, False, False),
+        Tile(
+            33,
+            112,
+            "smallm_fp8_bs_gfx942_n2560_k4096_m112.co",
+            64,
+            128,
+            0,
+            False,
+            False,
+            "fmu_x16",
+            16,
+            "smallm_fp8_bs_gfx942_n2560_k4096.co",
+        ),
+        Tile(
+            113,
+            224,
+            "smallm_fp8_bs_gfx942_n2560_k4096_m224.co",
+            64,
+            128,
+            0,
+            False,
+            False,
+            "fmu_x16",
+            32,
+            "smallm_fp8_bs_gfx942_n2560_k4096.co",
+        ),
+        Tile(
+            225,
+            256,
+            "smallm_fp8_bs_gfx942_n2560_k4096_m256.co",
+            128,
+            256,
+            0,
+            False,
+            False,
+            "fmu_x16",
+            32,
+            "smallm_fp8_bs_gfx942_n2560_k4096.co",
+        ),
     ),
     (4096, 1024): (
         Tile(1, 4, "smallm_fp8_bs_gfx942_n4096_k1024_q.co", 32, 512, 1, True, True),
@@ -89,19 +127,35 @@ SHAPES_TILED = {
         ),
         Tile(
             65,
+            240,
+            "smallm_fp8_bs_gfx942_n4096_k1024_m240.co",
             128,
-            "smallm_fp8_bs_gfx942_n4096_k1024_q_m128.co",
-            64,
             256,
-            2,
+            0,
             True,
             False,
+            "fmu_x16",
+            16,
+        ),
+        Tile(
+            241,
+            256,
+            "smallm_fp8_bs_gfx942_n4096_k1024_m256.co",
+            128,
+            256,
+            0,
             True,
+            False,
+            "fmu_x16",
+            32,
         ),
     ),
 }
+MAX_M = 256
 _mods = {}
 _fns = {}
+_slots = {}
+_slot_next = {}
 logger = logging.getLogger(__name__)
 
 
@@ -120,17 +174,13 @@ class Args(ctypes.Structure):
     ]
 
 
-class TiledArgsT(ctypes.Structure):
-    _pack_ = 4
+class QuantArgs(ctypes.Structure):
     _fields_ = [
         ("x", ctypes.c_void_p),
+        ("q", ctypes.c_void_p),
         ("xs", ctypes.c_void_p),
-        ("xs_row", ctypes.c_int32),
-        ("xs_col", ctypes.c_int32),
-        ("w", ctypes.c_void_p),
-        ("ws", ctypes.c_void_p),
-        ("out", ctypes.c_void_p),
         ("M", ctypes.c_int32),
+        ("unused", ctypes.c_int32),
     ]
 
 
@@ -154,6 +204,22 @@ def _per1x128_quant():
 
     quant = aiter.get_hip_quant(aiter.QuantType.per_1x128)
     return functools.partial(quant, quant_dtype=aiter.dtypes.fp8, transpose_scale=False)
+
+
+def _quant_slot(K, device):
+    slots = _slots.get((K, device))
+    if slots is None:
+        slots = _slots[K, device] = [
+            (
+                torch.empty(MAX_M, K, dtype=torch.uint8, device=device),
+                torch.empty(MAX_M, K // 128, dtype=torch.float32, device=device),
+            )
+            for _ in range(4)
+        ]
+        _slot_next[K, device] = 0
+    i = _slot_next[K, device]
+    _slot_next[K, device] = (i + 1) % 4
+    return slots[i]
 
 
 def _kernel(key, co, name, device):
@@ -224,30 +290,38 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         return out
     rq = next(r for r in (1, 2, 4, 8, 16) if r >= M) if tile.per_m else 16
     p = tile.threads // 64
-    if tile.kt:
-        name = (
-            f"_Z2ktILi16ELi16ELi{tile.block_n}ELi1ELi4ELi4ELi{tile.d}"
-            "EEvPKhPKfiiS1_S3_Pti"
-        )
-    else:
-        name = (
-            f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
-        )
+    name = (
+        tile.symbol
+        or f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
+    )
     fn = _kernel((tile.co, rq), tile.co, name, x.device)
-    if fn is None:
+    qz = tile.qz and _kernel((tile.qz, "qz"), tile.qz, "_Z6fmu_qzPKtPhPfii", x.device)
+    if fn is None or (tile.qz and qz is None):
         return None
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     if tile.quant_in_kernel:
         a, xs, xs_row, xs_col = x, None, 0, 0
+    elif tile.qz:
+        a, xs = _quant_slot(K, x.device)
+        qargs = QuantArgs(x.data_ptr(), a.data_ptr(), xs.data_ptr(), M, 0)
+        qz.launch((M * K // 128 + 3) // 4, qargs, stream, block=256)
+        xs_row, xs_col = xs.stride(0), xs.stride(1)
+        xs = xs.data_ptr()
     else:
         a, xs = _per1x128_quant()(x)
         xs_row, xs_col = xs.stride(0), xs.stride(1)
         xs = xs.data_ptr()
-    fields = (a.data_ptr(), xs, xs_row, xs_col, WQ.data_ptr(), w_scale.data_ptr())
-    if tile.kt:
-        args = TiledArgsT(*fields, out.data_ptr(), M)
-    else:
-        args = TiledArgs(*fields, out.data_ptr(), M, None)
-    nt = (N // tile.block_n) * ((M + 15) // 16)
+    args = TiledArgs(
+        a.data_ptr(),
+        xs,
+        xs_row,
+        xs_col,
+        WQ.data_ptr(),
+        w_scale.data_ptr(),
+        out.data_ptr(),
+        M,
+        None,
+    )
+    nt = (N // tile.block_n) * ((M + tile.block_m - 1) // tile.block_m)
     fn.launch(8 * ((nt + 7) // 8), args, stream, block=tile.threads)
     return out
