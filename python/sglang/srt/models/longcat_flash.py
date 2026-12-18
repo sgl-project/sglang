@@ -87,7 +87,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
-from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.common import add_prefix, bind_or_assign
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -100,7 +100,6 @@ from sglang.srt.model_loader.utils import (
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
-from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -113,11 +112,13 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_xpu,
 )
 
 _is_hip = is_hip()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -251,6 +252,7 @@ class LongcatFlashMoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.layer_id = layer_id
         self.routed_scaling_factor = config.routed_scaling_factor
@@ -331,7 +333,7 @@ class LongcatFlashMoE(nn.Module):
             topk_weights = topk_weights * self.routed_scaling_factor
         if self.zero_expert_type is not None and num_tokens > 0:
             zero_expert_kwargs = (
-                {"identity_mask_value": -1 if get_moe_a2a_backend().is_deepep() else 0}
+                {"identity_mask_value": -1 if self.moe_a2a_backend.is_deepep() else 0}
                 if _is_npu
                 else {}
             )
@@ -789,7 +791,7 @@ class LongcatFlashForCausalLM(nn.Module):
                             weight_scale = self_attn.kv_b_proj.weight_scale_inv
 
                         if (
-                            _is_cuda
+                            (_is_cuda or _is_xpu)
                             and weight_block_size[0] == 128
                             and weight_block_size[1] == 128
                         ):

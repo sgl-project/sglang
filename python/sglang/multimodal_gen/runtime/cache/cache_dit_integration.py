@@ -433,6 +433,10 @@ _CUSTOM_BLOCK_ADAPTER_SPECS: dict[str, CustomBlockAdapterSpec] = {
         blocks_attr="single_blocks",
         forward_pattern=ForwardPattern.Pattern_3,
     ),
+    "LingBotVideoTransformer3DModel": CustomBlockAdapterSpec(
+        blocks_attr="blocks",
+        forward_pattern=ForwardPattern.Pattern_3,
+    ),
 }
 
 
@@ -583,6 +587,7 @@ def enable_cache_on_transformer(
 
     # Build cache config (including SCM fields if provided)
     cache_config = DBCacheConfig(
+        enable_separate_cfg=has_separate_cfg,
         num_inference_steps=config.num_inference_steps,
         Fn_compute_blocks=config.Fn_compute_blocks,
         Bn_compute_blocks=config.Bn_compute_blocks,
@@ -868,7 +873,7 @@ def enable_cache_on_dual_transformer(
             f"{transformer_2_blocks_attr}: {transformer_2_blocks is not None}"
         )
 
-    cache_dit.enable_cache(
+    adapter = cache_dit.enable_cache(
         BlockAdapter(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
@@ -881,6 +886,9 @@ def enable_cache_on_dual_transformer(
         ),
         parallelism_config=None,
     )
+    # Both experts share the fake pipeline's cache context. Release the normalized
+    # adapter from the primary so the pipeline and both experts are cleaned up.
+    transformer._sglang_cache_dit_adapter = adapter
 
     if parallelism_config is not None:
         for t in [transformer, transformer_2]:
