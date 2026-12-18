@@ -808,11 +808,16 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install nixl nixl-cu13 --no-deps \
     && python3 -m pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# AI Dynamo from NVIDIA's package index, pinned to the prerelease that docker/patches/ai-dynamo-<version> patches
+# (apply.sh fails the build on any other version).
 ARG INSTALL_AI_DYNAMO=1
+ARG AI_DYNAMO_VERSION=1.8.0.dev20261201
 RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=bind,source=docker/patches,target=/tmp/docker-patches \
     if [ "${INSTALL_AI_DYNAMO}" = "1" ]; then \
-        python3 -m pip install --pre --extra-index-url https://pypi.nvidia.com/ ai-dynamo; \
+        python3 -m pip install --pre --extra-index-url https://pypi.nvidia.com/ \
+            "ai-dynamo==${AI_DYNAMO_VERSION}" "ai-dynamo-runtime==${AI_DYNAMO_VERSION}" \
+        && sh "/tmp/docker-patches/ai-dynamo-${AI_DYNAMO_VERSION}/apply.sh"; \
     fi
 
 # Add yank script

@@ -1,0 +1,24 @@
+Dynamo SGLang decode worker: when SGLang elides the prompt ids of a PD decode request (_elide_prompt_ids), validate
+only the last 64 ids. The prefill worker already validated the full prompt; checking ~90k ids again cost ~5 ms of
+decode-main GIL per request at the measured c940 PD point.
+
+diff --git a/dynamo/sglang/request_handlers/handler_base.py b/dynamo/sglang/request_handlers/handler_base.py
+index e77fa87..325bdb3 100644
+--- a/dynamo/sglang/request_handlers/handler_base.py
++++ b/dynamo/sglang/request_handlers/handler_base.py
+@@ -1149,6 +1149,15 @@ class BaseWorkerHandler(
+             label = "input_ids"
+         else:
+             label = "token_ids"
++            tm = getattr(getattr(self, "engine", None), "tokenizer_manager", None)
++            if (
++                getattr(tm, "_elide_prompt_ids", False)
++                and request_input
++                and not isinstance(request_input[0], list)
++            ):
++                # An elided PD decode reads only the prompt length and its last ids (prefill
++                # validated the full prompt); checking ~90k ids here costs ~5 ms/request.
++                request_input = request_input[-64:]
+ 
+         self._validate_token_ids(
+             request_input,

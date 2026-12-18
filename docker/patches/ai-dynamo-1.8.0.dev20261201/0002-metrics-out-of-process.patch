@@ -1,0 +1,143 @@
+Dynamo /metrics out of process: with PROMETHEUS_MULTIPROC_DIR set, a child process renders the multiprocess registry,
+so a scrape does not hold the engine process's GIL; on any failure it falls back to in-process rendering. From the
+GB300 dyn-metrics-oop patch (ai-dynamo 1.9.0.dev20261212), rebased onto 1.8.0.dev20261201.
+
+diff --git a/dynamo/common/utils/prometheus.py b/dynamo/common/utils/prometheus.py
+index 27f65e3..d2d86ad 100644
+--- a/dynamo/common/utils/prometheus.py
++++ b/dynamo/common/utils/prometheus.py
+@@ -12,9 +12,13 @@ while Dynamo runtime metrics are available immediately after component creation.
+ """
+ 
+ import enum
++import json
+ import logging
+ import os
+ import re
++import struct
++import subprocess
++import sys
+ import threading
+ from collections.abc import Mapping
+ from functools import lru_cache
+@@ -112,6 +116,7 @@ def register_engine_metrics_callback(
+     component_name: Optional[str] = None,
+     endpoint_name: Optional[str] = None,
+     model_name: Optional[str] = None,
++    multiproc_dir: Optional[str] = None,
+ ) -> None:
+     """
+     Register a callback to expose engine Prometheus metrics via Dynamo's metrics endpoint.
+@@ -230,8 +235,22 @@ def register_engine_metrics_callback(
+             f"namespace={namespace_name}, component={component_name}, endpoint={endpoint_name_final}, model={model_name}"
+         )
+ 
++    # A multiprocess registry is rendered by a child reading the same files, so a
++    # scrape does not hold the engine process's GIL.
++    renderer = (
++        _ExpfmtSubprocess(
++            multiproc_dir, metric_prefix_filters, exclude_prefixes, final_inject_labels
++        )
++        if multiproc_dir
++        else None
++    )
++
+     def get_expfmt() -> str:
+         """Callback to return engine Prometheus metrics in exposition format"""
++        if renderer is not None:
++            text = renderer.render()
++            if text is not None:
++                return text
+         result = get_prometheus_expfmt(
+             registry,
+             metric_prefix_filters=metric_prefix_filters,
+@@ -256,6 +275,69 @@ def register_engine_metrics_callback(
+     endpoint.metrics.register_prometheus_typed_callback(get_typed)
+ 
+ 
++_EXPFMT_CHILD = """
++import json, os, struct, sys
++out = os.fdopen(os.dup(1), "wb")
++os.dup2(2, 1)
++from prometheus_client import CollectorRegistry, multiprocess
++from dynamo.common.utils.prometheus import get_prometheus_expfmt
++cfg = json.loads(sys.argv[1])
++registry = CollectorRegistry()
++multiprocess.MultiProcessCollector(registry, path=cfg["path"])
++while sys.stdin.buffer.read(1):
++    body = get_prometheus_expfmt(
++        registry, cfg["include"], cfg["exclude"], cfg["labels"]
++    ).encode("utf-8")
++    out.write(struct.pack("<Q", len(body)))
++    out.write(body)
++    out.flush()
++"""
++
++
++class _ExpfmtSubprocess:
++    """Renders a MultiProcessCollector registry in a child process.
++
++    Pipe reads release the GIL; on any failure the caller falls back to rendering
++    in-process for the rest of the run.
++    """
++
++    def __init__(self, path, include, exclude, labels):
++        self._args = json.dumps(
++            {"path": path, "include": include, "exclude": exclude, "labels": labels or None}
++        )
++        self._lock = threading.Lock()
++        self._failed = False
++        self._proc = self._spawn()
++
++    def _spawn(self):
++        return subprocess.Popen(
++            [sys.executable, "-c", _EXPFMT_CHILD, self._args],
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++        )
++
++    def _read(self, size):
++        data = self._proc.stdout.read(size)
++        if len(data) != size:
++            raise EOFError("metrics renderer exited")
++        return data
++
++    def render(self) -> Optional[str]:
++        with self._lock:
++            if self._failed:
++                return None
++            try:
++                self._proc.stdin.write(b"\n")
++                self._proc.stdin.flush()
++                (size,) = struct.unpack("<Q", self._read(8))
++                return self._read(size).decode("utf-8")
++            except Exception as e:
++                logging.warning(f"Out-of-process metrics render failed, using in-process: {e}")
++                self._failed = True
++                self._proc.kill()
++                return None
++
++
+ def get_prometheus_typed(
+     registry: "CollectorRegistry",
+     metric_prefix_filters: Optional[list[str]] = None,
+diff --git a/dynamo/sglang/publisher.py b/dynamo/sglang/publisher.py
+index 4c00a93..1f3efec 100644
+--- a/dynamo/sglang/publisher.py
++++ b/dynamo/sglang/publisher.py
+@@ -6,6 +6,7 @@ from __future__ import annotations
+ import asyncio
+ import json
+ import logging
++import os
+ from time import monotonic
+ from typing import (
+     TYPE_CHECKING,
+@@ -551,6 +552,7 @@ def setup_prometheus_registry(
+         component_name=config.dynamo_args.component,
+         endpoint_name=config.dynamo_args.endpoint,
+         model_name=engine.server_args.served_model_name,
++        multiproc_dir=os.environ.get("PROMETHEUS_MULTIPROC_DIR"),
+     )
+ 
+     return registry
