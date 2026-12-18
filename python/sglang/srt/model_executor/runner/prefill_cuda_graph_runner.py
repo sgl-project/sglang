@@ -363,8 +363,8 @@ class _ChunkedPrefixCaptureBuffers:
 
 def prefill_failure_msg(backend_name: str) -> str:
     """Render PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG with a backend-specific
-    numbered suggestion list. The runner is only constructed for BREAKABLE
-    or TC_PIECEWISE; other values fall back to a generic OOM-style list."""
+    numbered suggestion list. BREAKABLE and TC_PIECEWISE have tailored hints;
+    every other backend (including FULL) gets the generic OOM-style list."""
     if backend_name == Backend.BREAKABLE:
         hint = BCG_FAILURE_HINT
     elif backend_name == Backend.TC_PIECEWISE:

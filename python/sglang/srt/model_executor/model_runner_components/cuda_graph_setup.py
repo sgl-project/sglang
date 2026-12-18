@@ -42,6 +42,9 @@ from sglang.srt.model_executor.runner import (
     get_batch_sizes_to_capture,
     set_global_graph_memory_pool,
 )
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    prefill_failure_msg,
+)
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
@@ -53,8 +56,10 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
+    pre_capture_activation_reserve_mb,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
+from sglang.srt.utils.device import get_device_memory_capacity
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -782,13 +787,37 @@ def capture_prefill_graph(
     tic = time.perf_counter()
     before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     capture_name = f"{role} prefill"
+    # Activation reserve the auto --mem-fraction-static heuristic plans for this
+    # chunk width. An explicit --mem-fraction-static bypasses that planning, and
+    # nothing re-checks it once the KV pool is sized, so print it next to the free
+    # memory capture is about to spend. It covers activations only: the graph
+    # buffer reserve is added separately by the heuristic.
+    activation_reserve_gb = (
+        pre_capture_activation_reserve_mb(
+            get_device_memory_capacity(model_runner.device)
+        )
+        / 1024
+    )
     logger.info(
         f"Capture {capture_name} CUDA graph begin. "
         f"backend={prefill_backend}, num_tokens={capture_num_tokens}, "
-        f"avail mem={before_mem:.2f} GB"
+        f"avail mem={before_mem:.2f} GB, "
+        f"activation reserve estimate={activation_reserve_gb:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    # PrefillCudaGraphRunner.__init__ ends in self.capture(), so a capture OOM
+    # surfaces here. Only the tc_piecewise compile pass renders the failure hint
+    # itself; give every backend the same context and remedies.
+    try:
+        prefill_runner = PrefillCudaGraphRunner(model_runner)
+    except torch.OutOfMemoryError as e:
+        raise RuntimeError(
+            f"Capturing {capture_name} CUDA graph ran out of memory "
+            f"(avail mem at capture begin={before_mem:.2f} GB, activation "
+            f"reserve estimate={activation_reserve_gb:.2f} GB, largest "
+            f"num_tokens bucket={max(capture_num_tokens)}).\n"
+            f"Underlying error: {e}\n{prefill_failure_msg(prefill_backend)}"
+        ) from e
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem
