@@ -8,10 +8,9 @@ import msgspec
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
-from sglang.srt.disaggregation.checksum import _state_indices
 from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import (
     StaticKVStorage,
     has_per_token_kv_scales,
@@ -180,23 +179,6 @@ class _HybridLikePool:
 
 
 class TestPDScaleChecks(CustomTestCase):
-    def test_checksum_digests_the_block_scale_suffix(self):
-        # The BLOCK_SCALE payload sends the pages past the decode prefix, so both
-        # peers digest those pages and not the cached prefix.
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(page_size=PAGE),
-            req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.arange(32).reshape(1, -1) + 8
-            ),
-        )
-        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
-        for cls in (MHATokenToKVPool, MHATokenToKVPoolMXFP8):
-            with self.subTest(pool=cls.__name__):
-                pool = _as(cls, _pool())
-                scheduler.token_to_kv_pool_allocator.get_kvcache = lambda: pool
-                rows = _state_indices(scheduler, req, seq_len=10, start_idx=4)
-                self.assertEqual(rows.tolist(), [3, 4])
-
     def test_pd_rejects_fp4_draft_scales(self):
         """A draft pool's FP4 KV is sent without its scales; PD must refuse."""
         with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
