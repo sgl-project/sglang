@@ -104,8 +104,43 @@ class DSATopKBackend(Enum):
         force_unfused_topk: bool = False,
         packed_extend_topk: bool = False,
     ) -> torch.Tensor:
+        return self.topk_transform_with_positions(
+            logits=logits,
+            lengths=lengths,
+            topk=topk,
+            topk_transform_method=topk_transform_method,
+            attn_metadata=attn_metadata,
+            cu_seqlens_q_topk=cu_seqlens_q_topk,
+            topk_indices_offset=topk_indices_offset,
+            row_starts=row_starts,
+            batch_idx_list=batch_idx_list,
+            force_unfused_topk=force_unfused_topk,
+            packed_extend_topk=packed_extend_topk,
+            want_positions=False,
+        )[0]
+
+    def topk_transform_with_positions(
+        self,
+        logits: torch.Tensor,
+        lengths: torch.Tensor,
+        topk: int,
+        topk_transform_method: TopkTransformMethod,
+        attn_metadata,
+        cu_seqlens_q_topk: Optional[torch.Tensor] = None,
+        topk_indices_offset: Optional[torch.Tensor] = None,
+        row_starts: Optional[torch.Tensor] = None,
+        batch_idx_list: Optional[List[int]] = None,
+        force_unfused_topk: bool = False,
+        packed_extend_topk: bool = False,
+        want_positions: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """topk_transform, plus the selection as positions in each row's own window.
+
+        Both outputs come from one selection, including ties at the cutoff.
+        """
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
-            return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            positions = self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            return positions, positions
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
         # verify / draft-extend, whose expanded rows match the same shape) routes
@@ -128,7 +163,9 @@ class DSATopKBackend(Enum):
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
-            return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
+            return _topk_transform_v2_paged(
+                logits, lengths, topk, attn_metadata, want_positions=want_positions
+            )
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
         # kernel through its ragged entry point: no page table (the columns are
@@ -145,9 +182,10 @@ class DSATopKBackend(Enum):
             and 0 < topk <= 2048
             and lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]
         ):
-            return _topk_transform_v2_ragged(
+            result = _topk_transform_v2_ragged(
                 logits, lengths, topk, topk_indices_offset, row_starts
             )
+            return _ragged_output(result, topk_indices_offset, want_positions)
 
         # Packed PAGED extend (DSA prefill with a paged-KV prefill backend, e.g.
         # trtllm with an fp8 KV cache): exact in the default top-k mode, where the
@@ -178,7 +216,21 @@ class DSATopKBackend(Enum):
             and row_to_batch is not None
             and row_to_batch.shape[0] == logits.shape[0]
         ):
-            return _topk_transform_v2_packed(
+            if want_positions:
+                # The packed kernel reports no positions: run its selection
+                # through the ragged entry point and map the pages here.
+                row_starts = row_starts.to(torch.int32)
+                positions = _topk_transform_v2_ragged(
+                    logits, lengths, topk, torch.zeros_like(row_starts), row_starts
+                )
+                result = _positions_to_page_indices(
+                    positions=positions,
+                    page_table=attn_metadata.real_page_table,
+                    page_size=attn_metadata.page_size,
+                    row_to_batch=row_to_batch,
+                )
+                return result, positions
+            result = _topk_transform_v2_packed(
                 logits,
                 lengths,
                 topk,
@@ -186,12 +238,12 @@ class DSATopKBackend(Enum):
                 row_starts=row_starts,
                 row_to_batch=row_to_batch,
             )
+            return result, None
 
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
         # which is always present here: the fold only drops it for the decode case
         # dispatched to v2 above.
         assert attn_metadata.page_table_1 is not None
-
         if self.is_sgl_kernel():
             from sgl_kernel import (
                 fast_topk_transform_fused,
@@ -199,12 +251,28 @@ class DSATopKBackend(Enum):
             )
 
             if topk_transform_method == TopkTransformMethod.PAGED:
+                if want_positions:
+                    positions = self.topk_func(
+                        logits, lengths, topk, row_starts=row_starts
+                    )
+                    rows = row_to_batch
+                    if rows is None or rows.shape[0] != logits.shape[0]:
+                        rows = _paged_batch_indices(
+                            row_starts,
+                            cu_seqlens_q_topk,
+                            batch_idx_list,
+                            logits.device,
+                            logits.shape[0],
+                        )
+                    return _positions_to_page_indices(
+                        positions, attn_metadata.page_table_1, 1, rows
+                    ), positions
                 page_table_size_1 = (
                     attn_metadata.page_table_1[batch_idx_list]
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
-                return fast_topk_transform_fused(
+                result = fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
                     page_table_size_1=page_table_size_1,
@@ -212,19 +280,21 @@ class DSATopKBackend(Enum):
                     topk=topk,
                     row_starts=row_starts,
                 )
+                return result, None
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
-                return fast_topk_transform_ragged_fused(
+                result = fast_topk_transform_ragged_fused(
                     score=logits,
                     lengths=lengths,
                     topk_indices_offset=topk_indices_offset,
                     topk=topk,
                     row_starts=row_starts,
                 )
+                return _ragged_output(result, topk_indices_offset, want_positions)
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 
         if self.is_flashinfer():
@@ -239,7 +309,12 @@ class DSATopKBackend(Enum):
                     device=logits.device,
                     num_rows=logits.shape[0],
                 )
-                return flashinfer.top_k_page_table_transform(
+                positions = (
+                    logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+                    if want_positions
+                    else None
+                )
+                result = flashinfer.top_k_page_table_transform(
                     logits.contiguous(),
                     attn_metadata.page_table_1.contiguous(),
                     lengths.contiguous(),
@@ -250,14 +325,16 @@ class DSATopKBackend(Enum):
                     dsa_graph_safe=True,
                     row_starts=row_starts,
                     page_table_row_starts=page_table_row_starts,
+                    out_raw_indices=positions,
                 )
+                return result, positions
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices_offset is None:
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
-                return flashinfer.top_k_ragged_transform(
+                result = flashinfer.top_k_ragged_transform(
                     logits.contiguous(),
                     topk_indices_offset.contiguous(),
                     lengths.contiguous(),
@@ -267,6 +344,7 @@ class DSATopKBackend(Enum):
                     dsa_graph_safe=True,
                     row_starts=row_starts,
                 )
+                return _ragged_output(result, topk_indices_offset, want_positions)
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
@@ -317,12 +395,15 @@ def _topk_transform_v2_paged(
     lengths: torch.Tensor,
     topk: int,
     attn_metadata,
-) -> torch.Tensor:
+    want_positions: bool = False,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
 
     Returns the transformed page indices ``(num_rows, topk)`` int32 (physical
     page_size=1 KV slots, ``-1`` padded) -- identical in meaning to
-    ``fast_topk_transform_fused`` / ``flashinfer.top_k_page_table_transform``.
+    ``fast_topk_transform_fused`` / ``flashinfer.top_k_page_table_transform`` --
+    and, with ``want_positions``, the selected positions the kernel wrote
+    alongside them.
     The kernel selects, per row, the top-k of ``logits[row, :lengths[row]]`` and
     maps each selected position ``p`` through the page table as
     ``real_page_table[row, p // page_size] * page_size + (p % page_size)``. Feeding
@@ -379,8 +460,11 @@ def _topk_transform_v2_paged(
 
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
-    topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
-    return out
+    positions = torch.empty_like(out) if want_positions else None
+    topk_transform_paged_v2(
+        logits, lengths, page_table, out, page_size, plan, out_raw_indices=positions
+    )
+    return out, positions
 
 
 def _topk_transform_v2_packed(
@@ -431,6 +515,47 @@ def _topk_transform_v2_packed(
     return out
 
 
+def _ragged_output(
+    result: torch.Tensor, offsets: torch.Tensor, want_positions: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    return result, ragged_topk_positions(result, offsets) if want_positions else None
+
+
+def ragged_topk_positions(
+    indices: torch.Tensor, offsets: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Undo the per-row KV offset without shifting the -1 padding sentinel."""
+    positions = torch.sub(indices, offsets[:, None], out=out)
+    # Offsets are nonnegative, so padding becomes <= -1 and valid positions >= 0.
+    return positions.clamp_min_(-1)
+
+
+def _positions_to_page_indices(
+    positions: torch.Tensor,
+    page_table: torch.Tensor,
+    page_size: int,
+    row_to_batch: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """The page-table transform of the v2 paged and packed kernels: position p of
+    row i maps to page_table[row_to_batch[i], p // page_size] * page_size +
+    p % page_size, and -1 stays -1."""
+    if positions.is_cuda:
+        from sglang.kernels.ops.attention.dsa.transform_index import (
+            transform_index_page_table_decode,
+        )
+
+        return transform_index_page_table_decode(
+            page_table, positions, page_size=page_size, row_to_batch=row_to_batch
+        )
+    p = positions.clamp(min=0)
+    if row_to_batch is None:
+        pages = page_table.gather(1, (p // page_size).long())
+    else:
+        pages = page_table[row_to_batch[:, None], (p // page_size).long()]
+    slots = pages * page_size + p % page_size
+    return slots.masked_fill_(positions < 0, -1)
+
+
 def _topk_transform_v2_ragged(
     logits: torch.Tensor,
     lengths: torch.Tensor,
@@ -462,14 +587,13 @@ def _topk_transform_v2_ragged(
     return out
 
 
-def _build_flashinfer_paged_args(
-    attn_metadata,
+def _paged_batch_indices(
     row_starts: Optional[torch.Tensor],
     cu_seqlens_q_topk: Optional[torch.Tensor],
     batch_idx_list: Optional[List[int]],
     device: torch.device,
     num_rows: int,
-) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+) -> Optional[torch.Tensor]:
     row_to_batch = (
         torch.as_tensor(batch_idx_list, dtype=torch.int32, device=device)
         if batch_idx_list is not None
@@ -509,6 +633,20 @@ def _build_flashinfer_paged_args(
             "PAGED topk_transform with row_starts requires cu_seqlens_q metadata."
         )
 
+    return row_to_batch
+
+
+def _build_flashinfer_paged_args(
+    attn_metadata,
+    row_starts: Optional[torch.Tensor],
+    cu_seqlens_q_topk: Optional[torch.Tensor],
+    batch_idx_list: Optional[List[int]],
+    device: torch.device,
+    num_rows: int,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    row_to_batch = _paged_batch_indices(
+        row_starts, cu_seqlens_q_topk, batch_idx_list, device, num_rows
+    )
     page_table_row_starts = row_starts
     if page_table_row_starts is not None and row_to_batch is not None:
         page_table_row_starts = (

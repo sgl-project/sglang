@@ -35,6 +35,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_gfx1250_supported,
 )
 from sglang.srt.runtime_context import get_exec
+from sglang.srt.state_capturer.indexer_topk import maybe_capture_previous_layer_topk
 from sglang.srt.utils import BumpAllocator, get_bool_env_var
 from sglang.srt.utils.aiter import (
     use_aiter,
@@ -125,6 +126,10 @@ class DeepseekMHARocmForwardMixin:
                         q_lora=q_lora,
                         positions=positions,
                         forward_batch=forward_batch,
+                    )
+                else:
+                    maybe_capture_previous_layer_topk(
+                        self.layer_id, num_rows=q.shape[0]
                     )
             elif _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
                 # MXFP4: fused RMSNorm + quant

@@ -1564,6 +1564,39 @@ class TestDSAIndexer(CustomTestCase):
                     topk,
                 )
 
+        # With a tied cutoff, only the positions used by this exact selection
+        # can reconstruct attention's slots. A second top-k can choose other keys.
+        flashinfer = DSAIndexerMetadata(
+            attn_metadata=whole.attn_metadata,
+            topk_transform_method=TopkTransformMethod.PAGED,
+            topk_backend=DSATopKBackend.FLASHINFER,
+        )
+        for metadata, use_v2 in ((whole, False), (whole, True), (flashinfer, False)):
+            with (
+                self.subTest(backend=metadata.topk_backend, capture_v2=use_v2),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+                envs.SGLANG_OPT_USE_TOPK_V2.override(use_v2),
+            ):
+                tied = torch.zeros_like(scores)[:, :num_cols]
+                slots, positions = metadata.topk_transform_with_positions(
+                    tied, topk, ks=row_starts
+                )
+                self._assert_paged_topk_exact(
+                    slots,
+                    tied,
+                    row_starts,
+                    lengths,
+                    token_to_batch_idx,
+                    page_table_1,
+                    topk,
+                )
+                mapped = page_table_1[
+                    token_to_batch_idx[:, None], positions.clamp_min(0)
+                ]
+                self.assertTrue(
+                    torch.equal(slots, mapped.masked_fill_(positions == -1, -1))
+                )
+
     def test_topk_v2_respects_topk_backend(self):
         seq_lens = torch.tensor([2048, 4096], dtype=torch.int32, device=self.device)
         expected_plan = torch.empty(3, dtype=torch.int32, device=self.device)

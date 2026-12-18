@@ -33,6 +33,10 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_npu,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
+from sglang.srt.state_capturer.indexer_topk import (
+    get_global_indexer_capturer,
+    maybe_capture_previous_layer_topk,
+)
 from sglang.srt.utils import BumpAllocator, next_power_of_2
 from sglang.srt.utils.aiter import use_aiter_gfx95
 
@@ -88,7 +92,10 @@ def forward_dsa_indexer_for_mha(
         q_lora=q_lora,
         positions=positions,
         forward_batch=forward_batch,
-        return_indices=seed_buf is not None,
+        # The top-k capturer records every forward's rows; without indices these
+        # tokens would keep whatever an earlier batch left in its buffer.
+        return_indices=seed_buf is not None
+        or get_global_indexer_capturer() is not None,
     )
     if seed_buf is None:
         return
@@ -226,6 +233,10 @@ class DeepseekMHAForwardMixin:
                         q_lora=q_lora,
                         positions=positions,
                         forward_batch=forward_batch,
+                    )
+                else:
+                    maybe_capture_previous_layer_topk(
+                        self.layer_id, num_rows=q.shape[0]
                     )
             else:
                 q = self.q_a_layernorm(q)

@@ -37,7 +37,9 @@ from sglang.srt.models.deepseek_v2 import (
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
-from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.state_capturer.indexer_topk import (
+    maybe_capture_shared_indexer_topk,
+)
 from sglang.srt.utils import is_hip
 
 _LEROPE_ALPHA = "model.lerope_alpha"
@@ -351,7 +353,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         if not self.use_dsa:
             return None
         if not self.should_run_indexer(prev_topk_indices):
-            return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
+            return maybe_capture_shared_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
             self.indexer.q_input_norm(hidden_states),
