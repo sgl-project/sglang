@@ -1249,6 +1249,51 @@ def test_the_mark_is_set_before_the_frames_are_cleared(monkeypatch):
     )
 
 
+def test_the_mark_is_kept_through_the_final_placement_scan(monkeypatch):
+    """When a failed shared-pool move leaves tensors on the device, the conservative
+    mark must stay in place while the tail scans placement. Popping it before checking
+    would expose an unmarked split module if that scan is interrupted, letting the next
+    use take the one-tensor fast path and leave the rest on the host."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    real_same_device = residency_strategies._same_device
+
+    def interrupted_same_device(_device, _other):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(residency_strategies, "_same_device", interrupted_same_device)
+    module = _partially_movable_module()
+    module[2].register_buffer("tail_scale", torch.ones(4))
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+    strategy = ComponentOffloadStrategy()
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert isinstance(raised.value.__context__, torch.OutOfMemoryError)
+    monkeypatch.setattr(residency_strategies, "_same_device", real_same_device)
+    assert module[0].weight.device == device
+    assert module[1].weight.device.type == "cpu"
+    assert module[2].tail_scale.device.type == "cpu"
+    assert module.__dict__[residency_strategies._PARTIAL_MOVE_ATTR] is torch.bfloat16
+    assert not residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+
+    moves = _record_moves_to(monkeypatch, module, device)
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+    assert residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+
+
 def test_a_buffer_left_on_the_device_keeps_the_mark(monkeypatch):
     """A buffer that was already on the device is not recorded and not pointed back, so
     a module whose parameters all went back still has state there and stays marked."""
