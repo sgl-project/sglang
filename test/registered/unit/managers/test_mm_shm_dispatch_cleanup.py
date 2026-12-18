@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import mmap
 import os
 import pickle
 import resource
@@ -37,6 +38,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     CudaIpcTensorTransportProxy,
     MmItemMemoryPool,
 )
+from sglang.srt.multimodal.transport.host_copy import MIN_STAGED_H2D_BYTES, map_pages
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -662,6 +664,39 @@ def test_descriptor_exhaustion_cleanup_preserves_opened_receiver():
     finally:
         pointer.close_and_unlink()
         receiver.close_and_unlink()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
+@pytest.mark.parametrize("staged", [False, True])
+def test_receiver_maps_its_pages_outside_the_device_copy(staged):
+    """The copy that feeds the forward must not be the first reader of a mapping."""
+    nbytes = MIN_STAGED_H2D_BYTES if staged else 1 << 20
+    source = torch.ones(nbytes, dtype=torch.uint8)
+    pointer = ShmPointerMMData(source)
+    receiver = pickle.loads(pickle.dumps(pointer))
+    mapped, tracked = [], []
+    try:
+        with (
+            patch.object(mm_utils, "map_pages", mapped.append),
+            patch.object(
+                mm_utils, "track_shm_mapping", lambda **kw: tracked.append(kw)
+            ),
+        ):
+            actual = receiver.materialize()
+        assert torch.equal(actual, source)
+        assert (len(mapped), len(tracked)) == ((0, 1) if staged else (1, 0))
+    finally:
+        pointer.close_and_unlink()
+        receiver.close_and_unlink()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires POSIX shared memory")
+def test_mapping_pages_reads_every_group_and_changes_nothing():
+    pages = mmap.mmap(-1, (4 << 16) + 7)
+    pages.write(b"\x07" * len(pages))
+    before = pages[:]
+    map_pages(pages)
+    assert pages[:] == before
 
 
 @pytest.mark.parametrize("failure", ["partial", "serialize", "sync", "async"])

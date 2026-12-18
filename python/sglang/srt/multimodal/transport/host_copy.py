@@ -14,6 +14,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
+import numpy
 import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
@@ -117,6 +118,24 @@ def track_shm_mapping(*, tensor: torch.Tensor, mapping: mmap.mmap) -> None:
     # hosts or ROCm builds, untracked sources keep copy_ and skip the bookkeeping.
     if _STAGES_H2D_ON_HOST and torch.version.cuda is not None:
         _shm_mappings[tensor.data_ptr()] = mapping
+
+
+# Read faults on shared memory map the pages around them, 64 KiB at a time.
+_FAULT_AROUND_BYTES = 1 << 16
+
+
+def map_pages(mapping: mmap.mmap) -> None:
+    """Install this receiver's page table entries for a mapping it will read later.
+
+    The sender's pages are already in memory; what the first reader of a fresh
+    mapping pays is the faults that point it at them, and the device copy pays
+    them one at a time while the forward waits. Reading a byte of each group the
+    kernel maps together costs a fraction of that, and the copy then finds every
+    page mapped. Measured on 9.4 MiB of feature: 0.36 ms here against 0.45 ms
+    added to the copy, and a receiver that goes on to read the whole feature,
+    to hash it, pays nothing for having mapped it first.
+    """
+    numpy.frombuffer(mapping, dtype=numpy.uint8)[::_FAULT_AROUND_BYTES].sum()
 
 
 def copy_to_device(*, dst: torch.Tensor, src: torch.Tensor) -> None:

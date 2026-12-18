@@ -45,6 +45,7 @@ from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.host_copy import (
     MIN_STAGED_H2D_BYTES,
+    map_pages,
     track_shm_mapping,
 )
 from sglang.srt.runtime_context import (
@@ -1500,6 +1501,8 @@ class ShmPointerMMData:
                     raise
                 if nbytes >= MIN_STAGED_H2D_BYTES:
                     track_shm_mapping(tensor=tensor, mapping=owned)
+                else:
+                    map_pages(owned)
                 return tensor
             return self.tensor.clone()
         finally:
