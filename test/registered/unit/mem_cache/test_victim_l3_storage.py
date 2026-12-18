@@ -146,7 +146,7 @@ class _HostPool:
         return idx, data
 
 
-def _make_backend(n_blocks=8, hybrid=True, **conf):
+def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, **conf):
     transport = LocalTransport()
     lender, lend = make_lender(n_blocks, transport)
     section = {
@@ -173,6 +173,8 @@ def _make_backend(n_blocks=8, hybrid=True, **conf):
         logical_page_size=PAGE,
     )
     backend = VictimL3Storage(cfg, transport=transport, lenders=[lender], slot=0)
+    if not expect_enabled:
+        return backend
     assert backend.enabled, backend._disabled_reason
     kv = _HostPool(64, PAGE, PAGE_BYTES, n_comps=2)
     backend.register_mem_pool_host(kv)
@@ -388,6 +390,23 @@ class TestVictimL3Storage(unittest.TestCase):
         everything = arena.alloc(32, seg_ok)
         self.assertIsNotNone(everything)
         self.assertEqual(sorted(everything.tolist()), list(range(32)))
+
+    def test_path_check_applies_only_to_named_pd_devices(self):
+        # No P->D devices named (a server without PD disaggregation): the tier is on.
+        backend, *_ = _make_backend(pd_devices=[])
+        self.assertTrue(backend.enabled, backend._disabled_reason)
+        self.assertTrue(backend.path_split.startswith("pd=unnamed"), backend.path_split)
+        # The L3 device is one of the named P->D devices: the tier stays off ...
+        backend = _make_backend(
+            pd_devices=[LocalTransport.device], expect_enabled=False
+        )
+        self.assertFalse(backend.enabled)
+        self.assertIn("SHARED", backend._disabled_reason)
+        # ... unless sharing is allowed.
+        backend, *_ = _make_backend(
+            pd_devices=[LocalTransport.device], allow_shared_path=True
+        )
+        self.assertIn("shared, allowed", backend.path_split)
 
     def test_config_rejects_unknown_fields(self):
         """A misspelled setting must fail loudly, not fall back to a default."""

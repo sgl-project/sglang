@@ -239,14 +239,19 @@ class VictimL3Storage(HiCacheStorage):
             self._disabled_reason = f"staging registration failed: {e!r}"
 
     def _check_path_split(self) -> str:
-        """Describe the P->D and L3 paths; "SHARED ..." when they would share
-        an RDMA device (the tier then stays off unless allowed)."""
+        """Describe the P->D and L3 paths; "SHARED ..." when the L3 device is
+        one of the named P->D devices (the tier then stays off unless allowed).
+        With no P->D devices named there is nothing to compare: a server
+        without PD disaggregation has no P->D transfer, and a prefill server
+        that wants the check names its devices in pd_devices."""
         dev = self.transport.device
         if os.environ.get("MC_FORCE_MNNVL", "0") == "1":
             return f"pd=mnnvl l3=rdma:{dev}"
         pd = list(self.conf.pd_devices)
-        why = f"pd=rdma:{','.join(pd) or 'unnamed'} l3=rdma:{dev}"
-        if pd and dev not in pd:
+        if not pd:
+            return f"pd=unnamed l3=rdma:{dev}"
+        why = f"pd=rdma:{','.join(pd)} l3=rdma:{dev}"
+        if dev not in pd:
             return why
         if self.conf.allow_shared_path:
             return f"{why} (shared, allowed)"

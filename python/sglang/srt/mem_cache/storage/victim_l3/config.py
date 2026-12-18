@@ -30,8 +30,9 @@ class VictimL3Config(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     # Address this rank's transfer engine binds; empty: the route to the first
     # lender.
     local_ip: str = ""
-    # RDMA devices the P->D KV transfer uses. The tier stays off when it would
-    # share one of them, unless allow_shared_path is set.
+    # RDMA devices the P->D KV transfer uses. When named, the tier stays off if
+    # its own device is one of them, unless allow_shared_path is set. Empty: no
+    # check (a server without PD disaggregation has no P->D transfer).
     pd_devices: tuple[str, ...] = ()
     allow_shared_path: bool = False
 
