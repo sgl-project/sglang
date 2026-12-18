@@ -69,6 +69,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
 )
+from sglang.srt.model_executor.runner_utils.pool import (
+    sync_graph_pool_reader_events,
+)
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -605,6 +608,7 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            sync_graph_pool_reader_events()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 

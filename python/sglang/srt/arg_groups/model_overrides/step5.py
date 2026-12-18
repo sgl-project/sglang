@@ -8,8 +8,18 @@ from sglang.srt.runtime_context import get_platform
 
 
 def _validate_features(cfg: Any, *, page_size: int) -> None:
-    if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
-        raise ValueError("Step5 supports --kv-cache-dtype auto or bfloat16")
+    if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16", "fp8_e4m3"):
+        raise ValueError("Step5 supports --kv-cache-dtype auto, bfloat16, or fp8_e4m3")
+    if cfg.kv_cache_dtype == "fp8_e4m3":
+        if getattr(cfg, "quantization_param_path", None) is not None:
+            raise ValueError(
+                "Step5 FP8 KV cache does not support --quantization-param-path yet"
+            )
+        draft_kv = getattr(cfg, "speculative_draft_kv_cache_dtype", None)
+        if draft_kv not in (None, "fp8_e4m3"):
+            raise ValueError(
+                "Step5 FP8 KV cache requires matching --speculative-draft-kv-cache-dtype"
+            )
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() not in ("EAGLE", "NEXTN"):
         raise ValueError("Step5 supports only EAGLE (MTP) speculative decoding")
@@ -58,11 +68,6 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
 
     cfg = resolving_view(server_args)
     _validate_features(cfg, page_size=STEP5_PAGE_SIZE)
-    if (
-        "Step5ForConditionalGeneration" in hf_config.architectures
-        and not cfg.language_model_only
-    ):
-        raise ValueError("Step5 serves text only for now; pass --language-model-only")
     overrides = {
         "attention_backend": "triton",
         "page_size": STEP5_PAGE_SIZE,

@@ -192,6 +192,16 @@ async fn engine_error_is_rewrapped() {
 
 #[tokio::test]
 async fn router_side_rejections_are_structured() {
+    use base64::Engine;
+    use std::io::Write;
+
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    z.write_all(&vec![b'a'; 8 * 1024 * 1024]).unwrap();
+    let bomb = format!(
+        "sglang-reasoning-v1.{}",
+        base64::engine::general_purpose::URL_SAFE.encode(z.finish().unwrap())
+    );
+
     let mock = MockWorker::start(vec![]).await;
     for (req, want) in [
         (
@@ -204,6 +214,16 @@ async fn router_side_rejections_are_structured() {
         ),
         (
             json!({"model": MODEL, "input": "x", "include": ["message.output_text.logprobs"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({
+                "model": MODEL,
+                "input": [
+                    {"role": "user", "content": "q"},
+                    {"type": "reasoning", "summary": [], "content": [], "encrypted_content": bomb},
+                ]
+            }),
             StatusCode::BAD_REQUEST,
         ),
     ] {
