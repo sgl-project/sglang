@@ -26,13 +26,45 @@ KERNELS = {
 # (N, K) -> ((max M, tiles per workgroup), ...); bit-identical and faster on MI300X
 SHAPES = {
     (4096, 4096): ((16, 1), (32, 2), (64, 4)),
-    (2048, 4096): ((32, 1), (64, 2)),
-    (4096, 1536): ((16, 1), (32, 2), (64, 4)),
+    (2048, 4096): ((32, 1), (64, 2), (144, 4)),
+    (4096, 1536): ((16, 1), (32, 2), (69, 4)),
     (4096, 3072): ((16, 1), (32, 2), (64, 4)),
     (6144, 4096): ((16, 2), (48, 4)),
 }
+SHAPES_TWO_STEP = {
+    (4096, 4096): ((65, 128, "l3"),),
+    (2048, 4096): ((145, 256, "l3"),),
+    (4096, 1536): ((70, 89, "g5"), (90, 128, "l3"), (129, 144, "g5")),
+    (4096, 3072): ((65, 128, "l3"),),
+    (6144, 4096): ((49, 96, "l3"),),
+}
+_TWO_STEP_CO = "smallm_fp8_bs_gfx942_two_step.co"
+_TWO_STEP_GEMM = {"l3": (32, 64, 256), "g5": (16, 64, 256)}
 _fns = {}
 logger = logging.getLogger(__name__)
+
+
+class QuantArgs(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("q", ctypes.c_void_p),
+        ("xs", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
+    ]
+
+
+class GemmArgs(ctypes.Structure):
+    _fields_ = [
+        ("q", ctypes.c_void_p),
+        ("xs", ctypes.c_void_p),
+        ("xs_row", ctypes.c_int64),
+        ("xs_col", ctypes.c_int64),
+        ("w", ctypes.c_void_p),
+        ("ws", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
+        ("N", ctypes.c_int32),
+    ]
 
 
 class Args(ctypes.Structure):
@@ -53,10 +85,12 @@ class Args(ctypes.Structure):
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     """Run the fused kernel on a preshuffled weight, or return None for fallback."""
     (M, K), N = x.shape, WQ.shape[0]
-    t = next((t for max_m, t in SHAPES.get((N, K), ()) if 0 < M <= max_m), 0)
+    gemm = next((g for lo, hi, g in SHAPES_TWO_STEP.get((N, K), ()) if lo <= M <= hi), None)
+    t = 0 if gemm else next((t for max_m, t in SHAPES.get((N, K), ()) if 0 < M <= max_m), 0)
+    key = (K, gemm) if gemm else (K, t)
     if not (
-        t
-        and _fns.get((K, t)) is not False
+        (t or gemm)
+        and _fns.get(key) is not False
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
@@ -70,23 +104,47 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         and not torch.compiler.is_compiling()
     ):
         return None
-    fn = _fns.get((K, t))
+    fn = _fns.get(key)
     if fn is None:
-        co, name, _ = KERNELS[K, t]
+        if gemm:
+            co, names = _TWO_STEP_CO, (f"m3l_tk_qk_k{K}", f"m3l_tk_{gemm}_k{K}")
+        else:
+            co, names = KERNELS[K, t][0], (KERNELS[K, t][1],)
         try:
             arch = torch.cuda.get_device_properties(x.device).gcnArchName
             if arch.split(":")[0] != "gfx942":
-                _fns[K, t] = False
+                _fns[key] = False
                 return None
             mod = ctypes.c_void_p()
             path = os.path.join(_DIR, co).encode()
             check_hip(hip_lib().hipModuleLoad(ctypes.byref(mod), path), "hipModuleLoad")
-            fn = _fns[K, t] = HipKernel(mod, name)
+            fn = _fns[key] = [HipKernel(mod, n) for n in names]
         except (OSError, RuntimeError) as e:
-            _fns[K, t] = False
-            logger.warning("smallm_fp8_bs_gfx942 K=%d tiles=%d disabled: %s", K, t, e)
+            _fns[key] = False
+            logger.warning("smallm_fp8_bs_gfx942 %s disabled: %s", key, e)
             return None
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
+    stream = torch.cuda.current_stream().cuda_stream
+    if gemm:
+        q = torch.empty(M, K, dtype=torch.float8_e4m3fnuz, device=x.device)
+        xs = torch.empty(M, K // 128, dtype=torch.float32, device=x.device)
+        qargs = QuantArgs(x.data_ptr(), q.data_ptr(), xs.data_ptr(), M)
+        fn[0].launch((K // 128, (M + 15) // 16), qargs, stream, block=64)
+        rows, cols, threads = _TWO_STEP_GEMM[gemm]
+        gargs = GemmArgs(
+            q.data_ptr(),
+            xs.data_ptr(),
+            K // 128,
+            1,
+            WQ.data_ptr(),
+            w_scale.data_ptr(),
+            out.data_ptr(),
+            M,
+            N,
+        )
+        grid = (N // cols, (M + rows - 1) // rows)
+        fn[1].launch(grid, gargs, stream, block=threads)
+        return out
     args = Args(
         x.data_ptr(),
         None,
@@ -99,7 +157,6 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         N,
         None,
     )
-    stream = torch.cuda.current_stream().cuda_stream
     grid = (N // (16 * t), (M + 15) // 16)
-    fn.launch(grid, args, stream, block=KERNELS[K, t][2])
+    fn[0].launch(grid, args, stream, block=KERNELS[K, t][2])
     return out
