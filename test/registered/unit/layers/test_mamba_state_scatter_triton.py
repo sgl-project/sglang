@@ -9,7 +9,7 @@ register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 # The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import unittest
 
@@ -18,7 +18,7 @@ import torch
 try:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
-        _require_entry_contiguous_dst,
+        _require_entry_contiguous,
         fused_conv_window_scatter_multi,
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
@@ -27,7 +27,7 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
-    _require_entry_contiguous_dst = None
+    _require_entry_contiguous = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
@@ -254,6 +254,39 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_conv_window_scatter_raw_indices_match_cast_path(self):
+        """int64 and int32 indices read uncast, scratch rows implicit or given, land
+        the rows the cast path lands."""
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            fused_conv_window_scatter_with_mask,
+        )
+
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
+        shared = torch.randn((layers, B, dim, D + km1 - 1), device=device)
+        src = shared.as_strided(
+            (layers, B, D, dim, km1),
+            (shared.stride(0), shared.stride(1), 1, shared.stride(2), 1),
+        )
+        before = torch.randn((layers, slots, dim, km1), device=device)
+        step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
+        step[1] = -1
+        dst_idx = torch.randperm(slots, device=device)[:B]
+        rows = torch.randperm(B, device=device)
+        for dst_dtype in (torch.int64, torch.int32):
+            for src_rows in (None, rows, rows.to(torch.int32)):
+                results = []
+                for raw in (False, True):
+                    dst = before.clone()
+                    fused_conv_window_scatter_with_mask(
+                        dst, src, dst_idx.to(dst_dtype), step, src_rows, raw_indices=raw
+                    )
+                    results.append(dst)
+                self.assertFalse(torch.equal(results[0], before))
+                self.assertTrue(torch.equal(results[0], results[1]))
+
 
 def _make_envelope_views(device="cpu"):
     """Envelope-strided conv/temporal views, exactly as the unified state view /
@@ -354,6 +387,78 @@ class TestMambaStateScatterEnvelopeDst(unittest.TestCase):
 
         torch.testing.assert_close(temporal, expect_temporal)
         torch.testing.assert_close(conv_views[0], expect_conv)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_scatter_from_request_entry_scratch(self):
+        """A verify scratch that is one part of a multi-part, multi-layer request
+        entry (rows strided by the entry, layers by the part) scatters through
+        its strides; a negative source row is skipped by both scatters."""
+        from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+        from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        conv_views, temporal = _make_envelope_views(device=device)
+        layers, slots = temporal.shape[0], temporal.shape[1]
+        state_shape = tuple(temporal.shape[2:])
+        conv_shape = tuple(conv_views[0].shape[2:])
+        D, units, B = 3, 9, 5
+        layout = TensorEntryLayout(
+            (
+                TensorPartDecl(
+                    name="ssm",
+                    shape=(D, *state_shape),
+                    dtype=temporal.dtype,
+                    layer_ids=tuple(range(layers)),
+                ),
+                TensorPartDecl(
+                    name="conv",
+                    shape=(D, *conv_shape),
+                    dtype=conv_views[0].dtype,
+                    layer_ids=tuple(range(layers)),
+                ),
+                TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
+            )
+        )
+        raw = torch.empty(units * layout.entry_bytes, dtype=torch.uint8, device=device)
+        parts = layout.views(raw, units)
+        src_ssm, src_conv = parts["ssm"], parts["conv"]
+        src_ssm.copy_(torch.randn_like(src_ssm))
+        src_conv.copy_(torch.randn_like(src_conv))
+        self.assertFalse(src_ssm.is_contiguous())
+
+        dst_indices = torch.randperm(slots, device=device)[:B].to(torch.int32)
+        step_indices = torch.tensor([2, 0, -1, 1, 2], device=device)
+        src_rows = torch.tensor([7, 2, 4, -1, 5], device=device, dtype=torch.int32)
+        temporal_before = temporal.clone()
+        conv_before = conv_views[0].clone()
+
+        fused_mamba_state_scatter_with_mask(
+            temporal, src_ssm, dst_indices, step_indices, src_rows
+        )
+        fused_conv_window_scatter_with_mask(
+            conv_views[0], src_conv, dst_indices, step_indices, src_rows
+        )
+
+        valid = (step_indices >= 0) & (src_rows >= 0)
+        d = dst_indices[valid].long()
+        s = src_rows[valid].long()
+        t = step_indices[valid]
+        expect_temporal = temporal_before.clone()
+        expect_temporal[:, d] = src_ssm[:, s, t]
+        expect_conv = conv_before.clone()
+        expect_conv[:, d] = src_conv[:, s, t]
+        self.assertTrue(torch.equal(temporal, expect_temporal))
+        self.assertTrue(torch.equal(conv_views[0], expect_conv))
+
+        with self.assertRaisesRegex(ValueError, "src entry dims"):
+            fused_mamba_state_scatter_with_mask(
+                temporal,
+                src_ssm.transpose(-1, -2),
+                dst_indices,
+                step_indices,
+                src_rows,
+            )
 
 
 @unittest.skipUnless(

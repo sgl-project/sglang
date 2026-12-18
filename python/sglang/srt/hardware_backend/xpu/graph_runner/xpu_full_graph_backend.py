@@ -17,6 +17,9 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 import torch
 from torch.profiler import ProfilerActivity, profile
 
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    arc_allreduce_graph_capture,
+)
 from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
     patch_sgl_kernel_scratchpad_buffers,
     register_graph_scratchpad_owner,
@@ -212,6 +215,7 @@ class FullXPUGraphBackend(BaseGraphBackend):
             self._device_module.graph(
                 xpu_graph=graph, pool=self._pool, stream=self._capture_stream
             ),
+            arc_allreduce_graph_capture(),
         ):
             out = forward_fn()
             if self._reuse_output_buffer:

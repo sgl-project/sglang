@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.flashattention_backend import (  # noqa: E402
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 def _backend():
