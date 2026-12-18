@@ -637,6 +637,55 @@ class TestPLAKDADispatch(CustomTestCase):
                     self.assertIsNone(launch.decode_backend)
                     self.assertEqual(launch.prefill_backend, explicit)
 
+    def test_unbounded_kda_gate_keeps_triton_unless_explicitly_selected(self):
+        from sglang.srt.layers.attention.linear.selection import (
+            LinearAttnFamily,
+            LinearAttnLaunch,
+            LinearAttnModelFacts,
+            LinearAttnPlatformFacts,
+            select_linear_attn_backends,
+        )
+
+        for is_cuda in (False, True):
+            platform = LinearAttnPlatformFacts(
+                is_cuda=is_cuda,
+                is_npu=False,
+                device_capability=(10, 0),
+                cuda_version="13.0",
+                flashinfer_gdn_prefill_available=lambda: True,
+                kda_prefill_backend=None if is_cuda else "flashkda",
+            )
+            for bound in (None, -5.0):
+                for explicit in (None, "triton", "flashkda"):
+                    with self.subTest(cuda=is_cuda, bound=bound, explicit=explicit):
+                        launch = LinearAttnLaunch(
+                            backend="triton",
+                            decode_backend=None,
+                            prefill_backend=explicit,
+                            verify_backend=None,
+                            deterministic_inference=False,
+                            chunked_prefill_size=8192,
+                            dynamic_chunking=False,
+                            two_batch_overlap=False,
+                            full_prefill_cuda_graph=False,
+                        )
+                        chosen = select_linear_attn_backends(
+                            launch=launch,
+                            model=LinearAttnModelFacts(
+                                family=LinearAttnFamily.KDA,
+                                kda_gate_lower_bound=bound,
+                            ),
+                            platform=platform,
+                        )
+                        default = (
+                            "triton"
+                            if bound is None
+                            else "flashinfer"
+                            if is_cuda
+                            else "flashkda"
+                        )
+                        self.assertEqual(chosen.prefill.value, explicit or default)
+
     def test_sail_platform_probe_does_not_advertise_nvidia_kernels(self):
         from sglang.srt.layers.attention.linear.selection import LinearAttnPlatformFacts
         from sglang.srt.platforms.sail import SailSRTPlatform

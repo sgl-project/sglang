@@ -2268,7 +2268,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and not is_in_breakable_cuda_graph()
             and hidden_states.shape[0] < _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD
         )
-        attention_kwargs = {}
+        attention_kwargs = {"qsa_is_idle": not run_qsa_indexer} if self.is_qsa else {}
         if overlap_indexer:
             # Safe to overlap: the indexer reads only hidden_states/positions,
             # and writes QSA-private pool buffers.

@@ -1783,13 +1783,38 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         save_kv_cache: bool = True,
+        *,
+        topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        qsa_is_idle: Optional[bool] = None,
         **kwargs,
     ) -> torch.Tensor:
-        # Hybrid targets handle IDLE before calling the mode-specific methods.
-        # Standalone MTP drafts enter here with DP-padded EXTEND/DECODE rows.
-        if getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE:
+        # Reuse the model's logical-mode decision; direct callers retain the guard.
+        if qsa_is_idle is None:
+            qsa_is_idle = (
+                getattr(forward_batch, "_original_forward_mode", None)
+                == ForwardMode.IDLE
+            )
+        mode = forward_batch.forward_mode
+        if qsa_is_idle or mode.is_idle():
             return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
-        return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+        if mode.is_decode():
+            forward = self.forward_decode
+        elif mode.is_mixed() and _is_npu:
+            forward = self.forward_mixed
+        else:
+            forward = self.forward_extend
+        return forward(
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            save_kv_cache=save_kv_cache,
+            topk_indices=topk_indices,
+            output_gate=output_gate,
+            **kwargs,
+        )
 
     @staticmethod
     def _finish_output(output, dtype, output_gate):

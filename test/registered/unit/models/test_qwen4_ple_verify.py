@@ -58,6 +58,7 @@ class TestQwen4QSAIdle(CustomTestCase):
                 forward(layer, torch.arange(8), torch.zeros(8, 4), prefill), live_output
             )
             self.assertIs(layer.attn.call_args.kwargs["topk_indices"], live_output)
+            self.assertFalse(layer.attn.call_args.kwargs["qsa_is_idle"])
             read.assert_called_once()
             indexer.assert_called_once()
             read.reset_mock()
@@ -90,6 +91,7 @@ class TestQwen4QSAIdle(CustomTestCase):
                             forward(layer, torch.arange(rows), hidden, idle), hidden
                         )
                         self.assertNotIn("topk_indices", layer.attn.call_args.kwargs)
+                        self.assertTrue(layer.attn.call_args.kwargs["qsa_is_idle"])
                 compute_idle.assert_not_called()
             read.assert_not_called()
             indexer.assert_not_called()
@@ -206,6 +208,42 @@ class TestQwen4QSAIdle(CustomTestCase):
                 ),
                 output,
             )
+
+    def test_live_draft_reuses_the_models_idle_decision_and_indices(self):
+        class Batch:
+            @property
+            def _original_forward_mode(self):
+                raise AssertionError("model already checked the logical mode")
+
+        backend = object.__new__(QwenSparseAttnBackend)
+        layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)
+        q = torch.ones(3, 8)
+        indices = torch.zeros(3, 4, dtype=torch.int32)
+        output = torch.ones(3, 6)
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            batch = Batch()
+            batch.forward_mode = mode
+            entry = "forward_decode" if mode.is_decode() else "forward_extend"
+            with (
+                self.subTest(mode=mode),
+                patch.object(backend, entry, return_value=output) as dispatch,
+                patch(
+                    "sglang.srt.layers.attention.base_attn_backend.AttentionBackend.forward",
+                    side_effect=AssertionError("extra base forward call"),
+                ),
+            ):
+                actual = backend.forward(
+                    q,
+                    None,
+                    None,
+                    layer,
+                    batch,
+                    topk_indices=indices,
+                    qsa_is_idle=False,
+                )
+                self.assertIs(actual, output)
+                self.assertIs(dispatch.call_args.kwargs["topk_indices"], indices)
+                self.assertNotIn("qsa_is_idle", dispatch.call_args.kwargs)
 
     def test_live_draft_still_requires_sparse_indices(self):
         backend = object.__new__(QwenSparseAttnBackend)

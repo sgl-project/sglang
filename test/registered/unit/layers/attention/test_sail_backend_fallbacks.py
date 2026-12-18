@@ -362,6 +362,37 @@ class TestSailBackendFallbacks(CustomTestCase):
                     no_buffer.assert_called_once()
                     extra.assert_not_called()
 
+    def test_fp8_disabled_dense_never_calls_the_sail_helper(self):
+        from sglang.srt.layers.quantization import fp8_utils as fp8
+
+        for jit, dense in ((False, False), (False, True), (True, False)):
+            with (
+                self.subTest(jit=jit, dense=dense),
+                patch.object(fp8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", jit),
+                envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(dense),
+                patch.object(
+                    fp8,
+                    "_sail_channelwise_fp8_linear",
+                    side_effect=AssertionError("disabled SAIL helper"),
+                ) as helper,
+                patch.object(fp8, "gemm_nt_f8f8bf16") as gemm,
+                patch.object(
+                    fp8, "_apply_fallback_scaled_mm", return_value=sentinel.output
+                ) as fallback,
+            ):
+                actual = fp8.apply_fp8_linear(
+                    torch.ones(2, 4).to(torch.float8_e4m3fn),
+                    torch.ones(4, 8).to(torch.float8_e4m3fn),
+                    torch.ones(8, 1),
+                    torch.ones(2, 1),
+                    cutlass_fp8_supported=False,
+                    pad_output=False,
+                )
+                self.assertIs(actual, sentinel.output)
+                helper.assert_not_called()
+                gemm.assert_not_called()
+                fallback.assert_called_once()
+
     def test_fp8_channelwise_dense_requires_unpadded_row_scales(self):
         from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
         from sglang.srt.layers.quantization import fp8_utils as fp8
@@ -375,7 +406,11 @@ class TestSailBackendFallbacks(CustomTestCase):
         ):
             with (
                 self.subTest(shape=shape, scale_shape=scale.shape),
-                patch.object(fp8, "_is_sail", True),
+                patch.object(
+                    fp8,
+                    "_sail_channelwise_fp8_linear",
+                    sail_fp8.try_channelwise_fp8_linear,
+                ),
                 patch.object(fp8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
                 envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
                 patch.object(sail_fp8, "get_device_sm", return_value=90),
@@ -405,7 +440,9 @@ class TestSailBackendFallbacks(CustomTestCase):
                     gemm.assert_not_called()
                     fallback.assert_called_once()
         with (
-            patch.object(fp8, "_is_sail", True),
+            patch.object(
+                fp8, "_sail_channelwise_fp8_linear", sail_fp8.try_channelwise_fp8_linear
+            ),
             patch.object(fp8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
             envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
             patch.object(sail_fp8, "get_device_sm", return_value=90),

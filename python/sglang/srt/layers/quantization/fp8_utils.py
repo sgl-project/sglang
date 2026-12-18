@@ -85,6 +85,11 @@ _is_gfx1250_supported = is_gfx1250_supported()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_sail = is_sail()
+_sail_channelwise_fp8_linear = None
+if _is_sail:
+    from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+        try_channelwise_fp8_linear as _sail_channelwise_fp8_linear,
+    )
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
@@ -3531,12 +3536,12 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
-    if _is_sail:
-        from sglang.srt.hardware_backend.sail.quantization.fp8 import (
-            try_channelwise_fp8_linear,
-        )
-
-        out = try_channelwise_fp8_linear(
+    if (
+        _sail_channelwise_fp8_linear is not None
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
+    ):
+        out = _sail_channelwise_fp8_linear(
             qinput,
             x_scale,
             weight,
@@ -3545,6 +3550,7 @@ def apply_fp8_linear(
             input_2d.shape[0],
             output_shape,
             output_dtype,
+            gemm=gemm_nt_f8f8bf16,
         )
         if out is not None:
             return out

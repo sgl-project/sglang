@@ -156,8 +156,8 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         indices = torch.zeros(3, 8, dtype=torch.int32)
         expected = torch.ones_like(q)
         with patch.object(
-            qsa_backend_module.AttentionBackend,
-            "forward",
+            QwenSparseAttnBackend,
+            "forward_extend",
             autospec=True,
             return_value=expected,
         ) as dispatch:
@@ -173,7 +173,15 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
             )
         self.assertIs(out, expected)
         dispatch.assert_called_once_with(
-            backend, q, q, q, layer, batch, False, topk_indices=indices, output_gate=q
+            backend,
+            q,
+            q,
+            q,
+            layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=indices,
+            output_gate=q,
         )
 
     def test_output_gate_finishing_preserves_upstream_contract(self):
