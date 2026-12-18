@@ -130,8 +130,12 @@ class LoRAManager:
         self._experts_shared_outer_override: Optional[bool] = (
             get_lora().experts_shared_outer_loras
         )
-        from sglang.srt.layers.moe.utils import get_moe_runner_backend
+        from sglang.srt.layers.moe.utils import (
+            current_shared_experts,
+            get_moe_runner_backend,
+        )
 
+        self.shared_experts = current_shared_experts()
         self.moe_lora_runner_backend = get_moe_runner_backend()
         self.lora_use_virtual_experts: bool = get_lora().lora_use_virtual_experts
         self.lora_strict_loading: bool = get_lora().lora_strict_loading
@@ -1076,6 +1080,15 @@ class LoRAManager:
         self._register_lora_weights(lora_ref, lora_adapter)
 
     def _register_lora_weights(self, lora_ref: LoRARef, lora_adapter: LoRAAdapter):
+        for layer_id, layer in enumerate(lora_adapter.layers):
+            if not self.shared_experts.for_layer(layer_id).num_fused_shared_experts:
+                continue
+            if any(".shared_experts." in name for name in layer.weights):
+                raise ValueError(
+                    f"LoRA adapter '{lora_ref.lora_name}' targets shared experts "
+                    f"fused with routed experts in layer {layer_id}. "
+                    "Restart with --disable-shared-experts-fusion."
+                )
         if not self.target_routed_moe and self._adapter_has_routed_moe_weights(
             lora_adapter
         ):

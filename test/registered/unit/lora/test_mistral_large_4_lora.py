@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from sglang.srt.arg_groups.lora_hook import _targets_routed_experts
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.lora.lora import LoRAAdapter
@@ -402,6 +403,48 @@ class TestMistralLarge4LoRA(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "routed MoE experts"):
                 mgr.load_lora_weights_from_tensors(ref, {})
         self.assertNotIn("dyn", mgr.configs)
+
+    def test_fused_shared_expert_rejects_adapter_before_registration(self):
+        """A wildcard can resolve on another layer while silently losing a fused layer's update."""
+        layout = SharedExpertsConfig(
+            num_fused_shared_experts=1, unfused_layers=frozenset({2})
+        )
+        with patch(
+            "sglang.srt.layers.moe.utils.current_shared_experts", return_value=layout
+        ):
+            mgr = _manager()
+        mgr.base_model = _DummyML4Model(num_layers=3)
+        mgr.base_model.language_model.model.layers[1].mlp.shared_experts = None
+        mgr.base_hf_config.num_hidden_layers = 3
+        mgr.init_lora_adapters()
+        ref = SimpleNamespace(
+            lora_id="shared", lora_path="path", lora_name="shared", pinned=False
+        )
+        config = dict(
+            peft_type="LORA",
+            r=2,
+            lora_alpha=2,
+            target_modules=r"^model\.layers\.\d+\.mlp\.[^.]+\.down_proj$",
+        )
+
+        def load(layer):
+            prefix = f"model.layers.{layer}.mlp.shared_experts.down_proj."
+            return mgr.load_lora_adapter_from_tensors(
+                ref,
+                {
+                    prefix + "lora_A.weight": torch.ones(2, 4),
+                    prefix + "lora_B.weight": torch.ones(8, 2),
+                },
+                config,
+            )
+
+        result = load(1)
+        self.assertFalse(result.success)
+        self.assertIn("--disable-shared-experts-fusion", result.error_message)
+        self.assertFalse(mgr.configs)
+        self.assertFalse(mgr.loras)
+        self.assertFalse(mgr.lora_refs)
+        self.assertTrue(load(2).success)
 
     def test_failed_adapter_initialization_drops_config_on_retry(self):
         mgr = _manager()
