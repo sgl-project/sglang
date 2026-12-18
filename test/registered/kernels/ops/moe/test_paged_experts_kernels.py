@@ -822,6 +822,21 @@ class TestPrecopyPlan(CustomTestCase):
             )
 
 
+def _hc_read(hidden, lowrank=16):
+    """A Qwen4 hyper-connection FFN read on the GPU: four streams, per-branch norm, bf16."""
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    config = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=hidden,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=lowrank,
+        hc_per_branch_norm=True,
+    )
+    read = GatedResidual(config).to(device="cuda", dtype=torch.bfloat16)
+    return read.requires_grad_(False)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "paged experts kernels need CUDA")
 class TestPrecopyInstall(CustomTestCase):
     """``precopy.install`` links each paged MoE layer to the next one whose router the plan can
@@ -831,7 +846,7 @@ class TestPrecopyInstall(CustomTestCase):
     own TopK config: the model config need not have ``num_experts_per_tok`` (HunYuan sets
     ``moe_topk``, possibly per layer) and has none here."""
 
-    def _model(self, scoring, stores=None, top_ks=None, routers=None):
+    def _model(self, scoring, stores=None, top_ks=None, routers=None, reads=()):
         from types import SimpleNamespace
 
         from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
@@ -874,7 +889,10 @@ class TestPrecopyInstall(CustomTestCase):
                 ),
                 topk=SimpleNamespace(topk_config=config),
             )
-            layers.append(SimpleNamespace(mlp=mlp))
+            layer = SimpleNamespace(mlp=mlp)
+            if i in reads:
+                layer.mlp_hyper_connection = _hc_read(64)
+            layers.append(layer)
         return SimpleNamespace(
             model=SimpleNamespace(layers=layers),
             config=SimpleNamespace(),
@@ -961,6 +979,42 @@ class TestPrecopyInstall(CustomTestCase):
             ]
             self.assertEqual(len(skipped), 0 if cls is SameCopy else 1)
 
+    def test_hyper_connection_reads_predict_the_next_layer(self):
+        """Between two layers with hyper-connection FFN reads (Qwen4) the pre-copy routes the
+        target's own read of the streams the predicting layer's read takes, for single-row
+        batches; a pair with a layer that has no such read keeps routing the MoE input, at any
+        batch size."""
+        from sglang.srt.layers.moe.paged_experts import precopy
+
+        model, methods = self._model(["softmax"] * 4, reads=(0, 1, 2))
+        reads = [l.mlp_hyper_connection for l in model.model.layers[:3]]
+        self.assertEqual(precopy.install(model), 3)
+        links = [m.device_executor.precopy_next for m in methods[:3]]
+        self.assertEqual([p.target_mix for p in links], [reads[1], reads[2], None])
+        self.assertEqual([p.max_rows for p in links], [1, 1, 0])
+        self.assertEqual([r.precopy for r in reads], [links[0], links[1], None])
+
+    def test_ab_switches(self):
+        """Forcing zero-order pre-copy routes every pair by the MoE input, with no read handing
+        over its streams; disabling pre-copy links nothing."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.moe.paged_experts import precopy
+
+        for env, linked in (
+            (envs.SGLANG_FORCE_PAGED_EXPERTS_ZERO_ORDER_PRECOPY, 3),
+            (envs.SGLANG_DISABLE_PAGED_EXPERTS_PRECOPY, 0),
+        ):
+            model, methods = self._model(["softmax"] * 4, reads=(0, 1, 2))
+            with self.subTest(env=env.name), env.override(True):
+                self.assertEqual(precopy.install(model), linked)
+                links = [m.device_executor.precopy_next for m in methods]
+                self.assertEqual(sum(p is not None for p in links), linked)
+                self.assertTrue(all(p is None or p.target_mix is None for p in links))
+                self.assertEqual(
+                    [l.mlp_hyper_connection.precopy for l in model.model.layers[:3]],
+                    [None] * 3,
+                )
+
 
 class _SlotReader:
     """Runner stand-in: each routed entry's slot content, [T, top_k, D]."""
@@ -985,9 +1039,13 @@ class TestPrecopyCaptured(CustomTestCase):
     expert, and after every step each slot holds what the maps say. The side stream spins
     between its plan and its copy, so the join is what keeps the copy ahead of the next layer."""
 
-    LAYERS, D, T, TOP_K = 3, 256, 1, 4
+    LAYERS, D, TOP_K = 3, 256, 4
 
-    def _chain(self, side_sleep, max_copies=2, margin=0.0, dtype=torch.bfloat16):
+    def _chain(
+        self, side_sleep, max_copies=2, margin=0.0, dtype=torch.bfloat16, reads=False
+    ):
+        """``reads``: each layer has a hyper-connection FFN read, linked as ``install`` links
+        two such layers."""
         from types import SimpleNamespace
 
         from sglang.srt.layers.moe.paged_experts.executor import DeviceExecutor
@@ -1014,7 +1072,10 @@ class TestPrecopyCaptured(CustomTestCase):
                 contract=_Identity(),
                 routed_scaling_factor=1.0,
             )
-            layers.append(SimpleNamespace(layer=layer, store=store, r=r, ex=ex))
+            read = _hc_read(E) if reads else None
+            layers.append(
+                SimpleNamespace(layer=layer, store=store, r=r, ex=ex, read=read)
+            )
         links = []
         for cur, nxt in zip(layers, layers[1:]):
             pre = Precopy(
@@ -1025,15 +1086,27 @@ class TestPrecopyCaptured(CustomTestCase):
                 margin,
                 max_copies,
                 32,
+                target_mix=nxt.read,
+                max_rows=1 if reads else 0,
             )
             pre.side_sleep = side_sleep
             cur.ex.precopy_next = pre
+            if reads:
+                cur.read.precopy = pre
             links.append(pre)
         return layers, links
 
     def _capture_and_run(
-        self, layers, steps=16, defer_join=False, skip_copy=False, dtype=torch.bfloat16
+        self,
+        layers,
+        steps=16,
+        defer_join=False,
+        skip_copy=False,
+        dtype=torch.bfloat16,
+        rows=1,
     ):
+        """Every row routes alike. With reads, the prediction is in each layer's four streams
+        and the MoE input is zero, from which no expert clears the plan's margin."""
         from sglang.srt.layers.moe.paged_experts import executor as executor_mod
         from sglang.srt.layers.moe.token_dispatcher.standard import (
             StandardDispatchOutput,
@@ -1042,16 +1115,19 @@ class TestPrecopyCaptured(CustomTestCase):
         from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
 
         i32 = dict(dtype=torch.int32, device="cuda")
-        ids = [torch.zeros(self.T, self.TOP_K, **i32) for _ in layers]
-        xs = [torch.zeros(self.T, E, dtype=dtype, device="cuda") for _ in layers]
-        w = torch.ones(self.T, self.TOP_K, device="cuda")
-        outs = [torch.zeros(self.T, self.TOP_K, self.D, device="cuda") for _ in layers]
+        ids = [torch.zeros(rows, self.TOP_K, **i32) for _ in layers]
+        xs = [torch.zeros(rows, E, dtype=dtype, device="cuda") for _ in layers]
+        streams = [torch.zeros(rows, 4 * E, dtype=dtype, device="cuda") for _ in layers]
+        w = torch.ones(rows, self.TOP_K, device="cuda")
+        outs = [torch.zeros(rows, self.TOP_K, self.D, device="cuda") for _ in layers]
         if skip_copy:
             for l in layers[:-1]:
                 l.ex.precopy_next.store = SimpleNamespace(gather=lambda **kw: None)
 
         def forward():
-            for l, i, x, o in zip(layers, ids, xs, outs):
+            for l, i, x, s, o in zip(layers, ids, xs, streams, outs):
+                if l.read is not None:
+                    l.read.mix(s)  # the layer's FFN read, before its MoE
                 d = StandardDispatchOutput(
                     hidden_states=x,
                     hidden_states_scale=None,
@@ -1088,8 +1164,8 @@ class TestPrecopyCaptured(CustomTestCase):
             routing = [
                 torch.randperm(E, generator=generator)[: self.TOP_K] for _ in layers
             ]
-            for li, (i, x) in enumerate(zip(ids, xs)):
-                i.copy_(routing[li].view(1, -1).int())
+            for li, (l, i, x, s) in enumerate(zip(layers, ids, xs, streams)):
+                i.copy_(routing[li].expand(rows, -1).int())
                 # Layer li's input predicts layer li+1: right on even steps, wrong on odd ones.
                 logits = torch.full((E,), -4.0)
                 if li + 1 < len(layers):
@@ -1099,11 +1175,14 @@ class TestPrecopyCaptured(CustomTestCase):
                         else torch.randperm(E, generator=generator)[: self.TOP_K]
                     )
                     logits[target] = 4.0 - 0.25 * torch.arange(self.TOP_K)
-                x.copy_(logits.view(1, -1).to(dtype))
+                if l.read is None:
+                    x.copy_(logits.expand(rows, -1).to(dtype))
+                else:
+                    s.copy_(logits.repeat(4).expand(rows, -1).to(dtype))
             graph.replay()
             torch.cuda.synchronize()
             for l, r_ids, o in zip(layers, routing, outs):
-                want = l.store.host["w"][r_ids.long()].view(1, self.TOP_K, self.D)
+                want = l.store.host["w"][r_ids.long()].expand(rows, -1, -1)
                 bad += not torch.equal(o.cpu(), want)
                 for s, e in enumerate(l.r.slot_expert.tolist()):
                     bad += not torch.equal(l.layer.w[s].cpu(), l.store.host["w"][e])
@@ -1137,6 +1216,81 @@ class TestPrecopyCaptured(CustomTestCase):
     def test_maps_moved_without_the_copy_is_caught(self):
         layers, _ = self._chain(side_sleep=0)
         self.assertGreater(self._capture_and_run(layers, skip_copy=True), 0)
+
+    def test_a_hyper_connection_link_predicts_from_the_streams(self):
+        """Qwen4: the side stream routes the next layer's read of the streams this layer's FFN
+        read took, so copies are used although the MoE input plans none; the graph keeps the
+        streams it reads, and every runner input and slot holds its expert."""
+        layers, links = self._chain(side_sleep=int(2e6), reads=True)
+        self.assertEqual(self._capture_and_run(layers), 0)
+        planned, used, wasted, _ = (
+            torch.stack([p.counts for p in links]).sum(0).tolist()
+        )
+        self.assertGreater(used, 0)
+        self.assertGreaterEqual(planned, used + wasted)
+        self.assertEqual([k.shape for k in links[0].keep], [(1, 4 * E)])
+
+    def test_a_hyper_connection_link_skips_several_rows(self):
+        """Several rows (speculative verify, batches) launch nothing on such a link, not even a
+        plan from the MoE input, which would count its predictions as skipped."""
+        layers, links = self._chain(side_sleep=0, reads=True)
+        self.assertEqual(self._capture_and_run(layers, rows=2), 0)
+        self.assertEqual(
+            torch.stack([p.counts for p in links]).sum(0).tolist(), [0, 0, 0, 0]
+        )
+        self.assertEqual(links[0].keep, [])
+        # Nor does the read hand them over: where no launch follows (a breakable prefill
+        # graph), the link would hold a prefill's streams.
+        layers[0].read.mix(torch.zeros(2, 4 * E, dtype=torch.bfloat16, device="cuda"))
+        self.assertIsNone(links[0].streams)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "hyper-connection kernels need CUDA")
+class TestPredictMix(CustomTestCase):
+    def test_gives_the_decode_mix_without_its_grid_barrier(self):
+        """``GatedResidual.predict_mix`` runs on the pre-copy side stream beside the main
+        stream's mix: it must give the decode mix's output (Qwen4 shapes, where on CUDA that is
+        the persistent kernel) without that kernel, whose grid-barrier counters are per device.
+        On SM120 it takes the SM120 mix kernel; its general path holds on every GPU."""
+        from sglang.kernels.ops.gemm import hc_mix, hc_mix_sm120
+
+        torch.manual_seed(0)
+        read = _hc_read(2048, lowrank=256)
+        read.hc_norm.weight.normal_(0, 0.2)
+        read.input_mix_weight_down.weight.normal_(0, 0.02)
+        read.input_mix_weight_up.weight.normal_(0, 0.2)
+        # Per-stream scales far apart, so a norm over the wrong group shows.
+        scale = torch.tensor([1.0, 3.0, 0.3, 10.0]).repeat_interleave(2048)
+        streams = (torch.randn(1, 4 * 2048) * scale).to("cuda", torch.bfloat16)
+        want, _ = read.mix(streams)
+
+        def shared_counters(device):
+            raise AssertionError("took the grid-barrier mix")
+
+        with patch.object(hc_mix, "_get_counters", shared_counters):
+            for sm120 in sorted({False, read._sm120_mix_ok}):
+                with (
+                    self.subTest(sm120=sm120),
+                    patch.object(read, "_sm120_mix_ok", sm120),
+                    patch.object(
+                        hc_mix_sm120,
+                        "hc_norm_mix_sm120",
+                        wraps=hc_mix_sm120.hc_norm_mix_sm120,
+                    ) as fast,
+                ):
+                    got = read.predict_mix(streams)
+                    self.assertEqual(fast.call_count, int(sm120))
+                    # bf16 tolerances of test_hc_mix.py.
+                    torch.testing.assert_close(got, want, rtol=1e-2, atol=5e-3)
+            # Control: the persistent kernel takes the patched counters.
+            with self.assertRaisesRegex(AssertionError, "grid-barrier"):
+                hc_mix.fused_hc_mix(
+                    streams,
+                    read.input_mix_weight_down.weight,
+                    read.input_mix_weight_up.weight,
+                    4,
+                    2048,
+                )
 
 
 def _gather_args(hosts, gpus):

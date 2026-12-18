@@ -1881,6 +1881,12 @@ class Envs:
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
 
+    # Paged experts: A-B switches for the pre-copy of the next MoE layer's predicted experts
+    # (layers/moe/paged_experts/precopy.py).
+    SGLANG_DISABLE_PAGED_EXPERTS_PRECOPY = EnvBool(False)
+    # Predict a hyper-connection layer from the previous layer's MoE input, as other layers are.
+    SGLANG_FORCE_PAGED_EXPERTS_ZERO_ORDER_PRECOPY = EnvBool(False)
+
     # ===================================================================
     # DeepGEMM Mega MoE
     # ===================================================================

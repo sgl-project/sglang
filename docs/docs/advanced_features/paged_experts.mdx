@@ -63,6 +63,11 @@ Breakable prefill graphs run the paged MoE layers as eager breaks.
   pinned as before; with `--paged-experts-enable-disk`, the experts that do not fit what is
   available at startup (within the container's memory limit) go to the disk tier, which then
   keeps 10 GiB of that free. Requires `--enable-paged-experts`.
+- **`SGLANG_DISABLE_PAGED_EXPERTS_PRECOPY`**: Turn pre-copy off for every paged MoE layer. Unset
+  (the default) leaves it on wherever it applies; see [Captured decode](#captured-decode).
+- **`SGLANG_FORCE_PAGED_EXPERTS_ZERO_ORDER_PRECOPY`**: Predict the next layer's experts from this
+  layer's MoE input on hyper-connection layers too, instead of from the next layer's own mix of
+  the residual streams. Unset (the default) uses the next layer's own mix for single-row batches.
 
 ## Supported Configurations and Limitations
 
@@ -177,7 +182,13 @@ each request.
   this layer's compute; the next layer waits for it before it decides, so a right prediction takes
   a copy off the critical path. On for layers that route by plain softmax top-k (e.g. Qwen3-Next,
   Qwen3 MoE); others are skipped, logged at startup. It changes which experts are resident, not
-  what is computed.
+  what is computed. Where this layer and the next one both read their MoE input through their own
+  gated mix of the residual streams (hyper-connection layers, e.g. Qwen4), the router is applied
+  to the next layer's own mix of the streams this layer's FFN read took, since this layer's MoE
+  input is a poor stand-in for it. Those links run for single-row batches only (ordinary decode
+  at batch size 1); a batch of two or more rows, as in NEXTN verification, skips pre-copy there.
+  Set `SGLANG_FORCE_PAGED_EXPERTS_ZERO_ORDER_PRECOPY=1` to predict from this layer's MoE input on
+  those links as well, or `SGLANG_DISABLE_PAGED_EXPERTS_PRECOPY=1` to turn pre-copy off.
 
 The graph batch cap is `K // (top_k * rows_per_request)`. Ordinary decode uses one row.
 Qwen4 NEXTN uses `--speculative-num-draft-tokens` rows. Larger batches run without a graph.
