@@ -143,7 +143,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         by register_to_bootstrap, without going through CommonKVManager.__init__
         (which requires zmq, ServerArgs model resolution, etc.)."""
         from sglang.srt.disaggregation.common.conn import CommonKVManager
-        from sglang.srt.disaggregation.common.wire import LEGACY_VERSIONS
+        from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
 
         mgr = MagicMock(spec=CommonKVManager)
         # Bind the real method to the mock
@@ -154,6 +154,9 @@ class TestRegisterToBootstrap(CustomTestCase):
             mgr, CommonKVManager
         )
         mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
+            mgr, CommonKVManager
+        )
+        mgr._required_aux_item_lens = CommonKVManager._required_aux_item_lens.__get__(
             mgr, CommonKVManager
         )
 
@@ -182,6 +185,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
         mgr.kv_args.rust_http_port = None
+        mgr.kv_args.aux_item_lens = [8, 64]
         # Resolved per-runner value threaded through KVArgs (the payload field).
         mgr.kv_cache_dtype_str = "auto"
 

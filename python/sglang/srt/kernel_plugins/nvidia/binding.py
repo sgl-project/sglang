@@ -21,28 +21,34 @@ import time
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.plugin_kernels.nvidia.spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     ENTRIES,
-    ENTRY_POINT,
-    FLAG,
-    FLAG_SETS_ENV,
     GRAPH_VARIANT_RUNNERS,
     BuildContext,
     BuiltMegakernel,
-    Feature,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
     SupportsDecodeTensorEntry,
     SupportsPrefillBody,
     SupportsStateSlotReset,
+    WeightRelayout,
     find_spec,
+    find_spec_with_path,
     registered_architectures,
     spec_registered,
 )
@@ -50,6 +56,7 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
@@ -378,14 +385,120 @@ class DsaView:
         (layer_id, forward_batch)."""
         return self._backend.get_indexer_metadata
 
+    @property
+    def kv_store_layout(self) -> KvStoreLayoutView:
+        """The byte layout of one token's KV row in the pool."""
+        backend = self._backend
+        return kv_store_layout(
+            nope=backend.kv_lora_rank,
+            rope=backend.qk_rope_head_dim,
+            row_elements=backend.kv_cache_dim,
+            dtype=backend.kv_cache_dtype,
+            scaled=backend.dsa_kv_cache_store_fp8,
+            scale_ue8m0=backend.kv_scale_ue8m0,
+        )
+
+
+class KvStoreLayoutView(msgspec.Struct, frozen=True):
+    """One token's MLA KV row, in bytes: [nope | per-group scales | rope]."""
+
+    row_bytes: int
+    nope_width: int
+    nope_dtype: torch.dtype
+    rope_width: int
+    rope_dtype: torch.dtype
+    rope_offset: int  # bytes
+    scale_count: int  # 0 without per-group scales (raw FP8 or BF16 rows)
+    scale_group: int  # nope values per scale, 0 without scales
+    scale_dtype: Optional[torch.dtype]
+    scale_offset: int  # bytes
+    scale_ue8m0: bool  # scales rounded to powers of two
+    raw_fp8: bool  # FP8 rows without scales
+
+
+def kv_store_layout(
+    *,
+    nope: int,
+    rope: int,
+    row_elements: int,
+    dtype: torch.dtype,
+    scaled: bool,
+    scale_ue8m0: bool,
+) -> KvStoreLayoutView:
+    """The layout of a pool row of row_elements elements of dtype. Scaled rows are
+    fp8_ds_mla: FP8 nope, one FP32 scale per group of nope values, BF16 rope; the
+    group follows from the row width."""
+    if scaled:
+        scale_count, rest = divmod(row_elements - nope - 2 * rope, 4)
+        if rest or scale_count <= 0 or nope % scale_count:
+            raise ValueError(
+                f"a {row_elements}-byte fp8_ds_mla row does not hold {nope} nope "
+                f"values with per-group FP32 scales and {rope} BF16 rope values"
+            )
+        return KvStoreLayoutView(
+            row_bytes=row_elements,
+            nope_width=nope,
+            nope_dtype=torch.float8_e4m3fn,
+            rope_width=rope,
+            rope_dtype=torch.bfloat16,
+            rope_offset=nope + 4 * scale_count,
+            scale_count=scale_count,
+            scale_group=nope // scale_count,
+            scale_dtype=torch.float32,
+            scale_offset=nope,
+            scale_ue8m0=scale_ue8m0,
+            raw_fp8=False,
+        )
+    if row_elements != nope + rope:
+        raise ValueError(
+            f"a {row_elements}-element KV row is not {nope} nope + {rope} rope values"
+        )
+    return KvStoreLayoutView(
+        row_bytes=row_elements * dtype.itemsize,
+        nope_width=nope,
+        nope_dtype=dtype,
+        rope_width=rope,
+        rope_dtype=dtype,
+        rope_offset=nope * dtype.itemsize,
+        scale_count=0,
+        scale_group=0,
+        scale_dtype=None,
+        scale_offset=0,
+        scale_ue8m0=False,
+        raw_fp8=dtype == torch.float8_e4m3fn,
+    )
+
+
+class WriteView(msgspec.Struct, frozen=True):
+    """Where the running forward writes its KV rows: one pool slot a token. Index-K
+    rows go to the same slots, paged by KvPoolView.index_page_size."""
+
+    out_cache_loc: Optional[torch.Tensor]
+    physical: bool  # slots address the physical pool rather than virtual pages
+
 
 class ForwardView:
     """The running forward's attention data, read from its attention backend; built
-    at capture for a graph step, so its tensors are the ones the graph replays."""
+    at capture for a graph step, so its tensors are the ones the graph replays.
+    Without a forward batch (an eager prefill, a draft entry) write is None."""
 
-    def __init__(self, backend: Any, seal_cache: Optional[Callable] = None):
+    def __init__(
+        self,
+        backend: Any,
+        seal_cache: Optional[Callable] = None,
+        *,
+        forward_batch: Any = None,
+    ):
         self._backend = backend
         self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
+        self.write: Optional[WriteView] = (
+            None
+            if forward_batch is None
+            else WriteView(
+                out_cache_loc=forward_batch.out_cache_loc,
+                physical=bool(forward_batch.out_cache_loc_is_physical),
+            )
+        )
 
     @property
     def metadata(self) -> Any:
@@ -431,8 +544,9 @@ class MegakernelBinding:
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
 
-    def __init__(self, *, model: torch.nn.Module):
+    def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self.model = model
+        self.role = role  # "target" or "draft"
         self._sealed: dict[str, tuple] = {}
         self._cache_sources: dict[int, tuple] = {}
         # (pool, req_pool) and their tensor identities
@@ -494,7 +608,7 @@ class MegakernelBinding:
                     aux_hidden_states=aux,
                 )
             )
-        view = ForwardView(backend, self._seal_cache)
+        view = ForwardView(backend, self._seal_cache, forward_batch=forward_batch)
         dsa = view.dsa
         if dsa is not None:
             self._seal_dsa_buffers(backend, dsa)
@@ -503,6 +617,43 @@ class MegakernelBinding:
     def prefill_view(self) -> ForwardView:
         """The view for an eager prefill step, without graph-static decode metadata."""
         return self.forward_view(forward_batch=None)
+
+    def relayout_weights(self, specs: Sequence[WeightRelayout]) -> list[torch.Tensor]:
+        """Per spec, a new [sum of rows, cols + row_pad] storage holding its parameters'
+        rows in order, the pad zero, and each parameter rebound to its rows' first cols
+        columns, so the model's own forward reads the same values. Only during the
+        build, which precedes KV sizing and graph capture; once installed, online weight
+        updates are refused, so the views stay the parameters. Refused under
+        remote-instance weight transfer, which registers the parameters' addresses
+        first. Moves one spec at a time, so the extra memory is one spec's storage;
+        raises naming a parameter that cannot move."""
+        if _installed(self.model) is not None:
+            raise RuntimeError(
+                "relayout_weights runs only while the megakernel builds, before it is "
+                "installed"
+            )
+        if _weight_addresses_published(self.role):
+            raise RuntimeError(
+                "relayout_weights: remote-instance weight transfer registers parameter "
+                "addresses before the build, and moved weights would leave them stale"
+            )
+        params = _relayout_params(self.model, specs)
+        storages = []
+        for spec in specs:
+            moved = [params[name] for name in spec.params]
+            cols = moved[0].shape[1]
+            storage = moved[0].new_empty(
+                (sum(param.shape[0] for param in moved), cols + spec.row_pad)
+            )
+            storage[:, cols:].zero_()
+            row = 0
+            for param in moved:
+                rows = param.shape[0]
+                storage[row : row + rows, :cols].copy_(param.data)
+                param.data = storage[row : row + rows, :cols]
+                row += rows
+            storages.append(storage)
+        return storages
 
     def preparation_view(self, model_runner: ModelRunner) -> PreparationView:
         view = self.pool_view(
@@ -536,7 +687,7 @@ class MegakernelBinding:
     def _check_verify_ownership(self) -> None:
         if (
             pp_spec_stable_rows_enabled()
-            or self._verify_backend.accept_lens_pool is not None
+            or self._verify_backend.accept_count is not None
         ):
             raise ValueError(
                 "megakernel hybrid verify does not support PP-stable rows or fused acceptance"
@@ -707,7 +858,7 @@ class MegakernelBinding:
         req_pool = linear.req_to_token_pool
         last_layer = max(req_pool.mamba_map)
         state = linear.state_layer_cache(last_layer)
-        linear._track_mamba_state_decode(
+        linear.track_mamba_state_decode(
             forward_batch,
             state.conv[0],
             state.temporal,
@@ -805,6 +956,69 @@ class MegakernelBinding:
         return None if hasher is None else hasher.history
 
 
+def _weight_addresses_published(role: str) -> bool:
+    """Whether remote-instance weight transfer may have registered this model's
+    parameter addresses before the build: a transfer-engine seed, or a model loaded by
+    remote_instance (ModelExpress registers the weights it loads in its own loader)."""
+    cfg = get_model()
+    load_format = get_spec().speculative_draft_load_format if role == "draft" else None
+    return bool(cfg.remote_instance_weight_loader_start_seed_via_transfer_engine) or (
+        (load_format or cfg.load_format) == "remote_instance"
+    )
+
+
+def _relayout_params(
+    model: torch.nn.Module, specs: Sequence[WeightRelayout]
+) -> dict[str, torch.nn.Parameter]:
+    """The model's parameters by name, once every spec names movable ones: each named
+    once, contiguous dense 2-D and non-empty, alone on its storage (not tied or a view
+    of another), and alike in dtype, device and columns within its spec."""
+    params: dict[str, torch.nn.Parameter] = {}
+    on_storage: dict[int, set[str]] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        params[name] = param
+        on_storage.setdefault(param.untyped_storage().data_ptr(), set()).add(name)
+    seen: set[str] = set()
+    for spec in specs:
+        if not spec.params or spec.row_pad < 0:
+            raise ValueError(f"weight relayout {spec}: no parameters or row_pad < 0")
+        head = None
+        for name in spec.params:
+            param = params.get(name)
+            if param is None:
+                raise ValueError(f"weight relayout: {name} is not a parameter")
+            if name in seen:
+                raise ValueError(f"weight relayout: {name} is named more than once")
+            seen.add(name)
+            if (
+                param.layout != torch.strided
+                or param.dim() != 2
+                or param.numel() == 0
+                or not param.is_contiguous()
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} is not a contiguous dense non-empty 2-D "
+                    f"tensor (shape {tuple(param.shape)}, strides {param.stride()})"
+                )
+            sharing = on_storage[param.untyped_storage().data_ptr()] - {name}
+            if sharing:
+                raise ValueError(
+                    f"weight relayout: {name} shares its storage with {sorted(sharing)}"
+                )
+            head = param if head is None else head
+            if (param.dtype, param.device, param.shape[1]) != (
+                head.dtype,
+                head.device,
+                head.shape[1],
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} ({param.dtype}, {param.device}, "
+                    f"{param.shape[1]} columns) differs from {spec.params[0]} "
+                    f"({head.dtype}, {head.device}, {head.shape[1]} columns)"
+                )
+    return params
+
+
 def _dsa_view(backend: Any) -> Optional[DsaView]:
     # only the DSA backend resolves a DSA decode implementation
     if getattr(backend, "dsa_decode_impl", None) is None:
@@ -849,11 +1063,11 @@ PLUGIN_URL = "https://github.com/sgl-project/sgl-nvidia-mega"
 MAX_DEADLINE_S, MIN_DEADLINE_S = 60.0, 5.0
 
 
-def device_isa() -> Optional[str]:
-    """This process's GPU as "sm_<major><minor>", or None without a visible GPU."""
+def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
+    """Return the supplied CUDA device target, defaulting to the current device."""
     if not torch.cuda.is_available():
         return None
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    props = torch.cuda.get_device_properties(gpu_id)
     return f"sm_{props.major}{props.minor}"
 
 
@@ -864,53 +1078,65 @@ def deadline_s(watchdog_timeout: Optional[float]) -> float:
     return min(MAX_DEADLINE_S, 0.5 * float(watchdog_timeout))
 
 
-def _ragged_verify(cfg: Any) -> bool:
-    mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
-    return cfg.speculative_algorithm is not None and mode != "static"
-
-
-# One probe a feature, on the resolved settings; a spec accepts features by listing
-# them. PARTITIONED_GPU needs the loaded device, so the runtime checks it.
-FEATURE_PROBES = {
-    Feature.PIPELINE_PARALLEL: lambda c: c.pp_size > 1,
-    Feature.MULTI_NODE_TP: lambda c: c.nnodes > 1,
-    Feature.DP_ATTENTION: lambda c: (c.attn_dp_size or 1) > 1,
-    Feature.EXPERT_PARALLEL: lambda c: (c.ep_size or 1) > 1,
-    Feature.EPLB: lambda c: bool(c.enable_eplb),
-    Feature.CONTEXT_PARALLEL: lambda c: (
-        (c.attn_cp_size or 1) > 1 or (c.dcp_size or 1) > 1 or bool(c.enable_prefill_cp)
-    ),
-    Feature.SPECULATIVE_DECODING: lambda c: c.speculative_algorithm is not None,
-    Feature.RAGGED_VERIFY: _ragged_verify,
-    Feature.TWO_BATCH_OVERLAP: lambda c: bool(
-        c.enable_two_batch_overlap or c.enable_single_batch_overlap
-    ),
-    Feature.LORA: lambda c: bool(c.enable_lora or c.lora_paths),
-    Feature.PD_DISAGGREGATION: lambda c: (c.disaggregation_mode or "null") != "null",
-    Feature.RETURN_ROUTED_EXPERTS: lambda c: bool(c.enable_return_routed_experts),
-    Feature.RETURN_INDEXER_TOPK: lambda c: bool(c.enable_return_indexer_topk),
-    Feature.KV_OFFLOAD: lambda c: bool(
-        c.enable_hierarchical_cache
-        or c.disaggregation_decode_enable_offload_kvcache
-        or c.enable_lmcache
-        or c.enable_flexkv
-    ),
-    Feature.HISPARSE: lambda c: bool(c.enable_hisparse),
-    Feature.MEMORY_RELEASE: lambda c: bool(
-        c.enable_memory_saver or c.enable_weights_cpu_backup
-    ),
-    Feature.CPU_OFFLOAD: lambda c: (
-        (c.cpu_offload_gb or 0) > 0 or (c.offload_group_size or 0) > 0
-    ),
-    Feature.TORCH_COMPILE: lambda c: bool(c.enable_torch_compile),
-    Feature.DETERMINISTIC_INFERENCE: lambda c: bool(
-        c.enable_deterministic_inference or c.rl_on_policy_target
-    ),
+# Reject active launch options unless the provider overrides that argument.
+# Predicates preserve the launcher's unset and disabled values.
+_DEFAULT_LAUNCH_REJECTIONS = {
+    "pp_size": lambda value: value > 1,
+    "nnodes": lambda value: value > 1,
+    "attn_dp_size": lambda value: (value or 1) > 1,
+    "ep_size": lambda value: (value or 1) > 1,
+    "enable_eplb": bool,
+    "attn_cp_size": lambda value: (value or 1) > 1,
+    "dcp_size": lambda value: (value or 1) > 1,
+    "enable_prefill_cp": bool,
+    "speculative_algorithm": lambda value: value is not None,
+    "enable_two_batch_overlap": bool,
+    "enable_single_batch_overlap": bool,
+    "enable_lora": bool,
+    "lora_paths": bool,
+    "disaggregation_mode": lambda value: (value or "null") != "null",
+    "enable_return_routed_experts": bool,
+    "enable_return_indexer_topk": bool,
+    "enable_hierarchical_cache": bool,
+    "disaggregation_decode_enable_offload_kvcache": bool,
+    "enable_lmcache": bool,
+    "enable_flexkv": bool,
+    "enable_hisparse": bool,
+    "enable_memory_saver": bool,
+    "enable_weights_cpu_backup": bool,
+    "cpu_offload_gb": lambda value: (value or 0) > 0,
+    "offload_group_size": lambda value: (value or 0) > 0,
+    "enable_torch_compile": bool,
+    "enable_deterministic_inference": bool,
+    "rl_on_policy_target": bool,
 }
 
 
-def features_in_use(cfg: Any) -> set[Feature]:
-    return {feature for feature, probe in FEATURE_PROBES.items() if probe(cfg)}
+def _launch_arg_value(cfg: Any, arg: str) -> Any:
+    value = getattr(cfg, arg)
+    if arg == "enable_lora" and value is None and cfg.lora_paths:
+        # Match the implicit enablement in check_lora_server_args.
+        return True
+    return value
+
+
+def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
+    """Check shared megakernel admission against the resolving config."""
+    requires = spec.requires
+    reasons = [
+        f"{arg}={value!r} is in use and {spec.name} does not accept it"
+        for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
+        if arg not in requires.server_args
+        and rejects(value := _launch_arg_value(cfg, arg))
+    ]
+    if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
+        mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
+        if mode not in requires.ragged_verify_modes:
+            reasons.append(
+                f"SGLANG_RAGGED_VERIFY_MODE={mode!r} is not one of "
+                f"{sorted(requires.ragged_verify_modes)}"
+            )
+    return reasons
 
 
 def plugin_reasons() -> list[str]:
@@ -942,10 +1168,7 @@ def megakernel_disable_reasons(
     if spec is None:
         return None, [why]
     req = spec.requires
-    reasons = [
-        f"{f.value} is in use and {spec.name} does not accept it"
-        for f in sorted(features_in_use(cfg) - spec.features, key=lambda f: f.name)
-    ]
+    reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
         ("tp_size", cfg.tp_size, req.tp_sizes),
         (
@@ -953,7 +1176,7 @@ def megakernel_disable_reasons(
             cfg.cuda_graph_config.decode.backend,
             req.decode_graph_backends,
         ),
-    ] + [(arg, getattr(cfg, arg), ok) for arg, ok in req.server_args.items()]
+    ] + [(arg, _launch_arg_value(cfg, arg), ok) for arg, ok in req.server_args.items()]
     exactly = [
         # another model's config may not have the field at all
         (f"config.{key}", getattr(hf_config, key, None), want)
@@ -1017,12 +1240,14 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        hf_config, isa = model_config.hf_config, device_isa()
-        env_set = set_flag_env(
-            find_spec(architectures=hf_config.architectures, isa=isa)[0]
+        hf_config = model_config.hf_config
+        target = get_device_target(cfg.base_gpu_id)
+        selected, path, _ = find_spec_with_path(
+            architectures=hf_config.architectures, isa=target
         )
+        env_set = set_flag_env(selected)
         spec, reasons = megakernel_disable_reasons(
-            cfg=cfg, hf_config=hf_config, isa=isa
+            cfg=cfg, hf_config=hf_config, isa=target
         )
         reasons += _dtype_reasons(spec, model_config)
     if cfg.enable_amd_monokernel:
@@ -1036,7 +1261,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
             f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
     logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    logger.info("%s: %s on %s", FLAG, spec.name, device_isa())
+    server_args._nvidia_megakernel_provider = (path, spec.name, spec.api_version)
+    logger.info("%s: %s on %s", FLAG, spec.name, target)
     for name in env_set:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
@@ -1107,15 +1333,18 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
-    spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
+    spec = _find_spec_on_every_rank(
+        hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
+    )
     if spec is None:
         return
-    # Resolution checked the target's spec on the server arguments; a draft's spec
-    # is checked only here, on what the runner reads (no server-argument checks).
+    # Argument resolution checks the target against launch settings. Installation
+    # checks the selected provider against this worker and its loaded model.
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
@@ -1137,7 +1366,9 @@ def install_megakernel(
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
 
-    binding = _binding_class(hf_config.architectures, kind=spec.binding)(model=model)
+    binding = _binding_class(hf_config.architectures, kind=spec.binding)(
+        model=model, role="draft" if is_draft else "target"
+    )
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1405,18 +1636,34 @@ def _binding_class(architectures: Optional[list[str]], kind: str = "") -> type:
 
 
 def _find_spec_on_every_rank(
-    *, hf_config: PretrainedConfig, is_draft: bool
+    *,
+    hf_config: PretrainedConfig,
+    is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> Optional[MegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    spec, why = find_spec(architectures=archs, isa=device_isa())
+    gpu_id = get_device().gpu_id
+    target = get_device_target(gpu_id)
+    spec, path, why = find_spec_with_path(architectures=archs, isa=target)
+    identity = None if spec is None else (path, spec.name, spec.api_version)
+    if (
+        identity is not None
+        and not is_draft
+        and launch_provider not in (None, identity)
+    ):
+        why = (
+            f"GPU {gpu_id} ({target}) selected {identity!r}, "
+            f"but launch validated {launch_provider!r}"
+        )
+        identity = None
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
         (
-            spec_registered(archs),
+            spec_registered(archs, target=target) or spec_registered(archs),
             why,
-            None if spec is None else (spec.name, spec.api_version),
+            identity,
         )
     )
     if not any(is_registered for is_registered, _, _ in lookups):
@@ -1508,12 +1755,10 @@ def _model_disable_reasons(
 
 def _residency_reasons(spec: MegakernelSpec) -> list[str]:
     """This rank's GPU cannot keep the spec's persistent grids resident."""
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    sms = torch.cuda.get_device_properties(get_device().gpu_id).multi_processor_count
     if sms < spec.requires.resident_blocks:
         return [
-            f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
+            f"partitioned GPUs: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
         ]
     return []
