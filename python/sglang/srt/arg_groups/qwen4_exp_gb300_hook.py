@@ -473,6 +473,44 @@ _RUBIN_TP_DEFAULTS = {
 }
 
 
+# Rubin prefill kernels of the measured V2.1 stack: the T c256 agg server (_TP1) and the PD prefill servers
+# (_PREFILL). Each is bit-identical to the stock prefill path except BF16_COMBINE (BF16 combine, agentx.md Q11).
+_RUBIN_PREFILL_STACK = {
+    # FP8D prefill GEMMs (with SGLANG_Q38_FP8D=1): grouped tile raster and per-N PrimsTS tactic pins.
+    "SGLANG_Q38_FP8G_GROUP_M": "1",
+    "SGLANG_Q38_FP8T": "16384=2,2,256,128,6,4,1,c;13312=2,2,256,128,6,4,1,c;2560=2,2,256,128,6,4,1,c",
+    # GDN prefill: gnorm + FP8D quant in one kernel; conv strip v3 (with SGLANG_GDN_PREFILL_CONV_V2=l2).
+    "SGLANG_Q38_GDNP_NORM_QUANT": "1",
+    "SGLANG_GDN_PREFILL_CONV_V3": "1",
+    # HC: K18 for the unprepared reads (first layer, after a PLE add) at >= SGLANG_HC_RSTD_PREFILL_MIN_ROWS rows.
+    "SGLANG_Q38_HC_RSTD_READ": "1",
+    # Prefill MoE: 256-row sort with GEMM1 and GEMM2 2-CTA (>= 16384 rows), GEMM2 early index, two C stages,
+    # 4 store warps, and the BF16 combine (shared gate folded into the shared SwiGLU) on the BF16 reduce path.
+    "SGLANG_Q38_MOE_PREFILL_T256": "2",
+    "SGLANG_Q38_MOE_PREFILL_FC2_NB": "1",
+    "SGLANG_Q38_MOE_PREFILL_FC2_EIDX": "1",
+    "SGLANG_Q38_MOE_PREFILL_FC2_C2": "1",
+    "SGLANG_Q38_MOE_PREFILL_FC2_SW": "4",
+    "SGLANG_Q38_MOE_PREFILL_BF16_COMBINE": "2",
+    "SGLANG_Q38_MOE_PREFILL_BF16_SW": "2",
+    # QSA prefill: gate read in place, warp q_prep, one cast write for the FP8 KV store, gate + o_proj FP8D quant in
+    # one kernel, K57 union build from the select's block ids with the expand deferred.
+    "SGLANG_Q38_QK_GATE_INPLACE": "1",
+    "SGLANG_Q38_QPREP_WARP": "1",
+    "SGLANG_Q38_PREFILL_KV_CASTSTORE": "1",
+    "SGLANG_Q38_GATE_QUANT": "1",
+    "SGLANG_Q38_UNION_BLOCKS": "1",
+    "SGLANG_Q38_UNION_DEFER_EXPAND": "1",
+    # QSA K19 select: batched append + grouped select loads, N2 skip, cfg 32,4,4 from 32K rows, and K19 for batches
+    # whose longest row sees up to 98304 blocks (393,216 tokens; past the stock 49152 the whole batch runs N2).
+    "SGLANG_QSA_K19_APPEND": "4",
+    "SGLANG_QSA_K19_FBSKIP": "1",
+    "SGLANG_QSA_K19_WIDE_MIN_ROWS": "32768",
+    "SGLANG_QSA_K19_MAX_CAPACITY": "98304",
+    # HiCache Mamba backup: 32 copy blocks per backup (stock 2).
+    "SGLANG_HICACHE_MAMBA_BACKUP_BLOCK_QUOTA": "32",
+}
+
 # Rubin aggregated single-GPU server (_TP1): the values of the measured c256 throughput deployment. The
 # recipe keeps only host-specific and lossy settings (NUMA binding, host-tier sizes, the prebuilt TreeCore, FP8D).
 _RUBIN_TP1_MOE_TACTIC_PIN_FILE = os.path.join(
@@ -590,7 +628,6 @@ _RUBIN_TP1_DEFAULTS = {
     "SGLANG_QSA_K10_FP8_CHAIN_CTAS": "64",
     "SGLANG_QSA_K10_FP8_FAST": "1",
     "SGLANG_QSA_K19_FLOOR_SELECT": "1",
-    "SGLANG_QSA_K19_MAX_CAPACITY": "49152",
     "SGLANG_QSA_K21B_WS_RESCALE_LOG2": "64",
     "SGLANG_QSA_K21_TOPK_ZERO_STARTS": "1",
     "SGLANG_QSA_K21_VSCORE": "1",
@@ -625,6 +662,7 @@ _RUBIN_TP1_DEFAULTS = {
     "SGLANG_S8_MAMBA_SNAPSHOT_FUSED": "1",
     "SGLANG_SPEC_ROW_ARGMAX": "0",
     "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
+    **_RUBIN_PREFILL_STACK,
 }
 
 # Rubin PD prefill (_PREFILL, TP1 under prefill_complete) and DP-attention decode (_DP, DEP4 at 64 requests per
@@ -673,7 +711,6 @@ _RUBIN_PREFILL_DEFAULTS = {
     "SGLANG_HICACHE_GROUPED_DEVICE_FREES": "1",
     "SGLANG_HICACHE_LOAD_BACK_DEVICE_ORDERED": "1",
     "SGLANG_HICACHE_LOAD_BLOCK_QUOTA": "8",
-    "SGLANG_HICACHE_MAMBA_BACKUP_BLOCK_QUOTA": "32",
     "SGLANG_HICACHE_MAMBA_LOAD_BLOCK_QUOTA": "8",
     "SGLANG_HICACHE_MAMBA_SLOT_STATE_ASYNC": "1",
     "SGLANG_HICACHE_SUBAGENT_HOST_EVICT_FIRST": "1",
@@ -703,15 +740,12 @@ _RUBIN_PREFILL_DEFAULTS = {
     "SGLANG_Q38C_MK_QSA": "0",
     "SGLANG_Q38C_ROUTER_K4": "1",
     "SGLANG_Q38C_ROUTER_WIDE": "0",
-    "SGLANG_Q38_GDNP_NORM_QUANT": "1",
-    "SGLANG_Q38_MOE_PREFILL_FC2_NB": "1",
     "SGLANG_Q38_RB3": "1",
     "SGLANG_QSA_FP8_POOL_VERIFY": "1",
     "SGLANG_QSA_GROUPED4_VERIFY_CHAIN_CTAS": "128",
     "SGLANG_QSA_GROUPED4_VERIFY_PIPELINE_STAGES": "2",
     "SGLANG_QSA_K10_FP8_FAST": "1",
     "SGLANG_QSA_K19_FLOOR_SELECT": "1",
-    "SGLANG_QSA_K19_MAX_CAPACITY": "98304",
     "SGLANG_QSA_K38_FB": "1",
     "SGLANG_QSA_K38_FB_COMPACT": "1",
     "SGLANG_QSA_PREFILL_FAST_SELECT_TOPK": "onepass",
@@ -734,6 +768,10 @@ _RUBIN_PREFILL_DEFAULTS = {
     "SGLANG_S6_SUBAGENT_FIRST_PROMPT_MAX": "32768",
     "SGLANG_S8_CHUNK_PAGE_ALIGN": "1",
     "SGLANG_X_HC_EXTEND_MIN_ROWS": "33",
+    # K19 wide sampling of the measured PD prefill renders (a denser floor sample at stride 24 / 32; same
+    # selected set), then the V2.1 prefill kernel stack shared with _TP1.
+    "SGLANG_QSA_K19_WIDE_SAMPLING": "24,2048;32,2048",
+    **_RUBIN_PREFILL_STACK,
 }
 
 _RUBIN_DP_DEFAULTS = {

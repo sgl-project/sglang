@@ -12,13 +12,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _server(tp_size, max_running_requests):
+def _server(tp_size, max_running_requests, disaggregation_mode="null"):
     return SimpleNamespace(
         model_path="qwen4-exp",
         trust_remote_code=True,
         revision=None,
         model_config_parser=None,
-        disaggregation_mode="null",
+        disaggregation_mode=disaggregation_mode,
         attn_dp_size=1,
         dp_size=1,
         enable_dp_attention=False,
@@ -102,11 +102,16 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
     def test_every_rubin_layout_keeps_fused_routing_above_16_rows(self):
         # FlashInfer reads the same name (unset = auto), so every Rubin layout sets it explicitly.
         layouts = set()
-        for tp_size, max_running_requests in ((1, 128), (4, 1), (4, 8)):
-            cfg = _server(tp_size, max_running_requests)
+        for tp_size, max_running_requests, mode in (
+            (1, 128, "null"),
+            (4, 1, "null"),
+            (4, 8, "null"),
+            (1, None, "prefill"),
+        ):
+            cfg = _server(tp_size, max_running_requests, mode)
             layouts.add(hook._layout(cfg))
             with self.subTest(
-                tp_size=tp_size, max_running_requests=max_running_requests
+                tp_size=tp_size, max_running_requests=max_running_requests, mode=mode
             ):
                 env = _rubin_defaults(cfg)
                 self.assertEqual(
@@ -175,6 +180,19 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
             for field in fields:
                 self.assertNotIn(field.name, env)
                 self.assertFalse(field.get())
+
+    def test_prefill_stack_serves_tp1_and_pd_prefill_only(self):
+        # The V2.1 prefill kernels are defaults on the T c256 server and the PD prefill server; TEP decode keeps
+        # the stock prefill path.
+        stack = hook._RUBIN_PREFILL_STACK
+        for cfg in (_server(1, 128), _server(1, None, "prefill")):
+            with self.subTest(layout=hook._layout(cfg)):
+                env = _rubin_defaults(cfg)
+                self.assertEqual({k: env.get(k) for k in stack}, stack)
+        for max_running_requests in (1, 8):
+            with self.subTest(tp_size=4, max_running_requests=max_running_requests):
+                env = _rubin_defaults(_server(4, max_running_requests))
+                self.assertFalse(set(stack) & set(env))
 
 
 if __name__ == "__main__":
