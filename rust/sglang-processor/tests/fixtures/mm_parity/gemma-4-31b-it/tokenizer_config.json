@@ -1,6 +1,0 @@
-{
-  "processor_class": "Gemma4Processor",
-  "image_token": "<|image|>",
-  "boi_token": "<|image>",
-  "eoi_token": "<image|>"
-}

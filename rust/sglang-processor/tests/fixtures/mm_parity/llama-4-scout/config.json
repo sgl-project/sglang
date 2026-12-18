@@ -1,8 +1,0 @@
-{
-  "model_type": "llama4",
-  "image_token_index": 200092,
-  "vision_config": {
-    "patch_size": 14,
-    "pixel_shuffle_ratio": 0.5
-  }
-}

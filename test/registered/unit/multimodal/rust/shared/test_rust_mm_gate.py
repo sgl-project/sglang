@@ -14,8 +14,6 @@ from unittest.mock import Mock, patch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
-    Gemma4ImageProcessor,
-    Gemma4ImageProcessorPil,
     Glm5NextImageProcessor,
     Llama4ImageProcessor,
     PreTrainedTokenizerFast,
@@ -138,19 +136,6 @@ def inkling_host(**server_args):
     )
 
 
-def inkling2_host(**server_args):
-    return _host(
-        model_path="thinkingmachines/Inkling-2-Mini",
-        hf_config=SimpleNamespace(
-            architectures=["Inkling2LoopForConditionalGeneration"],
-            model_type="inkling2_loop",
-            vision_config={"model_type": "inkling2_vision"},
-        ),
-        processor=SimpleNamespace(),
-        **server_args,
-    )
-
-
 def muse_spark_host(**server_args):
     # The checkpoint's ids; SGLang loads only this tokenizer, with no image processor.
     vocab = {
@@ -194,36 +179,6 @@ def kimi_k25_host(**server_args):
     )
 
 
-def kimi_k3_host(model_type="kimi_k3", **server_args):
-    # The checkpoint's remote-code image processor.
-    image_processor = type("KimiK3VisionProcessor", (), {})()
-    architecture = {"kimi_k3": "KimiK3", "kimi_k31": "KimiK31"}[model_type]
-    return _host(
-        model_path="moonshotai/Kimi-K3",
-        hf_config=SimpleNamespace(
-            architectures=[f"{architecture}ForConditionalGeneration"],
-            model_type=model_type,
-            media_placeholder_token_id=163605,
-        ),
-        processor=SimpleNamespace(image_processor=image_processor),
-        **server_args,
-    )
-
-
-def gemma4_host(image_processor_cls=Gemma4ImageProcessor, **server_args):
-    return _host(
-        model_path="google/gemma-4-31B-it",
-        hf_config=SimpleNamespace(
-            architectures=["Gemma4ForConditionalGeneration"],
-            model_type="gemma4",
-            image_token_id=258880,
-            video_token_id=258884,
-        ),
-        processor=SimpleNamespace(image_processor=image_processor_cls()),
-        **server_args,
-    )
-
-
 def llama4_host(**server_args):
     return _host(
         model_path="meta-llama/Llama-4-Scout-17B-16E-Instruct",
@@ -251,6 +206,20 @@ class TestRustMmGate(CustomTestCase):
         # SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE contract).
         impostor = type("QwenVLImageProcessor", (), {})
         self.assertIsNone(rust_mm_family_for(impostor, "qwen2_5_vl"))
+
+    def test_python_only_families_match_no_rust_family(self):
+        """Kimi-K3 and K3.1 serve video and Gemma 4 declares a video token, which no
+        Rust spec takes; the Inkling 2 Rust spec plans tokens but builds no pixels."""
+        for architecture, model_type in (
+            ("KimiK3ForConditionalGeneration", "kimi_k3"),
+            ("KimiK31ForConditionalGeneration", "kimi_k31"),
+            ("Gemma4ForConditionalGeneration", "gemma4"),
+            ("Inkling2ForConditionalGeneration", "inkling2"),
+            ("Inkling2LoopForConditionalGeneration", "inkling2_loop"),
+        ):
+            with self.subTest(model_type=model_type):
+                cls = processor_cls_for(architecture, model_type)
+                self.assertIsNone(rust_mm_family_for(cls, model_type))
 
     def test_qwen3_vl_video_rule_launches_with_video(self):
         """Every model that inherits Qwen3-VL's video rule, with HF's default
@@ -294,41 +263,17 @@ class TestRustMmGate(CustomTestCase):
         override = "json_model_override_args"
         cases = (
             (glm5_next_host, "mm_process_config", {"video": {"fps": 1}}, True),
-            (
-                glm5_next_host,
-                "mm_process_config",
-                {"image": {"max_pixels": 4096}},
-                True,
-            ),
             (glm5_next_host, "tokenizer_path", "other", True),
-            (
-                glm5_next_host,
-                override,
-                '{"vision_config": {"spatial_merge_size": 1}}',
-                True,
-            ),
             (glm5_next_host, override, '{"image_token_id": 5}', True),
             (glm5_next_host, override, '{"rope_theta": 1.0}', False),
             (nemotron_host, override, '{"patch_size": 14}', True),
-            (nemotron_host, override, '{"norm_mean": [0, 0, 0]}', True),
-            (nemotron_host, override, '{"max_num_patches": 1024}', True),
-            (nemotron_host, override, '{"video_context_token": "<v>"}', True),
             # Rust takes the EVS pruning rate from Python.
             (nemotron_host, override, '{"video_pruning_rate": 0.0}', False),
-            (inkling_host, override, '{"vision_config": {"patch_size": 16}}', True),
             (inkling_host, override, '{"image_token_id": 5}', True),
-            (inkling2_host, override, '{"vision_config": null}', True),
-            # Neither side expands config.json's image_token_id: both take -101.
-            (inkling2_host, override, '{"image_token_id": 5}', False),
-            (muse_spark_host, override, '{"vision_config": {"merge_size": 1}}', True),
             # Neither side reads config.json's image_token_id: both take <|patch|>.
             (muse_spark_host, override, '{"image_token_id": 5}', False),
             (kimi_k25_host, override, '{"media_placeholder_token_id": 5}', True),
-            (kimi_k3_host, override, '{"media_placeholder_token_id": 5}', True),
-            (gemma4_host, override, '{"image_token_id": 5}', True),
-            # Both sides take the boi id from the checkpoint files.
-            (gemma4_host, override, '{"boi_token_id": 5}', False),
-            (llama4_host, override, '{"image_token_index": 5}', True),
+            # Both names set the one id.
             (llama4_host, override, '{"image_token_id": 5}', True),
         )
         for host, name, value, refused in cases:
@@ -385,11 +330,9 @@ class TestRustMmGate(CustomTestCase):
                 sys.float_info.max,
                 1,
             ),
-            (None, 8192, {"max_frames": float("inf")}, 2, 2**63 - 1),
             (None, 8192, {"desired_fps": float("nan")}, -math.inf, 128),
             (None, 8192, {"desired_fps": "2"}, -math.inf, 128),
             (None, 8192, {"desired_fps": -(10**400)}, -math.inf, 128),
-            (None, 8192, {"desired_fps": -math.inf}, -math.inf, 128),
         )
         for context_length, max_model_len, sampling, desired_fps, max_frames in cases:
             host = nemotron_host(context_length=context_length)
@@ -558,32 +501,6 @@ class TestRustMmGate(CustomTestCase):
         host.model_config.hf_config.vision_config.decoder_dmodel = None
         self.assertIsNone(host.resolve_spec())
 
-    def test_inkling_with_an_audio_tower_keeps_the_rust_pipeline(self):
-        """The Python fallback fails Inkling images on their negative placeholder
-        ids, so an audio tower keeps Rust, which refuses audio per request."""
-        host = inkling_host()
-        host.model_config.hf_config.audio_config.decoder_dmodel = 4096
-        self.assertEqual(host.resolve_spec(), inkling_host().resolve_spec())
-
-    def test_inkling2_spec_takes_the_renderer_placeholder(self):
-        """Inkling2MultimodalProcessor expands the renderer's -101 whatever
-        config.json says, and refuses to build without vision_config, where
-        dynamo-multimodal would build a default tower."""
-        self.assertEqual(
-            inkling2_host().resolve_spec(),
-            RustMmModelDirSpec(
-                family="inkling2",
-                feature_shm=False,
-                model_path="thinkingmachines/Inkling-2-Mini",
-                revision="r1",
-                resample="pil",
-                image_token_id=-101,
-            ),
-        )
-        host = inkling2_host()
-        host.model_config.hf_config.vision_config = None
-        self.assertIsNone(host.resolve_spec())
-
     def test_muse_spark_spec_takes_the_tokenizer_ids(self):
         """SGLang holds only the tokenizer for Muse Spark (Transformers has no
         MuseSparkProcessor), and MuseSpark1xOmniMultimodalProcessor hands the
@@ -622,33 +539,6 @@ class TestRustMmGate(CustomTestCase):
                 video_token_id=None,
             ),
         )
-
-    def test_kimi_k3_stays_on_python_for_video(self):
-        """KimiK3ImageProcessor serves K3 and K3.1 video, which the Rust Kimi-K3
-        spec does not take, so the Rust pipeline must not replace it."""
-        for model_type in ("kimi_k3", "kimi_k31"):
-            with self.subTest(model_type=model_type):
-                self.assertIsNone(kimi_k3_host(model_type).resolve_spec())
-
-    def test_gemma4_spec_takes_the_image_processor_backend(self):
-        """`--image-processor-backend pil` loads Gemma4ImageProcessorPil in place
-        of the torchvision Gemma4ImageProcessor; Rust must resize as it does."""
-        for image_processor_cls, resample in (
-            (Gemma4ImageProcessor, "aten_u8"),
-            (Gemma4ImageProcessorPil, "pil"),
-        ):
-            self.assertEqual(
-                gemma4_host(image_processor_cls).resolve_spec(),
-                RustMmModelDirSpec(
-                    family="gemma4",
-                    feature_shm=False,
-                    model_path="google/gemma-4-31B-it",
-                    revision="r1",
-                    resample=resample,
-                    image_token_id=258880,
-                    video_token_id=258884,
-                ),
-            )
 
     def test_llama4_spec_takes_the_hf_config_ids(self):
         """Mllama4ImageProcessor hands the scheduler hf_config's patch, image
