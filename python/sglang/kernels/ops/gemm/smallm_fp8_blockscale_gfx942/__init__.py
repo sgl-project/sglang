@@ -27,19 +27,80 @@ SHAPES = {
     (6144, 4096): (16, 2),
 }
 Tile = collections.namedtuple(
-    "Tile", "min_m max_m co block_n threads d quant_in_kernel per_m"
+    "Tile",
+    "min_m max_m co block_n threads d quant_in_kernel per_m symbol block_m",
+    defaults=(None, 16),
 )
 SHAPES_TILED = {
     (7168, 2048): (
         Tile(1, 16, "smallm_fp8_bs_gfx942_n7168_k2048_q.co", 32, 512, 2, True, True),
-        Tile(17, 64, "smallm_fp8_bs_gfx942_n7168_k2048.co", 16, 256, 2, False, False),
+        Tile(
+            17,
+            64,
+            "smallm_fp8_bs_gfx942_n7168_k2048_m64.co",
+            64,
+            128,
+            0,
+            False,
+            False,
+            "fmu_dsr1_o_x64",
+            32,
+        ),
+        Tile(
+            65,
+            160,
+            "smallm_fp8_bs_gfx942_n7168_k2048_m160.co",
+            128,
+            256,
+            0,
+            False,
+            False,
+            "fmu_dsr1_o_x128",
+            32,
+        ),
+        Tile(
+            161,
+            256,
+            "smallm_fp8_bs_gfx942_n7168_k2048_m256.co",
+            256,
+            512,
+            0,
+            True,
+            False,
+            "fmu_dsr1_o_f256",
+            32,
+        ),
     ),
     (3072, 1536): (
         Tile(1, 16, "smallm_fp8_bs_gfx942_n3072_k1536_q.co", 16, 768, 1, True, True),
         Tile(
             17, 32, "smallm_fp8_bs_gfx942_n3072_k1536_q_m32.co", 32, 768, 1, True, False
         ),
-        Tile(33, 128, "smallm_fp8_bs_gfx942_n3072_k1536.co", 16, 256, 2, False, False),
+        Tile(33, 64, "smallm_fp8_bs_gfx942_n3072_k1536.co", 16, 256, 2, False, False),
+        Tile(
+            65,
+            192,
+            "smallm_fp8_bs_gfx942_n3072_k1536_m192.co",
+            64,
+            128,
+            0,
+            False,
+            False,
+            "fmu_dsr1_b_x64",
+            32,
+        ),
+        Tile(
+            193,
+            256,
+            "smallm_fp8_bs_gfx942_n3072_k1536_m256.co",
+            128,
+            256,
+            0,
+            True,
+            False,
+            "fmu_dsr1_b_x128f",
+            32,
+        ),
     ),
     (2112, 7168): (
         Tile(
@@ -59,11 +120,13 @@ SHAPES_TILED = {
             129,
             256,
             "smallm_fp8_bs_gfx942_n2112_k7168_m256.co",
-            16,
+            64,
             256,
-            2,
+            0,
             False,
             False,
+            "fmu_dsr1_a_x64k4",
+            32,
         ),
     ),
 }
@@ -177,7 +240,10 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         return out
     rq = next(r for r in (1, 2, 4, 8, 16) if r >= M) if tile.per_m else 16
     p = tile.threads // 64
-    name = f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
+    name = (
+        tile.symbol
+        or f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
+    )
     fn = _kernel((tile.co, rq), tile.co, name, x.device)
     if fn is None:
         return None
@@ -199,6 +265,6 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         M,
         None,
     )
-    nt = (N // tile.block_n) * ((M + 15) // 16)
+    nt = (N // tile.block_n) * ((M + tile.block_m - 1) // tile.block_m)
     fn.launch(8 * ((nt + 7) // 8), args, stream, block=tile.threads)
     return out
