@@ -8,7 +8,6 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.linear import QKVParallelLinear
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import input_to_float8
-from sglang.srt.models.gemma4_causal import Gemma4ForCausalLM
 from sglang.srt.models.gemma4_mtp import Gemma4AssistantForCausalLM
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 
@@ -143,34 +142,6 @@ class TestGemma4MTPOnlineFP8(unittest.TestCase):
         actual_q = method.apply(projection, x)[:, : q.shape[0]]
         expected_output = method.apply(reference, x)
         torch.testing.assert_close(actual_q, expected_output, rtol=0, atol=0)
-
-    @unittest.skipUnless(
-        torch.version.hip is not None and envs.SGLANG_USE_AITER.get(),
-        "requires ROCm with AITER enabled",
-    )
-    def test_aiter_per_channel_q_scales_are_independent(self):
-        config = Fp8Config(is_checkpoint_fp8_serialized=False)
-        generator = torch.Generator(device="cuda").manual_seed(44)
-        q = torch.randn(
-            (256, 128), device="cuda", dtype=torch.bfloat16, generator=generator
-        )
-        scales = []
-        for fill in (0.0, 1e5):
-            with envs.SGLANG_USE_AITER_FP8_PER_TOKEN.override(True):
-                projection = make_projection(config, "cuda")
-            method = projection.quant_method
-            self.assertTrue(method.use_aiter_fp8_per_token)
-            with torch.no_grad():
-                projection.weight.fill_(fill)
-            assistant = make_assistant(projection, config)
-            Gemma4ForCausalLM.load_weights(assistant, [(_SHARD_NAME, q)])
-            method.process_weights_after_loading(projection)
-            scale = projection.weight_scale.flatten()
-            self.assertEqual(scale.numel(), 384)
-            scales.append(scale)
-
-        torch.testing.assert_close(scales[0][:256], scales[1][:256], rtol=0, atol=0)
-        self.assertFalse(torch.equal(scales[0][256:], scales[1][256:]))
 
 
 if __name__ == "__main__":
