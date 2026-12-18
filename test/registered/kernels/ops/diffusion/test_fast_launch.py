@@ -18,6 +18,10 @@ from triton.runtime.jit import JITFunction
 from sglang.kernels.kda_kernels.layernorm_modulate_triton import (
     fused_layernorm_modulate_raw,
 )
+from sglang.kernels.ops.diffusion import (
+    prepare_rmsnorm_rope_rotate_half_fp32,
+    triton_one_pass_rms_norm,
+)
 from sglang.kernels.ops.diffusion.activation.sana_conv_post_triton import (
     fused_bias_glu,
     fused_bias_silu,
@@ -107,6 +111,12 @@ def _fp32(*shape):
     return torch.randn(*shape, device="cuda", dtype=torch.float32)
 
 
+def _rmsnorm_rope(*args):
+    launch = prepare_rmsnorm_rope_rotate_half_fp32(*args)
+    assert launch is not None
+    return launch()
+
+
 def _qkv_slices(tokens, heads):
     """q and k of a fused qkv projection: strided tokens, packed heads."""
     qkv = _bf16(1, tokens, 3 * heads * 128)
@@ -131,6 +141,26 @@ WRAPPERS = {
     "rmsnorm_modulate_video": lambda: (
         fused_rmsnorm_scale_shift_bitexact,
         (_bf16(2, 1536, 4096), _bf16(4096), _bf16(2, 1, 4096), _bf16(2, 1, 4096), EPS),
+    ),
+    "one_pass": lambda: (
+        triton_one_pass_rms_norm,
+        (_bf16(1, 257, 8, 128), _bf16(128), EPS),
+    ),
+    "one_pass_packed": lambda: (
+        triton_one_pass_rms_norm,
+        (_qkv_slices(257, 8)[1], _bf16(128), EPS),
+    ),
+    "rmsnorm_rope": lambda: (
+        _rmsnorm_rope,
+        (
+            _bf16(1, 257, 8, 128),
+            _bf16(1, 257, 8, 128),
+            _bf16(128),
+            _bf16(128),
+            _fp32(257, 128),
+            _fp32(257, 128),
+            EPS,
+        ),
     ),
     "rmsnorm_scale": lambda: (
         rmsnorm_scale,
@@ -322,6 +352,8 @@ MODES = {"no_grad": torch.no_grad, "inference_mode": torch.inference_mode}
 @pytest.mark.parametrize("mode", sorted(MODES))
 @pytest.mark.parametrize("name", sorted(WRAPPERS))
 def test_replay_matches_wrapper_without_running_it(monkeypatch, name, mode):
+    if torch.version.hip and name in ("one_pass", "one_pass_packed", "rmsnorm_rope"):
+        pytest.skip("NVIDIA-only launch replay")
     with MODES[mode]():
         fn, args = WRAPPERS[name]()
         fn(*args)  # records this signature
@@ -330,6 +362,20 @@ def test_replay_matches_wrapper_without_running_it(monkeypatch, name, mode):
 
         monkeypatch.setattr(JITFunction, "run", _no_jit)
         assert _equal(fn(*fresh), expected)
+
+
+@torch.no_grad()
+def test_one_pass_padded_batch_refreshes_contiguous_copy(monkeypatch):
+    # The launcher must never reuse a temporary from a previous invocation.
+    def reject_replay(*args):
+        pytest.fail("Padded inputs must materialize a fresh contiguous copy")
+
+    monkeypatch.setattr(fast_launch._Plan, "replay", reject_replay)
+    weight = _bf16(128)
+    for _ in range(2):
+        x = _bf16(2, 35, 16, 128)[:, 1:34, :8]
+        expected = _normal_path(monkeypatch, triton_one_pass_rms_norm, (x, weight))
+        assert torch.equal(triton_one_pass_rms_norm(x, weight), expected)
 
 
 @triton.jit
@@ -556,9 +602,14 @@ def test_compile_traces_the_wrapper(monkeypatch, name, backend):
         "head_gate_video",
         "rmsnorm_modulate_audio",
         "rmsnorm_modulate_video",
+        "one_pass",
+        "one_pass_packed",
+        "rmsnorm_rope",
     ],
 )
 def test_production_wrapper_capture_uses_updated_inputs(monkeypatch, name):
+    if torch.version.hip and name == "rmsnorm_rope":
+        pytest.skip("Fused RMSNorm and RoPE requires NVIDIA CUDA")
     fn, args = WRAPPERS[name]()
     fn(*args)
     graph = torch.cuda.CUDAGraph()
@@ -570,7 +621,7 @@ def test_production_wrapper_capture_uses_updated_inputs(monkeypatch, name):
     expected = _normal_path(monkeypatch, fn, args)
     graph.replay()
     torch.cuda.synchronize()
-    assert torch.equal(actual, expected)
+    assert _equal(actual, expected)
 
 
 @torch.no_grad()

@@ -161,15 +161,18 @@ def prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, eps):
     ):
         return None
 
-    def launch():
-        _, seq, heads, dim = q.shape
-        rows = q.numel() // dim
-        block = min(16, triton.next_power_of_2(max(1, rows // 512)))
-        out_q, out_k = torch.empty_like(q), torch.empty_like(k)
-        with torch.cuda.device(q.device):
-            _rmsnorm_rope_rotate_half_fp32_kernel[(triton.cdiv(rows, block), 2)](
-                q, k, wq, wk, cos, sin, out_q, out_k, rows, seq, heads, eps, block
-            )
-        return out_q, out_k
+    return lambda: _launch_rmsnorm_rope(q, k, wq, wk, cos, sin, eps)
 
-    return launch
+
+# Keep the plan across prepare calls, with fresh tensors supplied on every launch.
+@replay_launches
+def _launch_rmsnorm_rope(q, k, wq, wk, cos, sin, eps):
+    _, seq, heads, dim = q.shape
+    rows = q.numel() // dim
+    block = min(16, triton.next_power_of_2(max(1, rows // 512)))
+    out_q, out_k = torch.empty_like(q), torch.empty_like(k)
+    with torch.cuda.device(q.device):
+        _rmsnorm_rope_rotate_half_fp32_kernel[(triton.cdiv(rows, block), 2)](
+            q, k, wq, wk, cos, sin, out_q, out_k, rows, seq, heads, eps, block
+        )
+    return out_q, out_k
