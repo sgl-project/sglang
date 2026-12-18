@@ -236,22 +236,41 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("capability", "shared_mem", "hip", "expected"),
+    ("capability", "shared_mem", "hip", "has_fa2", "expected"),
     [
-        ((8, 9), 101376, False, True),
-        ((8, 6), 101376, False, True),
-        ((8, 0), 167936, False, False),
-        ((9, 0), 232448, False, False),
-        ((12, 1), 101376, False, False),
-        ((9, 4), 65536, True, True),
+        ((8, 9), 101376, False, False, True),
+        ((8, 9), 101376, False, True, False),
+        ((8, 6), 101376, False, False, True),
+        ((8, 6), 101376, False, True, False),
+        ((8, 0), 167936, False, False, False),
+        ((9, 0), 232448, False, False, False),
+        ((12, 1), 101376, False, False, False),
+        ((9, 4), 65536, True, False, True),
     ],
-    ids=["sm89-l20", "sm86", "sm80-a100", "sm90-hopper", "sm121-gb10", "hip"],
+    ids=[
+        "sm89-l20-no-fa2",
+        "sm89-l20-with-fa2",
+        "sm86-no-fa2",
+        "sm86-with-fa2",
+        "sm80-a100",
+        "sm90-hopper",
+        "sm121-gb10",
+        "hip",
+    ],
 )
 def test_qsa_triton_packed_decode_arch_and_smem_gate(
-    monkeypatch, capability, shared_mem, hip, expected
+    monkeypatch, capability, shared_mem, hip, has_fa2, expected
 ):
-    gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
-    gate.cache_clear()
+    smem_gate = qsa_backend_module._has_insufficient_smem_for_fa4_sm80
+    fa2_gate = qsa_backend_module._has_external_flash_attn
+    smem_gate.cache_clear()
+    fa2_gate.cache_clear()
+    if has_fa2:
+        flash_attn = ModuleType("flash_attn")
+        flash_attn.flash_attn_varlen_func = object()
+        monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
+    else:
+        monkeypatch.setitem(sys.modules, "flash_attn", None)
     monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
     monkeypatch.setattr(
         torch.cuda, "get_device_capability", lambda _idx=None: capability
@@ -268,7 +287,8 @@ def test_qsa_triton_packed_decode_arch_and_smem_gate(
             is expected
         )
     finally:
-        gate.cache_clear()
+        smem_gate.cache_clear()
+        fa2_gate.cache_clear()
 
 
 def test_qsa_sm121_compaction_and_attention_match_sparse_reference():
