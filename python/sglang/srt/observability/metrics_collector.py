@@ -148,6 +148,8 @@ class SchedulerStats:
     # PD disaggregation
     num_prefill_bootstrap_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_prefill_inflight_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    # Bootstrap requests decode reserved KV for, waiting on a prefill metadata buffer.
+    num_prefill_bootstrap_reserved_reqs: int = 0
     num_decode_prealloc_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
@@ -582,6 +584,11 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_prefill_inflight_queue_reqs = recent_gauge(
             "sglang:num_prefill_inflight_queue_reqs",
             "The number of requests in the prefill inflight queue.",
+        )
+        self.num_prefill_bootstrap_reserved_reqs = recent_gauge(
+            "sglang:num_prefill_bootstrap_reserved_reqs",
+            "The number of prefill bootstrap requests decode has "
+            "reserved KV for, waiting on a prefill metadata buffer.",
         )
         self.scheduler_iterations = counter(
             "sglang:scheduler_iterations_total",
@@ -1646,6 +1653,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self._log_gauge_queue_count(
             self.num_prefill_inflight_queue_reqs, stats.num_prefill_inflight_queue_reqs
+        )
+        self._log_gauge(
+            self.num_prefill_bootstrap_reserved_reqs,
+            stats.num_prefill_bootstrap_reserved_reqs,
         )
         self._log_gauge_queue_count(
             self.num_decode_prealloc_queue_reqs, stats.num_decode_prealloc_queue_reqs
