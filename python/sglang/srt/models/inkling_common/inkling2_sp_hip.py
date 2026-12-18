@@ -35,8 +35,9 @@ _GATHER_ROW_BYTES = 3 * 2
 
 
 class _Comms:
-    """The layers' collectives alternate AG RS AG RS on one QuickRsAg, as it requires; the final hidden gather
-    (one extra AG per step) goes through PyNccl, which has no alternation rule."""
+    """The layers' collectives alternate AG RS AG RS on one QuickRsAg, as it requires; the gathers of the final
+    hidden and of any captured hidden states (extra all-gathers per step) go through PyNccl, which has no
+    alternation rule."""
 
     def __init__(self, max_tokens: int, hidden: int):
         group = get_parallel().attn_tp_group
@@ -140,8 +141,9 @@ class SpStep(msgspec.Struct):
         return full[..., : self.tokens, :]
 
     def gather_hidden(self, block: torch.Tensor) -> torch.Tensor:
-        """The step's final hidden rows from every rank's (S, H) block -> (T, H), exactly. Not on the layers'
-        QuickRsAg: one more all-gather per step would break its RS / AG alternation from the next step on."""
+        """The step's rows of a hidden state (the final one, or a captured one) from every rank's (S, H) block
+        -> (T, H), exactly. Not on the layers' QuickRsAg: an extra all-gather would break its RS / AG alternation
+        from the next step on."""
         full = block.new_empty((self.padded, *block.shape[1:]))
         with self.comms.pynccl.change_state(enable=True):
             self.comms.pynccl.all_gather(full, block.contiguous())

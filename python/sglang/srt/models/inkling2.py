@@ -559,8 +559,8 @@ class Inkling2CausalLLM(nn.Module):
                     captures.append(hidden.to(self.lm_head.weight.dtype))
                 return hidden, captures.finalize()
             return hidden
-        if self._sp_applies(forward_batch, hidden.shape[0], captures):
-            return self._forward_sp(hidden, positions, forward_batch)
+        if self._sp_applies(forward_batch, hidden.shape[0]):
+            return self._forward_sp(hidden, positions, forward_batch, captures)
         state = Inkling2AttnResState(self.attn_res, hidden)
         if self.config.loop_config is None:
             for i, layer in enumerate(self.layers):
@@ -597,23 +597,27 @@ class Inkling2CausalLLM(nn.Module):
             return hidden, captures.finalize()
         return hidden
 
-    def _sp_applies(self, forward_batch, tokens, captures):
+    def _sp_applies(self, forward_batch, tokens):
         return (
             self.sp_prefill
-            and captures is None
             and inkling2_sp_hip.applies(forward_batch, tokens)
             # AITER's state exists once the weights are loaded and prepared.
             and all(layer.mlp.experts.aiter_moe is not None for layer in self.layers)
         )
 
-    def _forward_sp(self, hidden, positions, forward_batch):
+    def _forward_sp(self, hidden, positions, forward_batch, captures):
         conv_meta = get_attn_backend().conv_state_metadata(0, forward_batch)
         with inkling2_sp_hip.step(forward_batch, hidden.shape[0], conv_meta) as sp:
             state = Inkling2AttnResState(self.attn_res, sp.window(hidden))
-            for layer in self.layers:
+            for i, layer in enumerate(self.layers):
+                self._capture(captures, i, state, sp)
                 layer(state, positions, forward_batch)
             out = self.norm(state.compute_output())
-            return sp.gather_hidden(sp.block(out))
+            hidden = sp.gather_hidden(sp.block(out))
+            if captures is not None:
+                captures.append(hidden.to(self.lm_head.weight.dtype))
+                return hidden, captures.finalize()
+            return hidden
 
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
@@ -644,9 +648,13 @@ class Inkling2CausalLLM(nn.Module):
             if layer.controllers is not None and layer.controller_weights is None:
                 layer.controller_weights = stack_controller_weights(layer.controllers)
 
-    def _capture(self, captures, visit, state):
+    def _capture(self, captures, visit, state, sp=None):
         if captures is not None and visit in self.layers_to_capture:
-            captures.append(state.partial.to(self.lm_head.weight.dtype))
+            partial = state.partial.to(self.lm_head.weight.dtype)
+            if sp is not None:
+                # SP prefill: every rank's block of the window, gathered exactly into the step's rows.
+                partial = sp.gather_hidden(sp.block(partial))
+            captures.append(partial)
 
     def _run_loop(self, state, positions, forward_batch, captures):
         """Prelude once, the core num_passes times, then the coda once.
