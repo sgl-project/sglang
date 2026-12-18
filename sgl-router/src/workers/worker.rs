@@ -106,6 +106,7 @@ pub struct DpRankGuard {
     inflight: Arc<[AtomicUsize]>,
     rank: usize,
     stamp: Option<(Arc<[SlotRegistry]>, u64)>,
+    pub(crate) prefill: Option<Box<crate::policies::dp_rank::Reservation>>,
 }
 
 impl Drop for DpRankGuard {
@@ -276,6 +277,7 @@ pub struct Worker {
     dp_rank_slots: Arc<[SlotRegistry]>,
     /// Round-robin position over this worker's DP ranks.
     dp_rank_turn: AtomicUsize,
+    pub(crate) prefill_balance: crate::policies::dp_rank::PrefillBalance,
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
@@ -334,6 +336,7 @@ impl Worker {
                 .map(|_| SlotRegistry::default())
                 .collect(),
             dp_rank_turn: AtomicUsize::new(0),
+            prefill_balance: Default::default(),
             openai,
             supports_inline_system,
             prefill_answers_alone,
@@ -487,6 +490,7 @@ impl Worker {
             inflight: Arc::clone(&self.dp_rank_inflight),
             rank,
             stamp,
+            prefill: None,
         }
     }
 

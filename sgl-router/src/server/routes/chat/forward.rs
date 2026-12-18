@@ -10,7 +10,9 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
+use crate::policies::dp_rank::{
+    expected_rank_tokens, select_dp_rank, PrefillKey, PromptGuard, Reservation,
+};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::{ClosedConnection, Proxy};
@@ -43,6 +45,12 @@ const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url")
 // SGLang's DP controller dispatches to this rank; it outranks `routed_dp_rank` in the body.
 const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-parallel-rank");
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
+
+struct ResponseGuards {
+    _load: LoadGuards,
+    _reservation: Option<Box<Reservation>>,
+    first_byte_prompt: Option<PromptGuard>,
+}
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
 #[derive(Clone)]
@@ -246,9 +254,10 @@ async fn dispatch_once<T: Transport>(
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
-    let prefill_rank = (dp_aware && !unpin_prefill)
+    let (prefill_rank, mut prefill_guard) = (dp_aware && !unpin_prefill)
         .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
-        .flatten();
+        .flatten()
+        .unzip();
 
     // Track worker occupancy and the prompt's contribution to active load.
     let worker_load_guard = if track_dispatch_timestamps {
@@ -309,11 +318,15 @@ async fn dispatch_once<T: Transport>(
         None,
         pd_closed,
     );
-    let prefill_load_guards = (
-        worker_load_guard,
-        active_request_guard,
-        prefill_rank.map(|rank| rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
-    );
+    // Session affinity follows the response, even if PD prefill finishes early.
+    // A fan-out stream's first chunk only accounts for one item, so keep its
+    // whole prompt charge in the reservation until the response ends.
+    let mut reservation = prefill_guard.as_mut().and_then(|g| g.prefill.take());
+    let mut prompt = reservation
+        .as_mut()
+        .filter(|_| !request.fans_out)
+        .and_then(|r| r.prompt.take());
+    let prefill_load_guards = (worker_load_guard, active_request_guard, prefill_guard);
 
     // In PD mode, prefill runs independently and decode supplies the client response.
     let stream_abort = CancellationToken::new();
@@ -330,7 +343,7 @@ async fn dispatch_once<T: Transport>(
                 path,
                 prefill_leg,
                 engine_rid.clone(),
-                prefill_load_guards,
+                (prefill_load_guards, prompt.take()),
                 bootstrap.room,
                 stream_abort.clone(),
                 decode_slot.clone(),
@@ -395,7 +408,11 @@ async fn dispatch_once<T: Transport>(
         path,
         response_leg,
         engine_rid.as_deref(),
-        response_load_guards,
+        ResponseGuards {
+            _load: response_load_guards,
+            _reservation: reservation,
+            first_byte_prompt: prompt,
+        },
         &metrics,
         expiration_token.clone(),
         stream_abort,
@@ -499,15 +516,20 @@ impl Drop for ReleaseOnDrop {
 
 fn release_on_first_byte(
     slot: Option<DecodeSlot>,
+    guards: &mut ResponseGuards,
     first_byte: Box<dyn FnOnce() + Send + 'static>,
 ) -> Box<dyn FnOnce() + Send + 'static> {
-    match slot {
-        Some(slot) => Box::new(move || {
-            slot.release();
-            first_byte();
-        }),
-        None => first_byte,
+    let prompt = guards.first_byte_prompt.take();
+    if slot.is_none() && prompt.is_none() {
+        return first_byte;
     }
+    Box::new(move || {
+        drop(prompt);
+        if let Some(slot) = slot {
+            slot.release();
+        }
+        first_byte();
+    })
 }
 
 /// How the selected workers are reached: HTTP clients over HTTP, gRPC clients over gRPC.
@@ -532,7 +554,7 @@ trait Transport: Clone + Send + Sync + 'static {
         path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        load_guards: LoadGuards,
+        load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
@@ -633,7 +655,7 @@ impl Transport for Http {
         path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        load_guards: LoadGuards,
+        load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
@@ -749,25 +771,25 @@ impl Transport for Grpc {
         _path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        load_guards: LoadGuards,
+        mut load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
         decode_slot: Option<DecodeSlot>,
     ) -> Result<Self::Response, ApiError> {
-        let (guards, on_first_byte, on_stream_end): (Box<dyn Send + 'static>, _, _) =
-            if metrics.streaming {
-                (
-                    Box::new((load_guards, metrics.stream_duration_guard())),
-                    Some(release_on_first_byte(
-                        decode_slot,
-                        metrics.first_byte_callback(),
-                    )),
-                    Some(metrics.stream_end_callback(worker.url.clone())),
-                )
-            } else {
-                (Box::new(load_guards), None, None)
-            };
+        let (guards, on_first_byte, on_stream_end): (Box<dyn Send + 'static>, _, _) = if metrics
+            .streaming
+        {
+            let first_byte =
+                release_on_first_byte(decode_slot, &mut load_guards, metrics.first_byte_callback());
+            (
+                Box::new((load_guards, metrics.stream_duration_guard())),
+                Some(first_byte),
+                Some(metrics.stream_end_callback(worker.url.clone())),
+            )
+        } else {
+            (Box::new(load_guards), None, None)
+        };
         ctx.proxy
             .forward_grpc(
                 worker,
@@ -847,7 +869,7 @@ fn prompt_dp_rank(
     request: &PreparedRequest,
     headers: &HeaderMap,
     worker: &Worker,
-) -> Option<u32> {
+) -> Option<(u32, DpRankGuard)> {
     if worker.dp_ranks() <= 1 {
         return None;
     }
@@ -857,31 +879,64 @@ fn prompt_dp_rank(
         .affinity
         .as_ref()
         .map(|c| c.session_id_header.as_str());
-    let key = [sticky, session]
-        .into_iter()
-        .flatten()
-        .find_map(|name| nonempty_header(headers, name));
-    let placement = match (key, &ctx.dp_rank_prefix_provider, &request.tokens) {
+    let sticky = sticky.and_then(|name| nonempty_header(headers, name));
+    let key = sticky.or_else(|| session.and_then(|name| nonempty_header(headers, name)));
+    let balance = model.dp_rank_policy == DpRankPolicy::LeastPrefill;
+    let placement = match (
+        key.filter(|_| !balance),
+        &ctx.dp_rank_prefix_provider,
+        &request.tokens,
+    ) {
         (None, Some(provider), Some(tokens)) => {
             provider.rank_depths(&tokens.ids, &request.cache_namespace, &worker.url)
         }
         _ => RankDepths::default(),
     };
-    let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
-    let rank = select_dp_rank(
-        worker,
-        key,
-        &placement.depths,
-        placement.preferred,
-        &rank_tokens,
-        model.dp_rank_policy,
-    );
-    if let (Some(rank), Some(provider), Some(tokens)) =
-        (rank, &ctx.dp_rank_prefix_provider, &request.tokens)
-    {
+    let (rank, guard) = if balance {
+        let loads = ctx
+            .engine_reported_load
+            .fresh_rank_loads(&worker.url, Instant::now());
+        let mut uncached = vec![request.input_token_count as u64; worker.dp_ranks() as usize];
+        if let Some(size) = ctx
+            .dp_rank_prefix_provider
+            .as_ref()
+            .and_then(|p| p.tokens_per_block())
+        {
+            for &(r, blocks) in &placement.depths {
+                if let Some(cost) = uncached.get_mut(r as usize) {
+                    *cost = cost
+                        .saturating_sub(blocks.saturating_mul(size) as u64)
+                        .max(1);
+                }
+            }
+        }
+        let ttl = model.affinity.as_ref().map_or(0, |c| c.session_idle_secs);
+        worker.prefill_balance.reserve(
+            worker,
+            sticky
+                .map(PrefillKey::Sticky)
+                .or_else(|| key.map(PrefillKey::Session)),
+            std::time::Duration::from_secs(ttl),
+            loads.as_deref().unwrap_or_default(),
+            &uncached,
+            placement.preferred,
+        )
+    } else {
+        let rank_tokens = rank_tokens(ctx, worker, model.dp_rank_policy);
+        let rank = select_dp_rank(
+            worker,
+            key,
+            &placement.depths,
+            placement.preferred,
+            &rank_tokens,
+            model.dp_rank_policy,
+        )?;
+        (rank, rank_guard(worker, rank, model.dp_rank_policy))
+    };
+    if let (Some(provider), Some(tokens)) = (&ctx.dp_rank_prefix_provider, &request.tokens) {
         provider.record_rank(&tokens.ids, &request.cache_namespace, &worker.url, rank);
     }
-    rank
+    Some((rank, guard))
 }
 
 /// KV tokens per rank of `worker` when `policy` is `least_tokens`: what each
@@ -1040,7 +1095,7 @@ fn spawn_prefill_request<T: Transport>(
     path: &'static str,
     leg: Leg,
     engine_rid: Option<String>,
-    load_guards: LoadGuards,
+    load_guards: (LoadGuards, Option<PromptGuard>),
     bootstrap_room: u64,
     stream_abort: CancellationToken,
     slot: Option<DecodeSlot>,
@@ -1207,17 +1262,18 @@ async fn forward_to_response_worker(
     headers: &HeaderMap,
     body: Bytes,
     engine_rid: Option<&str>,
-    load_guards: LoadGuards,
+    mut load_guards: ResponseGuards,
     metrics: &DispatchMetrics,
     expiration: CancellationToken,
     stream_abort: CancellationToken,
     decode_slot: Option<DecodeSlot>,
 ) -> Result<Response<Body>, ApiError> {
     if metrics.streaming {
+        let first_byte =
+            release_on_first_byte(decode_slot, &mut load_guards, metrics.first_byte_callback());
         // Load and duration guards live until the SSE pump ends, not just until headers arrive.
         let stream_guards: Box<dyn Send + 'static> =
             Box::new((load_guards, metrics.stream_duration_guard()));
-        let first_byte = release_on_first_byte(decode_slot, metrics.first_byte_callback());
         ctx.proxy
             .forward_streaming_to(
                 &worker.url,

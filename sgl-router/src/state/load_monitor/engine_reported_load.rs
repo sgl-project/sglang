@@ -95,10 +95,16 @@ pub struct EngineReportedWorkerLoad {
     pub captured_at: Instant,
 }
 
-/// One DP rank's fresh engine reading, for `--dp-rank-policy least_tokens`.
+/// One DP rank's fresh engine reading for token-based rank selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RankLoad {
     pub rank: u32,
+    /// Absent on legacy publishers. A missing reading does not mean an idle rank.
+    pub waiting_uncached: Option<u64>,
+    /// Cumulative uncached tokens prefilled by this rank, available with `waiting_uncached`.
+    pub total_prefill_uncached_tokens: u64,
+    /// The publisher started counting PD bootstrap prompts with the telemetry extension.
+    pub includes_bootstrap: bool,
     /// KV tokens the rank has committed: in use, plus the prompt tokens of
     /// requests it holds but has not allocated for yet (the V4 feed's
     /// `num_total_tokens`); KV tokens in use alone from an older publisher.
@@ -619,8 +625,8 @@ impl EngineReportedLoadTable {
             .collect()
     }
 
-    /// One fresh reading per DP rank of one worker, in rank order, for
-    /// `--dp-rank-policy least_tokens`. `None` unless every rank the worker
+    /// One fresh reading per DP rank of one worker, in rank order.
+    /// `None` unless every rank the worker
     /// advertised (or, with no advertisement, every rank observed) is fresh,
     /// by the same rule as [`Self::capture_snapshot`]: a silent rank must not
     /// look idle and draw traffic. Read at selection time rather than from
@@ -636,6 +642,15 @@ impl EngineReportedLoadTable {
             let fresh = now.saturating_duration_since(*at) <= self.freshness;
             let reading = RankLoad {
                 rank: entry.key().1,
+                includes_bootstrap: load.telemetry.is_some(),
+                waiting_uncached: load
+                    .native_cache
+                    .as_ref()
+                    .map(|n| n.num_waiting_uncached_tokens),
+                total_prefill_uncached_tokens: load
+                    .native_cache
+                    .as_ref()
+                    .map_or(0, |n| n.total_prefill_uncached_tokens),
                 // Queued requests hold no KV yet, so in-use tokens alone make
                 // a rank with a deep queue look lightest.
                 num_tokens: load
@@ -926,7 +941,7 @@ mod tests {
             num_waiting_uncached_tokens: 0,
             num_total_tokens: 900,
             max_running_requests: 8,
-            total_prefill_uncached_tokens: 0,
+            total_prefill_uncached_tokens: 1200,
             total_prefill_busy_us: 0,
         };
         let total = LoadStat {
@@ -935,6 +950,8 @@ mod tests {
         };
         t.set("http://w:30000", 0, total, later);
         assert_eq!(tokens(later).unwrap()[0], (0, 900));
+        let ranks = t.fresh_rank_loads("http://w:30000", later).unwrap();
+        assert_eq!(ranks[0].total_prefill_uncached_tokens, 1200);
     }
 
     #[test]
