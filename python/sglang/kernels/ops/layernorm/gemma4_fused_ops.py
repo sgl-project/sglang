@@ -32,7 +32,7 @@ def _gemma_rmsnorm_residual_kernel(
 
     When HAS_SCALAR is True, also multiplies by a scalar loaded from Scalar_ptr.
     """
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
 
@@ -104,7 +104,7 @@ def _gemma_dual_rmsnorm_residual_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Fused: out = (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar"""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
 
