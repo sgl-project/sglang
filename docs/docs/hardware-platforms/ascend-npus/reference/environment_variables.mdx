@@ -43,6 +43,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_FUSED_INDEXER_PREP</code></td>
+      <td>Enables Triton-Ascend fused Q/K preprocessing (partial RoPE, 128-point Hadamard transform, and per-row INT8 dynamic quantization) with early TP query sharding for the DSA Lightning Indexer. Set to <code>1</code> to enable; defaults to separate CANN operators.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
