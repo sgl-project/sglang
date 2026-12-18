@@ -3409,7 +3409,7 @@ class KVCacheConfigurator:
                 if not self.is_draft_worker and is_kimi_k31(
                     self.model_config.hf_config
                 ):
-                    return partial(NPUDSATokenToKVPool, index_k_follows_kv=True)
+                    return partial(NPUDSATokenToKVPool, enable_index_k_sharding=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
         if _is_npu:

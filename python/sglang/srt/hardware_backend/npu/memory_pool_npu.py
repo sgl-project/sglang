@@ -1847,7 +1847,7 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         kv_scale_ue8m0: bool = False,
         fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
-        index_k_follows_kv: bool = False,
+        enable_index_k_sharding: bool = False,
     ):
         # Accepted for signature compatibility with the in-tree DSATokenToKVPool
         # contract; the NPU indexer kernels manage fp8 latent + fp32 per-tile
@@ -1861,8 +1861,10 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
         )
         unquantized_kv = dtype in (torch.bfloat16, torch.float16)
-        self.shard_index_k = index_k_follows_kv and get_parallel().attn_dcp_size > 1
-        self.pd_index_k_with_kv = index_k_follows_kv and unquantized_kv
+        self.shard_index_k = (
+            enable_index_k_sharding and get_parallel().attn_dcp_size > 1
+        )
+        self.pd_index_k_with_kv = enable_index_k_sharding and unquantized_kv
         # Hybrid PD registration also queries the optional compressed-tail state.
         # Ascend currently only supports the uncompressed index layout above.
         self.kpool_use_compress = False
