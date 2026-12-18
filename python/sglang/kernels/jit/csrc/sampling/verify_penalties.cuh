@@ -10,6 +10,8 @@
 
 #include <sgl_kernel/ptx/async.cuh>
 
+#include "penalties.cuh"
+
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
@@ -59,13 +61,6 @@ struct VerifyPenaltiesLayout {
   static_assert(32 % kVec == 0, "a thread's bitmap bits sit in one word");
 };
 
-SGL_DEVICE void verify_penalties_mark(uint32_t* bits, int64_t token, int32_t chunk_begin, uint32_t chunk) {
-  const int64_t local = token - chunk_begin;
-  if (0 <= local && local < chunk) {
-    atomicOr(&bits[local / 32], 1u << (local % 32));
-  }
-}
-
 template <int N>
 SGL_DEVICE void verify_penalties_wait_copies() {
   asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
@@ -75,64 +70,9 @@ SGL_DEVICE void verify_penalties_commit_copies() {
   asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-/// The division of torch.compile's `apply_scaling_penalties`, which is not IEEE-rounded.
-SGL_DEVICE float verify_penalties_div(float x, float y) {
-  float result;
-  asm("div.full.f32 %0, %1, %2;" : "=f"(result) : "f"(x), "f"(y));
-  return result;
-}
-
-struct VerifyPenalty {
-  float additive;
-  float scaling;
-};
-
-struct VerifyPenaltyCoefficients {
-  float frequency;
-  float presence;
-  float repetition;
-};
-
-/// The _rn intrinsics keep the compiler from contracting these into an FMA, to
-/// match the eager tables of `_compute_logit_penalties`.
-SGL_DEVICE VerifyPenalty
-verify_penalty(const VerifyPenaltiesParams& p, const VerifyPenaltyCoefficients& c, int32_t count, bool blocked) {
-  float additive = 0.0f;
-  if (p.frequency != nullptr) additive = __fadd_rn(additive, -__fmul_rn(static_cast<float>(count), c.frequency));
-  if (p.presence != nullptr) additive = __fadd_rn(additive, -(count > 0 ? c.presence : 0.0f));
-  if (p.min_new_tokens != nullptr) additive = __fadd_rn(additive, blocked ? -INFINITY : 0.0f);
-  return {additive, count > 0 ? c.repetition : 1.0f};
-}
-
-SGL_DEVICE float verify_scale(float x, float scaling) {
-  return x < 0.0f ? __fmul_rn(x, scaling) : verify_penalties_div(x, scaling);
-}
-
-/// One logit as non-speculative decoding penalizes it: `logits.add_` rounded to
-/// T, then the compiled `apply_scaling_penalties`, rounded on store.
-template <typename T>
-SGL_DEVICE T verify_penalize(T logit, VerifyPenalty penalty, bool has_additive, bool has_repetition) {
-  float x = device::cast<float>(logit);
-  if (has_additive) x = device::cast<float>(device::cast<T>(__fadd_rn(x, penalty.additive)));
-  if (has_repetition) x = verify_scale(x, penalty.scaling);
-  return device::cast<T>(x);
-}
-
-/// `verify_penalize` of two logits converted as a pair; bit i of `scaled` marks logit i scaled.
-template <typename T>
-SGL_DEVICE packed_t<T> verify_penalize_pair(
-    packed_t<T> logits, VerifyPenalty first, VerifyPenalty second, bool has_additive, uint32_t scaled) {
-  if (has_additive) {
-    const fp32x2_t x = device::cast<fp32x2_t>(logits);
-    logits = device::cast<packed_t<T>>(fp32x2_t{__fadd_rn(x.x, first.additive), __fadd_rn(x.y, second.additive)});
-  }
-  if (scaled != 0) {
-    fp32x2_t x = device::cast<fp32x2_t>(logits);
-    if (scaled & 1u) x.x = verify_scale(x.x, first.scaling);
-    if (scaled & 2u) x.y = verify_scale(x.y, second.scaling);
-    logits = device::cast<packed_t<T>>(x);
-  }
-  return logits;
+SGL_DEVICE Penalty
+verify_penalty(const VerifyPenaltiesParams& p, const PenaltyCoefficients& c, int32_t count, bool blocked) {
+  return compute_penalty(p.frequency != nullptr, p.presence != nullptr, p.min_new_tokens != nullptr, c, count, blocked);
 }
 
 /// One CTA per (vocab chunk, penalized request, group of `rows_per_cta` rows).
@@ -188,7 +128,7 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
     for (uint32_t e = 0; e < kVec; ++e)
       history_count[e] = v0 + e < vocab_size ? counts[v0 + e] : 0;
   }
-  const VerifyPenaltyCoefficients coefficients = {
+  const PenaltyCoefficients coefficients = {
       .frequency = p.frequency != nullptr ? p.frequency[penalty_index] : 0.0f,
       .presence = p.presence != nullptr ? p.presence[penalty_index] : 0.0f,
       .repetition = p.repetition != nullptr ? p.repetition[penalty_index] : 1.0f,
@@ -276,12 +216,12 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
       d += token[a] >= 0;
     }
     depth[j] = d;
-    if (parent[j] >= 0 && token[j] >= 0) verify_penalties_mark(path_bits, token[j], chunk_begin, kChunk);
+    if (parent[j] >= 0 && token[j] >= 0) penalty_mark_bit(path_bits, token[j], chunk_begin, kChunk);
   }
   // The host pads stop ids with vocab_size, which a partial last chunk covers.
-  if (first_stop < vocab_size) verify_penalties_mark(stop_bits, first_stop, chunk_begin, kChunk);
+  if (first_stop < vocab_size) penalty_mark_bit(stop_bits, first_stop, chunk_begin, kChunk);
   for (int64_t i = tid + kVerifyPenaltiesThreads; i < num_stops; i += kVerifyPenaltiesThreads) {
-    if (stops[i] < vocab_size) verify_penalties_mark(stop_bits, stops[i], chunk_begin, kChunk);
+    if (stops[i] < vocab_size) penalty_mark_bit(stop_bits, stops[i], chunk_begin, kChunk);
   }
   __syncthreads();
 
@@ -299,17 +239,13 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
   const bool has_repetition = p.repetition != nullptr;
   float history_additive[kVec];
   uint32_t seen = 0;
-  // After the additive step, whose sum also makes any NaN canonical, a scaling
-  // of 1 leaves every bit pattern as it is (checked over all fp32 patterns):
-  // the vector pass scales only the entries seen before.
-  uint32_t scaled = 0;
 #pragma unroll
   for (uint32_t e = 0; e < kVec; ++e) {
     history_additive[e] = verify_penalty(p, coefficients, history_count[e], false).additive;
     if (history_count[e] > 0) seen |= 1u << e;
   }
-  if (has_repetition) scaled = has_additive ? seen : kThreadMask;
-  const auto history_penalty = [&](uint32_t e) -> VerifyPenalty {
+  const uint32_t active_scale = (has_repetition && coefficients.repetition != 1.0f) ? seen : 0u;
+  const auto history_penalty = [&](uint32_t e) -> Penalty {
     return {history_additive[e], (seen >> e) & 1u ? coefficients.repetition : 1.0f};
   };
 
@@ -318,8 +254,13 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
     LogitVec y;
 #pragma unroll
     for (uint32_t i = 0; i < kVec / 2; ++i) {
-      y[i] = verify_penalize_pair<T>(
-          x[i], history_penalty(2 * i), history_penalty(2 * i + 1), has_additive, (scaled >> (2 * i)) & 3u);
+      y[i] = penalize_pair<T>(
+          x[i],
+          history_penalty(2 * i),
+          history_penalty(2 * i + 1),
+          has_additive,
+          has_repetition,
+          (active_scale >> (2 * i)) & 3u);
     }
     if (own_penalty != 0) {
 #pragma unroll
@@ -368,7 +309,12 @@ __global__ void verify_penalties_kernel(const __grid_constant__ VerifyPenaltiesP
       }
     }
     const bool blocked = entry_is_stop && history_len + depth[j] < min_new_tokens;
-    *logit = verify_penalize(original, verify_penalty(p, coefficients, count, blocked), has_additive, has_repetition);
+    *logit = penalize_logit(
+        original,
+        verify_penalty(p, coefficients, count, blocked),
+        has_additive,
+        has_repetition,
+        count > 0 && coefficients.repetition != 1.0f);
   }
 }
 

@@ -38,9 +38,11 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.verify_rows import VerifyRows
 
 _is_cuda = is_cuda()
+_has_penalty_kernel = _is_cuda
 # The verify kernel stages rows with cp.async, which needs sm_80.
 _has_verify_kernel = _is_cuda and get_device_sm() >= 80
 _is_npu = is_npu()
+_PENALTY_KERNEL_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 _FREQUENCY = 1
 _PRESENCE = 2
@@ -415,6 +417,28 @@ class PenaltyRows:
         return self._logit_penalties
 
     def apply(self, logits: torch.Tensor) -> None:
+        if (
+            _has_penalty_kernel
+            and logits.is_cuda
+            and isinstance(self, PenaltyRows)
+            and self._logit_penalties is None
+            and logits.dtype in _PENALTY_KERNEL_DTYPES
+        ):
+            tables = self.pool.live_tables()
+            if tables is None:
+                # Every request of the step has exited.
+                return
+            from sglang.kernels.ops.sampling.penalties import apply_penalties
+
+            apply_penalties(
+                logits,
+                self.rows,
+                self.penalty_indices,
+                tables.counts,
+                tables.lens,
+                *self._params(tables),
+            )
+            return
         additive, scaling = self.logit_penalties()
         if additive is not None:
             logits.add_(additive)
