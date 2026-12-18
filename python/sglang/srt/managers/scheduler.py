@@ -406,6 +406,8 @@ else:
 
 
 logger = logging.getLogger(__name__)
+# dtier P1 (mem_cache/dtier.py): any anchor with a page hash may continue in P's tier.
+_DTIER_ON = os.environ.get("SGLANG_DTIER", "0") == "1"
 
 _PERFLL_SB_SNAPSHOT = envs.SGLANG_PERFLL_HOST_SB_SNAPSHOT.get()
 _SB_FIELD_GETTERS: dict = {}
@@ -3675,7 +3677,7 @@ class Scheduler(
                 tree_cache.is_backuped(last_host_node)
                 or tree_cache.is_root(last_host_node)
                 or (
-                    buffer_mode
+                    (buffer_mode or _DTIER_ON)
                     and tree_cache.get_last_hash_value(last_host_node) is not None
                 )
             ):

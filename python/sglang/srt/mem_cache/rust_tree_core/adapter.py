@@ -732,6 +732,25 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def needs_state_backup_before_demote(self, node_id: NodeId) -> bool:
         return self._binding.needs_state_backup_before_demote(node_id)
 
+    def host_eviction_candidates_cascade(
+        self, num_tokens: int, max_nodes: int
+    ) -> list[tuple[NodeId, int, bool, str]]:
+        return self._binding.host_eviction_candidates_cascade(num_tokens, max_nodes)
+
+    def mamba_host_eviction_candidates(
+        self, max_nodes: int
+    ) -> list[tuple[NodeId, int, bool, str]]:
+        return self._binding.mamba_host_eviction_candidates(max_nodes)
+
+    def dtier_state_kv_chain(self, node_id: NodeId, max_nodes: int) -> list[NodeId]:
+        return self._binding.dtier_state_kv_chain(node_id, max_nodes)
+
+    def set_dtier_evict_log(self, on: bool) -> None:
+        self._binding.set_dtier_evict_log(on)
+
+    def take_dtier_evict_log(self) -> list[tuple[NodeId, int, int, list[str]]]:
+        return self._binding.take_dtier_evict_log()
+
     def mark_host_evict_first(self, node_ids: Sequence[NodeId]) -> int:
         return self._binding.mark_host_evict_first(list(node_ids))
 

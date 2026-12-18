@@ -339,6 +339,9 @@ class HostKVCache(abc.ABC):
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
     storage_format_tag: Optional[str] = None
+    # dtier: per-slot free counter (int32 tensor) once dtier arms it; a tier copy
+    # whose slots were freed while it ran is never published.
+    dtier_gen: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -771,6 +774,8 @@ class HostKVCache(abc.ABC):
             f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
         )
         self.slot_used[indices_cpu] = False
+        if self.dtier_gen is not None:
+            self.dtier_gen[indices_cpu] += 1
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)

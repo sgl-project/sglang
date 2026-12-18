@@ -852,6 +852,10 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                     tree_core.arena.has_host_value(cur, MAMBA),
                     "Mamba host LRU member {cur} has no host value"
                 );
+                if tree_core.dtier_evict_log.is_some() {
+                    let entry = tree_core.dtier_eviction_(cur, 2);
+                    tree_core.dtier_evict_log.as_mut().unwrap().push(entry);
+                }
                 tree_core.evict_component_and_detach_lru_(
                     cur,
                     ct,

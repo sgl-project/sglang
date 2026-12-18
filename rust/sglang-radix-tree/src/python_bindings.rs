@@ -2087,6 +2087,45 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, childless with state, last hash).
+            fn host_eviction_candidates_cascade(
+                &self,
+                py: Python<'_>,
+                num_tokens: usize,
+                max_nodes: usize,
+            ) -> Vec<(NodeId, usize, bool, String)> {
+                py.detach(|| self.core().host_eviction_candidates_cascade(num_tokens, max_nodes))
+            }
+
+            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, childless, last hash).
+            fn mamba_host_eviction_candidates(
+                &self,
+                py: Python<'_>,
+                max_nodes: usize,
+            ) -> Vec<(NodeId, usize, bool, String)> {
+                py.detach(|| self.core().mamba_host_eviction_candidates(max_nodes))
+            }
+
+            /// dtier: the node plus its stateless ancestors (see UnifiedTreeCore).
+            fn dtier_state_kv_chain(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                max_nodes: usize,
+            ) -> Vec<NodeId> {
+                py.detach(|| self.core().dtier_state_kv_chain(node_id, max_nodes))
+            }
+
+            /// dtier: start or stop recording host evictions.
+            fn set_dtier_evict_log(&self, py: Python<'_>, on: bool) {
+                py.detach(|| self.core().set_dtier_evict_log(on))
+            }
+
+            /// dtier: host evictions (id, Full tokens, kind, page hashes) since the last take.
+            fn take_dtier_evict_log(&self, py: Python<'_>) -> Vec<(NodeId, usize, u8, Vec<String>)> {
+                py.detach(|| self.core().take_dtier_evict_log())
+            }
+
             /// Mark finished nodes host evict-first; returns the nodes newly marked.
             fn mark_host_evict_first(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> usize {
                 py.detach(|| self.core().mark_host_evict_first(node_ids))
@@ -3513,6 +3552,47 @@ macro_rules! tree_core_binding {
                 node_id: NodeId,
             ) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.needs_state_backup_before_demote(py, node_id))
+            }
+
+            /// dtier: next Full host-eviction victims incl. cascaded parents (id, tokens, childless with state, last hash).
+            fn host_eviction_candidates_cascade(
+                &self,
+                py: Python<'_>,
+                num_tokens: usize,
+                max_nodes: usize,
+            ) -> PyResult<Vec<(NodeId, usize, bool, String)>> {
+                catch_native_panic(|| {
+                    Ok(self.inner.host_eviction_candidates_cascade(py, num_tokens, max_nodes))
+                })
+            }
+
+            /// dtier: next Mamba host-eviction nodes (id, Full host tokens, childless, last hash).
+            fn mamba_host_eviction_candidates(
+                &self,
+                py: Python<'_>,
+                max_nodes: usize,
+            ) -> PyResult<Vec<(NodeId, usize, bool, String)>> {
+                catch_native_panic(|| Ok(self.inner.mamba_host_eviction_candidates(py, max_nodes)))
+            }
+
+            /// dtier: the node plus its stateless ancestors (see UnifiedTreeCore).
+            fn dtier_state_kv_chain(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                max_nodes: usize,
+            ) -> PyResult<Vec<NodeId>> {
+                catch_native_panic(|| Ok(self.inner.dtier_state_kv_chain(py, node_id, max_nodes)))
+            }
+
+            /// dtier: start or stop recording host evictions.
+            fn set_dtier_evict_log(&self, py: Python<'_>, on: bool) -> PyResult<()> {
+                catch_native_panic(|| Ok(self.inner.set_dtier_evict_log(py, on)))
+            }
+
+            /// dtier: host evictions (id, Full tokens, kind, page hashes) since the last take.
+            fn take_dtier_evict_log(&self, py: Python<'_>) -> PyResult<Vec<(NodeId, usize, u8, Vec<String>)>> {
+                catch_native_panic(|| Ok(self.inner.take_dtier_evict_log(py)))
             }
 
             /// Mark finished nodes host evict-first; returns the nodes newly marked.

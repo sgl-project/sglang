@@ -642,6 +642,12 @@ pub struct EvictionStepResult {
 /// The radix tree mechanism: owns the tree structure, per-node values, the
 /// per-component LRUs, the size/leaf bookkeeping, and the component drivers,
 /// plus `reset()`.
+/// dtier eviction log entry: (node id, host Full tokens, kind, page hashes).
+pub type DtierEviction = (NodeId, usize, u8, Vec<String>);
+/// dtier copy-ahead candidate: (node id, host Full tokens, has a host state,
+/// last page hash or "").
+pub type DtierCandidate = (NodeId, usize, bool, String);
+
 pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) arena: NodeArena<K>,
     /// Ordered component registry; each driver reports its own type.
@@ -709,6 +715,11 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) residency: CacheResidencyOptions,
     /// Cumulative residency counters; survive `reset()`.
     pub(crate) residency_stats: CacheResidencyStats,
+    /// dtier: host evictions (node id, host Full tokens, kind, page hashes)
+    /// since the last take; kind 0 = host leaf without a host state, 1 = host
+    /// leaf with one, 2 = internal node's Mamba state only. Recorded only while
+    /// Some.
+    pub(crate) dtier_evict_log: Option<Vec<DtierEviction>>,
 }
 
 impl<K: ChildKeyType> UnifiedTreeCore<K> {
@@ -1072,6 +1083,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             ongoing_insert_walk_state: None,
             residency: CacheResidencyOptions::default(),
             residency_stats: CacheResidencyStats::default(),
+            dtier_evict_log: None,
         };
         for component in components {
             tree_core.register_component_(component);
@@ -3038,6 +3050,138 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         }
     }
 
+    /// dtier: the next Full host-eviction victims in drive_host_eviction's
+    /// order, including each parent the walk exposes once all its children are
+    /// taken, until `num_tokens` are covered or `max_nodes` are listed.
+    /// Read-only. Returns (node id, host Full tokens, has a host state and no children, last
+    /// page hash).
+    pub fn host_eviction_candidates_cascade(
+        &self,
+        num_tokens: usize,
+        max_nodes: usize,
+    ) -> Vec<DtierCandidate> {
+        let mut heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>> = self
+            .evictable_host_leaves
+            .iter()
+            .map(|id| Reverse((self.host_eviction_priority_(self.arena.node(id)), id)))
+            .collect();
+        let mut taken_children: HashMap<NodeIdx_, usize> = HashMap::new();
+        let mut out = Vec::new();
+        let mut covered = 0;
+        while covered < num_tokens && out.len() < max_nodes {
+            let Some(Reverse((_, x))) = heap.pop() else {
+                break;
+            };
+            let tokens = self.arena.host_value_len(x, FULL);
+            covered += tokens;
+            out.push(self.dtier_candidate_(x));
+            let Some(parent) = self.arena.node(x).try_parent() else {
+                continue;
+            };
+            let taken = taken_children.entry(parent).or_insert(0);
+            *taken += 1;
+            let p = self.arena.node(parent);
+            if *taken == p.children.len() && self.would_be_evictable_host_leaf_(p) {
+                heap.push(Reverse((self.host_eviction_priority_(p), parent)));
+            }
+        }
+        out
+    }
+
+    /// is_evictable_host_leaf_ without the childless check.
+    fn would_be_evictable_host_leaf_(&self, node: &Node<K>) -> bool {
+        !node.is_root()
+            && node.evicted()
+            && node.backuped()
+            && !node.is_load_back_pending()
+            && !node.is_host_locked()
+            && !node.is_device_locked()
+    }
+
+    /// dtier: the next nodes the Mamba host eviction would take, in its LRU
+    /// order (a host leaf goes whole, an internal node loses its state).
+    /// Read-only. Returns (node id, host Full tokens, childless, last page hash).
+    pub fn mamba_host_eviction_candidates(&self, max_nodes: usize) -> Vec<DtierCandidate> {
+        let mut out = Vec::new();
+        let Some(state) = self.slot_of_family(Family::State) else {
+            return out;
+        };
+        let lru = self.host_lru_list(state);
+        let mut x = lru.get_lru_no_lock(&self.arena);
+        while out.len() < max_nodes {
+            let Some(cur) = x else {
+                break;
+            };
+            if !lru.in_list(Some(cur)) {
+                break;
+            }
+            out.push(self.dtier_candidate_(cur));
+            x = lru.get_prev_no_lock(cur, &self.arena);
+        }
+        out
+    }
+
+    /// dtier: the node and its ancestors up to (excluding) the first one that
+    /// holds a Mamba state on device or host, or the root: the KV a tier read
+    /// needs to restore this node's state from a shorter match. Read-only.
+    pub fn dtier_state_kv_chain(&self, node_id: NodeId, max_nodes: usize) -> Vec<NodeId> {
+        let Ok(x) = self.arena.resolve(node_id) else {
+            return Vec::new();
+        };
+        let state = self.slot_of_family(Family::State);
+        let mut out = vec![self.arena.node(x).id];
+        let mut cur = x;
+        while out.len() < max_nodes {
+            let Some(p) = self.arena.node(cur).try_parent() else {
+                break;
+            };
+            let pn = self.arena.node(p);
+            if pn.is_root()
+                || state.is_some_and(|s| pn.has_device_value(s) || pn.has_host_value(s))
+            {
+                break;
+            }
+            out.push(pn.id);
+            cur = p;
+        }
+        out
+    }
+
+    /// dtier: start (true) or stop recording host evictions.
+    pub fn set_dtier_evict_log(&mut self, on: bool) {
+        self.dtier_evict_log = if on { Some(Vec::new()) } else { None };
+    }
+
+    /// dtier: the host evictions recorded since the last take.
+    pub fn take_dtier_evict_log(&mut self) -> Vec<DtierEviction> {
+        self.dtier_evict_log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    fn dtier_candidate_(&self, x: NodeIdx_) -> DtierCandidate {
+        let node = self.arena.node(x);
+        // One Mamba state per chain: a node with children leaves its state to the deepest one.
+        let has_state = node.children.is_empty()
+            && self
+                .slot_of_family(Family::State)
+                .is_some_and(|s| node.has_host_value(s));
+        (
+            node.id,
+            self.arena.host_value_len(x, FULL),
+            has_state,
+            node.get_last_hash_value().unwrap_or("").to_string(),
+        )
+    }
+
+    pub(crate) fn dtier_eviction_(&self, node_id: NodeIdx_, kind: u8) -> DtierEviction {
+        let node = self.arena.node(node_id);
+        (
+            node.id,
+            self.arena.host_value_len(node_id, FULL),
+            kind,
+            node.hash_value.clone().unwrap_or_default(),
+        )
+    }
+
     /// Mark finished nodes host evict-first: each given node, then each
     /// ancestor whose children are all marked, stopping at a locked node or the
     /// root; a node with an unmarked child is left alone. Stale ids are skipped.
@@ -3397,6 +3541,13 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.is_evictable_host_leaf_(self.arena.node(node_id)),
             "node {node_id} is not an H-leaf"
         );
+        if self.dtier_evict_log.is_some() {
+            let had_state = self
+                .slot_of_family(Family::State)
+                .is_some_and(|s| self.arena.has_host_value(node_id, s));
+            let entry = self.dtier_eviction_(node_id, u8::from(had_state));
+            self.dtier_evict_log.as_mut().unwrap().push(entry);
+        }
         self.record_remove_event_(node_id, StorageMedium::Cpu);
         for i in 0..self.components.len() {
             let component_type = self.components[i].component_type();

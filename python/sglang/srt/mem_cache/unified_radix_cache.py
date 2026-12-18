@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.cache_residency import (
     SubagentEvictFirstTracker,
 )
 from sglang.srt.mem_cache.common import RetractionBackup
+from sglang.srt.mem_cache.dtier import DTIER_ON, DTier
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -179,6 +180,9 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 logger = logging.getLogger(__name__)
 _L42_L3_LOG = os.environ.get("SGLANG_L42_L3_LOG", "0") == "1"
+# dtier: a request holds at pick only for an index verdict on its way or a tier read in flight,
+# at most this long.
+_DTIER_HOLD_S = 1.0
 device_module = get_device_module()
 _HC_PIGGYBACK = envs.SGLANG_PERFLL_HOST_HC_PIGGYBACK.get()
 # SGLANG_HICACHE_GROUPED_DEVICE_FREES (default off): a tree step's, or a write-back batch's,
@@ -225,6 +229,8 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    # dtier P1 (mem_cache/dtier.py, SGLANG_DTIER=1 with an L3 backend).
+    dtier: Optional[DTier] = None
     # Opt-in residency switches (cache_residency.py); init_hicache sets them.
     _residency: Optional[CacheResidency] = None
     _keep_backed_mamba_states = False
@@ -504,6 +510,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller.reset()
             self.cache_controller.mem_pool_host.clear()
             self.enable_storage = self.cache_controller.enable_storage
+        if self.dtier is not None:
+            self.dtier.reset()
 
         self.tree_core.kv_events.record_all_cleared()
 
@@ -653,6 +661,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 enable_storage_metrics=self._enable_metrics_flag,
                 extra_metric_labels=self.extra_metric_labels,
             )
+        if DTIER_ON and self.enable_storage:
+            self.dtier = DTier(self)
 
     def _init_cache_residency(self) -> None:
         """Read the opt-in residency switches; see cache_residency.py."""
@@ -1329,6 +1339,9 @@ class UnifiedRadixCache(BasePrefixCache):
         """Wait once for the queued copies, then demote the nodes in order."""
         if not node_ids:
             return
+        if self.dtier is not None:
+            # The demotes below put marked nodes at the host order's front.
+            demoted = list(node_ids)
         self.writing_check(write_back=True)
         full_ct = self.slot_id(TREE_TOKEN)
         if (
@@ -1337,10 +1350,12 @@ class UnifiedRadixCache(BasePrefixCache):
             and self._grouped_frees_allocator_ok(full_ct)
         ):
             self._demote_batch_grouped_frees(node_ids, tracker, full_ct=full_ct)
-            return
-        for node_id in node_ids:
-            self._demote(node_id, tracker)
-        node_ids.clear()
+        else:
+            for node_id in node_ids:
+                self._demote(node_id, tracker)
+            node_ids.clear()
+        if self.dtier is not None:
+            self.dtier.on_demote(demoted)
 
     def _demote_batch_grouped_frees(
         self,
@@ -1841,9 +1856,23 @@ class UnifiedRadixCache(BasePrefixCache):
             # The tree never holds host values in buffer mode, and staging
             # is operation-owned (freed at each ack): nothing is evictable.
             return 0
+        dtier = self.dtier
+        if dtier is not None:
+            dtier.before_evict()
         result = self.tree_core.drive_host_eviction(component_type, num_tokens)
         self._apply_eviction_result(result)
-        return result.tracker.get(component_type, 0)
+        got = result.tracker.get(component_type, 0)
+        if dtier is not None:
+            # dtier holds a node only while its copy runs; they never leave an
+            # eviction short: the oldest holds go first (their copies dropped).
+            while got < num_tokens and dtier.release_for_room(num_tokens - got):
+                result = self.tree_core.drive_host_eviction(
+                    component_type, num_tokens - got
+                )
+                self._apply_eviction_result(result)
+                got += result.tracker.get(component_type, 0)
+            dtier.after_evict(component_type)
+        return got
 
     # ---- Decode retraction ----
 
@@ -2269,7 +2298,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self.tree_core.finish_write_through(publish_node_ids, ack_id)
         if lock_params is not None:
             self.dec_lock_ref(lock_node_id, lock_params)
-        if self.enable_storage:
+        if self.enable_storage and self.dtier is None:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
             for node_id in publish_node_ids:
@@ -2870,8 +2899,14 @@ class UnifiedRadixCache(BasePrefixCache):
         operation = self.ongoing_prefetch[request].operation
 
         if not operation.is_terminated():
+            # A tier miss leaves ongoing_prefetch at its verdict, so dtier holds only for a lookup on its way or
+            # a read in flight (agg picks in the arrival pass: terminating there never lets a read land).
             if not self._can_terminate_prefetch(operation):
                 self._start_storage_prefetch_wait(operation)
+                if self.dtier is not None:
+                    wait = self._storage_prefetch_wait.get(operation.handle)
+                    if wait is not None and wait.timeout_s > _DTIER_HOLD_S:
+                        wait.timeout_s = _DTIER_HOLD_S
                 return False
             if self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
@@ -3048,11 +3083,18 @@ class UnifiedRadixCache(BasePrefixCache):
         # must cover the same fetched prefix. If any pool falls short the whole
         # prefetch result is unusable, so discard it and release everything.
         expected_tokens = len(hash_value) * self.page_size
-        all_succeeded = completed_tokens == expected_tokens and all(
-            transfer.keys is not None and count == len(transfer.keys)
-            for transfer, count in zip(pool_transfers, pool_hit_pages)
+        read_suspect = self.dtier is not None and self.dtier.read_suspect(operation)
+        if self.dtier is not None:
+            self.dtier.on_read(hash_value)
+        all_succeeded = (
+            not read_suspect
+            and completed_tokens == expected_tokens
+            and all(
+                transfer.keys is not None and count == len(transfer.keys)
+                for transfer, count in zip(pool_transfers, pool_hit_pages)
+            )
         )
-        if pool_transfers and not all_succeeded:
+        if (pool_transfers or read_suspect) and not all_succeeded:
             # Drop each pool's beliefs beyond what it served (KV and its
             # sidecars beyond the completed span); the next insert re-writes
             # only the missing pools. A deadline is not evidence of absent data.
@@ -3715,6 +3757,8 @@ class UnifiedRadixCache(BasePrefixCache):
             drained = 0
             for operation in _drain_queue(cc.ack_backup_queue, n_backup):
                 drained += 1
+                if self.dtier is not None and self.dtier.on_ack(operation):
+                    continue
                 if buffer_mode:
                     # Storage write acked: free the staging.
                     self.buffer_pipeline.finish_storage_write_ack(operation.id)
@@ -4057,7 +4101,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and cc.write_policy == "write_back"
             and cc.io_backend == "kernel"
             and self.token_to_kv_pool_allocator.storage is None
-            and not self.enable_storage
+            # dtier's CPU readers / writers of host rows (tier copies, L3
+            # prefetch) wait for the landed copy on their own threads.
+            and (not self.enable_storage or self.dtier is not None)
             and self.buffer_pipeline is None
             and self.linker is None
             and torch.cuda.is_available()
@@ -4311,6 +4357,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_release_counts=extra_release_counts,
                 log_metrics=True,
             )
+        if self.dtier is not None:
+            self.dtier.tick()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.flush_pending_writes()
         if self.enable_storage_metrics and self.storage_metrics_collector is not None:
