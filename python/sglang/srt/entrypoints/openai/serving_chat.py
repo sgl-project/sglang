@@ -90,6 +90,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
     request_chat_template_error,
 )
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
+    ToolCallConstraintCache,
+    tool_call_constraint_key,
+)
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -106,7 +110,6 @@ from sglang.srt.entrypoints.request_headers import apply_header_overrides
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
-from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
 from sglang.srt.function_call.utils import (
@@ -175,6 +178,9 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
+# A 177-tool strict tag with its key takes about 1 MiB.
+_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
 
@@ -769,6 +775,10 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
+        )
+        self._tool_call_constraint_cache = ToolCallConstraintCache(
+            max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
+            max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
         )
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
@@ -1880,6 +1890,66 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return adapted_request, request
 
+    def _tool_call_constraint(
+        self,
+        request: ChatCompletionRequest,
+        parser: FunctionCallParser,
+        *,
+        thinking_mode: bool,
+        allow_auto_structural_tag: bool,
+    ) -> ToolCallConstraint | None:
+        """The tool-call constraint, serialized and cached across requests;
+        response-template parsers build theirs per request."""
+        template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
+        # The reasoning parser owns think tokens, so free text may hold them; template
+        # tags exclude their own closers, which can be think literals (Beam's <|end|>).
+        stripped_excludes = (
+            None
+            if self._reasoning_detector is None or template_parser
+            else (
+                self._reasoning_detector.think_start_token,
+                self._reasoning_detector.think_end_token,
+            )
+        )
+        full_assistant_constraint = parser.uses_full_assistant_constraint()
+        key = None
+        # Unconstrained automatic choice, the common case, stays unkeyed so it
+        # never pays for the key.
+        if not template_parser and (
+            request.tool_choice != "auto"
+            or parser.constrains_auto_tool_choice()
+            or full_assistant_constraint
+        ):
+            key = tool_call_constraint_key(
+                tool_call_parser=self.tool_call_parser,
+                tools=parser.tools,
+                tool_strict_level=parser.tool_strict_level,
+                tool_choice=request.tool_choice,
+                parallel_tool_calls=request.parallel_tool_calls,
+                thinking_mode=thinking_mode,
+                stripped_excludes=stripped_excludes,
+                full_assistant_constraint=full_assistant_constraint,
+            )
+        if key is not None:
+            cached = self._tool_call_constraint_cache.get(key)
+            if cached is not None:
+                return cached
+        constraint = parser.get_structure_constraint(
+            request.tool_choice,
+            parallel_tool_calls=request.parallel_tool_calls,
+            thinking_mode=thinking_mode,
+            allow_auto_structural_tag=allow_auto_structural_tag,
+        )
+        if (
+            constraint is not None
+            and constraint[0] == "structural_tag"
+            and stripped_excludes is not None
+        ):
+            strip_structural_tag_excludes(constraint[1], stripped_excludes)
+        if key is None:
+            return constraint
+        return self._tool_call_constraint_cache.put(key, constraint)
+
     def _set_response_parser_context(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
@@ -2305,66 +2375,35 @@ class OpenAIServingChat(OpenAIServingBase):
         tool_call_constraint = None
         template_tool_parser = None
         tool_call_stop = None
-
-        # A grammar reaching its terminal state ends generation regardless of
-        # `ignore_eos`, so only install it when the request allows tool calls.
-        glm_constraint = (
-            FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
-            is Glm47MoeDetector
-            and bool(effective_tools)
-            and request.tool_choice != "none"
-            and not any(tool.function.strict for tool in effective_tools)
-        )
-        if glm_constraint:
-            enable_thinking = (request.chat_template_kwargs or {}).get(
-                "enable_thinking"
-            )
-            parser = FunctionCallParser(effective_tools, self.tool_call_parser)
-            tool_call_constraint = parser.get_structure_constraint(
-                request.tool_choice,
-                parallel_tool_calls=request.parallel_tool_calls,
-                thinking_mode=(
-                    True if enable_thinking is None else bool(enable_thinking)
-                ),
-            )
-
-        required_parsed_natively = glm_constraint
+        required_parsed_natively = False
         kimi_k3_tool_grammar = (
             self.chat_encoding_spec == "kimi_k3" and self.tool_call_parser == "kimi_k3"
         )
         if effective_tools and request.tool_choice != "none":
-            if self.tool_call_parser and not glm_constraint:
+            if self.tool_call_parser:
                 parser = FunctionCallParser(
                     effective_tools,
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
-                tool_call_constraint = parser.get_structure_constraint(
-                    request.tool_choice,
-                    parallel_tool_calls=request.parallel_tool_calls,
-                    thinking_mode=xgrammar_reasoning,
+                if parser.uses_full_assistant_constraint():
+                    enable_thinking = (request.chat_template_kwargs or {}).get(
+                        "enable_thinking"
+                    )
+                    constraint_thinking_mode = (
+                        True if enable_thinking is None else bool(enable_thinking)
+                    )
+                else:
+                    constraint_thinking_mode = xgrammar_reasoning
+                tool_call_constraint = self._tool_call_constraint(
+                    request,
+                    parser,
+                    thinking_mode=constraint_thinking_mode,
                     allow_auto_structural_tag=(
                         self.tokenizer_manager.config_value("grammar_backend")
                         == "xgrammar"
                     ),
                 )
-                if (
-                    tool_call_constraint is not None
-                    and tool_call_constraint[0] == "structural_tag"
-                    and self._reasoning_detector is not None
-                    # Template tags exclude their own field closers,
-                    # which can be the think literals (Beam's <|end|>).
-                    and not isinstance(parser.detector, ResponseTemplateToolDetector)
-                ):
-                    # Same ownership rule: the reasoning parser handles think
-                    # tokens, so the grammar must not forbid them in free text.
-                    strip_structural_tag_excludes(
-                        tool_call_constraint[1],
-                        (
-                            self._reasoning_detector.think_start_token,
-                            self._reasoning_detector.think_end_token,
-                        ),
-                    )
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser

@@ -64,6 +64,15 @@ pub enum ResponseItem {
     Data(Bytes),
     /// Reply to `RequestKind::Tokenize`: the encoded token ids.
     TokenIds(TokenIds),
+    /// Reply to `RequestKind::ProcessMultimodal`: the placeholder-expanded
+    /// ids and the feature buffers, laid out as for the scheduler, and the
+    /// request's acceptance count, which they carry on until the scheduler
+    /// takes them.
+    Processed {
+        input_ids: TokenIds,
+        buffers: Vec<crate::message::buffers::Buffer>,
+        unpushed: Option<crate::tokenizer_manager::channel::Unpushed>,
+    },
     /// Terminal runtime failure; the core maps it to a semantic error.
     Error(Error),
 }
