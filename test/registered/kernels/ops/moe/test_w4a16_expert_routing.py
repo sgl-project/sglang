@@ -29,8 +29,12 @@ def _torch_routing(topk_ids, topk_weights, num_experts):
 @pytest.mark.parametrize("num_tokens", [1, 3, 16, 64, 255, 1024])
 @pytest.mark.parametrize("top_k", [4, 8])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-def test_matches_torch_routing(num_experts, num_tokens, top_k, ids_dtype):
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+def test_matches_torch_routing(
+    num_experts, num_tokens, top_k, ids_dtype, weights_dtype
+):
     from sglang.kernels.ops.moe.w4a16_expert_routing import (
+        MAX_SLOTS,
         can_use_w4a16_expert_routing,
         w4a16_expert_routing,
     )
@@ -39,11 +43,14 @@ def test_matches_torch_routing(num_experts, num_tokens, top_k, ids_dtype):
     logits = torch.randn(num_tokens, num_experts, device="cuda", generator=g)
     topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
     topk_ids = topk_ids.to(ids_dtype)
+    topk_weights = topk_weights.to(weights_dtype)
     if num_tokens > 1:
         topk_ids[1, 0] = -1  # an expert on another EP rank
         topk_ids[-1] = -1  # a token routed only to other ranks
-    if not can_use_w4a16_expert_routing(topk_ids):
-        pytest.skip("past the one-program size")
+    fits = num_tokens * top_k <= MAX_SLOTS
+    assert can_use_w4a16_expert_routing(topk_ids) == fits
+    if not fits:
+        return
 
     got = w4a16_expert_routing(topk_ids, topk_weights, num_experts)
     expected = _torch_routing(topk_ids, topk_weights, num_experts)

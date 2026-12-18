@@ -35,10 +35,10 @@ def _w4a16_expert_routing_kernel(
     expert = tl.where(ids >= 0, ids, NUM_EXPERTS)
     # Padding past num_slots sorts after the other-rank bucket and is never stored.
     expert = tl.where(in_range, expert, NUM_EXPERTS + 1)
-    slot = tl.sort(expert * BLOCK + offs, dim=0) % BLOCK
-    tl.store(combine_ptr + offs, slot, mask=in_range)
-    tl.store(gather_ptr + offs, slot // TOP_K, mask=in_range)
-    weights = tl.load(weights_ptr + slot, mask=in_range, other=0.0)
+    combine = tl.sort(expert * BLOCK + offs, dim=0) % BLOCK
+    tl.store(combine_ptr + offs, combine, mask=in_range)
+    tl.store(gather_ptr + offs, combine // TOP_K, mask=in_range)
+    weights = tl.load(weights_ptr + combine, mask=in_range, other=0.0)
     tl.store(gammas_ptr + offs, weights.to(tl.float32), mask=in_range)
     counts = tl.histogram(expert, NUM_BINS)
     bins = tl.arange(0, NUM_BINS)

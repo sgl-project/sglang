@@ -1311,7 +1311,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
         valid = topk_ids.reshape(-1) >= 0
-        if can_use_w4a16_expert_routing(topk_ids):
+        # The one-kernel routing is validated on gfx942; consumer RDNA keeps torch.
+        if _arch == "gfx942" and can_use_w4a16_expert_routing(topk_ids):
             combine, gather, gammas, counts = w4a16_expert_routing(
                 topk_ids, topk_weights, self.num_experts
             )
