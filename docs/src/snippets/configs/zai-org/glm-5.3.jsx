@@ -32,7 +32,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -56,10 +56,10 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -262,7 +262,7 @@ sgl-eval run aime25 \\
           flags: ["--speculative-algorithm DFLASH",
                   "--speculative-draft-model-path incoai/GLM-5.3-DFlash2",
                   "--speculative-draft-attention-backend fa4"],
-          note: "⚠️ The draft is a separate checkpoint: fetch incoai/GLM-5.3-DFlash2 alongside the target. It is public but licensed CC BY-NC-ND 4.0 for research and evaluation.",
+          note: "The draft is a separate checkpoint: fetch incoai/GLM-5.3-DFlash2 alongside the target. It is public but licensed CC BY-NC-ND 4.0 for research and evaluation.",
           disable: [
             { when: { dpAttnOn: [true] },
               reason: "DFLASH speculative decoding does not support DP-Attention — the server rejects the combination at startup. Turn DP-Attention off in the Attention card above (the high-throughput recipes enable it)." },
@@ -295,7 +295,7 @@ sgl-eval run aime25 \\
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL", hide: { hw: ["a3", "a5"] } },
+        { id: "nixl",     label: "NIXL", hide: { hw: ["a3", "a5"] } },
       ],
       // No IB-device knob: mooncake auto-detects the HCA. Pass
       // --disaggregation-ib-device only if discovery picks the wrong NIC
@@ -337,8 +337,8 @@ sgl-eval run aime25 \\
     if (!["prefill", "decode", "router"].includes(role)) return cell;
     const router = { port: 30000, command: config.npuRouterCommand(s.hw === "a5" ? "glm53" : "glm-5") };
     if (role === "router") return { ...cell, pd: true, pdMode: "router",
-      nnodes: 1, verified: false, env: [], flags: [], warn: undefined,
-      commands: { python: router.command, docker: `docker run --network host --rm swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051 ${router.command}` }, router };
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
+      commands: { python: router.command, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${router.command}` }, router };
     const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === role);
     if (!recipe) return cell;
     const flags = recipe.flags.map((flag) => flag.startsWith("--port ")
@@ -346,11 +346,11 @@ sgl-eval run aime25 \\
     if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
       "--node-rank {{NODE_RANK}}", "--dist-init-addr {{NODE0_IP}}:20000");
     const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
-    return { ...cell, ...recipe, pd: true, verified: false, warn: undefined, router,
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
       commands: { python: command } };
   },
 
-  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --policy round_robin`,
+  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}}`,
 
   npuPdRecipes: [
     {
@@ -803,7 +803,7 @@ sgl-eval run aime25 \\
     // ====================================================================
     // BF16 multi-node (inferred) — the 1.51 TB checkpoint spread over 2 nodes.
     // 2x 8xH200 / 2x 8xB200 at TP16, 2x 4xGB300 at TP8. The engine injects
-    // --nnodes / --node-rank / --dist-init-addr from the Multi-Nodes selector.
+    // --nnodes / --node-rank / --dist-init-addr from the Multi-Node selector.
     // Recipes reuse the single-node B300 flags and remain unverified.
     // ====================================================================
     {
@@ -1367,7 +1367,7 @@ sgl-eval run aime25 \\
       ],
     },
 
-    // Ascend NPU: final verification of the tutorial recipes is in progress.
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
     {
       match: {
         hw: "a3",
@@ -1376,9 +1376,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "single"
       },
-      verified: false,
-      verificationStatus: "in-progress",
-      warn: "Reference adapted from GLM-5.2; not yet verified on GLM-5.3 hardware. See [the Ascend tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3#single-node-deployment).",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
@@ -1420,8 +1419,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1464,8 +1463,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "DEEPEP_HCCL_BUFFSIZE=1024",
         "HCCL_CONNECT_TIMEOUT=300",

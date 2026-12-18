@@ -3,9 +3,13 @@ title: Mistral Medium 3.5
 metatags:
     description: "Deploy Mistral Medium 3.5 with SGLang - 128B dense flagship merged model with hybrid reasoning, 256K context, vision input, and FP8 quantization."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, reasoning, tool-calling]
 ---
 
-import { MistralMedium35Deployment } from '/src/snippets/autoregressive/mistral-medium-3-5-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/mistralai/mistral-medium-3-5.jsx";
 
 ## 1. Model Introduction
 
@@ -52,7 +56,7 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 
 **Interactive Command Generator**: Use the configuration selector below to generate a launch command for Mistral Medium 3.5.
 
-<MistralMedium35Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -371,7 +375,7 @@ Overall accuracy: 0.586
 #### Latency (Low Concurrency)
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --dataset-name random \
   --num-prompts 10 \
@@ -400,7 +404,7 @@ Median TPOT (ms):                        14.19
 #### Throughput (High Concurrency)
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --dataset-name random \
   --num-prompts 1000 \
@@ -432,7 +436,7 @@ Median TPOT (ms):                        42.53
 Same 4× H200 setup, EAGLE configuration from [Section 3.3](#3-3-speculative-decoding-eagle). Single-stream latency benchmark (`--max-concurrency 1`).
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --dataset-name random \
   --num-prompts 10 \

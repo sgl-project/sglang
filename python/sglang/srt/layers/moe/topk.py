@@ -74,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_server_args,
+    process_model_config,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import (
@@ -90,6 +91,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -106,7 +108,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -321,6 +323,17 @@ class TopKConfig:
     _correction_bias_cache_key: Optional[Tuple] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _sigmoid_pad_mask_eligible: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._sigmoid_pad_mask_eligible = (
+            _is_cuda
+            and not _use_aiter
+            and self.scoring_func == "sigmoid"
+            and _is_ergo_model()
+        )
 
     @property
     def num_shared_topk_slots(self) -> int:
@@ -428,6 +441,15 @@ class BypassedTopKOutput(NamedTuple):
                 "this MoE kernel routes directly from logits."
             )
         return self.raw_router_logits
+
+    @property
+    def needs_select_experts(self) -> bool:
+        """Whether routing straight from logits would skip select_experts work: the
+        placement remap, routed-expert capture, distribution recording or simulation."""
+        return (
+            self.expert_location_dispatch_info is not None
+            or select_experts_hooks_enabled(self.topk_config)
+        )
 
     def to_standard(self, layer_id: Optional[int] = None) -> StandardTopKOutput:
         """Materialize routing tensors. Used by MoE kernels that need explicit
@@ -712,6 +734,9 @@ class TopK(BaseFusedOp):
       by the router (``TopKConfig.num_shared_topk_slots``), or appended by Waterfill.
     --layer_id: global index of the owning layer. Required: routed-experts capture and
       per-layer EPLB state are keyed by it.
+    --shared_experts: the layout of the layer that owns this router; defaults to the
+      model's (``current_shared_experts``). A layer passes the view it read
+      (``SharedExpertsConfig.for_layer``).
     --routed_scaling_factor: the scaling factor for routed experts in topk_weights.
     --fused_shared_experts_scaling_factor: absolute appended weight on the global AITER
       path; otherwise multiplies the router's existing shared weight under standard EP.
@@ -740,6 +765,7 @@ class TopK(BaseFusedOp):
         allow_routed_experts_capture: bool = True,
         sqrtsoftplus_log1p: bool = False,
         fused_gate_packed_ids: bool = False,
+        shared_experts: Optional[SharedExpertsConfig] = None,
     ):
         # NOTE: scoring_func is not used for now, but we keep it for future use
         # see https://github.com/sgl-project/sglang/pull/4505 for more details
@@ -752,7 +778,8 @@ class TopK(BaseFusedOp):
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
 
-        shared_experts = current_shared_experts()
+        if shared_experts is None:
+            shared_experts = current_shared_experts()
         self.enable_waterfill = shared_experts.use_waterfill
         self.waterfill_balancer = None
         num_shared_slots = shared_experts.num_shared_topk_slots
@@ -1655,6 +1682,7 @@ def biased_topk_jit_kernel_impl(
     router_logits_partials: Optional[torch.Tensor] = None,
     num_shared_append: int = 0,
     dp_real_rows: Optional[torch.Tensor] = None,
+    mask_padded_rows: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
     and it is only used by rocm_router_gate"""
@@ -1716,7 +1744,11 @@ def biased_topk_jit_kernel_impl(
             apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             num_token_non_padded=(
                 num_token_non_padded
-                if _fused_gate_masks_padded_rows(scoring_func)
+                if (
+                    _fused_gate_masks_padded_rows(scoring_func)
+                    if mask_padded_rows is None
+                    else mask_padded_rows
+                )
                 else None
             ),
             # Optional FlashInfer routed-MoE packed ids, written in the same launch.
@@ -1887,6 +1919,50 @@ def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
     return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+
+
+def _is_ergo_model() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+
+
+def _sigmoid_gate_masks_padded_rows(
+    topk_config: TopKConfig,
+    gating_output: torch.Tensor,
+    topk: int,
+    num_fused_shared_experts: int,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> bool:
+    if (
+        not topk_config._sigmoid_pad_mask_eligible
+        or topk_config.scoring_func != "sigmoid"
+    ):
+        return False
+    if (
+        num_token_non_padded is None
+        or not num_token_non_padded.is_cuda
+        or num_token_non_padded.dtype != torch.int32
+        or num_token_non_padded.numel() != 1
+    ):
+        return False
+    from sglang.kernels.ops.moe import moe_route_warp
+
+    return (
+        gating_output.is_cuda
+        and gating_output.dim() == 2
+        and moe_route_warp.covered(
+            gating_output.dtype,
+            gating_output.shape[1],
+            topk,
+            topk_config.scoring_func,
+            num_fused_shared_experts,
+            1,
+            1,
+        )
+    )
 
 
 def _fused_gate_emits_packed_ids(
@@ -2498,6 +2574,18 @@ def routing_simulation_enabled() -> bool:
     return (
         envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         or envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    )
+
+
+def select_experts_hooks_enabled(topk_config: TopKConfig) -> bool:
+    """Whether select_experts' capture, recording or simulation hooks must run."""
+    return (
+        (
+            topk_config.allow_routed_experts_capture
+            and get_global_experts_capturer() is not None
+        )
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+        or routing_simulation_enabled()
     )
 
 
@@ -3189,6 +3277,18 @@ def select_experts(
                 ):
                     # the ROCm decode gate writes the aiter shared columns itself
                     _packed_kwargs["num_shared_append"] = num_shared_topk_slots
+            mask_padded_rows = _fused_gate_masks_padded_rows(scoring_func) or (
+                _biased_topk is biased_topk_jit_kernel_impl
+                and _sigmoid_gate_masks_padded_rows(
+                    topk_config,
+                    router_logits,
+                    top_k_for_gate,
+                    num_shared_topk_slots_for_gate,
+                    num_token_non_padded,
+                )
+            )
+            if _biased_topk is biased_topk_jit_kernel_impl:
+                _packed_kwargs["mask_padded_rows"] = mask_padded_rows
             topk_weights, topk_ids = _biased_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3203,7 +3303,7 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_packed_kwargs,
             )
-            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
+            padded_rows_masked = mask_padded_rows
         elif (
             topk_config.runner_backend is not None
             and topk_config.runner_backend.is_flashinfer_trtllm_routed()
