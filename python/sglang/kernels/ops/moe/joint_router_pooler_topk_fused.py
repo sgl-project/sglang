@@ -65,6 +65,9 @@ def _pairs04(part, BM: tl.constexpr, D: tl.constexpr):
     return tl.reshape(tl.sum(tl.reshape(b, (2, BM * D)), axis=0), (BM, D))
 
 
+_FLOAT32_MAX = tl.constexpr(3.4028234663852886e38)
+
+
 @triton.jit
 def _route_rows(
     S,
@@ -89,13 +92,16 @@ def _route_rows(
     )
     scores = tl.sigmoid(logits * MULT)
     biased = scores + tl.load(BIAS + n)[None, :]
+    # NaN and -inf (a non-finite activation) rank as the lowest float, above the -inf that marks selected experts:
+    # every row gets 8 distinct ids in [0, 255], where tl.argmax repeats ids on such rows. NaN-free rows are unchanged.
+    biased = tl.where(biased >= -_FLOAT32_MAX, biased, -_FLOAT32_MAX)
     slots = tl.arange(0, 8)[None, :]
     ids = tl.full((BM, 8), 0, tl.int32)
     selected = tl.full((BM, 8), 0, tl.float32)
     denominator = tl.full((BM,), 0, tl.float32)
     for j in tl.static_range(8):
         # tl.argmax (first maximum) as two single-operand reductions, which lower to DPP; a (value, index) argmax
-        # reduction does not and costs about twice as much. Equal for non-NaN rows (-0.0 == 0.0 in both).
+        # reduction does not and costs about twice as much. Equal for NaN-free rows (-0.0 == 0.0 in both).
         best = tl.max(biased, axis=1)
         idx = tl.min(tl.where(biased == best[:, None], n[None, :], 256), axis=1)
         hit = n[None, :] == idx[:, None]

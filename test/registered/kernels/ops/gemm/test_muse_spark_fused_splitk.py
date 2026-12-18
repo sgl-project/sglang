@@ -174,6 +174,53 @@ def test_joint_fused_bitwise(use_tlx, m, quant):
             assert torch.equal(_bits(r), _bits(o)), name
 
 
+@pytest.mark.parametrize("use_tlx", _LOOPS)
+@pytest.mark.parametrize("m", [8, 16])
+@pytest.mark.parametrize("case", ["ties", "nan_row", "nan_experts", "four_finite"])
+def test_joint_fused_routes_nonfinite_rows(use_tlx, m, case):
+    """Every row gets 8 distinct expert ids in [0, 255], a NaN biased score ranking below every number. tl.argmax in
+    the reference repeats ids on such rows, so they are compared against the reference with the NaNs made -inf;
+    finite rows, ties included, stay bitwise equal to it."""
+    g = torch.Generator(device="cuda").manual_seed(m)
+    x = torch.randn(m, _K, device="cuda", dtype=torch.bfloat16, generator=g)
+    packed = (torch.randn(4608, _K, device="cuda", generator=g) * 0.02).to(
+        torch.bfloat16
+    )
+    bias = torch.randn(256, device="cuda", generator=g) * 0.1
+    norm = torch.randn(4096, device="cuda", generator=g).to(torch.bfloat16)
+    if case == "ties":
+        # Experts 240-255 share a router row and a winning bias: equal scores, the lowest ids first.
+        for half in (4096, 4352):
+            packed[half + 240 : half + 256] = packed[half + 240]
+        bias[240:] = bias.max() + 1
+    elif case == "nan_row":
+        x[0] = float("nan")
+    elif case == "nan_experts":
+        bias[10:200] = float("nan")
+    else:
+        bias[:252] = float("nan")
+    ref_scores, ref_ids, ref_input = _joint_reference(
+        x, packed, torch.nan_to_num(bias, nan=-float("inf")), norm, None
+    )
+    scores, ids, expert_input = joint_router_pooler_topk_fused(
+        x, packed, bias, norm, 1.7, 2.5, 1e-6, None, use_tlx=use_tlx
+    )
+    assert int(ids.min()) >= 0 and int(ids.max()) <= 255
+    assert all(len(set(row)) == 8 for row in ids.tolist())
+    if case == "nan_row":
+        assert ids[0].tolist() == list(range(8))
+        ref_scores, ref_ids, ref_input = ref_scores[1:], ref_ids[1:], ref_input[1:]
+        scores, ids, expert_input = scores[1:], ids[1:], expert_input[1:]
+    if case == "four_finite":
+        # The four finite experts first, as ranked by the reference, then the lowest NaN ids.
+        assert torch.equal(ids[:, :4], ref_ids[:, :4])
+        assert ids[:, 4:].tolist() == [[0, 1, 2, 3]] * m
+        return
+    assert torch.equal(ids, ref_ids)
+    assert torch.equal(_bits(scores), _bits(ref_scores))
+    assert torch.equal(_bits(expert_input), _bits(ref_input))
+
+
 def test_joint_fused_waits_survive_compilation():
     """The joint kernel's two spin-waits must stay in the compiled kernel on any Triton. Stock ConvertToBufferOps
     erases a spin-wait on a volatile *tensor* load (triton-lang/triton-ext#201); these load scalars, which it keeps."""
