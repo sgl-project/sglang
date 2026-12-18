@@ -1687,13 +1687,19 @@ async def test_small_multi_segment_writes_sync_and_large_writes_async():
 
 
 @pytest.mark.parametrize("reserved_bytes", [42, 0, 8])
+@pytest.mark.parametrize("budget_bytes", [64, 256])
 @_async_test
 async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
     reserved_bytes,
+    budget_bytes,
 ):
-    """Colocated batch > SHM budget reserves before BLOCK so UNBLOCK cannot deadlock."""
+    """Spills use available SHM without waiting inside the guarded batch."""
     with (
-        _writer_ctx(64, full=True, feature_bytes=42) as (manager, writer, created),
+        _writer_ctx(budget_bytes, full=True, feature_bytes=42) as (
+            manager,
+            writer,
+            created,
+        ),
         envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
     ):
         if reserved_bytes < 42:
@@ -1721,6 +1727,9 @@ async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
         blocker = SchedulerInputBlocker(noop=False)
         barrier = blocker._global_unblock_barrier
         sent, released, finish_tasks = [], [], []
+        request_bytes = 42 + (8 if reserved_bytes == 8 else 0)
+        # An all-CPU batch reserves both requests together before BLOCK.
+        shared_requests = 2 if reserved_bytes == 42 or budget_bytes == 256 else 1
 
         def collective():
             barrier.global_pending = barrier._local_pending
@@ -1729,6 +1738,11 @@ async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
 
         def dispatch(packet):
             sent.append(packet)
+            if (
+                isinstance(packet, BlockReqInput)
+                and packet.req_type == BlockReqType.UNBLOCK
+            ):
+                assert writer.budget.held_bytes == shared_requests * request_bytes
             for req in blocker.handle([packet]):
                 released.append(req)
                 finish_tasks.append(
@@ -1748,9 +1762,11 @@ async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
         await asyncio.gather(*finish_tasks)
         assert [o["meta_info"]["id"] for o in outputs] == ["b0", "b1"]
         assert [r.rid for r in released] == ["b0", "b1"]
-        assert len(created) == (2 if reserved_bytes == 42 else 0)
-        if reserved_bytes < 42:
-            assert all(r.mm_inputs.mm_items[0].feature.is_cpu for r in released)
+        assert sum(ptr.nbytes for ptr in created) == shared_requests * request_bytes
+        for req in released[:shared_requests]:
+            assert any(req.mm_inputs.mm_items[0].feature is ptr for ptr in created)
+        for req in released[shared_requests:]:
+            assert req.mm_inputs.mm_items[0].feature.is_cpu
         assert [p.req_type for p in sent if isinstance(p, BlockReqInput)] == [
             BlockReqType.BLOCK,
             BlockReqType.UNBLOCK,

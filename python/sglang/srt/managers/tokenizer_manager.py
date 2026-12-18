@@ -3062,7 +3062,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return 0
         return sum(snap.num_waiting_reqs for snap in reader.read_all())
 
-    def _shm_queue_admission_kwargs(self, state: Optional[ReqState]) -> dict:
+    def _shm_queue_admission_kwargs(
+        self, state: Optional[ReqState], *, in_shm_batch: bool = False
+    ) -> dict:
         try:
             schedule = get_schedule()
             max_queued = schedule.max_queued_requests
@@ -3094,7 +3096,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "existing_queued": existing_queued,
             # Decode can reserve KV before prefill. Neither leg may wait
             # for SHM held by a request waiting on the other leg.
-            "block_on_budget": self.disaggregation_mode == DisaggregationMode.NULL,
+            "block_on_budget": not in_shm_batch
+            and self.disaggregation_mode == DisaggregationMode.NULL,
             "priority": priority,
             "enable_priority_scheduling": enable_priority,
             "schedule_low_priority_values_first": low_priority_first,
@@ -3173,6 +3176,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         *,
         preacquired_shm_lease: Optional[ShmBudgetLease] = None,
         force_inline_shm: bool = False,
+        in_shm_batch: bool = False,
     ):
         prepared_mm_items = []
         prepared_embeds = []
@@ -3206,8 +3210,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if (
                 after_rid is not None
                 and self.shm_feature_writer is not None
-                and preacquired_shm_lease is None
-                and not force_inline_shm
+                and not in_shm_batch
             ):
                 if not await self._wait_for_predecessor_dispatch(
                     after_rid, tokenized_obj.rid
@@ -3235,7 +3238,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         force_inline=force_inline_shm,
                         on_wait_start=on_wait_start,
                         on_wait_end=on_wait_end,
-                        **self._shm_queue_admission_kwargs(state),
+                        **self._shm_queue_admission_kwargs(
+                            state, in_shm_batch=in_shm_batch
+                        ),
                     )
                 except ShmBudgetRejectedError as exc:
                     self._reject_before_dispatch(
@@ -3882,10 +3887,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                         self._send_one_request(
                                             tokenized_obj,
                                             preacquired_shm_lease=lease,
-                                            # A VMM miss may spill GPU features to CPU
-                                            # after reservation. Never wait inside BLOCK.
-                                            force_inline_shm=force_inline
-                                            or lease is None,
+                                            force_inline_shm=force_inline,
+                                            # A VMM miss can spill after reservation.
+                                            # Never wait for budget inside BLOCK.
+                                            in_shm_batch=True,
                                         ),
                                         tmp_obj,
                                         request,
