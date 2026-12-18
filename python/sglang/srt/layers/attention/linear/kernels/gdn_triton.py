@@ -27,6 +27,7 @@ if is_npu():
     from sgl_kernel_npu.operators.attention.gdn import (
         fused_gdn_decode as fused_sigmoid_gating_delta_rule_update,
     )
+    from sglang.srt.hardware_backend.npu.attention import gdn_kernel_bridge
 
     chunk_gated_delta_rule = chunk_gated_delta_rule_npu
 elif is_cpu():
@@ -275,13 +276,19 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the NPU chunk kernel"
                 )
-            recurrent_state = ssm_states[cache_indices]
+            # The vendor chunk kernel keeps the upstream FLA state layout
+            # [N, H, K, V] and wants [B, T, H] gating; the Ascend bridge
+            # converts both against the [N, H, V, K] pool.
+            recurrent_state = gdn_kernel_bridge.chunk_state_from_pool(
+                ssm_states, cache_indices
+            )
             recurrent_state_indices_args = {}
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
+            g, beta = gdn_kernel_bridge.chunk_gating_to_kernel(g, beta)
 
-        return chunk_gated_delta_rule(
+        result = chunk_gated_delta_rule(
             q=q,
             k=k,
             v=v,
@@ -297,6 +304,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **graph_table_args,
             **output_args,
         )
+        if is_npu():
+            return gdn_kernel_bridge.chunk_result_to_pool(result)
+        return result
 
     def target_verify(
         self,

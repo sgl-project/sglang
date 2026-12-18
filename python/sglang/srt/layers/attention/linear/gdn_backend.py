@@ -289,7 +289,13 @@ if is_cuda():
     causal_conv1d_fn = causal_conv1d_fn_cuda
 elif is_npu():
     from sgl_kernel_npu.operators.attention.gdn import fused_gdn_gating
-    from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    # Vendor-signature and conv-state layout bridges live in the Ascend
+    # adapter so the shared GDN path stays free of them.
+    from sglang.srt.hardware_backend.npu.attention.gdn_kernel_bridge import (
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    )
 elif is_cpu():
     from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 
