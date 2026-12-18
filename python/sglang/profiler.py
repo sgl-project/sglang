@@ -30,6 +30,7 @@ def run_profile(
     profile_prefix: Optional[str] = None,
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
+    trace_format: Optional[str] = None,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -64,6 +65,8 @@ def run_profile(
     }
     if start_step is not None:
         json_data["start_step"] = str(start_step)
+    if trace_format is not None:
+        json_data["trace_format"] = trace_format
 
     response = requests.post(
         url=url + "/start_profile",
@@ -146,6 +149,13 @@ if __name__ == "__main__":
         help="Whether to merge profiles from all ranks into a single trace file",
     )
     parser.add_argument(
+        "--trace-format",
+        type=str,
+        choices=["chrome", "perfetto"],
+        default=None,
+        help="Trace output format: 'chrome' (.trace.json.gz) or 'perfetto' (.pftrace).",
+    )
+    parser.add_argument(
         "--admin-api-key",
         type=str,
         default=None,
@@ -174,4 +184,5 @@ if __name__ == "__main__":
         profile_prefix=args.profile_prefix,
         merge_profiles=args.merge_profiles,
         admin_api_key=args.admin_api_key,
+        trace_format=args.trace_format,
     )

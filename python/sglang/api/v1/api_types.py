@@ -784,6 +784,7 @@ class StartProfileRequest(msgspec.Struct, kw_only=True, frozen=True):
     profile_prefix: Optional[str] = None
     profile_stages: Optional[StringList] = None
     detailed_annotations: bool = False
+    trace_format: Optional[str] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "StartProfileRequest":
@@ -6026,6 +6027,8 @@ def decode_StartProfileRequest(value: Any) -> StartProfileRequest:
             kw["profile_stages"] = None if x is None else decode_StringList(x)
         elif key == "detailed_annotations":
             kw["detailed_annotations"] = _expect_bool(x, expected="a boolean")
+        elif key == "trace_format":
+            kw["trace_format"] = None if x is None else _expect_str(x, expected="a string")
     return StartProfileRequest(**kw)
 
 
@@ -6052,6 +6055,8 @@ def encode_StartProfileRequest(v: StartProfileRequest) -> Dict[str, Any]:
     if v.profile_stages is not None:
         d["profile_stages"] = encode_StringList(v.profile_stages)
     d["detailed_annotations"] = v.detailed_annotations
+    if v.trace_format is not None:
+        d["trace_format"] = v.trace_format
     return d
 
 

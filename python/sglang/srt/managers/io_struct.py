@@ -2863,6 +2863,8 @@ class ProfileReq(BaseReq, kw_only=True):
     profile_stages: Optional[List[str]] = None
     # Add iteration-level annotations (KV / request aggregates) for roofline-style analysis
     detailed_annotations: bool = False
+    # Trace serialization format: "chrome" (.trace.json.gz) or "perfetto" (.pftrace)
+    trace_format: Optional[str] = None
 
 
 class ProfileReqOutput(BaseReq, kw_only=True):

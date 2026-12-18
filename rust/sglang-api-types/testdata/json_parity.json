@@ -719,9 +719,10 @@
           "CPU",
           "GPU"
         ],
-        "with_stack": false
+        "with_stack": false,
+        "trace_format": "perfetto"
       },
-      "canonical": "{\"output_dir\":\"/tmp/prof\",\"num_steps\":5,\"activities\":[\"CPU\",\"GPU\"],\"profile_by_stage\":false,\"with_stack\":false,\"merge_profiles\":false,\"detailed_annotations\":false}"
+      "canonical": "{\"output_dir\":\"/tmp/prof\",\"num_steps\":5,\"activities\":[\"CPU\",\"GPU\"],\"profile_by_stage\":false,\"with_stack\":false,\"merge_profiles\":false,\"detailed_annotations\":false,\"trace_format\":\"perfetto\"}"
     },
     {
       "type": "SlowDownRequest",
