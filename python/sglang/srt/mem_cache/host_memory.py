@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import resource
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
 
 import psutil
+
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -183,16 +186,81 @@ def cgroup_hugetlb_headroom_bytes(
     )
 
 
+def _meminfo_kib(text: str) -> dict[str, int]:
+    values = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(":")
+        fields = rest.split()
+        if fields and fields[0].isdigit():
+            values[name.strip()] = int(fields[0])
+    return values
+
+
+def watermark_boost_hidden_bytes(proc_root: Path = Path("/proc")) -> int:
+    """Bytes a transient zone watermark boost hides from MemAvailable right now.
+
+    After fragmentation events the kernel boosts a zone's watermarks
+    (``vm.watermark_boost_factor``) and drops the boost once kswapd has
+    reclaimed to it. MemAvailable subtracts ``min(x / 2, sum of low
+    watermarks)`` from the file LRU and again from reclaimable kernel memory,
+    and the low watermarks include the boost, so a boost hides up to twice its
+    size of memory allocations may still use down to the min watermark. This
+    returns those two terms recomputed without the boost: 0 when no zone is
+    boosted, or when /proc/zoneinfo or /proc/meminfo cannot be read.
+    """
+    try:
+        zoneinfo = (proc_root / "zoneinfo").read_text()
+        meminfo = _meminfo_kib((proc_root / "meminfo").read_text())
+    except OSError:
+        return 0
+    # Per zone, zoneinfo prints "boost" and the boosted "low" watermark in pages.
+    boost = low = 0
+    for line in zoneinfo.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1].isdigit():
+            if fields[0] == "boost":
+                boost += int(fields[1])
+            elif fields[0] == "low":
+                low += int(fields[1])
+    if boost == 0:
+        return 0
+    page_kib = resource.getpagesize() // 1024
+    file_lru = (meminfo.get("Active(file)", 0) + meminfo.get("Inactive(file)", 0)) // page_kib
+    reclaimable = meminfo.get("KReclaimable", meminfo.get("SReclaimable", 0)) // page_kib
+    unboosted_low = max(low - boost, 0)
+    hidden = sum(
+        min(pages // 2, low) - min(pages // 2, unboosted_low)
+        for pages in (file_lru, reclaimable)
+    )
+    return hidden * page_kib * 1024
+
+
+def _mem_available_bytes(*, log: bool) -> int:
+    """MemAvailable, plus what a transient watermark boost hides from it."""
+    available = psutil.virtual_memory().available
+    if not envs.SGLANG_HOST_HEADROOM_COUNT_WATERMARK_BOOST.get():
+        return available
+    hidden = watermark_boost_hidden_bytes()
+    if hidden and log:
+        logger.info(
+            "Host memory headroom: MemAvailable %.1f GiB + %.1f GiB a zone "
+            "watermark boost hides (SGLANG_HOST_HEADROOM_COUNT_WATERMARK_BOOST)",
+            available / 1024**3,
+            hidden / 1024**3,
+        )
+    return available + hidden
+
+
 def host_memory_headroom_bytes() -> int:
     """Allocatable RAM now, bounded by visible cgroup limits; logs nothing."""
-    available = psutil.virtual_memory().available
+    available = _mem_available_bytes(log=False)
     cgroup_headroom = _cgroup_memory_headroom()
     return available if cgroup_headroom is None else min(available, cgroup_headroom)
 
 
 def available_host_memory_bytes(*, allow_cgroup_fallback: bool = False) -> int:
     """Allocatable RAM, counting reclaimable page cache as free."""
-    available = psutil.virtual_memory().available
+    available = _mem_available_bytes(log=True)
     try:
         cgroup_headroom = _cgroup_memory_headroom()
     except (OSError, RuntimeError) as exc:

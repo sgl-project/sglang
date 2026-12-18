@@ -987,6 +987,9 @@ class Envs:
     # ===================================================================
     # Per-call cudaHostRegister limit in GB.
     SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB = EnvInt(256)
+    # Count the memory a transient zone watermark boost hides from MemAvailable as
+    # host headroom (mem_cache/host_memory.py); off sizes host pools from MemAvailable.
+    SGLANG_HOST_HEADROOM_COUNT_WATERMARK_BOOST = EnvBool(True)
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)

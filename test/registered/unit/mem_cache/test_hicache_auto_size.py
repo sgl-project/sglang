@@ -401,6 +401,7 @@ class TestHiCacheSizeByHeadroom(CustomTestCase):
                 "virtual_memory",
                 return_value=SimpleNamespace(available=int(812.5 * 1024**3)),
             ),
+            patch.object(host_memory, "watermark_boost_hidden_bytes", return_value=0),
         ):
             sizing._size_hicache_by_headroom()
             self.assertEqual(get_memory().hicache_size, 185)

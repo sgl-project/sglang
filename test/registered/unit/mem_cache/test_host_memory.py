@@ -18,6 +18,10 @@ class TestHostMemory(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        # This host's own watermark boost must not leak into the cgroup arithmetic.
+        unboosted = patch.object(host_memory, "watermark_boost_hidden_bytes", return_value=0)
+        unboosted.start()
+        self.addCleanup(unboosted.stop)
         self.root = Path(self.temp.name)
         self.proc = self.root / "proc"
         (self.proc / "self").mkdir(parents=True)
@@ -298,6 +302,123 @@ class TestHostMemory(unittest.TestCase):
         self.configure(controller="hugetlb")
         self.hugetlb("task/engine", 48, 2048, label="1GB")
         self.assertEqual(self.hugetlb_headroom(1024**3), 2000)
+
+
+_ZONEINFO = """Node 0, zone      DMA
+  per-node stats
+      nr_inactive_anon 1
+  pages free     3976
+        boost    0
+        min      12
+        low      15
+        high     18
+        spanned  4095
+        protection: (0, 1, 2, 3)
+  pagesets
+    cpu: 0
+              count: 0
+              high:  0
+              batch: 1
+Node 0, zone   Normal
+  pages free     1000000
+        boost    {boost}
+        min      {min}
+        low      {low}
+        high     {high}
+"""
+
+
+class TestWatermarkBoost(unittest.TestCase):
+    """MemAvailable recomputed without a zone watermark boost, on synthetic procfs
+    files with 4 KiB pages: the hidden pages are min(x / 2, low) - min(x / 2, low -
+    boost), summed over the file LRU and reclaimable kernel memory."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.proc = Path(self.temp.name)
+        page = patch.object(host_memory.resource, "getpagesize", return_value=4096)
+        page.start()
+        self.addCleanup(page.stop)
+
+    def write(self, *, boost, file_kib, reclaimable_kib, reclaimable_key="KReclaimable"):
+        # The Normal zone's printed watermarks include its boost; DMA adds 15 to low.
+        low = 2500 + boost
+        (self.proc / "zoneinfo").write_text(
+            _ZONEINFO.format(boost=boost, min=2000 + boost, low=low, high=3000 + boost)
+        )
+        (self.proc / "meminfo").write_text(
+            "MemTotal:       100000000 kB\n"
+            "MemAvailable:    50000000 kB\n"
+            f"Active(file):    {file_kib // 2} kB\n"
+            f"Inactive(file):  {file_kib - file_kib // 2} kB\n"
+            f"{reclaimable_key}:  {reclaimable_kib} kB\n"
+        )
+        return low + 15  # the sum of low watermarks
+
+    def hidden_pages(self):
+        return host_memory.watermark_boost_hidden_bytes(self.proc) // 4096
+
+    def test_no_boost_hides_nothing(self):
+        self.write(boost=0, file_kib=40_000_000, reclaimable_kib=4_000_000)
+        self.assertEqual(self.hidden_pages(), 0)
+
+    def test_a_boost_hides_up_to_twice_its_size(self):
+        # Both halves exceed the boosted low watermark: each term hides the boost.
+        self.write(boost=4000, file_kib=40_000_000, reclaimable_kib=4_000_000)
+        self.assertEqual(self.hidden_pages(), 2 * 4000)
+
+    def test_small_reclaimable_memory_hides_the_boost_once(self):
+        # 2000 reclaimable pages / 2 = 1000, under the unboosted low watermark.
+        self.write(boost=4000, file_kib=40_000_000, reclaimable_kib=8000)
+        self.assertEqual(self.hidden_pages(), 4000)
+
+    def test_a_term_between_the_two_watermarks_hides_part(self):
+        # 8000 reclaimable pages / 2 = 4000: unboosted low 2515, boosted low 6515.
+        low = self.write(boost=4000, file_kib=40_000_000, reclaimable_kib=32_000)
+        self.assertEqual(low, 6515)
+        self.assertEqual(self.hidden_pages(), 4000 + (4000 - 2515))
+
+    def test_sreclaimable_stands_in_for_kreclaimable(self):
+        self.write(
+            boost=4000,
+            file_kib=40_000_000,
+            reclaimable_kib=4_000_000,
+            reclaimable_key="SReclaimable",
+        )
+        self.assertEqual(self.hidden_pages(), 2 * 4000)
+
+    def test_unreadable_procfs_hides_nothing(self):
+        self.assertEqual(host_memory.watermark_boost_hidden_bytes(self.proc), 0)
+
+    def test_headroom_counts_the_hidden_bytes_unless_switched_off(self):
+        vm = Mock(available=10 * 1024**3)
+        with (
+            patch.object(host_memory.psutil, "virtual_memory", return_value=vm),
+            patch.object(host_memory, "watermark_boost_hidden_bytes", return_value=7),
+            patch.object(host_memory, "_cgroup_memory_headroom", return_value=None),
+        ):
+            self.assertEqual(host_memory.available_host_memory_bytes(), vm.available + 7)
+            self.assertEqual(host_memory.host_memory_headroom_bytes(), vm.available + 7)
+            with patch.dict(
+                "os.environ", {"SGLANG_HOST_HEADROOM_COUNT_WATERMARK_BOOST": "0"}
+            ):
+                self.assertEqual(host_memory.available_host_memory_bytes(), vm.available)
+                self.assertEqual(host_memory.host_memory_headroom_bytes(), vm.available)
+
+    def test_without_a_boost_headroom_is_memavailable_exactly(self):
+        # The sizing inputs are unchanged whenever no zone is boosted.
+        self.write(boost=0, file_kib=40_000_000, reclaimable_kib=4_000_000)
+        vm = Mock(available=10 * 1024**3)
+        real = host_memory.watermark_boost_hidden_bytes
+        with (
+            patch.object(host_memory.psutil, "virtual_memory", return_value=vm),
+            patch.object(
+                host_memory, "watermark_boost_hidden_bytes", lambda: real(self.proc)
+            ),
+            patch.object(host_memory, "_cgroup_memory_headroom", return_value=None),
+        ):
+            self.assertEqual(host_memory.available_host_memory_bytes(), vm.available)
 
 
 if __name__ == "__main__":
