@@ -3921,6 +3921,7 @@ class Scheduler(
                 routing_key=recv_req.routing_key,
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
+                skip_radix_cache=recv_req.skip_radix_cache,
                 http_worker_ipc=recv_req.http_worker_ipc,
                 dllm_config=self.dllm_config,
                 time_stats=recv_req.time_stats,
@@ -4385,6 +4386,7 @@ class Scheduler(
             or recv_req.mm_inputs is not None
             or recv_req.input_embeds is not None
             or recv_req.positional_embed_overrides is not None
+            or recv_req.skip_radix_cache
             or recv_req.return_sampling_mask
             or sampling.json_schema
             or sampling.regex
@@ -4442,6 +4444,8 @@ class Scheduler(
             self.handle_generate_request(tokenized_req)
 
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
+        if req.skip_radix_cache:
+            return
         if (
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None

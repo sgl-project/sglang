@@ -203,6 +203,11 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.REFUSED,
         "Python 400s it without `return_sampling_mask`, which Rust refuses.",
     ),
+    "skip_radix_cache": (
+        RustServer.REFUSED,
+        "Python skips radix-cache prefix matching so the full prompt is "
+        "computed; the native /generate handler refuses it on the raw body.",
+    ),
     "token_ids_logprob_rows": (
         RustServer.REFUSED,
         "Python returns the logprobs of a list of token ids per scored prompt "

@@ -192,6 +192,53 @@ class TestHiddenState(CustomTestCase):
             torch.tensor(outputs[2]["meta_info"]["hidden_states"]),
         )
 
+    def test_skip_radix_cache_with_warm_cache(self):
+        prompt = self.input_ids[1]
+        # Prime the radix cache.
+        self.engine.generate(
+            input_ids=prompt,
+            sampling_params={"temperature": 0, "max_new_tokens": 1},
+            return_hidden_states=False,
+        )
+
+        # Normal request hits the radix cache and only returns uncached rows.
+        warm_hit = self.engine.generate(
+            input_ids=prompt,
+            sampling_params={"temperature": 0, "max_new_tokens": 1},
+            return_hidden_states=True,
+            skip_radix_cache=False,
+        )
+        self.assertGreater(warm_hit["meta_info"]["cached_tokens"], 0)
+        self.assertLess(
+            len(warm_hit["meta_info"]["hidden_states"][0]),
+            len(prompt),
+        )
+
+        # skip_radix_cache=True computes the full prompt and returns all rows.
+        warm_skip = self.engine.generate(
+            input_ids=prompt,
+            sampling_params={"temperature": 0, "max_new_tokens": 1},
+            return_hidden_states=True,
+            skip_radix_cache=True,
+        )
+        self.assertEqual(warm_skip["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(
+            len(warm_skip["meta_info"]["hidden_states"][0]),
+            len(prompt),
+        )
+
+        # Mixed batch keeps cache hits for normal items while bypassing for True.
+        mixed = self.engine.generate(
+            input_ids=[prompt, prompt, prompt],
+            sampling_params={"temperature": 0, "max_new_tokens": 1},
+            return_hidden_states=[False, True, "last"],
+            skip_radix_cache=[False, True, False],
+        )
+        self.assertGreater(mixed[0]["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(mixed[1]["meta_info"]["cached_tokens"], 0)
+        self.assertEqual(len(mixed[1]["meta_info"]["hidden_states"][0]), len(prompt))
+        self.assertGreater(mixed[2]["meta_info"]["cached_tokens"], 0)
+
     def test_repeatedly_changes_hidden_states(self):
         outputs_completion_first_round = self.engine.generate(
             input_ids=self.input_ids,
