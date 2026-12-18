@@ -61,18 +61,26 @@ run_test() {
       bash scripts/ci/amd/amd_ci_exec.sh "${exec_env[@]}" -w /sglang-checkout/test python3 $cmd -f
       ;;
     amd_multimodal_gen)
-      # As pr-test-amd.yml's multimodal-gen-test-*-gpu-amd jobs: in the CI container, with their
-      # tolerances for the server tests; from the repo root, so a command names the file as the
-      # multimodal_gen (CUDA) mode does (python/sglang/multimodal_gen/...).
-      docker exec \
-        -e SGLANG_E2E_TOLERANCE=0.3 -e SGLANG_STAGE_TIME_TOLERANCE=0.2 \
-        -e SGLANG_NON_DENOISE_STAGE_TIME_TOLERANCE=0.6 -e SGLANG_DENOISE_STEP_TOLERANCE=0.6 \
-        -e SGLANG_DENOISE_AGG_TOLERANCE=0.3 -e SGLANG_SKIP_CONSISTENCY=1 -e SGLANG_TEST_NUM_INFERENCE_STEPS=5 \
-        -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache -e HF_HUB_ENABLE_HF_TRANSFER=1 \
-        -e HF_HUB_DISABLE_SYMLINKS_WARNING=1 -e SGLANG_DIFFUSION_RETRY_DEADLINE \
-        -w /sglang-checkout ci_sglang \
+      # As pr-test-amd.yml's multimodal-gen-test-*-gpu-amd jobs, in the CI container: the server
+      # tests with their tolerances and 5 inference steps, the unit tests with only the MIOpen cache,
+      # as their unit step (they assert step counts). From the repo root, so a command names the
+      # file as the multimodal_gen (CUDA) mode does (python/sglang/multimodal_gen/...).
+      local test_env=(-e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache -e SGLANG_DIFFUSION_RETRY_DEADLINE)
+      if [[ "${cmd%% *}" != python/sglang/multimodal_gen/test/unit/* ]]; then
+        test_env+=(
+          -e SGLANG_E2E_TOLERANCE=0.3 -e SGLANG_STAGE_TIME_TOLERANCE=0.2
+          -e SGLANG_NON_DENOISE_STAGE_TIME_TOLERANCE=0.6 -e SGLANG_DENOISE_STEP_TOLERANCE=0.6
+          -e SGLANG_DENOISE_AGG_TOLERANCE=0.3 -e SGLANG_SKIP_CONSISTENCY=1 -e SGLANG_TEST_NUM_INFERENCE_STEPS=5
+          -e HF_HUB_ENABLE_HF_TRANSFER=1 -e HF_HUB_DISABLE_SYMLINKS_WARNING=1
+        )
+      fi
+      docker exec "${test_env[@]}" -w /sglang-checkout ci_sglang \
         python3 -c 'import sys; from sglang.multimodal_gen.test.runner.pytest_runner import run_pytest; sys.exit(run_pytest(sys.argv[2:], junit_xml_path=sys.argv[1])[0])' \
-        "/sglang-checkout/rerun-test-$idx.xml" $cmd
+        "/sglang-checkout/rerun-test-$idx.xml" $cmd || return
+      # run_pytest passes when every item was skipped or deselected (many tests skip on ROCm):
+      # a rerun in which no test ran is no pass.
+      python3 -c 'import sys, xml.etree.ElementTree as ET; sys.exit(0 if any(c.find("skipped") is None for c in ET.parse(sys.argv[1]).iter("testcase")) else "No test ran: every item was skipped or deselected.")' \
+        "rerun-test-$idx.xml"
       ;;
   esac
 }
