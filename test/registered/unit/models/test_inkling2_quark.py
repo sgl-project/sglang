@@ -1,14 +1,10 @@
 """Quark Inkling-2 support on CPU: export acceptance and refusal, loading of the packed
-experts (EP sharding included), FP8 attention, and the model built from a config.json."""
+experts (EP sharding included), and the model built from a config.json."""
 
 import copy
-import functools
 import json
 import logging
-import re
 import sys
-import tempfile
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -16,31 +12,24 @@ import torch
 from safetensors.torch import load, save
 from torch import nn
 
-from sglang.srt.layers.quantization.quark.quark import QuarkConfig, QuarkLinearMethod
-from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common import inkling2_quark as quark
-from sglang.srt.models.inkling_common.inkling2_attn import AttentionSources
 from sglang.srt.models.inkling_common.inkling2_quark import Inkling2QuarkLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
-VARIANTS = ("UINT4-AWQ", "MXFP4-RTN", "UINT4-AWQ-AttnFP8", "MXFP4-RTN-AttnFP8")
+VARIANTS = ("UINT4-AWQ", "MXFP4-RTN")
 EXPERT_FORMAT = {v: "uint4_awq" if v.startswith("UINT4") else "mxfp4" for v in VARIANTS}
 EXPERT_FORMAT["MXFP4-MXFP8"] = "mxfp4_a8"  # W4A8: MXFP4 weights, MXFP8 activations
 # the native release's MXFP8 experts, which an export may keep (with_mxfp8_layers)
 MXFP8_LAYERS = (20, 21, 22, 23)
 HIP_EXPERTS = "sglang.kernels.ops.moe.inkling2_experts_hip"
-ATTENTION_FP8_LINEARS = ("wq_du", "wk_dv", "wv_dv", "wo_ud", "gate_attn")
 BF16, F32, U8, I32 = torch.bfloat16, torch.float32, torch.uint8, torch.int32
 E4M3 = torch.float8_e4m3fn
-
-
-def has_fp8_attention(variant):
-    return variant.endswith("AttnFP8")
 
 
 def _weight_spec(dtype, group_size, **extra):
@@ -57,22 +46,13 @@ def quantization_config(variant: str) -> dict:
     activations = dict(mxfp4, is_dynamic=True)
     if EXPERT_FORMAT[variant] == "mxfp4_a8":
         activations["dtype"] = "fp8_e4m3"
-    fp8 = dict(
-        weight=dict(dtype="fp8_e4m3", qscheme="per_channel", ch_axis=0, symmetric=True),
-        input_tensors=dict(
-            dtype="fp8_e4m3", qscheme="per_channel", per_token=True, is_dynamic=True
-        ),
-    )
     exclude = [
         "model.llm.unembed",
         "model.llm.layers.*.mlp.gate",
-        "model.llm.layers.*.attn.attn_sink_proj",
-        "model.llm.layers.*.attn.wr_du",
+        "model.llm.layers.*.attn.*",
         "model.visual*",
         "mtp*",
     ]
-    if not has_fp8_attention(variant):
-        exclude.append("model.llm.layers.*.attn.*")
     return dict(
         exclude=exclude,
         export=dict(
@@ -82,11 +62,7 @@ def quantization_config(variant: str) -> dict:
             input_tensors=None if uint4 else activations,
             weight=_weight_spec("uint4", 128, symmetric=False) if uint4 else mxfp4,
         ),
-        layer_quant_config=(
-            {f"model.llm.layers.*.attn.{n}": fp8 for n in ATTENTION_FP8_LINEARS}
-            if has_fp8_attention(variant)
-            else {}
-        ),
+        layer_quant_config={},
         quant_method="quark",
     )
 
@@ -150,75 +126,15 @@ MINI_CONFIG = {
 }
 
 
-@functools.cache
-def mini_text_config():
-    from sglang.srt.configs.model_config import ModelConfig
+@pytest.fixture(scope="module", autouse=True)
+def _published_context():
+    from sglang.srt.runtime_context import reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.test.parallel_groups import publish
 
-    with tempfile.TemporaryDirectory() as path:
-        Path(path, "config.json").write_text(json.dumps(MINI_CONFIG))
-        return ModelConfig(path, trust_remote_code=False).hf_config.text_config
-
-
-def mini_layout(variant: str):
-    return _layout(quantization_config(variant))
-
-
-def real_attention(config, quant_config, layer_id, tp=1, rank=0, device="cpu"):
-    """Inkling2Attention of a layer on one attention-TP rank (needs a published context)."""
-    from sglang.srt.model_loader.utils import set_default_torch_dtype
-    from sglang.srt.models.inkling_common.inkling2_attn import Inkling2Attention
-    from sglang.test.parallel_groups import parallel_scope
-
-    ranks = dict(tp_rank=rank, attn_tp_rank=rank, moe_ep_rank=rank)
-    sizes = dict(tp_size=tp, attn_tp_size=tp, moe_ep_size=tp)
-    with parallel_scope(**ranks, **sizes), torch.device(device):
-        with set_default_torch_dtype(torch.bfloat16):
-            return Inkling2Attention(
-                config,
-                layer_id,
-                layer_id in config.local_layer_ids,
-                prefix=f"llm.layers.{layer_id}.attn",
-                quant_config=quant_config,
-            )
-
-
-def real_attention_export(config, layout, layer_id, tp=1, rank=0, device="cpu"):
-    """(attention, a model around it, the checkpoint tensors of its layer) of an AttnFP8
-    export; the parameters other than the linears are zeros."""
-    from torch import nn
-
-    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
-
-    attn = real_attention(config, layout, layer_id, tp, rank, device)
-    base = f"model.llm.layers.{layer_id}.attn."
-    order = ("wk_dv", "wv_dv", "wq_du", "wr_du", "gate_attn", "attn_sink_proj")
-    sizes = dict(zip(order, attn.split_sizes), wo_ud=None)  # rows per rank
-    generator = torch.Generator().manual_seed(layer_id)
-    tensors = {}
-    for name, rows in sizes.items():
-        shape = (
-            (config.hidden_size, config.num_attention_heads * config.head_dim)
-            if rows is None
-            else (rows * tp, config.hidden_size)
-        )
-        weight = (torch.randn(shape, generator=generator) * 0.02).to(BF16)
-        if name in ATTENTION_FP8_LINEARS:
-            weight = weight.to(E4M3)
-            tensors[f"{base}{name}.weight_scale"] = (
-                torch.rand(shape[0], generator=generator) * 1e-3 + 1e-4
-            ).to(BF16)
-        tensors[f"{base}{name}.weight"] = weight
-    for name, p in attn.named_parameters():
-        if not name.startswith(("kvqr", "wo_ud")):
-            tensors[base + name] = torch.zeros(p.shape, dtype=p.dtype)
-    target = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
-    nn.Module.__init__(target)
-    target.visual, target.quant_config = None, layout
-    target.llm = nn.Module()
-    layers = [nn.Module() for _ in range(layer_id + 1)]
-    layers[layer_id].attn = attn
-    target.llm.layers = nn.ModuleList(layers)
-    return attn, target, tensors
+    publish(ServerArgs(model_path="dummy"), role="test")
+    yield
+    reset_context()
 
 
 def _set(*path_and_value):
@@ -292,18 +208,18 @@ def test_deterministic_inference_is_refused_for_mxfp4_only(monkeypatch):
 @pytest.mark.parametrize(
     "config,lines",
     [
-        (quantization_config("UINT4-AWQ-AttnFP8"), [f"format=uint4_awq kernel={HIP_EXPERTS} attention=fp8"]),
-        (quantization_config("MXFP4-RTN"), ["format=mxfp4 kernel=aiter.fused_moe attention=bf16"]),
+        (quantization_config("UINT4-AWQ"), [f"format=uint4_awq kernel={HIP_EXPERTS}"]),
+        (quantization_config("MXFP4-RTN"), ["format=mxfp4 kernel=aiter.fused_moe"]),
         (with_mxfp8_layers(quantization_config("MXFP4-RTN")), [
-            "format=mxfp4 kernel=aiter.fused_moe attention=bf16",
+            "format=mxfp4 kernel=aiter.fused_moe",
             f"format=mxfp8 layers=20,21,22,23 kernel={HIP_EXPERTS}",
         ]),
         (with_mxfp8_layers(quantization_config("MXFP4-MXFP8")), [
-            "format=mxfp4_a8 kernel=aiter.fused_moe(quant_dtype_a=fp8,gate_mode=interleave) attention=bf16",
+            "format=mxfp4_a8 kernel=aiter.fused_moe(quant_dtype_a=fp8,gate_mode=interleave)",
             f"format=mxfp8 layers=20,21,22,23 kernel={HIP_EXPERTS}",
         ]),
     ],
-    ids=["uint4-attnfp8", "mxfp4", "mxfp4-mxfp8-layers", "w4a8-mxfp8-layers"],
+    ids=["uint4", "mxfp4", "mxfp4-mxfp8-layers", "w4a8-mxfp8-layers"],
 )  # fmt: skip
 def test_the_log_names_each_expert_format_and_its_kernel(caplog, config, lines):
     with caplog.at_level(logging.INFO):
@@ -350,116 +266,19 @@ def _mxfp8_entry(*path_and_value):
 def test_other_per_layer_expert_specs_are_refused(variant, edit):
     config = copy.deepcopy(with_mxfp8_layers(quantization_config(variant)))
     edit(config)
-    with pytest.raises(ValueError, match="next to fp4 experts only"):
+    with pytest.raises(ValueError, match="next to fp4 experts;"):
         _layout(config)
 
 
-FP8_PROJECTIONS = ("wk_dv", "wv_dv", "wq_du", "gate_attn")  # kvqr.fp8, in shard order
-BF16_PROJECTIONS = ("wr_du", "attn_sink_proj")  # kvqr.bf16, in shard order
-
-
-@pytest.fixture(scope="module")
-def text_config():
-    return mini_text_config()
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _published_context():
-    from sglang.srt.runtime_context import reset_context
-    from sglang.srt.server_args import ServerArgs
-    from sglang.test.parallel_groups import publish
-
-    publish(ServerArgs(model_path="dummy"), role="test")
-    yield
-    reset_context()
-
-
-@pytest.mark.parametrize("tp,rank", [(1, 0), (8, 7)])
-def test_fp8_attention_tp_slices(text_config, tp, rank):
-    layer_id = 5
-    attn, target, tensors = real_attention_export(
-        text_config, mini_layout("MXFP4-RTN-AttnFP8"), layer_id, tp, rank
-    )
-    loaded = target.load_weights(list(tensors.items()))
-    assert loaded == set(dict(target.named_parameters()))
-    prefix = f"model.llm.layers.{layer_id}.attn."
-
-    def rows(names, suffix="weight"):  # this rank's rows of each column-parallel shard
-        return torch.cat(
-            [tensors[f"{prefix}{n}.{suffix}"].chunk(tp)[rank] for n in names]
-        )
-
-    fp8, bf16 = attn.kvqr["fp8"], attn.kvqr["bf16"]
-    for module in (fp8, attn.wo_ud):  # the weight loaders match it by class name
-        assert type(module.quant_method) is QuarkLinearMethod
-    assert isinstance(bf16.quant_method, UnquantizedLinearMethod)
-    assert torch.equal(fp8.weight.view(U8), rows(FP8_PROJECTIONS).view(U8))
-    assert torch.equal(fp8.weight_scale, rows(FP8_PROJECTIONS, "weight_scale").to(F32))
-    used = sum(tensors[f"{prefix}{n}.weight"].shape[0] // tp for n in BF16_PROJECTIONS)
-    assert torch.equal(bf16.weight[:used].view(U8), rows(BF16_PROJECTIONS).view(U8))
-    assert not bf16.weight[used:].any()  # the alignment rows after the sinks
-    wo = tensors[f"{prefix}wo_ud.weight"].chunk(tp, dim=1)[rank]  # row-parallel
-    assert torch.equal(attn.wo_ud.weight.view(U8), wo.view(U8))
-    scale = tensors[f"{prefix}wo_ud.weight_scale"].to(F32)
-    assert torch.equal(attn.wo_ud.weight_scale, scale)
-
-
-@pytest.mark.parametrize(
-    "dropped,message",
-    [
-        ("gate_attn.weight_scale", r"attn\.kvqr\.fp8\.weight_scale shards \[3\]"),
-        ("attn_sink_proj.weight", r"attn\.kvqr\.bf16\.weight shards \[1\]"),
-        ("wo_ud.weight_scale", r"attn\.wo_ud\.weight_scale"),
-    ],
-)
-def test_fp8_attention_missing_shard(text_config, dropped, message):
-    _, target, tensors = real_attention_export(
-        text_config, mini_layout("MXFP4-RTN-AttnFP8"), 0
-    )
-    del tensors[f"model.llm.layers.0.attn.{dropped}"]
-    with pytest.raises(ValueError, match="Missing checkpoint tensors") as error:
-        target.load_weights(list(tensors.items()))
-    assert re.search(message, str(error.value))
-
-
-def test_fp8_qkvr_output_layout(text_config):
-    """q, k, v, r, gate and the sinks come out as from one merged BF16 projection, which
-    the prologue kernels read. The GEMMs are replaced by a projection whose column c of
-    row i is 1000 * i + c."""
-    attn = real_attention(text_config, mini_layout("MXFP4-RTN-AttnFP8"), 5, 8)
-    sizes, hidden = attn.split_sizes, text_config.hidden_size
-    total, ends = sum(sizes), torch.tensor(sizes).cumsum(0).tolist()
-    columns = torch.arange(total)
-    fp8_columns = torch.cat([columns[: ends[2]], columns[ends[3] : ends[4]]])
-    bf16_columns = torch.cat([columns[ends[2] : ends[3]], columns[ends[4] :]])
-
-    def merged(x):
-        return x[:, :1] * 1000 + columns.to(x.dtype)
-
-    def by_name(x):  # the merged pieces as q, k, v, r, gate, sinks
-        k, v, q, *rest = merged(x).split(sizes, -1)
-        return q, k, v, *rest
-
-    attn.kvqr["fp8"].forward = lambda x: (merged(x)[:, fp8_columns], None)
-    attn.kvqr["bf16"].forward = lambda x: (merged(x)[:, bf16_columns], None)
-
-    def rows(first, count=3):
-        return torch.arange(first, first + count, dtype=F32)[:, None].expand(-1, hidden)
-
-    x, y, z = rows(0), rows(10), rows(20)
-    pieces = attn._project_qkvr(x)
-    assert len(pieces) == 6
-    for piece, expected in zip(pieces, by_name(x)):
-        assert piece.stride() == (total, 1) and torch.equal(piece, expected)
-    q, k, v, r, gate, sinks = attn._project_sources(AttentionSources(x, y, z))
-    # k comes from the second source, v from the third, the rest from the first
-    expected = [by_name(s) for s in (x, y, z)]
-    for got, want in zip(
-        (q, k, v, r, gate, sinks),
-        (expected[0][0], expected[1][1], expected[2][2], *expected[0][3:6]),
-    ):
-        assert torch.equal(got, want)
-    assert len({t.stride() for t in (q, k, v, r)}) == 1
+@pytest.mark.parametrize("variant", ("UINT4-AWQ", "MXFP4-RTN", "MXFP4-MXFP8"))
+def test_quantized_non_expert_linears_are_refused(variant):
+    """Only the routed experts are served quantized: an export that gives another
+    linear (here the router) its own layer_quant_config spec is refused."""
+    config = copy.deepcopy(quantization_config(variant))
+    spec = copy.deepcopy(config["global_quant_config"])
+    config["layer_quant_config"]["model.llm.layers.*.mlp.gate"] = spec
+    with pytest.raises(ValueError, match="quantize the routed experts only"):
+        _layout(config)
 
 
 EXPERTS, HIDDEN, INTERMEDIATE = 4, 256, 128
@@ -739,13 +558,8 @@ def test_config_json_to_layout_to_the_real_model(tmp_path, variant, mxfp8_layers
             if EXPERT_FORMAT[variant] != "uint4_awq"
             else ((128, 2304, 288), I32)
         )
-        if has_fp8_attention(variant):
-            assert layer.attn.kvqr["fp8"].weight.dtype == E4M3
-            assert layer.attn.kvqr["bf16"].weight.dtype == BF16
-            assert layer.attn.wo_ud.weight.dtype == E4M3
-        else:
-            assert layer.attn.kvqr.weight.dtype == BF16
-            assert layer.attn.wo_ud.weight.dtype == BF16
+        assert layer.attn.kvqr.weight.dtype == BF16
+        assert layer.attn.wo_ud.weight.dtype == BF16
 
 
 if __name__ == "__main__":

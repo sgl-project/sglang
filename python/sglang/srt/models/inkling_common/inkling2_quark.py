@@ -1,6 +1,6 @@
-"""AMD Quark ``real_quantized`` exports of Inkling-2 on ROCm gfx950: the layout read from
-config.json, the FP8 attention glue, and the routed experts (MXFP4 on aiter, UINT4 on
-the split-K expert GEMM) on the packed tensors in checkpoint layout."""
+"""AMD Quark ``real_quantized`` exports of Inkling-2 on ROCm: the layout read from
+config.json and the routed experts (MXFP4 on aiter, UINT4 on the split-K expert GEMM) on
+the packed tensors in checkpoint layout."""
 
 import logging
 import re
@@ -11,58 +11,13 @@ from torch import nn
 
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
-from sglang.srt.layers import linear
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
-from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
-from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import assert_pkg_version, is_gfx95_supported
 
 logger = logging.getLogger(__name__)
-
-# Shard order follows the merged qkvr rows: k, v, q, r, gate, sinks. AttnFP8 splits the
-# module: q, k, v, gate in FP8, r and sinks in BF16.
-FP8_QKVR_PROJECTIONS = ("wk_dv", "wv_dv", "wq_du", "gate_attn")
-BF16_QKVR_PROJECTIONS = ("wr_du", "attn_sink_proj")
-
-
-class Inkling2Fp8Qkvr(torch.nn.ModuleDict):
-    """AttnFP8 qkvr: an FP8 linear for q, k, v and gate and a BF16 one for r and sinks.
-    The outputs are joined back in merged order: the prologue kernels read q, k, v and r
-    with one row stride.
-    Called like MergedColumnParallelLinear: forward(x) -> (out, None)."""
-
-    # Inkling2Attention reads qkvr.bias; Inkling-2-Mini has none.
-    bias = None
-
-    def __init__(self, input_size, output_sizes, *, quant_config, prefix, **kwargs):
-        super().__init__(
-            {
-                "fp8": linear.MergedColumnParallelLinear(
-                    input_size,
-                    [*output_sizes[:3], output_sizes[4]],
-                    quant_config=quant_config,
-                    prefix=f"{prefix}.fp8",
-                    **kwargs,
-                ),
-                "bf16": linear.MergedColumnParallelLinear(
-                    input_size,
-                    [output_sizes[3], *output_sizes[5:]],
-                    prefix=f"{prefix}.bf16",
-                    **kwargs,
-                ),
-            }
-        )
-        self.qkv = sum(self["fp8"].output_partition_sizes[:3])
-        self.r = self["bf16"].output_partition_sizes[0]
-
-    def forward(self, x):
-        fp8, bf16 = self["fp8"](x)[0], self["bf16"](x)[0]
-        qkv, r = self.qkv, self.r
-        out = torch.cat([fp8[:, :qkv], bf16[:, :r], fp8[:, qkv:], bf16[:, r:]], -1)
-        return out, None
 
 
 def _is_mx(quark_config, weight, activation, dtypes):
@@ -76,8 +31,7 @@ def _is_mx(quark_config, weight, activation, dtypes):
 
 
 class Inkling2QuarkLayout(Inkling2QuantConfig):
-    """Expert format and FP8 attention of a Quark export, read from config.json; not a
-    registered method."""
+    """Expert format of a Quark export, read from config.json; not a registered method."""
 
     def __init__(self, quark_config):
         # No parameter groups: the MXFP8 experts of some layers are named below.
@@ -118,16 +72,11 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
         self.expert_format = (
             "uint4_awq" if dtype == "uint4" else "mxfp4_a8" if a8 else "mxfp4"
         )
-        # all five FP8 attention linears carry the same spec
-        self.attention_fp8 = config["layer_quant_config"].get(
-            "model.llm.layers.*.attn.wq_du"
-        )
         # an fp4 export may keep the native release's MXFP8 experts in some layers, one
-        # layer_quant_config entry each; Inkling2MoE builds Inkling2Experts for them
+        # layer_quant_config entry each; Inkling2MoE builds Inkling2Experts for them. Only
+        # the routed experts are quantized: any other entry is refused.
         mxfp8_layers = []
         for name, spec in config["layer_quant_config"].items():
-            if not name.endswith(".mlp.experts"):
-                continue
             layer = re.fullmatch(r"model\.llm\.layers\.(\d+)\.mlp\.experts", name)
             mxfp8 = ("fp8_e4m3", "fp8_e4m3")
             if not (
@@ -138,20 +87,20 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
                 )
             ):
                 raise ValueError(
-                    "Inkling2 Quark exports may give the experts of a layer the MXFP8 "
-                    "spec (fp8_e4m3 per_group 32 E8M0 weights and dynamic activations) "
-                    f"next to fp4 experts only; the export has {name}: {spec!r}"
+                    "Inkling2 Quark exports quantize the routed experts only and may give "
+                    "the experts of a layer the MXFP8 spec (fp8_e4m3 per_group 32 E8M0 "
+                    "weights and dynamic activations) next to fp4 experts; the export "
+                    f"has {name}: {spec!r}"
                 )
             mxfp8_layers.append(int(layer[1]))
             self.mxfp8_weights |= {f"{name}.w13_weight", f"{name}.w2_weight"}
         logger.info(
-            "Inkling2 Quark experts: format=%s kernel=%s attention=%s",
+            "Inkling2 Quark experts: format=%s kernel=%s",
             self.expert_format,
             {
                 "mxfp4": "aiter.fused_moe",
                 "mxfp4_a8": "aiter.fused_moe(quant_dtype_a=fp8,gate_mode=interleave)",
             }.get(self.expert_format, experts_hip.__name__),
-            "fp8" if self.attention_fp8 else "bf16",
         )
         if mxfp8_layers:
             logger.info(
@@ -166,31 +115,6 @@ class Inkling2QuarkLayout(Inkling2QuantConfig):
         native = checkpoint_prefix + "w13_weight" in self.mxfp8_weights
         cls = Inkling2Experts if native else Inkling2QuarkExperts
         return cls(config, num_experts, checkpoint_prefix, quant_config)
-
-    def attention_slot(self, name, projection, index):
-        """(name, shard id) of a qkvr projection. With AttnFP8, q, k, v and gate go to
-        the FP8 module and r and sinks to the BF16 one, each numbered from 0."""
-        if self.attention_fp8 is None:
-            return name, index
-        fp8 = projection in FP8_QKVR_PROJECTIONS
-        order = FP8_QKVR_PROJECTIONS if fp8 else BF16_QKVR_PROJECTIONS
-        module = ".kvqr.fp8." if fp8 else ".kvqr.bf16."
-        return name.replace(".kvqr.", module), order.index(projection)
-
-    def expected_shards(self, param_name, default):
-        """The shards ``load_weights`` must have seen for a packed parameter."""
-        if ".kvqr.fp8." in param_name:
-            return set(range(len(FP8_QKVR_PROJECTIONS)))
-        if param_name.endswith(".kvqr.bf16.weight"):
-            return set(range(len(BF16_QKVR_PROJECTIONS)))
-        return default
-
-    def get_quant_method(self, layer, prefix):
-        """AttnFP8: Quark's W8A8 FP8 method of the q/k/v/gate module and wo_ud."""
-        layer.scheme = QuarkW8A8Fp8(
-            self.attention_fp8["weight"], self.attention_fp8["input_tensors"]
-        )
-        return QuarkLinearMethod(self)
 
 
 class Inkling2QuarkExperts(nn.Module):
