@@ -33,6 +33,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 class TestEagleTreeWarmup(CustomTestCase):
     def test_queues_runtime_tree_factory_only_for_cuda_opt_in(self):
         worker = EagleDraftWorker.__new__(EagleDraftWorker)
+        disagg = SimpleNamespace(disaggregation_mode="null")
         with (
             patch.object(base_spec_worker, "is_cuda", return_value=True) as is_cuda,
             patch.object(
@@ -40,6 +41,7 @@ class TestEagleTreeWarmup(CustomTestCase):
                 "get_device",
                 return_value=SimpleNamespace(device="cuda"),
             ),
+            patch.object(base_spec_worker, "get_disagg", return_value=disagg),
             patch.object(base_spec_worker.warmup, "submit") as submit,
         ):
             base_spec_worker.EagleDraftWorkerBase.__init__(worker)
@@ -48,6 +50,31 @@ class TestEagleTreeWarmup(CustomTestCase):
             submit.assert_called_once_with(_jit_tree_module)
             is_cuda.return_value = False
             base_spec_worker.EagleDraftWorkerBase.__init__(worker, prewarm_tree=True)
+            submit.assert_called_once_with(_jit_tree_module)
+
+    def test_skips_tree_warmup_on_pd_prefill_workers(self):
+        class _DummyDraftWorker(base_spec_worker.EagleDraftWorkerBase):
+            def draft(self):
+                pass
+
+            def draft_extend(self):
+                pass
+
+        disagg = SimpleNamespace(disaggregation_mode="prefill")
+        with (
+            patch.object(base_spec_worker, "is_cuda", return_value=True),
+            patch.object(
+                base_spec_worker,
+                "get_device",
+                return_value=SimpleNamespace(device="cuda"),
+            ),
+            patch.object(base_spec_worker, "get_disagg", return_value=disagg),
+            patch.object(base_spec_worker.warmup, "submit") as submit,
+        ):
+            _DummyDraftWorker(prewarm_tree=True)
+            submit.assert_not_called()
+            disagg.disaggregation_mode = "decode"
+            _DummyDraftWorker(prewarm_tree=True)
             submit.assert_called_once_with(_jit_tree_module)
 
 

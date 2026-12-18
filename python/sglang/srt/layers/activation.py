@@ -105,7 +105,9 @@ if _is_cuda:
     def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
         if out is None:
             out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
-        (jit_fn if _jit_act_supported(out) else sgl_fn)(input, out)
+        (jit_fn if _jit_act_width_supported(out.shape[-1], out.dtype) else sgl_fn)(
+            input, out
+        )
         return out
 
     def silu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:

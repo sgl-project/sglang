@@ -11,6 +11,7 @@ import torch
 from sglang.kernels.jit import warmup
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_memory_usage,
@@ -144,7 +145,13 @@ class EagleDraftWorkerBase(ABC):
     def __init__(self, *, prewarm_tree: bool = False) -> None:
         self._specialized_graph_memory_usage: dict[str, float] = {}
         self._specialized_graph_time_usage: dict[str, float] = {}
-        if prewarm_tree and is_cuda() and get_device().device == "cuda":
+        if (
+            prewarm_tree
+            and is_cuda()
+            and get_device().device == "cuda"
+            and DisaggregationMode(get_disagg().disaggregation_mode)
+            != DisaggregationMode.PREFILL
+        ):
             from sglang.kernels.ops.speculative.tree import _jit_tree_module
 
             warmup.submit(_jit_tree_module)
