@@ -84,6 +84,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.layer_boundary.layout import input_scattered_configured
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
+from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
@@ -561,6 +562,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
         input_embeds_dtype = self._input_embeds_dtype()
+        need_input_embeds = (
+            self.is_multimodal and self.model_runner.pp_group.is_first_rank
+        ) or self._use_draft_input_embeds
         self.buffers: PrefillInputBuffers = PrefillInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
@@ -571,7 +575,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             dtype=self.model_runner.dtype,
             enable_mamba_track=self.mamba_track_enabled,
             deepstack_replay_width=deepstack_replay_width,
-            enable_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            enable_input_embeds=need_input_embeds,
             pp_size=self.pp_size,
             is_first_pp_rank=self.model_runner.pp_group.is_first_rank,
             hc_hidden_size=getattr(
@@ -585,6 +589,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 self.model_runner.get_pp_proxy_dspark_hidden_size()
             ),
             input_embeds_dtype=input_embeds_dtype,
+            max_proxy_tokens=self._max_pp_proxy_tokens(),
+            pp_proxy_include_hidden_states=self._pp_proxy_include_hidden_states(),
         )
         self.buffers.share_buffers()
         # Token-axis FB-shared slot registry adopting PrefillInputBuffers
@@ -608,7 +614,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             require_gathered_buffer=require_gathered_buffer(),
             enable_prefill_cp=(is_dsa_enable_prefill_cp() or is_mla_cp_enabled()),
             attn_tp_sharded_fn=self.model_runner.attn_tp_sequence_sharded,
-            register_input_embeds=(self.is_multimodal or self._use_draft_input_embeds),
+            register_input_embeds=need_input_embeds,
             source=self.buffers,
         )
 
@@ -979,6 +985,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 return local_tokens
         return num_tokens
 
+    def _max_pp_proxy_tokens(self) -> int:
+        """Largest per-rank incoming PP proxy row count across captured buckets."""
+        if not self.capture_num_tokens:
+            return self.max_num_tokens
+        return max(self._pp_proxy_rows(n) for n in self.capture_num_tokens)
+
+    def _pp_proxy_include_hidden_states(self) -> bool:
+        """Whether incoming PP proxy buffers include the flat ``hidden_states`` slot."""
+        return True
+
     def _zero_padded_tail(self) -> bool:
         # The padded attention tail is uninitialized graph-pool memory. Skipping
         # its zeroing is safe only when everything after attention is row-local:
@@ -1055,6 +1071,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         set_is_extend_in_batch(False)
 
         with self._prefill_forward_context(forward_batch):
+            if self._is_full_backend:
+                # Record device metadata updates before attention reads them.
+                self.model_runner.attn_backend.init_forward_metadata_in_graph(
+                    forward_batch
+                )
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
                 # BCG / Full: capture the transformer body only.
@@ -2721,15 +2742,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return _slice_output_rows(output, self.raw_num_tokens)
 
     def _wait_for_layer_loads(self) -> None:
-        # Full replay skips the pool accessors. BCG's dynamic KDA waits do not
-        # cover Full graph's KV/state reads, so Full still needs this barrier;
-        # so does a BCG replay of an external body, which reads the pools in-graph.
+        # Captured DSA broadcasts lack live load waits; BCG's dynamic KDA
+        # events do not cover them or Full/external-body pool reads.
+        pool = self.model_runner.token_to_kv_pool
         if not (
             self._is_full_backend
+            or isinstance(pool, LayerSplitDSATokenToKVPool)
             or external_prefill_body(self.model_runner.model) is not None
         ):
             return
-        counter = self.model_runner.token_to_kv_pool.layer_transfer_counter
+        counter = pool.layer_transfer_counter
         if counter is not None and counter.consumer_index >= 0:
             counter.wait_until(counter.num_layers - 1)
 

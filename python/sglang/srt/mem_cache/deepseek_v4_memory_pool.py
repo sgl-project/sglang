@@ -1384,6 +1384,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         self._init_paged_compress_states(enable_memory_saver)
 
+    @property
+    def supports_decode_radix_cache(self) -> bool:
+        """Whether the decode radix cache can share prefix pages in this layout.
+
+        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` separately checks
+        whether the prefix tree accounts for the draft model's KV.
+        """
+        return getattr(self, "_unified_kv", False)
+
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         # Under HiCache the compressed region is loaded H->D per layer; wait for this
         # layer's transfer before attention reads it. No-op when HiCache is off.
