@@ -773,6 +773,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 self._default_chat_template(), "response_format"
             )
         )
+        # A framed JSON answer already gives way to tool calls through the frame.
+        self._answer_frame_allows_tools = (
+            answer_frame is not None
+            and "json" in answer_frame.framed_key_types
+            and not self._answer_frame_off
+        )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
         )
@@ -2303,6 +2309,36 @@ class OpenAIServingChat(OpenAIServingBase):
             and issubclass(tool_detector, ResponseTemplateToolDetector)
         )
 
+    def _tool_call_or_response_format_constraint(
+        self, request: ChatCompletionRequest, parser: FunctionCallParser
+    ) -> ToolCallConstraint | None:
+        """Under tool_choice="auto" with a JSON response_format, let the model
+        either call a tool or answer in the schema."""
+        # Only xgrammar compiles the "or" structural tag format, and response
+        # templates and answer frames frame a JSON answer with their own grammar.
+        if (
+            request.tool_choice != "auto"
+            or self._answer_frame_allows_tools
+            or self.tokenizer_manager.config_value("grammar_backend") != "xgrammar"
+            or self._requires_response_template_detokenization(request)
+            or request.regex
+            or request.ebnf
+            or request.response_format_schema(
+                renderer_handles_response_format=self.chat_encoding_spec == "kimi_k3"
+            )
+            is None
+        ):
+            return None
+        # The schema branch has no reasoning prefix, so the tool branch must not either.
+        constraint = parser.get_structure_constraint(
+            "required",
+            parallel_tool_calls=request.parallel_tool_calls,
+            thinking_mode=False,
+        )
+        if constraint is None or constraint[0] != "structural_tag":
+            return None
+        return ("structural_tag_or_response_format", constraint[1])
+
     def _process_messages(
         self,
         request: ChatCompletionRequest,
@@ -2404,6 +2440,24 @@ class OpenAIServingChat(OpenAIServingBase):
                         == "xgrammar"
                     ),
                 )
+                or_constraint = self._tool_call_or_response_format_constraint(
+                    request=request, parser=parser
+                )
+                if or_constraint is not None:
+                    if self._reasoning_detector is not None and not isinstance(
+                        parser.detector, ResponseTemplateToolDetector
+                    ):
+                        # Same ownership rule as _tool_call_constraint: the
+                        # reasoning parser handles think tokens, so the grammar
+                        # must not forbid them in free text.
+                        strip_structural_tag_excludes(
+                            or_constraint[1],
+                            (
+                                self._reasoning_detector.think_start_token,
+                                self._reasoning_detector.think_end_token,
+                            ),
+                        )
+                    tool_call_constraint = or_constraint
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
