@@ -8,7 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.dsa import cutedsl_paged_mqa_logits, pick_dsl_expand
+from sglang.kernels.ops.attention.dsa import pick_dsl_expand
+from sglang.kernels.ops.attention.dsa.paged_mqa_logits import cutedsl_paged_mqa_logits
 from sglang.srt.utils import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.paged_mqa import (
