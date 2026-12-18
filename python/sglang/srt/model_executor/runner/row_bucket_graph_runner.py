@@ -349,40 +349,61 @@ class RowBucketGraphRunner:
         set_graph_pool_id(pool)
         tp_group = get_parallel().tp_group
         graph = BreakableCUDAGraph()
-        with graph_capture(stream=get_or_create_global_graph_capture_stream()) as ctx:
-            # Captured mid-step: return the step's free cache before the warmups'
-            # scratch lands on top of it.
-            torch.cuda.empty_cache()
-            # The warmups run eagerly; their KV writes repeat the replay's.
-            for _ in range(2):
-                torch.cuda.synchronize()
-                tp_group.barrier()
-                warmup_outputs = body()
-            shared = self._outputs.get(output_key)
-            if shared is None or _write_shared(warmup_outputs, shared, dry_run=True):
-                # A larger bucket grows the shared buffers; the graphs captured
-                # before keep the smaller ones they write.
-                self._outputs[output_key] = [
-                    None
-                    if t is None
-                    else torch.empty_like(t, memory_format=torch.contiguous_format)
-                    for t in warmup_outputs
-                ]
-            del warmup_outputs
-            # The warmups' scratch stays cached on the capture stream, which no eager
-            # step reuses; release it before this graph grows the pool on top of it.
-            torch.cuda.empty_cache()
-            with (
-                graph_pool_capture_scope(),
-                BreakableCUDAGraphCapture(
-                    cuda_graph=graph,
-                    pool=pool,
-                    stream=ctx.stream,
-                    # Captured while serving: other threads may use CUDA meanwhile.
-                    capture_error_mode="thread_local",
-                ),
-            ):
-                outputs = _write_shared(body(), self._outputs[output_key])
+        _prev_fi_pg = None
+        _reset_fi_pg = None
+        try:
+            from flashinfer.autotuner import (
+                get_autotune_process_group,
+                set_autotune_process_group,
+            )
+
+            _prev_fi_pg = get_autotune_process_group()
+            set_autotune_process_group(None)
+            _reset_fi_pg = set_autotune_process_group
+        except Exception:
+            pass
+        try:
+            with graph_capture(
+                stream=get_or_create_global_graph_capture_stream()
+            ) as ctx:
+                # Captured mid-step: return the step's free cache before the warmups'
+                # scratch lands on top of it.
+                torch.cuda.empty_cache()
+                # The warmups run eagerly; their KV writes repeat the replay's.
+                for _ in range(2):
+                    torch.cuda.synchronize()
+                    tp_group.barrier()
+                    warmup_outputs = body()
+                shared = self._outputs.get(output_key)
+                if shared is None or _write_shared(
+                    warmup_outputs, shared, dry_run=True
+                ):
+                    # A larger bucket grows the shared buffers; the graphs captured
+                    # before keep the smaller ones they write.
+                    self._outputs[output_key] = [
+                        None
+                        if t is None
+                        else torch.empty_like(t, memory_format=torch.contiguous_format)
+                        for t in warmup_outputs
+                    ]
+                del warmup_outputs
+                # The warmups' scratch stays cached on the capture stream, which no eager
+                # step reuses; release it before this graph grows the pool on top of it.
+                torch.cuda.empty_cache()
+                with (
+                    graph_pool_capture_scope(),
+                    BreakableCUDAGraphCapture(
+                        cuda_graph=graph,
+                        pool=pool,
+                        stream=ctx.stream,
+                        # Captured while serving: other threads may use CUDA meanwhile.
+                        capture_error_mode="thread_local",
+                    ),
+                ):
+                    outputs = _write_shared(body(), self._outputs[output_key])
+        finally:
+            if _reset_fi_pg is not None:
+                _reset_fi_pg(_prev_fi_pg)
         torch.cuda.current_stream().wait_stream(ctx.stream)
         torch.cuda.synchronize()
         recorded = _Graph(
