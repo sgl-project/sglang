@@ -1614,7 +1614,7 @@ class TestKVCRInventoryPublication(CustomTestCase):
                 kv_events_config=config,
                 tree_cache=cache,
                 send_metrics_from_scheduler=None,
-                max_running_requests=1,
+                get_max_running_requests=lambda: 1,
                 max_total_num_tokens=1,
                 get_stats=lambda: None,
             )
