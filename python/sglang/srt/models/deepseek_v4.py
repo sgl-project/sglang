@@ -83,6 +83,7 @@ from sglang.srt.layers.attention.graph_utils import (
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import interleave_rows_per_request
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
@@ -788,6 +789,22 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _bcg_local_real_num_tokens(forward_batch: ForwardBatch) -> int:
+    """Live query/output row count for an attention break inside BCG."""
+    if not in_replay_tail_graph() and is_cp_active(forward_batch):
+        extend_lens_cpu = forward_batch.extend_seq_lens_cpu
+        if extend_lens_cpu is not None:
+            parallel = get_parallel()
+            return sum(
+                interleave_rows_per_request(
+                    [int(length) for length in extend_lens_cpu],
+                    parallel.attn_cp_rank,
+                    parallel.attn_cp_size,
+                )
+            )
+    return forward_batch.global_num_token_non_padded_cpu
+
+
 @register_custom_op(mutates_args=["output"])
 @register_split_op()
 def deepseek_v4_attention_with_output(
@@ -803,17 +820,21 @@ def deepseek_v4_attention_with_output(
     forward_batch = context.forward_batch
     attention_layers = context.attention_layers
     attention_layer = attention_layers[layer_id]
-    real_num_tokens = forward_batch.global_num_token_non_padded_cpu
+    global_num_tokens = forward_batch.global_num_token_non_padded_cpu
+    real_num_tokens = _bcg_local_real_num_tokens(forward_batch)
 
     if real_num_tokens == 0:
         output.zero_()
         return
 
+    kv_tokens = (
+        real_num_tokens if key_value.shape[0] == output.shape[0] else global_num_tokens
+    )
     query = query[:real_num_tokens]
-    key_value = key_value[:real_num_tokens]
+    key_value = key_value[:kv_tokens]
 
     original_out_cache_loc = forward_batch.out_cache_loc
-    forward_batch.out_cache_loc = original_out_cache_loc[:real_num_tokens]
+    forward_batch.out_cache_loc = original_out_cache_loc[:global_num_tokens]
 
     attn_backend = get_attn_backend()
     try:
@@ -846,7 +867,7 @@ bcg_deepseek_v4_attention_with_output = eager_on_graph(True)(
 
 def deepseek_v4_mega_attention_with_output(layer, query, output, attn_sink) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
-    real_num_tokens = forward_batch.global_num_token_non_padded_cpu
+    real_num_tokens = _bcg_local_real_num_tokens(forward_batch)
     if real_num_tokens:
         layer._mega_core(
             query[:real_num_tokens],
@@ -867,7 +888,7 @@ def deepseek_v4_mega_attention_with_mxfp8_output(
     layer, query, data, scale, attn_sink
 ) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
-    real_num_tokens = forward_batch.global_num_token_non_padded_cpu
+    real_num_tokens = _bcg_local_real_num_tokens(forward_batch)
     if real_num_tokens:
         # DeepGEMM writes packed scales at the TMA-aligned stride of the live rows,
         # while the captured wo_b reads them at the stride of the padded rows.
@@ -905,6 +926,15 @@ def deepseek_v4_low_ratio_sources(layer, x, q_lora, positions) -> None:
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     real_num_tokens = forward_batch.global_num_token_non_padded_cpu
     if real_num_tokens == 0:
+        return
+    if not in_replay_tail_graph() and is_cp_active(forward_batch):
+        get_attn_backend().forward_low_ratio_sources(
+            layer=layer,
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+        )
         return
     get_attn_backend().forward_low_ratio_sources(
         layer=layer,

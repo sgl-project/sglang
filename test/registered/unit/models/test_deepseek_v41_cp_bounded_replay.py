@@ -330,5 +330,146 @@ class TestEagerCpOutputHook(CustomTestCase):
                 self.assertIs(batch.attn_cp_metadata, metadata)
 
 
+class TestCpBcgAttentionBreakLocalRows(CustomTestCase):
+    def test_cp_bcg_mega_attention_mxfp8_and_bf16_use_local_rows(self):
+        batch = make_batch()
+        # Global live tokens = 100 across CP8, replaying a 128-token global bucket
+        # (16 captured local rows per rank; rank 1 gets 13 live local rows).
+        batch.global_num_token_non_padded_cpu = 100
+        batch.extend_seq_lens_cpu = [100]
+        query = torch.ones((16, 4, 8), dtype=torch.bfloat16)
+        data, scale = deepseek_v4.mhc.empty_deepgemm_mxfp8_pair(16, 128, "cpu")
+        data.fill_(1)
+        scale.fill_(1)
+        bf16_out = torch.ones((16, 4, 8), dtype=torch.bfloat16)
+        seen = {}
+
+        def fake_mega_core(q_live, sink, fb, backend, *, out):
+            if isinstance(out, tuple):
+                out_data, out_scale = out
+                seen["q_rows"] = q_live.shape[0]
+                seen["data_rows"] = out_data.shape[0]
+                seen["scale_rows"] = out_scale.shape[0]
+                out_data.fill_(2)
+                out_scale.fill_(7)
+            else:
+                seen["bf16_rows"] = out.shape[0]
+                out.fill_(3)
+
+        layer = SimpleNamespace(_mega_core=fake_mega_core)
+        ctx = SimpleNamespace(forward_batch=batch)
+        with (
+            mock.patch.object(
+                deepseek_v4, "get_tc_piecewise_forward_context", return_value=ctx
+            ),
+            mock.patch.object(deepseek_v4, "get_attn_backend", return_value=object()),
+            mock.patch.object(deepseek_v4, "is_cp_active", return_value=True),
+            mock.patch.object(
+                deepseek_v4,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_cp_rank=1, attn_cp_size=8),
+            ),
+        ):
+            deepseek_v4.deepseek_v4_mega_attention_with_mxfp8_output(
+                layer, query, data, scale, None
+            )
+            deepseek_v4.deepseek_v4_mega_attention_with_output(
+                layer, query, bf16_out, None
+            )
+
+        self.assertEqual(
+            seen,
+            {"q_rows": 13, "data_rows": 13, "scale_rows": 13, "bf16_rows": 13},
+        )
+        self.assertEqual(int(data[13:].float().abs().sum().item()), 0)
+        self.assertEqual(int(scale[13:].float().abs().sum().item()), 0)
+        self.assertTrue(torch.all(scale[:13] == 7))
+        self.assertEqual(int(bf16_out[13:].abs().sum().item()), 0)
+        self.assertTrue(torch.all(bf16_out[:13] == 3))
+
+    def test_cp_bcg_attention_with_output_preserves_global_kv_and_local_q(self):
+        batch = make_batch()
+        batch.global_num_token_non_padded_cpu = 100
+        batch.extend_seq_lens_cpu = [100]
+        batch.out_cache_loc = torch.arange(128, dtype=torch.int64)
+        query = torch.ones((16, 4, 8), dtype=torch.bfloat16)
+        global_kv = torch.ones((128, 1, 8), dtype=torch.bfloat16)
+        output = torch.ones((16, 4, 8), dtype=torch.bfloat16)
+        captured = {}
+
+        class FakeBackend:
+            def forward(self, *, q, k, v, forward_batch, **_kwargs):
+                captured["q_rows"] = q.shape[0]
+                captured["kv_rows"] = k.shape[0]
+                captured["out_loc_rows"] = forward_batch.out_cache_loc.shape[0]
+                return torch.full_like(q, 5.0)
+
+        ctx = SimpleNamespace(forward_batch=batch, attention_layers=[object()])
+        with (
+            mock.patch.object(
+                deepseek_v4, "get_tc_piecewise_forward_context", return_value=ctx
+            ),
+            mock.patch.object(
+                deepseek_v4, "get_attn_backend", return_value=FakeBackend()
+            ),
+            mock.patch.object(deepseek_v4, "is_cp_active", return_value=True),
+            mock.patch.object(
+                deepseek_v4,
+                "get_parallel",
+                return_value=SimpleNamespace(attn_cp_rank=1, attn_cp_size=8),
+            ),
+        ):
+            attn_fn = getattr(
+                deepseek_v4.deepseek_v4_attention_with_output,
+                "__wrapped__",
+                deepseek_v4.deepseek_v4_attention_with_output,
+            )
+            attn_fn(query, global_kv, output, 0, 1, torch.zeros(4), True)
+
+        self.assertEqual(captured, {"q_rows": 13, "kv_rows": 100, "out_loc_rows": 100})
+        self.assertTrue(torch.all(output[:13] == 5))
+        self.assertEqual(int(output[13:].abs().sum().item()), 0)
+        self.assertEqual(batch.out_cache_loc.shape[0], 128)
+        with mock.patch.object(deepseek_v4, "is_cp_active", return_value=False):
+            self.assertEqual(deepseek_v4._bcg_local_real_num_tokens(batch), 100)
+        with (
+            mock.patch.object(deepseek_v4, "is_cp_active", return_value=True),
+            mock.patch.object(deepseek_v4, "in_replay_tail_graph", return_value=True),
+        ):
+            self.assertEqual(deepseek_v4._bcg_local_real_num_tokens(batch), 100)
+
+    def test_cp_bcg_low_ratio_sources_keeps_full_capture_buffer_for_short_prompt(self):
+        # Bucket 512 on CP4 -> 128 local rows/rank, while global live tokens = 60 (< 128).
+        batch = SimpleNamespace(
+            global_num_token_non_padded_cpu=60,
+            extend_seq_lens_cpu=[60],
+        )
+        x = torch.randn(128, 16)
+        q_lora = torch.randn(128, 8)
+        positions = torch.arange(128)
+        seen = {}
+
+        class FakeBackend:
+            def forward_low_ratio_sources(
+                self, *, layer, x, q_lora, positions, forward_batch
+            ):
+                seen["rows"] = (x.shape[0], q_lora.shape[0], positions.shape[0])
+
+        ctx = SimpleNamespace(forward_batch=batch)
+        with (
+            mock.patch.object(
+                deepseek_v4, "get_tc_piecewise_forward_context", return_value=ctx
+            ),
+            mock.patch.object(
+                deepseek_v4, "get_attn_backend", return_value=FakeBackend()
+            ),
+            mock.patch.object(deepseek_v4, "is_cp_active", return_value=True),
+            mock.patch.object(deepseek_v4, "in_replay_tail_graph", return_value=False),
+        ):
+            deepseek_v4.deepseek_v4_low_ratio_sources(object(), x, q_lora, positions)
+
+        self.assertEqual(seen["rows"], (128, 128, 128))
+
+
 if __name__ == "__main__":
     unittest.main()
