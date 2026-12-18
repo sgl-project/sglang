@@ -87,7 +87,7 @@ _media_url_max_file_size_bytes = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB * 1024 * 10
 _media_url_timeout: Optional[float] = None
 
 
-_allow_local_media_files = True
+_allow_local_media_files = False
 _allowed_local_media_paths: Optional[frozenset[str]] = None
 
 
@@ -137,7 +137,7 @@ def configure_media_url_security(
     allowed_media_domains: Optional[Sequence[str]] = None,
     max_file_size_mb: int = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB,
     timeout: Optional[float] = None,
-    allow_local_files: bool = True,
+    allow_local_files: bool = False,
     allow_private_media_hosts: bool = False,
     allowed_local_media_paths: Optional[Sequence[str]] = None,
 ) -> list[str]:
@@ -146,6 +146,9 @@ def configure_media_url_security(
     A serving worker hosts one engine configuration, while media loading fans
     out to worker threads. Keeping the immutable policy here makes the same
     checks apply to image, video, audio, cache, and model-specific loaders.
+
+    Local paths and file:// URLs require ``allow_local_files=True``. A path
+    allowlist further restricts reads and cannot enable them on its own.
 
     ``allow_private_media_hosts`` opts back in to fetching media URLs that
     resolve to private, loopback, link-local, or reserved addresses. It is

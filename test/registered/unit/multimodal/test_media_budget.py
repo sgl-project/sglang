@@ -28,7 +28,15 @@ def _png():
     return image.getvalue()
 
 
-def test_request_budget_spans_threads_and_source_forms(tmp_path):
+@pytest.fixture
+def local_media():
+    previous = media_io.media_url_security_config()
+    media_io.configure_media_url_security(allow_local_files=True)
+    yield
+    media_io.configure_media_url_security(*previous)
+
+
+def test_request_budget_spans_threads_and_source_forms(tmp_path, local_media):
     data = _png()
     path = tmp_path / "image with spaces.png"
     path.write_bytes(data)
@@ -49,7 +57,7 @@ def test_request_budget_spans_threads_and_source_forms(tmp_path):
             assert pool.submit(media_io.get_image_bytes, data).result() == data
 
 
-def test_local_video_is_charged_once_by_each_loader(tmp_path):
+def test_local_video_is_charged_once_by_each_loader(tmp_path, local_media):
     path = tmp_path / "fixture.mp4"
     content = b"fixture media"
     path.write_bytes(content)

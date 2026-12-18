@@ -18,6 +18,10 @@ from sglang.srt.multimodal.cache import (
     resolve_multimodal_item_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.media_io import (
+    configure_media_url_security,
+    media_url_security_config,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -27,6 +31,10 @@ register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestMediaIdentity(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        configure_media_url_security(allow_local_files=True)
+
     def test_same_bytes_have_same_identity_across_input_forms(self):
         # Keep the encoded data URL above common filesystem filename limits;
         # probing it as a local path must not raise ENAMETOOLONG.

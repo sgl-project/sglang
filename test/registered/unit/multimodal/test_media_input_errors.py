@@ -85,6 +85,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
         return outcome["value"]
 
     def test_fifo_is_rejected_without_blocking(self):
+        configure_media_url_security(allow_local_files=True)
         image, _ = load_image("file://" + self.path, gpu_image_decode=False)
         self.assertEqual(image.size, (8, 8))
         for fn, value in (
@@ -102,6 +103,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
 
     @unittest.skipUnless(os.path.exists("/dev/zero"), "needs /dev/zero")
     def test_device_and_directory_are_rejected(self):
+        configure_media_url_security(allow_local_files=True)
         for fn, value in (
             (get_video_bytes, "file:///dev/zero"),
             (load_audio, "/dev/zero"),
@@ -116,7 +118,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
                 self._call(fn, value)
 
     def test_size_is_capped(self):
-        configure_media_url_security([], max_file_size_mb=1)
+        configure_media_url_security(max_file_size_mb=1, allow_local_files=True)
         large = os.path.join(self.dir, "large.mp4")
         with open(large, "wb") as f:
             f.write(b"\0" * (1024 * 1024 + 1))
@@ -128,6 +130,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
                 fn(large)
 
     def test_missing_absolute_path_says_not_found(self):
+        configure_media_url_security(allow_local_files=True)
         for fn in (get_image_bytes, load_video, load_audio):
             with (
                 self.subTest(fn=fn),
@@ -135,8 +138,8 @@ class TestLocalMediaFiles(_PolicyTestCase):
             ):
                 fn(self.missing)
 
-    def test_disallowed_rejects_every_path_alike(self):
-        configure_media_url_security([], allow_local_files=False)
+    def test_default_policy_rejects_every_path_alike(self):
+        configure_media_url_security()
         cwd = os.getcwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, cwd)
@@ -169,8 +172,11 @@ class TestLocalMediaFiles(_PolicyTestCase):
                     fn(value)
 
     def test_decoder_uses_authorized_file_contents(self):
+        configure_media_url_security(allow_local_files=True)
         self.assertEqual(local_media_decoder_source(self.path), self.path)
-        configure_media_url_security([], allowed_local_media_paths=[self.dir])
+        configure_media_url_security(
+            allow_local_files=True, allowed_local_media_paths=[self.dir]
+        )
         source = local_media_decoder_source(self.path)
         with open(self.path, "wb") as f:
             f.write(b"replacement fixture")
@@ -185,6 +191,7 @@ class TestLocalMediaFiles(_PolicyTestCase):
             mm_process_config={},
             mm_preprocess_cache_size_mb=0,
             allowed_media_domains=["example.com"],
+            allow_local_media_files=True,
             allowed_local_media_paths=[self.path],
         )
         serving = SimpleNamespace(skip_tokenizer_init=True, tokenizer_worker_num=1)

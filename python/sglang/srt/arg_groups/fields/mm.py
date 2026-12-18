@@ -123,9 +123,9 @@ class Mm(msgspec.Struct):
         Optional[List[str]],
         Arg(
             help=(
-                "Python frontend only. Restrict client-supplied local media files and file:// URIs to these "
-                "allowed directories or files. When unset and allowed_media_domains is set, "
-                "local media access is disabled. Paths are resolved to their canonical real paths."
+                "Python frontend only. With --allow-local-media-files, restrict local "
+                "reads to these files or directories after resolving symlinks. "
+                "Required for local reads when --allowed-media-domains is set."
             ),
             nargs="*",
         ),
@@ -145,11 +145,11 @@ class Mm(msgspec.Struct):
     allow_local_media_files: A[
         bool,
         Arg(
-            help="Allow client media to name local files (paths or file:// URLs). "
-            "Enabled by default; use --no-allow-local-media-files to reject them.",
+            help="Allow trusted clients to read media from server-side paths or "
+            "file:// URLs. Disabled by default.",
             action=argparse.BooleanOptionalAction,
         ),
-    ] = True
+    ] = False
     mm_preprocess_cache_size_mb: A[
         Optional[int],
         Arg(
