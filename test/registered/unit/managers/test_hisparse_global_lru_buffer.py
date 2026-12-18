@@ -226,6 +226,69 @@ class TestHiSparseGlobalLRUBuffer(CustomTestCase):
         torch.testing.assert_close(unified_buf[locs[0, :4].long()], res_vals)
         torch.testing.assert_close(unified_buf[locs[0, 4:8].long()], host_vals)
 
+    def _host_only_cache(self, *, num_slots=16, guard_epochs=0):
+        pool, reqs, cache, host, _, _ = self._build(
+            num_pool_slots=num_slots, top_k=8, guard_epochs=guard_epochs
+        )
+        req_ids = torch.tensor([1], dtype=torch.int64, device="cuda")
+        reqs.req_to_token[1, :64] = -1
+        cache.host_locs[1, :64] = torch.arange(64, device="cuda")
+        host.data_refs[0][:64] = torch.arange(64, dtype=torch.uint8)[:, None]
+
+        def swap(rows):
+            sel = torch.full((1, 8), -1, dtype=torch.int32, device="cuda")
+            sel[0, : len(rows)] = torch.tensor(rows, device="cuda")
+            locs = cache.swap_in_selected_pages(req_ids, None, sel, pool.start_layer)
+            locs = locs[0, : len(rows)].long()
+            self.assertTrue(torch.isin(locs, cache.pool_phys_locs).all())
+            self.assertEqual(locs.unique().numel(), len(rows))
+            actual = pool.kv_buffer[0].view(torch.uint8)[locs].reshape(len(rows), -1)
+            expected = host.data_refs[0][rows].to(actual.device)
+            torch.testing.assert_close(actual, expected)
+            return locs
+
+        return cache, swap
+
+    def test_guard_wrap_cannot_claim_a_slot_twice(self):
+        """Skipping hot slots 4..15 wraps four misses onto the first four claims."""
+        cache, swap = self._host_only_cache(guard_epochs=2)
+        cache.slot_epoch[0, 4:] = cache.cur_epoch[0]
+        swap(list(range(8)))
+        self.assertEqual(cache.miss_count.item(), 8)
+
+    def test_pass_b_reinsert_survives_eviction_of_original_slot(self):
+        """Reusing row 6's old slot must not evict its newly restored mapping."""
+        cache, swap = self._host_only_cache()
+        # Insert row 6 alone to force way 0 and slot 0 regardless of CAS order.
+        swap([6])
+        swap([6, 0, 11, 22, 27, 38, 43, 54])  # Fill bucket 0.
+        swap([59])  # Pass B steals way 0, using slot 8.
+        self.assertEqual(cache.dir_keys[0, 0].item(), 59)
+        # Row 6 retakes way 0 at slot 9. The last miss wraps to slot 0.
+        rows = [6, 1, 2, 3, 4, 5, 7, 8]
+        swap(rows)
+        swap(rows)
+        self.assertEqual(cache.miss_count.item(), 0)
+
+    def test_ring_and_call_counters_cross_int32_limit(self):
+        """Crossing 2**31 must preserve non-power-of-two ring indices and hits."""
+        cache, swap = self._host_only_cache(num_slots=17)
+        start = 2**31 - 4
+        cache.ring_head.fill_(start)
+        cache.cur_call.fill_(2**31 - 1)
+        cache.cur_epoch.fill_(2**31 - 1)
+        for offset in (0, 8):
+            locs = swap(list(range(offset, offset + 8)))
+            slots = (torch.arange(8, device="cuda") + start + offset) % 17
+            torch.testing.assert_close(locs, cache.pool_phys_locs[slots].long())
+            self.assertEqual(cache.ring_head[0].item(), start + offset + 8)
+        swap(list(range(8, 16)))
+        self.assertEqual(cache.miss_count.item(), 0)
+        self.assertEqual(cache.cur_call[0].item(), 2**31 + 2)
+        self.assertTrue((cache.slot_call[0, slots] == 2**31 + 2).all())
+        ways = cache.slot_dir_idx[0, slots].long()
+        self.assertTrue((cache.dir_call[0, ways] == 2**31 + 2).all())
+
     def test_hot_run_never_evicted_during_ring_wraparound(self):
         pool, reqs, cache, host, _, row_bytes = self._build(
             num_pool_slots=64, top_k=32, guard_epochs=2

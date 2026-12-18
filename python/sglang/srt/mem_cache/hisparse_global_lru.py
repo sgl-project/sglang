@@ -233,8 +233,8 @@ def _claim_misses_8way_kernel(
                     can_take = has_s & (vk == ck) & (vc < cur_call)
                     if tl.sum(can_take.to(tl.int32)) > 0:
                         ep_pos = tl.where(can_take, pos, dummy_pos)
-                        ep_cmp = tl.where(can_take, dc, -3).to(tl.int32)
-                        ep_val = tl.where(can_take, cur_call, -3).to(tl.int32)
+                        ep_cmp = tl.where(can_take, dc, -3).to(tl.int64)
+                        ep_val = tl.where(can_take, cur_call, -3).to(tl.int64)
                         ep_prev = tl.atomic_cas(dir_call_ptr + ep_pos, ep_cmp, ep_val)
                         locked_way = can_take & (ep_prev == dc)
                         if tl.sum(locked_way.to(tl.int32)) > 0:
@@ -255,6 +255,14 @@ def _claim_misses_8way_kernel(
                                 )
                                 won = won | (cleared & (prev2 == -1))
                                 found = found | (cleared & (prev2 == key))
+                            # A later reinsertion of ck can reuse this very way.
+                            # Retire its old back-pointer unless the ring already
+                            # replaced it. Inactive lanes compare an impossible key.
+                            tl.atomic_cas(
+                                slot_key_ptr + tl.where(won, vs, 0),
+                                tl.where(won, ck, -3).to(tl.int64),
+                                tl.full((BLOCK_SIZE,), -1, tl.int64),
+                            )
                             is_host_miss = is_host_miss | won
                             assigned_dir = tl.where(won, pos.to(tl.int32), assigned_dir)
                             found = found | won | (locked_way & (prev == key))
@@ -271,7 +279,7 @@ def _claim_misses_8way_kernel(
 
     base_ring = tl.atomic_add(ring_head_ptr, n_claim)
     local_off = tl.cumsum(claim_i32, axis=0) - 1
-    cand_slot = (base_ring + local_off) % NUM_SLOTS
+    cand_slot = ((base_ring + local_off) % NUM_SLOTS).to(tl.int32)
 
     # Soft recency pass: prefer slots untouched within GUARD_EPOCHS decode steps.
     need_slot = need_claim
@@ -282,22 +290,26 @@ def _claim_misses_8way_kernel(
         if n_hot > 0:
             b2 = tl.atomic_add(ring_head_ptr, n_hot)
             o2 = tl.cumsum(too_hot.to(tl.int32), axis=0) - 1
-            cand_slot = tl.where(too_hot, (b2 + o2) % NUM_SLOTS, cand_slot)
+            next_slot = ((b2 + o2) % NUM_SLOTS).to(tl.int32)
+            cand_slot = tl.where(too_hot, next_slot, cand_slot)
         need_slot = too_hot
 
-    # Hard invariant: never evict a slot already used by this call (cur_call).
-    need_safe = need_claim
-    hops = 0
-    while tl.sum(need_safe.to(tl.int32)) > 0 and hops < NUM_SLOTS:
-        sc = tl.load(slot_call_ptr + cand_slot, mask=need_safe, other=-999999)
-        is_cur = need_safe & (sc >= cur_call)
-        n_cur = tl.sum(is_cur.to(tl.int32))
-        if n_cur > 0:
-            bs = tl.atomic_add(ring_head_ptr, n_cur)
-            os = tl.cumsum(is_cur.to(tl.int32), axis=0) - 1
-            cand_slot = tl.where(is_cur, (bs + os) % NUM_SLOTS, cand_slot)
-        need_safe = is_cur
-        hops += 1
+    # Probe hits are already stamped. Claim atomically since the soft pass can
+    # wrap onto another lane's candidate, even within a single CTA.
+    prev_call = tl.atomic_max(slot_call_ptr + cand_slot, cur_call, mask=need_claim)
+    retry = need_claim & (prev_call >= cur_call)
+    n_retry = tl.sum(retry.to(tl.int32))
+    # Scan consecutive slots locally so other CTAs cannot skip any for us.
+    # One full sweep suffices: stamps persist and hits + claims <= NUM_SLOTS.
+    scanned = 0
+    while n_retry > 0 and scanned < NUM_SLOTS:
+        offset = tl.cumsum(retry.to(tl.int32), axis=0) - 1
+        next_slot = ((base_ring + n_claim + scanned + offset) % NUM_SLOTS).to(tl.int32)
+        cand_slot = tl.where(retry, next_slot, cand_slot)
+        prev_call = tl.atomic_max(slot_call_ptr + cand_slot, cur_call, mask=retry)
+        scanned += n_retry
+        retry = retry & (prev_call >= cur_call)
+        n_retry = tl.sum(retry.to(tl.int32))
 
     # CAS-guarded eviction avoids clearing a way already taken over in Pass B.
     old_dir = tl.load(
@@ -325,11 +337,6 @@ def _claim_misses_8way_kernel(
     tl.store(
         slot_epoch_ptr + tl.where(need_claim, cand_slot, 0),
         cur_epoch,
-        mask=need_claim,
-    )
-    tl.store(
-        slot_call_ptr + tl.where(need_claim, cand_slot, 0),
-        cur_call,
         mask=need_claim,
     )
     tl.store(
@@ -710,7 +717,7 @@ class HiSparseGlobalLRUBuffer:
             device=device,
         )
         self.dir_call = torch.zeros(
-            (self.num_dirs, dir_width), dtype=torch.int32, device=device
+            (self.num_dirs, dir_width), dtype=torch.int64, device=device
         )
         self.dir_call[:, self.num_buckets * _WAYS :] = -4
         self.slot_dir_idx = torch.full(
@@ -720,18 +727,18 @@ class HiSparseGlobalLRUBuffer:
             (self.num_dirs, self.num_slots), -1, dtype=torch.int64, device=device
         )
         self.slot_epoch = torch.full(
-            (self.num_dirs, self.num_slots), -999999, dtype=torch.int32, device=device
+            (self.num_dirs, self.num_slots), -999999, dtype=torch.int64, device=device
         )
         self.slot_call = torch.zeros(
-            (self.num_dirs, self.num_slots), dtype=torch.int32, device=device
+            (self.num_dirs, self.num_slots), dtype=torch.int64, device=device
         )
         self.ring_head = torch.zeros(
-            (self.num_dirs, 1), dtype=torch.int32, device=device
+            (self.num_dirs, 1), dtype=torch.int64, device=device
         )
         self.cur_epoch = torch.ones(
-            (self.num_dirs, 1), dtype=torch.int32, device=device
+            (self.num_dirs, 1), dtype=torch.int64, device=device
         )
-        self.cur_call = torch.ones((self.num_dirs, 1), dtype=torch.int32, device=device)
+        self.cur_call = torch.ones((self.num_dirs, 1), dtype=torch.int64, device=device)
 
         max_occ = self.max_rows * self.top_k
         self.max_miss = max_occ
