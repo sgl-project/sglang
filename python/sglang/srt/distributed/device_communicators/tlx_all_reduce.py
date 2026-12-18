@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 class TlxAllReduce:
     def __init__(self, group: ProcessGroup, max_bytes: int):
         self.max_bytes = max_bytes
+        self._group = group
         # Two staging banks of at least 64 KiB, as tlx_allreduce.CustomAllReduce sizes them.
         self._state = tlx_comm.make_all_reduce_state(
             group, max_bytes=max(max_bytes, 64 * 1024)
@@ -38,6 +39,10 @@ class TlxAllReduce:
         return tlx_comm.all_reduce(self._state, inp)
 
     def close(self):
+        """Unmap and free the buffers. Collective over the group, which must still exist: every rank's kernels finish
+        before any rank unmaps, since a peer's kernel reads this rank's staging banks and signal block."""
+        torch.cuda.synchronize()
+        dist.barrier(self._group)
         self._state.close()
 
 

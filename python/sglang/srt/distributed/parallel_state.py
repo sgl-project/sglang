@@ -2337,8 +2337,10 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
-        # Dropped, not closed: closing unmaps buffers a peer's in-flight kernel may still read.
-        self.tlx_ar_comm = None
+        # Also before destroy_process_group(): its raw HIP buffers are freed collectively on cpu_group.
+        if self.tlx_ar_comm is not None:
+            self.tlx_ar_comm.close()
+            self.tlx_ar_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,

@@ -1,6 +1,7 @@
 """The TLX all-reduce (SGLANG_USE_TLX_ALLREDUCE) is set up on every rank of the group or on none: a setup failure
 or an unsupported device on one rank must make every rank fall back, in bounded time, with nothing left mapped,
-because a rank that kept TLX would spin forever waiting for a peer that fell back.
+because a rank that kept TLX would spin forever waiting for a peer that fell back. Its buffers are raw HIP
+allocations outside PyTorch's allocator, so destroying the group must unmap and free them.
 """
 
 import multiprocessing as mp
@@ -107,8 +108,6 @@ def _run_scenario(name, rank, cpu_group, failures):
             return
         if not torch.equal(comm.all_reduce(x), ref):
             failures.put(f"{name}, rank {rank}: wrong TLX sum")
-        torch.cuda.synchronize()
-        dist.barrier(cpu_group)
         comm.close()
         return
     if comm is not None:
@@ -139,23 +138,88 @@ def _worker(rank, port, failures):
         failures.put(f"rank {rank}: {traceback.format_exc()}")
 
 
-def _tlx_collectives_supported():
-    from sglang.kernels.ops.communication import tlx as tlx_comm
+_HIP_COUNTED = (
+    "hipExtMallocWithFlags",
+    "hipFree",
+    "hipIpcOpenMemHandle",
+    "hipIpcCloseMemHandle",
+)
 
-    return tlx_comm.collectives_supported(torch.device("cuda", 0))
+
+class _CountingHip:
+    """The workspace's HIP library, counting the successful calls that allocate, free, map and unmap."""
+
+    def __init__(self, lib, counts):
+        self._lib, self._counts = lib, counts
+
+    def __getattr__(self, name):
+        fn = getattr(self._lib, name)
+        if name not in _HIP_COUNTED:
+            return fn
+
+        def call(*args):
+            status = fn(*args)
+            if status == 0:
+                self._counts[name] = self._counts.get(name, 0) + 1
+            return status
+
+        return call
 
 
-@pytest.mark.skipif(not is_hip(), reason="ROCm TLX all-reduce")
-def test_setup_is_all_or_nothing():
-    if torch.cuda.device_count() < WORLD:
-        pytest.skip(f"needs {WORLD} GPUs")
-    if not _tlx_collectives_supported():
-        pytest.skip("needs gfx950 and a TLX that keeps volatile spin loops")
+def _teardown_worker(rank, port, rounds, failures):
+    try:
+        os.environ["SGLANG_USE_TLX_ALLREDUCE"] = "1"
+        torch.cuda.set_device(rank)
+        dist.init_process_group(
+            "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=WORLD
+        )
+        from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
+            HipIpcWorkspace,
+        )
+        from sglang.srt.distributed import parallel_state as ps
+
+        counts = {}
+        init = HipIpcWorkspace.__init__
+
+        def counting_init(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            self._hip = _CountingHip(self._hip, counts)
+
+        x, ref = _inputs(rank)
+        with mock.patch.object(HipIpcWorkspace, "__init__", counting_init):
+            for i in range(rounds):
+                group = ps.init_model_parallel_group(
+                    [list(range(WORLD))],
+                    local_rank=rank,
+                    backend="nccl",
+                    use_custom_allreduce=True,
+                    use_quick_allreduce=False,
+                    group_name=f"tlx_teardown_{i}",
+                )
+                if group.tlx_ar_comm is None:
+                    failures.put(f"rank {rank}, round {i}: no TLX all-reduce")
+                    return
+                if not torch.equal(group.tlx_ar_comm.all_reduce(x), ref):
+                    failures.put(f"rank {rank}, round {i}: wrong TLX sum")
+                group.destroy()
+        allocs, frees = counts.get("hipExtMallocWithFlags", 0), counts.get("hipFree", 0)
+        opens = counts.get("hipIpcOpenMemHandle", 0)
+        closes = counts.get("hipIpcCloseMemHandle", 0)
+        if not (allocs == frees > 0 and opens == closes > 0):
+            failures.put(
+                f"rank {rank}: {allocs} allocations, {frees} frees, {opens} mappings, {closes} unmappings"
+            )
+        dist.destroy_process_group()
+    except Exception:
+        failures.put(f"rank {rank}: {traceback.format_exc()}")
+
+
+def _run_ranks(target, *args):
     ctx = mp.get_context("spawn")
     failures = ctx.Queue()
     port = _open_port()
     procs = [
-        ctx.Process(target=_worker, args=(rank, port, failures))
+        ctx.Process(target=target, args=(rank, port, *args, failures))
         for rank in range(WORLD)
     ]
     for p in procs:
@@ -172,6 +236,33 @@ def test_setup_is_all_or_nothing():
     assert not hung, f"rank(s) {hung} did not finish in {TIMEOUT_S} s: {found}"
     assert all(p.exitcode == 0 for p in procs), found
     assert not found, "\n".join(found)
+
+
+def _tlx_collectives_supported():
+    from sglang.kernels.ops.communication import tlx as tlx_comm
+
+    return tlx_comm.collectives_supported(torch.device("cuda", 0))
+
+
+def _skip_unless_supported():
+    if not is_hip():
+        pytest.skip("ROCm TLX all-reduce")
+    if torch.cuda.device_count() < WORLD:
+        pytest.skip(f"needs {WORLD} GPUs")
+    if not _tlx_collectives_supported():
+        pytest.skip("needs gfx950 and a TLX that keeps volatile spin loops")
+
+
+def test_setup_is_all_or_nothing():
+    _skip_unless_supported()
+    _run_ranks(_worker)
+
+
+def test_group_destroy_frees_the_buffers():
+    """Repeated create / reduce / destroy of a group in one process: every HIP allocation and peer mapping the TLX
+    all-reduce makes is freed and unmapped by GroupCoordinator.destroy."""
+    _skip_unless_supported()
+    _run_ranks(_teardown_worker, 3)
 
 
 if __name__ == "__main__":
