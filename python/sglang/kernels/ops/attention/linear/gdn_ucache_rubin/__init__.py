@@ -13,6 +13,9 @@ sha256:
 
 Local change on top of those: an fp16 k ring build (``k_f16``, chosen by the k ring's
 dtype; ``mma_f16_16816`` in the helpers). With a bf16 k ring the kernel is the one above.
+Also local: a bf16 state pool (``state_bf16``, chosen by the pool's dtype): bf16 TMA
+stages, a bf16 X tile and bf16 readout UMMA, and the flush RMW in fp32 with a
+round-to-nearest bf16 repack (no stochastic rounding); fp16 builds are unchanged.
 Also local: rings with rows of their own (``ring_indices``, a ``ring_rows`` build; without
 it the kernel takes the state indices in that parameter and never reads it); and sm_103a
 (GB300) in ``_SUPPORTED_CC``, where it runs the sm_100a build (none of the sm_107a-only

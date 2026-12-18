@@ -241,6 +241,7 @@ class GdnReplayMtpUmmaRubin:
         ring_rows: bool = False,
         fused_conv: bool = False,
         fused_norm: bool = False,
+        state_bf16: bool = False,
     ):
         assert 1 <= T <= 8
         assert hv % h == 0 and 1 <= hv // h <= HPK, (h, hv)
@@ -274,6 +275,12 @@ class GdnReplayMtpUmmaRubin:
         # k ring dtype: bf16, or fp16 with k_f16 (_ring_gram, _k_append_words, _kt_words).
         self.u_bf16 = u_bf16
         self.k_f16 = bool(k_f16)
+        # state pool dtype: fp16, or bf16 (state_bf16): the TMA stages, the readout UMMA's A and
+        # so its B (the X tile, kind::f16 takes one 16-bit type), and the flush RMW's unpack /
+        # FMA / round-to-nearest repack (no stochastic rounding)
+        self.state_bf16 = bool(state_bf16)
+        self.st_ty = BFloat16 if self.state_bf16 else Float16
+        assert not (self.state_bf16 and sr != ""), "bf16 state: round to nearest only"
         self.use_row_order = use_row_order
         # stochastic rounding of the flush store: "" (round-to-nearest), "philox" (sr_rounds
         # rounds), "lcg" (seeded by rand_seed) or "lcg_clock" (seeded by %clock)
@@ -642,7 +649,7 @@ class GdnReplayMtpUmmaRubin:
             cute.make_layout((V_DIM, (64, 2)), stride=(64, (1, V_DIM * 64))),
         )
         s_state = smem.allocate_tensor(
-            Float16, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
+            self.st_ty, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
         )
         s_x = smem.allocate_tensor(
             cutlass.Uint16, cute.make_layout(16 * 128), byte_alignment=1024
@@ -1121,6 +1128,7 @@ class GdnReplayMtpUmmaRubin:
                 # MN-major SW128: SBO = 1024 B between 8-slot K atoms, N halves 2048 B apart
                 kt_desc = U.sdesc_mn_sw128(2048, 1024) | Uint64(kt_addr >> 4)
                 idesc16 = U.f16_idesc(128, 16)
+                idesc_rd = U.f16_idesc(128, 16, ab_bf16=self.state_bf16)
                 idesc64mn = U.f16_idesc(128, 64, b_mn_major=True)
                 U.bar_sync_ua(2, 128)  # warp 0's inits
                 cute.arch.mbarrier_wait(x_ready, 0)
@@ -1146,7 +1154,7 @@ class GdnReplayMtpUmmaRubin:
                                     tbase + 0,
                                     stage_base[g] | Uint64((ka * 32) >> 4),
                                     x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                    idesc16,
+                                    idesc_rd,
                                     (g > 0) or (ka > 0),
                                 )
                             if cutlass.const_expr(g == 0):
@@ -1178,7 +1186,7 @@ class GdnReplayMtpUmmaRubin:
                                     tbase + rcol,
                                     stage_base[g] | Uint64((ka * 32) >> 4),
                                     x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                    idesc16,
+                                    idesc_rd,
                                     (g > 0) or (ka > 0),
                                 )
                             U.umma_commit(mma_slot[slot])
@@ -1262,7 +1270,7 @@ class GdnReplayMtpUmmaRubin:
                     cute.arch.sync_warp()
                 else:
                     U.bar_sync_ua(1, 128)  # + the ring-row warps' (two sites)
-                # X tile (fp16, SW128) and x_ready from these warps' own rows: they hold the
+                # X tile (state dtype, SW128) and x_ready from these warps' own rows: they hold the
                 # same rows as the ring-row warps and have nothing in flight, so the readout
                 # can start once the X x X Gram is done instead of after the ring rows
                 rn_x = cute.math.rsqrt(s_gram[(16 + xr_b) * 16 + xr_b] + Float32(_EPS))
@@ -1272,7 +1280,7 @@ class GdnReplayMtpUmmaRubin:
                     xw = []
                     for i in cutlass.range_constexpr(4):
                         xw.append(
-                            U.pack_f16x2(
+                            self._x_pack(
                                 U.bf16x2_lo_f32(wb[p][i]) * rn_x,
                                 U.bf16x2_hi_f32(wb[p][i]) * rn_x,
                             )
@@ -1654,7 +1662,7 @@ class GdnReplayMtpUmmaRubin:
             cute.make_layout((V_DIM, (64, 2)), stride=(64, (1, V_DIM * 64))),
         )
         s_state = smem.allocate_tensor(
-            Float16, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
+            self.st_ty, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
         )
         s_x = smem.allocate_tensor(
             cutlass.Uint16, cute.make_layout(16 * 128), byte_alignment=1024
@@ -1958,6 +1966,7 @@ class GdnReplayMtpUmmaRubin:
                 # MN-major SW128: SBO = 1024 B between 8-slot K atoms, N halves 2048 B apart
                 kt_desc = U.sdesc_mn_sw128(2048, 1024) | Uint64(kt_addr >> 4)
                 idesc16 = U.f16_idesc(128, 16)
+                idesc_rd = U.f16_idesc(128, 16, ab_bf16=self.state_bf16)
                 idesc64mn = U.f16_idesc(128, 64, b_mn_major=True)
                 U.bar_sync_ua(2, 128)  # warp 0's inits
                 cute.arch.mbarrier_wait(x_ready, 0)
@@ -1983,7 +1992,7 @@ class GdnReplayMtpUmmaRubin:
                                     tbase + 0,
                                     stage_base[g] | Uint64((ka * 32) >> 4),
                                     x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                    idesc16,
+                                    idesc_rd,
                                     (g > 0) or (ka > 0),
                                 )
                             if cutlass.const_expr(g == 0):
@@ -2015,7 +2024,7 @@ class GdnReplayMtpUmmaRubin:
                                     tbase + rcol,
                                     stage_base[g] | Uint64((ka * 32) >> 4),
                                     x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                    idesc16,
+                                    idesc_rd,
                                     (g > 0) or (ka > 0),
                                 )
                             U.umma_commit(mma_slot[slot])
@@ -2132,7 +2141,7 @@ class GdnReplayMtpUmmaRubin:
                     barrier_id=3, number_of_threads=160, aligned=False
                 )
                 cute.arch.sync_warp()
-                # X tile (fp16, SW128) and x_ready from these warps' own rows: they hold the
+                # X tile (state dtype, SW128) and x_ready from these warps' own rows: they hold the
                 # same rows as the ring-row warps and have nothing in flight, so the readout
                 # can start once the X x X Gram is done instead of after the ring rows
                 rn_x = cute.math.rsqrt(s_gram[(16 + xr_b) * 16 + xr_b] + Float32(_EPS))
@@ -2142,7 +2151,7 @@ class GdnReplayMtpUmmaRubin:
                     xw = []
                     for i in cutlass.range_constexpr(4):
                         xw.append(
-                            U.pack_f16x2(
+                            self._x_pack(
                                 U.bf16x2_lo_f32(wb[p][i]) * rn_x,
                                 U.bf16x2_hi_f32(wb[p][i]) * rn_x,
                             )
@@ -2545,7 +2554,7 @@ class GdnReplayMtpUmmaRubin:
             cute.make_layout((V_DIM, (64, 2)), stride=(64, (1, V_DIM * 64))),
         )
         s_state = smem.allocate_tensor(
-            Float16, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
+            self.st_ty, st_layout.outer, byte_alignment=1024, swizzle=st_layout.inner
         )
         s_x = smem.allocate_tensor(
             cutlass.Uint16, cute.make_layout(16 * 128), byte_alignment=1024
@@ -3149,6 +3158,7 @@ class GdnReplayMtpUmmaRubin:
         # MN-major SW128: SBO = 1024 B between 8-slot K atoms, N halves 2048 B apart
         kt_desc = U.sdesc_mn_sw128(2048, 1024) | Uint64(sm["kt_addr"] >> 4)
         idesc16 = U.f16_idesc(128, 16)
+        idesc_rd = U.f16_idesc(128, 16, ab_bf16=self.state_bf16)
         idesc64mn = U.f16_idesc(128, 64, b_mn_major=True)
         j = Int32(0)
         nf = Int32(0)
@@ -3191,7 +3201,7 @@ class GdnReplayMtpUmmaRubin:
                                 tbase + 0,
                                 stage_base[g] | Uint64((ka * 32) >> 4),
                                 x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                idesc16,
+                                idesc_rd,
                                 (g > 0) or (ka > 0),
                             )
                         if cutlass.const_expr(g == 0):
@@ -3223,7 +3233,7 @@ class GdnReplayMtpUmmaRubin:
                                 tbase + rcol,
                                 stage_base[g] | Uint64((ka * 32) >> 4),
                                 x_base | Uint64((g * 2048 + ka * 32) >> 4),
-                                idesc16,
+                                idesc_rd,
                                 (g > 0) or (ka > 0),
                             )
                         U.umma_commit(mma_slot[slot])
@@ -3466,7 +3476,7 @@ class GdnReplayMtpUmmaRubin:
                 xw = []
                 for i in cutlass.range_constexpr(4):
                     xw.append(
-                        U.pack_f16x2(
+                        self._x_pack(
                             U.bf16x2_lo_f32(wb[p][i]) * rn_x,
                             U.bf16x2_hi_f32(wb[p][i]) * rn_x,
                         )
@@ -4338,6 +4348,23 @@ class GdnReplayMtpUmmaRubin:
             return ctx[name][idx]
         return ctx[name][0] + idx
 
+    def _st_lo(self, w):
+        return U.bf16x2_lo_f32(w) if self.state_bf16 else U.f16x2_lo_f32(w)
+
+    def _st_hi(self, w):
+        return U.bf16x2_hi_f32(w) if self.state_bf16 else U.f16x2_hi_f32(w)
+
+    def _st_pack(self, lo, hi):
+        return U.pack_bf16x2(lo, hi) if self.state_bf16 else U.pack_f16x2(lo, hi)
+
+    def _st_ffma(self, w, b, c0, c1):
+        fma = U.ffma_bf16x2_f32 if self.state_bf16 else U.ffma_f16x2_f32
+        return fma(w, b, c0, c1)
+
+    def _x_pack(self, lo, hi):
+        """An X tile pair in the state's dtype (the readout UMMA's A and B share it)."""
+        return self._st_pack(lo, hi)
+
     def _rmw_setup(self, hh, g, ctx):
         """Per (head, half) RMW inputs, ahead of the half's waits: (egp, stage row address,
         r0..r3) with r = the Philox counter (lo, hi) of the half's first chunk, or the four LCG
@@ -4420,18 +4447,18 @@ class GdnReplayMtpUmmaRubin:
             nw = []
             for i in range(4):
                 if self.mixed_fma:
-                    lo, hi = U.ffma_f16x2_f32(
+                    lo, hi = self._st_ffma(
                         ow[i], egp, fv[cc * 8 + 2 * i], fv[cc * 8 + 2 * i + 1]
                     )
                 else:
-                    lo = egp * U.f16x2_lo_f32(ow[i]) + fv[cc * 8 + 2 * i]
-                    hi = egp * U.f16x2_hi_f32(ow[i]) + fv[cc * 8 + 2 * i + 1]
+                    lo = egp * self._st_lo(ow[i]) + fv[cc * 8 + 2 * i]
+                    hi = egp * self._st_hi(ow[i]) + fv[cc * 8 + 2 * i + 1]
                 if self.sr_rounds > 0:
                     nw.append(U.pack_f16x2_rs(lo, hi, rws[cc][i]))
                 elif self.sr_lcg:
                     nw.append(U.pack_f16x2_rs(lo, hi, rw[i]))
                 else:
-                    nw.append(U.pack_f16x2(lo, hi))
+                    nw.append(self._st_pack(lo, hi))
             U.sts_v4(sa, nw[0], nw[1], nw[2], nw[3])
         return lx
 
@@ -4533,14 +4560,14 @@ class GdnReplayMtpUmmaRubin:
                     lx = [x * Uint32(U.LCG_A4) + Uint32(U.LCG_C4) for x in lx]
                 nw = []
                 for i in range(4):
-                    lo = egp * U.f16x2_lo_f32(ow[i]) + fv[cc * 8 + 2 * i]
-                    hi = egp * U.f16x2_hi_f32(ow[i]) + fv[cc * 8 + 2 * i + 1]
+                    lo = egp * self._st_lo(ow[i]) + fv[cc * 8 + 2 * i]
+                    hi = egp * self._st_hi(ow[i]) + fv[cc * 8 + 2 * i + 1]
                     if self.sr_rounds > 0:
                         nw.append(U.pack_f16x2_rs(lo, hi, rws[cc % nst][i]))
                     elif self.sr_lcg:
                         nw.append(U.pack_f16x2_rs(lo, hi, rw[i]))
                     else:
-                        nw.append(U.pack_f16x2(lo, hi))
+                        nw.append(self._st_pack(lo, hi))
                 U.sts_v4(sa, nw[0], nw[1], nw[2], nw[3])
         cute.arch.fence_view_async_shared()
         cute.arch.mbarrier_arrive(self._mb(ctx, "f_gdone", 2 * hh + g))
@@ -4593,6 +4620,7 @@ class GdnReplayMtpUmmaRubin:
         ring_rows: bool = False,
         fused_conv: bool = False,
         fused_norm: bool = False,
+        state_bf16: bool = False,
     ):
         """Compile one specialisation for ``device``'s architecture (callers use ``_get_kernel``).
         ``h_io`` / ``hv_io``: head counts of the input / output tensors' token rows (see
@@ -4651,7 +4679,7 @@ class GdnReplayMtpUmmaRubin:
             fab(),  # b
             ft(Float32, (hv,), 1),  # A_log (fp32)
             ft(Float32, (hv,), 1),  # dt_bias (fp32)
-            fs(Float16, hv, (V_DIM, K_DIM), 8),  # state
+            fs(BFloat16 if state_bf16 else Float16, hv, (V_DIM, K_DIM), 8),  # state
             ft(Int32, (batch,), 1),  # state indices
             fs(Float16 if k_f16 else BFloat16, h, (RING_SLOTS, K_DIM), 8, ring_pool),  # k ring
             fs(uring, hv, (RING_SLOTS, V_DIM), 8, ring_pool),  # u ring (bf16 / fp16)
@@ -4690,6 +4718,7 @@ class GdnReplayMtpUmmaRubin:
             ring_rows,
             fused_conv,
             fused_norm,
+            state_bf16,
         )
         opts = gdn_compile_options(device, cute.EnableTVMFFI(True))
         if persistent:
@@ -4746,6 +4775,7 @@ def _get_kernel(
     ring_rows: bool = False,
     fused_conv: bool = False,
     fused_norm: bool = False,
+    state_bf16: bool = False,
 ):
     """The compiled kernel for this specialisation on ``device``'s architecture: one per
     (compile target, parameters, _SMALL_B_BUILD_CC); batch and pool sizes are dynamic."""
@@ -4778,6 +4808,7 @@ def _get_kernel(
         bool(ring_rows),
         bool(fused_conv),
         bool(fused_norm),
+        bool(state_bf16),
     )
     fn = _KERNELS.get(key)
     if fn is None:
@@ -4804,6 +4835,7 @@ def _get_kernel(
             bool(ring_rows),
             bool(fused_conv),
             bool(fused_norm),
+            bool(state_bf16),
         )
         _KERNELS[key] = fn
     return fn
@@ -5296,7 +5328,9 @@ def gated_delta_rule_mtp_ucache_flush_umma_rubin(
     assert use_qk_l2norm_in_kernel
     assert q is not None and k is not None and v is not None and b is not None
     h0 = initial_state_source
-    assert h0 is not None and h0.dtype == torch.float16, "fp16 state pool required"
+    assert h0 is not None and h0.dtype in (torch.float16, torch.bfloat16), (
+        "fp16 or bf16 state pool required"
+    )
     B, T, H, K_ = q.shape
     HV, V_ = v.shape[2], v.shape[3]
     assert K_ == K_DIM and V_ == V_DIM, f"K == V == {K_DIM} required"
@@ -5449,6 +5483,8 @@ def gated_delta_rule_mtp_ucache_flush_umma_rubin(
                 f"uGPU buffers: persistent_counter must be a contiguous int32 [{n_parts}, 2] "
                 "tensor (one zeroed counter per die)"
             )
+    if h0.dtype == torch.bfloat16 and sr != "":
+        raise ValueError("bf16 state pool: round to nearest only (no stochastic_rounding)")
     common = dict(
         T=T,
         u_bf16=u_cache.dtype == torch.bfloat16,
@@ -5470,6 +5506,8 @@ def gated_delta_rule_mtp_ucache_flush_umma_rubin(
         common.update(io)
     if pdl:
         common["pdl"] = True
+    if h0.dtype == torch.bfloat16:
+        common["state_bf16"] = True
     if fused_conv is not None:
         # SGLang: q / k / v are the outputs of the conv this launch computes (see GdnFusedConv)
         reason = (
@@ -5754,6 +5792,7 @@ def _launch(
     pdl=False,
     fused_conv=None,
     fused_norm=None,
+    state_bf16=False,
 ):
     """One kernel launch over q's key heads on the current stream: all of them, or a uGPU
     head slice (q / k / v / a / b / output: head-slice views of the ``h_io`` / ``hv_io``-head
@@ -5898,6 +5937,7 @@ def _launch(
         ring_rows=ring_idx is not None,
         fused_conv=fused_conv is not None,
         fused_norm=fused_norm is not None,
+        state_bf16=state_bf16,
     )
     if persistent:
         ctr = (

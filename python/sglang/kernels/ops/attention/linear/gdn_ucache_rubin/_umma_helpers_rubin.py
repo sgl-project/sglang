@@ -133,10 +133,15 @@ def bar_sync_ua(barrier_id: int, number_of_threads: int, *, loc=None, ip=None) -
 
 
 # ----------------------------------------------------------------------------- UMMA
-def f16_idesc(m: int, n: int, *, a_mn_major: bool = False, b_mn_major: bool = False):
-    """kind::f16 instruction descriptor: fp16 A/B, fp32 D, K-major unless told otherwise."""
+def f16_idesc(
+    m: int, n: int, *, a_mn_major: bool = False, b_mn_major: bool = False, ab_bf16: bool = False
+):
+    """kind::f16 instruction descriptor: fp16 A/B (bf16 with ``ab_bf16``), fp32 D, K-major
+    unless told otherwise."""
     return Uint32(
         (1 << 4)
+        | (int(ab_bf16) << 7)
+        | (int(ab_bf16) << 10)
         | (int(a_mn_major) << 15)
         | (int(b_mn_major) << 16)
         | ((n >> 3) << 17)
@@ -929,6 +934,37 @@ def ffma_f16x2_f32(
         ),
     )
 
+
+
+@dsl_user_op
+def ffma_bf16x2_f32(
+    w: Uint32, b: Float32, c0: Float32, c1: Float32, *, loc=None, ip=None
+):
+    """``ffma_f16x2_f32`` for a bf16 pair ``w``: one packed
+    ``fma.rn.f32x2.bf16x2.f32x2.f32x2``; the bf16 -> fp32 widening is exact, so it is
+    bit-identical to the shift + fma.rn.f32 per value."""
+    vt16 = ir.VectorType.get([2], cutlass.BFloat16.mlir_type, loc=loc)
+    vt32 = ir.VectorType.get([2], Float32.mlir_type, loc=loc)
+    va = llvm.bitcast(vt16, Uint32(w).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
+    bb = Float32(b).ir_value(loc=loc, ip=ip)
+    vb = vector.from_elements(vt32, [bb, bb], loc=loc, ip=ip)
+    vc = vector.from_elements(
+        vt32,
+        [Float32(c0).ir_value(loc=loc, ip=ip), Float32(c1).ir_value(loc=loc, ip=ip)],
+        loc=loc,
+        ip=ip,
+    )
+    r = nvvm.fma_packed_f32x2_bf16x2_f32x2_f32x2(
+        vt32, va, vb, vc, rnd=nvvm.FPRoundingMode.RN, loc=loc, ip=ip
+    )
+    return (
+        Float32(
+            vector.extract(r, dynamic_position=[], static_position=[0], loc=loc, ip=ip)
+        ),
+        Float32(
+            vector.extract(r, dynamic_position=[], static_position=[1], loc=loc, ip=ip)
+        ),
+    )
 
 # ----------------------------------------------------------------------------- persistent kernel
 @dsl_user_op
