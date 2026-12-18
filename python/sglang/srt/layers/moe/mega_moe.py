@@ -916,8 +916,8 @@ def _mega_moe_sf_as_fp32(sf: torch.Tensor) -> torch.Tensor:
     bytes (``format_ue8m0``), which `transform_sf_into_required_layout` takes as
     fp32 powers of two.
     """
-    if sf.dtype == torch.uint8:
-        return (sf.to(torch.int32) << 23).view(torch.float32)
+    if sf.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        return (sf.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
     return sf
 
 

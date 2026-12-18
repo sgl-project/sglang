@@ -591,11 +591,17 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
         preprocess_mega_weights,
     )
 
+    w13_scale = layer.w13_weight_scale_inv.data
+    w2_scale = layer.w2_weight_scale_inv.data
+    if w13_scale.dtype == torch.float8_e8m0fnu:
+        w13_scale = w13_scale.view(torch.uint8)
+    if w2_scale.dtype == torch.float8_e8m0fnu:
+        w2_scale = w2_scale.view(torch.uint8)
     weights = MoEWeightPack(
         w13=layer.w13_weight.data,
         w2=layer.w2_weight.data,
-        w13_scale=layer.w13_weight_scale_inv.data,
-        w2_scale=layer.w2_weight_scale_inv.data,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
     )
     transformed_weights = preprocess_mega_weights(
         weights,
