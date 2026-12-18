@@ -62,7 +62,27 @@ static SGL_DEVICE uint32_t to_shared(T* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
+// ---- non-bulk cp.async (PTX ISA §9.7.9.24) ---------------------------------
+static SGL_DEVICE void cp_async_cg_16b(void* smem_dst, const void* gmem_src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(to_shared(smem_dst)), "l"(gmem_src) : "memory");
+}
+
+static SGL_DEVICE void cp_async_commit_group() {
+  asm volatile("cp.async.commit_group;");
+}
+
+template <int N>
+static SGL_DEVICE void cp_async_wait_group() {
+  static_assert(N >= 0 && N <= 7, "cp.async wait-group count must be in [0, 7]");
+  asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+
+static SGL_DEVICE void cp_async_wait_all() {
+  asm volatile("cp.async.wait_all;" ::: "memory");
+}
+
 // ---- bulk 1D TMA (PTX ISA §9.7.9.25) ---------------------------------------
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 
 // global -> shared::cluster, completed by an smem mbarrier. Arm `bar` with
 // `mbar_arrive_expect_tx(bar, bytes)` before issuing; `bytes` and both
@@ -127,6 +147,26 @@ static SGL_DEVICE void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
 static SGL_DEVICE void fence_async_smem() {
   asm volatile("fence.proxy.async.shared::cta;");
 }
+#else
+static SGL_DEVICE void cp_async_bulk_1d_load(void*, const void*, uint32_t, uint64_t*) {
+  __trap();
+}
+static SGL_DEVICE void cp_async_bulk_1d_load_evict_first(void*, const void*, uint32_t, uint64_t*) {
+  __trap();
+}
+static SGL_DEVICE void mbar_init(uint64_t*, uint32_t) {
+  __trap();
+}
+static SGL_DEVICE void mbar_arrive_expect_tx(uint64_t*, uint32_t) {
+  __trap();
+}
+static SGL_DEVICE void mbar_wait_parity(uint64_t*, uint32_t) {
+  __trap();
+}
+static SGL_DEVICE void fence_async_smem() {
+  __trap();
+}
+#endif
 
 }  // namespace ptx
 
@@ -147,6 +187,24 @@ SGL_DEVICE void store_state_float4(float* ptr, float4 value) {
   } else {
     *reinterpret_cast<float4*>(ptr) = value;
   }
+}
+
+SGL_DEVICE void
+cp_async_state_chunk(float* s_state, const float* state, int slot, int i_hv, int64_t state_slot_stride, int chunk) {
+  constexpr int kFloat4PerChunk = kChunkV * kDimK / 4;
+  const int tid = threadIdx.x;
+  const int stage = chunk & 1;
+  const int v_base = chunk * kChunkV;
+  const int64_t slot_base = static_cast<int64_t>(slot) * state_slot_stride;
+  for (int linear4 = tid; linear4 < kFloat4PerChunk; linear4 += kThreads) {
+    const int elem = linear4 * 4;
+    const int row = elem / kDimK;
+    const int k = elem - row * kDimK;
+    float* dst = s_state + (stage * kChunkV + row) * kDimK + k;
+    const float* src = state + slot_base + ((i_hv * kDimV + v_base + row) * kDimK + k);
+    ptx::cp_async_cg_16b(dst, src);
+  }
+  ptx::cp_async_commit_group();
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -360,21 +418,27 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
   float pre_onorm_gate = 0.0f;
   float pre_onorm_weight = 0.0f;
 
-  // Chunk c lives in stage c % kTmaStages behind barrier c % kTmaStages
-  // (wait parity (c / kTmaStages) & 1). Chunks 0/1 are issued here; chunk+2
-  // is issued at the loop top while its stage is still fresh, and chunks
-  // that reuse a stage are issued at the loop bottom behind a
-  // __syncthreads(). Barrier-init visibility for waiting threads is
-  // covered by the __syncthreads() before the chunk loop.
-  if (tid == 0) {
+  constexpr bool kUseTmaLoad = kTmaStages > 0;
+  if constexpr (kUseTmaLoad) {
+    // Chunk c lives in stage c % kTmaStages behind barrier c % kTmaStages
+    // (wait parity (c / kTmaStages) & 1). Chunks 0/1 are issued here; chunk+2
+    // is issued at the loop top while its stage is still fresh, and chunks
+    // that reuse a stage are issued at the loop bottom behind a
+    // __syncthreads(). Barrier-init visibility for waiting threads is
+    // covered by the __syncthreads() before the chunk loop.
+    if (tid == 0) {
 #pragma unroll
-    for (int c = 0; c < kTmaStages; ++c) {
-      ptx::mbar_init(&s_tma_bar[c], 1);
+      for (int c = 0; c < kTmaStages; ++c) {
+        ptx::mbar_init(&s_tma_bar[c], 1);
+      }
+      tma_state_chunk_stage<kChunkV, kStreamState>(s_state, state, slot, i_hv, state_slot_stride, 0, 0, &s_tma_bar[0]);
+      if (kTmaStages > 1 && kNumChunks > 1) {
+        tma_state_chunk_stage<kChunkV, kStreamState>(
+            s_state, state, slot, i_hv, state_slot_stride, 1, 1, &s_tma_bar[1]);
+      }
     }
-    tma_state_chunk_stage<kChunkV, kStreamState>(s_state, state, slot, i_hv, state_slot_stride, 0, 0, &s_tma_bar[0]);
-    if (kTmaStages > 1 && kNumChunks > 1) {
-      tma_state_chunk_stage<kChunkV, kStreamState>(s_state, state, slot, i_hv, state_slot_stride, 1, 1, &s_tma_bar[1]);
-    }
+  } else {
+    cp_async_state_chunk(s_state, state, slot, i_hv, state_slot_stride, 0);
   }
 
   if (tid < kDimK) {
@@ -464,6 +528,10 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
   }
   __syncthreads();
 
+  if constexpr (!kUseTmaLoad && kNumChunks > 1) {
+    cp_async_state_chunk(s_state, state, slot, i_hv, state_slot_stride, 1);
+  }
+
   const float q_sq = tid < kDimK ? s_q[tid] * s_q[tid] : 0.0f;
   const float k_sq = tid < kDimK ? s_k[tid] * s_k[tid] : 0.0f;
   const Sum2 qk_sum = block_reduce_sum2(q_sq, k_sq, s_reduce);
@@ -483,13 +551,26 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
 
 #pragma unroll
   for (int chunk = 0; chunk < kNumChunks; ++chunk) {
-    if (tid == 0 && chunk + 2 < kNumChunks && chunk + 2 < kTmaStages) {
-      tma_state_chunk_stage<kChunkV, kStreamState>(
-          s_state, state, slot, i_hv, state_slot_stride, chunk + 2, chunk + 2, &s_tma_bar[chunk + 2]);
+    if constexpr (kUseTmaLoad) {
+      if (tid == 0 && chunk + 2 < kNumChunks && chunk + 2 < kTmaStages) {
+        tma_state_chunk_stage<kChunkV, kStreamState>(
+            s_state, state, slot, i_hv, state_slot_stride, chunk + 2, chunk + 2, &s_tma_bar[chunk + 2]);
+      }
+      ptx::mbar_wait_parity(&s_tma_bar[chunk % kTmaStages], (chunk / kTmaStages) & 1);
+    } else if constexpr (kNumChunks > 1) {
+      if (chunk + 1 < kNumChunks) {
+        ptx::cp_async_wait_group<1>();
+      } else {
+        ptx::cp_async_wait_all();
+      }
+      __syncwarp();
+    } else {
+      ptx::cp_async_wait_all();
+      __syncwarp();
     }
-    ptx::mbar_wait_parity(&s_tma_bar[chunk % kTmaStages], (chunk / kTmaStages) & 1);
 
-    const float* state_stage = s_state + (chunk % kTmaStages) * kChunkV * kDimK;
+    constexpr int kStageMod = kUseTmaLoad ? kTmaStages : 2;
+    const float* state_stage = s_state + (kUseTmaLoad ? (chunk % kStageMod) : (chunk & 1)) * kChunkV * kDimK;
 
 #pragma unroll
     for (int row = 0; row < kRowsPerWarp; row += 2) {
@@ -546,7 +627,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
       }
     }
 
-    if constexpr (kTmaStages < kNumChunks) {
+    if constexpr (kUseTmaLoad && kTmaStages < kNumChunks) {
       // chunk + kTmaStages reuses the stage this chunk just read; every warp
       // must be done with it before the single issuing thread overwrites it.
       if (chunk + kTmaStages < kNumChunks) {
@@ -562,6 +643,10 @@ __global__ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kern
               chunk % kTmaStages,
               &s_tma_bar[chunk % kTmaStages]);
         }
+      }
+    } else if constexpr (!kUseTmaLoad) {
+      if (chunk + 2 < kNumChunks) {
+        cp_async_state_chunk(s_state, state, slot, i_hv, state_slot_stride, chunk + 2);
       }
     }
   }
@@ -594,7 +679,8 @@ struct KdaFusedDecodeKernel {
       kda_decode_fusion_many_heads_kernel<kHeads, kUseLowerBound, kTmaStages, kUsePDL, kStreamState>;
 
   template <bool kStreamState>
-  static auto select_kernel(bool few_blocks) {
+  static auto select_kernel(bool use_tma, bool few_blocks) {
+    if (!use_tma) return kKernel<0, kStreamState>;
     return few_blocks ? kKernel<4, kStreamState> : kKernel<3, kStreamState>;
   }
 
@@ -713,14 +799,16 @@ struct KdaFusedDecodeKernel {
     // Full-state staging (4 stages, 64KB, sync-free) wins while the grid is small
     // enough that occupancy isn't the limiter; past that the 48KB 3-stage variant
     // (one sync for the single stage reuse) benches fastest.
+    const int cc_major = host::runtime::get_cc_major(device.unwrap().device_id);
+    const bool use_tma = cc_major >= 9 && (state_slot_stride % 4) == 0;
     const int num_blocks = B * static_cast<int>(kH);
     const bool few_blocks = num_blocks < 512;
-    auto kernel = select_kernel<false>(few_blocks);
+    auto kernel = select_kernel<false>(use_tma, few_blocks);
     if constexpr (kStreamStateEligible) {
       // Evict-first state traffic measured faster up to 1024 (token, head) blocks.
-      if (num_blocks <= 1024) kernel = select_kernel<true>(few_blocks);
+      if (use_tma && num_blocks <= 1024) kernel = select_kernel<true>(use_tma, few_blocks);
     }
-    const int smem_stages = few_blocks ? 4 : 3;
+    const int smem_stages = !use_tma ? 2 : (few_blocks ? 4 : 3);
     const size_t smem_bytes = static_cast<size_t>(smem_stages) * kChunkV * kDimK * sizeof(float);
     runtime::set_max_dynamic_smem(kernel, smem_bytes);
 
