@@ -325,7 +325,10 @@ def _assert_top_blocks(selected, scores, lengths):
 def _select_decode(q, k_cache, page_table, lengths, max_model_len):
     """select_decode_tokens, deferring the expansion of blocks to tokens."""
     indexer = SimpleNamespace(
-        token_topk=TOKEN_TOPK, compress_ratio=RATIO, block_topk=BLOCK_TOPK
+        token_topk=TOKEN_TOPK,
+        compress_ratio=RATIO,
+        block_topk=BLOCK_TOPK,
+        index_n_heads=NUM_Q_HEADS,
     )
     return QSAIndexer.select_decode_tokens(
         indexer,

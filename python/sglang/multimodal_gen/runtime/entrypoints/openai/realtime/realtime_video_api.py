@@ -143,6 +143,9 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
     adapter = session.adapter
     if adapter is None:
         raise ValueError("realtime adapter is not initialized")
+    depth = int(getattr(adapter, "max_inflight_chunks", 1))
+    if depth > 1:
+        return await _generate_loop_pipelined(ws, session, depth)
 
     pending_send_task = None
     while not session.reached_max_chunks():
@@ -243,6 +246,98 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
             session.id,
             session.request.max_chunks if session.request is not None else None,
         )
+
+
+async def _generate_loop_pipelined(
+    ws: WebSocket, session: GenerateSession, depth: int
+) -> None:
+    """Keep up to ``depth`` chunks queued; send results strictly in order."""
+    adapter = session.adapter
+    server_args = get_global_server_args()
+    slots = asyncio.Semaphore(depth)
+    submitted: asyncio.Queue = asyncio.Queue()
+    inflight: list[asyncio.Task] = []
+
+    async def produce() -> None:
+        while not session.submitted_max_chunks():
+            await slots.acquire()
+            await adapter.wait_for_next_chunk(session)
+            if session.submitted_max_chunks():
+                slots.release()
+                break
+            timer = RealtimeStageTimer()
+            chunk_started = time.perf_counter()
+            chunk = session.new_pipelined_chunk()
+            batch = adapter.prepare_next_request(session, server_args, chunk)
+            request_prepare_ms = timer.mark_ms()
+            task = asyncio.create_task(
+                process_generation_batch(async_scheduler_client, batch)
+            )
+            inflight.append(task)
+            await submitted.put(
+                (chunk, batch, task, timer, request_prepare_ms, chunk_started)
+            )
+        await submitted.put(None)
+
+    producer = asyncio.create_task(produce())
+    pending_send_task = None
+    try:
+        while True:
+            getter = asyncio.create_task(submitted.get())
+            done, _ = await asyncio.wait(
+                {getter, producer}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if getter not in done:
+                getter.cancel()
+                producer.result()  # surface a producer failure
+                continue
+            item = getter.result()
+            if item is None:
+                break
+            chunk, batch, task, timer, request_prepare_ms, chunk_started = item
+            _, result = await task
+            inflight.remove(task)
+            scheduler_forward_ms = timer.mark_ms()
+            adapter.on_chunk_complete(session, result)
+            slots.release()
+            if pending_send_task is not None:
+                await pending_send_task
+            pending_send_task = asyncio.create_task(
+                _send_output_and_log(
+                    ws,
+                    session,
+                    chunk,
+                    batch,
+                    result,
+                    request_prepare_ms,
+                    scheduler_forward_ms,
+                    chunk_started,
+                )
+            )
+        if pending_send_task is not None:
+            await pending_send_task
+        await producer
+        logger.info(
+            "generation reached max chunks, session_id=%s, max_chunks=%s",
+            session.id,
+            session.request.max_chunks if session.request is not None else None,
+        )
+    except (asyncio.CancelledError, WebSocketDisconnect):
+        logger.info("generation stopped, session_id=%s", session.id)
+    except Exception as e:
+        err_msg = str(e).splitlines()[0]
+        logger.error("error during generate loop: %s", err_msg)
+        try:
+            if pending_send_task is not None:
+                await pending_send_task
+            await write_error_msg(f"error during generate loop: {err_msg}", ws)
+        except Exception as send_error:
+            logger.error("error during sending complete msg: %s", send_error)
+    finally:
+        for task in (producer, pending_send_task, *inflight):
+            if task is not None and not task.done():
+                task.cancel()
+                await _await_realtime_task(task)
 
 
 async def _send_output_and_log(

@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_spec,
     max_prefill_buffer_tokens,
@@ -335,6 +336,7 @@ class EagerRunner(BaseRunner):
         )
         with (
             device_timer_ctx(model_runner.device_timer, category),
+            get_forward().scoped(forward_batch=forward_batch),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
             if cp_active and (
@@ -387,11 +389,16 @@ class EagerRunner(BaseRunner):
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
-            if hasattr(body, "logits_processor"):
-                # A multimodal wrapper exposes its causal LM as `.model`; run
-                # that LM's text body, as the gather/logits tail below does.
-                body = body.model
+            # Wrappers whose decoder is not ``model.model`` name it explicitly;
+            # exposing ``model`` would change how other runners resolve them.
+            if hasattr(model, "get_cp_language_model"):
+                body = model.get_cp_language_model()
+            else:
+                body = model.model
+                if hasattr(body, "logits_processor"):
+                    # A multimodal wrapper exposes its causal LM as `.model`; run
+                    # that LM's text body, as the gather/logits tail below does.
+                    body = body.model
             hidden_states = body(
                 model_input_ids,
                 sharded_positions,
