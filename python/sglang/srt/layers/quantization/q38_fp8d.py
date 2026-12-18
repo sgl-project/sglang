@@ -168,6 +168,48 @@ def _prims_group_raster() -> None:
     logger.info("Q38_FP8G PrimsTS grouped raster: %d M-clusters per group (%s)", GROUP_M, dst)
 
 
+# FP8T: SGLANG_Q38_FP8T="N[@minM]=cm,cn,tile_n,tile_k,stages,epi_warps,tma_store,sched;..." pins a PrimsTS tactic per
+# weight width N (rows >= minM). Tile, stage, cluster and epilogue choices do not change the per-element math
+# (bit-identical). Parsed once per distinct value.
+_FP8T = {}
+
+
+def _fp8t_config(n: int, m: int):
+    spec = os.environ.get("SGLANG_Q38_FP8T", "")
+    if not spec:
+        return None
+    table = _FP8T.get(spec)
+    if table is None:
+        import flashinfer.prims_ts.gemm.api as api
+        from flashinfer.prims_ts.gemm.config import PrimsTsGemmConfig
+
+        cc = torch.cuda.get_device_capability()
+        table = {}
+        for item in spec.split(";"):
+            key, tac = item.split("=")
+            n_, _, min_m = key.partition("@")
+            cm, cn, tn, tk, st, w, tma, sched = tac.split(",")
+            st = int(st)
+            allowed = st in (1, 2, 4, 5, 6)
+            cfg = PrimsTsGemmConfig(
+                arch=cc[0] * 10 + cc[1], operand_format="fp8_e4m3", output_format="bf16", epilogue="linear",
+                has_bias=False, head_dim=None, is_neox=None, tile_n=int(tn), tile_k=int(tk),
+                cluster_shape=(int(cm), int(cn), 1), scheduler="clc_dynamic" if sched == "c" else "static",
+                epilogue_warps=int(w), ab_stages=st if allowed else 6, use_tma_store=tma == "1",
+                shape_bucket=None if allowed else (st, 0, 0))
+            if not allowed:  # FlashInfer validates stages against {1,2,4,5,6}; deeper rings are set on the module
+                if GROUP_M > 0 and not _GROUP_RASTER_ON:
+                    _prims_group_raster()
+                api._load_kernel(cfg).ab_stages = st
+            table.setdefault(int(n_), []).append((int(min_m or 0), cfg))
+        _FP8T[spec] = table
+        logger.info("Q38_FP8T PrimsTS tactic pins: %s", spec)
+    for min_m, cfg in table.get(n, ()):
+        if m >= min_m:
+            return cfg
+    return None
+
+
 def gemm_q(xq, xs, wq, ws, out: Optional[torch.Tensor] = None) -> torch.Tensor:
     """bf16 [M, N] = (xq * xs[:, None]) @ (wq * ws[:, None]).T, FP32 accumulation."""
     if GEMM == "prims":
@@ -176,6 +218,9 @@ def gemm_q(xq, xs, wq, ws, out: Optional[torch.Tensor] = None) -> torch.Tensor:
         if GROUP_M > 0 and not _GROUP_RASTER_ON:
             _prims_group_raster()
 
+        cfg = _fp8t_config(wq.shape[0], xq.shape[0])
+        if cfg is not None:
+            return fp8_linear(xq, wq, xs, ws, out_dtype=torch.bfloat16, out=out, config=cfg)
         return fp8_linear(xq, wq, xs, ws, out_dtype=torch.bfloat16, out=out)
     y = torch._scaled_mm(
         xq, wq.t(), scale_a=xs.view(-1, 1), scale_b=ws.view(1, -1), out_dtype=torch.bfloat16
