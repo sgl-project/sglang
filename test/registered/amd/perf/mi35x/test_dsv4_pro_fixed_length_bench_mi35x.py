@@ -172,13 +172,13 @@ def _long_context_cell(attn_dp: int, mem_fraction: str, concs: tuple) -> Cell:
     )
 
 
-# Left out until it passes on main, so the job is not red every run: conc 128
-# of 8k1k-tp4-dp4, where the server ran out of device memory.
 SHORT_CONTEXT_CELLS = {
     "1k1k-tp4": _short_context_cell(WORKLOAD_1K1K, 4, 1, (2, 4, 8, 16, 32)),
     "1k1k-tp4-dp4": _short_context_cell(WORKLOAD_1K1K, 4, 4, (64, 128)),
     "1k1k-tp8-dp8": _short_context_cell(WORKLOAD_1K1K, 8, 8, (256, 512, 1024)),
     "8k1k-tp4": _short_context_cell(WORKLOAD_8K1K, 4, 1, (2, 4, 8, 16, 32)),
+    # Conc 128 runs out of device memory here; it stays out until it passes,
+    # so the job is not red every run.
     "8k1k-tp4-dp4": _short_context_cell(WORKLOAD_8K1K, 4, 4, (64,)),
     "8k1k-tp8-dp8": _short_context_cell(WORKLOAD_8K1K, 8, 8, (256, 512, 1024)),
 }
