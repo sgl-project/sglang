@@ -4417,10 +4417,11 @@ class SchedulerDisaggregationDecodeMixin:
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
+        dspark = self.spec_algorithm.is_dspark()
         return (
             self._nonblocking_admit_enabled()
             and get_schedule().launches_before_result
-            and self.spec_algorithm.is_eagle()
+            and (self.spec_algorithm.is_eagle() or dspark)
             and not self.enable_hisparse
             # Cache checkpointing may free/rebind allocator pages on this stream;
             # keep that work ordered with the scheduler's subsequent allocations.
@@ -4428,9 +4429,14 @@ class SchedulerDisaggregationDecodeMixin:
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
             and all(
                 req.grammar is None
-                and req.output_dsa_topk_indices is None
                 and req.kv.retraction_backup is None
-                and req.hidden_states_tensor is not None
+                and (
+                    dspark
+                    or (
+                        req.output_dsa_topk_indices is None
+                        and req.hidden_states_tensor is not None
+                    )
+                )
                 for req in batch.reqs
             )
         )
