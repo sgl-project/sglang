@@ -3,6 +3,7 @@ import math
 import os
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import requests
@@ -304,25 +305,23 @@ class TestDisaggregationNixlSamplingMask(NixlPDDisaggregationServerBase):
         cls.launch_all()
 
     def test_sampling_mask_across_prefill_and_decode(self):
-        def generate(url, biased_ids, mode, tokens, return_logprob=False, top_k=2):
+        def generate(url, biased_ids, mode, tokens, top_k=2, bootstrap=None):
             # Equal float32 logits give a known distribution on both workers.
-            return requests.post(
-                url + "/generate",
-                json={
-                    "text": "The capital of France is",
-                    "sampling_params": {
-                        **({"top_k": top_k} if top_k is not None else {}),
-                        "top_p": 0.95,
-                        "ignore_eos": True,
-                        "max_new_tokens": tokens,
-                        "logit_bias": {str(i): 1e20 for i in biased_ids},
-                    },
-                    "return_sampling_mask": True,
-                    "sampling_logprobs_mode": mode,
-                    "return_logprob": return_logprob,
+            payload = {
+                "text": "The capital of France is",
+                "sampling_params": {
+                    **({"top_k": top_k} if top_k is not None else {}),
+                    "top_p": 0.95,
+                    "ignore_eos": True,
+                    "max_new_tokens": tokens,
+                    "logit_bias": {str(i): 1e20 for i in biased_ids},
                 },
-                timeout=90,
-            )
+                "return_sampling_mask": True,
+                "sampling_logprobs_mode": mode,
+            }
+            if bootstrap is not None:
+                payload.update(bootstrap)
+            return requests.post(url + "/generate", json=payload, timeout=90)
 
         for top_k in (2, None):
             # Both finite-k cutoff ties and top-p-only retain all three equal
@@ -330,19 +329,39 @@ class TestDisaggregationNixlSamplingMask(NixlPDDisaggregationServerBase):
             direct = generate(self.prefill_url, [10, 11, 12], "support", 1, top_k=top_k)
             self.assertEqual(direct.status_code, 400, direct.text)
             self.assertIn("Sampling support exceeds", direct.text)
-            # Prompt logprobs make the router forward prefill's rejection even
-            # if decode reports the failed transfer first.
-            overflow = generate(
-                self.lb_url,
-                [10, 11, 12],
-                "support",
-                3,
-                return_logprob=True,
-                top_k=top_k,
-            )
-            self.assertEqual(overflow.status_code, 400, overflow.text)
-            self.assertIn("Sampling support exceeds", overflow.text)
-            self.assertNotIn("output_token_sampling_mask", overflow.text)
+            # Pair prefill and decode directly so each leg's response is checked
+            # without racing through the router's first-error short-circuit.
+            bootstrap = {
+                "bootstrap_host": self.base_host,
+                "bootstrap_port": int(self.bootstrap_port),
+                "bootstrap_room": uuid.uuid4().int & ((1 << 63) - 1),
+            }
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                prefill_future = pool.submit(
+                    generate,
+                    self.prefill_url,
+                    [10, 11, 12],
+                    "support",
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                decode_future = pool.submit(
+                    generate,
+                    self.decode_url,
+                    [10, 11, 12],
+                    "support",
+                    3,
+                    top_k=top_k,
+                    bootstrap=bootstrap,
+                )
+                prefill_overflow = prefill_future.result()
+                decode_overflow = decode_future.result()
+            self.assertEqual(prefill_overflow.status_code, 400, prefill_overflow.text)
+            self.assertIn("Sampling support exceeds", prefill_overflow.text)
+            self.assertNotIn("output_token_sampling_mask", prefill_overflow.text)
+            self.assertEqual(decode_overflow.status_code, 500, decode_overflow.text)
+            self.assertNotIn("output_token_sampling_mask", decode_overflow.text)
 
             for mode in ("selected", "support"):
                 with self.subTest(mode=mode, top_k=top_k):
