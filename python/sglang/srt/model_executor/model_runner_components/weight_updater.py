@@ -191,8 +191,14 @@ class WeightUpdater:
             # Only gfx942 has group32 FP8 FNUZ layers; the platform is the same on
             # every stage, so skipping here skips on all stages together.
             return
-        self._gfx942_pp_reason = _share_gfx942_group32_fp8_rejection(
-            _gfx942_group32_fp8_local_reason(self.get_model())
+        # WeightUpdater is a frozen dataclass; object.__setattr__ caches the agreed
+        # verdict in the slot without tripping FrozenInstanceError.
+        object.__setattr__(
+            self,
+            "_gfx942_pp_reason",
+            _share_gfx942_group32_fp8_rejection(
+                _gfx942_group32_fp8_local_reason(self.get_model())
+            ),
         )
 
     def _derived_cache_rejection(self) -> Optional[str]:
