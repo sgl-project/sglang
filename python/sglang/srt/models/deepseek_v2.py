@@ -3294,6 +3294,15 @@ class DeepseekV2DecoderLayer(nn.Module):
             self._gfx95_quant_format = fmt
         return fmt
 
+    def _attn_quant_format(self, forward_batch: ForwardBatch) -> str:
+        fmt = self._resolve_gfx95_quant_format()
+        # A read that moves the input afterwards (attention DP) takes bf16.
+        if fmt == "fp8_dsr1_gfx942" and not self.attn_boundary.reads_quantized(
+            forward_batch
+        ):
+            return ""
+        return fmt
+
     @staticmethod
     def _is_layer_sparse(
         config: PretrainedConfig, layer_id: int, is_nextn: bool
@@ -3321,7 +3330,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             hidden_states,
             forward_batch,
             capture_gathered=captured_last_layer_outputs,
-            quant_format=self._resolve_gfx95_quant_format(),
+            quant_format=self._attn_quant_format(forward_batch),
         )
 
         with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
@@ -3395,7 +3404,7 @@ class DeepseekV2DecoderLayer(nn.Module):
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
-            quant_format=self._resolve_gfx95_quant_format(),
+            quant_format=self._attn_quant_format(forward_batch),
         )
         try:
             self.self_attn.forward_kv_only(

@@ -103,6 +103,18 @@ class TestDsr1NormQuantGfx942(CustomTestCase):
         self.assertTrue(D.takes_quantized_input(proj, False))
         self.assertFalse(D.takes_quantized_input(proj, True))
 
+    def test_attention_dp_reads_bf16(self):
+        from sglang.srt.layers.layer_boundary.prepare import _no_quantized_read
+        from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+        for reads_quantized, want in ((True, "fp8_dsr1_gfx942"), (False, "")):
+            layer = mock.Mock(_resolve_gfx95_quant_format=lambda: "fp8_dsr1_gfx942")
+            layer.attn_boundary.reads_quantized.return_value = reads_quantized
+            fmt = DeepseekV2DecoderLayer._attn_quant_format(layer, None)
+            self.assertEqual(fmt, want)
+            if not reads_quantized:
+                _no_quantized_read(fmt, "_reduce_update_read_dp_gather")
+
     def test_fallback(self):
         w = torch.ones(D.HIDDEN, device="cuda").bfloat16()
         x = _x(4, D.HIDDEN, "randn")
