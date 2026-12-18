@@ -482,7 +482,7 @@ def _replayable_arguments(raw_arguments: str) -> str:
     letting the model recover from the tool error it is about to read.
     """
     try:
-        _parse_tool_arguments(raw_arguments)
+        parse_tool_arguments(raw_arguments)
     except Exception:
         return "{}"
     return raw_arguments or "{}"
