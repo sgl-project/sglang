@@ -263,6 +263,8 @@ _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
 # a fixed grid of _QSA11_FG_CTAS CTAs per group with the keys gathered before the wait (fold_score_fg.py).
 _QSA11_FG_CTAS = 48
 _QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
+# FG launches its dependents (the block top-k) after its PDL wait instead of at entry (fold_score_fg PV bit 3)
+_QSA_FG_LATE_TRIGGER = _qsa_env_flag("SGLANG_QSA_FG_LATE_TRIGGER", "0")
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -279,7 +281,11 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
 
 def _fg_warm_ctas():
     """Fixed-grid fold-score grid sizes this boot may run."""
-    return [(_QSA11_FG_CTAS, _QSA11_FG_PV)]
+    return [(_QSA11_FG_CTAS, _fg_pv())]
+
+
+def _fg_pv():
+    return _QSA11_FG_PV | (8 if _QSA_FG_LATE_TRIGGER else 0)
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -1142,7 +1148,10 @@ class QSAIndexer(MultiPlatformOp):
         from sglang.srt.layers.attention.qsa import fold_score_fg as FG
 
         if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
-            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV)
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_fg_pv())
+            if _QSA_FG_LATE_TRIGGER and not getattr(self, "_fg_late_logged", False):
+                logger.info("QSA_FG_LATE_TRIGGER_ENGAGED layer=%s rows=%s", self.layer_id, rows)
+                self._fg_late_logged = True
             return logits
         FS.fold_score(*fs_call)
         if not getattr(self, "_fs_logged", False):

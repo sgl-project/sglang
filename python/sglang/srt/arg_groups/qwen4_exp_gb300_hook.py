@@ -433,6 +433,8 @@ _RUBIN_TP_C1_DEFAULTS = {
     # Rank-balanced MoE: every EP rank holds all 512 experts and runs a quarter of each verify step's routed union
     # (same bits as EP). 0 turns it off.
     "SGLANG_Q38_MOE_RB": "1",
+    # Fold-score (FG) launches the block top-k after its PDL wait, not at entry (same ids). 0 turns it off.
+    "SGLANG_QSA_FG_LATE_TRIGGER": "1",
 }
 
 _RUBIN_TP_DEFAULTS = {

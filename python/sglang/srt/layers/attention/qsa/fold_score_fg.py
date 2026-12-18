@@ -38,7 +38,8 @@ from sglang.srt.layers.attention.qsa.fold_score import (
 C_DEFAULT = 48
 NT_DEFAULT = 512
 PV_DEFAULT = 3  # bit 0: patch scan over the NF newest keys after the wait; bit 1: cos / sin consumed after the wait;
-# bit 2 (TSA, needs bit 0): warps 8-15 copy the landed keys into tensor memory before the MMA (served TS MMA)
+# bit 2 (TSA, needs bit 0): warps 8-15 copy the landed keys into tensor memory before the MMA (served TS MMA);
+# bit 3: dependents launch after the PDL wait, not at entry (LATE below)
 NF = 4  # keys fresh .. fresh + 3 (fresh = L[0] - 2; a 4-row group's lengths differ by <= 1, so glen - fresh <= 3)
 KEYS_MAX = 65536  # 262144-token context at compress ratio 4; longer page tables fall back to fold_score
 SMAX_CAP = 13  # 13 x 16 KB key subtiles + 4 KB fit in 227 KB
@@ -131,6 +132,9 @@ def _fg_kernel(
     TA = min(SMAX, (512 - DSTR * SMAX) // 32) if TSA else 0
     AOFF = DSTR * SMAX  # first tensor-memory column of the keys (TSA)
     DF = (PV & 2) != 0  # cos / sin rounding and the k cos / sin loads after the wait (no pre-wait stall on them)
+    # Dependents (the block top-k) launch once this grid is past its PDL wait: launched at entry, their CTAs sit
+    # resident through FG's pre-wait phase beside the co-running GEMMs (slower in-server; QSA19 st2/st3 stamps).
+    LATE = (PV & 8) != 0
     g, cta, _ = cute.arch.block_idx()
     NG = NT // 128  # warpgroups: subtile j's epilogue belongs to warpgroup j % NG
     CPT = 1024 // NT  # 16 B chunks of a subtile per thread
@@ -140,7 +144,7 @@ def _fg_kernel(
         if tidx == 0:
             st64(tsa, gtime(), tidx >= 0)
             st64(tsa + 48, I64(smid()), tidx >= 0)
-    if cutlass.const_expr(PDL):
+    if cutlass.const_expr(PDL and not LATE):
         cute.arch.griddepcontrol_launch_dependents()
     warp = cute.arch.make_warp_uniform(tidx // 32)
     lane = tidx % 32
@@ -300,6 +304,8 @@ def _fg_kernel(
                 st64(tsa + 8, gtime(), tidx >= 0)
         if cutlass.const_expr(PDL):
             cute.arch.griddepcontrol_wait()
+            if cutlass.const_expr(LATE):  # non-scoring CTAs exit without a wait, which also counts as their trigger
+                cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(TS):
             if tidx == 0:
                 st64(tsa + 16, gtime(), tidx >= 0)
