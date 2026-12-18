@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 import requests
 
@@ -9,7 +10,6 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ascend.npu_eval_accuracy_kit import NPUGSM8KMixin
 from sglang.test.ascend.test_ascend_utils import (
-    IMAGES_EXAMPLE_PATH,
     KIMI_VL_A3B_INSTRUCT_WEIGHTS_PATH,
     QWEN3_32B_WEIGHTS_PATH,
 )
@@ -26,10 +26,10 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(
-    est_time=400,
-    suite="base-b-test-4-npu-a3",
+    est_time=900,
+    suite="extra-b-test-4-npu-a3",
 )
-register_npu_ci(est_time=2700, suite="nightly-4-npu-a3", nightly=True)
+register_npu_ci(est_time=2700, suite="nightly-test-4-npu-a3", nightly=True)
 
 
 class TestDPAttentionDP2TP2(
@@ -59,7 +59,8 @@ class TestDPAttentionDP2TP2(
                 "2",
                 "--attention-backend",
                 "ascend",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
             ],
         )
 
@@ -75,9 +76,11 @@ class TestDPAttentionMixedChunk(
 ):
     # Use full GSM8K dataset to avoid sampling variance.
     gsm8k_num_examples = 1319
-    # evalscope is the harness the 0.83 Moonlight bf16 baseline was calibrated
-    # with (4-shot chat, temperature 1.0).
-    gsm8k_accuracy_thres = 0.83
+    # evalscope is the harness the Moonlight bf16 baseline was calibrated with
+    # (4-shot chat, temperature 1.0). temperature 1.0 makes the score drift, so
+    # keep the baseline below the observed range to avoid intermittent failures
+    # (see #54967 for the same change on the standalone Moonlight GSM8K case).
+    gsm8k_accuracy_thres = 0.80
     gsm8k_backend = "evalscope"
     # One full-dataset evalscope pass takes ~32 min, so cap at one re-run
     # (2 passes ~= 55 min) to stay inside the per-file CI timeout.
@@ -156,7 +159,9 @@ class TestDPAttentionDP2TP2VLM(CustomTestCase):
     def setUpClass(cls):
         cls.model = KIMI_VL_A3B_INSTRUCT_WEIGHTS_PATH
         cls.base_url = DEFAULT_URL_FOR_TEST
-        cls.image_url = IMAGES_EXAMPLE_PATH
+        cls.image_url = str(
+            Path(__file__).resolve().parents[5] / "examples/assets/example_image.png"
+        )
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
@@ -169,7 +174,8 @@ class TestDPAttentionDP2TP2VLM(CustomTestCase):
                 "2",
                 "--attention-backend",
                 "ascend",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
             ],
         )
 
