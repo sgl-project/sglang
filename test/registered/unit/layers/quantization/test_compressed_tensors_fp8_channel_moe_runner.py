@@ -29,13 +29,19 @@ from sglang.test.test_utils import CustomTestCase
 
 
 def _moe_scheme(strategy):
-    input_strategy = (
-        QuantizationStrategy.TOKEN
-        if strategy == QuantizationStrategy.CHANNEL
-        else QuantizationStrategy.TENSOR
-    )
+    # Dynamic per-token activations for channel-wise weights, static per-tensor
+    # ones otherwise: the two schemes the constructor accepts without a block size.
+    per_channel = strategy == QuantizationStrategy.CHANNEL
     return moe_module.CompressedTensorsW8A8Fp8MoE(
-        SimpleNamespace(strategy=strategy), SimpleNamespace(strategy=input_strategy)
+        SimpleNamespace(strategy=strategy),
+        SimpleNamespace(
+            strategy=(
+                QuantizationStrategy.TOKEN
+                if per_channel
+                else QuantizationStrategy.TENSOR
+            ),
+            dynamic=per_channel,
+        ),
     )
 
 
