@@ -1891,6 +1891,8 @@ def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
     serving = make_serving(model_type="beam")
     serving.web_search_backend = backend
     serving.reasoning_parser, serving.tool_call_parser = "beam", tool_call_parser
+    # The turns replay tool results, which only the model's own template renders.
+    serving.template_manager.chat_template_name = None
     rendered, remaining = [], list(calls)
 
     def process_messages(chat_request, is_multimodal, output_constrained=False):
@@ -1911,14 +1913,19 @@ def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
 
 
 def test_web_tool_config_keeps_per_tool_policy_under_the_operator_cap():
-    """Each declared web tool keeps its own allowlist, and a request's
+    """Each declared web tool keeps its own filters, and a request's
     max_tool_calls can only lower SGLANG_WEB_SEARCH_MAX_CALLS, never raise it."""
-    search = {"type": "web_search", "filters": {"allowed_domains": ["a.com"]}}
-    fetch = {"type": "web_fetch", "filters": {"allowed_domains": ["b.com"]}}
+    filters = {"allowed_domains": ["a.com"], "blocked_domains": ["x.com"]}
+    search = {"type": "web_search", "filters": filters}
+    fetch = {
+        "type": "web_fetch",
+        "filters": {"allowed_domains": ["b.com"], "blocked_domains": ["y.com"]},
+    }
     tools = _browse_request(tools=[search, fetch]).tools
     config = extract_responses_web_tool_config(tools, set())
-    assert config.allowed_domains_for("search") == ["a.com"]
-    assert config.allowed_domains_for("fetch") == ["b.com"]
+    # A page only web_fetch is barred from must not empty web_search's results.
+    assert config.domains_for("search") == (["a.com"], ["x.com"])
+    assert config.domains_for("fetch") == (["b.com"], ["y.com"])
     assert extract_responses_web_tool_config(tools[1:], set()).search_tool_name is None
     with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
         caps = [WebToolConfig(max_tool_calls=n).max_calls for n in (2, 0, None)]
@@ -1960,14 +1967,41 @@ def test_web_tools_run_on_the_server_but_namespaced_calls_go_to_the_client(strea
 
 
 def test_unservable_web_tool_requests_fail_before_any_turn():
-    for backend, parser, hint in (
-        (None, "beam", "SGLANG_WEB_SEARCH_PROVIDER"),
-        (Mock(), None, "--tool-call-parser"),
+    """A request the web loop cannot serve, from the server it runs on to the
+    options it declares, is a 400 before the provider or the engine is asked."""
+    web_search = {"type": "web_search"}
+    for request, template, hint in (
+        (_browse_request(), None, "SGLANG_WEB_SEARCH_PROVIDER"),
+        (_browse_request(), None, "--tool-call-parser"),
+        (_browse_request(), "chatml", "--chat-template"),
+        (_browse_request(include=["message.output_text.logprobs"]), None, "logprobs"),
+        (_browse_request(tool_choice="required", max_tool_calls=0), None, "required"),
+        (_browse_request(max_output_tokens=-1), None, "max_output_tokens"),
+        (
+            _browse_request(tools=[{**web_search, "external_web_access": False}]),
+            None,
+            "external_web_access",
+        ),
+        (
+            _browse_request(tools=[{**web_search, "search_context_size": ["medium"]}]),
+            None,
+            "search_context_size",
+        ),
+        (
+            _browse_request(
+                tools=[{**web_search, "filters": {"blocked_domains": [None]}}]
+            ),
+            None,
+            "blocked_domains",
+        ),
     ):
+        backend = None if "PROVIDER" in hint else Mock()
+        parser = None if "parser" in hint else "beam"
         serving, _ = _web_tool_serving(backend=backend, tool_call_parser=parser)
-        response = asyncio.run(serving.create_responses(_browse_request()))
+        serving.template_manager.chat_template_name = template
+        response = asyncio.run(serving.create_responses(request))
         assert response.status_code == 400, hint
-        assert hint in meteorjson.loads(response.body)["error"]["message"]
+        assert hint in meteorjson.loads(response.body)["error"]["message"], hint
         serving.tokenizer_manager.generate_request.assert_not_called()
 
 

@@ -62,14 +62,14 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     search_tool_name: str | None = BUILTIN_WEB_SEARCH_NAME
     fetch_tool_name: str | None = BUILTIN_WEB_FETCH_NAME
     allowed_domains: list[str] | None = None
-    # A web_fetch tool declared beside web_search carries its own allowlist,
-    # which web_search must not widen; blocked_domains covers both tools.
-    fetch_allowed_domains: list[str] | None = None
     blocked_domains: list[str] | None = None
+    # A web_fetch declared beside web_search carries its own filters, which
+    # web_search neither widens nor lets empty its own results.
+    fetch_allowed_domains: list[str] | None = None
+    fetch_blocked_domains: list[str] | None = None
     location: str | dict[str, Any] | None = None
     num_results: int | None = None
-    # Responses ``max_tool_calls``; None takes the server-wide cap, and 0
-    # allows no built-in call at all.
+    # Responses ``max_tool_calls``; None takes the server-wide cap, 0 allows none.
     max_tool_calls: int | None = None
     # Anthropic ``max_uses``: one cap per tool, under the request's cap.
     max_search_uses: int | None = None
@@ -85,12 +85,19 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
             return server_cap
         return min(max(0, self.max_tool_calls), server_cap)
 
-    def allowed_domains_for(self, kind: Literal["search", "fetch"]) -> list[str] | None:
-        """A fetch takes its own allowlist only when the request set one; a
-        config that names just ``allowed_domains`` still restricts both tools."""
-        if kind == "fetch" and self.fetch_allowed_domains is not None:
-            return self.fetch_allowed_domains
-        return self.allowed_domains
+    def domains_for(
+        self, kind: Literal["search", "fetch"]
+    ) -> tuple[list[str] | None, list[str] | None]:
+        """The allowlist and blocklist one tool runs under. A fetch takes its own
+        only where the request set one, so a page web_search may link to still
+        stays out of an implicit fetch."""
+        fetch = kind == "fetch"
+        allowed = self.fetch_allowed_domains if fetch else None
+        blocked = self.fetch_blocked_domains if fetch else None
+        return (
+            self.allowed_domains if allowed is None else allowed,
+            self.blocked_domains if blocked is None else blocked,
+        )
 
     @property
     def enabled_kinds(self) -> tuple[Literal["search", "fetch"], ...]:
@@ -233,11 +240,51 @@ def collect_existing_tool_names(request: ChatCompletionRequest) -> set[str]:
     return names
 
 
-def _filter_allowed_domains(filters: Any) -> list[str]:
-    """``filters.allowed_domains`` from a Responses tool declaration."""
-    if not isinstance(filters, dict):
+def _filter_domains(filters: Any, key: str) -> list[str]:
+    """``filters.allowed_domains`` / ``filters.blocked_domains`` from a Responses
+    tool declaration. A malformed list is rejected, never quietly emptied: that
+    would search or fetch the domains the client ruled out."""
+    if filters is None:
         return []
-    return [d for d in (filters.get("allowed_domains") or []) if isinstance(d, str)]
+    if not isinstance(filters, dict):
+        raise ValueError("web tool 'filters' must be an object")
+    domains = filters.get(key)
+    if domains is None:
+        return []
+    if not isinstance(domains, list) or not all(
+        isinstance(domain, str) and domain.strip() for domain in domains
+    ):
+        raise ValueError(f"web tool '{key}' must be a list of non-empty strings")
+    return domains
+
+
+def _validated_num_results(search_context_size: Any) -> int | None:
+    if search_context_size is None:
+        return None
+    num_results = (
+        _CONTEXT_SIZE_TO_NUM_RESULTS.get(search_context_size)
+        if isinstance(search_context_size, str)
+        else None
+    )
+    if num_results is None:
+        raise ValueError(
+            "web tool 'search_context_size' must be one of "
+            f"{sorted(_CONTEXT_SIZE_TO_NUM_RESULTS)}"
+        )
+    return num_results
+
+
+def _check_external_web_access(external_web_access: Any) -> None:
+    """A cached-only request is refused: the backend always reaches the live web."""
+    if external_web_access is None:
+        return
+    if not isinstance(external_web_access, bool):
+        raise ValueError("web tool 'external_web_access' must be a boolean")
+    if not external_web_access:
+        raise ValueError(
+            "web tool 'external_web_access': false is not supported; this "
+            "server's web tools always query the live web"
+        )
 
 
 def extract_responses_web_tool_config(
@@ -248,11 +295,14 @@ def extract_responses_web_tool_config(
 ) -> WebToolConfig | None:
     """Build a WebToolConfig from Responses API ``tools``, or None if it declares
     neither web tool. ``web_search`` also offers ``web_fetch``, so the model can
-    open the pages it found; a declared ``web_fetch`` keeps its own allowlist."""
+    open the pages it found. Raises ValueError on an option this server cannot
+    honor."""
     wants_search = False
     fetch_declared = False
     search_domains: list[str] = []
     fetch_domains: list[str] = []
+    search_blocked: list[str] = []
+    fetch_blocked: list[str] = []
     location: str | dict[str, Any] | None = None
     num_results: int | None = None
 
@@ -260,19 +310,22 @@ def extract_responses_web_tool_config(
         if tool.type not in RESPONSES_WEB_TOOL_TYPES:
             continue
         extra = tool.model_extra or {}
-        domains = _filter_allowed_domains(extra.get("filters"))
+        _check_external_web_access(extra.get("external_web_access"))
+        filters = extra.get("filters")
+        domains = _filter_domains(filters, "allowed_domains")
+        blocked = _filter_domains(filters, "blocked_domains")
         if tool.type == "web_fetch":
             fetch_declared = True
             fetch_domains += [d for d in domains if d not in fetch_domains]
+            fetch_blocked += [d for d in blocked if d not in fetch_blocked]
             continue
         wants_search = True
         search_domains += [d for d in domains if d not in search_domains]
+        search_blocked += [d for d in blocked if d not in search_blocked]
         if location is None:
             location = extra.get("user_location")
         if num_results is None:
-            num_results = _CONTEXT_SIZE_TO_NUM_RESULTS.get(
-                extra.get("search_context_size")
-            )
+            num_results = _validated_num_results(extra.get("search_context_size"))
 
     if not (wants_search or fetch_declared):
         return None
@@ -286,7 +339,9 @@ def extract_responses_web_tool_config(
         search_tool_name=search_name,
         fetch_tool_name=_pick_non_colliding_name(BUILTIN_WEB_FETCH_NAME, taken),
         allowed_domains=search_domains or None,
+        blocked_domains=search_blocked or None,
         fetch_allowed_domains=fetch_domains or None,
+        fetch_blocked_domains=fetch_blocked or None,
         location=location,
         num_results=num_results,
         max_tool_calls=max_tool_calls,
@@ -337,9 +392,6 @@ def extract_anthropic_web_tool_config(
     declared = [tool for tool in (search, fetch) if tool is not None]
     # an uncapped tool leaves the request to the server's cap
     max_uses = [tool.max_uses for tool in declared]
-    blocked = [
-        domain for tool in declared for domain in (tool.blocked_domains or []) if domain
-    ]
     taken = set(existing_names)
     search_name = fetch_name = None
     if search is not None:
@@ -351,9 +403,10 @@ def extract_anthropic_web_tool_config(
         search_tool_name=search_name,
         fetch_tool_name=fetch_name,
         allowed_domains=(search.allowed_domains if search else None) or None,
-        # a fetch without its own allowlist stays inside the search one
+        blocked_domains=(search.blocked_domains if search else None) or None,
+        # a fetch without its own filters stays inside the search ones
         fetch_allowed_domains=(fetch.allowed_domains if fetch else None) or None,
-        blocked_domains=list(dict.fromkeys(blocked)) or None,
+        fetch_blocked_domains=(fetch.blocked_domains if fetch else None) or None,
         location=search.user_location if search else None,
         max_tool_calls=None if None in max_uses else sum(max_uses),
         max_search_uses=search.max_uses if search else None,
@@ -385,26 +438,21 @@ def build_builtin_chat_tools(config: WebToolConfig) -> list[Tool]:
             ),
         )
 
-    tools = []
-    if config.search_tool_name is not None:
-        tools.append(
-            tool(
-                config.search_tool_name,
-                "Search the live web and return ranked titles, URLs, and text snippets.",
-                "query",
-                "The web search query.",
-            )
-        )
-    if config.fetch_tool_name is not None:
-        tools.append(
-            tool(
-                config.fetch_tool_name,
-                "Fetch and read the text contents of a web page by URL.",
-                "url",
-                "The full http(s) URL to fetch.",
-            )
-        )
-    return tools
+    declared = (
+        (
+            config.search_tool_name,
+            "Search the live web and return ranked titles, URLs, and text snippets.",
+            "query",
+            "The web search query.",
+        ),
+        (
+            config.fetch_tool_name,
+            "Fetch and read the text contents of a web page by URL.",
+            "url",
+            "The full http(s) URL to fetch.",
+        ),
+    )
+    return [tool(*spec) for spec in declared if spec[0] is not None]
 
 
 def split_web_tool_calls(
@@ -678,25 +726,25 @@ async def _execute_search(
             "web_search requires a non-empty 'query' argument.",
             "invalid_tool_input",
         )
-    allowed_domains = config.allowed_domains_for("search")
+    allowed_domains, blocked_domains = config.domains_for("search")
     try:
         data = await backend.search(
             query,
             num_results=config.num_results,
             domains=allowed_domains,
-            exclude_domains=config.blocked_domains,
+            exclude_domains=blocked_domains,
             location=config.location,
         )
     except Exception as exc:
         return _failed_backend_call(call_id, "web_search", exc)
 
     results = list(data.get("results") or [])
-    if allowed_domains or config.blocked_domains:
+    if allowed_domains or blocked_domains:
         results = [
             result
             for result in results
             if _check_url_policy(
-                str(result.get("url") or ""), allowed_domains, config.blocked_domains
+                str(result.get("url") or ""), allowed_domains, blocked_domains
             )
             is None
         ]
@@ -717,8 +765,8 @@ async def _execute_fetch(
             "web_fetch requires a non-empty 'url' argument.",
             "invalid_tool_input",
         )
-    allowed_domains = config.allowed_domains_for("fetch")
-    policy_error = _check_url_policy(url, allowed_domains, config.blocked_domains)
+    allowed_domains, blocked_domains = config.domains_for("fetch")
+    policy_error = _check_url_policy(url, allowed_domains, blocked_domains)
     if policy_error:
         return _failed(call_id, policy_error, "url_not_allowed")
     try:
@@ -735,7 +783,7 @@ async def _execute_fetch(
     redirect_error = _check_url_policy(
         str(page.get("final_url") or page.get("url") or url),
         allowed_domains,
-        config.blocked_domains,
+        blocked_domains,
     )
     if redirect_error:
         return _failed(call_id, redirect_error, "url_not_allowed")
