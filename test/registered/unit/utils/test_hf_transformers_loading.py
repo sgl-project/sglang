@@ -110,6 +110,40 @@ class TestHFTransformersLoading(unittest.TestCase):
         self.assertEqual(theta, 10000.0)
         self.assertEqual(rope["rope_type"], "default")
 
+    def test_untied_lm_head_is_not_lost_to_text_config_defaults(self):
+        for model_type in ("qwen3_vl_moe", "gemma3"):
+            with (
+                self.subTest(model_type=model_type),
+                tempfile.TemporaryDirectory() as path,
+            ):
+                Path(path, "config.json").write_text(
+                    json.dumps(
+                        {
+                            "model_type": model_type,
+                            "tie_word_embeddings": False,
+                            "text_config": {"hidden_size": 128},
+                        }
+                    )
+                )
+                config = get_config(
+                    path, trust_remote_code=False, local_files_only=True
+                )
+                self.assertIs(config.tie_word_embeddings, False)
+                self.assertIs(get_hf_text_config(config).tie_word_embeddings, False)
+
+    def test_explicit_text_embedding_tying_is_preserved(self):
+        self.write_config(
+            {
+                "model_type": "qwen3_vl_moe",
+                "tie_word_embeddings": False,
+                "text_config": {"tie_word_embeddings": True},
+            }
+        )
+        config = get_config(
+            self.model_path, trust_remote_code=False, local_files_only=True
+        )
+        self.assertIs(get_hf_text_config(config).tie_word_embeddings, True)
+
     def test_nested_config_override_preserves_text_config(self):
         self.write_multimodal_config()
 
