@@ -212,6 +212,9 @@ class TestQwen4ExpRubinEnvDefaults(CustomTestCase):
         self.assertEqual(env.get("SGLANG_QSA_QPF_KV_PRESTORE"), "1")
         self.assertNotIn("SGLANG_QSA_FP8_POOL_VERIFY", env)  # aggregated _TP1 only
         self.assertEqual(env.get("SGLANG_PERFLL_HOST_SIM_PREDRAW"), "0")  # synthetic-acceptance-only
+        # Same PD handshake tag as the Rubin _PREFILL server it pairs with.
+        prefill = _rubin_defaults(_server(1, None, "prefill"))
+        self.assertEqual(env.get("SGLANG_ENABLE_GDN_UCACHE_PD"), prefill.get("SGLANG_ENABLE_GDN_UCACHE_PD"))
         # Q10, and the low-M route classes that failed the forward-logprob probe.
         for name in (
             "SGLANG_GREEDY_DRAFT_FASTPATH",

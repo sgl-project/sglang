@@ -1034,6 +1034,9 @@ _RUBIN_TP1_DECODE_DEFAULTS = {
     "SGLANG_ENABLE_GDN_PREFILL_SPARSE_CHECKPOINTS": "0",
     "SGLANG_ENABLE_GDN_VERIFY_CONV_RETILE": "1",
     "SGLANG_ENABLE_GDN_VERIFY_NORM_RETILE": "1",
+    # The Rubin _PREFILL set ships the GDN state under this key, which adds the state dtype to the PD handshake tag;
+    # the decoder must name it too or the KV dtype check refuses the pair. No u-cache here, so it changes only the tag.
+    "SGLANG_ENABLE_GDN_UCACHE_PD": "1",
     "SGLANG_ENABLE_MROPE_TEXT_DEVICE_POSITIONS": "1",
     "SGLANG_ENABLE_MULTI_CTA_VERIFY_SAMPLING": "1",
     "SGLANG_ENABLE_Q38_FUSED_ROUTING": "1",
