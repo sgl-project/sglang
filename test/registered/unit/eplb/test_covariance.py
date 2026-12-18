@@ -3,19 +3,22 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.covariance import load_gram, plan_swaps, transfer_groups
 from sglang.srt.eplb.covariance_runtime import (
     PLAN_LEAD,
     CovarianceRuntime,
     _count_stats,
+    _plan,
     _shard_counts,
+    _signature,
     _transfer_layout,
 )
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -143,6 +146,94 @@ def _worker(rank, path, transfer):
 
 
 class TestCovariance(unittest.TestCase):
+    def test_two_node_prefill_guard(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="deepseek_v3", architectures=["DeepseekV3ForCausalLM"]
+            ),
+            hf_text_config=SimpleNamespace(
+                num_hidden_layers=12, first_k_dense_replace=2, moe_layer_freq=2
+            ),
+        )
+        moe = SimpleNamespace(
+            moe_a2a_backend="deepep_v2",
+            ep_dispatch_algorithm="static",
+            expert_distribution_recorder_mode="stat",
+            expert_distribution_recorder_buffer_size=32,
+            elastic_ep_backend=None,
+            eplb_algorithm="covariance",
+            eplb_rebalance_num_iterations=32,
+            eplb_rebalance_layers_per_chunk=4,
+        )
+        parallel = SimpleNamespace(
+            nnodes=2,
+            tp_size=16,
+            attn_dp_size=8,
+            attn_tp_size=2,
+            moe_ep_size=16,
+            moe_ep_rank=0,
+        )
+        role = SimpleNamespace(
+            disaggregation_mode="prefill", enable_pd_role_switch=False
+        )
+        with (
+            patch("sglang.srt.runtime_context.get_disagg", return_value=role),
+            patch("sglang.srt.weight_cache.utils.assert_weight_cache_inactive"),
+            patch.object(dist, "get_world_size", return_value=16),
+            patch.object(dist, "get_rank", return_value=0),
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+        ):
+            runtime = CovarianceRuntime.from_config(model, moe, parallel)
+            self.addCleanup(runtime.worker.shutdown)
+            self.assertTrue(runtime.prefill)
+            self.assertEqual(runtime.routed_layers, (2, 4, 6, 8, 10))
+            self.assertEqual(runtime.ranks_per_node, 8)
+            with (
+                patch.object(parallel, "attn_dp_size", 2),
+                patch.object(parallel, "attn_tp_size", 8),
+            ):
+                tp8 = CovarianceRuntime.from_config(model, moe, parallel)
+                self.addCleanup(tp8.worker.shutdown)
+                self.assertTrue(tp8.prefill)
+                self.assertEqual(tp8.ranks_per_node, 8)
+            for target, key, value in [
+                (model.hf_config, "architectures", ["UnregisteredModel"]),
+                (model.hf_text_config, "moe_layer_freq", 0),
+                (model.hf_text_config, "moe_layer_freq", None),
+                (model.hf_text_config, "first_k_dense_replace", 12),
+                (model.hf_text_config, "moe_layer_freq", 16),
+                (parallel, "nnodes", 1),
+                (parallel, "moe_ep_size", 8),
+                (parallel, "attn_tp_size", 8),
+                (role, "disaggregation_mode", "decode"),
+                (role, "enable_pd_role_switch", True),
+                (moe, "moe_a2a_backend", "deepep"),
+            ]:
+                with self.subTest(key=key), patch.object(target, key, value):
+                    with self.assertRaises(ValueError):
+                        CovarianceRuntime.from_config(model, moe, parallel)
+
+    def test_prefill_dense_prefix(self):
+        rows = torch.arange(4).repeat(3, 1)
+        meta = SimpleNamespace(
+            num_local_physical_experts=2,
+            num_logical_experts=4,
+            physical_to_logical_map_cpu=rows,
+            physical_to_logical_map=rows,
+            logical_to_rank_dispatch_physical_map=rows.clone(),
+            ep_size=2,
+        )
+        weights = {2: [torch.ones(2, 3, dtype=torch.uint8)]}
+        counts = torch.zeros((2, 8, 4), dtype=torch.int32)
+        args = (counts, None, 0, 2, 128, 8, 0, meta, weights, False, 1, 0)
+        plan, _, _ = _plan(*args, routed_layers=(2,))
+        self.assertTrue((plan == -1).all())
+        counts[1, 0, 0] = 1
+        with self.assertRaisesRegex(ValueError, "dense layer"):
+            _plan(*args, routed_layers=(2,))
+        with self.assertRaisesRegex(ValueError, "Routed layer IDs"):
+            _signature(meta, weights, 2, routed_layers=(1, 2))
+
     def test_cross_node_payback(self):
         # The best swap can go to rank 0 or 3. The latter shares rank
         # 2's node. Equal gains use the first physical pair by default.

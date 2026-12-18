@@ -1096,7 +1096,8 @@ class ExecMoe(msgspec.Struct):
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
     eplb_algorithm: A[
         str,
-        "EPLB algorithm. Experimental online decode policies for DeepSeek V4.1 "
+        "EPLB algorithm. Experimental online policies for DeepSeek V4.1 decode "
+        "and dedicated DeepEP v2 prefill (two-node DP2 x TP8 or DP8 x TP2 with EP16) "
         "are covariance (GEMM blocks), covariance_token (token counts) and "
         "covariance_recent (time-weighted token and block shares).",
     ] = "auto"

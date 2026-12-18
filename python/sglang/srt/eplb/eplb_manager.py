@@ -86,14 +86,14 @@ class EPLBManager:
     def on_forward_pass_end(self, *, is_extend_in_batch=False):
         if self._covariance is not None:
             self._covariance.report_ready()
-            if is_extend_in_batch:
+            if bool(is_extend_in_batch) != self._covariance.prefill:
                 return
         next(self._main_generator)
 
     def reset_generator(self):
         self._main_generator = self._entrypoint()
         if self._covariance is not None:
-            # Count the first completed decode in the first observation window.
+            # Count the first eligible forward in the first observation window.
             next(self._main_generator)
 
     def disable_rebalance(self, reason: str):

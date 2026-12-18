@@ -93,6 +93,19 @@ class TestDisabledForwardPass(CustomTestCase):
                 self._run_pass(rec, 3, is_draft=False, batch=batch)
                 self.assertEqual(rec._accumulator.append.call_count, 2)
 
+    def test_prefill_only_counts_global_extends_even_when_local_rank_is_idle(self):
+        for mode in (ForwardMode.IDLE, ForwardMode.EXTEND):
+            with self.subTest(mode=mode):
+                rec = self._make_recorder()
+                rec._prefill_only = True
+                batch = _batch(mode)
+                batch.is_extend_in_batch = True
+                self._run_pass(rec, 1, is_draft=True, batch=batch)
+                self._run_pass(rec, 2, is_draft=False)
+                rec._accumulator.append.assert_not_called()
+                self._run_pass(rec, 3, is_draft=False, batch=batch)
+                rec._accumulator.append.assert_called_once()
+
     def test_decoder_tail_requires_live_fixed_width_megamoe_counts(self):
         gatherer = Mock(spec=_SelectExpertsSinglePassGatherer)
         gatherer._data = Mock(is_cuda=True)

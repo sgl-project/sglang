@@ -222,6 +222,7 @@ class _ExpertDistributionRecorderNoop(ExpertDistributionRecorder):
 
 class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     _decode_only = False
+    _prefill_only = False
 
     def snapshot_physical_counts(self):
         return self._accumulator.snapshot_physical_counts()
@@ -242,10 +243,14 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
-        self._decode_only = (
+        covariance = (
             get_exec().moe.enable_eplb
             and get_exec().moe.eplb_algorithm in COVARIANCE_ALGORITHMS
         )
+        self._prefill_only = (
+            covariance and get_exec().moe.moe_a2a_backend == "deepep_v2"
+        )
+        self._decode_only = covariance and not self._prefill_only
         self._accumulator = _Accumulator.init_new(expert_location_metadata, rank)
         self._single_pass_gatherers = {
             k: _SinglePassGatherer.init_new(expert_location_metadata, rank)
@@ -302,7 +307,8 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def recording_for_batch(self, forward_batch: ForwardBatch) -> bool:
         # All ranks must agree, including idle ranks without any local extends.
-        # A decode-only recorder discards this entire global prefill forward.
+        if self._prefill_only:
+            return self.recording and bool(forward_batch.is_extend_in_batch)
         return self.recording and not (
             self._decode_only and forward_batch.is_extend_in_batch
         )

@@ -1,7 +1,7 @@
-"""Online swap execution for decode-only DP attention.
+"""Online swap execution for DP attention during decode or dedicated prefill.
 
 All distributed calls run on the forwarding thread in a fixed order. Only
-local CPU planning runs on a worker. Each yield is a globally counted decode
+local CPU planning runs on a worker. Each yield is a globally counted
 forward. Never branch on rank-local stream readiness or number of requests.
 """
 
@@ -102,15 +102,20 @@ def _plan(
     ranks_per_node,
     cross_node_cost,
     transfer="default",
+    routed_layers=None,
 ):
     if ready is not None:
         ready.synchronize()
     start = perf_counter()
-    signature = _signature(metadata, weights, world, transfer)
+    signature = _signature(metadata, weights, world, transfer, routed_layers)
     rows = metadata.physical_to_logical_map_cpu.numpy()
     layouts = rows[rank * len(host) : (rank + 1) * len(host)]
     result = torch.full((len(host), MAX_SWAPS, 2), -1, dtype=torch.int32)
     for i, layer in enumerate(host.numpy()[: len(layouts)]):
+        if rank * len(host) + i not in weights:
+            if layer.any():
+                raise ValueError("Unexpected routing counts for a dense layer")
+            continue
         pairs = plan_swaps(
             layer,
             world,
@@ -128,7 +133,7 @@ def _plan(
     return result, perf_counter() - start, signature
 
 
-def _signature(metadata, weights, world, transfer="default"):
+def _signature(metadata, weights, world, transfer="default", routed_layers=None):
     """Reject inconsistent layouts or incompatible split sizes before P2P."""
     capacity = metadata.num_local_physical_experts
     rows = metadata.physical_to_logical_map_cpu
@@ -145,7 +150,13 @@ def _signature(metadata, weights, world, transfer="default"):
     if transfer != "default":
         # Peers must agree on the protocol and the raw order of dense scales.
         digest.update(transfer.encode())
-    for layer in range(len(rows)):
+    # Global layer IDs can include dense layers between routed layers.
+    if routed_layers is None:
+        routed_layers = range(len(rows))
+    if set(weights) != set(routed_layers):
+        raise ValueError("Routed layer IDs do not match the model configuration")
+    for layer in routed_layers:
+        digest.update(layer.to_bytes(4, "little"))
         tensors = weights[layer]
         if not tensors or any(
             t.shape[0] != capacity
@@ -253,24 +264,63 @@ def _post_peers(recv, send, sizes):
 class CovarianceRuntime:
     @classmethod
     def from_config(cls, model_config, moe, parallel):
+        from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
+        from sglang.srt.runtime_context import get_disagg
         from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
-        if not (
+        prefill = moe.moe_a2a_backend == "deepep_v2"
+        routed_layers = None
+        if prefill:
+            role = get_disagg()
+            if not (
+                role.disaggregation_mode == "prefill"
+                and not role.enable_pd_role_switch
+                and model_supports_deepep_v2(model_config.hf_config)
+                and parallel.nnodes == 2
+                and (parallel.attn_dp_size, parallel.attn_tp_size) in ((2, 8), (8, 2))
+                and parallel.tp_size == 16
+            ):
+                raise ValueError(
+                    "Cov-EPLB requires a registered DeepEP v2 model on a dedicated "
+                    "two-node prefill worker with DP2 x TP8 or DP8 x TP2 and EP16"
+                )
+            config = model_config.hf_text_config
+            first = getattr(config, "first_k_dense_replace", None)
+            freq = getattr(config, "moe_layer_freq", None)
+            if not (
+                isinstance(first, int)
+                and 0 <= first < config.num_hidden_layers
+                and isinstance(freq, int)
+                and freq > 0
+            ):
+                raise ValueError("Cov-EPLB requires a valid routed layer schedule")
+            routed_layers = tuple(
+                i for i in range(first, config.num_hidden_layers) if i % freq == 0
+            )
+            if not routed_layers:
+                raise ValueError("Cov-EPLB requires at least one routed layer")
+        elif not (
             model_config.hf_config.model_type == "deepseek_v41"
             and moe.moe_a2a_backend in ("megamoe", "deepep")
+            and parallel.tp_size == parallel.attn_dp_size
+        ):
+            raise ValueError(
+                "Cov-EPLB requires DeepEP v2 prefill or DeepSeek V4.1 "
+                "with MegaMoE or DeepEP and TP=DP"
+            )
+        if not (
+            moe.eplb_rebalance_num_iterations > 0
             and moe.ep_dispatch_algorithm == "static"
             and moe.expert_distribution_recorder_mode == "stat"
             and moe.expert_distribution_recorder_buffer_size > 0
             and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
             and moe.elastic_ep_backend is None
-            and parallel.tp_size
-            == parallel.attn_dp_size
-            == parallel.moe_ep_size
-            == dist.get_world_size()
+            and parallel.tp_size == parallel.moe_ep_size == dist.get_world_size()
             and parallel.moe_ep_rank == dist.get_rank()
         ):
             raise ValueError(
-                "Cov-EPLB requires DeepSeek V4.1, MegaMoE or DeepEP, static dispatch, bounded stat recorder, TP=DP=EP=WORLD with scheduler all-gather and no elasticity"
+                "Cov-EPLB requires static dispatch, a bounded stat recorder, "
+                "TP=EP=WORLD with scheduler all-gather and no elasticity"
             )
         assert_weight_cache_inactive("moving experts")
         block_m = envs.SGLANG_EPLB_COV_BLOCK_M.get()
@@ -288,10 +338,12 @@ class CovarianceRuntime:
             moe.eplb_rebalance_layers_per_chunk,
             recent=moe.eplb_algorithm == "covariance_recent",
             ranks_per_node=parallel.tp_size // parallel.nnodes
-            if cross_node_cost
+            if cross_node_cost or prefill
             else None,
             cross_node_cost=cross_node_cost,
             transfer=envs.SGLANG_EPLB_COV_TRANSFER.get(),
+            prefill=prefill,
+            routed_layers=routed_layers,
         )
 
     def __init__(
@@ -305,7 +357,11 @@ class CovarianceRuntime:
         ranks_per_node=None,
         cross_node_cost=0,
         transfer="default",
+        prefill=False,
+        routed_layers=None,
     ):
+        self.prefill = prefill
+        self.routed_layers = routed_layers
         if transfer not in ("default", "batched", "peer"):
             raise ValueError(f"Unknown Cov-EPLB transfer mode {transfer!r}")
         self.transfer = transfer
@@ -393,6 +449,7 @@ class CovarianceRuntime:
             self.ranks_per_node,
             self.cross_node_cost,
             self.transfer,
+            self.routed_layers,
         )
         for _ in range(PLAN_LEAD - 2):
             yield
@@ -512,5 +569,17 @@ class CovarianceRuntime:
             self.pending.append(("install", start, self._stamp(device), recv.nbytes))
             del works, send, recv, slices
             self.report_ready()
+        if self.ranks_per_node and rank == 0:
+            node_slots = metadata.num_local_physical_experts * self.ranks_per_node
+            cross_node = sum(
+                a // node_slots != b // node_slots
+                for pairs in plan.values()
+                for a, b in pairs
+            )
+            logger.info(
+                "Cov-EPLB installed_pairs=%d cross_node_pairs=%d",
+                sum(map(len, plan.values())),
+                cross_node,
+            )
         recorder.reset_physical_counts()
         self.report_ready()
