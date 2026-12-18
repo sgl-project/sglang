@@ -49,7 +49,7 @@ from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
     MESSAGE_MODEL,
 )
-from sglang.srt.parser.reasoning_parser import InklingDetector
+from sglang.srt.parser.reasoning_parser import InklingDetector, MistralDetector
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_context,
@@ -60,6 +60,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     REQUEST_REASONING_IN_GRAMMAR_KEY,
+    REQUEST_REASONING_OPEN_KEY,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -102,6 +103,12 @@ def _make_scheduler(grammar_backend_name="none", skip_tokenizer=False):
     scheduler.pp_group = None
 
     return scheduler
+
+
+def _make_manager_without_tokenizer(test):
+    scheduler = _make_scheduler()
+    enter_override(test, get_context().override_server_args(skip_tokenizer_init=True))
+    return GrammarManager(scheduler)
 
 
 def _make_req(
@@ -150,10 +157,33 @@ def _make_strict_inkling_backend(max_think_tokens):
         )
 
 
-def _token_allowed(grammar, token_id):
-    mask = grammar.allocate_vocab_mask(_INKLING_VOCAB_SIZE, 1, "cpu")
+def _token_allowed(grammar, token_id, vocab_size=_INKLING_VOCAB_SIZE):
+    mask = grammar.allocate_vocab_mask(vocab_size, 1, "cpu")
     grammar.fill_vocab_mask(mask, 0)
     return bool((int(mask[0, token_id // 32]) >> (token_id % 32)) & 1)
+
+
+# Mistral's [THINK] and [/THINK] are single control tokens after the ASCII range.
+_MISTRAL_VOCAB = [chr(token_id) for token_id in range(128)] + [
+    "[THINK]",
+    "[/THINK]",
+    "</s>",
+]
+_MISTRAL_THINK, _MISTRAL_END_THINK, _MISTRAL_EOS = 128, 129, 130
+
+
+def _make_mistral_backend():
+    info = TokenizerInfo(_MISTRAL_VOCAB, stop_token_ids=[_MISTRAL_EOS])
+    tokenizer = SimpleNamespace(
+        init_xgrammar=lambda: (info, None),
+        convert_tokens_to_ids=_MISTRAL_VOCAB.index,
+        convert_ids_to_tokens=_MISTRAL_VOCAB.__getitem__,
+    )
+    return ReasonerGrammarBackend(
+        XGrammarGrammarBackend(tokenizer, len(_MISTRAL_VOCAB)),
+        SimpleNamespace(detector=MistralDetector()),
+        tokenizer,
+    )
 
 
 class TestGrammarManagerInit(unittest.TestCase):
@@ -192,13 +222,15 @@ class TestProcessReqWithGrammar(unittest.TestCase):
     """Test process_req_with_grammar dispatch and caching."""
 
     def _make_mgr(self):
-        scheduler = _make_scheduler()
-        enter_override(
-            self, get_context().override_server_args(skip_tokenizer_init=True)
-        )
-        mgr = GrammarManager(scheduler)
+        mgr = _make_manager_without_tokenizer(self)
         mgr.grammar_backend = MagicMock(spec=BaseGrammarBackend)
         mgr.grammar_backend.get_request_grammar_key.side_effect = lambda key, **_: key
+        return mgr
+
+    def _make_mgr_with_cache_miss(self):
+        mgr = self._make_mgr()
+        future = Future()
+        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
         return mgr
 
     def test_no_constraint_returns_false(self):
@@ -209,9 +241,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertEqual(len(mgr.grammar_queue), 0)
 
     def test_json_schema_cache_miss(self):
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         req = _make_req(json_schema='{"type": "object"}')
         result = mgr.process_req_with_grammar(req)
@@ -221,9 +251,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertEqual(req.grammar_key, ("json", '{"type": "object"}'))
 
     def test_regex_cache_miss(self):
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         req = _make_req(regex="[a-z]+")
         result = mgr.process_req_with_grammar(req)
@@ -246,7 +274,10 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         mgr.process_req_with_grammar(req)
 
         mgr.grammar_backend.get_request_grammar_key.assert_called_once_with(
-            ("regex", "[a-z]+"), input_ids=[1, 2, 3], thinking_budget=3
+            ("regex", "[a-z]+"),
+            input_ids=[1, 2, 3],
+            thinking_budget=3,
+            answer_frame=None,
         )
         mgr.grammar_backend.get_cached_or_future_value.assert_called_once_with(
             ("regex:variant", "[a-z]+"), False
@@ -254,9 +285,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         self.assertEqual(req.grammar_key, ("regex:variant", "[a-z]+"))
 
     def test_ebnf_cache_miss(self):
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         for full_assistant, key_type in (
             (False, "ebnf"),
@@ -270,9 +299,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
                 self.assertEqual(req.grammar_key, (key_type, 'root ::= "hello"'))
 
     def test_structural_tag_cache_miss(self):
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         req = _make_req(structural_tag='{"structures": [], "triggers": []}')
         result = mgr.process_req_with_grammar(req)
@@ -288,9 +315,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         A falsy-but-set constraint used to match no branch and hit the key lookup
         with nothing assigned.
         """
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         req = _make_req(structural_tag="")
         result = mgr.process_req_with_grammar(req)
@@ -329,11 +354,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
 
     def test_no_backend_aborts(self):
         """No grammar backend should abort request."""
-        scheduler = _make_scheduler()
-        enter_override(
-            self, get_context().override_server_args(skip_tokenizer_init=True)
-        )
-        mgr = GrammarManager(scheduler)
+        mgr = _make_manager_without_tokenizer(self)
         mgr.grammar_backend = None
 
         req = _make_req(json_schema='{"type": "object"}')
@@ -345,9 +366,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
 
     def test_json_takes_priority_over_other_constraints(self):
         """When json_schema is set, it should be used regardless of other fields."""
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         req = _make_req(json_schema='{"type": "object"}', regex="[a-z]+")
         mgr.process_req_with_grammar(req)
@@ -371,9 +390,7 @@ class TestProcessReqWithGrammar(unittest.TestCase):
         )
 
     def test_has_waiting_grammars_after_enqueue(self):
-        mgr = self._make_mgr()
-        future = Future()
-        mgr.grammar_backend.get_cached_or_future_value.return_value = (future, False)
+        mgr = self._make_mgr_with_cache_miss()
 
         self.assertFalse(mgr.has_waiting_grammars())
         req = _make_req(json_schema="schema")
@@ -478,11 +495,7 @@ class TestAbortRequests(unittest.TestCase):
     """Test grammar queue abort handling."""
 
     def _make_mgr_with_queue(self):
-        scheduler = _make_scheduler()
-        enter_override(
-            self, get_context().override_server_args(skip_tokenizer_init=True)
-        )
-        mgr = GrammarManager(scheduler)
+        mgr = _make_manager_without_tokenizer(self)
         mgr.grammar_backend = MagicMock(spec=BaseGrammarBackend)
         return mgr
 
@@ -552,11 +565,7 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
     """Test get_ready_grammar_requests polling and result handling."""
 
     def _make_mgr(self):
-        scheduler = _make_scheduler()
-        enter_override(
-            self, get_context().override_server_args(skip_tokenizer_init=True)
-        )
-        mgr = GrammarManager(scheduler)
+        mgr = _make_manager_without_tokenizer(self)
         mgr.grammar_backend = MagicMock(spec=BaseGrammarBackend)
         # Use very short poll interval for tests
         mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.01
@@ -931,11 +940,7 @@ class TestStrictReasoningPaths(unittest.TestCase):
     """Test _enable_strict_thinking code paths in GrammarManager."""
 
     def _make_mgr(self):
-        scheduler = _make_scheduler()
-        enter_override(
-            self, get_context().override_server_args(skip_tokenizer_init=True)
-        )
-        mgr = GrammarManager(scheduler)
+        mgr = _make_manager_without_tokenizer(self)
         mgr.grammar_backend = MagicMock(spec=BaseGrammarBackend)
         mgr._enable_strict_thinking = True
         return mgr
@@ -1077,6 +1082,52 @@ class TestStrictReasoningPaths(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0].grammar, InvalidGrammarObject)
         req.set_finish_with_abort.assert_called_once()
+
+
+class TestContinuedReasoningGrammar(unittest.TestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _serve_json(self, mgr, continued):
+        params = {REQUEST_REASONING_OPEN_KEY: True} if continued else None
+        req = _make_req(json_schema='{"type": "object"}', custom_params=params)
+        req.require_reasoning = True
+        req.origin_input_ids = []
+        if mgr.process_req_with_grammar(req):
+            mgr.get_ready_grammar_requests()
+        return req.grammar
+
+    def _allowed(self, grammar, token):
+        token_id = token if isinstance(token, int) else ord(token)
+        return _token_allowed(grammar, token_id, vocab_size=len(_MISTRAL_VOCAB))
+
+    def test_continued_reasoning_runs_until_its_closer(self):
+        """Bug regression: continuing an assistant message whose [THINK] block is
+        still open was constrained like a fresh turn, which must open reasoning or
+        start the JSON answer, so the reasoning could neither continue nor close."""
+        mgr = _make_manager_without_tokenizer(self)
+        mgr.grammar_backend = _make_mistral_backend()
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 5
+        # Compiled for a continued request, then served from the cache to both kinds.
+        for continued in (True, False, True):
+            with self.subTest(continued=continued):
+                grammar = self._serve_json(mgr, continued)
+                if not continued:
+                    self.assertTrue(self._allowed(grammar, _MISTRAL_THINK))
+                    self.assertTrue(self._allowed(grammar, "{"))
+                    self.assertFalse(self._allowed(grammar, "x"))
+                    self.assertFalse(self._allowed(grammar, _MISTRAL_END_THINK))
+                    continue
+                self.assertTrue(self._allowed(grammar, "x"))
+                self.assertTrue(self._allowed(grammar, _MISTRAL_END_THINK))
+                for token in (ord("x"), _MISTRAL_END_THINK):
+                    grammar.accept_token(token)
+                self.assertFalse(self._allowed(grammar, "x"))
+                self.assertTrue(self._allowed(grammar, "{"))
+                grammar.rollback(2)
+                self.assertTrue(self._allowed(grammar, "x"))
+                self.assertTrue(self._allowed(grammar, _MISTRAL_END_THINK))
 
 
 if __name__ == "__main__":
