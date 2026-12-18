@@ -75,3 +75,65 @@ def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
     cur.wait_stream(s0)
     cur.wait_stream(s1)
     return out
+
+
+# SGLANG_Q38_HEAD_SHARD_DIE_LOCAL=1 (default off): the DEP draft head shard (head_shard_peer `_lam_gemm` / `topk`)
+# multiplies all gathered rows by this rank's vocab slice W[me*S:(me+1)*S]. A per-rank copy of that slice (318 MB at
+# DEP4) is placed half on LD 0 and half on LD 1, and the GEMM is split there on the two green streams. The verify key
+# above would put each rank's whole slice on one die, which halves its bandwidth, so the draft reads the copy instead.
+SHARD_ENABLED = os.environ.get("SGLANG_Q38_HEAD_SHARD_DIE_LOCAL", "0") == "1"
+_shards: dict[tuple, tuple] = {}  # (data_ptr of W, me, G) -> (slice copy, split row)
+_shard_logged = False
+
+
+def place_shard(weight: torch.Tensor, me: int, world: int) -> bool:
+    if weight is None or weight.dim() != 2 or weight.dtype != torch.bfloat16 or not weight.is_cuda or world <= 1:
+        logger.warning("Die-local head shard: not placed (no bf16 CUDA weight or world %s)", world)
+        return False
+    from sglang.srt.layers.moe.moe_runner import k39_die_local as K
+
+    mod = K._module()
+    v, h = weight.shape
+    s = v // world
+    src = weight[me * s : (me + 1) * s]
+    n = src.numel() * src.element_size()
+    base, c0, c1, o0, o1, gran = mod.ld_alloc2(n)
+    if (o0, o1) != (0, 1):
+        raise RuntimeError(f"Die-local head shard: LD ordinals {o0}/{o1}")
+    dst = mod.from_ptr(base, n).view(src.dtype).view(s, h)
+    dst.copy_(src)
+    torch.cuda.synchronize()
+    split = (c0 // (h * src.element_size())) // 256 * 256
+    _keep.append((base, dst))
+    _shards[(weight.data_ptr(), me, world)] = (dst, split)
+    K.streams()
+    logger.info("Die-local head shard: rank %d/%d rows [%d, %d) copied, split %d / %d on the LD green streams (%.2f GiB)",
+                me, world, me * s, (me + 1) * s, split, s - split, n / 2**30)
+    return True
+
+
+def shard_matmul(x: torch.Tensor, weight: torch.Tensor, me: int, world: int) -> Optional[torch.Tensor]:
+    """x @ weight[me*S:(me+1)*S].T from the die-split copy, or None (not placed)."""
+    hit = _shards.get((weight.data_ptr(), me, world))
+    if hit is None or x.dim() != 2 or x.shape[0] == 0:
+        return None
+    dst, split = hit
+    from sglang.srt.layers.moe.moe_runner import k39_die_local as K
+
+    global _shard_logged
+    if not _shard_logged:
+        _shard_logged = True
+        logger.info("HEAD_SHARD_DIE_LOCAL engaged: rows=%d slice=%d split=%d", x.shape[0], dst.shape[0], split)
+    m = x.shape[0]
+    out = torch.empty(m, dst.shape[0], dtype=dst.dtype, device=dst.device)
+    s0, s1 = K.streams()
+    cur = torch.cuda.current_stream()
+    s0.wait_stream(cur)
+    s1.wait_stream(cur)
+    with torch.cuda.stream(s0):
+        torch.mm(x, dst[:split].T, out=out[:, :split])
+    with torch.cuda.stream(s1):
+        torch.mm(x, dst[split:].T, out=out[:, split:])
+    cur.wait_stream(s0)
+    cur.wait_stream(s1)
+    return out

@@ -779,6 +779,13 @@ class ModelRunner:
                 q38_lmhead_wsk.place_model(self.model)
             elif q38_lmhead_die_local.ENABLED:
                 q38_lmhead_die_local.place_model(self.model)
+            if q38_lmhead_die_local.SHARD_ENABLED:
+                from sglang.srt.runtime_context import get_parallel
+
+                group = get_parallel().tp_group
+                q38_lmhead_die_local.place_shard(
+                    getattr(getattr(self.model, "lm_head", None), "weight", None), group.rank_in_group, group.world_size
+                )
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,
