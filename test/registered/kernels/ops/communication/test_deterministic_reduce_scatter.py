@@ -17,6 +17,7 @@ from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
 register_cuda_ci(est_time=45, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=45, stage="base-c", runner_config="4-gpu-gb300")
 
 
 @pytest.fixture(scope="module")

@@ -71,9 +71,11 @@ The following table shows feature compatibility for deterministic inference on t
 
 ### Tensor parallelism
 
-At TP=2 the tensor-parallel all-reduce is a single pairwise sum, so the reduction order does not change the result and no extra setting is needed. At TP>2 the all-reduce runs over NCCL tree channels, and with more than one channel a token's addition order follows the message size and the row's offset in the buffer, so two batches that place the same token at different positions can return different bits.
+On CUDA, deterministic inference uses NCCL's tree algorithm for tensor-parallel all-reduce. At TP=2, each sum has only two operands, so SGLang keeps eight channels by default. With multiple channels at TP>2, changing the batch size or a token's row offset can route the token through a different reduction tree on some GPU topologies. This can change the order of additions and the result, so SGLang defaults to one channel at TP>2.
 
-Deterministic inference pins the channel count to one when TP>2 and keeps the multi-channel default at TP=2. One channel costs all-reduce throughput; set `SGLANG_DETERMINISTIC_NCCL_NCHANNELS` to override the pinned count. A value above 1 restores throughput, but results are then reproducible for a fixed batch shape only, not batch-invariant.
+In a [TP=4 all-reduce test](https://github.com/sgl-project/sglang/pull/59282#issuecomment-7843337991), eight channels produced different results across batches on GB200 NVL4, while one channel did not. The same test on four H100 GPUs showed no differences with either setting.
+
+A single channel can reduce all-reduce throughput. You can override the default with `SGLANG_DETERMINISTIC_NCCL_NCHANNELS`. If you use multiple channels at TP>2, verify batch invariance on your GPU topology.
 
 ## Usage
 

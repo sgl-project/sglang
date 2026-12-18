@@ -6844,10 +6844,7 @@ class TestPagedExpertsNumResident(unittest.TestCase):
 
 
 class TestDeterministicNcclChannels(CustomTestCase):
-    """Batch-invariant TP all-reduce needs a single NCCL tree channel above two
-    ranks: with more than one channel the tree a row travels through follows the
-    message size and the row's offset, so a token's bits depend on which requests
-    share its batch. Two ranks are order-insensitive and keep the fast default."""
+    """Check the deterministic NCCL channel policy and override warning."""
 
     _NCCL_KEYS = ("NCCL_ALGO", "NCCL_MIN_NCHANNELS", "NCCL_MAX_NCHANNELS")
     _CHANNELS_ENV = "SGLANG_DETERMINISTIC_NCCL_NCHANNELS"
@@ -6894,7 +6891,19 @@ class TestDeterministicNcclChannels(CustomTestCase):
             "sglang.srt.arg_groups.attention_hook", level="WARNING"
         ) as logs:
             self.assertEqual(self._apply(tp_size=4), ("8", "8"))
-        self.assertTrue(any("not batch-invariant" in line for line in logs.output))
+        warning = "\n".join(logs.output)
+        self.assertIn("may break batch invariance on some GPU topologies", warning)
+        self.assertIn(f"{self._CHANNELS_ENV}=1", warning)
+
+    def test_no_batch_invariance_warning_for_two_ranks_or_one_channel(self):
+        for tp_size, channels in ((2, "8"), (4, "1")):
+            with self.subTest(tp_size=tp_size, channels=channels):
+                os.environ[self._CHANNELS_ENV] = channels
+                with self.assertLogs(
+                    "sglang.srt.arg_groups.attention_hook", level="WARNING"
+                ) as logs:
+                    self.assertEqual(self._apply(tp_size), (channels, channels))
+                self.assertNotIn(self._CHANNELS_ENV, "\n".join(logs.output))
 
 
 if __name__ == "__main__":
