@@ -231,6 +231,172 @@ def _gdp_step_torch(
     return S, out
 
 
+def _get_gdp_decode_triton_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _gdp_decode_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        A_ptr,
+        B_ptr,
+        A_log_ptr,
+        dt_bias_ptr,
+        S_ptr,
+        idx_ptr,
+        Out_ptr,
+        stride_qb,
+        stride_qh,
+        stride_kb,
+        stride_kn,
+        stride_kh,
+        stride_vb,
+        stride_vn,
+        stride_vh,
+        stride_ab,
+        stride_ah,
+        stride_bb,
+        stride_bn,
+        stride_bh,
+        stride_ss,
+        stride_sh,
+        stride_sv,
+        stride_ob,
+        stride_oh,
+        N_HH: tl.constexpr,
+        HK: tl.constexpr,
+        HV: tl.constexpr,
+        Q_SCALE: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        offs_v = tl.arange(0, HV)
+        offs_k = tl.arange(0, HK)
+        out_ptrs = Out_ptr + pid_b * stride_ob + pid_h * stride_oh + offs_v
+
+        slot = tl.load(idx_ptr + pid_b).to(tl.int64)
+        if slot < 0:
+            tl.store(
+                out_ptrs, tl.zeros((HV,), dtype=tl.float32).to(Out_ptr.dtype.element_ty)
+            )
+            return
+
+        a_val = tl.load(A_ptr + pid_b * stride_ab + pid_h * stride_ah).to(tl.float32)
+        a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
+        dt_b = tl.load(dt_bias_ptr + pid_h).to(tl.float32)
+        x_sp = a_val + dt_b
+        sp = tl.where(x_sp > 20.0, x_sp, tl.log(1.0 + tl.exp(x_sp)))
+        alpha = tl.exp(-tl.exp(a_log) * sp)
+
+        s_ptrs = (
+            S_ptr
+            + slot * stride_ss
+            + pid_h * stride_sh
+            + offs_v[:, None] * stride_sv
+            + offs_k[None, :]
+        )
+        S = tl.load(s_ptrs).to(tl.float32) * alpha
+
+        for j in tl.static_range(N_HH):
+            kj = tl.load(
+                K_ptr + pid_b * stride_kb + j * stride_kn + pid_h * stride_kh + offs_k
+            ).to(tl.float32)
+            k_norm = tl.maximum(tl.sqrt(tl.sum(kj * kj, axis=0)), 1e-12)
+            kj = kj / k_norm
+            vj = tl.load(
+                V_ptr + pid_b * stride_vb + j * stride_vn + pid_h * stride_vh + offs_v
+            ).to(tl.float32)
+            bj_raw = tl.load(
+                B_ptr + pid_b * stride_bb + j * stride_bn + pid_h * stride_bh
+            ).to(tl.float32)
+            bj = tl.sigmoid(bj_raw)
+            kv_mem = tl.sum(S * kj[None, :], axis=1)
+            delta = (vj - kv_mem) * bj
+            S = S + delta[:, None] * kj[None, :]
+
+        q = tl.load(Q_ptr + pid_b * stride_qb + pid_h * stride_qh + offs_k).to(
+            tl.float32
+        )
+        q_norm = tl.maximum(tl.sqrt(tl.sum(q * q, axis=0)), 1e-12)
+        q = (q / q_norm) * Q_SCALE
+        out = tl.sum(S * q[None, :], axis=1)
+
+        tl.store(s_ptrs, S.to(S_ptr.dtype.element_ty))
+        tl.store(out_ptrs, out.to(Out_ptr.dtype.element_ty))
+
+    return _gdp_decode_kernel
+
+
+_GDP_DECODE_TRITON_KERNEL = None
+
+
+def gdp_decode_triton(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """CUDA-graph-safe fused Triton kernel for GDP decode (no host syncs)."""
+    global _GDP_DECODE_TRITON_KERNEL
+    if _GDP_DECODE_TRITON_KERNEL is None:
+        _GDP_DECODE_TRITON_KERNEL = _get_gdp_decode_triton_kernel()
+
+    bsz, n_hh, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    q = query.contiguous()
+    k = key.contiguous()
+    v = value.contiguous()
+    a_c = a.view(bsz, num_heads).contiguous()
+    b_c = b.view(bsz, n_hh, num_heads).contiguous()
+    out = torch.empty(
+        (bsz, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    _GDP_DECODE_TRITON_KERNEL[(bsz, num_heads)](
+        q,
+        k,
+        v,
+        a_c,
+        b_c,
+        layer.A_log,
+        layer.dt_bias,
+        ssm_states,
+        cache_indices,
+        out,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        a_c.stride(0),
+        a_c.stride(1),
+        b_c.stride(0),
+        b_c.stride(1),
+        b_c.stride(2),
+        ssm_states.stride(0),
+        ssm_states.stride(1),
+        ssm_states.stride(2),
+        out.stride(0),
+        out.stride(1),
+        N_HH=n_hh,
+        HK=head_k_dim,
+        HV=head_v_dim,
+        Q_SCALE=float(head_k_dim**-0.5),
+        num_warps=4,
+    )
+    return out
+
+
 def gdp_decode_torch(
     *,
     layer: RadixLinearAttention,
@@ -503,7 +669,12 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
         if self.prefill_backend == "torch":
-            out = gdp_decode_torch(
+            _use_triton = (
+                query.is_cuda
+                and (query.shape[-1] & (query.shape[-1] - 1) == 0)
+                and (value.shape[-1] & (value.shape[-1] - 1) == 0)
+            )
+            out = (gdp_decode_triton if _use_triton else gdp_decode_torch)(
                 layer=layer,
                 query=query,
                 key=key,

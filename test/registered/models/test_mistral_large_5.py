@@ -1,3 +1,4 @@
+
 # Copyright 2026 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 """Unit tests for Mistral Large 5 / NemoChonk support on Nemotron Shortcut."""
@@ -5,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import types
 import unittest
 
 import torch
@@ -366,6 +368,153 @@ class TestMistralLarge5(unittest.TestCase):
             (out_prefill.float() - out_decode.float()).abs().max().item(), 1e-4
         )
         self.assertLess((state_prefill - state_decode).abs().max().item(), 1e-4)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_gdp_decode_triton_matches_torch_and_cuda_graph(self):
+        from sglang.srt.layers.attention.linear.gdp_backend import (
+            gdp_decode_torch,
+            gdp_decode_triton,
+        )
+
+        torch.manual_seed(0)
+        device = "cuda:0"
+        n_heads, n_hh, hk, hv = 8, 4, 64, 64
+        layer = types.SimpleNamespace(
+            A_log=torch.randn(n_heads, device=device, dtype=torch.float32) * 0.2,
+            dt_bias=torch.randn(n_heads, device=device, dtype=torch.float32) * 0.1,
+        )
+        q = torch.randn(2, n_heads, hk, device=device, dtype=torch.bfloat16) * 0.3
+        k = torch.randn(2, n_hh, n_heads, hk, device=device, dtype=torch.bfloat16) * 0.3
+        v = torch.randn(2, n_hh, n_heads, hv, device=device, dtype=torch.bfloat16) * 0.3
+        a = torch.randn(2, n_heads, device=device, dtype=torch.bfloat16) * 0.3
+        b = torch.randn(2, n_hh * n_heads, device=device, dtype=torch.bfloat16) * 0.3
+        cache_idx = torch.tensor([1, 3], device=device, dtype=torch.int32)
+
+        state_ref = (
+            torch.randn(4, n_heads, hv, hk, device=device, dtype=torch.float32) * 0.2
+        )
+        state_tri = state_ref.clone()
+        out_ref = gdp_decode_torch(
+            layer=layer,
+            query=q,
+            key=k,
+            value=v,
+            a=a,
+            b=b,
+            ssm_states=state_ref,
+            cache_indices=cache_idx,
+        )
+        out_tri = gdp_decode_triton(
+            layer=layer,
+            query=q,
+            key=k,
+            value=v,
+            a=a,
+            b=b,
+            ssm_states=state_tri,
+            cache_indices=cache_idx,
+        )
+        self.assertLess((out_tri.float() - out_ref.float()).abs().max().item(), 1e-2)
+        self.assertLess((state_tri - state_ref).abs().max().item(), 1e-4)
+
+        # Verify CUDA graph capture/replay succeeds without host syncs.
+        state_g = state_ref.clone()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out_g = gdp_decode_triton(
+                layer=layer,
+                query=q,
+                key=k,
+                value=v,
+                a=a,
+                b=b,
+                ssm_states=state_g,
+                cache_indices=cache_idx,
+            )
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out_g.shape, out_ref.shape)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_mxfp4_non_gated_triton_matches_dequant_and_mask(self):
+        from sglang.srt.layers.quantization.modelopt_quant import Mxfp4NonGatedMoEMethod
+
+        torch.manual_seed(7)
+        device = "cuda:0"
+        E, H, N, top_k = 8, 128, 64, 4
+        w1_q = torch.randint(0, 256, (E, N, H // 2), dtype=torch.uint8, device=device)
+        w1_s = torch.randint(
+            120, 124, (E, N, H // 32), dtype=torch.uint8, device=device
+        )
+        w2_q = torch.randint(0, 256, (E, H, N // 2), dtype=torch.uint8, device=device)
+        w2_s = torch.randint(
+            120, 124, (E, H, N // 32), dtype=torch.uint8, device=device
+        )
+        x = torch.randn(2, H, dtype=torch.bfloat16, device=device) * 0.2
+        topk_ids = torch.tensor(
+            [[0, -1, 3, 5], [2, -1, -1, -1]], dtype=torch.int32, device=device
+        )
+        topk_weights = torch.softmax(
+            torch.randn(2, top_k, device=device), dim=-1
+        ).float()
+
+        method = Mxfp4NonGatedMoEMethod.__new__(Mxfp4NonGatedMoEMethod)
+        method._lut_cache = {}
+        layer = types.SimpleNamespace(
+            w13_weight=w1_q,
+            w13_weight_scale_inv=w1_s,
+            w2_weight=w2_q,
+            w2_weight_scale_inv=w2_s,
+            gemm1_clamp_limit=16.0,
+            should_fuse_routed_scaling_factor_in_topk=False,
+            moe_runner_config=types.SimpleNamespace(
+                activation="relu2",
+                gemm1_clamp_limit=16.0,
+                routed_scaling_factor=3.16,
+            ),
+        )
+        # Reference via exact _dequant_mxfp4 + soft-clamp + squared ReLU
+        ref = torch.zeros(2, H, dtype=torch.float32, device=device)
+        for m in range(2):
+            for k_i in range(top_k):
+                eid = int(topk_ids[m, k_i])
+                if eid < 0:
+                    continue
+                ew1 = method._dequant_mxfp4(w1_q[eid], w1_s[eid], torch.float32)
+                ew2 = method._dequant_mxfp4(w2_q[eid], w2_s[eid], torch.float32)
+                h = torch.matmul(x[m : m + 1].float(), ew1.t())
+                h = (
+                    (torch.relu(16.0 * torch.tanh(h / 16.0)) ** 2)
+                    .to(torch.bfloat16)
+                    .float()
+                )
+                y = torch.matmul(h, ew2.t())
+                ref[m] += y.squeeze(0) * float(topk_weights[m, k_i]) * 3.16
+
+        dispatch = types.SimpleNamespace(
+            hidden_states=x,
+            topk_output=types.SimpleNamespace(
+                topk_ids=topk_ids, topk_weights=topk_weights
+            ),
+        )
+        out = method.apply(layer, dispatch).hidden_states
+        self.assertLess(
+            (out.float() - ref.to(torch.bfloat16).float()).abs().max().item(), 5e-2
+        )
+
+        # All-masked (-1) row must return exact zero.
+        neg_ids = torch.full((2, top_k), -1, dtype=torch.int32, device=device)
+        out_zero = method.apply(
+            layer,
+            types.SimpleNamespace(
+                hidden_states=x,
+                topk_output=types.SimpleNamespace(
+                    topk_ids=neg_ids, topk_weights=topk_weights
+                ),
+            ),
+        ).hidden_states
+        self.assertEqual(out_zero.abs().max().item(), 0.0)
 
 
 if __name__ == "__main__":

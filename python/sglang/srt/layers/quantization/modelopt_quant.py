@@ -856,6 +856,172 @@ class ModelOptNvFp4EmbeddingMethod(QuantizeMethodBase):
 _BLOCK_FP8_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
 
 
+def _get_mxfp4_nongated_triton_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _fp4_e2m1_dequant(nib):
+        sign = tl.where((nib & 8) != 0, -1.0, 1.0)
+        mag = nib & 7
+        exp = mag >> 1
+        mant = (mag & 1).to(tl.float32)
+        base = tl.where(exp == 1, 1.0, tl.where(exp == 2, 2.0, 4.0))
+        val = tl.where(exp == 0, mant * 0.5, (1.0 + mant * 0.5) * base)
+        return val * sign
+
+    @triton.jit
+    def _mxfp4_w1_act_kernel(
+        X_ptr,
+        W1_ptr,
+        S1_ptr,
+        Ids_ptr,
+        Inter_ptr,
+        stride_xm,
+        stride_w1e,
+        stride_w1n,
+        stride_s1e,
+        stride_s1n,
+        stride_im,
+        stride_ik,
+        E,
+        N,
+        H: tl.constexpr,
+        TOP_K: tl.constexpr,
+        CLAMP: tl.constexpr,
+        BN: tl.constexpr,
+    ):
+        pid_mk = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        tok = pid_mk // TOP_K
+        k = pid_mk % TOP_K
+
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        mask_n = offs_n < N
+        inter_ptrs = Inter_ptr + tok * stride_im + k * stride_ik + offs_n
+
+        eid = tl.load(Ids_ptr + tok * TOP_K + k).to(tl.int64)
+        if eid < 0 or eid >= E:
+            tl.store(
+                inter_ptrs,
+                tl.zeros((BN,), dtype=tl.float32).to(Inter_ptr.dtype.element_ty),
+                mask=mask_n,
+            )
+            return
+
+        acc = tl.zeros((BN,), dtype=tl.float32)
+        offs_b = tl.arange(0, 16)
+        n_groups: tl.constexpr = H // 32
+        for g in tl.static_range(n_groups):
+            x_base = X_ptr + tok * stride_xm + g * 32
+            x_even = tl.load(x_base + offs_b * 2).to(tl.float32)
+            x_odd = tl.load(x_base + offs_b * 2 + 1).to(tl.float32)
+
+            w_ptrs = (
+                W1_ptr
+                + eid * stride_w1e
+                + offs_n[:, None] * stride_w1n
+                + g * 16
+                + offs_b[None, :]
+            )
+            wb = tl.load(w_ptrs, mask=mask_n[:, None], other=0)
+            w_lo = _fp4_e2m1_dequant(wb & 0x0F)
+            w_hi = _fp4_e2m1_dequant((wb >> 4) & 0x0F)
+
+            s_u8 = tl.load(
+                S1_ptr + eid * stride_s1e + offs_n * stride_s1n + g,
+                mask=mask_n,
+                other=0,
+            ).to(tl.int32)
+            sc = (s_u8 << 23).to(tl.float32, bitcast=True)
+
+            dot = tl.sum(w_lo * x_even[None, :] + w_hi * x_odd[None, :], axis=1)
+            acc += dot * sc
+
+        if CLAMP > 0.0:
+            t = acc / CLAMP
+            e2t = tl.exp(2.0 * tl.minimum(tl.maximum(t, -20.0), 20.0))
+            tanh_t = (e2t - 1.0) / (e2t + 1.0)
+            acc = CLAMP * tanh_t
+            acc = acc.to(Inter_ptr.dtype.element_ty).to(tl.float32)
+        y = tl.maximum(acc, 0.0)
+        y = y * y
+        tl.store(inter_ptrs, y.to(Inter_ptr.dtype.element_ty), mask=mask_n)
+
+    @triton.jit
+    def _mxfp4_w2_reduce_kernel(
+        Inter_ptr,
+        W2_ptr,
+        S2_ptr,
+        Ids_ptr,
+        Wts_ptr,
+        Part_ptr,
+        stride_im,
+        stride_ik,
+        stride_w2e,
+        stride_w2h,
+        stride_s2e,
+        stride_s2h,
+        stride_pm,
+        stride_pk,
+        E,
+        H,
+        N: tl.constexpr,
+        TOP_K: tl.constexpr,
+        SCALE_MUL: tl.constexpr,
+        BH: tl.constexpr,
+    ):
+        pid_mk = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        tok = pid_mk // TOP_K
+        k = pid_mk % TOP_K
+        offs_h = pid_h * BH + tl.arange(0, BH)
+        mask_h = offs_h < H
+        part_ptrs = Part_ptr + tok * stride_pm + k * stride_pk + offs_h
+
+        eid = tl.load(Ids_ptr + tok * TOP_K + k).to(tl.int64)
+        if eid < 0 or eid >= E:
+            tl.store(part_ptrs, tl.zeros((BH,), dtype=tl.float32), mask=mask_h)
+            return
+
+        rw = tl.load(Wts_ptr + tok * TOP_K + k).to(tl.float32) * SCALE_MUL
+        acc = tl.zeros((BH,), dtype=tl.float32)
+        offs_b = tl.arange(0, 16)
+        n_groups: tl.constexpr = N // 32
+        for g in range(n_groups):
+            i_base = Inter_ptr + tok * stride_im + k * stride_ik + g * 32
+            i_even = tl.load(i_base + offs_b * 2).to(tl.float32)
+            i_odd = tl.load(i_base + offs_b * 2 + 1).to(tl.float32)
+
+            w_ptrs = (
+                W2_ptr
+                + eid * stride_w2e
+                + offs_h[:, None] * stride_w2h
+                + g * 16
+                + offs_b[None, :]
+            )
+            wb = tl.load(w_ptrs, mask=mask_h[:, None], other=0)
+            w_lo = _fp4_e2m1_dequant(wb & 0x0F)
+            w_hi = _fp4_e2m1_dequant((wb >> 4) & 0x0F)
+
+            s_u8 = tl.load(
+                S2_ptr + eid * stride_s2e + offs_h * stride_s2h + g,
+                mask=mask_h,
+                other=0,
+            ).to(tl.int32)
+            sc = (s_u8 << 23).to(tl.float32, bitcast=True)
+
+            dot = tl.sum(w_lo * i_even[None, :] + w_hi * i_odd[None, :], axis=1)
+            acc += dot * sc
+
+        tl.store(part_ptrs, acc * rw, mask=mask_h)
+
+    return _mxfp4_w1_act_kernel, _mxfp4_w2_reduce_kernel
+
+
+_MXFP4_NONGATED_TRITON_KERNELS = None
+
+
 class Mxfp4NonGatedMoEMethod(FusedMoEMethodBase):
     """Exact non-gated MXFP4 MoE method (e.g. Mistral Large 5 / NemoChonk
     clamped squared-ReLU experts) that keeps packed FP4 + UE8M0 weights in
@@ -997,6 +1163,67 @@ class Mxfp4NonGatedMoEMethod(FusedMoEMethodBase):
         scale_mul = (
             float(routed_scale) if (apply_scale and routed_scale is not None) else 1.0
         )
+
+        if x.is_cuda and x.shape[0] <= 8 and layer.w13_weight.shape[0] > 0:
+            global _MXFP4_NONGATED_TRITON_KERNELS
+            if _MXFP4_NONGATED_TRITON_KERNELS is None:
+                _MXFP4_NONGATED_TRITON_KERNELS = _get_mxfp4_nongated_triton_kernels()
+            k_w1, k_w2 = _MXFP4_NONGATED_TRITON_KERNELS
+            M, H = x.shape
+            top_k = topk_ids.shape[1]
+            E, N = layer.w13_weight.shape[0], layer.w13_weight.shape[1]
+            x_c = x.contiguous()
+            ids_c = topk_ids.contiguous()
+            wts_c = topk_weights.contiguous()
+            inter = torch.empty((M, top_k, N), dtype=x.dtype, device=x.device)
+            part_buf = torch.empty((M, top_k, H), dtype=torch.float32, device=x.device)
+            BN = 32
+            BH = 16
+            k_w1[(M * top_k, (N + BN - 1) // BN)](
+                x_c,
+                layer.w13_weight,
+                layer.w13_weight_scale_inv,
+                ids_c,
+                inter,
+                x_c.stride(0),
+                layer.w13_weight.stride(0),
+                layer.w13_weight.stride(1),
+                layer.w13_weight_scale_inv.stride(0),
+                layer.w13_weight_scale_inv.stride(1),
+                inter.stride(0),
+                inter.stride(1),
+                E,
+                N,
+                H=H,
+                TOP_K=top_k,
+                CLAMP=float(clamp_val) if clamp_val is not None else 0.0,
+                BN=BN,
+                num_warps=4,
+            )
+            k_w2[(M * top_k, (H + BH - 1) // BH)](
+                inter,
+                layer.w2_weight,
+                layer.w2_weight_scale_inv,
+                ids_c,
+                wts_c,
+                part_buf,
+                inter.stride(0),
+                inter.stride(1),
+                layer.w2_weight.stride(0),
+                layer.w2_weight.stride(1),
+                layer.w2_weight_scale_inv.stride(0),
+                layer.w2_weight_scale_inv.stride(1),
+                part_buf.stride(0),
+                part_buf.stride(1),
+                E,
+                H,
+                N=N,
+                TOP_K=top_k,
+                SCALE_MUL=float(scale_mul),
+                BH=BH,
+                num_warps=4,
+            )
+            return StandardCombineInput(hidden_states=part_buf.sum(dim=1).to(x.dtype))
 
         uniq = topk_ids.unique()
         for eid_t in uniq:
