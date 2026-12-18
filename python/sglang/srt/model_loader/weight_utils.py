@@ -1936,6 +1936,7 @@ def sharded_weight_loader(
         from sglang.srt.layers.linear import resolve_linear_parallel_group
 
         tp_rank, tp_size = resolve_linear_parallel_group(parallel_group)
+        num_shards = tp_size
     else:
         tp_rank = (
             tp_rank_getter()
@@ -1943,10 +1944,24 @@ def sharded_weight_loader(
             else get_parallel().attn_tp_rank
         )
         tp_size = get_parallel().tp_size
+        # Callers on this path size their shards by different groups, so the
+        # total width is not known here.
+        num_shards = None
 
     def loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
         shard_size = param.data.shape[shard_axis]
         start_idx = tp_rank * shard_size
+        # A wider checkpoint would load without error, each rank dropping the
+        # entries past its own window.
+        if (
+            num_shards is not None
+            and loaded_weight.size(shard_axis) > num_shards * shard_size
+        ):
+            raise ValueError(
+                f"Checkpoint tensor has {loaded_weight.size(shard_axis)} entries "
+                f"along dim {shard_axis}, more than the {num_shards} x "
+                f"{shard_size} the parameter shards hold."
+            )
 
         if (
             is_cpu()
