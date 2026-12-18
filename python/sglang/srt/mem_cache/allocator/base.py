@@ -213,30 +213,6 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
             if name in budgets
         )
 
-    def admit_preallocation(
-        self,
-        tree_cache,
-        admission: KVDemand,
-        take: KVDemand,
-        *,
-        evictable: Mapping[str, int],
-        full_budget_tokens: int,
-        window_budget_tokens: Optional[Mapping[str, int]] = None,
-    ) -> bool:
-        """Whether a decode-node preallocation is admitted (``admission``,
-        with its decode reservation) and its rows (``take``) can be taken
-        now. The budgets credit what ``evictable`` could free, so the take is
-        reclaimed before admitting; on a shortfall the request takes nothing,
-        though the reclaim may already have evicted some cache."""
-        if not self.prealloc_fits(
-            admission,
-            evictable=evictable,
-            full_budget_tokens=full_budget_tokens,
-            window_budget_tokens=window_budget_tokens,
-        ):
-            return False
-        return self.reclaim_for_prealloc(tree_cache, take) is None
-
     def get_extend_allocation_demand(
         self,
         prefix_lens_cpu: torch.Tensor,

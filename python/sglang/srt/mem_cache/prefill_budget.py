@@ -1403,11 +1403,12 @@ class ChainPrefillBudget(PrefillBudget):
             self.window_current_offsets[name] += now.window_tokens[name]
 
     def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
+        for name in window_tokens:
+            if name not in self.window_offsets:
+                raise KeyError(name)
         self.total_offset = max(self.total_offset, full_tokens)
-        for name, _ in self.windows:
-            self.window_offsets[name] = max(
-                self.window_offsets[name], window_tokens.get(name, 0)
-            )
+        for name, tokens in window_tokens.items():
+            self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit to each window what the running requests ``reqs`` may still

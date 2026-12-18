@@ -885,6 +885,48 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             {name: tokens + window_reserved for name, tokens in windows.items()},
         )
 
+    def _pending_reservations(
+        self,
+        used_windows: Dict[str, int],
+        *,
+        count_retracted: bool,
+        retractable_tokens: Optional[int],
+        retractable_window_tokens: Optional[Dict[str, int]],
+        extra_reserved_reqs: int,
+        restore_tokens: int,
+    ) -> Tuple[int, Dict[str, int]]:
+        """Signed FULL and window reservations before applying pool limits."""
+        n_active = self._active_req_count(extra_reserved_reqs)
+        active = self.num_reserved_decode_tokens * n_active
+        single = self._need_space_for_single_req(retractable_tokens)
+        prebuilt_n = self._prebuilt_req_count()
+        retracted, retracted_windows = (
+            self._retracted_token_counts() if count_retracted else (0, {})
+        )
+        # Transfers cannot retract. Leave room for one running request to finish.
+        pending = (
+            max(active, single)
+            + self.num_reserved_decode_tokens * prebuilt_n
+            + retracted
+            + restore_tokens
+        )
+        pending_windows = {}
+        if used_windows:
+            single_windows = self._window_space_for_single_req(
+                single, retractable_window_tokens
+            )
+            retained = self._storage().retained_window_lengths()
+            for name, used in used_windows.items():
+                reserved, prebuilt = self._window_decode_reservations(
+                    retained.get(name) or 0, used, n_active, active, prebuilt_n
+                )
+                pending_windows[name] = (
+                    max(reserved, single_windows[name])
+                    + prebuilt
+                    + retracted_windows.get(name, 0)
+                )
+        return pending, pending_windows
+
     @capacity_decision
     def _admission_budget(
         self,
@@ -897,28 +939,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> _PreallocBudget:
         allocator = self.token_to_kv_pool_allocator
         shared = self._admits_on_prefill_budget()
-        n_active = self._active_req_count(extra_reserved_reqs)
-        active = self.num_reserved_decode_tokens * n_active
-        single = self._need_space_for_single_req(retractable_tokens)
-        prebuilt_n = self._prebuilt_req_count()
-        retracted, retracted_windows = (
-            self._retracted_token_counts() if count_retracted else (0, {})
-        )
-        # Leave room for one running request to finish when requests in
-        # transfer cannot retract. Restore rows are charged only to FULL.
-        pending = (
-            max(active, single)
-            + self.num_reserved_decode_tokens * prebuilt_n
-            + retracted
-            + restore_tokens
-        )
-        pending_windows = {}
+        used_windows = {}
         available_windows = {}
         if self._uses_swa_reservation():
-            single_windows = self._window_space_for_single_req(
-                single, retractable_window_tokens
-            )
-            retained = self._storage().retained_window_lengths()
             for name in allocator.window_pool_names():
                 evictable = self._window_evictable_size(name)
                 if shared:
@@ -927,19 +950,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total, available = allocator.window_capacity_and_available(name)
                     held = total - available
                     available_windows[name] = available + evictable
-                reserved, prebuilt = self._window_decode_reservations(
-                    retained.get(name) or 0,
-                    held - evictable,
-                    n_active,
-                    active,
-                    prebuilt_n,
-                )
-                pending_windows[name] = (
-                    max(reserved, single_windows[name])
-                    + prebuilt
-                    + retracted_windows.get(name, 0)
-                )
+                used_windows[name] = held - evictable
 
+        pending, pending_windows = self._pending_reservations(
+            used_windows,
+            count_retracted=count_retracted,
+            retractable_tokens=retractable_tokens,
+            retractable_window_tokens=retractable_window_tokens,
+            extra_reserved_reqs=extra_reserved_reqs,
+            restore_tokens=restore_tokens,
+        )
         if shared:
             # Floor the sum so a negative hold cannot discount the next request.
             budget = create_prefill_budget(allocator, self.tree_cache)

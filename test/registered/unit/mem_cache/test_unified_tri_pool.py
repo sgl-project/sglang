@@ -30,7 +30,6 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 )
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import (
-    admit_preallocation,
     check_decode_capacity,
     create_prefill_budget,
 )
@@ -1550,17 +1549,20 @@ class TestPreallocIsPricedOnTheSharedGrid(_PoolTestCase):
         )
 
     def test_shared_pool_rejects_scalar_preallocation(self):
-        """A fitting take must not bypass joint admission of a larger reservation."""
         _, allocator, _, _ = self._build()
-        tree = self._empty_tree()
         page = allocator.page_size
-        take = token_demand(allocator, page, page)
-        admission = token_demand(allocator, allocator.size_full + page, page)
-        limits = dict(evictable={}, full_budget_tokens=admission.full_tokens)
+        demand = token_demand(allocator, page, page)
         with self.assertRaises(TypeError):
-            allocator.prealloc_fits(admission, **limits)
-        with self.assertRaises(TypeError):
-            admit_preallocation(tree, allocator, admission, take, **limits)
+            allocator.prealloc_fits(demand, evictable={}, full_budget_tokens=page)
+
+    def test_unknown_window_rejects_the_entire_hold(self):
+        _, allocator, _, _ = self._build()
+        budget = create_prefill_budget(allocator, self._empty_tree())
+        window = allocator.target_window_pool()
+        with self.assertRaises(KeyError):
+            budget.hold_at_least(8, {window: 4, "typo": 4})
+        self.assertEqual(budget.total_offset, 0)
+        self.assertEqual(budget.window_offsets[window], 0)
 
     def test_pending_holds_cannot_mask_invalid_demand(self):
         _, allocator, _, _ = self._build()
