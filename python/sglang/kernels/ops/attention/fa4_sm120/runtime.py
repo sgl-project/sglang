@@ -121,6 +121,16 @@ class _DecodeHardware:
     core_clock_ghz: float
     is_integrated: bool
 
+    @property
+    def has_memory_model(self) -> bool:
+        """Whether the device reports the memory bus the fitted split model needs.
+
+        Some integrated devices (the RTX Spark N1X under WSL, for one) report a
+        zero memory bus width, which would give zero peak bandwidth and a single
+        memory channel.
+        """
+        return self.peak_memory_gbps > 0
+
 
 @lru_cache(maxsize=None)
 def _get_decode_hardware(device: torch.device) -> _DecodeHardware:
@@ -715,7 +725,10 @@ class Sm120ForwardPolicy:
                     hardware=_get_decode_hardware(device),
                 )
             elif is_hd256_paged_decode:
-                if fake_mode:
+                hardware = None if fake_mode else _get_decode_hardware(device)
+                if hardware is None or not hardware.has_memory_model:
+                    # The fitted model needs the memory bus. Without it, use
+                    # the generic heuristic, as in fake mode.
                     max_splits = min(128, 1 << (num_sms.bit_length() - 1))
                     num_splits = generic_heuristic(
                         total_mblocks,
@@ -733,7 +746,7 @@ class Sm120ForwardPolicy:
                         tile_n=tile_n,
                         total_mblocks=total_mblocks,
                         num_n_blocks=num_n_blocks,
-                        hardware=_get_decode_hardware(device),
+                        hardware=hardware,
                     )
             else:
                 num_splits = generic_heuristic(
