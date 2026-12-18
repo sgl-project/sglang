@@ -29,7 +29,7 @@ class TestCliGuideLaunch(CustomTestCase):
     def test_bare_serve_launches_the_cookbook_command(self):
         recipes = interactive.recipes_for_this_machine(MODEL)
         self.assertTrue(recipes, f"No Cookbook command for {MODEL} on this runner.")
-        recipe = interactive._pick_mode(recipes=recipes, interactive=False)
+        recipe = interactive._default_recipe(recipes)
         argv = command_argv(recipe["command"])
         port = argv[argv.index("--port") + 1] if "--port" in argv else "30000"
         with tempfile.TemporaryFile("w+") as stdout:

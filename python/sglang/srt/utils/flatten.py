@@ -138,21 +138,33 @@ class RaggedPairColumns:
     """A per-position ragged val/idx column pair (e.g. top-k / token-ids
     logprobs): per-request position counts + a flat per-position length stream
     in the header, concatenated f32/i32 buffers in the data. A falsy position
-    (``None`` / empty) is a null position: length 0, no elements."""
+    (``None`` / empty) is a null position: length 0, no elements.
 
-    def __init__(self, name, vals, idxs):
+    ``flat`` optionally gives, per request, rows the scheduler already
+    assembled as arrays: ``(vals, idxs, null_prefixes)``, where a request's
+    ``vals[r]`` is a float32 ``[rows, k]`` array (``idxs[r]`` int32) after
+    ``null_prefixes[r]`` null positions, or ``None`` for a request whose rows
+    are nested. Their bytes go out as they are."""
+
+    def __init__(self, name, vals, idxs, flat=None):
         self.name = name
         self.vals = vals
         self.idxs = idxs
+        self.flat = flat
         self.v = array("f")
         self.i = array("i")
         self.pos = []
         self.req = []
+        self.v_chunks = []
+        self.i_chunks = []
 
     def columns(self):
         return ((f"{self.name}_val", self.vals), (f"{self.name}_idx", self.idxs))
 
     def fill(self, batch_size):
+        if self.flat is not None and any(v is not None for v in self.flat[0]):
+            self._fill_with_arrays(batch_size)
+            return
         # Only the rows with data are visited; a family with none stays empty.
         rows = _rows_with_data(self.vals, batch_size)
         if not rows:
@@ -177,11 +189,80 @@ class RaggedPairColumns:
         self.pos = pos
         self.req = _scatter(rows, req, batch_size)
 
+    def _fill_with_arrays(self, batch_size):
+        """``fill`` for a batch where some request's rows are arrays: request
+        by request, in batch order, each array's bytes as one data chunk."""
+        vals_flat, idxs_flat, null_prefixes = self.flat
+        assert len(vals_flat) == len(idxs_flat) == len(null_prefixes) == batch_size
+        self.req = [0] * batch_size
+        for row in range(batch_size):
+            val_arr = vals_flat[row]
+            if val_arr is not None:
+                idx_arr = idxs_flat[row]
+                rows, k = val_arr.shape
+                assert val_arr.dtype.char == "f" and idx_arr.dtype.char == "i", (
+                    f"{self.name}: arrays of {val_arr.dtype} / {idx_arr.dtype}"
+                )
+                assert idx_arr.shape == val_arr.shape, (
+                    f"{self.name}: idx shape {idx_arr.shape} != val shape {val_arr.shape}"
+                )
+                self.pos += [0] * null_prefixes[row]
+                self.pos += [k] * rows
+                self.v_chunks.append(val_arr.tobytes())
+                self.i_chunks.append(idx_arr.tobytes())
+                self.req[row] = null_prefixes[row] + rows
+            elif self.vals and self.vals[row]:
+                pos_v, pos_i = self.vals[row], self.idxs[row]
+                pos = [len(p) if p else 0 for p in pos_v]
+                assert [len(p) if p else 0 for p in pos_i] == pos, (
+                    f"{self.name}: idx lengths differ from val lengths by position"
+                )
+                self.pos += pos
+                self.v_chunks.append(
+                    array("f", chain.from_iterable(filter(None, pos_v))).tobytes()
+                )
+                self.i_chunks.append(
+                    array("i", chain.from_iterable(filter(None, pos_i))).tobytes()
+                )
+                self.req[row] = len(pos_v)
+
     def header_cols(self):
         return [self.req, self.pos]
 
     def data_cols(self):
+        if self.v_chunks:
+            return self.v_chunks + self.i_chunks
         return [self.v.tobytes(), self.i.tobytes()]
+
+
+class OptionalArrayColumn:
+    """One optional float32 array per request (e.g. input candidate weights):
+    each request's element count in the header (``None`` for a request
+    without one), the arrays' bytes in the data. A batch where no request has
+    one leaves both empty."""
+
+    def __init__(self, name, cells):
+        self.name = name
+        self.cells = cells
+        self.lens = []
+        self.chunks = []
+
+    def fill(self, batch_size):
+        if not self.cells or all(cell is None for cell in self.cells):
+            return
+        assert len(self.cells) == batch_size, (
+            f"{self.name}: {len(self.cells)} entries for a batch of {batch_size}"
+        )
+        for cell in self.cells:
+            if cell is None:
+                self.lens.append(None)
+                continue
+            assert cell.dtype.char == "f", f"{self.name}: an array of {cell.dtype}"
+            self.lens.append(cell.size)
+            self.chunks.append(cell.tobytes())
+
+    def data_cols(self):
+        return self.chunks
 
 
 class NestedRowColumns:

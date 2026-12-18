@@ -299,9 +299,9 @@ sglang serve \
   --port 30010
 ```
 
-`--encoder-parallel replicate` is required for cross-node deployments today:
-the `auto` fold decision is not yet node-boundary aware and will try to fold
-the text encoder across nodes, which crashes reference-conditioned encoders.
+`--encoder-parallel replicate` keeps the text encoder replicated on every rank.
+It is optional here: `auto` already stays replicated when the SP group spans
+nodes, and the flag only makes that choice explicit.
 See [Encoder Parallelism](/docs/sglang-diffusion/encoder_parallel).
 
 <Warning>

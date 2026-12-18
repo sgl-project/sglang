@@ -83,7 +83,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --dataset-name {{DATASET}} \\
@@ -118,6 +118,13 @@ sgl-eval run gsm8k \\
 
   playgroundFeatures: {
 
+    parsers: {
+      items: [
+        { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser auto" },
+        { id: "toolCall",  label: "Tool Call Parser", flag: "--tool-call-parser auto" },
+      ],
+    },
+
     // ----- Card 1: "PD Disaggregation" -----
     pdDisagg: {
       // DFly rejects PD disaggregation at startup, so the roles are greyed out
@@ -140,7 +147,7 @@ sgl-eval run gsm8k \\
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       // `auto` is a sentinel (emits no --disaggregation-ib-device flag).
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
@@ -166,7 +173,7 @@ sgl-eval run gsm8k \\
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs",    label: "HF3FS" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
@@ -192,6 +199,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -206,6 +215,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",
@@ -222,6 +233,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -236,6 +249,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",
@@ -256,6 +271,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -270,6 +287,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",
@@ -286,6 +305,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -300,6 +321,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",
@@ -320,6 +343,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -334,6 +359,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 4",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",
@@ -350,6 +377,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -364,6 +393,8 @@ sgl-eval run gsm8k \\
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp 8",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
         "--cuda-graph-backend-prefill disabled",
         "--speculative-algorithm DFLY",
         "--speculative-dfly-block-size 6",

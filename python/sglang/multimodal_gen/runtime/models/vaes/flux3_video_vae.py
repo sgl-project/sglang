@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.models.vaes.flux3_neighborhood_attention impo
     neighborhood_attention,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.numerics_policy import uses_aten_rms_norm
 
 logger = init_logger(__name__)
 
@@ -312,6 +313,7 @@ class Natten3D(nn.Module):
         self.head_dim = dim // num_heads
         self.causal = causal
         self.qk_norm = qk_norm
+        self._fuse_qkv = qk_norm and self.head_dim == 64 and uses_aten_rms_norm()
         self.qkv = nn.Linear(dim, dim * 3)
         self.proj = nn.Linear(dim, dim)
         self.rope = RotaryPositionEmbedding3D(self.head_dim)
@@ -325,8 +327,7 @@ class Natten3D(nn.Module):
         b, t, h, w, _ = x.shape
         qkv = self.qkv(x).reshape(b, t, h, w, 3, self.num_heads, self.head_dim)
         if (
-            self.qk_norm
-            and self.head_dim == 64
+            self._fuse_qkv
             and b == 1
             and self.q_norm.eps == self.k_norm.eps
             and _VIDEO_QKV_GATE.can_attempt_once()

@@ -11,7 +11,7 @@ from sglang.srt.parser.jinja_template_utils import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
 
@@ -153,12 +153,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         }
 
         image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
-
         result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
+            msg_dict, "openai", image_data, [], [], []
         )
 
         # Check that image_data was extracted
@@ -214,12 +210,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         }
 
         image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
-
         result = process_content_for_template_format(
-            msg_dict, "string", image_data, video_data, audio_data, modalities
+            msg_dict, "string", image_data, [], [], []
         )
 
         # For string format, should flatten to text only
@@ -242,13 +234,9 @@ class TestTemplateContentFormatDetection(CustomTestCase):
             ],
         }
 
-        image_data = []
-        video_data = []
         audio_data = []
-        modalities = []
-
         result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
+            msg_dict, "openai", [], [], audio_data, []
         )
 
         # Check that audio_data was extracted
@@ -267,12 +255,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         msg_dict = {"role": "user", "content": "Hello world"}
 
         image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
-
         result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
+            msg_dict, "openai", image_data, [], [], []
         )
 
         # Should pass through unchanged
@@ -293,14 +277,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
             ],
         }
 
-        image_data = []
-        video_data = []
-        audio_data = []
         modalities = []
-
-        result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
-        )
+        process_content_for_template_format(msg_dict, "openai", [], [], [], modalities)
 
         # Check that modalities was extracted
         self.assertEqual(len(modalities), 1)
@@ -315,14 +293,7 @@ class TestTemplateContentFormatDetection(CustomTestCase):
             "tool_call_id": None,
         }
 
-        image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
-
-        result = process_content_for_template_format(
-            msg_dict, "string", image_data, video_data, audio_data, modalities
-        )
+        result = process_content_for_template_format(msg_dict, "string", [], [], [], [])
 
         # None values should be filtered out
         expected_keys = {"role", "content"}
@@ -337,12 +308,9 @@ class TestTemplateContentFormatDetection(CustomTestCase):
                 {"type": "video_url", "video_url": {"url": "http://example.com/v.mp4"}},
             ],
         }
-        image_data = []
         video_data = []
-        audio_data = []
-        modalities = []
         result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
+            msg_dict, "openai", [], video_data, [], []
         )
         self.assertEqual(len(video_data), 1)
         self.assertEqual(video_data[0], "http://example.com/v.mp4")
@@ -395,17 +363,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
             ],
         }
         image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
         result = process_content_for_template_format(
-            msg_dict,
-            "openai",
-            image_data,
-            video_data,
-            audio_data,
-            modalities,
-            use_dpsk_v32_encoding=True,
+            msg_dict, "openai", image_data, [], [], [], use_dpsk_v32_encoding=True
         )
         # v32 encoding: content is joined text, not list
         self.assertEqual(result["content"], "Hello World")
@@ -426,17 +385,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
             ],
         }
         image_data = []
-        video_data = []
-        audio_data = []
-        modalities = []
         result = process_content_for_template_format(
-            msg_dict,
-            "openai",
-            image_data,
-            video_data,
-            audio_data,
-            modalities,
-            use_dpsk_v32_encoding=True,
+            msg_dict, "openai", image_data, [], [], [], use_dpsk_v32_encoding=True
         )
 
         self.assertEqual(result["content"], "Hello World")
@@ -466,13 +416,8 @@ class TestTemplateContentFormatDetection(CustomTestCase):
                 },
             ],
         }
-        image_data = []
-        video_data = []
-        audio_data = []
         modalities = []
-        result = process_content_for_template_format(
-            msg_dict, "openai", image_data, video_data, audio_data, modalities
-        )
+        process_content_for_template_format(msg_dict, "openai", [], [], [], modalities)
         self.assertEqual(len(modalities), 1)
         self.assertEqual(modalities[0], ["video"])
 

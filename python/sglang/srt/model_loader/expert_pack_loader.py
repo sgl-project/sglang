@@ -159,6 +159,11 @@ class ExpertPackModelLoader(BaseModelLoader):
             Path(config["source_path"]).resolve() if config.get("source_path") else None
         )
 
+    def model_quant_config(self, model_config) -> ExpertPackConfig:
+        """An expert pack replaces the checkpoint's quantization for every model
+        it loads; the pack's store attaches when the weights load."""
+        return ExpertPackConfig(store=None)
+
     def download_model(self, model_config) -> None:
         if not Path(model_config.model_path).is_dir():
             raise ValueError(

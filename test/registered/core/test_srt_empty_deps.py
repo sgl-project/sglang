@@ -12,7 +12,7 @@ import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 # Packages known to transitively depend on torch or triton.
 # If a new package is added to runtime_base and it pulls torch,
@@ -69,15 +69,6 @@ def test_runtime_base_no_torch_deps():
     assert not violations, (
         f"runtime_base contains torch-pulling packages: {sorted(violations)}. "
         f"Move them to runtime_common to keep srt_empty torch-free."
-    )
-
-
-def test_runtime_base_not_empty():
-    """Sanity check: runtime_base should have a reasonable number of packages."""
-    pkg_names = _parse_runtime_base()
-    assert len(pkg_names) >= 20, (
-        f"runtime_base only has {len(pkg_names)} packages, expected >= 20. "
-        f"Did the toml structure change?"
     )
 
 

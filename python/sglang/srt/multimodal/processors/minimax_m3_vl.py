@@ -472,13 +472,13 @@ def _media_token_runs(input_ids: List[int], token_id: int) -> List[Tuple[int, in
 
 
 class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
+    pixel_values_in_model_dtype = True
     models = [MiniMaxM3SparseForConditionalGeneration]
 
     gpu_image_decode = False
     # The tokenizer process shares GPU 0 with the scheduler; long videos
     # preprocessed there run it out of memory.
     video_preprocessing_device = "cpu"
-    retry_on_cpu_after_gpu_oom = True
 
     # M3's tokenizer has no pad_token.
     tokenizer_padding = False

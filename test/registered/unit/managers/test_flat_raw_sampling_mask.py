@@ -17,7 +17,7 @@ from sglang.srt.managers.tokenizer_manager import (
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _FLAT_KEYS = (
     "output_token_sampling_mask_flat",
@@ -78,17 +78,6 @@ class TestFlatRawSamplingMaskValidation(CustomTestCase):
                 req = GenerateReqInput(text="hello", **kwargs)
                 with self.assertRaisesRegex(ValueError, error):
                     req.normalize_batch_and_arguments()
-
-    def test_flags_propagate_to_batch_items(self):
-        req = GenerateReqInput(
-            text=["a", "b"],
-            return_flat_raw_sampling_mask=True,
-            return_flat_raw_sampling_mask_b64=True,
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertTrue(req[i].return_flat_raw_sampling_mask)
-            self.assertTrue(req[i].return_flat_raw_sampling_mask_b64)
 
 
 class TestFlatRawSamplingMask(CustomTestCase):

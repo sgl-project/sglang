@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from sglang.test.scripted_runtime.context.radix import get_node_lock_ref
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.test.scripted_runtime.context.api import ScriptedContext
 
 

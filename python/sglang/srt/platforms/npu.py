@@ -79,5 +79,17 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
     def get_default_attention_backend(self) -> str:
         return "ascend"
 
+    def get_dsv4_model_ops(self):
+        from sglang.srt.hardware_backend.npu.dsv4 import model_ops
+
+        return model_ops
+
     def get_dispatch_key_name(self) -> str:
         return "npu"
+
+    def on_destroy_model_parallel(self) -> None:
+        from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+            destroy_mega_moe_buffers,
+        )
+
+        destroy_mega_moe_buffers()

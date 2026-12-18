@@ -128,14 +128,10 @@ fn sample_pool<'w>(
 /// two-worker fleet, so a fixed scan order would pin every fallback
 /// dispatch to the first worker.
 ///
-/// Both tiers scan linearly and never sort. `compare_prefill_engines`
-/// is only a pairwise comparison: two workers that both publish
-/// `estimated_prefill_queue_ms` are ordered on that estimate, and any
-/// other pair on the waiting-token tuple, so it is not a total order
-/// across a mixed set (an idle worker publishes no estimate). Handing it
-/// to `sort_by` makes the standard library panic with "user-provided
-/// comparison function does not correctly implement a total order",
-/// unwinding whichever request task was selecting at the time.
+/// Both tiers scan linearly and never sort. `compare_prefill_engines` is
+/// only a pairwise comparison: two workers with fresh engine load are
+/// ordered on it and any other pair on Router-local load, so it is not a
+/// total order across a partly stale set, and `sort_by` panics on one.
 fn best_two_of_sample(
     pool: &[Arc<Worker>],
     snapshot: Option<&EngineReportedLoadSnapshot>,
@@ -228,12 +224,8 @@ mod tests {
         )
     }
 
-    /// A fleet where only some workers publish `estimated_prefill_queue_ms`.
-    /// An idle worker has no throughput delta to derive one from, so this is
-    /// the steady state, not an edge case - and it makes
-    /// `compare_prefill_engines` intransitive: a slow worker with a shallow
-    /// queue loses to a fast worker with a deep one on the estimate, while
-    /// both are ordered against an estimate-less worker on waiting tokens.
+    /// A fleet where only some workers carry `estimated_prefill_queue_ms`:
+    /// a worker has none until it has shown prefill progress.
     fn mixed_estimate_snapshot(workers: &[Arc<Worker>]) -> EngineReportedLoadSnapshot {
         EngineReportedLoadSnapshot::from_native_cache_workers(
             11,
@@ -253,8 +245,8 @@ mod tests {
                             max_total_num_tokens: 10_000,
                             max_running_requests: 64,
                             prefill_throughput_tokens_per_s: None,
-                            // Every third worker is idle and publishes no
-                            // estimate; the rest rank inversely to `waiting`.
+                            // Every third worker has no estimate; the rest
+                            // rank inversely to `waiting`.
                             estimated_prefill_queue_ms: (index % 3 != 0)
                                 .then(|| (13 - waiting) as f64),
                             captured_at: Instant::now(),
@@ -265,12 +257,9 @@ mod tests {
         )
     }
 
-    /// `compare_prefill_engines` is a pairwise comparison, not a total
-    /// order, so the k-way minimum must be a linear scan. Sorting a sample
-    /// this size panics with "user-provided comparison function does not
-    /// correctly implement a total order" - every request that samples a
-    /// mixed idle-and-busy fleet under a large `--min-load-choices` dies
-    /// with its task.
+    /// The k-way minimum over a sample large enough for `sort_by` to check
+    /// its comparator, on a fleet that mixes workers with and without an
+    /// estimate.
     #[test]
     fn a_large_sample_over_mixed_estimates_never_panics() {
         let model = ModelId("model".into());

@@ -238,8 +238,9 @@ class EagleBinding:
     are sealed at their first read, and ``assert_live`` (after the decode graphs are
     captured) raises once one was reallocated."""
 
-    def __init__(self, *, model: torch.nn.Module):
+    def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self._model = model
+        self.role = role  # "target" or "draft"
         self._pools: dict[str, Any] = {}
         self._sealed: dict[str, tuple] = {}
 

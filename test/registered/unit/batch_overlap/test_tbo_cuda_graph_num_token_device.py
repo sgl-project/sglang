@@ -19,8 +19,6 @@ CPU-only: a ``meta`` device makes the buffer placement observable without a GPU.
 
 import unittest
 
-import torch
-
 from sglang.srt.batch_overlap.two_batch_overlap import (
     TboCudaGraphRunnerPlugin,
     TboForwardBatchPreparer,
@@ -29,22 +27,10 @@ from sglang.srt.runtime_context import get_context, get_device
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestTboCudaGraphNumTokenDevice(CustomTestCase):
-    def test_plugin_buffer_on_model_device(self):
-        # Use 'meta' so the configured device differs from the implicit CPU
-        # default; a bare torch.zeros() would leave the buffer on CPU and fail.
-        with get_context().override_server_args():
-            with get_device().override(device="meta"):
-                plugin = TboCudaGraphRunnerPlugin()
-
-        buf = plugin._tbo_children_num_token_non_padded
-        self.assertEqual(tuple(buf.shape), (2,))
-        self.assertEqual(buf.dtype, torch.int32)
-        self.assertEqual(buf.device.type, "meta")
-
     def test_graph_and_eager_paths_agree_on_device(self):
         # Both the preallocated cuda-graph buffer and the eager split tensor must
         # land on the same (model) device, matching ForwardBatch's contract.

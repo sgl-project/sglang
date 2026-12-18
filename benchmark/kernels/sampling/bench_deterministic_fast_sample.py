@@ -59,7 +59,7 @@ def main():
             def seeded():
                 return fast_sample(
                     probs,
-                    sampling_seed=seeds,
+                    sampling_seeds=seeds,
                     positions=positions,
                     draft_step=1,
                 )

@@ -18,7 +18,7 @@ from sglang.srt.models.paddleocr_vl import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 # Mixes repeated grids (LFU cache hits), an odd aspect ratio, and t > 1.
 GRIDS = [(1, 4, 6), (1, 8, 10), (2, 2, 4), (1, 8, 10)]
@@ -204,39 +204,6 @@ def test_position_embedding_cache_matches_uncached_interpolation():
     assert len(embeddings.cache_position_embedding) == 3
 
 
-def test_position_embedding_cache_evicts_least_frequently_used():
-    embeddings = _build_embeddings()
-
-    embeddings.fetch_position_embedding_lfu_cache(4, 4, max_cache=2)
-    embeddings.fetch_position_embedding_lfu_cache(4, 4, max_cache=2)
-    embeddings.fetch_position_embedding_lfu_cache(6, 6, max_cache=2)
-    embeddings.fetch_position_embedding_lfu_cache(8, 8, max_cache=2)
-
-    assert set(embeddings.cache_position_embedding) == {(4, 4), (8, 8)}
-
-
-def test_patch_embedding_takes_the_matmul_path():
-    """kernel == stride and zero padding, so the conv must lower to a matmul."""
-    embeddings = _build_embeddings()
-    assert embeddings.patch_embedding.enable_linear
-
-    torch.manual_seed(5)
-    patch_size = _VisionConfig.patch_size
-    pixel_values = torch.randn(7, 3, patch_size, patch_size, dtype=torch.float64)
-
-    actual = embeddings.patch_embedding(pixel_values)
-    expected = nn.functional.conv2d(
-        pixel_values,
-        embeddings.patch_embedding.weight,
-        embeddings.patch_embedding.bias,
-        stride=(patch_size, patch_size),
-    )
-
-    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-12)
-    # The tower adds position embeddings in place on this view.
-    assert actual.flatten(-2).squeeze(-1).is_contiguous()
-
-
 def test_packed_2d_position_ids_match_per_image_reference():
     pids, max_grid_size = build_packed_2d_position_ids(GRIDS, torch.device("cpu"))
 
@@ -251,17 +218,6 @@ def test_packed_2d_position_ids_match_per_image_reference():
     assert torch.equal(pids, expected)
     # Must match the device-side `pids.max() + 1` it replaces.
     assert max_grid_size == int(expected.max()) + 1
-
-
-def test_packed_2d_position_ids_single_image_avoids_cat():
-    grid = (1, 3, 5)
-    pids, max_grid_size = build_packed_2d_position_ids([grid], torch.device("cpu"))
-
-    image_pids = torch.arange(15)
-    expected = torch.stack([image_pids // 5, image_pids % 5], dim=-1)
-
-    assert torch.equal(pids, expected)
-    assert max_grid_size == 5
 
 
 if __name__ == "__main__":

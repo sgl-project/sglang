@@ -57,6 +57,6 @@ jobs:
 
           docker build . -f docker/xeon.Dockerfile \
             --build-arg VER_SGLANG=v${version} \
-            -t lmsysorg/sglang:${tag} \
+            -t lmsysorg/sglang-cpu:${tag} \
             --no-cache
-          docker push lmsysorg/sglang:${tag}
+          docker push lmsysorg/sglang-cpu:${tag}

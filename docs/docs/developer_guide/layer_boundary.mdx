@@ -264,7 +264,7 @@ Common errors and their usual cause:
 | `start the layer stack before entering a stage` | The forward path or an MTP head skipped `residual_batch.start()` |
 | `output does not belong to this residual stream; change layer outputs through boundary accessors` | The model replaced a layer's output object (for example rebinding it to a new tensor) or passed another microbatch's output. This check compares object identity, so it does not catch in-place changes; the interface still forbids modifying layer outputs in place |
 | `write the residual update before taking the final output` | `take_output()` ran while a contribution was still pending; fold or norm it first |
-| `no stage boundary path for the active <VARIANT> batch` | The active batch variant (CP, input-scattered, sequence parallel, unpadded) is not supported by this stage; add a server-argument check that rejects the configuration |
+| `no stage boundary path for the active <VARIANT> batch` | The active batch variant (CP, input-scattered, sequence parallel, unpadded) is not supported by this stage; add a server-argument check that rejects the configuration. A stack ending on an always-partial attention has no path for a variant whose residual remains on attention-TP slices instead of the rows required by the final read or pipeline handoff |
 | `append_stages needs an open layer stack` | The layers are built outside `make_layers()`; wrap their construction in `layer_stack()` |
 | `a prepared branch must enter through branch_input, not prepare` | A `prepared_from` stage was entered with `prepare()` |
 | `snapshot requires a plain residual update` | A snapshot was taken on a nonlinear (for example MHC) update |
@@ -295,7 +295,7 @@ Construction and execution have different lifetimes:
 3. **At each forward**, batch facts select an existing path. An exit can make a batch-dependent completion decision, but it does not rebuild the declarations. The decision supplies the matching completion action; the only flag it publishes to compute is `defer_moe_finalize`, for a MoE that may hand off its finalize.
 4. **Across stages**, `ForwardBatch.residual_stream` carries residual state and the producer's actual contribution. Stages do not store forward tensors on their reusable plans.
 
-The resolved `StageContract` is a lower-level type than `StageDeclaration`: one `InputContract` and one `OutputContract` after topology and batch variant have been applied. An `EdgeContract` combines a producer output, consumer requirement, and the residual's source/destination layouts.
+The resolved `StageContract` is a lower-level type than `StageDeclaration`: one `InputContract` and one `OutputContract` after topology and batch variant have been applied. An `EdgeContract` combines a producer output, consumer requirement, and the residual's source/destination layouts. Every context-parallel variant edge also carries the resolved `CpTransportPolicy`; layouts determine whether it needs CP movement. Binding selects the paired gather/return implementations from that policy, while batch metadata still determines whether CP is active.
 
 ### Module map
 

@@ -89,6 +89,13 @@ SGL_DEVICE void st_global_if(int32_t* ptr, int32_t v, bool pred) {
                : "memory");
 }
 
+SGL_DEVICE void ld_global_v4_if(float4& v, const float4* ptr, bool pred) {
+  asm volatile("{\n\t.reg .pred p;\n\tsetp.ne.u32 p, %5, 0;\n\t@p ld.global.v4.f32 {%0, %1, %2, %3}, [%4];\n\t}"
+               : "+f"(v.x), "+f"(v.y), "+f"(v.z), "+f"(v.w)
+               : "l"(ptr), "r"(static_cast<uint32_t>(pred))
+               : "memory");
+}
+
 // mask |= bit when x >= t (false for NaN), as a predicated OR. Every C++ spelling
 // becomes one SEL per key plus an add tree (6 ops per 4 keys instead of 4).
 SGL_DEVICE void or_if_ge(uint32_t& mask, float x, float t, uint32_t bit) {
@@ -623,8 +630,8 @@ SGL_DEVICE void load_batch(const Row& row, float4 (&vec)[kBatchVecs], uint32_t b
 #pragma unroll
   for (uint32_t j = 0; j < kBatchVecs; ++j) {
     const uint32_t u = batch * kBatchVecs * kThreads + tid + j * kThreads;
-    // __ldg: ld.global (a generic LD otherwise)
-    vec[j] = u < row.body_vecs ? __ldg(vecs + u) : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    vec[j] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    ptx::ld_global_v4_if(vec[j], vecs + u, u < row.body_vecs);
   }
 }
 
@@ -659,7 +666,7 @@ SGL_DEVICE bool load_sample(const Row& row, const SampleGeometry& g, uint32_t ti
   const uint32_t piece = (tid >> 1) + load * kSamplePieces;
   const uint32_t i0 = g.first + piece * g.stride + 4 * (tid & 1);
   const bool valid = piece < g.pieces && i0 + 4 <= row.n && piece * g.stride + 8 <= g.span;
-  if (valid) keys = __ldg(reinterpret_cast<const float4*>(row.scores + i0));
+  ptx::ld_global_v4_if(keys, reinterpret_cast<const float4*>(row.scores + i0), valid);
   return valid;
 }
 

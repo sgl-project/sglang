@@ -23,6 +23,7 @@ use crate::state::{
 use super::{
     admission::AdmissionLimits,
     cache_aware::{CacheAwarePolicy, CacheSource},
+    load_based::LoadBasedPolicy,
     power_of_two::PowerOfTwoPolicy,
     session_aware::SessionAwarePolicy,
     Policy, Stage,
@@ -146,9 +147,14 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
     ensure!(
         matches!(
             model.policy,
-            PolicyKind::PowerOfTwo | PolicyKind::CacheAware | PolicyKind::SessionAware
+            PolicyKind::PowerOfTwo
+                | PolicyKind::LoadBased
+                | PolicyKind::CacheAware
+                | PolicyKind::SessionAware
         ),
-        "reorg routing supports power_of_two, cache_aware, and session_aware"
+        "--policy {} requires --chat-routing legacy; the default routing supports \
+         power_of_two, load_based, cache_aware and session_aware",
+        model.policy
     );
     ensure!(
         model.bucket_config.is_none(),
@@ -156,7 +162,7 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
     );
     ensure!(
         model.decode_policy == DecodePolicyKind::PowerOfTwo,
-        "reorg routing requires --decode-policy power_of_two"
+        "--decode-policy legacy_host_affinity requires --chat-routing legacy"
     );
     if let Some(filters) = &model.eligibility {
         ensure!(
@@ -164,17 +170,17 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
                 .filters
                 .iter()
                 .all(|filter| *filter == FilterKind::Overloaded),
-            "reorg routing only supports --filter overloaded"
+            "--filter prefix_cache requires --chat-routing legacy"
         );
     }
     if let Some(affinity) = &model.affinity {
         ensure!(
             !affinity.stable_pair && affinity.session_affinity_mode == SessionAffinityMode::Bucket,
-            "reorg routing uses bucket-scoped sessions without --stable-pair"
+            "--stable-pair and the global-* session affinity modes require --chat-routing legacy"
         );
         ensure!(
             affinity.min_load_choices == 2,
-            "reorg cache fallback requires --min-load-choices 2"
+            "--min-load-choices other than 2 requires --chat-routing legacy"
         );
     }
     Ok(())
@@ -255,6 +261,24 @@ pub fn build_resolver(
     Ok((resolver, groups.cleanup))
 }
 
+/// The in-process prefix provider reorg's cache-aware groups share, configured
+/// like the one `main.rs` builds for the other routing path: confirmed-first
+/// pending prefixes when `--cache-pending-prefix-consult-below` is set.
+pub(crate) fn local_prefix_provider(
+    model: &ModelConfig,
+    state: &KvEventIndex,
+) -> RadixTreePrefixProvider {
+    let provider = RadixTreePrefixProvider::new(state.tree(), state.block_size_oracle());
+    match model
+        .cache_aware
+        .as_ref()
+        .and_then(|cache| cache.pending_prefix_consult_below)
+    {
+        Some(below) => provider.with_pending_consult_below(below),
+        None => provider,
+    }
+}
+
 /// Builds group policies; session stores and cache sources are shared by all groups.
 struct Groups<'a> {
     model: &'a ModelConfig,
@@ -310,6 +334,10 @@ impl Groups<'_> {
             spec.affinity.is_none() || kind != PolicyKind::PowerOfTwo,
             "bucket {bucket:?} {stage:?} sets affinity on a power_of_two group"
         );
+        ensure!(
+            spec.affinity.is_none() || kind != PolicyKind::LoadBased,
+            "bucket {bucket:?} {stage:?} sets affinity on a load_based group"
+        );
         let affinity = match &spec.affinity {
             Some(spec) => spec.or(&self.affinity)?,
             None => self.affinity.clone(),
@@ -325,6 +353,12 @@ impl Groups<'_> {
                 let mut policy = SessionAwarePolicy::new(self.store(), load);
                 policy.admission = admission;
                 policy.config = affinity;
+                Arc::new(policy)
+            }
+            PolicyKind::LoadBased => {
+                let source = self.model.tokenizer_path.is_some().then(|| self.source());
+                let mut policy = LoadBasedPolicy::new(load, source);
+                policy.admission = admission;
                 Arc::new(policy)
             }
             PolicyKind::CacheAware => {
@@ -353,17 +387,14 @@ impl Groups<'_> {
     }
 
     fn source(&mut self) -> Arc<CacheSource> {
-        let (state, index) = (self.state, self.external_index.clone());
+        let (model, state, index) = (self.model, self.state, self.external_index.clone());
         Arc::clone(self.source.get_or_insert_with(|| {
             Arc::new(match index {
                 Some(index) => CacheSource::Remote {
                     index,
                     block_size: state.block_size_oracle(),
                 },
-                None => CacheSource::Local(RadixTreePrefixProvider::new(
-                    state.tree(),
-                    state.block_size_oracle(),
-                )),
+                None => CacheSource::Local(local_prefix_provider(model, state)),
             })
         }))
     }

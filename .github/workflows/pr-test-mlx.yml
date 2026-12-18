@@ -47,7 +47,10 @@ jobs:
           base: main
           filters: |
             main_package:
-              - "python/sglang/!(multimodal_gen|kernels)/**/!(*.md)"
+              # python/sglang/cli/_commands/ is generated from the Cookbook; only a CPU test reads it.
+              - "python/sglang/!(multimodal_gen|kernels|cli)/**/!(*.md)"
+              - "python/sglang/cli/!(*.md)"
+              - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
               - "python/sglang/kernels/!(*.md)"
               - "python/sglang/kernels/!(aot)/**/!(*.md)"
               - "python/pyproject_other.toml"

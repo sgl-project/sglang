@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.router import KVLayerRouter
 
 

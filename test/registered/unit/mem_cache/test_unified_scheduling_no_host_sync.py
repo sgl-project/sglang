@@ -445,9 +445,9 @@ class TestAReliefReadsNothing(CustomTestCase):
         packed = []
         real = band_module.Band.pack_on_device
 
-        def counting(band):
+        def counting(band, *args):
             packed.append(band.sub_pool_name)
-            real(band)
+            real(band, *args)
 
         error = None
         if armed:

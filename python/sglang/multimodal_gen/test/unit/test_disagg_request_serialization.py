@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The diffusion head accepts its data contract, not arbitrary Python globals."""
+"""Each diffusion request hop accepts its data contract, not arbitrary Python globals."""
 
 import importlib
 import io
 import pickle
 import pkgutil
 from dataclasses import dataclass
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,6 +16,9 @@ from PIL import Image
 from sglang.multimodal_gen.configs import sample
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
+    SchedulerDisaggMixin,
+)
 from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     RequestUnpickler,
     request_pickle_globals,
@@ -46,7 +50,9 @@ def test_model_request_roundtrip(params_cls):
     params = params_cls()
     req = Req(sampling_params=params, request_id="roundtrip", prompt="test")
     payload = pickle.dumps([req])
-    restored = RequestUnpickler(payload, request_pickle_globals(params_cls)).load()[0]
+    restored = RequestUnpickler(
+        payload, request_pickle_globals(params_cls)
+    ).load_single()
     assert type(restored.sampling_params) is params_cls
     assert restored.request_id == req.request_id
     assert vars(restored.sampling_params) == vars(params)
@@ -77,6 +83,41 @@ def test_server_owned_plugin_contract():
     ):
         with pytest.raises(RuntimeError, match="Blocked unsafe global"):
             load(payload)
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_encoder_drops_invalid_work_then_runs_valid_request(as_list):
+    encoder = SchedulerDisaggMixin()
+    encoder._request_pickle_globals = request_pickle_globals(SamplingParams)
+    encoder.worker = Mock()
+    encoder._pool_result_push = Mock()
+    encoder._disagg_metrics = Mock()
+
+    req = Req(request_id="unit", sampling_params=SamplingParams())
+    other = Req(request_id="unit", sampling_params=_PluginSamplingParams())
+    payload = pickle.dumps(req)
+    for frames in (
+        [payload],
+        [b"extra", b"unit", payload],
+        [b"unit", b"invalid"],
+        [b"unit", pickle.dumps({})],
+        [b"unit", pickle.dumps([])],
+        [b"unit", pickle.dumps([req, req])],
+        [b"unit", pickle.dumps(other)],
+        [b"wrong", payload],
+        [b"", pickle.dumps(Req(request_id=""))],
+    ):
+        encoder._disagg_encoder_step(frames)
+    encoder.worker.execute_forward.assert_not_called()
+    encoder._disagg_metrics.record_request_start.assert_not_called()
+    encoder._pool_result_push.send_multipart.assert_not_called()
+
+    encoder._pool_result_push = None
+    encoder._disagg_encoder_step([b"unit", pickle.dumps([req] if as_list else req)])
+    encoder.worker.execute_forward.assert_called_once()
+    (requests,) = encoder.worker.execute_forward.call_args.args
+    assert [r.request_id for r in requests] == ["unit"]
+    encoder._disagg_metrics.record_request_start.assert_called_once_with("unit")
 
 
 @pytest.mark.parametrize("protocol", [4, 5])

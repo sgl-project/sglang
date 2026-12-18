@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use tch::{Kind, Tensor};
 
+use crate::cache_action::{DeviceFree, DeviceFrees};
 use crate::components::TreeComponent;
 use crate::components::{ComponentType, FULL, Family};
 use crate::node::ChildKeyType;
@@ -88,24 +89,17 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
     ) {
         let (new_parent, child) = tree_core.arena.node_pair_mut(new_parent_id, child_id);
         let split_len = new_parent.key.atom_len() as i64;
-        new_parent.copy_device_lock_ref(FULL, child);
-        new_parent.set_lock_ref_(FullComponent::HOST, child.host_lock_ref(FULL));
+        Node::split_path_slots(new_parent, child, FULL, split_len);
         // The boundary marks the older edge of the host-lock segment. A split
         // inserts the prefix at that edge, so move the boundary with it.
         new_parent.full_host_uuid = child.full_host_uuid.take();
-        if child.has_device_value(FULL) {
-            Node::redistribute_child_device_value(new_parent, child, FULL, split_len);
-        }
-        if child.has_host_value(FULL) {
-            Node::redistribute_child_host_value(new_parent, child, FULL, split_len);
-        }
     }
 
     fn evict_component(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         node_id: NodeIdx_,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
         target: EvictLayer,
@@ -116,10 +110,10 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         if target.contains(EvictLayer::Device) && node.has_device_value(FULL) {
             let value = node.device_value(FULL);
             freed = tree_core.component_reclaimable_value_len_(node_id, FULL);
-            device_frees
-                .entry(FULL)
-                .or_default()
-                .push(value.shallow_clone());
+            device_frees.entry(FULL).or_default().push(DeviceFree {
+                value: value.shallow_clone(),
+                rotation_phase: tree_core.rotation_phase_(node_id),
+            });
             // NOTE: cd.value = None is deferred to _cascade_evict (Full as trigger)
             // because SWA's free_swa still needs to read Full.value.
         }
@@ -157,7 +151,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tracker: &mut HashMap<ComponentType, usize>,
-        _device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        _device_frees: &mut DeviceFrees,
         _host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         _cache_actions: &mut CacheActions,
     ) -> Option<NodeIdx_> {
@@ -207,7 +201,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {
@@ -254,7 +248,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         num_tokens: usize,
         tracker: &mut HashMap<ComponentType, usize>,
-        device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+        device_frees: &mut DeviceFrees,
         host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
         cache_actions: &mut CacheActions,
     ) {

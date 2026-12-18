@@ -29,9 +29,9 @@ export const config = {
     ["gsm8k_decision_pct", "GSM8K (Decision Index 0.2.1)", "%"],
   ],
   dockerImages: {
-    h200: "lmsysorg/sglang:dev-clef",
-    b200: "lmsysorg/sglang:dev-clef",
-    b300: "lmsysorg/sglang:dev-clef",
+    h200: "lmsysorg/sglang:latest",
+    b200: "lmsysorg/sglang:latest",
+    b300: "lmsysorg/sglang:latest",
   },
   github: { cookbookModel: "Cloudflare/clef" },
   cells: [

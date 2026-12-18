@@ -1,10 +1,9 @@
 import unittest
-from types import SimpleNamespace
 
 import requests
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_MODEL_NAME_FOR_TEST_MLA,
     DEFAULT_MODEL_NAME_FOR_TEST_MLA_NEXTN,
@@ -15,7 +14,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=415, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=359, stage="extra-b", runner_config="4-gpu-h100")
 
 
 class TestPureDP(CustomTestCase):
@@ -49,15 +48,7 @@ class TestPureDP(CustomTestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 
@@ -91,15 +82,7 @@ class TestTP(CustomTestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 
@@ -138,15 +121,7 @@ class TestTBO(CustomTestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 
@@ -196,15 +171,7 @@ class TestMTPWithTBO(CustomTestCase):
         terminate_and_kill_process_tree(cls.process)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(metrics)
 

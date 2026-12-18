@@ -10,6 +10,16 @@ export const ComfyUISupport = ({ model = "video", note }) => {
   const PLUGIN_URL =
     "https://github.com/sgl-project/sglang/tree/main/" + PLUGIN_PATH;
 
+  if (model === "action") {
+    return (
+      <p>
+        The <a href={PLUGIN_URL}>SGLDiffusion plugin</a> has no robot action node.
+        Send observations directly to <code>POST /v1/actions/generations</code>
+        {" "}using the client examples above.
+      </p>
+    );
+  }
+
   const MODELS = {
     flux: {
       serverNode: "SGLDiffusion Generate Image",

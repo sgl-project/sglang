@@ -4,9 +4,8 @@ Before running, deploying, benchmarking, or reproducing a specific model, read
 its page under `docs/cookbook/`:
 
 - `docs/cookbook/autoregressive/` — LLM and VLM serving
-- `docs/cookbook/diffusion/` — image, video, 3D, robotics
-- `docs/cookbook/omni/`, `docs/cookbook/vla/`, `docs/cookbook/specbundle/`,
-  `docs/cookbook/base/`
+- `docs/cookbook/diffusion/` — image, video, audio, 3D, and robot action policies
+- `docs/cookbook/omni/`, `docs/cookbook/specbundle/`, `docs/cookbook/base/`
 
 That page carries the deployment we recommend to users — GPU count, parallelism
 degrees, quantization, and the flags that matter for that model — so it is the

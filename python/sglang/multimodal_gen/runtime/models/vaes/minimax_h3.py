@@ -8,6 +8,7 @@ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
 from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
     MiniMaxH3VideoVAEConfig,
 )
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
@@ -23,6 +24,7 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import (
     get_tile_parallel_state,
+    tile_owners,
 )
 
 
@@ -105,6 +107,19 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
         self.decode_fast_path_gate = self._sgl_gate
         register_vae_fast_path_gate(self, self.decode_fast_path_gate)
 
+    def tiled_encode(self, x):
+        encode = super().tiled_encode
+        if x.ndim != 5 or x.shape[2] != 1:
+            return encode(x)
+        # Returning early on one tile rank would skip its all-gather.
+        if self.parallel_tiling and get_tile_parallel_state()[1] > 1:
+            return encode(x)
+        # The request generator samples this posterior after tile assembly.
+        # On a miss, unchanged tiles can still hit their own cache entries.
+        return cached_vae_call(
+            self, "tiled_image_moments", (x,), lambda: encode(x), nested=True
+        )
+
     def _run_tile_tasks(
         self, tiles, tile_indices, forward_fn, cls_agg=None, *, tile_batch: int = 1
     ):
@@ -127,16 +142,15 @@ class MiniMaxH3ImageVAE(MiniMaxH3VideoVAE):
                 and tile_indices == list(range(len(tiles)))
             )
             if parallel_decode:
-                tile_indices = self._local_tile_indices(
-                    len(tiles), tile_rank, tile_world_size
-                )
+                owners = tile_owners(len(tiles), tile_world_size)
+                tile_indices = self._local_tile_indices(owners, tile_rank)
             # Stack up to 128 samples of tiles per decoder forward.
             chunk_size = max(1, 128 // tiles[0].shape[0])
             outputs = super()._run_tile_tasks(
                 tiles, tile_indices, forward_fn, cls_agg, tile_batch=chunk_size
             )
             if parallel_decode:
-                return self._all_gather_tiled_results(outputs, len(tiles))
+                return self._all_gather_tiled_results(outputs, owners)
             return outputs
         return super()._run_tile_tasks(
             tiles, tile_indices, forward_fn, cls_agg, tile_batch=tile_batch

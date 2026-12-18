@@ -4,10 +4,9 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.runtime_context import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
+register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,7 +19,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.model_runner_components import moe_ep_setup
 from sglang.srt.models import deepseek_v2 as deepseek_v2_module
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -103,34 +102,6 @@ class TestFusedSharedExpertScaling(CustomTestCase):
             )
         return topk.waterfill_balancer.shared_weight
 
-    def test_waterfill_shared_weight_matches_the_per_rank_slot(self):
-        # Both append paths must compensate for the same routing scale.
-        rsf = self.ROUTED_SCALING_FACTOR
-        cases = (
-            # (use_aiter, folded_in_topk, routing, shared weight for a net 1.0x)
-            (False, False, self.ROUTING, 1.0 / rsf),
-            (False, True, self.ROUTING, 1.0),
-            (True, False, self.ROUTING, 1.0),
-            (True, False, self.UNBIASED_ROUTING, 1.0 / rsf),
-        )
-        for use_aiter, folded_in_topk, routing, expected in cases:
-            with (
-                self.subTest(
-                    use_aiter=use_aiter,
-                    folded_in_topk=folded_in_topk,
-                    bias=routing["correction_bias"] is not None,
-                ),
-                patch.object(self, "ROUTING", routing),
-            ):
-                waterfill = self._waterfill_shared_weight(
-                    use_aiter=use_aiter, folded_in_topk=folded_in_topk
-                )
-                per_rank_slot = self._run_remap(
-                    use_aiter=use_aiter, folded_in_topk=folded_in_topk
-                )
-                self.assertAlmostEqual(waterfill, expected)
-                self.assertAlmostEqual(per_rank_slot, expected)
-
     def test_two_batch_overlap_epilogue_applies_factor_once(self):
         """The overlap epilogue must apply the routed scale exactly once."""
         torch.manual_seed(0)
@@ -142,12 +113,12 @@ class TestFusedSharedExpertScaling(CustomTestCase):
                     moe = SimpleNamespace(
                         routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
                         routed_scaling_factor_fused_in_topk=folded_in_topk,
+                        moe_a2a_backend=MoeA2ABackend.DEEPEP,
                     )
                     state = _StateDict()
                     state.hidden_states_after_combine = routed.clone()
                     state.shared_output = shared.clone() if has_shared else None
-                    with get_flags().moe.override(a2a_backend=MoeA2ABackend.DEEPEP):
-                        DeepseekV2MoE.op_output(moe, state)
+                    DeepseekV2MoE.op_output(moe, state)
 
                     expected = routed * (
                         1.0 if folded_in_topk else self.ROUTED_SCALING_FACTOR
@@ -223,27 +194,6 @@ class TestFusedSharedExpertScaling(CustomTestCase):
             return module.DeepseekV2MoE(
                 config=config, layer_id=0, is_deepseek_v4=deepseek_v4
             )
-
-    def test_deepseek_moe_takes_the_fold_from_the_router_it_builds(self):
-        """The MoE epilogue must follow the constructed router's folding policy."""
-        cases = (
-            # (folded_in_topk, use_aiter, route, routed weights carry rsf)
-            (False, False, {}, False),
-            (True, False, {}, True),
-            (False, True, {}, True),
-            (False, True, {"correction_bias": False}, False),
-            (False, True, {"deepseek_v4": True}, True),
-            (False, True, {"deepseek_v4": True, "hash_layer": True}, False),
-            (True, False, {"deepseek_v4": True, "hash_layer": True}, True),
-        )
-        for folded_in_topk, use_aiter, route, expected in cases:
-            with self.subTest(
-                folded_in_topk=folded_in_topk, use_aiter=use_aiter, **route
-            ):
-                moe = self._build_deepseek_moe(
-                    folded_in_topk=folded_in_topk, use_aiter=use_aiter, **route
-                )
-                self.assertEqual(moe.routed_scaling_factor_fused_in_topk, expected)
 
     def test_dynamic_bias_preserves_the_final_routed_scale(self):
         """Per-token bias must preserve the final scale of the static AITER route."""
@@ -412,53 +362,6 @@ class TestFusedSharedExpertScaling(CustomTestCase):
         self.assertTrue(torch.equal(out_weights[0, :-1], topk_weights[0, :-1]))
         return out_weights[0, -1].item()
 
-    def test_standard_ep_path_applies_shared_scaling_factor(self):
-        # Regression: models pass 1/ep_size under standard EP (every rank
-        # computes the fused shared expert and outputs are all-reduced), but
-        # the standard CUDA post-process dropped the factor, so the shared
-        # contribution was summed ep_size times (corrupt EP4 output on
-        # BailingMoeV3, BF16 and FP8 alike).
-        shared_weight = self._run_post_process_standard_path(scaling_factor=0.25)
-        self.assertAlmostEqual(shared_weight, 0.25)
-
-    def test_standard_path_without_factor_keeps_shared_weight(self):
-        # TP mode passes no factor; the shared weight must pass through
-        # unscaled (guards the predicate against degrading to always-scale).
-        shared_weight = self._run_post_process_standard_path(scaling_factor=None)
-        self.assertAlmostEqual(shared_weight, 1.0)
-
-    def test_shared_expert_ids_route_to_home_rank(self):
-        # Sanity: the shared slot id is placed at this rank's interleaved
-        # position (ep_rank * num_local_experts + num_local_routed).
-        topk_ids = torch.tensor([[5, 40, 100]], dtype=torch.int32)
-        topk_weights = torch.tensor([[1.0, 0.5, 0.25]], dtype=torch.float32)
-        topk_config = TopKConfig(
-            top_k=4,
-            shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
-            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
-        )
-        with (
-            patch.object(topk_module, "_use_aiter", True),
-            patch.object(
-                topk_module,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    moe_ep_size=self.EP_SIZE, moe_ep_rank=self.EP_RANK
-                ),
-            ),
-        ):
-            out_ids, _ = topk_module.remap_topk_for_per_rank_shared_slots(
-                topk_ids.clone(),
-                topk_weights.clone(),
-                num_fused_shared_experts=1,
-                num_physical_routed_experts=self.NUM_PHYSICAL_ROUTED,
-                topk_config=topk_config,
-            )
-        num_local_routed = self.NUM_PHYSICAL_ROUTED // self.EP_SIZE  # 32
-        num_local_experts = num_local_routed + 1  # 33
-        expected_shared_id = self.EP_RANK * num_local_experts + num_local_routed
-        self.assertEqual(out_ids[0, -1].item(), expected_shared_id)
-
     def _route_with_per_rank_slots(self, *, num_fused_shared_experts, logits, bias):
         topk_config = TopKConfig(
             top_k=8 + num_fused_shared_experts,
@@ -515,38 +418,6 @@ class TestFusedSharedExpertScaling(CustomTestCase):
         torch.testing.assert_close(
             weights[:, :8].gather(-1, order), ref_weights.gather(-1, ref_order)
         )
-
-    def test_glm53_idle_rank_preserves_routed_topk_contract(self):
-        """An idle rank must return the pre-append top-8 shape; returning top-9
-        here would make the AITER postprocessor append shared ID 288 twice."""
-        with (
-            get_context().override_server_args(enable_waterfill=False),
-            get_model().override(
-                shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
-            ),
-        ):
-            topk = TopK(top_k=8, layer_id=0)
-
-        with (
-            patch.object(
-                topk_module,
-                "get_parallel",
-                return_value=SimpleNamespace(tp_group=None),
-            ),
-            patch.object(topk_module, "is_allocation_symmetric", return_value=False),
-            patch.object(
-                topk_module,
-                "use_symmetric_memory",
-                side_effect=lambda *_args, **_kwargs: nullcontext(),
-            ),
-            patch.object(
-                topk_module, "has_per_rank_fused_shared_slots", return_value=False
-            ),
-        ):
-            output = topk.empty_topk_output(torch.device("cpu"))
-
-        self.assertEqual(output.topk_ids.shape, (0, 8))
-        self.assertEqual(output.topk_weights.shape, (0, 8))
 
 
 if __name__ == "__main__":

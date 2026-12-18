@@ -110,13 +110,13 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
@@ -135,13 +135,13 @@ def pcg_dsa_indexer_prefill_split(
             enable_dual_stream=False,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
@@ -202,13 +202,13 @@ def pcg_dsa_indexer_prefill_split(
     if not return_indices:
         return
     indexer._get_topk_ragged(
-        False,
         forward_batch,
         layer_id,
         q_fp8 if in_cp else q_fp8[:extend_num_tokens],
         weights,
         metadata,
         topk_result,
+        x=x,
     )
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows

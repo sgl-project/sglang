@@ -23,27 +23,36 @@ from sglang.srt.layers.quantization.fp8_utils import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
     get_kv_layers,
     get_token_to_kv_pool,
 )
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
     forward_dsa_indexer_for_mha,
-    resolve_attn_backend,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
+    _is_gfx1250_supported,
 )
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import BumpAllocator, get_bool_env_var
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
 _use_fp8_prefill_attn = (
     get_bool_env_var("SGLANG_AITER_FP8_PREFILL_ATTN", "True") and _use_aiter_gfx95
 )
+# Same as gfx950: write/read MLA KV rows via store_mla/read_mla, not index_put.
+_use_mla_kv_rows = _use_aiter_gfx95 or (_use_aiter and _is_gfx1250_supported)
 
 if _use_aiter_gfx95:
     from aiter.ops.triton.fused_fp8_quant import fused_rms_fp8_group_quant
@@ -198,7 +207,7 @@ class DeepseekMHARocmForwardMixin:
         # (fused RoPE + quantize for Q/K, direct FP8 KV-cache write) and
         # returns FP8 tensors ready for its kernel. Backends without the
         # hook fall through to the BF16 path below.
-        backend = resolve_attn_backend(forward_batch)
+        backend = get_attn_backend().resolve(forward_batch.forward_mode)
         if hasattr(backend, "prepare_prefill_qkv"):
             q_out, k_out, v_out = backend.prepare_prefill_qkv(
                 q=q,
@@ -326,7 +335,7 @@ class DeepseekMHARocmForwardMixin:
         k_pe: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if _use_aiter_gfx95:
+        if _use_mla_kv_rows:
             get_kv_layers().layer(self.attn_mha.layer_id).store_mla(
                 self.attn_mha,
                 KVWriteLoc.for_batch(forward_batch),
@@ -346,7 +355,7 @@ class DeepseekMHARocmForwardMixin:
         dst_dtype: torch.dtype,
         forward_batch: ForwardBatch,
     ):
-        if _use_aiter_gfx95:
+        if _use_mla_kv_rows:
             kv_a, k_pe = (
                 get_kv_layers()
                 .read(self.attn_mha.layer_id)

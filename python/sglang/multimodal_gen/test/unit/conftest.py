@@ -124,6 +124,10 @@ def mock_cuda_platform(
             side_effect=get_available_gpu_memory,
         ),
         patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+            side_effect=get_available_gpu_memory,
+        ),
+        patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.enable_dit_layerwise_offload_by_default",
             return_value=True,
         ),

@@ -39,6 +39,7 @@ class FluxPipelineConfig(ImagePipelineConfig):
     """Configuration for the FLUX pipeline."""
 
     embedded_cfg_scale: float = 3.5
+    light_decoder_arch: str | None = "taef1"
 
     task_type: ModelTaskType = ModelTaskType.T2I
 
@@ -462,30 +463,30 @@ def _prepare_image_ids(
     return image_latent_ids
 
 
-def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
-    hidden_states_layers: list[int] = [10, 20, 30]
+# Text encoder hidden states that FLUX.2 reads (hidden_states[k] is the input
+# of decoder layer k). The loader drops the layers after these.
+FLUX2_TEXT_ENCODER_OUTPUT_LAYERS = (10, 20, 30)
+FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS = (9, 18, 27)
 
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
+
+def _stack_text_encoder_layers(
+    outputs: BaseEncoderOutput, layers: tuple[int, ...]
+) -> torch.Tensor:
+    out = torch.stack([outputs.hidden_states[k] for k in layers], dim=1)
     batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
+    return out.permute(0, 2, 1, 3).reshape(
         batch_size, seq_len, num_channels * hidden_dim
     )
 
-    return prompt_embeds
+
+def flux2_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
+    return _stack_text_encoder_layers(outputs, FLUX2_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 def flux2_klein_postprocess_text(
     outputs: BaseEncoderOutput, _text_inputs
 ) -> torch.Tensor:
-    hidden_states_layers: list[int] = [9, 18, 27]
-
-    out = torch.stack([outputs.hidden_states[k] for k in hidden_states_layers], dim=1)
-    batch_size, num_channels, seq_len, hidden_dim = out.shape
-    prompt_embeds = out.permute(0, 2, 1, 3).reshape(
-        batch_size, seq_len, num_channels * hidden_dim
-    )
-
-    return prompt_embeds
+    return _stack_text_encoder_layers(outputs, FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS)
 
 
 # Copied from diffusers.pipelines.qwenimage.pipeline_qwenimage.QwenImagePipeline._pack_latents
@@ -499,6 +500,7 @@ def flux2_pack_latents(latents):
 @dataclass
 class Flux2PipelineConfig(FluxPipelineConfig):
     embedded_cfg_scale: float = 4.0
+    light_decoder_arch: str | None = "taef2"
 
     task_type: ModelTaskType = ModelTaskType.TI2I
 
@@ -516,6 +518,14 @@ class Flux2PipelineConfig(FluxPipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_postprocess_text,)
     )
+
+    # The hidden states postprocess_text_funcs reads; the loader drops the
+    # layers after them. A read-only property rather than a field, so a
+    # pipeline config file cannot change the pruning without the postprocess.
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_TEXT_ENCODER_OUTPUT_LAYERS
+
     vae_config: VAEConfig = field(default_factory=Flux2VAEConfig)
     text_encoder_extra_args: list[dict] = field(
         default_factory=lambda: [
@@ -602,6 +612,10 @@ class Flux2PipelineConfig(FluxPipelineConfig):
                 return new_width, new_height
 
         return None
+
+    def output_size_condition_image(self, images):
+        # diffusers' Flux2 pipelines size the output from the first reference image.
+        return images[0]
 
     def prepare_calculated_size(self, image):
         # An image that needs no resize still sets the output size, as in diffusers.
@@ -838,6 +852,10 @@ class Flux2KleinPipelineConfig(Flux2PipelineConfig):
     postprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (flux2_klein_postprocess_text,)
     )
+
+    @property
+    def text_encoder_output_layers(self) -> tuple[int, ...]:
+        return FLUX2_KLEIN_TEXT_ENCODER_OUTPUT_LAYERS
 
     def tokenize_prompt(self, prompts: list[str], tokenizer, tok_kwargs) -> dict:
         if prompts and isinstance(prompts[0], list):

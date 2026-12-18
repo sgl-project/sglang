@@ -22,6 +22,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ideogram import (
     LATENT_SHIFT,
     Ideogram4DistilledPipelineConfig,
     Ideogram4PipelineConfig,
+    Ideogram46PipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.ideogram import (
     IDEOGRAM4_PRESETS,
@@ -203,6 +204,138 @@ def _fake_ideogram_pipeline(transformer, unconditional_transformer):
 
 
 class TestIdeogram4(unittest.TestCase):
+    def test_loaded_rope_matches_checkpoint_precision_at_image_positions(self):
+        position_ids = torch.tensor([[[65536, 65537, 65538]]])
+        for config, dtype in (
+            (Ideogram4DiTConfig(), torch.bfloat16),
+            (Ideogram4DistilledDiTConfig(), torch.float32),
+        ):
+            cfg = config.arch_config
+            cfg.num_layers = 0
+            with torch.device("meta"):
+                model = Ideogram4Transformer2DModel(config, {})
+            model.embed_image_indicator = torch.nn.Embedding(2, 1, dtype=torch.bfloat16)
+            reference = Qwen3VLTextRotaryEmbedding(
+                cfg.attention_head_dim, cfg.rope_theta, cfg.mrope_section
+            )
+            original = reference.inv_freq
+            reference = reference.to(dtype)
+            x = torch.empty((), dtype=torch.bfloat16)
+            expected = reference(x, position_ids)
+            for device in ("meta", "cpu"):
+                with self.subTest(config=type(config).__name__, buffer=device):
+                    model.rotary_emb.inv_freq = original.to(device)
+                    model.post_load_weights()
+                    self.assertEqual(model.rotary_emb.inv_freq.dtype, dtype)
+                    self.assertNotIn("inv_freq", model.rotary_emb.state_dict())
+                    actual = model.rotary_emb(x, position_ids)
+                    for result, target in zip(actual, expected):
+                        torch.testing.assert_close(result, target, rtol=0, atol=0)
+
+    def test_ideogram46_checkpoint_resolution_and_precision(self):
+        from sglang.multimodal_gen.configs.sample.ideogram import (
+            Ideogram46SamplingParams,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            with open(os.path.join(directory, "model_index.json"), "w") as fp:
+                json.dump(
+                    {
+                        "_class_name": "Ideogram46Pipeline",
+                        "_diffusers_version": "0.40.0.dev0",
+                    },
+                    fp,
+                )
+            for subfolder in (
+                "transformer",
+                "vae",
+                "tokenizer",
+                "text_encoder",
+                "scheduler",
+            ):
+                os.mkdir(os.path.join(directory, subfolder))
+            info = get_model_info(directory, backend="sglang")
+            self.assertEqual(info.pipeline_cls.__name__, "Ideogram46Pipeline")
+            self.assertIs(info.sampling_param_cls, Ideogram46SamplingParams)
+            self.assertIs(info.pipeline_config_cls, Ideogram46PipelineConfig)
+        for metadata, expected in [
+            ({}, (False, False)),
+            ({"ideogram_fp8_weight_only": True}, (True, False)),
+            (
+                {
+                    "quantization_config": {
+                        "quant_method": "bitsandbytes",
+                        "load_in_4bit": True,
+                    }
+                },
+                (False, True),
+            ),
+        ]:
+            encoder = Ideogram46PipelineConfig().text_encoder_configs[0]
+            encoder.update_model_arch(metadata)
+            encoder.post_diffusers_config_update()
+            arch = encoder.arch_config
+            self.assertEqual(
+                (arch.ideogram_fp8_weight_only, arch.ideogram_bnb_4bit_weight_only),
+                expected,
+            )
+        params = Ideogram46SamplingParams()
+        self.assertEqual((params.num_inference_steps, params.guidance_scale), (12, 1.0))
+        with self.assertRaises(ValueError):
+            Ideogram46SamplingParams(preset="V4_DEFAULT_20")
+        with self.assertRaises(ValueError):
+            Ideogram4SamplingParams(preset="V4_6_TURBO_12")
+
+    def test_ideogram46_reference_grid_and_resolution(self):
+        from PIL import Image
+
+        cfg = Ideogram46PipelineConfig()
+        image = Image.new("RGB", (1000, 750))
+        self.assertEqual(cfg.reference_size(image), (992, 736))
+        cfg.validate_canvas(4096, 4096)
+        cfg.validate_canvas(6144, 1024)
+        for size in [(4096, 4112), (256, 1552), (257, 256)]:
+            with self.assertRaises(ValueError):
+                cfg.validate_canvas(*size)
+
+    def test_ideogram46_compact_conditioning_preserves_reference_order(self):
+        from sglang.multimodal_gen.runtime.models.dits.ideogram import (
+            Ideogram46Transformer2DModel,
+        )
+
+        model = Ideogram46Transformer2DModel.__new__(Ideogram46Transformer2DModel)
+        torch.nn.Module.__init__(model)
+        model.embed_image_indicator = torch.nn.Embedding(2, 2)
+        model.llm_cond_proj = model.llm_cond_norm = model.ref_latent_proj = (
+            torch.nn.Identity()
+        )
+        tokens = torch.tensor([[[11.0, 12.0], [21.0, 22.0]]])
+        refs = torch.tensor([[[31.0, 32.0], [41.0, 42.0]]])
+        indicator = torch.tensor([[0, 3, 5, 5, 2, 2]])
+        cond = model.project_conditioning(tokens, indicator, refs)
+        torch.testing.assert_close(cond[:, 1], tokens[:, 1])
+        torch.testing.assert_close(cond[:, 2:4], refs)
+        self.assertEqual(torch.count_nonzero(cond[:, [0, 4, 5]]).item(), 0)
+        flipped = model.project_conditioning(tokens, indicator, refs.flip(1))
+        torch.testing.assert_close(flipped[:, 2:4], refs.flip(1))
+
+    def test_ideogram46_pixel_rounding_and_snapback(self):
+        from PIL import Image
+
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ideogram import (
+            Ideogram46DecodingStage,
+        )
+
+        decoded = torch.linspace(-1.5, 1.5, 1000).to(torch.bfloat16)
+        pixels = (Ideogram46DecodingStage._normalize_pixels(decoded) * 255).round()
+        torch.testing.assert_close(
+            pixels, ((decoded.float().clamp(-1, 1) + 1) * 127.5).round()
+        )
+        reference = Image.new("RGB", (256, 256), (30, 60, 80))
+        minor = Image.new("RGB", reference.size, (32, 62, 78))
+        restored = Ideogram46DecodingStage._snapback(minor, reference)
+        self.assertEqual(restored.tobytes(), reference.tobytes())
+
     def test_lossless_norm_postprocess_preserves_cpu_reference(self):
         norm = Ideogram4RMSNorm(16, eps=1e-5)
         x = torch.randn(1, 7, 16)

@@ -640,6 +640,45 @@ def test_masked_post_quant_writes_exactly_the_real_rows(transposed, counts_kind)
             assert (scale[expert, count:] == sentinel).all()
 
 
+@pytest.mark.parametrize("hidden", [1536, 4096])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_silu_post_quant_matches_unfused_down_input(scale_ue8m0, hidden):
+    """DeepseekV2MLP's fused silu+FP8 down path hands the down GEMM the activation
+    that SiluAndMul plus per-token-group quant would, within FP8 rounding; both scale
+    layouts the MLP picks (FP32 row-major, UE8M0 column-major) are covered."""
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    torch.manual_seed(hidden + int(scale_ue8m0))
+    num_tokens, ng = 33, hidden // G
+    x = torch.randn(num_tokens, hidden * 2, device="cuda", dtype=torch.bfloat16) * 3
+    q = torch.empty(num_tokens, hidden, device="cuda", dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q.shape,
+        device="cuda",
+        group_size=G,
+        column_major_scales=scale_ue8m0,
+        scale_tma_aligned=scale_ue8m0,
+        scale_ue8m0=scale_ue8m0,
+    )
+    silu_and_mul_contig_post_quant(
+        x, q, s, G, scale_ue8m0=scale_ue8m0, transposed=scale_ue8m0
+    )
+    q_ref, s_ref = per_token_group_quant(
+        silu_and_mul(x), scale_ue8m0=scale_ue8m0, column_major_scales=scale_ue8m0
+    )
+
+    def dequant(codes, scale):
+        if scale_ue8m0:
+            scale = _packed_exp_to_dequant_scale(scale, ng)
+        return (codes.float().unflatten(-1, (-1, G)) * scale.unsqueeze(-1)).flatten(-2)
+
+    fused, unfused = dequant(q, s), dequant(q_ref, s_ref)
+    rel = ((fused - unfused).abs() / (unfused.abs() + 1e-6)).mean().item()
+    assert rel < 0.02, rel
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):
@@ -966,6 +1005,23 @@ NON_FINITE_CASES = get_ci_test_range(
         (-float("inf"), True, True),
     ],
 )
+
+
+@pytest.mark.parametrize("column_major", [False, True])
+def test_fp16_packed_ue8m0_small_groups(column_major):
+    """Zero / tiny FP16 groups need a multiplier beyond the FP16 range (up to
+    2^42); scaling in FP16 turned them into +-448 codes."""
+    x = torch.zeros(4, 512, device="cuda", dtype=torch.float16)
+    x[1] = torch.finfo(torch.float16).tiny
+    x[2] = torch.finfo(torch.float16).smallest_normal / 4  # subnormal
+    x[3].normal_()
+    x[3, :G] = 0.0
+    q, s = per_token_group_quant(
+        x, group_size=G, scale_ue8m0=True, column_major_scales=column_major
+    )
+    q_ref, exp_ref = ref_fp8_ue8m0(x, G)
+    assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(_decode_packed_exp(s, 512 // G), exp_ref)
 
 
 @pytest.mark.parametrize("poison,scale_ue8m0,masked", NON_FINITE_CASES)

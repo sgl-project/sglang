@@ -90,7 +90,6 @@ def _least_distortion_fit(
     ideal_w: float,
     image_h: int,
     image_w: int,
-    patch_size: int,
     minimum: int,
     maximum: int,
 ) -> tuple[int, int]:
@@ -152,7 +151,6 @@ def find_resize_target(
             ideal_w,
             image_h,
             image_w,
-            patch_size,
             minimum_tokens,
             maximum_tokens,
         )
@@ -686,6 +684,7 @@ class MuseSpark1xOmniMultimodalProcessor(
     MediaArtifactCacheMixin, BaseMultimodalProcessor
 ):
     models = [MuseSparkForConditionalGeneration]
+    pixel_values_in_model_dtype = True
     gpu_image_decode = False
     # Decode on CPU even when optional GPU resizing is enabled. Decoder worker
     # threads otherwise create a context on the default GPU before the explicit
@@ -770,6 +769,7 @@ class MuseSpark1xOmniMultimodalProcessor(
                 feature, token_count = preprocess_image(
                     entry.media, self.preprocess_config
                 )
+                feature = self._cast_pixel_values(feature)
                 cpu_feature = feature.cpu()
                 keep_device = self.keep_mm_features_on_device and feature.is_cuda
                 artifacts.append(
@@ -1079,12 +1079,18 @@ class MuseSpark1xOmniMultimodalProcessor(
         )
         with context:
             images = [
-                preprocess_image(value, self.preprocess_config)
-                for value in (loaded.images or [])
+                (self._cast_pixel_values(feature), token_count)
+                for feature, token_count in (
+                    preprocess_image(value, self.preprocess_config)
+                    for value in (loaded.images or [])
+                )
             ]
             videos = [
-                preprocess_video(value, self.preprocess_config)
-                for value in (loaded.videos or [])
+                replace(video, tensor=self._cast_pixel_values(video.tensor))
+                for video in (
+                    preprocess_video(value, self.preprocess_config)
+                    for value in (loaded.videos or [])
+                )
             ]
             audios = [
                 preprocess_audio(value, self.audio_samples_per_token)

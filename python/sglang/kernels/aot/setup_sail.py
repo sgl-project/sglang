@@ -75,11 +75,21 @@ ALL_REPOS = [
 
 # ======================= Version ======================= #
 def _get_version():
-    with open(root / "pyproject_sail.toml") as f:
-        for line in f:
-            if line.startswith("version"):
-                return line.split("=")[1].strip().strip('"')
-    return "0.0.0"
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib
+
+    for name in ("pyproject_upstream.toml", "pyproject.toml"):
+        path = root / name
+        if path.is_file():
+            with open(path, "rb") as f:
+                version = tomllib.load(f).get("project", {}).get("version")
+            if isinstance(version, str) and version:
+                return version
+    raise RuntimeError(
+        f"Failed to determine sglang-kernel version from {root / 'pyproject.toml'}"
+    )
 
 
 # ======================= Build Configuration ======================= #

@@ -72,6 +72,31 @@ class BuildRaggedVerifyWindow:
         verify_num_draft_tokens: int,
         model_runner,
     ) -> RaggedVerifyWindow:
+        if _is_npu:
+            from sgl_kernel_npu.operators.speculative import (
+                build_ragged_verify_window_triton as npu_build_ragged_verify_window_triton,
+            )
+
+            assert layout.verify_lens.shape[0] == bs
+            positions, verify_cache_loc, verify_ids, window_index = (
+                npu_build_ragged_verify_window_triton(
+                    verify_lens=layout.verify_lens,
+                    prefix_lens=batch.seq_lens,
+                    req_pool_indices=batch.req_pool_indices,
+                    req_to_token=model_runner.req_to_token_pool.req_to_token,
+                    draft_block_ids=draft_block_ids,
+                    draft_tokens=draft_tokens,
+                    padded_total=layout.graph_num_tokens,
+                    verify_num_draft_tokens=verify_num_draft_tokens,
+                )
+            )
+            return RaggedVerifyWindow(
+                positions=positions,
+                verify_cache_loc=verify_cache_loc,
+                verify_ids=verify_ids,
+                window_index=window_index,
+            )
+
         return build_ragged_verify_window_triton(
             batch=batch,
             layout=layout,

@@ -215,13 +215,6 @@ class UnlimitedOcrCropTransfer:
         self.reserved_items += 1
         return True
 
-    def prefetch_items(self, items: list[object], dtype: torch.dtype) -> None:
-        """Prepare crops from multimodal items before model execution."""
-        self.prefetch_sources(
-            sources=[item.model_specific_data.get("images_crop") for item in items],
-            dtype=dtype,
-        )
-
     def prefetch_requests(self, requests) -> None:
         """Prepare crops from scheduler-published requests."""
         if self.model_dtype is None:

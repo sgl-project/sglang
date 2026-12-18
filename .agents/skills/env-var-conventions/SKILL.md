@@ -1,15 +1,20 @@
 ---
 name: env-var-conventions
-description: Conventions for SGLang environment variables — where to define, how to access, how to name, and how to deprecate. Use when adding, renaming, or reviewing any `SGLANG_*` environment variable (or migrating a legacy `SGL_*` alias), or when touching `python/sglang/srt/environ.py`.
+description: Define, access, rename, consolidate or retire SGLang environment variables. Use for SGLANG_* keys, legacy SGL_* aliases, SRT descriptors in srt/environ.py, and preserving parser behavior in multimodal_gen/envs.py.
 ---
 
 # Environment Variables — Conventions
 
-Apply this skill when adding, renaming, or reviewing any sglang-owned environment variable (`SGLANG_*`, or a legacy `SGL_*` alias being phased out), or when touching `python/sglang/srt/environ.py`.
+Identify the owning registry before changing a `SGLANG_*` variable. The
+`Envs` rules below apply to SRT. Diffusion also has a lazy registry in
+`python/sglang/multimodal_gen/envs.py`. Preserve its lookup timing and
+per-key parsers. For example, diffusion's `get_bool_env_var` strips whitespace,
+accepts `t`/`f` and warns once per key on invalid input before returning false.
+SRT's `EnvBool` raises on invalid input. Keep these contracts separate.
 
 ## Rule 1 — Define in the `Envs` class in `python/sglang/srt/environ.py`
 
-All sglang-owned env vars live as `EnvField` descriptors on the `Envs` class. Never add a new `os.getenv("SGLANG_...")`, `get_bool_env_var("SGLANG_...")`, or `get_int_env_var("SGLANG_...")` call site — the helpers in `python/sglang/srt/utils/common.py` carry an explicit `FIXME: move your environment variable to sglang.srt.environ` and exist only for pre-existing call sites.
+SRT-owned env vars live as `EnvField` descriptors on the `Envs` class. Never add a new `os.getenv("SGLANG_...")`, `get_bool_env_var("SGLANG_...")`, or `get_int_env_var("SGLANG_...")` call site — the helpers in `python/sglang/srt/utils/common.py` carry an explicit `FIXME: move your environment variable to sglang.srt.environ` and exist only for pre-existing call sites.
 
 Group the new entry under an existing section comment (e.g. `# Logging Options`, `# Scheduler: recv interval`, `# Flashinfer`). Add a new section comment only when none fits — never drop a new entry at the bottom of an unrelated block.
 
@@ -31,7 +36,7 @@ The rule of thumb: if the value's lifecycle is owned by sglang code (we read it,
 
 | Type | Use for |
 |---|---|
-| `EnvBool(default)` | boolean flag |
+| `EnvBool(default)` | boolean flag; accepts `true`/`1`/`yes`/`y`/`on` and `false`/`0`/`no`/`n`/`off`, case-insensitive |
 | `EnvInt(default)` | integer |
 | `EnvFloat(default)` | float |
 | `EnvStr(default)` | string |
@@ -75,10 +80,10 @@ if envs.SGLANG_FOO.get():
 
 | Method | Use |
 |---|---|
-| `.get()` | Read value (parsed). Returns `default` if unset, or `None` if explicitly set to None. |
+| `.get()` | Read value (parsed). Returns `default` if unset, or `None` if explicitly set to None. An empty value reads as unset, except for `EnvStr` and `EnvTuple`. Raises `ValueError` naming the variable when the value does not parse; server startup parses every set variable first (`validate_env_values`). |
 | `.set(value)` | Set value. `set(None)` flips the internal `_set_to_none` flag so the next `.get()` returns `None`, not `default`. |
 | `.clear()` | Unset entirely. Next `.get()` returns `default`. |
-| `.is_set()` | True iff the key is present in `os.environ` (regardless of value, including the explicit-None case). |
+| `.is_set()` | True iff the key is present in `os.environ` (including the explicit-None case) and, for a type other than `EnvStr` and `EnvTuple`, its value is not empty. |
 | `.override(value)` | Context manager — set on enter, restore exactly what was there on exit. Use this in tests. |
 
 The `_set_to_none` distinction matters: `clear()` → `is_set()=False, get()=default`; `set(None)` → `is_set()=True, get()=None`. A few descriptors (e.g. `SGLANG_TEST_MAX_RETRY = EnvInt(None)`, `SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)`) rely on this to distinguish "user opted out" from "default applies".
@@ -178,9 +183,23 @@ _DEPRECATED_ENVS = {
 
 When the deprecation period ends, delete the alias or the `_DEPRECATED_ENVS` entry and add the old name to `REMOVED_ENVS` in `environ.py` with what to use instead; server startup stops while it is still set (`validate_removed_options`).
 
-A var that only restated the hardware, or only killed an architecture-gated default, is deleted outright with its whole footprint; see the code-cleanup skill's catalog.
+Before retiring a hardware selector or kill switch, check external launchers,
+vendor readers, documented overrides, model defaults and CI controls. A working
+override changes behavior even if the automatic choice matches its default.
+Keep it during a pure refactor. See [code-cleanup](../code-cleanup/patterns.md) C1.
 
-Don't silently flip a default during a rename. If the new default disagrees with the old one, that's a behavior change — call it out in the PR body separately from the rename.
+### Verify a refactor
+
+- Run the same inputs against the real parser and consumer on both trees.
+  Cover unset, empty, valid, invalid and conflicting alias/current values.
+  Compare values and types, precedence, warnings and exception types/messages.
+- For SRT, exercise nested `override` blocks and restoration after exceptions.
+  Start a fresh process with `SGLANG_OPT_FREEZE_ENV_READS=1` and call
+  `freeze_env_reads()`. Check invalidation after `set`, `clear` and `override`
+  and child-process inheritance where applicable.
+- For generated config tables, compare the actual constructed configs, including
+  request overrides and primary/secondary model defaults (#58086). A change
+  in defaults during a rename belongs in a separate behavior change.
 
 ## Rule 6 — Env var vs CLI flag
 

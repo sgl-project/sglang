@@ -4,7 +4,7 @@ Controller behavior.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
@@ -16,10 +16,28 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 
+def device_kv_slots(
+    indices: torch.Tensor, rotation_phase: Optional[int]
+) -> torch.Tensor | tuple[torch.Tensor, int]:
+    """Tag a page-aligned run of device KV slots with the rotation phase of its
+    first page under logical-page KV sharding (the Rust binding returns the same
+    pair): page k is owned by class ``(rotation_phase + k) % shard_size``, so
+    the free types each page's owner on the host instead of reading the slots
+    back. Without sharding (None) keep the bare tensor."""
+    return indices if rotation_phase is None else (indices, rotation_phase)
+
+
+def unpack_device_kv_slots(
+    item: torch.Tensor | tuple[torch.Tensor, int],
+) -> tuple[torch.Tensor, Optional[int]]:
+    """The slots of a device free item and their rotation phase (None untagged)."""
+    return item if isinstance(item, tuple) else (item, None)
+
+
 class FreeDeviceKV(msgspec.Struct, frozen=True):
     """Free unreferenced device KV slots (a SWA-aware combined free)."""
 
-    indices: list[torch.Tensor]
+    indices: list[torch.Tensor | tuple[torch.Tensor, int]]
 
 
 class FreeDeviceKVFullOnly(msgspec.Struct, frozen=True):
@@ -56,7 +74,7 @@ class UpdatePendingBackupOnNodeSplit(ComponentAction, frozen=True):
 class FreeComponentDeviceSlot(ComponentAction, frozen=True):
     """Free only the given ``component_type``'s device KV slots."""
 
-    indices: list[torch.Tensor]
+    indices: list[torch.Tensor | tuple[torch.Tensor, int]]
     component_type: ComponentType
 
 

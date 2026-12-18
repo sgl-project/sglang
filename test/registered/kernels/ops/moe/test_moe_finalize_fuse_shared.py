@@ -14,7 +14,7 @@ from sglang.kernels.ops.moe import moe_finalize_fuse_shared as finalize_ops
 from sglang.kernels.ops.moe.moe_finalize_fuse_shared import moe_finalize_fuse_shared
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 DEVICE = "cuda"
 WEIGHT_DTYPES = [torch.float32, torch.bfloat16]

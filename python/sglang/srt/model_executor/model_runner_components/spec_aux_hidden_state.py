@@ -117,10 +117,13 @@ def _check_capture_layer_ids_in_range(layer_ids, model_config: ModelConfig) -> N
             "--return-aux-hidden-state-layer-ids requires target num_hidden_layers "
             "in config."
         )
-    # Loop models: target layer ids span num_hidden_layers * num_loops.
-    num_layers = int(num_layers) * int(
-        getattr(model_config.hf_text_config, "num_loops", 1)
-    )
+    # Loop models: target layer ids index layer visits, not physical layers.
+    num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
+    if num_visits is None:
+        num_visits = int(num_layers) * int(
+            getattr(model_config.hf_text_config, "num_loops", 1)
+        )
+    num_layers = int(num_visits)
     out_of_range = [layer_id for layer_id in layer_ids if layer_id >= num_layers]
     if out_of_range:
         raise ValueError(
@@ -220,6 +223,10 @@ def _resolve_dflash_aux_hidden_state(
         dflash_draft_config = parse_dflash_draft_config(
             draft_hf_config=draft_model_config.hf_config
         )
+        _check_dflash_target_hidden_size(
+            draft_target_hidden_size=dflash_draft_config.target_hidden_size,
+            target_hidden_size=model_config.hidden_size,
+        )
         draft_num_layers = dflash_draft_config.require_num_layers()
         trained_target_layers = dflash_draft_config.num_target_layers
 
@@ -232,9 +239,12 @@ def _resolve_dflash_aux_hidden_state(
                 f"in config. Got target={target_num_layers}."
             )
         target_num_layers = int(target_num_layers)
-        # Loop models: target layer ids span num_hidden_layers * num_loops.
-        num_loops = getattr(model_config.hf_text_config, "num_loops", 1)
-        target_num_layers = target_num_layers * int(num_loops)
+        # Loop models: target layer ids index layer visits, not physical layers.
+        num_visits = getattr(model_config.hf_text_config, "num_layer_visits", None)
+        if num_visits is None:
+            num_loops = getattr(model_config.hf_text_config, "num_loops", 1)
+            num_visits = target_num_layers * int(num_loops)
+        target_num_layers = int(num_visits)
 
         if (
             trained_target_layers is not None
@@ -284,3 +294,16 @@ def _resolve_dflash_aux_hidden_state(
         config.draft_model_config = draft_model_config
         config.draft_kv_num_layers = int(draft_num_layers)
         config.dflash_target_layer_ids = target_layer_ids
+
+
+def _check_dflash_target_hidden_size(
+    *, draft_target_hidden_size: Optional[int], target_hidden_size: int
+) -> None:
+    if draft_target_hidden_size is not None and draft_target_hidden_size != int(
+        target_hidden_size
+    ):
+        raise ValueError(
+            "DFLASH draft expects a target with "
+            f"hidden_size={draft_target_hidden_size}, "
+            f"but the target model has hidden_size={target_hidden_size}."
+        )

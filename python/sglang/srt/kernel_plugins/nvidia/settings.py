@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Launch settings for the NVIDIA megakernel provider."""
+
+# the sglang.srt.plugins entry point that registers the specs
+ENTRY_POINT = "nvidia_megakernel"
+FLAG = "--enable-nvidia-megakernel"
+# The variables of Requirements.env that the flag sets to the spec's value when they
+# are unset, at argument resolution: SGLang reads each only when a model is built, in
+# the model processes started after it. A value the user set is kept and checked.
+FLAG_SETS_ENV = frozenset({"SGLANG_ENABLE_EMBED_REPLICATION"})

@@ -33,6 +33,9 @@ pub enum FinishKind {
     Length {
         #[serde(default)]
         length: Option<u64>,
+        /// Null when unset, as Python writes it; boxed so every [`ChunkEvent`] stays small.
+        #[serde(default)]
+        ignored_stop: Option<Box<IgnoredStop>>,
     },
     /// `FINISH_ABORT` — a scheduler-side termination. Boxed because it is by far
     /// the widest variant and the rarest: unboxed it would set the size of every
@@ -41,10 +44,17 @@ pub enum FinishKind {
     Abort(Box<AbortReason>),
 }
 
+/// A length finish's `ignored_stop`: with `ignore_eos`, the output length at
+/// which the first stop token would have ended the request.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct IgnoredStop {
+    pub position: u64,
+}
+
 /// The `FINISH_ABORT` payload. `status_code`/`err_type` are `None` for a plain
 /// abort and set for a request error (e.g. over-context → 400); Python emits all
 /// three keys, nulls included, so none of them is skipped on the way out.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortReason {
     #[serde(default)]
     pub message: Option<String>,
@@ -52,6 +62,50 @@ pub struct AbortReason {
     pub status_code: Option<u16>,
     #[serde(default)]
     pub err_type: Option<String>,
+    /// The `error` object a native stream ends on instead of its terminal
+    /// frame; never echoed in `finish_reason`. A value that is not an object
+    /// is dropped, so it cannot change how the abort is classified.
+    #[serde(default, deserialize_with = "error_frame", skip_serializing)]
+    pub error_frame: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Any other keys the scheduler wrote, echoed after the ones above.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AbortReason {
+    /// The message a client reads for this abort.
+    pub fn client_message(&self) -> &str {
+        self.message.as_deref().unwrap_or("request aborted")
+    }
+
+    /// The HTTP status a client reads for this abort: its `status_code`,
+    /// else 500.
+    pub(crate) fn http_status(&self) -> http::StatusCode {
+        self.status_code
+            .and_then(|code| http::StatusCode::from_u16(code).ok())
+            .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+fn error_frame<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ErrorFrameField {
+        Object(serde_json::Map<String, serde_json::Value>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(
+        match Option::<ErrorFrameField>::deserialize(deserializer)? {
+            Some(ErrorFrameField::Object(frame)) => Some(frame),
+            Some(ErrorFrameField::Other(_)) => {
+                tracing::warn!("ignoring non-object finish_reason.error_frame");
+                None
+            }
+            None => None,
+        },
+    )
 }
 
 /// A terminal finish reason exactly as `BaseFinishReason.to_json()`
@@ -102,10 +156,7 @@ impl FinishReason {
     /// into a semantic error event. A plain abort (no code) reads as `None`.
     pub fn abort_status(&self) -> Option<(u16, &str)> {
         match self {
-            FinishReason::Known(FinishKind::Abort(a)) => Some((
-                a.status_code?,
-                a.message.as_deref().unwrap_or("request aborted"),
-            )),
+            FinishReason::Known(FinishKind::Abort(a)) => Some((a.status_code?, a.client_message())),
             _ => None,
         }
     }
@@ -203,7 +254,8 @@ mod tests {
             serde_json::json!({"type": "stop", "matched": 9}),
             serde_json::json!({"type": "stop", "matched": "</s>"}),
             serde_json::json!({"type": "stop", "matched": [9, 10]}),
-            serde_json::json!({"type": "length", "length": 8}),
+            serde_json::json!({"type": "length", "length": 8, "ignored_stop": null}),
+            serde_json::json!({"type": "length", "length": 8, "ignored_stop": {"position": 2}}),
             serde_json::json!({
                 "type": "abort", "message": "Aborted",
                 "status_code": null, "err_type": null
@@ -219,6 +271,55 @@ mod tests {
                 "must classify, not fall back to Unknown: {wire}"
             );
             assert_eq!(serde_json::to_value(&parsed).unwrap(), wire);
+        }
+    }
+
+    /// An abort's other keys, as the scheduler's msgpack carries them, are
+    /// kept and echoed after its own; its `error_frame` is read but never
+    /// echoed.
+    #[test]
+    fn abort_extra_keys_round_trip_without_the_error_frame() {
+        let echoed = serde_json::json!({
+            "type": "abort", "message": "lost", "status_code": 503,
+            "err_type": "media", "origin": "backend-1",
+        });
+        let mut wire = echoed.clone();
+        wire["error_frame"] = serde_json::json!({"code": 503});
+        let packed = rmp_serde::to_vec_named(&wire).unwrap();
+        let parsed: FinishReason = rmp_serde::from_slice(&packed).unwrap();
+        let FinishReason::Known(FinishKind::Abort(abort)) = &parsed else {
+            panic!("must classify as an abort: {parsed:?}");
+        };
+        assert_eq!(
+            abort.error_frame.clone().map(serde_json::Value::from),
+            Some(serde_json::json!({"code": 503}))
+        );
+        assert_eq!(
+            serde_json::Value::from(abort.extra.clone()),
+            serde_json::json!({"origin": "backend-1"})
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), echoed);
+
+        // One that is not an object, a msgpack binary included, is dropped:
+        // the abort keeps its status.
+        let mut text = wire.clone();
+        text["error_frame"] = serde_json::json!("unavailable");
+        let mut binary: Vec<(rmpv::Value, rmpv::Value)> = echoed
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.as_str().into(), rmpv::ext::to_value(value).unwrap()))
+            .collect();
+        binary.push(("error_frame".into(), rmpv::Value::Binary(vec![0xff, 0x00])));
+        let mut packed_binary = Vec::new();
+        rmpv::encode::write_value(&mut packed_binary, &rmpv::Value::Map(binary)).unwrap();
+        for packed in [rmp_serde::to_vec_named(&text).unwrap(), packed_binary] {
+            let parsed: FinishReason = rmp_serde::from_slice(&packed).unwrap();
+            let FinishReason::Known(FinishKind::Abort(abort)) = &parsed else {
+                panic!("must classify as an abort: {parsed:?}");
+            };
+            assert_eq!(abort.error_frame, None);
+            assert_eq!(parsed.abort_status(), Some((503, "lost")));
         }
     }
 

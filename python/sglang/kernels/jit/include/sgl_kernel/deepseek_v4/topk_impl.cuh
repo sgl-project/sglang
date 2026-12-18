@@ -60,9 +60,15 @@ static_assert(SGL_TOPK_MODE >= 0 && SGL_TOPK_MODE <= 2, "SGL_TOPK_MODE must be 0
 #define SGL_TOPK_CONCAT_IMPL(a, b) a##b
 #define SGL_TOPK_CONCAT(a, b) SGL_TOPK_CONCAT_IMPL(a, b)
 #ifdef SGL_TOPK_SCORE_BF16
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
 #else
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#endif
+// Own namespace for the entry module, else it shares the default module's init_per_device flags.
+#ifdef SGL_TOPK_TRIGGER_AT_ENTRY
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_MODE_NAMESPACE_BASE, _entry)
+#else
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_MODE_NAMESPACE_BASE
 #endif
 
 namespace sglang {

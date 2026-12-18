@@ -34,16 +34,22 @@ from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
 from sglang.multimodal_gen.configs.sample.cosmos_dreams import (
     CosmosDreamsSamplingParams,
 )
+from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.registry import (
     _PIPELINE_REGISTRY,
     _discover_and_register_pipelines,
     _get_config_info,
+)
+from sglang.multimodal_gen.runtime.layers.parallel_conv import (
+    spatial_parallel_decode_disabled,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
 )
 from sglang.multimodal_gen.runtime.models.dits import cosmos_dreams
 from sglang.multimodal_gen.runtime.models.dits.cosmos_dreams import (
+    CosmosDreamsKVSlot,
+    CosmosDreamsTransformer,
     build_cosmos_dreams_position_ids,
     interleave_action_vision_tokens,
     null_action_token_slices,
@@ -57,12 +63,17 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     Cosmos3DecodingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.dreams import (
+    EXTRA_DECODED_OUTPUT,
+    EXTRA_STREAMED_OUTPUT_PATHS,
+    EXTRA_TARGET_LATENT_FRAMES,
+    EXTRA_UNSHARDED_DECODE,
     CausalDecodeQueue,
+    CosmosDreamsDecodingStage,
+    CosmosDreamsPrepareStage,
     CosmosDreamsRolloutStage,
-    _history_view,
+    FixedStepSchedules,
     _RolloutContext,
     actions_for_frames,
-    append_kv_history,
     closest_canvas,
     commit_clean_kv,
     crop_geometry_to_content,
@@ -81,6 +92,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     run_fixed_step_sde,
     sde_step_generator,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.kv_history import (
+    SelectedKVHistory,
+    new_kv_history,
+)
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.warmup_request_builder import (
     _lighter_valid_num_frames,
@@ -662,11 +678,12 @@ class TestCosmosDreamsPositionIds(unittest.TestCase):
             ),
             RecordOps() as ops,
         ):
-            _, _, v = cosmos_dreams._joint_attention(
+            kv = torch.zeros(2, 1, 20, 1, 2)
+            keys, values = kv
+            cosmos_dreams._joint_attention(
                 attention,
                 hidden,
-                prefix_k=torch.zeros(1, 0, 1, 2),
-                prefix_v=torch.zeros(1, 0, 1, 2),
+                kv_slot=CosmosDreamsKVSlot(keys, values, keys, values, kv),
                 cos_sin_cache=None,
                 rope_positions=None,
                 null_token_slices=slices,
@@ -674,7 +691,7 @@ class TestCosmosDreamsPositionIds(unittest.TestCase):
         self.assertEqual(ops.uploads(), [])
         expected = (hidden + 1).view(1, 20, 1, 2).clone()
         expected[:, [0, 1, 2, 3, 10, 11, 12, 13]] = 0.0
-        torch.testing.assert_close(v, expected, rtol=0, atol=0)
+        torch.testing.assert_close(values, expected, rtol=0, atol=0)
 
 
 class TestCosmosDreamsSdeSeeding(unittest.TestCase):
@@ -695,6 +712,66 @@ class TestCosmosDreamsSdeSeeding(unittest.TestCase):
         }
         self.assertEqual(len(seeds), 800)
 
+    def test_schedule_built_once_steps_like_one_rebuilt_for_every_chunk(self):
+        device = torch.device("cpu")
+        kept, rebuilt = (
+            FlowMatchEulerDiscreteScheduler(stochastic_sampling=True) for _ in range(2)
+        )
+        schedules = FixedStepSchedules(kept)
+        four_steps, two_steps = (1.0, 0.75, 0.5, 0.25), (1.0, 0.5)
+        noise = torch.Generator().manual_seed(0)
+        with mock.patch.object(
+            kept, "set_timesteps", wraps=kept.set_timesteps
+        ) as builds:
+            for chunk, t_list in enumerate(
+                (four_steps, two_steps, two_steps, four_steps, two_steps)
+            ):
+                steps = schedules.begin_chunk(t_list, device)
+                rebuilt.set_shift(1.0)
+                rebuilt.set_timesteps(sigmas=list(t_list), device=device)
+                self.assertEqual(len(steps), len(t_list))
+                ours = theirs = torch.randn(1, 2, 1, 4, 4, generator=noise)
+                for (timestep, forward_timestep), reference in zip(
+                    steps, rebuilt.timesteps, strict=True
+                ):
+                    self.assertEqual(forward_timestep.tolist(), [float(reference)])
+                    velocity = torch.randn(ours.shape, generator=noise)
+                    ours, theirs = (
+                        scheduler.step(
+                            velocity,
+                            step_timestep,
+                            sample,
+                            generator=torch.Generator().manual_seed(chunk),
+                            return_dict=False,
+                        )[0]
+                        for scheduler, step_timestep, sample in (
+                            (kept, timestep, ours),
+                            (rebuilt, reference, theirs),
+                        )
+                    )
+                self.assertTrue(torch.equal(ours, theirs), f"chunk {chunk}")
+        self.assertEqual(builds.call_count, 2)
+
+
+def _text_kv(layers: int = 2, text_tokens: int = 3) -> list:
+    return [
+        (
+            torch.full((1, text_tokens, 1, 1), -1.0),
+            torch.full((1, text_tokens, 1, 1), -1.0),
+        )
+        for _ in range(layers)
+    ]
+
+
+def _commit_labelled(history, label: float, tokens: int, *, tail_tokens=None) -> list:
+    slots = history.slots(tokens)
+    for slot in slots:
+        slot.chunk_keys.fill_(label)
+        slot.chunk_values.fill_(label)
+    read = slots[-1].keys[0, :, 0, 0].tolist()
+    history.commit(tokens, tail_tokens=tail_tokens)
+    return read
+
 
 class TestCosmosDreamsFixedStepSde(CustomTestCase):
     @staticmethod
@@ -704,7 +781,7 @@ class TestCosmosDreamsFixedStepSde(CustomTestCase):
 
         return run_fixed_step_sde(
             transformer,
-            scheduler,
+            FixedStepSchedules(scheduler),
             torch.ones(1, 2, 2, 2),
             t_list=sigmas,
             seed=42,
@@ -737,69 +814,182 @@ class TestCosmosDreamsFixedStepSde(CustomTestCase):
 
 class TestCosmosDreamsKVHistory(unittest.TestCase):
     def test_empty_retrieval_stays_empty_during_clean_commit(self):
-        kv = (torch.ones(1, 2, 1, 1), torch.ones(1, 2, 1, 1))
-        archive = [kv]
-        selected = _history_view(archive, [], tokens_per_frame=1)
-
-        def transformer(latent, timestep, *, history_kv, **kwargs):
-            self.assertEqual(history_kv[0][0].shape[1], 0)
-            return SimpleNamespace(current_kv=[(kv[0][:, :1], kv[1][:, :1])])
-
-        result = commit_clean_kv(
-            transformer,
-            torch.zeros(1, 1, 1, 1, 1),
-            history=archive,
-            read_history=selected,
-            dtype=torch.float32,
+        text_kv = _text_kv(layers=1, text_tokens=2)
+        archive = new_kv_history(
+            text_kv,
             tokens_per_frame=1,
             sink_frames=0,
             window_frames=4,
+            chunk_frames=1,
+            rollout_frames=4,
         )
-        self.assertEqual(result[0][0].shape[1], 3)
+        _commit_labelled(archive, 0.0, 1)
+        _commit_labelled(archive, 1.0, 1)
+        selected = SelectedKVHistory(
+            archive, text_kv, selected_tokens=2, chunk_tokens=1
+        ).select([], tokens_per_frame=1)
 
-    @staticmethod
-    def _frame_kv(frame: int, layers: int = 2, tokens_per_frame: int = 2):
-        value = torch.full((1, tokens_per_frame, 1, 1), float(frame))
-        return [(value.clone(), value.clone()) for _ in range(layers)]
+        def write_clean_kv(latent, *, kv_slots, **kwargs):
+            # Text plus the frame being refreshed: nothing was selected.
+            self.assertEqual(kv_slots[0].keys.shape[1], 3)
+            kv_slots[0].chunk_keys.fill_(2.0)
 
-    def _rollout(self, *, sink_frames: int, window_frames: int, frames: int = 5):
-        history = None
-        for frame in range(frames):
-            history = append_kv_history(
-                history,
-                self._frame_kv(frame),
-                tokens_per_frame=2,
-                sink_frames=sink_frames,
-                window_frames=window_frames,
-            )
-        return history
+        commit_clean_kv(
+            SimpleNamespace(write_clean_kv=write_clean_kv),
+            torch.zeros(1, 1, 1, 1, 1),
+            history=selected,
+            dtype=torch.float32,
+            tokens_per_frame=1,
+            window_frames=4,
+        )
+        self.assertEqual(archive.committed(0)[0][0, :, 0, 0].tolist(), [0.0, 1.0, 2.0])
 
-    def test_window_keeps_latest_frames(self):
-        history = self._rollout(sink_frames=0, window_frames=3)
-        self.assertEqual(len(history), 2)
-        for key, value in history:
-            torch.testing.assert_close(
-                key[0, :, 0, 0], torch.tensor([2.0, 2.0, 3.0, 3.0, 4.0, 4.0])
-            )
-            torch.testing.assert_close(key, value)
+    def test_clean_pass_writes_every_layers_kv_and_skips_the_last_attention(self):
+        calls = []
 
-    def test_sink_frames_survive_the_window(self):
-        history = self._rollout(sink_frames=1, window_frames=3)
-        torch.testing.assert_close(
-            history[0][0][0, :, 0, 0],
-            torch.tensor([0.0, 0.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]),
+        class Layer:
+            def __init__(self, index):
+                self.index = index
+
+            def __call__(self, hidden, *, kv_slot, **kwargs):
+                calls.append(("layer", self.index, hidden, kv_slot, kwargs))
+                return hidden + 1
+
+            def write_kv(self, hidden, *, kv_slot, **kwargs):
+                calls.append(("kv_only", self.index, hidden, kv_slot, kwargs))
+
+        transformer = SimpleNamespace(
+            gen_layers=[Layer(index) for index in range(3)],
+            _prepare_chunk=lambda *args, **kwargs: (0, {}),
+        )
+        ranges = ((2, 2, 3),)
+        CosmosDreamsTransformer.write_clean_kv(
+            transformer,
+            torch.zeros(1, 1, 1, 1, 1),
+            text_length=2,
+            kv_slots=["slot0", "slot1", "slot2"],
+            frame_start=0,
+            fps=30.0,
+            clean_frame_ranges=ranges,
+        )
+        self.assertEqual(
+            calls,
+            [
+                ("layer", 0, 0, "slot0", {"clean_frame_ranges": ranges}),
+                ("layer", 1, 1, "slot1", {"clean_frame_ranges": ranges}),
+                ("kv_only", 2, 2, "slot2", {}),
+            ],
         )
 
-    def test_layer_count_change_is_rejected(self):
-        history = self._rollout(sink_frames=0, window_frames=3, frames=1)
-        with self.assertRaises(ValueError):
-            append_kv_history(
+    def test_history_matches_sink_plus_tail_through_slides_and_moves(self):
+        tokens, sink_frames, window_frames = 2, 2, 5
+        text_kv = _text_kv()
+        history = new_kv_history(
+            text_kv,
+            tokens_per_frame=tokens,
+            sink_frames=sink_frames,
+            window_frames=window_frames,
+            chunk_frames=3,
+            rollout_frames=None,
+        )
+        kept: list[float] = []
+        for frame in range(60):
+            chunk_frames = 1 + frame % 3
+            # Tails alternate like a transfer rollout's control and RGB commits.
+            tail_frames = window_frames - frame % 2
+            label = float(frame)
+            read = _commit_labelled(
                 history,
-                self._frame_kv(1, layers=3),
+                label,
+                chunk_frames * tokens,
+                tail_tokens=tail_frames * tokens,
+            )
+            chunk = [label] * (chunk_frames * tokens)
+            self.assertEqual(read, [-1.0] * 3 + kept + chunk, msg=f"frame {frame}")
+            kept = kept + chunk
+            bound = (sink_frames + tail_frames) * tokens
+            if len(kept) > bound:
+                kept = kept[: sink_frames * tokens] + kept[-tail_frames * tokens :]
+            for layer in range(len(text_kv)):
+                key, value = history.committed(layer)
+                self.assertEqual(key[0, :, 0, 0].tolist(), kept)
+                self.assertEqual(value[0, :, 0, 0].tolist(), kept)
+        # Open-ended growth steps stay bounded by the initial history room.
+        long_history = new_kv_history(
+            _text_kv(layers=1, text_tokens=2),
+            tokens_per_frame=1,
+            sink_frames=2,
+            window_frames=64,
+            chunk_frames=2,
+            rollout_frames=None,
+        )
+        for step in range(1, 21):
+            chunk = 1 if step == 1 else 2
+            long_history.slots(chunk)
+            long_history.commit(chunk, tail_tokens=64)
+        self.assertEqual(long_history._capacity, 56)
+
+    def test_rollout_inside_its_window_gets_exactly_its_length(self):
+        history = new_kv_history(
+            _text_kv(),
+            tokens_per_frame=2,
+            sink_frames=0,
+            window_frames=226,
+            chunk_frames=2,
+            rollout_frames=5,
+        )
+        for frame in range(4):
+            _commit_labelled(history, float(frame), 2, tail_tokens=226 * 2)
+        self.assertEqual(history.slots(2)[0].keys.shape[1], 3 + 5 * 2)
+        with self.assertRaisesRegex(ValueError, "cannot take"):
+            history.slots(4)
+
+    def test_open_ended_session_needs_a_window(self):
+        with self.assertRaisesRegex(ValueError, "bounded"):
+            new_kv_history(
+                _text_kv(),
                 tokens_per_frame=2,
                 sink_frames=0,
-                window_frames=3,
+                window_frames=None,
+                chunk_frames=2,
+                rollout_frames=None,
             )
+
+    def test_full_history_rejects_requests_beyond_configured_limit(self):
+        stage = object.__new__(CosmosDreamsRolloutStage)
+        stage.profile = SimpleNamespace(history_mode="full", window_frames=2)
+        batch = SimpleNamespace(extra={EXTRA_TARGET_LATENT_FRAMES: 3}, num_frames=9)
+        with self.assertRaisesRegex(ValueError, "history_max_frames"):
+            stage._rollout(batch)
+
+    def test_frustum_requires_an_image_and_complete_archive(self):
+        """The selected working set assumes the archive retains every past
+        frame; sliding and image-free requests must fail before entering it.
+        """
+        stage = object.__new__(CosmosDreamsPrepareStage)
+        batch = SimpleNamespace(
+            sampling_params=SimpleNamespace(frustum_geometry={}), num_frames=9
+        )
+        for profile, has_image, message in (
+            (None, True, "history_mode='full'"),
+            (SimpleNamespace(history_mode="sliding"), True, "history_mode='full'"),
+            (SimpleNamespace(history_mode="full"), False, "conditioning image"),
+            (
+                SimpleNamespace(history_mode="full", window_frames=1, sink_frames=0),
+                True,
+                "whole rollout",
+            ),
+        ):
+            with self.subTest(profile=profile, has_image=has_image):
+                stage.profile = profile
+                with self.assertRaisesRegex(ValueError, message):
+                    stage._frustum_selector(
+                        batch, rows=None, target_frame=3, has_image=has_image
+                    )
+        batch.sampling_params.frustum_geometry = None
+        self.assertIsNone(
+            stage._frustum_selector(batch, rows=None, target_frame=3, has_image=False)
+        )
 
 
 class TestCosmosDreamsBatchedClean(CustomTestCase):
@@ -834,45 +1024,56 @@ class TestCosmosDreamsBatchedClean(CustomTestCase):
                 )
             )
 
-        def transformer(
-            latent, timestep, *, history_kv, text_kv, clean_frame_ranges, **kwargs
-        ):
+        def write_clean_kv(latent, *, kv_slots, clean_frame_ranges=None, **kwargs):
             # GEMM quality dispatch must see the request in both clean paths.
             self.assertIs(get_forward_context().forward_batch, context.forward_batch)
             hidden = latent.permute(0, 2, 3, 4, 1).flatten(1, 3)
-            current_kv = []
-            for layer, attention in enumerate(weights):
-                prefix_k, prefix_v = text_kv[layer]
-                if history_kv is not None:
-                    prefix_k = torch.cat([prefix_k, history_kv[layer][0]], dim=1)
-                    prefix_v = torch.cat([prefix_v, history_kv[layer][1]], dim=1)
-                output, k, v = cosmos_dreams._joint_attention(
+            for attention, kv_slot in zip(weights, kv_slots, strict=True):
+                output = cosmos_dreams._joint_attention(
                     attention,
                     hidden,
-                    prefix_k=prefix_k,
-                    prefix_v=prefix_v,
+                    kv_slot=kv_slot,
                     cos_sin_cache=None,
                     rope_positions=None,
                     null_token_slices=[],
                     clean_frame_ranges=clean_frame_ranges,
                 )
                 hidden = torch.tanh(hidden + output)
-                current_kv.append((k, v))
-            return SimpleNamespace(current_kv=current_kv)
 
         stage = object.__new__(CosmosDreamsRolloutStage)
-        stage.transformer = transformer
+        stage.transformer = SimpleNamespace(write_clean_kv=write_clean_kv)
         tokens = 3
+        text_kv = [(randn(1, 2, 1, 4), randn(1, 2, 1, 4)) for _ in weights]
         context = SimpleNamespace(
             forward_batch=SimpleNamespace(
                 sampling_params=SimpleNamespace(quality="lossless")
             ),
-            text_kv=[(randn(1, 2, 1, 4), randn(1, 2, 1, 4)) for _ in weights],
+            text_length=2,
             tokens_per_frame=tokens,
             dtype=torch.float64,
             fps=30.0,
             domain_ids=torch.tensor([0]),
         )
+
+        def archive(sink, window, past, frames, kv):
+            history = new_kv_history(
+                text_kv,
+                tokens_per_frame=tokens,
+                sink_frames=sink,
+                window_frames=window,
+                chunk_frames=frames,
+                rollout_frames=past + frames,
+            )
+            for slot, (keys, values) in zip(
+                history.slots(past * tokens), kv, strict=True
+            ):
+                slot.chunk_keys.copy_(keys)
+                slot.chunk_values.copy_(values)
+            history.commit(
+                past * tokens, tail_tokens=None if window is None else window * tokens
+            )
+            return history
+
         # Only the fused CUDA norm/RoPE dependency is bypassed; the production
         # clean entry, attention slicing and K/V append all run on CPU in FP64.
         with mock.patch.object(
@@ -902,7 +1103,7 @@ class TestCosmosDreamsBatchedClean(CustomTestCase):
                     stage.profile = SimpleNamespace(
                         sink_frames=sink, window_frames=window
                     )
-                    history = [
+                    kv = [
                         (
                             randn(1, past * tokens, 1, 4),
                             randn(1, past * tokens, 1, 4),
@@ -911,41 +1112,49 @@ class TestCosmosDreamsBatchedClean(CustomTestCase):
                     ]
                     latent = randn(1, 8, frames, 1, tokens)
                     action = torch.zeros(1, frames, 1)
-                    sequential = history
+                    sequential, batched = (
+                        archive(sink, window, past, frames, kv) for _ in range(2)
+                    )
+                    readers = [
+                        (
+                            history
+                            if selected is None
+                            else SelectedKVHistory(
+                                history,
+                                text_kv,
+                                selected_tokens=8 * tokens,
+                                chunk_tokens=frames * tokens,
+                            ).select(selected, tokens_per_frame=tokens)
+                        )
+                        for history in (sequential, batched)
+                    ]
                     for frame in range(frames):
-                        sequential = stage._commit_clean_chunk(
+                        stage._commit_clean_chunk(
                             context,
-                            sequential,
+                            readers[0],
                             latent[:, :, frame : frame + 1],
                             frame_idx=past + frame,
                             action=action[:, frame : frame + 1],
                             null_indexes=(),
-                            read_history=(
-                                None
-                                if selected is None
-                                else _history_view(
-                                    sequential,
-                                    selected + list(range(past, past + frame)),
-                                    tokens,
-                                )
-                            ),
                         )
-                    batched = stage._commit_clean_chunk(
+                    stage._commit_clean_chunk(
                         context,
-                        history,
+                        readers[1],
                         latent,
                         frame_idx=past,
                         action=action,
                         null_indexes=(),
-                        read_history=(
-                            None
-                            if selected is None
-                            else _history_view(history, selected, tokens)
-                        ),
                     )
-                    torch.testing.assert_close(
-                        batched, sequential, rtol=1e-12, atol=1e-12
+                    self.assertEqual(
+                        batched.committed_tokens, sequential.committed_tokens
                     )
+                    for layer in range(len(weights)):
+                        torch.testing.assert_close(
+                            batched.committed_kv(layer),
+                            sequential.committed_kv(layer),
+                            rtol=1e-12,
+                            atol=1e-12,
+                        )
 
 
 UNIFIED_FIELDS = [
@@ -1295,6 +1504,193 @@ class TestCosmosDreamsUnifiedContract(unittest.TestCase):
 
 
 class TestCosmosDreamsRuntime(unittest.TestCase):
+    def test_pre_encoded_video_keeps_action_prediction(self):
+        stage = object.__new__(Cosmos3DecodingStage)
+        batch = SimpleNamespace(
+            action_latents=torch.tensor([[[1.0, 2.0, 3.0]]]),
+            data_type=DataType.VIDEO,
+            extra={
+                "streamed_video_output_file_paths": ["video.mp4"],
+                "raw_action_dim": 2,
+            },
+            sampling_params=SimpleNamespace(
+                action_mode="forward_dynamics", action_stats_path=None
+            ),
+            metrics=None,
+            rollout_trajectory_data=None,
+        )
+        with mock.patch.object(stage, "log_info"):
+            result = stage.forward(batch, server_args=None)
+        self.assertEqual(result.output_file_paths, ["video.mp4"])
+        torch.testing.assert_close(result.action_pred, batch.action_latents[..., :2])
+        self.assertEqual(result.action_mode, "forward_dynamics")
+
+    def test_releasing_model_memory_drops_the_denoise_graph(self):
+        from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+            _release_device_state,
+        )
+
+        model = cosmos_dreams.CosmosDreamsTransformer.__new__(
+            cosmos_dreams.CosmosDreamsTransformer
+        )
+        torch.nn.Module.__init__(model)
+        runner = mock.Mock()
+        model.denoise_runner = runner
+        _release_device_state(model)
+        _release_device_state(model)
+        self.assertIsNone(model.denoise_runner)
+        runner.reset.assert_called_once()
+
+    def test_the_denoise_runner_path_matches_the_layer_loop(self):
+        """Running the GEN blocks through a denoise runner across two committed
+        chunks matches the plain layer loop, including real breakable CUDA graph
+        capture and replay when CUDA is available."""
+
+        def build_model(device, dtype):
+            generator = torch.Generator().manual_seed(0)
+
+            def randn(*shape):
+                return torch.randn(*shape, generator=generator, dtype=dtype).to(device)
+
+            def attend(q, k, v):
+                return torch.nn.functional.scaled_dot_product_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    enable_gqa=True,
+                ).transpose(1, 2)
+
+            layers = []
+            for index in range(2):
+                layer = cosmos_dreams.CosmosDreamsGenDecoderLayer.__new__(
+                    cosmos_dreams.CosmosDreamsGenDecoderLayer
+                )
+                torch.nn.Module.__init__(layer)
+                qkv, output = randn(8, 16) * 0.2, randn(8, 8) * 0.2
+                layer.layer_idx = index
+                layer.input_layernorm = torch.nn.Identity()
+                layer.post_attention_layernorm = torch.nn.Identity()
+                layer.mlp = torch.tanh
+                norm_stub = SimpleNamespace(
+                    weight=torch.ones(4, device=device, dtype=dtype),
+                    variance_epsilon=1e-6,
+                )
+                layer.cross_attention = SimpleNamespace(
+                    local_num_attention_heads=2,
+                    local_num_key_value_heads=1,
+                    head_dim=4,
+                    norm_q=norm_stub,
+                    norm_k=norm_stub,
+                    to_qkv=lambda x, w=qkv: (x @ w, None),
+                    to_out=lambda x, w=output: (x @ w, None),
+                    attn=attend,
+                )
+                layers.append(layer)
+
+            model = CosmosDreamsTransformer.__new__(CosmosDreamsTransformer)
+            torch.nn.Module.__init__(model)
+            model.gen_layers = layers
+            model.norm_moe_gen = torch.nn.Identity()
+            model.action_tokens_per_frame = 0
+            model._patch_count = lambda latent_h, latent_w: 3
+            model.proj_out = lambda hidden: (hidden, None)
+            model.unpatchify = lambda video, *shape: video
+            layer_kwargs = {
+                "cos_sin_cache": torch.ones(1, 4, device=device, dtype=dtype),
+                "rope_positions": None,
+                "null_token_slices": [],
+            }
+            model._prepare_chunk = lambda latent, *args, **kwargs: (
+                latent.permute(0, 2, 3, 4, 1).flatten(1, 3),
+                layer_kwargs,
+            )
+            chunks = [randn(1, 8, 2, 1, 3), randn(1, 8, 2, 1, 3)]
+            text_kv = [(randn(1, 2, 1, 4), randn(1, 2, 1, 4)) for _ in layers]
+            return model, chunks, text_kv
+
+        def run_two_chunks(model, chunks, text_kv, denoise_runner, *, with_ctx=False):
+            from contextlib import nullcontext
+
+            from sglang.multimodal_gen.runtime.managers.forward_context import (
+                set_forward_context,
+            )
+
+            history = new_kv_history(
+                text_kv,
+                tokens_per_frame=3,
+                sink_frames=1,
+                window_frames=None,
+                chunk_frames=2,
+                rollout_frames=4,
+            )
+            videos = []
+            kvs = []
+            with mock.patch.object(
+                cosmos_dreams, "_apply_qwen3_qk_norm_rope", lambda q, k, *args: (q, k)
+            ):
+                for idx, chunk in enumerate(chunks):
+                    slots = history.slots(6)
+                    ctx = (
+                        set_forward_context(
+                            current_timestep=0,
+                            attn_metadata=None,
+                            forward_batch=SimpleNamespace(is_warmup=(idx == 0)),
+                        )
+                        if with_ctx
+                        else nullcontext()
+                    )
+                    with ctx:
+                        output = model.forward(
+                            chunk,
+                            torch.tensor([0.5], device=chunk.device),
+                            text_length=2,
+                            kv_slots=slots,
+                            frame_start=idx * 2,
+                            fps=30.0,
+                            denoise_runner=denoise_runner,
+                        )
+                    videos.append(output.video.clone())
+                    kvs.append(torch.stack([slot.chunk_kv.clone() for slot in slots]))
+                    history.commit(6)
+            return videos, kvs
+
+        model, chunks, text_kv = build_model(torch.device("cpu"), torch.float64)
+        videos, kvs = run_two_chunks(model, chunks, text_kv, None)
+        replayed, replayed_kvs = run_two_chunks(
+            model, chunks, text_kv, lambda hidden: model.denoise_blocks(hidden)
+        )
+        for video, rep, kv, rep_kv in zip(videos, replayed, kvs, replayed_kvs):
+            self.assertTrue(torch.equal(rep, video))
+            self.assertTrue(torch.equal(rep_kv, kv))
+            self.assertGreater(float(kv.abs().sum()), 0.0)
+        self.assertFalse(torch.equal(videos[0], videos[1]))
+
+        if torch.cuda.is_available():
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+                DiffusionBreakableCudaGraphRunner,
+            )
+
+            device = torch.device("cuda")
+            cuda_model, cuda_chunks, cuda_text_kv = build_model(device, torch.float32)
+            runner = DiffusionBreakableCudaGraphRunner(
+                cuda_model.denoise_blocks, device
+            )
+            before_captures = runner.num_captures
+            try:
+                eager_videos, eager_kvs = run_two_chunks(
+                    cuda_model, cuda_chunks, cuda_text_kv, None
+                )
+                graph_videos, graph_kvs = run_two_chunks(
+                    cuda_model, cuda_chunks, cuda_text_kv, runner, with_ctx=True
+                )
+                self.assertEqual(len(runner.entries), 1)
+                self.assertEqual(runner.num_captures, before_captures + 1)
+            finally:
+                runner.reset(disabled_reason="unit test cleanup")
+            for ev, gv, ek, gk in zip(eager_videos, graph_videos, eager_kvs, graph_kvs):
+                torch.testing.assert_close(gv, ev, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(gk, ek, rtol=1e-5, atol=1e-5)
+
     def test_scalar_domain_tensor_is_reused_across_chunks(self):
         domains = torch.tensor([2], dtype=torch.long)
         context = _RolloutContext(
@@ -1387,7 +1783,9 @@ class TestCosmosDreamsRuntime(unittest.TestCase):
         for mode in ("component-offload", "snapshot-offload", "layerwise-offload"):
             with self.subTest(mode=mode):
                 args.component_residency = {"vae": mode}
-                self.assertIsNone(stage._decode_queue(torch.device("cuda")))
+                self.assertIsNone(
+                    stage._decode_queue(torch.device("cuda"), SimpleNamespace())
+                )
                 self.assertEqual(
                     [use.component_name for use in stage.component_uses(args)],
                     ["transformer"],
@@ -1397,6 +1795,197 @@ class TestCosmosDreamsRuntime(unittest.TestCase):
             [use.component_name for use in stage.component_uses(args)],
             ["transformer", "vae"],
         )
+
+
+class TestCosmosDreamsRolloutStreams(unittest.TestCase):
+    def test_streams_are_made_once_and_reused_across_requests(self):
+        """A stream made per request strands the previous request's freed memory."""
+        with mock.patch.object(ServerArgs, "__post_init__", lambda self: None):
+            args = ServerArgs(model_path="unused", pipeline_config=CosmosDreamsConfig())
+        args.component_residency = {"vae": "resident"}
+        stage = object.__new__(CosmosDreamsRolloutStage)
+        stage.server_args = args
+        stage.overlap_vae_decode = True
+        stage.vae = None
+        stage._decode_stream = None
+        batch = SimpleNamespace(sampling_params=SimpleNamespace(quality="exact"))
+        dreams = (
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."
+            "cosmos3_simulation.dreams"
+        )
+        with (
+            mock.patch(
+                "torch.cuda.Stream", side_effect=lambda **kwargs: object()
+            ) as make_stream,
+            mock.patch(
+                f"{dreams}.CausalDecodeQueue",
+                side_effect=lambda vae, **kwargs: SimpleNamespace(**kwargs),
+            ),
+            mock.patch.object(
+                CosmosDreamsRolloutStage, "_streamed_encoder", return_value=None
+            ),
+        ):
+            first = stage._decode_queue(torch.device("cuda"), batch)
+            batch.sampling_params.quality = "lossless"
+            second = stage._decode_queue(torch.device("cuda"), batch)
+            self.assertEqual((first.quality, second.quality), ("exact", "lossless"))
+            self.assertIs(first.stream, second.stream)
+            self.assertEqual(make_stream.call_count, 1)
+
+
+class TestCosmosDreamsStreamedOutput(unittest.TestCase):
+    def test_decoding_stage_gets_a_path_frames_or_nothing(self):
+        stage = object.__new__(CosmosDreamsRolloutStage)
+
+        def hand_over(encoder, frames="frames"):
+            batch = SimpleNamespace(extra={})
+            queue = SimpleNamespace(submitted=1, encoder=encoder, finish=lambda: frames)
+            with mock.patch.object(CosmosDreamsRolloutStage, "log_info"):
+                stage._hand_over_decode(batch, queue)
+            return batch.extra
+
+        saved = SimpleNamespace(finish=lambda: ["out.mp4"])
+        failed = SimpleNamespace(finish=lambda: None)
+        self.assertEqual(hand_over(saved), {EXTRA_STREAMED_OUTPUT_PATHS: ["out.mp4"]})
+        self.assertEqual(hand_over(failed), {EXTRA_UNSHARDED_DECODE: True})
+        self.assertEqual(hand_over(None), {EXTRA_DECODED_OUTPUT: "frames"})
+
+        decoding = object.__new__(CosmosDreamsDecodingStage)
+        batch = SimpleNamespace(
+            extra={EXTRA_STREAMED_OUTPUT_PATHS: ["out.mp4"]},
+            metrics=None,
+            rollout_trajectory_data=None,
+        )
+        with mock.patch.object(Cosmos3DecodingStage, "forward") as decode:
+            output = decoding.forward(batch, None)
+            self.assertEqual(
+                (output.output, output.output_file_paths), (None, ["out.mp4"])
+            )
+            decode.assert_not_called()
+            batch.extra.clear()
+            decoding.forward(batch, None)
+            decode.assert_called_once()
+        disabled = []
+        with mock.patch.object(
+            Cosmos3DecodingStage,
+            "forward",
+            side_effect=lambda *args: disabled.append(
+                spatial_parallel_decode_disabled()
+            ),
+        ):
+            for extra in ({EXTRA_UNSHARDED_DECODE: True}, {}):
+                batch.extra = extra
+                decoding.forward(batch, None)
+        self.assertEqual(disabled, [True, False])
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA decode stream")
+class TestCosmosDreamsEncodedDecode(CustomTestCase):
+    def test_enabled_nvenc_creates_causal_decode_encoder(self):
+        """The NVENC flag must reach the Bimanual decode queue at runtime."""
+        vae = torch.nn.Linear(1, 1, device="cuda")
+        vae.config = SimpleNamespace(latents_mean=[0], latents_std=[1])
+        vae.reset_causal_decode_state = lambda: None
+        stage = object.__new__(CosmosDreamsRolloutStage)
+        stage.vae = vae
+        stage.overlap_vae_decode = True
+        stage._decode_stream = None
+        stage.server_args = SimpleNamespace(
+            should_start_component_on_cpu=lambda _: False
+        )
+        batch = SimpleNamespace(
+            fps=24,
+            num_frames=1,
+            output_compression=None,
+            sampling_params=SimpleNamespace(quality="exact"),
+        )
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages."
+                "model_specific_stages.cosmos3_simulation.dreams.streamed_video_output_path",
+                return_value="/tmp/bimanual.mp4",
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
+                return_value=True,
+            ),
+        ):
+            with stage._decode_queue(torch.device("cuda"), batch) as queue:
+                self.assertIsNotNone(queue.encoder)
+                self.assertTrue(queue.encoder._use_nvenc)
+        with (
+            mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages."
+                "model_specific_stages.cosmos3_simulation.dreams.streamed_video_output_path",
+                return_value="/tmp/bimanual.mp4",
+            ),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "supports_nvenc",
+                return_value=False,
+            ),
+        ):
+            with stage._decode_queue(torch.device("cuda"), batch) as queue:
+                self.assertIsNotNone(queue.encoder)
+                self.assertFalse(queue.encoder._use_nvenc)
+
+    def test_encoder_sees_final_gpu_frames_and_aborts_on_failure(self):
+        class IdentityVAE(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1, device="cuda"))
+                self.config = SimpleNamespace(
+                    latents_mean=[0, 0, 0], latents_std=[1, 1, 1]
+                )
+
+            def reset_causal_decode_state(self):
+                pass
+
+            def causal_decode(self, latents):
+                return latents.clamp(-1, 1)
+
+        class Collector:
+            def __init__(self):
+                self.frames = []
+                self.aborted = False
+
+            def __call__(self, frames):
+                self.frames.append(frames.clone())
+
+            def abort(self):
+                self.aborted = True
+
+        vae = IdentityVAE()
+        latents = torch.linspace(-1, 1, 96, device="cuda").reshape(1, 3, 2, 4, 4)
+        collector = Collector()
+        with CausalDecodeQueue(
+            vae, device=torch.device("cuda"), encoder=collector
+        ) as queue:
+            for chunk in latents.split(1, dim=2):
+                queue.submit(chunk)
+        self.assertEqual(queue.outputs, [])
+        self.assertFalse(collector.aborted)
+        with CausalDecodeQueue(vae, device=torch.device("cuda")) as host_queue:
+            for chunk in latents.split(1, dim=2):
+                host_queue.submit(chunk)
+        torch.testing.assert_close(
+            torch.cat(collector.frames, dim=2).cpu(),
+            host_queue.finish(),
+            rtol=0,
+            atol=0,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "injected failure"):
+            with CausalDecodeQueue(
+                vae, device=torch.device("cuda"), encoder=collector
+            ) as queue:
+                queue.submit(latents[:, :, :1])
+                raise RuntimeError("injected failure")
+        self.assertTrue(collector.aborted)
+        self.assertEqual(queue.outputs, [])
 
 
 class TestCosmosDreamsInferenceProfile(unittest.TestCase):
@@ -1587,17 +2176,22 @@ class TestCosmosDreamsInferenceProfile(unittest.TestCase):
             kv_cache_inference_size=cache_size,
             attention_sink_size=sinks,
         )
-        history = None
+        history = new_kv_history(
+            _text_kv(),
+            tokens_per_frame=tokens,
+            sink_frames=profile.sink_frames,
+            window_frames=profile.window_frames,
+            chunk_frames=1,
+            rollout_frames=40,
+        )
         for frame in range(40):
-            block = torch.full((1, tokens, 1, 1), float(frame))
-            history = append_kv_history(
+            _commit_labelled(
                 history,
-                [(block, block)],
-                tokens_per_frame=tokens,
-                sink_frames=profile.sink_frames,
-                window_frames=profile.window_frames,
+                float(frame),
+                tokens,
+                tail_tokens=profile.window_frames * tokens,
             )
-            kept = history[0][0][0, ::tokens, 0, 0].tolist()
+            kept = history.committed(0)[0][0, ::tokens, 0, 0].tolist()
             current = frame + 1
             rolling_start = max(sinks, current - (cache_size - sinks - 1))
             expected = list(range(min(sinks, current))) + list(
@@ -1807,6 +2401,55 @@ class TestCosmosDreamsPromptAndCanvas(unittest.TestCase):
         )
         torch.testing.assert_close(
             fitted[:, 2:, :], fitted[:, 1:2, :].expand(-1, 6, -1)
+        )
+
+
+class TestCosmosDreamsJointAttentionBackendDefault(unittest.TestCase):
+    def _default(self, *, is_cuda=True, is_sm120=False, is_blackwell=False):
+        with (
+            mock.patch.object(
+                cosmos_dreams.current_platform, "is_cuda", return_value=is_cuda
+            ),
+            mock.patch.object(
+                cosmos_dreams.current_platform, "is_sm120", return_value=is_sm120
+            ),
+            mock.patch.object(
+                cosmos_dreams.current_platform,
+                "is_blackwell",
+                return_value=is_blackwell,
+            ),
+        ):
+            return cosmos_dreams.default_joint_attention_backend()
+
+    def test_sm10x_keeps_the_platform_default(self):
+        self.assertIsNone(self._default(is_blackwell=True))
+
+    def test_sm12x_prefers_flashinfer_fa2(self):
+        self.assertIs(self._default(is_sm120=True), AttentionBackendEnum.FLASHINFER_FA2)
+
+    def test_other_cuda_parts_and_non_cuda_keep_the_platform_default(self):
+        self.assertIsNone(self._default())
+        self.assertIsNone(self._default(is_cuda=False, is_blackwell=True))
+
+    def test_cross_attention_passes_the_default_through(self):
+        with (
+            mock.patch.object(
+                cosmos_dreams,
+                "default_joint_attention_backend",
+                return_value=AttentionBackendEnum.FA,
+            ),
+            mock.patch.object(
+                cosmos_dreams.Cosmos3CrossAttention, "__init__", return_value=None
+            ) as init,
+        ):
+            cosmos_dreams.CosmosDreamsCrossAttention(
+                hidden_size=4096,
+                num_attention_heads=32,
+                num_key_value_heads=8,
+                head_dim=128,
+            )
+        self.assertIs(
+            init.call_args.kwargs["default_attention_backend"], AttentionBackendEnum.FA
         )
 
 

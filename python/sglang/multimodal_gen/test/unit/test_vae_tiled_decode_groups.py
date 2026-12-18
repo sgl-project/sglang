@@ -67,6 +67,54 @@ def test_tiled_decode_uses_its_sp_group(tmp_path):
     mp.spawn(_decode_in_sp_group, args=(rendezvous,), nprocs=4)
 
 
+class _CausalSumVAE(_IdentityVAE):
+    def _decode(self, z):
+        # depends on every earlier frame, so a temporal split shows up
+        return z.cumsum(dim=2)
+
+
+def _decode_spatial_tiles_in_sp_group(rank, rendezvous):
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        coordinator = SimpleNamespace(
+            world_size=2,
+            rank_in_group=rank,
+            device_group=dist.group.WORLD,
+            cpu_group=dist.group.WORLD,
+        )
+        config = VAEConfig(
+            arch_config=VAEArchConfig(
+                temporal_compression_ratio=1, spatial_compression_ratio=1
+            ),
+            tile_sample_min_height=2,
+            tile_sample_min_width=2,
+            tile_sample_stride_height=1,
+            tile_sample_stride_width=1,
+            tile_sample_min_num_frames=4,
+            tile_sample_stride_num_frames=3,
+            use_temporal_tiling=False,
+        )
+        vae = _CausalSumVAE(config)
+        z = torch.arange(63, dtype=torch.float32).reshape(1, 1, 7, 3, 3)
+        expected = vae.spatial_tiled_decode(z)
+        with patch.object(common, "get_sp_group", return_value=coordinator):
+            actual = vae.parallel_tiled_decode(z)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_parallel_decode_without_temporal_tiling_matches_spatial_tiles(tmp_path):
+    rendezvous = (tmp_path / "rendezvous").as_uri()
+    mp.spawn(_decode_spatial_tiles_in_sp_group, args=(rendezvous,), nprocs=2)
+
+
 def _scale(x, w):
     # The loop's tensor-times-Python-float runs in fp32 op-math on CUDA, which
     # is what _blend reproduces. ROCm's fp16 tensor-times-scalar kernel does not

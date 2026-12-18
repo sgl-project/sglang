@@ -5,9 +5,10 @@
 
 Only cached steps replay graphs: prefill runs eagerly and stores each layer's
 prefix K/V at its exact length, and a cached step reads nothing else of the
-prompt. The padder packs that K/V into one left-padded tensor per request
-(one input copy per replay) and drops the prefill-only inputs, so prompts
-of different lengths share one signature. The pad rows never reach attention or
+prompt. The padder packs that K/V into a private left-padded tensor per
+request and CFG branch. Consecutive replays on one graph can reuse the copy.
+Dropping prefill-only inputs lets different lengths share one signature.
+The pad rows never reach attention or
 RoPE: the DiT attends past them at a graph break, so replays stay bit-exact with
 the unpadded eager forward.
 """
@@ -55,11 +56,14 @@ def pad_qwen_image21_prompt_kwargs(
         rows = torch.stack(
             [tensor for cache in caches[0] for tensor in (cache["key"], cache["value"])]
         )
-        prefix_kv = rows.new_zeros(*rows.shape[:2], bucket, *rows.shape[3:])
+        # Keep a version counter even under serving inference mode. The graph
+        # can then detect changes without retaining or hashing this allocation.
+        with torch.inference_mode(False):
+            prefix_kv = rows.new_zeros(*rows.shape[:2], bucket, *rows.shape[3:])
         prefix_kv[:, :, bucket - seq :] = rows
         # Prefix K/V is immutable after prefill. Keep one bucket with the
         # request's cache, including when warmup visits several buckets.
-        packed = (bucket, prefix_kv, torch.tensor(bucket - seq))
+        packed = (bucket, prefix_kv, torch.tensor(bucket - seq, device="cpu"))
         caches[0][0]["bcg_prefix"] = packed
     _, prefix_kv, prefix_pad = packed
     return dict(

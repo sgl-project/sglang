@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
@@ -14,7 +14,6 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
     _asm_fp4_prequantized_input,
-    _asm_fp4_scale_swizzle_supported,
     _shuffle_asm_fp4_act_scale,
     _swizzle_asm_fp4_scale,
 )
@@ -23,21 +22,6 @@ from sglang.test.test_utils import CustomTestCase
 
 
 class TestQuarkMxfp4AsmScaleLayout(CustomTestCase):
-    def test_supported_shape(self):
-        scale = torch.empty((32, 8), dtype=torch.uint8)
-        self.assertTrue(_asm_fp4_scale_swizzle_supported(scale))
-
-    def test_rejects_unsupported_shapes(self):
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((16, 8), dtype=torch.uint8))
-        )
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((32, 4), dtype=torch.uint8))
-        )
-        self.assertFalse(
-            _asm_fp4_scale_swizzle_supported(torch.empty((1, 32, 8), dtype=torch.uint8))
-        )
-
     def test_swizzle_matches_aiter_tile_permutation(self):
         scale = torch.arange(32 * 8, dtype=torch.int32).view(32, 8)
         expected = (

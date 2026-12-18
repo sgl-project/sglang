@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qwen-Image 2.1 VAE decoder fast paths.
 
-Lossless, always on, verified bit-exact against the original module chain on
-first sight and disabled on a mismatch:
+Bit-exact, on at every quality tier, verified against the original module
+chain on first sight and disabled on a mismatch:
 
 - ``FusedChannelRMSNormSiLU`` keeps aten's fp32 channel L2 norm and runs the
   normalize / scale / gamma / SiLU tail as one CUDA launch wherever the decoder
@@ -19,8 +19,8 @@ first sight and disabled on a mismatch:
   separate bias pass over the conv output disappears. The upsampler conv does the
   same through ``dup_up3d_add``'s bias input on the up block's shortcut add.
 
-Quality-gated (``quality="extra-high"`` / ``"high"``, decode-scoped through
-:class:`VaeFastPathGate`; changes rounding, so never on the lossless path):
+Quality-gated (``quality="lossless"`` / ``"high"``, decode-scoped through
+:class:`VaeFastPathGate`; changes rounding, so never on the ``exact`` path):
 
 - The decoder runs in ``channels_last`` so the cuDNN NHWC conv kernels no
   longer wrap every 3x3 conv in NCHW/NHWC transposes.
@@ -46,15 +46,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.jit.utils.compile.parallel import parallel_compile
 from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     bias_residual_add,
+    bias_residual_add_builder,
     can_use_bias_residual_add,
     can_use_channel_rmsnorm_finish_silu,
     can_use_channel_rmsnorm_silu_nhwc,
     can_use_nearest_upsample_nhwc,
     channel_rmsnorm_finish_silu,
     channel_rmsnorm_silu_nhwc,
+    channel_rmsnorm_silu_nhwc_builders,
     dup_up3d_add,
     nearest_upsample_nhwc,
 )
@@ -84,7 +87,7 @@ _FOLD_MIN_OUTPUT_ELEMENTS = 2**18
 
 
 class FusedChannelRMSNormSiLU(nn.Module):
-    """``SiLU(RMS_norm(x))``: fused NHWC kernel under the quality gate, fused lossless tail otherwise."""
+    """``SiLU(RMS_norm(x))``: fused NHWC kernel under the quality gate, fused bit-exact tail otherwise."""
 
     def __init__(self, norm: nn.Module, gate: VaeFastPathGate) -> None:
         super().__init__()
@@ -262,7 +265,7 @@ class FusedUpsample2xConv(nn.Sequential):
         self.register_buffer("_sgl_folded", None, persistent=False)
         self._sgl_folded_key = None
 
-    def _folded_weight(self, conv: nn.Conv2d) -> torch.Tensor:
+    def _folded_weight(self, conv: nn.Conv2d, pad_output: bool = False) -> torch.Tensor:
         weight = conv.weight
         key = (
             weight.data_ptr(),
@@ -270,9 +273,15 @@ class FusedUpsample2xConv(nn.Sequential):
             weight.dtype,
             weight.device,
             weight.is_contiguous(memory_format=torch.channels_last),
+            pad_output,
         )
         if self._sgl_folded is None or self._sgl_folded_key != key:
-            self._sgl_folded = fold_upsample2x_conv2d_weight(conv)
+            folded = fold_upsample2x_conv2d_weight(conv)
+            if pad_output:
+                folded = F.pad(folded, (0, 0, 0, 0, 0, 32)).contiguous(
+                    memory_format=torch.channels_last
+                )
+            self._sgl_folded = folded
             self._sgl_folded_key = key
         return self._sgl_folded
 
@@ -298,8 +307,24 @@ class FusedUpsample2xConv(nn.Sequential):
                 conv.dilation,
                 conv.groups,
             )
-        folded = self._folded_weight(conv)
-        return F.conv_transpose2d(x, folded, bias, stride=2, padding=1)
+        # SM103 selects a faster cuDNN engine for 320 output channels.
+        pad_output = (
+            self._sgl_gate.high
+            and not with_bias
+            and x.shape == (1, 288, 512, 512)
+            and conv.out_channels == 288
+            and x.dtype == torch.bfloat16
+            and x.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+            and x.is_contiguous(memory_format=torch.channels_last)
+            and torch.cuda.get_device_capability(x.device) == (10, 3)
+        )
+        folded = self._folded_weight(conv, pad_output)
+        output = F.conv_transpose2d(x, folded, bias, stride=2, padding=1)
+        if pad_output:
+            # The shortcut reads channel strides and writes the dense result.
+            return output[:, : conv.out_channels]
+        return output
 
 
 def _foldable_resample(module, upsample_cls) -> bool:
@@ -428,7 +453,7 @@ def _decoder_layout_forward(self, x, *args, **kwargs):
     want_channels_last = self._sgl_gate.enabled
     if want_channels_last != self._sgl_channels_last:
         # Layout swaps permute parameter memory only; flipping back restores the
-        # NCHW cuDNN kernel selection of the lossless path exactly.
+        # NCHW cuDNN kernel selection of the gate-off path exactly.
         self.to(
             memory_format=(
                 torch.channels_last if want_channels_last else torch.contiguous_format
@@ -463,6 +488,36 @@ def _install_norm_silu(decoder, gate, residual_block_cls, rms_norm_cls) -> int:
         decoder.nonlinearity = nn.Identity()
         count += 1
     return count
+
+
+def _first_decode_jit_builders(decoder, residual_block_cls) -> list:
+    """Factories of the JIT modules a decode at the default quality builds.
+
+    Each norm width, with and without the fused conv bias, is a module of its
+    own: nine ~5 s builds, one after another, inside the first decode of a
+    process with a cold JIT cache.
+    """
+    sites = []
+    for module in decoder.modules():
+        if (
+            type(module) is residual_block_cls
+            and type(module.norm1) is FusedChannelRMSNormSiLU
+        ):
+            conv1 = module.conv1
+            takes_bias = type(conv1) is FoldedPadConv2d and conv1.bias is not None
+            sites.append((module.norm1.gamma.numel(), False))
+            sites.append((module.norm2.gamma.numel(), takes_bias))
+    if type(decoder.norm_out) is FusedChannelRMSNormSiLU:
+        sites.append((decoder.norm_out.gamma.numel(), False))
+    return [*channel_rmsnorm_silu_nhwc_builders(sites), bias_residual_add_builder(True)]
+
+
+def _build_first_decode_jit_modules(decoder, residual_block_cls) -> None:
+    try:
+        parallel_compile(_first_decode_jit_builders(decoder, residual_block_cls))
+    except Exception as e:
+        # the first use builds the module again and reports the error
+        logger.debug("Qwen-Image 2.1 VAE: JIT prebuild failed: %s", e)
 
 
 def _replace_children(root: nn.Module, child_cls: type, make) -> int:
@@ -525,10 +580,11 @@ def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
     register_vae_fast_path_gate(vae, gate)
+    _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
     logger.info(
         "Qwen-Image 2.1 VAE: %d fused RMSNorm+SiLU sites, %d convs with folded padding, "
         "%d channels_last upsamplers, %d folded upsample+conv pairs "
-        "(channels_last decode and the fold at quality extra-high/high).",
+        "(channels_last decode and the fold at quality lossless/high).",
         n_norm,
         n_conv,
         n_up,

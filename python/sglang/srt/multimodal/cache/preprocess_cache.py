@@ -57,6 +57,14 @@ class CacheMiss(Generic[K, V]):
     should_compute: bool
 
 
+class MissAbandoned(RuntimeError):
+    """The computing caller gave up on a miss because another key failed.
+
+    The key itself may be fine, so a waiter can claim it again. It carries no
+    cause, so a waiter does not keep the failed caller's inputs alive.
+    """
+
+
 @dataclass
 class _Entry(Generic[V]):
     value: V
@@ -341,15 +349,37 @@ class MultimodalPreprocessCache(Generic[K, V]):
         keys: list[K],
         *,
         predicate: Optional[Callable[[K, V], bool]] = None,
+        abandoned_generation: Optional[int] = None,
+        join: bool = True,
     ) -> list[CacheLookup[V] | CacheMiss[K, V]]:
         """Return hits and single-flight miss handles in input-key order.
 
         For each missing key, one result has ``should_compute=True``. Repeated
         keys or concurrent callers receive handles with ``should_compute=False``
         and should call ``wait_for_miss`` instead of recomputing the value.
+
+        A caller claiming keys again after their owner abandoned them passes the
+        generation of those claims as ``abandoned_generation``. Once ``clear()``
+        has moved past it, every key is returned as a private miss of that
+        generation, so the result is not cached. With ``join=False``, a key
+        that another caller is computing is returned as a private miss instead
+        of a handle to wait on.
         """
         results: list[CacheLookup[V] | CacheMiss[K, V]] = []
         with self._lock:
+            if (
+                abandoned_generation is not None
+                and abandoned_generation != self._generation
+            ):
+                return [
+                    CacheMiss(
+                        key,
+                        concurrent.futures.Future(),
+                        abandoned_generation,
+                        should_compute=True,
+                    )
+                    for key in keys
+                ]
             for key in keys:
                 if not self.enabled:
                     future: concurrent.futures.Future[V] = concurrent.futures.Future()
@@ -379,6 +409,11 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     results.append(
                         CacheMiss(key, future, generation, should_compute=True)
                     )
+                elif not join:
+                    future: concurrent.futures.Future[V] = concurrent.futures.Future()
+                    results.append(
+                        CacheMiss(key, future, self._generation, should_compute=True)
+                    )
                 else:
                     future, generation = inflight
                     self.singleflight_joins += 1
@@ -394,6 +429,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
         *,
         cache_value: V | object = _USE_RESULT,
         size_bytes: Optional[int] = None,
+        retain: bool = True,
     ) -> None:
         """Publish a computed miss to waiters and optionally retain a copy.
 
@@ -402,12 +438,13 @@ class MultimodalPreprocessCache(Generic[K, V]):
         """
         if not miss.should_compute:
             raise ValueError("Only the caller computing a cache miss can complete it")
-        self.put(
-            miss.key,
-            value if cache_value is _USE_RESULT else cache_value,
-            size_bytes,
-            _generation=miss.generation,
-        )
+        if retain:
+            self.put(
+                miss.key,
+                value if cache_value is _USE_RESULT else cache_value,
+                size_bytes,
+                _generation=miss.generation,
+            )
         miss.future.set_result(value)
         with self._lock:
             if self._inflight.get(miss.key) == (
@@ -429,8 +466,18 @@ class MultimodalPreprocessCache(Generic[K, V]):
             ):
                 self._inflight.pop(miss.key, None)
 
+    def abandon_miss(self, miss: CacheMiss[K, V]) -> None:
+        """Release a claim whose computation stopped because another key failed."""
+        self.fail_miss(
+            miss, MissAbandoned("Preprocessing stopped because another input failed")
+        )
+
     async def wait_for_miss(self, miss: CacheMiss[K, V]) -> V:
-        """Wait for another caller's computation without cancelling it."""
+        """Wait for another caller's computation without cancelling it.
+
+        Raises ``MissAbandoned`` when that caller gave up because another key
+        failed; the key is no longer in flight and can be claimed again.
+        """
         return await asyncio.shield(asyncio.wrap_future(miss.future))
 
     def stats(self) -> dict[str, int]:

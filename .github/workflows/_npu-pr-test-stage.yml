@@ -51,9 +51,13 @@ on:
         type: boolean
         default: false
       only_tests:
-        description: 'Coverage-recommended test files for this suite (one repo-relative path per line, from recommend-tests-from-coverage). Empty = run the full suite.'
+        description: 'Coverage-recommended test files (one repo-relative path per line, from recommend-tests-from-coverage). The union of both blocks; each pass filters it against its own registry pool. Empty = run the full suite.'
         type: string
         default: ''
+      run_extra_tests:
+        description: 'Gate for the extra block: run the nightly-registered tests in a second pass in this same job. Set from coverage_mode or the run-ci-npu-extra gate; the only_tests list (union of both blocks) decides the files, so an empty block is a no-op pass.'
+        type: boolean
+        default: false
       collect_nightly_tests:
         description: 'Pass run_suite.py --nightly (collects nightly-registered tests) and install the nightly eval deps, while keeping the PR install. is_nightly_pipeline_job implies both.'
         type: boolean
@@ -90,11 +94,11 @@ env:
 
 jobs:
   run:
-    name: ${{ inputs.use_coverage_runner && inputs.self_name || 'run' }} (${{ matrix.partition }})
+    name: ${{ inputs.self_name }} (${{ matrix.partition }})
     runs-on: ${{ inputs.runner_config }}
     container:
       image: ${{ inputs.image }}
-    timeout-minutes: 240
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -365,6 +369,69 @@ jobs:
             --auto-partition-size ${{ fromJson(inputs.partitions).size }} \
             ${{ inputs.timeout_per_file && format('--timeout-per-file {0}', inputs.timeout_per_file) || '' }} \
             $ONLY_FILE_ARGS $NIGHTLY_FLAG $CONTINUE_ON_ERROR_FLAG 2>&1 | tee "${LOG_FILE}"
+
+      # Second pass for the extra block: tests registered with nightly=True.
+      # Runs in the same job/container as the key-path pass, so the extra block
+      # costs no additional runner allocation.
+      - name: Run extra tests
+        if: ${{ inputs.run_extra_tests }}
+        timeout-minutes: ${{ fromJson(inputs.run_timeout_minutes) }}
+        env:
+          TEST_LOG_DIR: /tmp/test-logs
+          ONLY_TESTS: ${{ inputs.only_tests }}
+        shell: bash
+        run: |
+          # Fail fast on any command error, undefined variable, or pipe failure.
+          set -euo pipefail
+          mkdir -p "${TEST_LOG_DIR}"
+
+          # The key-path pass installs these when it runs; this step also runs
+          # for extra-only jobs, so check again.
+          PIP_INDEXES=("https://repo.huaweicloud.com/repository/pypi/simple/" "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple")
+          install_pkg() {
+            local pkg="$1"
+            ok=0
+            for index in "${PIP_INDEXES[@]}"; do
+              echo "${pkg}: try via ${index}"
+              if python -m pip install "${pkg}" --retries 3 --timeout 60 -i "${index}"; then
+                ok=1; break
+              fi
+            done
+            [ "${ok}" = "1" ] || { echo "ERROR: failed to install ${pkg}"; exit 1; }
+          }
+          python -c "import tabulate" 2>/dev/null || install_pkg "tabulate"
+          SGL_EVAL_VERSION=0.1.2
+          python -c "import sgl_eval, sys; sys.exit(sgl_eval.__version__ != '${SGL_EVAL_VERSION}')" 2>/dev/null \
+            || install_pkg "sgl-eval==${SGL_EVAL_VERSION}"
+
+          cd test
+
+          ONLY_FILE_ARGS=""
+          if [ -n "${ONLY_TESTS}" ]; then
+            printf '%s\n' "${ONLY_TESTS}" > /tmp/extra_precision_tests.txt
+            ONLY_FILE_ARGS="--only-file-list /tmp/extra_precision_tests.txt"
+            echo "Extra block: running $(wc -l < /tmp/extra_precision_tests.txt) recommended file(s)"
+          fi
+
+          if [[ "${{ inputs.use_coverage_runner }}" == "true" ]]; then
+            pip install coverage==7.8.*
+            python3 ../scripts/ci/npu/precise-test/list_tests.py --hw npu --suite ${{ inputs.self_name }} --nightly \
+              --auto-partition-id ${{ matrix.partition }} \
+              --auto-partition-size ${{ fromJson(inputs.partitions).size }} \
+              -o /tmp/selected_extra_tests.txt
+            echo "Selected extra-block test files:"
+            cat /tmp/selected_extra_tests.txt
+            if [ -s /tmp/selected_extra_tests.txt ]; then
+              bash ../scripts/ci/npu/precise-test/run_tests_with_coverage.sh $(cat /tmp/selected_extra_tests.txt)
+            fi
+            exit 0
+          fi
+
+          python3 run_suite.py --hw npu --suite ${{ inputs.self_name }} --nightly \
+            --auto-partition-id ${{ matrix.partition }} \
+            --auto-partition-size ${{ fromJson(inputs.partitions).size }} \
+            ${{ inputs.timeout_per_file && format('--timeout-per-file {0}', inputs.timeout_per_file) || '' }} \
+            $ONLY_FILE_ARGS 2>&1 | tee "${TEST_LOG_DIR}/${{ inputs.self_name }}-part${{ matrix.partition }}-extra.log"
 
       - name: Upload test logs for failure analysis
         if: ${{ always() && !inputs.use_coverage_runner && !inputs.is_nightly_pipeline_job }}

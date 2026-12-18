@@ -1,0 +1,136 @@
+"""Unit tests for CorrectDraftsDistribution (flat, profiles, and 2-phase initial steps)."""
+
+from types import SimpleNamespace
+
+import pytest
+from sglang_simulator.simulation.draft import CorrectDraftsDistribution
+
+
+def test_flat_list_and_request_profiles_backwards_compat():
+    flat = CorrectDraftsDistribution([0.0, 0.0, 1.0], seed=0)
+    assert flat.enabled
+    assert flat.max_correct_drafts == 2
+    assert flat.sample(3) == 2
+    assert flat.sample(1) == 1
+
+    prof = CorrectDraftsDistribution(
+        {"request_profiles": [[1, 0, 0], [0, 0, 1]]}, seed=0
+    )
+    assert prof.max_correct_drafts == 2
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    draws = {prof.sample(2, r1), prof.sample(2, r2)}
+    assert draws == {0, 2}
+    # Subsequent draws stay pinned to the same request profile.
+    assert prof.sample(2, r1) == prof.sample(2, r1)
+
+
+def test_two_phase_initial_steps_transition_to_steady_state():
+    dist = CorrectDraftsDistribution(
+        {
+            "initial_steps": 4,
+            "initial_histogram": [1, 0, 0, 0],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=7,
+    )
+    assert dist.max_correct_drafts == 3
+
+    short_req = SimpleNamespace()
+    assert [dist.sample(3, short_req) for _ in range(4)] == [0, 0, 0, 0]
+
+    long_req = SimpleNamespace()
+    seq = [dist.sample(3, long_req) for _ in range(10)]
+    assert seq == [0, 0, 0, 0, 3, 3, 3, 3, 3, 3]
+
+
+def test_two_phase_initial_steps_with_request_profiles():
+    dist = CorrectDraftsDistribution(
+        {
+            "initial_steps": 2,
+            "initial_histogram": [0, 1, 0, 0],
+            "request_profiles": [[0, 0, 1, 0], [0, 0, 0, 1]],
+        },
+        seed=3,
+    )
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    assert [dist.sample(3, r1) for _ in range(2)] == [1, 1]
+    assert [dist.sample(3, r2) for _ in range(2)] == [1, 1]
+    steady = {dist.sample(3, r1), dist.sample(3, r2)}
+    assert steady == {2, 3}
+
+
+def test_two_phase_validation_errors():
+    with pytest.raises(ValueError, match="unsupported keys"):
+        CorrectDraftsDistribution({"histogram": [1, 1], "bogus": 1})
+    with pytest.raises(ValueError, match="exactly one"):
+        CorrectDraftsDistribution({"histogram": [1, 1], "request_profiles": [[1, 1]]})
+    with pytest.raises(
+        ValueError, match="both 'initial_steps' and 'initial_histogram'"
+    ):
+        CorrectDraftsDistribution({"histogram": [1, 1], "initial_steps": 5})
+    with pytest.raises(ValueError, match="positive int"):
+        CorrectDraftsDistribution(
+            {"histogram": [1, 1], "initial_steps": True, "initial_histogram": [1, 1]}
+        )
+    with pytest.raises(ValueError, match="match steady width"):
+        CorrectDraftsDistribution(
+            {
+                "histogram": [0.1, 0.2, 0.7],
+                "initial_steps": 5,
+                "initial_histogram": [0.5, 0.5],
+            }
+        )
+
+
+def test_simulation_server_args_supports_dflash(monkeypatch):
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang import parallel as parallel_mod
+
+    dist = CorrectDraftsDistribution([0.05] * 7 + [0.65], seed=0)
+    assert dist.max_correct_drafts == 7
+    monkeypatch.setattr(
+        ConfigManager,
+        "get_correct_drafts_distribution",
+        classmethod(lambda cls, seed=0: dist),
+    )
+    monkeypatch.setattr(parallel_mod, "_simulation_parallel_args", lambda args: args)
+
+    args = SimpleNamespace(
+        speculative_algorithm="DFLASH",
+        speculative_eagle_topk=None,
+        speculative_num_steps=None,
+        speculative_num_draft_tokens=8,
+        speculative_draft_model_path="/tmp/dflash",
+        enable_mixed_chunk=True,
+    )
+    resolved = parallel_mod.simulation_server_args(args)
+    assert resolved._simulator_verify_width == 8
+    assert resolved.speculative_algorithm is None
+    assert resolved.speculative_draft_model_path is None
+    assert resolved.speculative_num_draft_tokens is None
+    assert resolved.speculative_num_steps is None
+    assert resolved.enable_mixed_chunk is False
+
+    # Width smaller than histogram max_correct_drafts + 1 must fail.
+    too_narrow = SimpleNamespace(
+        speculative_algorithm="DFLASH",
+        speculative_eagle_topk=None,
+        speculative_num_steps=None,
+        speculative_num_draft_tokens=4,
+        speculative_draft_model_path="/tmp/dflash",
+        enable_mixed_chunk=False,
+    )
+    with pytest.raises(ValueError, match="Speculative verify width"):
+        parallel_mod.simulation_server_args(too_narrow)
+
+    # Unsupported algorithm still fails.
+    bad_algo = SimpleNamespace(
+        speculative_algorithm="NGRAM",
+        speculative_eagle_topk=None,
+        speculative_num_steps=None,
+        speculative_num_draft_tokens=8,
+        speculative_draft_model_path=None,
+        enable_mixed_chunk=False,
+    )
+    with pytest.raises(ValueError, match="NEXTN/EAGLE/DFLASH"):
+        parallel_mod.simulation_server_args(bad_algo)

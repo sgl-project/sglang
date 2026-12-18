@@ -482,6 +482,12 @@ class Platform:
         raise NotImplementedError
 
     @classmethod
+    def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
+        """Return the available memory in GiB, read without creating a device
+        context where the platform can; otherwise as get_available_gpu_memory."""
+        return cls.get_available_gpu_memory(device_id=device_id, empty_cache=False)
+
+    @classmethod
     def get_device_communicator_cls(cls) -> str:
         """Return the platform's default device communicator class."""
         return "sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator.DeviceCommunicatorBase"  # noqa

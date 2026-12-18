@@ -40,7 +40,7 @@ jobs:
 
       - name: Install pre-commit hook
         run: |
-          python -m pip install pre-commit
+          python -m pip install pre-commit pyyaml
           pre-commit install
 
       - name: Cache pre-commit environments
@@ -63,6 +63,12 @@ jobs:
         with:
           node-version: "20"
 
+      - name: Test rootless CI and runner execution profiles
+        run: |
+          python -m unittest discover -s scripts/ci/cuda -p 'test_*.py' -v
+          python scripts/ci/test_nvidia_gb300_profile.py
+          python scripts/ci/test_partition_execution_profiles.py
+
       - name: Run pre-commit checks
         run: SKIP=no-commit-to-branch pre-commit run --all-files --show-diff-on-failure
 
@@ -81,6 +87,9 @@ jobs:
 
       - name: Test PR health action
         run: node --test .github/actions/check-pr-test-health/action.test.cjs
+
+      - name: Test stage waits
+        run: node --test .github/actions/wait-for-jobs/action.test.cjs
 
       # docs/ (Mintlify) internal-link check. Runs only in CI — contributors
       # are NOT required to install `mint` for local pre-commit. External links

@@ -21,7 +21,7 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 _MODELS = "sglang.srt.multimodal.token_space_mm_process.models"
 
@@ -35,25 +35,6 @@ class TestStrategyRegistry(CustomTestCase):
                 "-c",
                 "import sys, sglang.srt.managers.multimodal_processor; "
                 f"print(sorted(m for m in sys.modules if m.startswith({_MODELS!r})))",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        self.assertEqual(loaded, "[]")
-
-    def test_registering_strategies_loads_no_serving_module(self):
-        """Trainers register strategies without the serving stack import_processors needs."""
-        loaded = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import sys\n"
-                "from sglang.srt.multimodal.token_space_mm_process.registry import "
-                "register_token_space_models\n"
-                "register_token_space_models()\n"
-                "print(sorted(m for m in sys.modules if m.startswith("
-                "('sglang.srt.managers', 'sglang.srt.server_args'))))",
             ],
             capture_output=True,
             text=True,

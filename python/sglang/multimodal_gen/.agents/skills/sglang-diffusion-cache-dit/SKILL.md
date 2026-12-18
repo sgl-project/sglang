@@ -46,7 +46,7 @@ STOP — are all of the following confirmed?
 | File | Responsibility |
 |------|----------------|
 | `python/pyproject.toml` | `cache-dit==x.y.z` version pin in the diffusion extra |
-| `python/sglang/multimodal_gen/envs.py` | env vars: annotation section + lazy getters + `_CACHE_DIT_SECONDARY_CONFIGS` + special bool getters |
+| `python/sglang/multimodal_gen/envs.py` | typed environment variables, lazy primary getters and `_register_secondary` |
 | `python/sglang/multimodal_gen/runtime/cache/cache_dit_integration.py` | `CacheDitConfig`, `enable_cache_on_transformer` (single/dual transformer), custom BlockAdapter, per-request knob validation set, calibrator construction |
 | `python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py` | `_build_cache_dit_config()` + `_cache_dit_knob()` — **the single injection point for new cache parameters** |
 
@@ -60,8 +60,8 @@ Key facts:
 
 ## 2. Standard six steps to add a cache knob (DMD as the example)
 
-1. **envs.py annotation section**: add the primary + secondary variables (e.g. `SGLANG_CACHE_DIT_DMD: bool = False`).
-2. **envs.py getter**: non-bool → add a `(SUFFIX, type, default)` tuple to `_CACHE_DIT_SECONDARY_CONFIGS` (auto-generates the secondary fallback); bool → write a dedicated `_secondary_xxx_getter` (`get_bool_env_var(SECONDARY_X, default=os.getenv(PRIMARY_X, "false"))`) and register it.
+1. Annotate both names in **envs.py**, e.g. `SGLANG_CACHE_DIT_DMD: bool` and `SGLANG_CACHE_DIT_SECONDARY_DMD: bool`.
+2. Register the primary getter with its default, then add a `(suffix, type)` pair to the `_register_secondary` loop. For example, `("DMD", bool)` uses the primary environment string as the secondary boolean default. Numeric and string getters fall back to the primary getter.
 3. **cache_dit_integration.py**: add the field to `CacheDitConfig` (with docstring and default).
 4. **cache_dit_integration.py**: add the key to `CACHE_DIT_REQUEST_KNOB_KEYS` (symmetric with taylorseer; automatically joins the request/secondary validation sets and the remount detection `cache_dit_overrides_key`).
 5. **denoising.py**: append a knob() entry after taylorseer_order inside `_build_cache_dit_config`:
@@ -387,7 +387,7 @@ Visually inspect 2-3 key PNGs first (baseline / DMD / full stack), then compute 
 | File | Role |
 | --- | --- |
 | `python/pyproject.toml` | pins the `cache-dit==x.y.z` version in the diffusion extra |
-| `python/sglang/multimodal_gen/envs.py` | primary/secondary cache-dit env vars and lazy getters, including `_CACHE_DIT_SECONDARY_CONFIGS` |
+| `python/sglang/multimodal_gen/envs.py` | primary and secondary Cache-DiT environment variables and `_register_secondary` |
 | `runtime/cache/cache_dit_integration.py` | `CacheDitConfig`, single/dual-transformer enable paths, custom BlockAdapter, per-request knob validation, calibrator construction and mutual-exclusion guard |
 | `runtime/pipelines_core/stages/denoising.py` | `_build_cache_dit_config()` + `_cache_dit_knob()`, the single injection point for new cache knobs |
 | `python/sglang/multimodal_gen/test/unit/test_cache_dit_integration.py` | stub-based unit tests (no real cache-dit install needed); calibrator selection and exclusivity |

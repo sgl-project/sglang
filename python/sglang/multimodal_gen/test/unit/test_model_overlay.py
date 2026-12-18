@@ -110,7 +110,9 @@ def test_overlay_uses_pinned_source_weights(tmp_path, monkeypatch, repair_cache)
         model_overlay, "get_diffusion_cache_root", lambda: str(tmp_path / "cache")
     )
     monkeypatch.setattr(
-        model_overlay, "get_lock", lambda _: FileLock(tmp_path / "overlay.lock")
+        model_overlay,
+        "get_lock",
+        lambda _, cache_dir=None: FileLock(tmp_path / "overlay.lock"),
     )
 
     def cached_snapshot(*args, revision=None, **kwargs):

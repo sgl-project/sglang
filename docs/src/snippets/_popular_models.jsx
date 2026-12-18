@@ -58,8 +58,8 @@ export const PopularModels = ({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: "1.15rem",
-    height: "1.15rem",
+    width: "clamp(20px, 1.25rem, 22px)",
+    height: "clamp(20px, 1.25rem, 22px)",
     padding: 0,
     border: "1px solid rgba(255, 255, 255, 0.28)",
     borderRadius: "999px",
@@ -68,20 +68,23 @@ export const PopularModels = ({
     fontSize: "0.8rem",
     lineHeight: 1,
     cursor: "pointer",
+    flexShrink: 0,
   };
 
   const controls =
     count > 1 ? (
-      <span style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem" }}>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(4px, 0.45rem, 8px)", maxWidth: "100%" }}>
         <button
           type="button"
           onClick={() => setIndex((i) => (i - 1 + count) % count)}
           aria-label="Previous model"
           style={navButtonStyle}
         >
-          ‹
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M7.75 2.5 4.25 6l3.5 3.5" />
+          </svg>
         </button>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(3px, 0.3rem, 5px)" }}>
           {models.map((m, i) => (
             <button
               key={m.href || m.name}
@@ -90,8 +93,8 @@ export const PopularModels = ({
               aria-label={`Show ${m.name}`}
               aria-current={i === active ? "true" : undefined}
               style={{
-                width: i === active ? "1.1rem" : "0.4rem",
-                height: "0.4rem",
+                width: i === active ? "clamp(14px, 1.1rem, 18px)" : "clamp(5px, 0.4rem, 7px)",
+                height: "clamp(5px, 0.4rem, 7px)",
                 padding: 0,
                 border: 0,
                 borderRadius: "999px",
@@ -111,7 +114,9 @@ export const PopularModels = ({
           aria-label="Next model"
           style={navButtonStyle}
         >
-          ›
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ display: "block" }} aria-hidden="true">
+            <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
+          </svg>
         </button>
       </span>
     ) : null;
@@ -130,16 +135,20 @@ export const PopularModels = ({
     <span
       key={t}
       style={{
-        padding: big ? "0.35rem 0.65rem" : "0.15rem 0.45rem",
+        display: "inline-flex",
+        alignItems: "center",
+        padding: big ? "0.35rem 0.65rem" : "0.18rem 0.45rem",
         borderRadius: "999px",
         background: big ? "rgba(255, 255, 255, 0.1)" : "rgba(255, 255, 255, 0.12)",
         color: "rgba(255, 255, 255, 0.9)",
         fontSize: big ? "0.78rem" : "0.68rem",
         fontWeight: 650,
-        whiteSpace: big ? "normal" : "nowrap",
+        lineHeight: 1.2,
+        whiteSpace: "normal",
+        maxWidth: "100%",
       }}
     >
-      {t}
+      <span style={{ textBoxTrim: "trim-both", textBoxEdge: "cap alphabetic" }}>{t}</span>
     </span>
   );
 
@@ -204,13 +213,16 @@ export const PopularModels = ({
               style={{
                 display: "inline-flex",
                 alignItems: "center",
+                justifyContent: "center",
                 marginTop: "1.35rem",
-                padding: "0.7rem 1rem",
+                padding: "0.72rem 1rem",
                 borderRadius: "0.55rem",
                 background: "#ffffff",
                 color: "#7c2d12",
                 fontSize: "0.88rem",
                 fontWeight: 750,
+                lineHeight: 1.2,
+                textAlign: "center",
                 textDecoration: "none",
               }}
             >
@@ -224,6 +236,7 @@ export const PopularModels = ({
             style={{
               flex: "0 1 12rem",
               minWidth: "10rem",
+              marginInline: "auto",
               padding: "0.8rem",
               border: "1px solid rgba(255, 255, 255, 0.22)",
               borderRadius: "0.9rem",
@@ -276,8 +289,9 @@ export const PopularModels = ({
       style={{
         ...slideStyle(i),
         display: "flex",
+        flexWrap: "wrap",
         alignItems: "center",
-        gap: "0.75rem",
+        gap: "0.65rem 0.75rem",
         color: "#ffffff",
         textDecoration: "none",
       }}
@@ -299,7 +313,7 @@ export const PopularModels = ({
         }}
       />
 
-      <span style={{ flex: "1 1 auto", minWidth: 0 }}>
+      <span style={{ flex: "1 1 11rem", minWidth: 0 }}>
         <span style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.4rem" }}>
           <span
             style={{
@@ -314,17 +328,21 @@ export const PopularModels = ({
           {m.badge ? (
             <span
               style={{
-                padding: "0.1rem 0.4rem",
+                display: "inline-flex",
+                alignItems: "center",
+                justifyContent: "center",
+                padding: "0.24rem 0.45rem",
                 borderRadius: "999px",
                 background: "rgba(255, 255, 255, 0.92)",
                 color: "#7c2d12",
                 fontSize: "0.6rem",
                 fontWeight: 800,
+                lineHeight: 1,
                 letterSpacing: "0.06em",
                 textTransform: "uppercase",
               }}
             >
-              {m.badge}
+              <span style={{ textBoxTrim: "trim-both", textBoxEdge: "cap alphabetic" }}>{m.badge}</span>
             </span>
           ) : null}
         </span>

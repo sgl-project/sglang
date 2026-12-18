@@ -950,6 +950,7 @@ def _batch_without_perf_recording(*, is_warmup=False) -> SimpleNamespace:
     set_forward_context); no metrics object means no step records."""
     return SimpleNamespace(
         metrics=None,
+        sampling_params=SimpleNamespace(preview_interval=0),
         perf_dump_path=None,
         is_warmup=is_warmup,
         rollout=False,

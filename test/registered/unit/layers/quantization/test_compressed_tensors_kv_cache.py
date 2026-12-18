@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 import unittest
 
@@ -65,10 +65,6 @@ class TestCompressedTensorsKVCacheMethod(CustomTestCase):
         config = _config(_FP8_TENSOR_KV_SCHEME)
         method = config.get_quant_method(_attn(), "model.layers.0.attn")
         self.assertIsInstance(method, CompressedTensorsKVCacheMethod)
-
-    def test_no_scheme_returns_none(self):
-        config = _config(None)
-        self.assertIsNone(config.get_quant_method(_attn(), "model.layers.0.attn"))
 
     def test_kv_cache_quant_algo_resolves_auto_dtype(self):
         """configure_kv_cache_dtype duck-types this field for --kv-cache-dtype

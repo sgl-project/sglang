@@ -1,7 +1,6 @@
 """Inkling checkpoint preprocessing follows its constructed expert modules."""
 
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -12,9 +11,10 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.models import inkling
 from sglang.srt.models.inkling_common.moe import InklingSharedFusedMoE
-from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import loading_override
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, stage="weekly", runner_config="cpu")
@@ -28,30 +28,6 @@ def values(shape, offset=0, *, device="cpu", dtype=torch.float32):
         (((torch.arange(count, device=device) + offset) % 29 - 14) / 128)
         .reshape(shape)
         .to(dtype)
-    )
-
-
-def loading_scope(changed):
-    if not changed:
-        return nullcontext()
-    return get_parallel().override(
-        tp_size=1,
-        tp_rank=0,
-        tp_group=None,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_tp_group=None,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        moe_tp_size=1,
-        moe_tp_rank=0,
-        moe_ep_size=1,
-        moe_ep_rank=0,
-        moe_ep_group=None,
-        moe_dp_size=1,
-        moe_dp_rank=0,
     )
 
 
@@ -124,7 +100,7 @@ def load_per_expert(model, routed, *, changed=False, contiguous=False, offset=0)
                 down[:, shard : shard + routed.intermediate_size_per_partition]
             )
     with (
-        loading_scope(changed),
+        loading_override(changed),
         patch.object(
             inkling, "lora_compatible_layout_enabled", return_value=contiguous
         ),
@@ -200,7 +176,7 @@ def load_fused(model, routed, shared, *, changed=False, offset=0):
         expected.append((module, local_w13, local_w2))
     weights.append(("model.llm.layers.999.mlp.experts.w13_weight", weights[0][1]))
     with (
-        loading_scope(changed),
+        loading_override(changed),
         patch.object(inkling, "lora_compatible_layout_enabled", return_value=True),
         patch.object(inkling, "use_inkling_shared_fused_moe", return_value=True),
     ):

@@ -21,7 +21,6 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
     _sample_to_uint8_frames,
-    _save_video_ffmpeg,
     _try_save_video_with_audio,
 )
 from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae import AutoencoderKLLTX2Video
@@ -35,6 +34,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.j
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.decoding_av import (
     LTX2AVDecodingStage,
+)
+from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
+    save_video_ffmpeg,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -111,6 +113,26 @@ def test_frames_are_final_and_match_legacy_decode(batch_size, slicing, temporal)
     assert len(chunks) > 1 if temporal and batch_size == 1 else len(chunks) == 1
 
 
+@pytest.mark.parametrize(
+    "framewise_encoding,framewise_decoding", [(True, False), (False, True)]
+)
+@torch.no_grad()
+def test_temporal_tiled_encode_follows_the_encoding_flag(
+    framewise_encoding, framewise_decoding
+):
+    """use_framewise_encoding alone selects temporal-tiled encoding; the
+    decoding flag must not switch the encode path."""
+    vae = tiny_vae()
+    vae.use_framewise_encoding = framewise_encoding
+    vae.use_framewise_decoding = framewise_decoding
+    video = torch.randn(1, 3, 13, 8, 8)
+    with patch.object(
+        vae, "_temporal_tiled_encode", wraps=vae._temporal_tiled_encode
+    ) as tiled_encode:
+        vae.encode(video)
+    assert tiled_encode.called is framewise_encoding
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA encoder")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("audio", [False, True])
@@ -146,7 +168,7 @@ def test_stream_matches_cpu_postprocessing(tmp_path, dtype, audio):
             quality=5,
         )
     else:
-        _save_video_ffmpeg(str(cpu_path), frames, fps=13, quality=5)
+        save_video_ffmpeg(str(cpu_path), frames, fps=13, quality=5)
     assert cpu_path.read_bytes() == stream_path.read_bytes()
 
 

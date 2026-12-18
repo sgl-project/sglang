@@ -33,13 +33,6 @@ class _SingletonDimUtil:
         return f"{_SingletonDimUtil.PREFIX}{index}"
 
     @staticmethod
-    def is_singleton_name(name: str) -> bool:
-        return (
-            name.startswith(_SingletonDimUtil.PREFIX)
-            and name[len(_SingletonDimUtil.PREFIX) :].isdigit()
-        )
-
-    @staticmethod
     def sanitize_names(names: list[str]) -> list[str]:
         """Replace '1' with 'singleton0', 'singleton1', ... for named tensor compatibility."""
         result: list[str] = []

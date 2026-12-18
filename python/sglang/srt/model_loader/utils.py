@@ -244,6 +244,12 @@ def supports_cuda_vmm_feature_transport(model_config: ModelConfig) -> bool:
     return bool(getattr(model_cls, "supports_cuda_vmm_feature_transport", False))
 
 
+def supports_pd_decode_metadata_only_mm_inputs(model_config: ModelConfig) -> bool:
+    """Opt in when PD decode can pad and run with only multimodal metadata."""
+    model_cls, _ = get_model_architecture(model_config)
+    return vars(model_cls).get("supports_pd_decode_metadata_only_mm_inputs") is True
+
+
 def get_resolved_model_impl(model_config: ModelConfig) -> ModelImpl:
     resolved_model_impl = getattr(model_config, "_resolved_model_impl", None)
     if resolved_model_impl is not None:

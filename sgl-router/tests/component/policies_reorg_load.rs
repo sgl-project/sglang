@@ -23,6 +23,7 @@ fn report(table: &EngineReportedLoadTable, rank: u32, running: u64, at: Instant)
             num_tokens: 30,
             max_total_num_tokens: 100,
             native_cache: None,
+            telemetry: None,
         },
         at,
     );

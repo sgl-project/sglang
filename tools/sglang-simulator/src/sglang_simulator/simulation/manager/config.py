@@ -1,13 +1,10 @@
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
-from sglang_simulator.simulation.utils import (
-    calc_kv_cache_cell_elems,
-    calc_kv_cache_per_layer_elems,
-)
 from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
 from sglang_simulator.time_predictor import InferTimePredictor
 from sglang_simulator.utils import get_logger
@@ -22,13 +19,59 @@ class ConfigManager:
     _platform_config: Optional[PlatformConfig] = None
     _scheduler_config: Optional[SchedulerConfig] = None
     _raw_config: Optional[dict] = None
+    _ignore_cpu_overhead: Optional[bool] = None
+
+    @classmethod
+    def load_config(cls) -> None:
+        with open(Envs.config_path()) as f:
+            config = json.load(f)
+        scheduler = config.get("scheduler", {})
+        native_sizes = (
+            "tp_size",
+            "ep_size",
+            "dp_size",
+            "attn_dp_size",
+            "pp_size",
+            "attn_cp_size",
+            "cp_size",
+            "dcp_size",
+            "moe_dp_size",
+        )
+        legacy = [name for name in native_sizes if name in scheduler]
+        if legacy:
+            options = dict.fromkeys(
+                "--attn-cp-size" if name == "cp_size" else "--" + name.replace("_", "-")
+                for name in legacy
+            )
+            message = (
+                f"Remove {', '.join('scheduler.' + name for name in legacy)} from "
+                f"the simulator config. Use native SGLang arguments "
+                f"{', '.join(options)} or the corresponding ServerArgs fields."
+            )
+            logger.error(message)
+            raise ValueError(message)
+        if cls._raw_config is not None:
+            cls.reset_config_cache()
+        cls._raw_config = config
 
     @classmethod
     def _get_raw_config(cls) -> dict:
         if cls._raw_config is None:
-            with open(Envs.config_path()) as f:
-                cls._raw_config = json.load(f)
+            cls.load_config()
         return cls._raw_config
+
+    @classmethod
+    def get_output_length_policy(cls, seed: int):
+        from sglang_simulator.simulation.output_length import OutputLengthPolicy
+
+        return OutputLengthPolicy(cls._get_raw_config().get("output_length"), seed)
+
+    @classmethod
+    def get_correct_drafts_distribution(cls, seed: int):
+        from sglang_simulator.simulation.draft import CorrectDraftsDistribution
+
+        histogram = cls._get_raw_config().get("spec_correct_drafts_histogram")
+        return CorrectDraftsDistribution(histogram, seed)
 
     @classmethod
     def resolve_config_relative_path(cls, path: str | None) -> str | None:
@@ -55,6 +98,7 @@ class ConfigManager:
         cls._model_info = None
         cls._platform_config = None
         cls._scheduler_config = None
+        cls._ignore_cpu_overhead = None
 
     @classmethod
     def set_model_info(cls, model: ModelInfo):
@@ -114,19 +158,10 @@ class ConfigManager:
 
     @classmethod
     def set_scheduler_config(cls, config: SchedulerConfig):
-        # The configuration from the external config file has higher priority.
         external_config = cls._get_raw_config().get("scheduler", {})
         for field_name in [
-            "tp_size",
-            "dp_size",
-            "ep_size",
-            "pp_size",
-            "cp_size",
-            "cp_style",
             "backend_name",
             "backend_version",
-            "kv_bytes_per_token_per_gpu",
-            "hicache_ratio",
             "moe_quant_mode_override",
             "fmha_quant_mode_override",
             "comm_quant_mode_override",
@@ -143,53 +178,78 @@ class ConfigManager:
         cls._scheduler_config = config
 
     @classmethod
-    def get_kv_cache_bytes(cls) -> int:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        return (
-            calc_kv_cache_cell_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
-
-    @classmethod
-    def get_kv_cache_bytes_per_layer(cls) -> int:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        return (
-            calc_kv_cache_per_layer_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
-
-    @classmethod
     def get_scheduler_config(cls):
         return cls._scheduler_config
 
     @classmethod
-    def _parse_server_args(cls, server_args: dict, backend: str) -> SchedulerConfig:
-        if backend == "sglang":
-            return SchedulerConfig(
-                tp_size=server_args.get("tp_size", 1),
-                ep_size=server_args.get("ep_size", 1),
-                dp_size=server_args.get("dp_size", 1),
-                pp_size=server_args.get("pp_size", 1),
-                cp_size=server_args.get("attn_cp_size", 1),
-                cp_style=server_args.get("cp_style", "none"),
-                mem_fraction_static=server_args.get("mem_fraction_static"),
-                backend_name="sglang",
+    def get_kv_transfer_config(cls) -> dict:
+        config = dict(cls._get_raw_config().get("kv_transfer_config", {}))
+        profiles = config.get("network_profiles")
+        if isinstance(profiles, str):
+            config["network_profiles"] = cls.resolve_config_relative_path(
+                os.path.expandvars(os.path.expanduser(profiles))
             )
-        else:
-            raise RuntimeError(f"Unsupported backend[{backend}] server args parser.")
+        return config
+
+    @staticmethod
+    def select_ml_database_path(
+        predictor_config: dict, disaggregation_mode: Optional[str] = None
+    ) -> Optional[str]:
+        if disaggregation_mode == "prefill" and predictor_config.get(
+            "prefill_database_path"
+        ):
+            return predictor_config["prefill_database_path"]
+        return predictor_config.get("database_path")
+
+    @classmethod
+    def ignore_cpu_overhead(cls) -> bool:
+        """Whether host CPU time between iterations stays off the simulated clock.
+
+        Only OFFLINE mode supports it: BLOCKING times forwards on the wall clock.
+        """
+        if cls._ignore_cpu_overhead is None:
+            scheduler = cls._get_raw_config().get("scheduler", {})
+            ignore = bool(scheduler.get("ignore_cpu_overhead", False))
+            if ignore and Envs.simulation_mode() != "OFFLINE":
+                raise ValueError(
+                    "scheduler.ignore_cpu_overhead requires OFFLINE simulation mode"
+                )
+            cls._ignore_cpu_overhead = ignore
+        return cls._ignore_cpu_overhead
 
     @classmethod
     def get_inference_time_predictor(
-        cls, model: ModelInfo, hw: AcceleratorInfo, sched_config: SchedulerConfig
+        cls,
+        model: ModelInfo,
+        hw: AcceleratorInfo,
+        sched_config: SchedulerConfig,
+        disaggregation_mode: Optional[str] = None,
     ) -> InferTimePredictor:
+        # Reject unsupported clock accounting before constructing a predictor.
+        cls.ignore_cpu_overhead()
         config = cls._get_raw_config()
         predictor_config = config.get("predictor", {})
+        pp_kwargs = {}
+        for key in ("pp_comm_ms", "decode_pp_comm_ms", "stage_weights"):
+            if predictor_config.get(key) is not None:
+                pp_kwargs[key] = predictor_config[key]
+        raw_stage_paths = (
+            predictor_config.get("prefill_stage_database_paths")
+            if disaggregation_mode == "prefill"
+            and predictor_config.get("prefill_stage_database_paths") is not None
+            else (
+                predictor_config.get("decode_stage_database_paths")
+                if disaggregation_mode == "decode"
+                and predictor_config.get("decode_stage_database_paths") is not None
+                else predictor_config.get("stage_database_paths")
+            )
+        )
+        resolved_stage_paths = (
+            [cls.resolve_config_relative_path(path) for path in raw_stage_paths]
+            if raw_stage_paths is not None
+            else None
+        )
+
         if predictor_config.get("name") == "aisimulate":
             from sglang_simulator.time_predictor.aisimulate import (
                 AISimulateTimePredictor,
@@ -199,9 +259,7 @@ class ConfigManager:
             prefill_scale_factor = predictor_config.get("prefill_scale_factor", 1)
             decode_scale_factor = predictor_config.get("decode_scale_factor", 1)
             prefill_min_latency = predictor_config.get("prefill_min_latency", 0)
-            workload_distribution = predictor_config.get(
-                "workload_distribution", "balanced"
-            )
+            workload_distribution = predictor_config.get("workload_distribution")
             enable_oom_check = predictor_config.get("enable_oom_check", False)
 
             return AISimulateTimePredictor(
@@ -217,18 +275,31 @@ class ConfigManager:
                 prefill_min_latency=prefill_min_latency,
                 workload_distribution=workload_distribution,
                 enable_oom_check=enable_oom_check,
+                **pp_kwargs,
             )
         elif predictor_config.get("name") == "ml":
             from sglang_simulator.time_predictor.ml import MLTimePredictor
 
+            database_path = cls.select_ml_database_path(
+                predictor_config, disaggregation_mode
+            )
             return MLTimePredictor(
                 model,
                 hw=hw,
                 config=sched_config,
-                database_path=cls.resolve_config_relative_path(
-                    predictor_config.get("database_path")
-                ),
+                database_path=cls.resolve_config_relative_path(database_path),
                 latency_scale=predictor_config.get("latency_scale", 1.0),
+                prefill_scale_factor=predictor_config.get("prefill_scale_factor", 1.0),
+                decode_scale_factor=predictor_config.get("decode_scale_factor", 1.0),
+                decode_latency_scale=predictor_config.get("decode_latency_scale"),
+                extend_step_overhead_ms=predictor_config.get(
+                    "extend_step_overhead_ms", 0.0
+                ),
+                decode_step_overhead_ms=predictor_config.get(
+                    "decode_step_overhead_ms", 0.0
+                ),
+                stage_database_paths=resolved_stage_paths,
+                **pp_kwargs,
             )
         elif predictor_config.get("name") == "replay":
             from sglang_simulator.time_predictor.replay import ReplayTimePredictor
@@ -245,6 +316,26 @@ class ConfigManager:
                 ),
                 miss_strategy=predictor_config.get("miss_strategy", "zero"),
                 miss_knn_k=predictor_config.get("miss_knn_k", 3),
+                latency_scale=predictor_config.get("latency_scale", 1.0),
+                decode_latency_scale=predictor_config.get("decode_latency_scale"),
+                extend_step_overhead_ms=predictor_config.get(
+                    "extend_step_overhead_ms", 0.0
+                ),
+                decode_step_overhead_ms=predictor_config.get(
+                    "decode_step_overhead_ms", 0.0
+                ),
+                stage_database_paths=resolved_stage_paths,
+                **pp_kwargs,
+            )
+        elif predictor_config.get("name") == "linear":
+            from sglang_simulator.time_predictor.linear import LinearTimePredictor
+
+            return LinearTimePredictor(
+                model,
+                hw=hw,
+                config=sched_config,
+                base_ms=predictor_config.get("base_ms", 10.0),
+                per_token_ms=predictor_config.get("per_token_ms", 0.0),
             )
         else:
             name = predictor_config.get("name")
@@ -257,5 +348,5 @@ class ConfigManager:
                     "'0.5.10')."
                 )
             raise ValueError(
-                f"Unknown predictor name: {name}. Supported: aisimulate, ml, replay"
+                f"Unknown predictor name: {name}. Supported: aisimulate, ml, replay, linear"
             )

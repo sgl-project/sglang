@@ -20,7 +20,7 @@ from sglang.srt.lora.moe.plan import SelectedPlan, _build_plan, _load_plans, _ti
 from sglang.srt.lora.moe.quant_info import MoeLoraBf16QuantInfo
 from sglang.srt.lora.utils import Phase
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.moe_lora import (
     cutedsl_ready,
     make_token_lora_mapping,
@@ -32,6 +32,7 @@ register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-l
 # The test runs on one GPU: 4-gpu-b200 is the kernel lane's only SM100 pool, so
 # its four GPUs are allocation granularity, not multi-GPU coverage.
 register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _GB300 = "sm100"
 _H200 = "sm90"
@@ -70,14 +71,14 @@ class _DomainStub(ContiguousRowDomainProvider):
     """A row domain with a contract but no GEMM engine. Only ``prepare`` runs."""
 
     contract = MoeBaseProviderContract(
-        key="contiguous_stub",
-        quant_info_cls=MoeLoraBf16QuantInfo,
-        gate_first=True,
-        interleaved=False,
-        gate_up_output_dtype=torch.bfloat16,
-        lora_delta_dtype=torch.bfloat16,
-        lora_activation_dtype=torch.bfloat16,
+        key="contiguous_stub", quant_info_cls=MoeLoraBf16QuantInfo
     )
+
+    def _token_width_for(self, max_expert_rows, expected_m):
+        return None
+
+    def _schedules(self, counts, token_width, prefix, workspace, **rows):
+        return {}
 
 
 _TOP_K = 2
@@ -146,7 +147,7 @@ def test_contiguous_dispatch_metadata_contract(
         intermediate_size=_INTERMEDIATE,
         hidden_size=_HIDDEN,
     )
-    provider = _DomainStub(quant_info, m_alignment=alignment)
+    provider = type("Stub", (_DomainStub,), {"M_ALIGNMENT": alignment})(quant_info)
     ws = provider.prepare(hidden_states, topk_ids, top_k, None)
 
     ids = topk_ids.view(-1).cpu()

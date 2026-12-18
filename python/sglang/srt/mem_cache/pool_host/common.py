@@ -11,7 +11,7 @@ import time
 import weakref
 from collections import defaultdict
 from functools import lru_cache
-from typing import Callable, Union
+from typing import Callable, Optional, Union
 
 import torch
 
@@ -192,6 +192,26 @@ def get_allocator_type() -> str:
             except Exception:
                 pass
     return backend or "default"
+
+
+def get_storage_page_align(layout: str, allocator_type: str) -> int:
+    """Bytes each host page's stride is rounded up to; 1 keeps pages packed.
+
+    The storage backend asks for it: NIXL under O_DIRECT moves a
+    ``page_first_direct`` page in place only if it starts on a block and spans
+    whole blocks.
+    """
+    if layout != "page_first_direct" or allocator_type != "nixl":
+        return 1
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+        HybridCacheController,
+    )
+    from sglang.srt.mem_cache.storage.nixl.nixl_utils import host_page_align
+
+    extra_config = HybridCacheController.parse_storage_backend_extra_config(
+        get_memory().hicache_storage_backend_extra_config
+    )[0]
+    return host_page_align(extra_config)
 
 
 def get_allocator_class_from_storage(
@@ -467,18 +487,26 @@ def _log_hip_owned_host_pool() -> None:
         )
 
 
+def hip_host_memory_is_gtt(
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
+) -> bool:
+    """Whether host memory pinned through ``allocator`` (an instance or its class)
+    is hipHostMalloc'd GTT memory, which HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
+    allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
+    return (
+        _is_hip
+        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        # Any other caller owns its backing (shm fds, registered buffers): USERPTR.
+        and allocator_cls is HostTensorAllocator
+    )
+
+
 def _uses_hip_owned_host_memory(
     pin_memory: bool, allocator: HostTensorAllocator
 ) -> bool:
     # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
     # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
-    return (
-        _is_hip
-        and pin_memory
-        # Storage allocators own their backing (shm fds, registered transfer buffers).
-        and type(allocator) is HostTensorAllocator
-        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
-    )
+    return pin_memory and hip_host_memory_is_gtt(allocator)
 
 
 def alloc_owned_host_tensor(
@@ -600,6 +628,31 @@ def alloc_with_pin_memory_xpu(
             f"({n_bytes} bytes) returned a null pointer"
         )
     return buffer
+
+
+def alloc_padded_pages(
+    alloc_func,
+    page_dims: tuple,
+    page_num: int,
+    page_stride_bytes: int,
+    dtype: torch.dtype,
+    **kwargs,
+) -> torch.Tensor:
+    """Allocate a ``(page_num, *page_dims)`` view whose pages start
+    ``page_stride_bytes`` apart in one allocation (see get_storage_page_align)."""
+    assert page_stride_bytes % dtype.itemsize == 0
+    raw = alloc_func(
+        (page_num, page_stride_bytes // dtype.itemsize),
+        dtype=dtype,
+        registration_granularity_bytes=page_stride_bytes,
+        **kwargs,
+    )
+    pages = raw[:, : math.prod(page_dims)].unflatten(1, page_dims)
+    # destroy() unregisters the view it holds, so it needs the allocation's ranges.
+    registered_ranges = getattr(raw, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
+    if registered_ranges is not None:
+        setattr(pages, _CUDA_HOST_REGISTERED_RANGES_ATTR, registered_ranges)
+    return pages
 
 
 @lru_cache(maxsize=1)

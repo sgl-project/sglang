@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use tch::Tensor;
 
+use crate::cache_action::DeviceFrees;
 use crate::components::ComponentType;
 use crate::node::ChildKeyType;
 use crate::unified_tree_core::{CacheAction, EvictionStepResult, MatchResult, UnifiedTreeCore};
@@ -21,7 +22,7 @@ pub(crate) fn matched_device_indices<K: ChildKeyType>(
 pub(crate) fn accumulate_step(
     step: EvictionStepResult,
     tracker: &mut HashMap<ComponentType, usize>,
-    device_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
+    device_frees: &mut DeviceFrees,
     host_frees: &mut HashMap<ComponentType, Vec<Tensor>>,
 ) {
     for (ct, delta) in step.tracker {

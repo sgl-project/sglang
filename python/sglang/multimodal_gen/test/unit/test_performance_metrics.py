@@ -9,11 +9,12 @@ import torch
 import sglang.multimodal_gen.runtime.managers.gpu_worker as gpu_worker_module
 import sglang.multimodal_gen.runtime.managers.memory_managers.component_manager as component_manager_module
 import sglang.multimodal_gen.runtime.utils.perf_logger as perf_logger_module
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.denoising_av import (
@@ -230,6 +231,18 @@ def test_stage_role_reaches_performance_guard(
             validator._validate_stages(summary)
     else:
         validator._validate_stages(summary)
+
+
+def test_empty_perf_log_dir_disables_the_performance_log(monkeypatch, capsys):
+    """SGLANG_PERF_LOG_DIR="" turns the performance log off; the writer must not
+    try to create "" and warn on stderr for every request."""
+    monkeypatch.setenv("SGLANG_PERF_LOG_DIR", "")
+    monkeypatch.setattr(perf_logger_module, "get_is_main_process", lambda: True)
+    monkeypatch.setattr(perf_logger_module, "get_git_commit_hash", lambda: "test")
+
+    PerformanceLogger.log_request_summary(RequestMetrics("no-log"))
+
+    assert capsys.readouterr().err == ""
 
 
 def test_performance_summary_separates_load_and_runtime_peaks():
@@ -456,6 +469,28 @@ def test_peak_vram_validation_uses_independent_tolerances():
             validator.validate_peak_vram(load_regression, 10_000.0, 10_000.0)
         with pytest.raises(AssertionError, match="Runtime Peak VRAM"):
             validator.validate_peak_vram(runtime_regression, 10_000.0, 10_000.0)
+
+
+@pytest.mark.parametrize("phase", ["load", "warmup", "serving"])
+def test_auto_placement_requires_device_headroom_in_each_phase(phase):
+    floors = {"load": 8192, "warmup": 6144, "serving": 4096}
+    scenario = ScenarioConfig({}, {}, 0, 0, 0, min_free_vram_mb=floors)
+    validator = PerformanceValidator(scenario, ToleranceConfig(0, 0, 0, 0, 0), ())
+    summary = PerformanceSummary(0, 0, 0, {}, [], {}, {}, 14000, 22000)
+    summary.load_peak_allocated_mb = 14000
+    summary.min_free_vram_by_gpu_mb = {
+        p: [floor, floor + 100] for p, floor in floors.items()
+    }
+    # loading above the old allocated peak is safe when every device has room
+    validator.validate_peak_vram(
+        summary, 1000, 22000, expected_load_peak_allocated_mb=900
+    )
+    summary.min_free_vram_by_gpu_mb[phase][1] = floors[phase] - 1
+    with pytest.raises(AssertionError, match=f"{phase} minimum free VRAM"):
+        validator.validate_peak_vram(summary, 1000, 22000)
+    del summary.min_free_vram_by_gpu_mb[phase]
+    with pytest.raises(AssertionError, match=f"Missing {phase} GPU headroom"):
+        validator.validate_peak_vram(summary, 1000, 22000)
 
 
 def test_peak_vram_validation_enforces_allocated_when_baselined():
@@ -748,3 +783,62 @@ def test_log_request_summary_records_requested_tag(monkeypatch, tmp_path):
     )
 
     assert "custom_tag" in (tmp_path / "performance.log").read_text()
+
+
+def test_request_metrics_attribute_steps_to_the_active_stage():
+    metrics = RequestMetrics("request")
+    metrics.record_step(0.125)
+    metrics.active_stage_name = "ShapeStage"
+    metrics.record_step(0.25)
+    metrics.active_stage_name = "PaintStage"
+    metrics.record_step(0.5)
+
+    assert metrics.steps == [125.0, 250.0, 500.0]
+    assert metrics.steps_by_stage == {"ShapeStage": [250.0], "PaintStage": [500.0]}
+
+
+@pytest.mark.parametrize(
+    "is_warmup,suppressed",
+    [(False, False), (True, True), (True, False)],
+    ids=["serving", "default-warmup", "residency-warmup"],
+)
+def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
+    is_warmup, suppressed, monkeypatch
+):
+    req = Req(
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
+        is_warmup=is_warmup,
+    )
+    metrics = req.metrics
+    metrics.suppress_stage_breakdown = suppressed
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+    active_during_forward = []
+
+    def forward(batch, args):
+        active_during_forward.append(batch.metrics.active_stage_name)
+        for _ in range(2):
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    assert stage(req, stage.server_args) is req
+
+    assert active_during_forward == ["custom_denoise" if is_warmup else None]
+    assert metrics.active_stage_name is None
+    assert metrics.steps == ([] if suppressed else [1.0, 1.0])
+    if suppressed or not is_warmup:
+        assert metrics.steps_by_stage == {}
+        return
+    assert "custom_denoise" in metrics.stages
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}

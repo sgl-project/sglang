@@ -4,8 +4,8 @@ import unittest
 from array import array
 from dataclasses import replace
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.registry import keep_full_kv_only
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows

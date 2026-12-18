@@ -5,9 +5,8 @@ from types import SimpleNamespace
 import torch
 from msgspec.structs import replace
 
-from sglang.kernels.plugin_kernels.nvidia import spec as registry
-from sglang.kernels.plugin_kernels.nvidia.spec import (
-    Feature,
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     MegakernelSpec,
     Numerics,
     NumericsKind,
@@ -58,8 +57,11 @@ def _build(model, hf_config, context):
 
 SPEC = MegakernelSpec(
     name="fake",
-    requires=Requirements(isas=frozenset({ISA}), tp_sizes=frozenset({4})),
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    requires=Requirements(
+        device_targets=frozenset({ISA}),
+        tp_sizes=frozenset({4}),
+        server_args={"speculative_algorithm": frozenset()},
+    ),
     numerics=Numerics(kind=NumericsKind.BITWISE),
     max_rows=8,
     build=_build,
@@ -67,6 +69,16 @@ SPEC = MegakernelSpec(
 )
 # an empty field accepts any value
 ANY_TP = replace(SPEC, requires=replace(SPEC.requires, tp_sizes=frozenset()))
+# specs that need the replicated input embedding, which the flag sets when it is unset
+# (FLAG_SETS_ENV); the second also needs a variable the flag never sets
+REPLICATION = "SGLANG_ENABLE_EMBED_REPLICATION"
+REPLICATED = replace(SPEC, requires=replace(SPEC.requires, env={REPLICATION: True}))
+REPLICATED_AND_BROADCAST = replace(
+    SPEC,
+    requires=replace(
+        SPEC.requires, env={REPLICATION: True, "SGLANG_DSA_TOPK_BROADCAST": True}
+    ),
+)
 # a draft spec: builds no width, offers only the draft sampler
 DRAFT = replace(
     SPEC,
@@ -115,3 +127,25 @@ def server_args(**kw):
         "cuda_graph_config": default_cuda_graph_config(),
     }
     return ServerArgs(**{**defaults, **kw})
+
+
+class FakeDFlashRuntime:
+    """A DFLASH runtime (kimi_k31_dflash_binding.py) recording what it was built with."""
+
+    bindings = frozenset({"block_size", "mask_token_id"})
+    guards = {"block_size": 8, "selector_sampling": True, "tp_size": 4}
+    draft_graph_tail_hook = None
+
+    def __init__(self, binding, built):
+        self.binding, self.built = binding, built
+
+
+class FakeDSparkRuntime:
+    """A DSPARK runtime (dspark_runtime_binding.py) recording what it was built with."""
+
+    bindings = frozenset({"gamma", "draft_sampler"})
+    target_graph_runner = None
+    draft_graph_runner = None
+
+    def __init__(self, binding, built):
+        self.binding, self.built = binding, built

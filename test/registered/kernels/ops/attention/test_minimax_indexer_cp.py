@@ -51,11 +51,9 @@ def _inputs(batch, max_len, dtype):
     return q, cache, table, slots, lengths
 
 
-@pytest.mark.parametrize("world", [4, 8])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_sharded_selection_matches_paged_native_selector(world, dtype):
-    batch, max_len = 4, 32768
-    q, cache, table, slots, lengths = _inputs(batch, max_len, dtype)
+def _check_paged_selection(
+    world, q, cache, table, slots, lengths, max_len, **score_kwargs
+):
     head_of_rank = [rank * HEADS // world for rank in range(world)]
     gathered_q = q[:, head_of_rank].permute(1, 0, 2).contiguous()
     keys = torch.stack(
@@ -73,6 +71,7 @@ def test_sharded_selection_matches_paged_native_selector(world, dtype):
                     LOCAL_BLOCKS,
                     DIM**-0.5,
                     1.0,
+                    **score_kwargs,
                 ),
                 lengths,
                 rank,
@@ -103,6 +102,14 @@ def test_sharded_selection_matches_paged_native_selector(world, dtype):
         assert torch.equal(sharded, native), (
             f"rank {rank}: {(sharded != native).any(-1).sum()} rows differ"
         )
+
+
+@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_sharded_selection_matches_paged_native_selector(world, dtype):
+    batch, max_len = 4, 32768
+    q, cache, table, slots, lengths = _inputs(batch, max_len, dtype)
+    _check_paged_selection(world, q, cache, table, slots, lengths, max_len)
 
 
 @pytest.mark.parametrize("world", [4, 8])
@@ -114,54 +121,9 @@ def test_chain_verify_rows_match_paged_native_selector(world):
     q, cache, table, slots, _ = _inputs(reqs * draft_tokens, max_len, torch.bfloat16)
     slots = slots[:reqs].repeat_interleave(draft_tokens)
     lengths = (prefix + torch.arange(1, draft_tokens + 1, device="cuda")).repeat(reqs)
-    head_of_rank = [rank * HEADS // world for rank in range(world)]
-    gathered_q = q[:, head_of_rank].permute(1, 0, 2).contiguous()
-    keys = torch.stack(
-        [
-            select_local_candidates(
-                score_local_blocks(
-                    gathered_q,
-                    cache,
-                    table,
-                    slots,
-                    lengths,
-                    max_len,
-                    rank,
-                    INIT_BLOCKS,
-                    LOCAL_BLOCKS,
-                    DIM**-0.5,
-                    1.0,
-                    packed_queries=draft_tokens,
-                ),
-                lengths,
-                rank,
-                max_len,
-                TOPK,
-            )
-            for rank in range(world)
-        ]
+    _check_paged_selection(
+        world, q, cache, table, slots, lengths, max_len, packed_queries=draft_tokens
     )
-    for rank, head in enumerate(head_of_rank):
-        native = flash_decode_with_topk_idx(
-            q=q[:, head : head + 1].contiguous(),
-            sink=None,
-            k_cache=cache,
-            v_cache=None,
-            req_to_token=table,
-            seq_lens=lengths,
-            max_seqlen=max_len,
-            slot_ids=slots,
-            block_size=BLOCK,
-            topk=TOPK,
-            init_blocks=INIT_BLOCKS,
-            local_blocks=LOCAL_BLOCKS,
-            disable_index_value=True,
-            page_size=PAGE,
-        )[1]
-        sharded = merge_candidates(keys, rank)
-        assert torch.equal(sharded, native), (
-            f"rank {rank}: {(sharded != native).any(-1).sum()} rows differ"
-        )
 
 
 if __name__ == "__main__":

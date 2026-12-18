@@ -5,7 +5,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import graph_utils
-from sglang.srt.layers.attention.dsa.dsa_dcp import DcpPageTableCache
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -22,7 +21,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _routed(pool):
@@ -69,17 +68,6 @@ def _trtllm_backend(metadata, *, dsa_index_topk, **overrides):
     return backend
 
 
-def _transform_index_page_table_dcp_reference(page_table, dcp_size, dcp_rank):
-    """CPU stand-in for the Triton kernel: keep this rank's interleaved global
-    slots as local slots (slot // dcp_size), packed to the front, -1 after."""
-    owned = (page_table >= 0) & (page_table % dcp_size == dcp_rank)
-    result = torch.full_like(page_table, -1)
-    for row in range(page_table.shape[0]):
-        local = page_table[row][owned[row]] // dcp_size
-        result[row, : local.numel()] = local
-    return result, owned.sum(dim=1).to(torch.int32)
-
-
 class TestDSABackendDPPadding(CustomTestCase):
     def test_occupied_uneven_decode_with_idle_rank_selects_max_len(self):
         with (
@@ -97,26 +85,6 @@ class TestDSABackendDPPadding(CustomTestCase):
                 global_num_tokens=[8, 7, 6, 0],
             )
         self.assertEqual(mode, DpPaddingMode.MAX_LEN)
-
-    def test_plan_live_rows(self):
-        cases = (
-            # (q rows, metadata rows, metadata may be padded, expected plan)
-            (4, 4, False, _RowPlan(4, 0, 0)),
-            (8, 6, False, _RowPlan(6, 2, 0)),  # DP / MLP-sync padding of q
-            (2, 4, True, _RowPlan(2, 0, 2)),  # CP physical-row metadata padding
-        )
-        for q_rows, meta_rows, padded, expected in cases:
-            with (
-                self.subTest(q_rows=q_rows, meta_rows=meta_rows),
-                patch(
-                    "sglang.srt.layers.attention.dsa_backend."
-                    "dsa_cache_seqlens_may_be_padded",
-                    return_value=padded,
-                ),
-            ):
-                self.assertEqual(
-                    _plan_live_rows(q_rows, meta_rows, SimpleNamespace()), expected
-                )
 
     def test_trim_and_restore_active_eager_decode_padding(self):
         q_all = torch.arange(8 * 2 * 3).view(8, 2, 3)
@@ -211,7 +179,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),
@@ -265,119 +235,130 @@ class TestDSABackendDPPadding(CustomTestCase):
         ):
             _plan_live_rows(2, 3, SimpleNamespace())
 
-    def test_accepts_metadata_padding_inside_breakable_graph(self):
-        # The replay view lacks global_num_tokens_cpu; the bridge narrowed q.
-        with (
-            patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.model_executor.runner_backend_utils."
-                "breakable_cuda_graph.context._in_breakable_cuda_graph",
-                True,
-            ),
-        ):
-            plan = _plan_live_rows(34, 48, SimpleNamespace())
-        self.assertEqual(
-            (plan.live_rows, plan.q_pad_rows, plan.meta_pad_rows), (34, 0, 14)
-        )
-
-    def test_trtllm_decode_runs_real_rows_then_restores_physical_batch(self):
-        self._check_trtllm_padding(is_prefill=False)
-
-    def test_trtllm_prefill_narrows_metadata_to_live_cp_queries(self):
-        self._check_trtllm_padding(is_prefill=True)
-
-    def test_trtllm_prefill_plans_on_per_token_seq_lens(self):
-        # One request of four tokens: cache_seqlens_int32 has one row, but the
-        # prefill caller passes dsa_cache_seqlens_int32 with one row per token.
-        self._check_trtllm_padding(is_prefill=True, per_token_seq_lens=True)
-
-    def test_trtllm_sharded_dcp_decode_attends_the_indexer_local_slots(self):
-        """Sharded DCP decode (Kimi-K3.1, trtllm / prims_ts): the indexer already
-        returns this rank's local KV slots and their counts, so attention must read
-        exactly those. Remapping them as interleaved global slots dropped most keys
-        and pointed the rest at other tokens' KV, which garbled every answer."""
-        dcp_size, dcp_rank = 2, 1
-        local_slots = torch.tensor([[4, 7, 10, -1], [6, -1, -1, -1]], dtype=torch.int32)
-        local_counts = torch.tensor([3, 1], dtype=torch.int32)
+    def _trtllm_attn_out(
+        self,
+        attn_output,
+        *,
+        mode=ForwardMode.EXTEND,
+        is_prefill=True,
+        bs=1,
+        extend_len=4,
+        kernel_heads=None,
+    ):
+        """Run _forward_trtllm with forward_batch._attn_output set; the fake trtllm-gen
+        writes into out= when given, as the kernel does. Returns the result and the out= it
+        got."""
+        real_rows = bs * extend_len
         metadata = SimpleNamespace(
-            cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
-            page_table_1=torch.zeros((2, 12), dtype=torch.int32),
+            cache_seqlens_int32=torch.full((bs,), 12, dtype=torch.int32),
+            page_table_1=torch.zeros((real_rows, 12), dtype=torch.int32),
+            dsa_extend_seq_lens_list=[extend_len] * bs,
+            cu_seqlens_q=torch.arange(0, real_rows + 1, extend_len, dtype=torch.int32),
             max_seq_len_k=12,
-            dcp_topk_length=local_counts,
         )
-        backend = _trtllm_backend(
-            metadata,
-            dsa_index_topk=4,
-            dsa_shards_index_k=True,
-            attn_dcp_size=dcp_size,
-            attn_dcp_rank=dcp_rank,
-            _dcp_page_table_cache=DcpPageTableCache(),
-            get_device_int32_arange=lambda n: torch.arange(n, dtype=torch.int32),
-        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
         layer = SimpleNamespace(
             layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=1.0
         )
         captured = {}
 
-        def fake_dcp_attention(*, query, block_tables, seq_lens, **kwargs):
-            captured.update(block_tables=block_tables, seq_lens=seq_lens)
-            rows, _, heads, _ = query.shape
-            return torch.ones((rows, 1, heads, 2)), torch.zeros((rows, heads))
+        def fake_decode(**kwargs):
+            captured["out"] = kwargs.get("out")
+            query = kwargs["query"]
+            out = captured["out"]
+            if out is None:
+                out = torch.empty(
+                    (query.shape[0], 1, query.shape[2], 2), dtype=torch.bfloat16
+                )
+            out.fill_(1)
+            return out
 
         flashinfer = ModuleType("flashinfer")
-        flashinfer.decode = ModuleType("flashinfer.decode")
+        flashinfer_decode = ModuleType("flashinfer.decode")
+        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = fake_decode
+        flashinfer.decode = flashinfer_decode
+        backend_module = "sglang.srt.layers.attention.dsa_backend"
         with (
             patch.dict(
                 "sys.modules",
-                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer.decode},
+                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer_decode},
             ),
             patch(
-                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_decode",
-                side_effect=lambda *, page_table, topk_indices, page_size: topk_indices,
+                f"{backend_module}.transform_index_page_table_prefill",
+                side_effect=lambda *, output_num_tokens, **_: torch.zeros(
+                    (output_num_tokens, 2), dtype=torch.int32
+                ),
             ),
             patch(
-                "sglang.srt.layers.attention.dsa.dsa_dcp.transform_index_page_table_dcp",
-                side_effect=_transform_index_page_table_dcp_reference,
+                f"{backend_module}.transform_index_page_table_decode",
+                side_effect=lambda *, topk_indices, **_: torch.zeros(
+                    (topk_indices.shape[0], 2), dtype=torch.int32
+                ),
             ),
+            patch(f"{backend_module}.dsa_use_prefill_cp", return_value=False),
             patch(
-                "sglang.srt.layers.attention.dsa_backend.dcp_trtllm_sparse_attention",
-                side_effect=fake_dcp_attention,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.get_in_autotune_dummy_run",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
+                f"{backend_module}.grow_multi_ctas_kv_counter_buffer_if_needed",
                 return_value=None,
             ),
             patch(
-                "sglang.srt.layers.attention.dsa_backend."
-                "dsa_cache_seqlens_may_be_padded",
-                return_value=False,
+                f"{backend_module}.dsa_cache_seqlens_may_be_padded", return_value=False
+            ),
+            patch(
+                f"{backend_module}.trtllm_padded_heads",
+                side_effect=lambda n: n if kernel_heads is None else kernel_heads,
             ),
         ):
-            DeepseekSparseAttnBackend._forward_trtllm(
+            output = DeepseekSparseAttnBackend._forward_trtllm(
                 backend,
-                q=torch.zeros((2, 2, 3)),
-                k=None,
-                v=None,
+                q=torch.ones((real_rows, 2, 3)),
+                k=torch.empty((real_rows, 1, 2)),
+                v=torch.empty((real_rows, 1, 2)),
                 layer=layer,
-                forward_batch=SimpleNamespace(),
-                seq_lens=metadata.cache_seqlens_int32,
+                forward_batch=SimpleNamespace(
+                    forward_mode=mode, _attn_output=attn_output
+                ),
+                seq_lens=torch.full((real_rows,), 12, dtype=torch.int32),
                 save_kv_cache=False,
-                topk_indices=local_slots,
-                is_prefill=False,
+                topk_indices=torch.zeros((real_rows, 2), dtype=torch.int32),
+                is_prefill=is_prefill,
             )
+        return SimpleNamespace(output=output, out=captured["out"])
 
-        self.assertEqual(
-            captured["block_tables"].squeeze(1).tolist(), local_slots.tolist()
-        )
-        self.assertEqual(captured["seq_lens"].tolist(), local_counts.tolist())
+    def test_trtllm_prefill_writes_into_the_attention_output(self):
+        """An exactly matching bf16 output buffer is trtllm-gen's out=, so the eager
+        attention step has nothing to copy."""
+        buf = torch.zeros((4, 2 * 2), dtype=torch.bfloat16)
+        run = self._trtllm_attn_out(buf)
+        self.assertIsNotNone(run.out)
+        self.assertEqual(run.out.data_ptr(), buf.data_ptr())
+        self.assertEqual(tuple(run.out.shape), (4, 1, 2, 2))
+        self.assertTrue(torch.all(buf == 1))
+        # The eager attention step skips its copy when the result starts at the buffer.
+        self.assertEqual(run.output.data_ptr(), buf.data_ptr())
+
+    def test_trtllm_attention_output_falls_back_to_a_copy(self):
+        """Outside its conditions the kernel allocates (no out=) and leaves the buffer alone. Each buffer
+        is a contiguous bf16 buffer of the kernel output's exact size unless that is the case, so only
+        the named condition declines."""
+        bf16 = dict(dtype=torch.bfloat16)
+        cases = {
+            "no output buffer": (None, {}),
+            "float32 buffer": (torch.zeros((4, 4)), {}),
+            "fewer rows": (torch.zeros((3, 4), **bf16), {}),
+            "non-contiguous buffer": (torch.zeros((4, 4), **bf16).t(), {}),
+            # rows x kernel heads x kv_lora_rank
+            "padded kernel heads": (torch.zeros((4, 8), **bf16), dict(kernel_heads=4)),
+            "decode": (
+                torch.zeros((4, 4), **bf16),
+                dict(mode=ForwardMode.DECODE, is_prefill=False, bs=4, extend_len=1),
+            ),
+        }
+        for name, (buf, kwargs) in cases.items():
+            with self.subTest(name):
+                run = self._trtllm_attn_out(buf, **kwargs)
+                self.assertIsNone(run.out)
+                if buf is not None:
+                    self.assertTrue(torch.all(buf == 0))
 
     def _check_trtllm_padding(self, *, is_prefill, per_token_seq_lens=False):
         metadata = SimpleNamespace(

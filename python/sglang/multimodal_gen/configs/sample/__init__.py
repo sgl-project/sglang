@@ -8,6 +8,9 @@ from sglang.multimodal_gen.configs.sample.ideogram import Ideogram4SamplingParam
 from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
     LingBotVideoMoESamplingParams,
 )
+from sglang.multimodal_gen.configs.sample.lingbot_vla_v2 import (
+    LingBotVLA2SamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.sensenova_u1 import (
@@ -21,5 +24,6 @@ __all__ = [
     "Ideogram4SamplingParams",
     "Pi05SamplingParams",
     "LingBotVideoMoESamplingParams",
+    "LingBotVLA2SamplingParams",
     "SenseNovaU1SamplingParams",
 ]

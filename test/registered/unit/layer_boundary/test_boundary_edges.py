@@ -1,15 +1,12 @@
-import itertools
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import torch
 
 from sglang.srt.layers import layer_boundary as comm
 from sglang.srt.layers.layer_boundary import (
-    PLAIN_ADD,
     EdgeContract,
-    FfnInputFusion,
     InputContract,
     Layout,
     OutputContract,
@@ -18,14 +15,10 @@ from sglang.srt.layers.layer_boundary import (
     bind_entry,
     bind_exit,
 )
-from sglang.srt.layers.layer_boundary import prepare as comm_ops
-from sglang.srt.layers.layer_boundary.ops import keep_output
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def sizes(*, dp=1, cp=1, tp=1):
@@ -38,166 +31,6 @@ def sizes(*, dp=1, cp=1, tp=1):
 
 def rows(axis_sizes, *axes):
     return Layout.sharded_over(*axes, axis_sizes=axis_sizes)
-
-
-class TestTheConsumerHalfReadsOnlyItsOwnSide(CustomTestCase):
-    """Two layers build the two halves of one boundary without sharing it; the
-    consumer's half never depends on what the producer may leave for a batch,
-    which arrives with the value."""
-
-    def test_what_the_producer_may_leave_does_not_change_the_consumer_half(self):
-        axis_sizes = sizes(dp=2, tp=2)
-        attention = rows(axis_sizes, TokenAxis.ATTN_DP)
-        halves = set()
-        for group, next_layer, reduce_scatter, reduce_scatterv in itertools.product(
-            (None, SumGroup.TP, SumGroup.MOE_OUTPUT),
-            (False, True),
-            (False, True),
-            (False, True),
-        ):
-            produced = OutputContract(
-                attention,
-                group=group,
-                may_defer_to_next=next_layer,
-                may_reduce_scatter=reduce_scatter,
-                may_reduce_scatterv=reduce_scatterv,
-            )
-            edge = EdgeContract(
-                produced=produced,
-                need=InputContract(attention),
-                residual=attention,
-                residual_to=attention,
-            )
-            boundary = bind_entry(edge)
-            step = boundary.prepare.keywords["step"]
-            halves.add(
-                (
-                    boundary.prepare.func,
-                    step.func,
-                    tuple(sorted(step.keywords.items())),
-                    boundary.input_move,
-                )
-            )
-        self.assertEqual(len(halves), 1)
-        ((func, step, keywords, move),) = halves
-        self.assertIs(func, comm_ops._run_entry)
-        self.assertIs(step, comm_ops._update_read)
-        self.assertIsNone(dict(keywords)["pre_move"])
-        self.assertIsNone(move)
-
-
-class TestNonAlternatingEdges(CustomTestCase):
-    """Stages that do not alternate attention and FFN build their boundaries
-    through the same entry."""
-
-    def test_a_mixer_into_a_mixer(self):
-        axis_sizes = sizes(dp=2, tp=2)
-        attention = rows(axis_sizes, TokenAxis.ATTN_DP)
-        produced = OutputContract(
-            attention, group=SumGroup.ATTN_TP, may_defer_to_next=True
-        )
-        edge = EdgeContract(
-            produced=produced,
-            need=InputContract(attention),
-            residual=attention,
-            residual_to=attention,
-        )
-        producer = bind_exit(edge)
-        self.assertIs(producer.output_move, keep_output)
-        consumer = bind_entry(edge)
-        self.assertIs(consumer.prepare.func, comm_ops._run_entry)
-        self.assertIsNone(consumer.prepare.keywords["step"].keywords["pre_move"])
-        self.assertIsNone(consumer.input_move)
-
-    def test_an_ffn_into_an_ffn(self):
-        axis_sizes = sizes(dp=2, tp=2)
-        attention = rows(axis_sizes, TokenAxis.ATTN_DP)
-        full = rows(axis_sizes)
-        complete = EdgeContract(
-            produced=OutputContract(attention),
-            need=InputContract(full),
-            residual=attention,
-            residual_to=attention,
-        )
-        step = bind_entry(complete).prepare.keywords["step"]
-        self.assertIs(step.func, comm_ops._reduce_update_read_dp_gather)
-        self.assertFalse(step.keywords["reduces_attention_tp"])
-        # A sum the value carries is completed first, then the same steps run.
-        leaves = EdgeContract(
-            produced=OutputContract(
-                attention, group=SumGroup.TP, may_defer_to_next=True
-            ),
-            need=InputContract(full),
-            residual=attention,
-            residual_to=attention,
-        )
-        prepare = bind_entry(leaves).prepare
-        self.assertIs(prepare.func, comm_ops._run_entry)
-        self.assertIs(
-            prepare.keywords["step"].func, comm_ops._reduce_update_read_dp_gather
-        )
-        # A TP sum left on the rows of one attention-DP shard: the TP group spans
-        # the other shards, whose ranks hold other rows, so no all-reduce over it
-        # completes these.
-        always = EdgeContract(
-            produced=OutputContract(attention, group=SumGroup.TP, always_partial=True),
-            need=InputContract(full),
-            residual=attention,
-            residual_to=attention,
-        )
-        with self.assertRaises(NotImplementedError):
-            bind_entry(always)
-
-    def test_an_ffn_that_always_leaves_its_tp_sum(self):
-        # Without attention DP every TP rank holds the rows, so TP completes the sum.
-        full = rows(sizes(tp=2))
-        edge = EdgeContract(
-            produced=OutputContract(full, group=SumGroup.TP, always_partial=True),
-            need=InputContract(full),
-            residual=full,
-            residual_to=full,
-        )
-        over_tp = comm.FfnInputFusion(completes=SumGroup.TP, run=MagicMock())
-        over_attention_tp = comm.FfnInputFusion(
-            completes=SumGroup.ATTN_TP, run=MagicMock()
-        )
-        boundary = bind_entry(edge, fusions=(over_tp, over_attention_tp))
-        self.assertEqual(
-            boundary.prepare.keywords["step"].keywords.get("fusions", ()),
-            (over_tp.run,),
-        )
-        step = bind_entry(edge).prepare
-        self.assertIs(step.keywords["step"].func, comm_ops._reduce_update_read)
-        all_reduce = MagicMock(side_effect=lambda h: h * 2)
-        with patch_communicator("tensor_model_parallel_all_reduce", all_reduce):
-            hidden, residual = step(
-                torch.ones(3, 4),
-                torch.full((3, 4), 5.0),
-                None,
-                lambda hidden, residual: (hidden + residual, hidden + residual),
-            )
-        all_reduce.assert_called_once()
-        torch.testing.assert_close(hidden, torch.full((3, 4), 7.0))
-
-
-class _WrittenIn:
-    """An update that is not a plain add: the output is written into the
-    residual only once its sum is complete."""
-
-    bind = None
-    replay_update = None
-
-    is_plain_add = False
-    applied_at_exit = False
-
-    def update(self, hidden_states, residual):
-        return 2 * hidden_states + residual
-
-    def slice_residual_attn_tp(self, residual):
-        return residual
-
-    def gather_residual_attn_tp(self, residual):
-        return residual
 
 
 class TestTheProducersUpdateChoosesTheOrder(CustomTestCase):
@@ -216,41 +49,6 @@ class TestTheProducersUpdateChoosesTheOrder(CustomTestCase):
             residual=attention,
             residual_to=attention,
         )
-
-    def test_the_dp_gather_order(self):
-        plain = bind_entry(self.edge(comm.PLAIN_ADD)).prepare.keywords["step"]
-        self.assertIs(plain.func, comm_ops._dp_gather_sum_read)
-        written = _WrittenIn()
-        other = bind_entry(self.edge(written)).prepare.keywords["step"]
-        self.assertIs(other.func, comm_ops._reduce_update_read_dp_gather)
-        self.assertTrue(other.keywords["reduces_attention_tp"])
-        self.assertNotIn("update", other.keywords)
-
-    def test_fused_kernels_take_only_a_plain_add(self):
-        full = rows(sizes(tp=2))
-        fused = comm.FfnInputFusion(completes=SumGroup.ATTN_TP, run=MagicMock())
-        carried = MagicMock()
-        for update, offered in ((comm.PLAIN_ADD, True), (_WrittenIn(), False)):
-            with self.subTest(is_plain_add=offered):
-                edge = EdgeContract(
-                    produced=OutputContract(
-                        full, group=SumGroup.ATTN_TP, always_partial=True, update=update
-                    ),
-                    need=InputContract(full),
-                    residual=full,
-                    residual_to=full,
-                )
-                boundary = bind_entry(
-                    edge, fusions=(fused,), carried_fusions=(carried,)
-                )
-                self.assertEqual(
-                    boundary.prepare.keywords["step"].keywords.get("fusions", ()),
-                    (fused.run,) if offered else (),
-                )
-                self.assertEqual(
-                    boundary.prepare.keywords["carried_fusions"],
-                    (carried,) if offered else (),
-                )
 
     def test_the_next_ffn_completes_a_sum_left_for_it_once(self):
         full = rows(sizes(tp=2))
@@ -326,116 +124,117 @@ class ProbeRead:
         return self.read(update.update(hidden_states, residual), norm)
 
 
-class TestTheConsumerRunsItsDeclaredRead(CustomTestCase):
-    """Every input step reads the FFN input with the read the consumer
-    declares. A step that completes the sum onto the rows it reads from, or a
-    fused add + norm kernel, runs only for a read that leaves the residual as
-    it is."""
+class TestCpPolicyBinding(CustomTestCase):
+    def test_bound_cp_return_uses_contract_and_live_group_identity(self):
+        from unittest.mock import patch
 
-    def _ffn_input(self, read, *, dp=1, residual_joins_sum=False, fusions=()):
-        axis_sizes = sizes(dp=dp, tp=2)
-        attention = rows(axis_sizes, TokenAxis.ATTN_DP)
-        residual = (
-            rows(axis_sizes, TokenAxis.ATTN_DP, TokenAxis.ATTN_TP)
-            if residual_joins_sum
-            else attention
-        )
-        need = rows(axis_sizes) if dp > 1 else attention
-        boundary = bind_entry(
-            EdgeContract(
-                produced=OutputContract(
-                    attention,
-                    group=SumGroup.ATTN_TP,
-                    always_partial=True,
-                    update=PLAIN_ADD,
-                ),
-                need=InputContract(need, read=read),
-                residual=residual,
-                residual_to=attention,
-                residual_joins_sum=residual_joins_sum,
-            ),
-            fusions=fusions,
-        )
-        return boundary.prepare.keywords["step"], boundary.prepare.keywords[
-            "step"
-        ].keywords.get("fusions", ())
+        from sglang.srt.layers.layer_boundary import boundary
+        from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy
 
-    def test_the_dp_partial_reads_the_gathered_sum_with_the_declared_read(self):
-        read = ProbeRead(is_plain_norm=True)
-        step, _ = self._ffn_input(read, dp=2)
-        self.assertIs(step.func, comm_ops._dp_gather_sum_read)
-        hidden, residual = torch.ones(2, 4), torch.full((2, 4), 3.0)
+        full = Layout(frozenset())
+        shard = Layout(frozenset({TokenAxis.ATTN_CP}))
+        edge = EdgeContract(
+            OutputContract(full, group=SumGroup.TP, may_reduce_scatter=True),
+            InputContract(shard),
+            shard,
+            shard,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
+        )
+        tp = SimpleNamespace(ranks=[0, 1])
+        cp = SimpleNamespace(ranks=[0, 1])
         with (
-            get_parallel().override(attn_tp_rank=0),
             patch.object(
-                comm_ops,
-                "dp_gather_sum",
-                lambda h, forward_batch, cp_shard_counts: h * 2,
+                boundary,
+                "_sum_group",
+                side_effect=lambda g: cp if g is SumGroup.ATTN_CP else tp,
             ),
-            patch.object(comm_ops, "dp_scatter", lambda *args: None),
+            patch(
+                "sglang.srt.layers.layer_boundary.layout._cp_gathers_over_attn_cp",
+                side_effect=AssertionError("binding reread configuration"),
+            ),
         ):
-            out, out_residual = step(hidden, residual, None, MagicMock())
-        self.assertEqual(read.reads, 1)
-        torch.testing.assert_close(out, torch.full((2, 4), 108.0))
-        self.assertIs(out_residual, residual)
+            move = bind_exit(edge)
+            self.assertIs(move.output_move, boundary.attn_cp_reduce_scatter_output)
+            self.assertTrue(move.output_move_completes_sum)
+            # Same size is insufficient, and the contract must not cache handles.
+            cp.ranks = [2, 3]
+            move = bind_exit(edge)
+            self.assertIs(move.output_move, boundary.attn_cp_take_back_output)
+            self.assertFalse(move.output_move_completes_sum)
 
-    def test_a_read_that_changes_the_residual_replicates_instead(self):
-        step, _ = self._ffn_input(ProbeRead(is_plain_norm=False), dp=2)
-        self.assertIs(step.func, comm_ops._reduce_update_read_dp_gather)
+    def test_head_parallel_entry_keeps_symbolic_sum_restriction(self):
+        from sglang.srt.layers.layer_boundary.layout import CpTransportPolicy
 
-    def test_the_residual_joined_sum_is_read_with_the_declared_read(self):
-        read = ProbeRead(is_plain_norm=True)
-        step, _ = self._ffn_input(read, residual_joins_sum=True)
-        self.assertIs(step.func, comm_ops._tp_sum_with_residual_read)
-        hidden, residual = torch.ones(4, 4), torch.full((2, 4), 3.0)
+        full = Layout(frozenset())
+        shard = Layout(frozenset({TokenAxis.ATTN_CP}))
+        # Even equal TP/CP rank sets do not widen this entry's declared groups.
+        edge = EdgeContract(
+            OutputContract(full, group=SumGroup.TP, always_partial=True),
+            InputContract(shard),
+            shard,
+            shard,
+            cp_policy=CpTransportPolicy.ATTN_CP_EQUAL,
+        )
+        with self.assertRaises(NotImplementedError):
+            bind_entry(edge)
+
+    def test_runtime_moe_gate_does_not_read_an_unused_cp_policy(self):
+        from unittest.mock import patch
+
+        from sglang.srt.layers.layer_boundary import layout
+
         with (
-            get_parallel().override(tp_size=2, tp_rank=0),
-            patch.object(comm_ops, "tensor_model_parallel_all_reduce", lambda h: h * 2),
+            patch.object(
+                layout, "is_moe_input_scattered_across_dp_ranks", return_value=True
+            ),
+            patch.object(
+                layout,
+                "resolve_cp_transport_policy",
+                side_effect=AssertionError("unused policy read"),
+            ),
         ):
-            out, out_residual = step(
-                hidden,
-                residual,
-                None,
-                MagicMock(),
-            )
-        self.assertEqual(read.reads, 1)
-        expected = torch.tensor([8.0, 8.0, 2.0, 2.0])[:, None].expand(4, 4)
-        torch.testing.assert_close(out_residual, expected)
-        torch.testing.assert_close(out, expected + 100)
+            self.assertFalse(layout.moe_gathers_over_moe_cp())
 
-    def test_a_fused_kernel_runs_only_for_a_read_that_leaves_the_residual(self):
-        fused = FfnInputFusion(completes=SumGroup.ATTN_TP, run=MagicMock())
-        for is_plain_norm in (True, False):
-            with self.subTest(is_plain_norm=is_plain_norm):
-                step, tried = self._ffn_input(
-                    ProbeRead(is_plain_norm), fusions=(fused,)
-                )
-                self.assertIs(step.func, comm_ops._reduce_update_read)
-                expected = (fused.run,) if is_plain_norm else ()
-                self.assertEqual(tried, expected)
-                self.assertEqual(step.keywords["fusions"], expected)
+    def test_runtime_cp_classification_matches_resolved_policy(self):
+        from unittest.mock import patch
 
-    def test_the_attention_input_tries_its_kernels_only_for_such_a_read(self):
-        axis_sizes = sizes(tp=2)
-        attention = rows(axis_sizes)
-        kernel = MagicMock()
-        for is_plain_norm in (True, False):
-            with self.subTest(is_plain_norm=is_plain_norm):
-                read = ProbeRead(is_plain_norm)
-                edge = EdgeContract(
-                    produced=OutputContract(
-                        attention, group=SumGroup.TP, may_defer_to_next=True
-                    ),
-                    need=InputContract(attention, read=read),
-                    residual=attention,
-                    residual_to=attention,
-                )
-                boundary = bind_entry(edge, carried_fusions=(kernel,))
-                self.assertIs(boundary.prepare.keywords["step"].keywords["read"], read)
+        from sglang.srt.layers.layer_boundary import layout
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for attn_cp in (False, True):
+            with (
+                self.subTest(attn_cp=attn_cp),
+                patch.object(layout, "_cp_gathers_over_attn_cp", return_value=attn_cp),
+                patch.object(
+                    layout, "is_moe_input_scattered_across_dp_ranks", return_value=False
+                ),
+                patch.object(layout, "is_enable_moe_cp_allgather", return_value=True),
+                patch.object(layout, "moe_cp_gathered_rows", return_value=[2, 2]),
+                patch.object(layout, "dsa_use_prefill_cp", return_value=True),
+            ):
+                policy = layout.resolve_cp_transport_policy()
+                self.assertEqual(layout.moe_gathers_over_moe_cp(policy), not attn_cp)
                 self.assertEqual(
-                    boundary.prepare.keywords["carried_fusions"],
-                    (kernel,) if is_plain_norm else (),
+                    layout.batch_gathers_over_moe_cp(object()), not attn_cp
                 )
+                self.assertTrue(
+                    layout._batch_shards_over_cp(
+                        SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                    )
+                )
+                with patch.object(
+                    layout,
+                    "_cp_gathers_over_attn_cp",
+                    side_effect=AssertionError("decode queried CP"),
+                ):
+                    self.assertFalse(
+                        layout._batch_shards_over_cp(
+                            SimpleNamespace(forward_mode=ForwardMode.DECODE)
+                        )
+                    )
+                    self.assertEqual(
+                        layout.moe_gathers_over_moe_cp(policy), not attn_cp
+                    )
 
 
 if __name__ == "__main__":

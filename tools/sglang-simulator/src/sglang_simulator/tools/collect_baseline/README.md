@@ -38,18 +38,47 @@ Each scheduler writes three JSONL files (`TP0` shown):
 | `TP0.raw_request.jsonl` | Arrival/queue times in seconds, completion flag, token IDs, output length and token emission latencies in seconds. |
 | `TP0.schedule_batch.jsonl` | Forward mode, per-request extend/past-KV lengths and synchronized `iter_latency` in seconds. |
 
-DP/PP/EP ranks are appended when their parallel size exceeds one. Cache counts
+DP/PP/EP ranks are appended when their parallel size exceeds one. For attention
+DP, the representative TP worker in each attention replica also carries an
+`-ADP<rank>` suffix (for example `TP2-ADP1-EP2`). Cache counts
 come from SGLang's first scheduled chunk. The first token latency starts at server
 arrival; subsequent entries measure time between output-producing steps.
 `client_created_time` in sampling `custom_params`, when supplied in Unix seconds,
 is preferred as the normalized arrival timestamp.
 
 Step timing synchronizes the device before and after `Scheduler.run_batch`.
+Attention-DP schedule records include the native forward `step_id`, `attn_dp_size`
+and `attn_dp_rank`, including idle batches. Pipeline-parallel (`--pp-size > 1`)
+schedule records include `pp_rank` and `pp_size` and write one file per stage
+(for example `TP0-PP0.schedule_batch.jsonl` and `TP0-PP1.schedule_batch.jsonl`).
+All schedule records also include `prefill_count` (matching the simulator's
+`ForwardBatch` prefill-row split for mixed and single-token EXTEND batches).
 Features are captured before execution; start/end step timestamps use
 `perf_counter`. This requires `--disable-overlap-schedule` and changes execution
 timing. The initial scope is ordinary text generation, not speculative decoding
 or multimodal feature modeling. Health probes are excluded from request traces;
 steps containing any health probe are excluded from training data.
+
+### Collecting for pipeline parallelism (`--pp-size > 1`)
+
+Pass the target `--pp-size`, `--tp-size`, and `--ep-size` directly to
+`sglang-simulator-collect` (and `--nnodes` / `--node-rank` / `--dist-init-addr`
+for multi-node GPU runs, with `--collection-output-dir` pointing to an empty
+directory on each node):
+
+```bash
+export SGLANG_ADMIN_API_KEY=<key>
+sglang-simulator-collect \
+  --collection-output-dir /tmp/baseline-pp2 \
+  --model-path /path/to/model \
+  --pp-size 2 --tp-size 4 --ep-size 4 \
+  --disable-overlap-schedule --host 127.0.0.1 --port 30000
+```
+
+After `/start_profile` → benchmark → `/stop_profile`, each stage writes its own
+`TP0-PP<rank>*.schedule_batch.jsonl`. When collecting across multiple nodes,
+gather the stage JSONL files into one directory (or train each stage from its
+node's output directory using `--pp-rank`).
 
 Read files after a successful stop response. Export never overwrites existing
 files and retains records on failure; remove any logged partial files before

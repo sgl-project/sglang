@@ -40,7 +40,7 @@ from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_re
 def test_registry_recognizes_official_and_local_anima(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.registry.maybe_download_model_index",
-        lambda _: {"_class_name": "AnimaModularPipeline"},
+        lambda _, *, revision=None: {"_class_name": "AnimaModularPipeline"},
     )
     get_model_info.cache_clear()
     for model in ("circlestone-labs/Anima-Base-v1.0-Diffusers", "/models/custom-anima"):
@@ -163,7 +163,8 @@ def test_latents_and_conditioning_preserve_sample_batch():
     assert value is latents and not sharded
 
 
-def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", [None, "v1"])
+def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch, revision):
     index = {
         "_class_name": "AnimaModularPipeline",
         "_blocks_class_name": "AnimaAutoBlocks",
@@ -187,16 +188,21 @@ def test_modular_index_uses_existing_component_loaders(tmp_path, monkeypatch):
     assert hf_diffusers_utils._verify_diffusers_model_complete(str(tmp_path))
     calls = []
 
-    def download(repo_id, filename):
-        calls.append(filename)
+    def download(repo_id, filename, *, revision=None):
+        calls.append((filename, revision))
         if filename != "modular_model_index.json":
             raise hf_diffusers_utils.EntryNotFoundError("not found")
         return str(path)
 
     monkeypatch.setattr(hf_diffusers_utils, "hf_hub_download", download)
-    remote = hf_diffusers_utils.maybe_download_model_index("test/anima")
+    remote = hf_diffusers_utils.maybe_download_model_index(
+        "test/anima", revision=revision
+    )
     assert remote["transformer"] == config["transformer"]
-    assert calls[-2:] == ["model_index.json", "modular_model_index.json"]
+    assert calls[-2:] == [
+        ("model_index.json", revision),
+        ("modular_model_index.json", revision),
+    ]
     (tmp_path / "model_index.json").write_text(
         json.dumps(
             {
@@ -224,7 +230,7 @@ def test_modular_index_works_from_offline_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(hf_diffusers_utils, "hf_hub_download", offline)
     monkeypatch.setattr(
         "huggingface_hub.try_to_load_from_cache",
-        lambda repo_id, filename: (
+        lambda repo_id, filename, *, revision=None: (
             str(path) if filename == "modular_model_index.json" else None
         ),
     )

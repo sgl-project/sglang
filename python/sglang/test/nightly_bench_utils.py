@@ -5,10 +5,10 @@ from typing import List, Optional
 from pydantic import BaseModel
 
 # TODO:
-# There is huge redundancy between BenchmarkResult and BenchOneCaseResult, and redundancy between to_markdown_row, generate_markdown_report, get_report_summary.
+# There is huge redundancy between BenchmarkResult and ServerBatchResult, and redundancy between to_markdown_row, generate_markdown_report, get_report_summary.
 # We should refactor them to reduce the code duplication.
-# 1. Delete the BenchmarkResult use BenchOneCaseResult directly.
-# 2. Merge all related markdown rendering functions into BenchOneCaseResult
+# 1. Delete the BenchmarkResult use ServerBatchResult directly.
+# 2. Merge all related markdown rendering functions into ServerBatchResult
 
 
 class BenchmarkResult(BaseModel):
@@ -19,6 +19,7 @@ class BenchmarkResult(BaseModel):
     batch_size: int
     input_len: int
     output_len: int
+    total_output_tokens: Optional[int] = None
     latency: float
     input_throughput: float
     output_throughput: float
@@ -30,22 +31,35 @@ class BenchmarkResult(BaseModel):
     profile_link_decode: Optional[str] = None
     server_args: Optional[List[str]] = None
 
-    def to_markdown_row(self) -> str:
+    def to_markdown_row(
+        self,
+        acc_latency: Optional[float] = None,
+        include_latency_breakdown: bool = False,
+    ) -> str:
         """Convert this benchmark result to a markdown table row."""
 
-        hourly_cost_per_gpu = 2  # $2/hour for one H100
-        hourly_cost = hourly_cost_per_gpu * 1  # Assuming tp_size = 1 for simplicity
-        input_util = 0.7
-        accept_length = round(self.acc_length, 2) if self.acc_length > 0 else "n/a"
         itl = 1 / (self.output_throughput / self.batch_size) * 1000
-        input_cost = 1e6 / (self.input_throughput * input_util) / 3600 * hourly_cost
-        output_cost = 1e6 / self.output_throughput / 3600 * hourly_cost
 
-        return f"| {self.batch_size} | {self.input_len} | {self.latency:.2f} | {self.input_throughput:.2f} | {self.output_throughput:.2f} | {accept_length} | {itl:.2f} | {input_cost:.2f} | {output_cost:.2f} |\n"
+        if not include_latency_breakdown:
+            hourly_cost_per_gpu = 2  # $2/hour for one H100
+            hourly_cost = hourly_cost_per_gpu * 1  # Assuming tp_size = 1 for simplicity
+            input_util = 0.7
+            accept_length = round(self.acc_length, 2) if self.acc_length > 0 else "n/a"
+            input_cost = 1e6 / (self.input_throughput * input_util) / 3600 * hourly_cost
+            output_cost = 1e6 / self.output_throughput / 3600 * hourly_cost
+
+            return f"| {self.batch_size} | {self.input_len} | {self.latency:.2f} | {self.input_throughput:.2f} | {self.output_throughput:.2f} | {accept_length} | {itl:.2f} | {input_cost:.2f} | {output_cost:.2f} |\n"
+
+        acc_latency_str = f"{acc_latency:.2f}" if acc_latency is not None else "n/a"
+
+        return f"| {self.batch_size} | {self.input_len} | {self.output_len} | {self.latency:.2f} | {self.last_ttft:.2f} | {itl:.2f} | {self.input_throughput:.2f} | {self.output_throughput:.2f} | {acc_latency_str} |\n"
 
 
 def generate_markdown_report(
-    results: List[BenchmarkResult], variant: Optional[str] = None
+    results: List[BenchmarkResult],
+    variant: Optional[str] = None,
+    acc_latency: Optional[float] = None,
+    include_latency_breakdown: bool = False,
 ) -> str:
     """Generate a markdown report from a list of BenchmarkResult object from a single run."""
     # Build model header with run_name if it's not "default"
@@ -63,23 +77,34 @@ def generate_markdown_report(
 
     summary = f"### {model_header}\n"
 
-    summary += "| batch size | input len | latency (s) | input throughput (tok/s)  | output throughput (tok/s) | acc length | ITL (ms) | input cost ($/1M) | output cost ($/1M) |\n"
-    summary += "| ---------- | --------- | ----------- | ------------------------- | ------------------------- | ---------- | -------- | ----------------- | ------------------ |\n"
+    if include_latency_breakdown:
+        summary += "| batch size | input len | output len | perf latency (s) | FTL (s) | ITL (ms) | input throughput (tok/s) | next token throughput (tok/s) | acc latency (s) |\n"
+        summary += "| ---------- | --------- | ---------- | ---------------- | ------- | -------- | ------------------------------ | ----------------------------- | --------------- |\n"
+    else:
+        summary += "| batch size | input len | latency (s) | input throughput (tok/s)  | output throughput (tok/s) | acc length | ITL (ms) | input cost ($/1M) | output cost ($/1M) |\n"
+        summary += "| ---------- | --------- | ----------- | ------------------------- | ------------------------- | ---------- | -------- | ----------------- | ------------------ |\n"
 
     # all results should share the same isl & osl
     for result in results:
-        summary += result.to_markdown_row()
+        summary += result.to_markdown_row(
+            acc_latency=acc_latency,
+            include_latency_breakdown=include_latency_breakdown,
+        )
 
     return summary
 
 
 def generate_simple_markdown_report(
-    results: List[BenchmarkResult], default_gpu_config: str = ""
+    results: List[BenchmarkResult],
+    default_gpu_config: str = "",
+    *,
+    guard_itl: bool = True,
 ) -> str:
     """Generate a markdown report without the H100-priced cost columns.
 
     Drops the leading result when it is a warmup run, which the caller requests
-    by repeating the first batch size.
+    by repeating the first batch size. Some suites require the raw ITL
+    calculation to fail on zero throughput instead of reporting zero.
     """
     model_header = results[0].model_path
     if results[0].run_name and results[0].run_name != "default":
@@ -102,7 +127,7 @@ def generate_simple_markdown_report(
     for result in report_results:
         itl = (
             1 / (result.output_throughput / result.batch_size) * 1000
-            if result.output_throughput > 0
+            if not guard_itl or result.output_throughput > 0
             else 0
         )
         summary += (
@@ -153,6 +178,7 @@ def save_results_as_pydantic_models(
             batch_size=res.batch_size,
             input_len=res.input_len,
             output_len=res.output_len,
+            total_output_tokens=res.total_output_tokens,
             latency=res.latency,
             input_throughput=res.input_throughput,
             output_throughput=res.output_throughput,

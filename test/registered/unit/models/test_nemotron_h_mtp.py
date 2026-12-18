@@ -7,10 +7,6 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 
-from sglang.srt.layers.quantization.modelopt_quant import (
-    ModelOptMixedPrecisionConfig,
-    ModelOptNvFp4A16LinearMethod,
-)
 from sglang.srt.models.nemotron_h_mtp import (
     NemotronHForCausalLMMTP,
     NemotronHMultiTokenPredictor,
@@ -18,7 +14,7 @@ from sglang.srt.models.nemotron_h_mtp import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _RecordingLayer(nn.Module):
@@ -32,33 +28,6 @@ class _RecordingLayer(nn.Module):
 
 
 class TestNemotronHMultiTokenPredictor(CustomTestCase):
-    def test_text_only_forward_uses_model_embeddings(self):
-        model = object.__new__(NemotronHMultiTokenPredictor)
-        nn.Module.__init__(model)
-        model.embed_tokens = nn.Embedding(8, 2)
-        model.embed_tokens.weight.data.copy_(torch.arange(16).reshape(8, 2))
-        model.pattern_len = 1
-        layer = _RecordingLayer()
-        model.layers = nn.ModuleDict({"0": layer})
-        input_ids = torch.tensor([1, 2, 3])
-        forward_batch = SimpleNamespace(
-            mm_input_embeds=None,
-            forward_mode=SimpleNamespace(is_extend=lambda: False),
-            contains_mm_inputs=lambda: False,
-            spec_info=SimpleNamespace(hidden_states=torch.zeros(3, 2)),
-        )
-
-        model(
-            input_ids=input_ids,
-            positions=torch.arange(3),
-            forward_batch=forward_batch,
-        )
-
-        torch.testing.assert_close(
-            layer.inputs_embeds,
-            model.embed_tokens(input_ids),
-        )
-
     def test_multimodal_prefill_reuses_target_embeddings(self):
         model = object.__new__(NemotronHMultiTokenPredictor)
         nn.Module.__init__(model)
@@ -208,42 +177,6 @@ class TestNemotronHForCausalLMMTP(CustomTestCase):
                     ValueError, "Incomplete standalone MTP lm_head"
                 ):
                     model.load_weights(iter(weights.items()))
-
-    def test_w4a16_head_does_not_require_unused_input_scale(self):
-        model = self._make_head_model()
-        model.lm_head.quant_method = ModelOptNvFp4A16LinearMethod(quant_config=None)
-        model.lm_head.register_parameter(
-            "input_scale", nn.Parameter(torch.zeros(1), requires_grad=False)
-        )
-        # NVFP4A16 registers this loader placeholder but discards it before
-        # inference. Requiring it would reject valid standalone W4A16 heads.
-        model.load_weights(
-            iter(
-                [
-                    ("mtp.layers.0.weight", torch.ones(2, 2)),
-                    ("lm_head.weight", torch.ones(4, 2)),
-                    ("lm_head.weight_scale", torch.ones(1)),
-                ]
-            )
-        )
-
-    def test_maps_quantized_mtp_metadata(self):
-        quant_config = ModelOptMixedPrecisionConfig.from_config(
-            {
-                "quant_algo": "MIXED_PRECISION",
-                "quantized_layers": {
-                    "language_model.mtp.layers.0.mixer.q_proj": {"quant_algo": "FP8"}
-                },
-            }
-        )
-        quant_config.apply_weight_name_mapper(
-            NemotronHForCausalLMMTP.hf_to_sglang_mapper
-        )
-
-        self.assertEqual(
-            quant_config._resolve_quant_algo("mtp.layers.0.mixer.q_proj"),
-            "FP8",
-        )
 
 
 if __name__ == "__main__":

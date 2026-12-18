@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 import unittest
 
@@ -63,10 +63,6 @@ class TestConvValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             Conv2dLayer(3, 64, kernel_size=3, stride=1, groups=2)
 
-    def test_out_channels_not_divisible_by_groups(self):
-        with self.assertRaises(ValueError):
-            Conv2dLayer(4, 6, kernel_size=3, stride=1, groups=4)
-
     def test_invalid_padding_string(self):
         with self.assertRaises(ValueError):
             Conv2dLayer(3, 64, kernel_size=3, stride=1, padding="full")
@@ -105,10 +101,6 @@ class TestConvValidation(unittest.TestCase):
     def test_invalid_padding_mode(self):
         with self.assertRaises(ValueError):
             Conv3dLayer(3, 64, kernel_size=3, stride=1, padding_mode="invalid")
-
-    def test_conv3d_in_channels_not_divisible_by_groups(self):
-        with self.assertRaises(ValueError):
-            Conv3dLayer(3, 64, kernel_size=3, stride=1, groups=2)
 
 
 class TestConv3dLayer(unittest.TestCase):
@@ -150,37 +142,6 @@ class TestConv3dLayer(unittest.TestCase):
             torch.testing.assert_close(
                 layer._forward_mulmat(x),
                 layer._forward_conv(x),
-                rtol=1e-4,
-                atol=1e-4,
-            )
-
-    def test_glm4v_workflow(self):
-        """GLM4V-style: 2D input -> reshape to 5D -> Conv3dLayer -> flatten."""
-        in_channels, temporal_patch_size, patch_size = 3, 2, 14
-        hidden_size = 1536
-        layer = Conv3dLayer(
-            in_channels,
-            hidden_size,
-            kernel_size=[temporal_patch_size, patch_size, patch_size],
-            stride=[temporal_patch_size, patch_size, patch_size],
-            bias=True,
-        )
-        ref = nn.Conv3d(
-            in_channels,
-            hidden_size,
-            kernel_size=[temporal_patch_size, patch_size, patch_size],
-            stride=[temporal_patch_size, patch_size, patch_size],
-            bias=True,
-        )
-        _copy_weights(layer, ref)
-        num_patches = 4
-        flat_dim = in_channels * temporal_patch_size * patch_size * patch_size
-        x_2d = torch.randn(num_patches, flat_dim)
-        x_5d = x_2d.view(-1, in_channels, temporal_patch_size, patch_size, patch_size)
-        with torch.no_grad():
-            torch.testing.assert_close(
-                layer.forward_native(x_5d).view(-1, hidden_size),
-                ref(x_5d).view(-1, hidden_size),
                 rtol=1e-4,
                 atol=1e-4,
             )

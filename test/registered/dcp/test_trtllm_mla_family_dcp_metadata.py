@@ -26,7 +26,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
 
 NUM_DRAFT_TOKENS = 8
 DCP_SIZE = 4
@@ -64,7 +64,6 @@ def _apply(backend, *, bs: int, seq_lens: torch.Tensor, forward_mode):
         patch.object(backend, "_fill_dcp_block_kv_indices") as fill,
     ):
         backend._apply_cuda_graph_metadata(
-            plan=None,  # DCP builds its own block table
             bs=bs,
             req_pool_indices=torch.arange(bs, dtype=torch.int32, device="cuda"),
             seq_lens=seq_lens,

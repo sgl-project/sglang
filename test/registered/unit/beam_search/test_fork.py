@@ -8,17 +8,15 @@ import torch
 
 from sglang.srt.beam_search.fork import (
     StagedOrphans,
-    alias_members_prompt_kv,
     collect_orphan_slots,
     free_member_rows,
-    neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _DenseModelConfig:
@@ -53,14 +51,6 @@ class TestRemapKvMapping(CustomTestCase):
         self.assertTrue(torch.equal(old_map, before[self.rows, 4:7]))
         self.assertTrue(torch.equal(new_map, before[parent_idx, 4:7]))
 
-    def test_identity_parents_change_nothing(self):
-        parent_idx = torch.arange(3, dtype=torch.int64)
-        before = self.req_to_token.clone()
-        remap_kv_mapping(
-            self.req_to_token, self.rows, parent_idx, prefix_len=4, seq_len=7
-        )
-        self.assertTrue(torch.equal(self.req_to_token, before))
-
 
 class TestCollectOrphanSlots(CustomTestCase):
     def test_returns_slots_nobody_inherits(self):
@@ -87,25 +77,6 @@ class TestCollectOrphanSlots(CustomTestCase):
         )
 
         self.assertEqual(collect_orphan_slots(old_map, new_map).numel(), 0)
-
-
-class TestAliasMembersPromptKV(CustomTestCase):
-    def test_alias_mapping(self):
-        req_to_token = torch.arange(36, dtype=torch.int64).reshape(3, 12)
-        leader_prompt = req_to_token[0, :5].clone()
-        tails_before = req_to_token[1:, 5:].clone()
-
-        alias_members_prompt_kv(
-            req_to_token,
-            dst_rows=torch.tensor([1, 2]),
-            leader_row=0,
-            prompt_len=5,
-        )
-
-        # Prompt indices aliased from the leader; the tails stay member-owned.
-        self.assertTrue(torch.equal(req_to_token[1, :5], leader_prompt))
-        self.assertTrue(torch.equal(req_to_token[2, :5], leader_prompt))
-        self.assertTrue(torch.equal(req_to_token[1:, 5:], tails_before))
 
 
 class _FakeReqToTokenPool:
@@ -268,25 +239,6 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
         coordinator._retire_group(group)
         self.assertEqual(len(allocator.freed), len(by_rows) + len(orphans))
         self.assertEqual(coordinator._num_live_groups, 0)
-
-
-class TestNeutralParams(CustomTestCase):
-    def test_neutral_params(self):
-        from sglang.srt.sampling.sampling_params import SamplingParams
-
-        leader_params = SamplingParams(
-            max_new_tokens=8,
-            temperature=0.0,
-            frequency_penalty=0.5,
-            stop_token_ids={7},
-        )
-        params = neutral_member_sampling_params(leader_params)
-        self.assertEqual(params.temperature, 1.0)
-        self.assertEqual(params.top_p, 1.0)
-        self.assertEqual(params.frequency_penalty, 0.0)
-        self.assertTrue(params.ignore_eos)
-        self.assertIsNone(params.stop_token_ids)
-        self.assertGreater(params.max_new_tokens, 8)
 
 
 if __name__ == "__main__":

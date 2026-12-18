@@ -9,6 +9,7 @@ from unittest.mock import patch
 import msgspec
 import numpy as np
 import torch
+from pydantic import TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
 from sglang.srt.environ import envs
@@ -195,8 +196,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             decoded.unwrap_pickle_fields()
         return decoded
 
-    def _round_trip_mm_inputs(self, mm_inputs):
-        decoded = self._round_trip(
+    def _round_trip_generate(self, mm_inputs):
+        return self._round_trip(
             TokenizedGenerateReqInput(
                 input_text="",
                 input_ids=array("q", [1, 2]),
@@ -211,24 +212,12 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 stream=False,
             )
         )
-        return decoded.mm_inputs
+
+    def _round_trip_mm_inputs(self, mm_inputs):
+        return self._round_trip_generate(mm_inputs).mm_inputs
 
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(self._make_mm_inputs())
 
         self.assertIsInstance(decoded.mm_inputs, MultimodalProcessorOutput)
         item = decoded.mm_inputs.mm_items[0]
@@ -321,21 +310,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_generate_mm_inputs_round_trip_preserves_cuda_tensor_device(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(device="cuda:0"),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(self._make_mm_inputs(device="cuda:0"))
 
         item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(item.feature.device.type, "cuda")
@@ -409,21 +384,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "pre_chunked_input_ids": [1, 2, 3],
             }
         )
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=mm_inputs,
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(mm_inputs)
 
         decoded_item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(decoded_item.thw_grids, [(2, 3, 4)])
@@ -1406,6 +1367,45 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         req.normalize_batch_and_arguments()
         self.assertEqual(req[0].routed_dp_rank, 3)
         self.assertEqual(req[1].routed_dp_rank, 3)
+
+
+class TestGenerateReqInputBodyBinding(CustomTestCase):
+    """TypeAdapter matches FastAPI binding; direct dataclass construction skips validation."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.adapter = TypeAdapter(GenerateReqInput)
+
+    def _bind(self, input_embeds):
+        return self.adapter.validate_python({"input_embeds": input_embeds})
+
+    def test_input_embeds_preserves_shape_and_coerces_ints(self):
+        """Normalization distinguishes single from batch by the bound float type."""
+        single = self._bind([[0, 1], [2.5, 3]])
+        self.assertEqual(single.input_embeds, [[0.0, 1.0], [2.5, 3.0]])
+        self.assertIsInstance(single.input_embeds[0][0], float)
+
+        batch = self._bind([[[0, 1]], [[2, 3.5]]])
+        self.assertEqual(batch.input_embeds, [[[0.0, 1.0]], [[2.0, 3.5]]])
+        self.assertIsInstance(batch.input_embeds[0][0][0], float)
+
+    def test_input_embeds_rejects_malformed_shapes(self):
+        for malformed in ([[0.5], [[1.5]]], [[[0.5]], [1.5]], [1.0, 2.0], "abc"):
+            with self.subTest(malformed=malformed), self.assertRaises(ValidationError):
+                self._bind(malformed)
+
+    def test_input_embeds_null_binds(self):
+        """Optional must wrap the discriminator so null bypasses tag selection."""
+        self.assertIsNone(self._bind(None).input_embeds)
+
+    def test_input_embeds_bad_value_collects_one_error(self):
+        """A bad value must not collect errors from both union members."""
+        for body in ([[0.5, 1.5], [2.5, "x"]], [[[0.5, 1.5]], [[2.5, "x"]]]):
+            with self.subTest(body=body):
+                with self.assertRaises(ValidationError) as caught:
+                    self._bind(body)
+                self.assertEqual(caught.exception.error_count(), 1)
 
 
 class TestKvHintsTransport(CustomTestCase):

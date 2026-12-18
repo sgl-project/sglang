@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import requests
 
+from sglang.srt.utils import is_sail
 from sglang.srt.utils.process import kill_process_tree
 from sglang.test.kits.radix_cache_server_kit import run_radix_attention_test
 from sglang.test.run_eval import run_eval
@@ -260,6 +261,17 @@ class SpecLogprobKit:
     # noise of the fixture dtype: ~0.25 observed for bf16 (up to 0.36 on
     # some CI runners), ~8x smaller for fp16 (3 extra mantissa bits).
     logprob_match_delta = 0.5
+    # Top-k / probe-token entries below this logprob (p < 4.5e-5) are compared
+    # only for presence, not value: they carry no probability mass, and their
+    # decode-vs-prefill gap is larger than at the head of the distribution
+    # (e.g. -18.875 vs -19.5 for a top-5 entry on Qwen3-14B with torch 2.15,
+    # while the sampled tokens differ by < 0.08).
+    logprob_tail_floor = -10.0
+
+    def _assert_logprob_entry_close(self, decode_val, score_val):
+        if max(decode_val, score_val) < self.logprob_tail_floor:
+            return
+        self.assertAlmostEqual(decode_val, score_val, delta=self.logprob_match_delta)
 
     def test_logprob_start_len(self):
         logprob_start_len = 4
@@ -462,9 +474,7 @@ class SpecLogprobKit:
                     common_ids = set(dec_top.keys()) & set(scr_top.keys())
                     self.assertGreater(len(common_ids), 0)
                     for tid in common_ids:
-                        self.assertAlmostEqual(
-                            dec_top[tid], scr_top[tid], delta=self.logprob_match_delta
-                        )
+                        self._assert_logprob_entry_close(dec_top[tid], scr_top[tid])
 
                 self.assertEqual(len(decode_tid_logprobs), len(score_tid_logprobs))
                 for pos in range(len(decode_tid_logprobs)):
@@ -472,9 +482,7 @@ class SpecLogprobKit:
                     scr_tid = {t[1]: t[0] for t in score_tid_logprobs[pos]}
                     self.assertEqual(set(dec_tid.keys()), set(scr_tid.keys()))
                     for tid in dec_tid:
-                        self.assertAlmostEqual(
-                            dec_tid[tid], scr_tid[tid], delta=self.logprob_match_delta
-                        )
+                        self._assert_logprob_entry_close(dec_tid[tid], scr_tid[tid])
 
     def test_token_ids_logprob_ragged(self):
         """Regression: ragged token_ids_logprob lists in one batch must not crash."""
@@ -737,7 +745,9 @@ class SpecSamplingMaskKit:
                     "support",
                 ],
             },
-            timeout=60,
+            # SAIL JIT uses sailify and mixed-architecture compilation, which takes
+            # longer; extend the request timeout on SAIL.
+            timeout=600 if is_sail() else 60,
         )
         self.assertEqual(response.status_code, 200, response.text)
         outputs = response.json()

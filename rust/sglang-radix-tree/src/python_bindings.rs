@@ -1,33 +1,54 @@
 //! Python bindings: the `mem_cache` extension module and its TreeCore adapter.
 
-use std::borrow::Cow;
-use std::collections::HashMap;
+pub use std::borrow::Cow;
+pub use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+pub use std::sync::Mutex;
 
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyAssertionError, PyKeyError, PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
-use tch::{Device, Kind, Tensor};
+use pyo3::exceptions::PyKeyError;
+pub use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
+pub use pyo3::prelude::*;
+pub use pyo3::types::{PyBytes, PyDict, PyList};
+pub use tch::{Kind, Tensor};
 
+use crate::cache_action::{DeviceFree, DeviceFrees};
 use crate::components::{ComponentSet, ComponentType, FULL, Family, MAMBA, SWA};
-use crate::node::ChildKeyType;
-use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError};
+use crate::node::MediaToken;
+pub use crate::node::{ChildKeyType, KeyQuery};
+pub use crate::node::{KeyNamespaceRef, NodeId};
+use crate::node::{NodeAccessError, TreeCoreRuntimeError};
 use crate::unified_lru_list::{TlruFloatConfig, TlruPromptEstimate};
 use crate::unified_tree_core::KvCacheEvent;
 use crate::unified_tree_core::{
-    BufferBackupSnapshot, BufferBackupState, CacheAction, CacheActions, CacheInitParams,
-    CacheTransferPhase, DecLockRefParams, EvictLayer, EvictionStepResult, InsertParams,
-    InsertResult, InsertStepResult, MatchPrefixParams, MatchResult, PoolHitPolicy, PoolName,
-    PoolTransfer, PoolTransferResult, Req, UnifiedTreeCore,
+    BufferBackupSnapshot, BufferBackupState, CacheActions, CacheInitParams, CacheTransferPhase,
+    DecLockRefParams, EvictLayer, InsertStepResult, PoolHitPolicy, PoolName, PoolTransfer,
+    UnifiedTreeCore,
 };
+pub use crate::unified_tree_core::{
+    CacheAction, EvictionStepResult, InsertParams, InsertResult, MatchPrefixParams, MatchResult,
+    PoolTransferResult, Req,
+};
+
+pub fn request_namespace<'a>(
+    extra_key: Option<&'a str>,
+    cache_salt: Option<&'a str>,
+    request_cache_salt: Option<&'a str>,
+    has_request_cache_salt: bool,
+) -> KeyNamespaceRef<'a> {
+    let namespace = KeyNamespaceRef::new(extra_key, cache_salt);
+    if has_request_cache_salt || request_cache_salt.is_some() {
+        namespace.with_request_cache_salt(request_cache_salt)
+    } else {
+        namespace
+    }
+}
 
 /// Translate only Rust panics; ordinary Python errors pass through unchanged.
 /// Keep this boundary outside the whole binding call so its MutexGuard unwinds
 /// and poisons the core before the panic is caught. A poisoned core stays unusable.
-fn catch_native_panic<T>(operation: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+pub fn catch_native_panic<T>(operation: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(result) => result,
         Err(payload) => {
@@ -45,28 +66,62 @@ fn catch_native_panic<T>(operation: impl FnOnce() -> PyResult<T>) -> PyResult<T>
     }
 }
 
-/// Parse a torch-style device string (e.g. "cpu", "cuda", "cuda:1"); a bare
-/// "cuda" means index 0, so callers must resolve the index themselves.
-fn parse_device(device: &str) -> PyResult<Device> {
-    let device = device.to_lowercase();
-    if device == "cpu" {
-        return Ok(Device::Cpu);
+/// The tagged tuples `_kv_event_from_tagged` reads by position; every
+/// placement-event path converts through here so the layouts cannot diverge.
+pub fn kv_events_to_py<A>(py: Python<'_>, events: Vec<KvCacheEvent<A>>) -> PyResult<Py<PyList>>
+where
+    for<'py> Vec<A>: IntoPyObject<'py>,
+{
+    let list = PyList::empty(py);
+    for event in events {
+        let item: Py<PyAny> = match event {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium,
+                namespace,
+                has_request_cache_salt,
+                session_id,
+            } => (
+                "block_stored",
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium.as_str(),
+                namespace.cache_salt().map(str::to_string),
+                session_id.map(|session_id| session_id.to_string()),
+                namespace.extra_key().map(str::to_string),
+                if has_request_cache_salt {
+                    namespace.as_ref().request_cache_salt().map(str::to_string)
+                } else {
+                    None
+                },
+                has_request_cache_salt,
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::BlockRemoved {
+                block_hashes,
+                medium,
+                extra_key,
+            } => (
+                "block_removed",
+                block_hashes,
+                medium.as_str(),
+                extra_key.map(|extra_key| extra_key.to_string()),
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::AllBlocksCleared => ("all_blocks_cleared",).into_py_any(py)?,
+        };
+        list.append(item)?;
     }
-    if device == "cuda" {
-        return Ok(Device::Cuda(0));
-    }
-    if let Some(index) = device.strip_prefix("cuda:")
-        && let Ok(index) = index.parse::<usize>()
-    {
-        return Ok(Device::Cuda(index));
-    }
-    Err(PyValueError::new_err(format!(
-        "unsupported device string: {device}"
-    )))
+    Ok(list.unbind())
 }
 
 /// Map a Python ComponentType value onto the Rust enum.
-fn parse_component_type(component_type: u8) -> PyResult<ComponentType> {
+pub fn parse_component_type(component_type: u8) -> PyResult<ComponentType> {
     match component_type {
         0 => Ok(FULL),
         1 => Ok(SWA),
@@ -78,13 +133,13 @@ fn parse_component_type(component_type: u8) -> PyResult<ComponentType> {
 }
 
 /// Map a tree slot's family name onto the Rust enum.
-fn parse_family(family: &str) -> PyResult<Family> {
+pub fn parse_family(family: &str) -> PyResult<Family> {
     Family::parse(family)
         .ok_or_else(|| PyValueError::new_err(format!("unknown tree slot family: {family}")))
 }
 
 /// Map the Python EvictLayer IntFlag value onto the Rust enum.
-fn parse_evict_layer(target: u8) -> PyResult<EvictLayer> {
+pub fn parse_evict_layer(target: u8) -> PyResult<EvictLayer> {
     match target {
         1 => Ok(EvictLayer::Device),
         2 => Ok(EvictLayer::Host),
@@ -95,12 +150,12 @@ fn parse_evict_layer(target: u8) -> PyResult<EvictLayer> {
     }
 }
 
-fn node_access_error(error: NodeAccessError) -> PyErr {
+pub fn node_access_error(error: NodeAccessError) -> PyErr {
     PyKeyError::new_err(error.node_id)
 }
 
 /// Convert an expected tree-core contract failure without unwinding through PyO3.
-fn tree_core_runtime_error(error: TreeCoreRuntimeError) -> PyErr {
+pub fn tree_core_runtime_error(error: TreeCoreRuntimeError) -> PyErr {
     match error {
         TreeCoreRuntimeError::NodeAccess(error) => node_access_error(error),
         error @ (TreeCoreRuntimeError::ComponentNotEnabled { .. }
@@ -111,7 +166,7 @@ fn tree_core_runtime_error(error: TreeCoreRuntimeError) -> PyErr {
     }
 }
 
-fn tree_core_assertion_error(error: TreeCoreRuntimeError) -> PyErr {
+pub fn tree_core_assertion_error(error: TreeCoreRuntimeError) -> PyErr {
     match error {
         TreeCoreRuntimeError::NodeAccess(error) => node_access_error(error),
         error => PyAssertionError::new_err(error.to_string()),
@@ -154,7 +209,7 @@ impl<'py> IntoPyObject<'py> for PyTensor {
 }
 
 /// Convert a tensor into a Python-held torch.Tensor reference.
-fn tensor_to_py(py: Python<'_>, tensor: Tensor) -> PyResult<Py<PyAny>> {
+pub fn tensor_to_py(py: Python<'_>, tensor: Tensor) -> PyResult<Py<PyAny>> {
     let ptr = tensor
         .pyobject_wrap()
         .map_err(|err| PyValueError::new_err(format!("{err:?}")))?;
@@ -162,7 +217,7 @@ fn tensor_to_py(py: Python<'_>, tensor: Tensor) -> PyResult<Py<PyAny>> {
 }
 
 /// Convert a Python int64 sequence to an owned `Vec<i64>`.
-fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+pub fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     // Special handling for empty keys, as empty pyarray might use
     // a random address to represent empty buffer which
     // non-deterministically violates alignment check
@@ -182,7 +237,7 @@ fn py_array_to_vec_i64(py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Vec<i
 mod cache_action;
 
 /// Convert cache actions into a Python list of tagged tuples.
-fn cache_actions_to_py(py: Python<'_>, actions: CacheActions) -> PyResult<Py<PyList>> {
+pub fn cache_actions_to_py(py: Python<'_>, actions: CacheActions) -> PyResult<Py<PyList>> {
     let list = PyList::empty(py);
     for action in actions {
         list.append(action.into_py_tagged(py)?)?;
@@ -201,7 +256,7 @@ fn pool_name_str(name: &PoolName) -> &str {
 }
 
 /// Map a python PoolName string onto the Rust enum.
-fn parse_pool_name(name: &str) -> PoolName {
+pub fn parse_pool_name(name: &str) -> PoolName {
     match name {
         "kv" => PoolName::Kv,
         "mamba" => PoolName::Mamba,
@@ -212,7 +267,7 @@ fn parse_pool_name(name: &str) -> PoolName {
 
 /// A pool transfer's boundary form:
 /// (name, host_indices, device_indices, nodes_to_load, keys, hit_policy).
-type TransferArgs = (
+pub type TransferArgs = (
     String,
     Option<PyTensor>,
     Option<PyTensor>,
@@ -226,7 +281,7 @@ type TransferArgs = (
 /// match metadata, while the test adapter preserves the original actions.
 #[cfg(feature = "inspection")]
 #[derive(FromPyObject)]
-struct InspectionMatchResultInput {
+pub struct InspectionMatchResultInput {
     #[pyo3(attribute)]
     device_prefix_len: usize,
     #[pyo3(attribute)]
@@ -253,8 +308,30 @@ struct InspectionMatchResultInput {
     full_kv_hit_length: usize,
 }
 
+#[cfg(feature = "inspection")]
+impl InspectionMatchResultInput {
+    /// The Rust match result with no cache actions.
+    pub fn into_match_result(self) -> MatchResult {
+        MatchResult {
+            device_prefix_len: self.device_prefix_len,
+            last_device_node_id: self.last_device_node,
+            last_host_node_id: self.last_host_node,
+            best_match_node_id: self.best_match_node,
+            last_visited_node_id: self.last_visited_node_id,
+            full_device_match_len: self.full_device_match_len,
+            host_hit_length: self.host_hit_length,
+            swa_host_hit_length: self.swa_host_hit_length,
+            swa_branching_seqlen: self.swa_branching_seqlen,
+            mamba_host_hit_length: self.mamba_host_hit_length,
+            mamba_branching_seqlen: self.mamba_branching_seqlen,
+            full_kv_hit_length: self.full_kv_hit_length,
+            cache_actions: Vec::new(),
+        }
+    }
+}
+
 /// Map a python CacheTransferPhase value onto the Rust enum.
-fn parse_transfer_phase(phase: &str) -> PyResult<CacheTransferPhase> {
+pub fn parse_transfer_phase(phase: &str) -> PyResult<CacheTransferPhase> {
     match phase {
         "backup_host" => Ok(CacheTransferPhase::BackupHost),
         "load_back" => Ok(CacheTransferPhase::LoadBack),
@@ -278,7 +355,7 @@ fn parse_hit_policy(hit_policy: &str) -> PyResult<PoolHitPolicy> {
 }
 
 /// Convert a pool transfer into its boundary tuple.
-fn transfer_to_py(py: Python<'_>, transfer: PoolTransfer) -> PyResult<Py<PyAny>> {
+pub fn transfer_to_py(py: Python<'_>, transfer: PoolTransfer) -> PyResult<Py<PyAny>> {
     (
         pool_name_str(&transfer.name),
         transfer.host_indices.map(PyTensor),
@@ -291,7 +368,7 @@ fn transfer_to_py(py: Python<'_>, transfer: PoolTransfer) -> PyResult<Py<PyAny>>
 }
 
 /// Build a pool transfer from its boundary tuple.
-fn transfer_from_args(args: TransferArgs) -> PyResult<PoolTransfer> {
+pub fn transfer_from_args(args: TransferArgs) -> PyResult<PoolTransfer> {
     let (name, host_indices, device_indices, nodes_to_load, keys, hit_policy) = args;
     Ok(PoolTransfer {
         name: parse_pool_name(&name),
@@ -304,7 +381,7 @@ fn transfer_from_args(args: TransferArgs) -> PyResult<PoolTransfer> {
 }
 
 /// Convert per-component transfers into a Python dict of boundary tuples.
-fn comp_xfers_to_py(
+pub fn comp_xfers_to_py(
     py: Python<'_>,
     comp_xfers: HashMap<ComponentType, Vec<PoolTransfer>>,
 ) -> PyResult<Py<PyDict>> {
@@ -323,7 +400,7 @@ fn comp_xfers_to_py(
 }
 
 /// Build per-component transfers from a Python dict of boundary tuples.
-fn comp_xfers_from_args(
+pub fn comp_xfers_from_args(
     comp_xfers: HashMap<u8, Vec<TransferArgs>>,
 ) -> PyResult<HashMap<ComponentType, Vec<PoolTransfer>>> {
     comp_xfers
@@ -340,8 +417,34 @@ fn comp_xfers_from_args(
         .collect()
 }
 
+/// A freed device value for Python: the tensor, or `(tensor, rotation_phase)`
+/// under logical-page KV sharding.
+fn device_free_to_py(py: Python<'_>, free: DeviceFree) -> PyResult<Py<PyAny>> {
+    match free.rotation_phase {
+        None => PyTensor(free.value).into_py_any(py),
+        Some(phase) => (PyTensor(free.value), phase).into_py_any(py),
+    }
+}
+
+/// Convert per-component freed device values into a Python dict keyed by
+/// component value.
+pub fn device_frees_to_py(py: Python<'_>, frees: DeviceFrees) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    for (ct, values) in frees {
+        let values = values
+            .into_iter()
+            .map(|free| device_free_to_py(py, free))
+            .collect::<PyResult<Vec<_>>>()?;
+        dict.set_item(component_type_to_u8(ct), values)?;
+    }
+    Ok(dict.unbind())
+}
+
 /// Convert per-component freed tensors into a Python dict keyed by component value.
-fn frees_to_py(py: Python<'_>, frees: HashMap<ComponentType, Vec<Tensor>>) -> PyResult<Py<PyDict>> {
+pub fn frees_to_py(
+    py: Python<'_>,
+    frees: HashMap<ComponentType, Vec<Tensor>>,
+) -> PyResult<Py<PyDict>> {
     let frees: HashMap<u8, Vec<PyTensor>> = frees
         .into_iter()
         .map(|(ct, tensors)| {
@@ -389,8 +492,7 @@ impl TlruFloatConfigBinding {
 }
 
 /// Python-visible tree-core init params; converts into CacheInitParams.
-#[pyclass(get_all, set_all, from_py_object)]
-#[derive(Clone)]
+#[pyclass(get_all, set_all)]
 pub struct TreeCoreInitParamsBinding {
     pub eviction_policy: String,
     pub slru_protected_threshold: i64,
@@ -401,7 +503,7 @@ pub struct TreeCoreInitParamsBinding {
     pub is_write_back: bool,
     pub enable_hicache: bool,
     pub write_through_threshold: i64,
-    pub device: String,
+    pub empty_device_indices: Py<PyAny>,
     pub swa_sliding_window_size: Option<usize>,
     pub swa_req_ring: bool,
     pub enable_kv_cache_events: bool,
@@ -414,7 +516,13 @@ pub struct TreeCoreInitParamsBinding {
 
 impl TreeCoreInitParamsBinding {
     /// Convert into the tree core's construction params.
-    fn to_cache_init_params(&self) -> PyResult<CacheInitParams> {
+    pub fn to_cache_init_params(&self, py: Python<'_>) -> PyResult<CacheInitParams> {
+        let empty = self.empty_device_indices.bind(py).extract::<PyTensor>()?.0;
+        if empty.kind() != Kind::Int64 || empty.size() != [0] {
+            return Err(PyValueError::new_err(
+                "empty_device_indices must be an empty 1-D int64 tensor",
+            ));
+        }
         Ok(CacheInitParams {
             eviction_policy: self.eviction_policy.clone(),
             slru_protected_threshold: self.slru_protected_threshold,
@@ -425,7 +533,7 @@ impl TreeCoreInitParamsBinding {
             is_write_back: self.is_write_back,
             enable_hicache: self.enable_hicache,
             write_through_threshold: self.write_through_threshold,
-            device: parse_device(&self.device)?,
+            empty_device_indices: empty,
             swa_sliding_window_size: self.swa_sliding_window_size,
             swa_req_ring: self.swa_req_ring,
             // Wired post-construction via set_has_swa_host_pool.
@@ -443,14 +551,14 @@ impl TreeCoreInitParamsBinding {
 #[pymethods]
 impl TreeCoreInitParamsBinding {
     #[new]
-    #[pyo3(signature = (eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, device = "cpu".to_string(), swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None))]
+    #[pyo3(signature = (empty_device_indices, eviction_policy = "lru".to_string(), page_size = 1, is_write_back = false, enable_hicache = false, write_through_threshold = 256, swa_sliding_window_size = None, enable_kv_cache_events = false, mamba_cache_chunk_size = None, mamba_max_states_per_path = None, slru_protected_threshold = 2, swa_req_ring = false, tlru_tail_budget = 0, tlru_float_config = None, dynamo_kv_event_format = false, mamba_host_only_checkpoint = false, joint_lru = false, state_cost = None))]
     fn new(
+        empty_device_indices: Py<PyAny>,
         eviction_policy: String,
         page_size: usize,
         is_write_back: bool,
         enable_hicache: bool,
         write_through_threshold: i64,
-        device: String,
         swa_sliding_window_size: Option<usize>,
         enable_kv_cache_events: bool,
         mamba_cache_chunk_size: Option<usize>,
@@ -474,7 +582,7 @@ impl TreeCoreInitParamsBinding {
             is_write_back,
             enable_hicache,
             write_through_threshold,
-            device,
+            empty_device_indices,
             swa_sliding_window_size,
             swa_req_ring,
             enable_kv_cache_events,
@@ -487,6 +595,19 @@ impl TreeCoreInitParamsBinding {
     }
 }
 
+pub fn validate_media_boundaries(boundaries: &[(usize, [u8; 32])], raw_len: usize) -> PyResult<()> {
+    let mut previous = None;
+    for (offset, _) in boundaries {
+        if *offset >= raw_len || previous.is_some_and(|prior| *offset <= prior) {
+            return Err(PyValueError::new_err(
+                "media identity offsets must increase within the raw token buffer",
+            ));
+        }
+        previous = Some(*offset);
+    }
+    Ok(())
+}
+
 /// Python-visible match params; converts into MatchPrefixParams.
 #[pyclass(get_all, set_all, from_py_object)]
 #[derive(Clone)]
@@ -494,22 +615,27 @@ pub struct MatchParamsBinding {
     pub key: Vec<i64>,
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
+    pub media_boundaries: Vec<(usize, [u8; 32])>,
 }
 
 #[pymethods]
 impl MatchParamsBinding {
     #[new]
-    #[pyo3(signature = (key, extra_key = None, cache_salt = None))]
+    #[pyo3(signature = (key, extra_key = None, cache_salt = None, media_boundaries = Vec::new()))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
         extra_key: Option<String>,
         cache_salt: Option<String>,
+        media_boundaries: Vec<(usize, [u8; 32])>,
     ) -> PyResult<Self> {
+        let key = py_array_to_vec_i64(py, key)?;
+        validate_media_boundaries(&media_boundaries, key.len())?;
         Ok(MatchParamsBinding {
-            key: py_array_to_vec_i64(py, key)?,
+            key,
             extra_key,
             cache_salt,
+            media_boundaries,
         })
     }
 }
@@ -523,6 +649,9 @@ pub struct InsertParamsBinding {
     pub value: Py<PyAny>,
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
+    pub request_cache_salt: Option<String>,
+    pub has_request_cache_salt: bool,
+    pub media_boundaries: Vec<(usize, [u8; 32])>,
     pub session_id: Option<String>,
     pub mamba_value: Option<Py<PyAny>>,
     pub mamba_host_value: Option<Py<PyAny>>,
@@ -538,7 +667,7 @@ pub struct InsertParamsBinding {
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -556,13 +685,21 @@ impl InsertParamsBinding {
         rotation_base: Option<i64>,
         mamba_host_value: Option<Py<PyAny>>,
         allow_missing_mamba: bool,
+        request_cache_salt: Option<String>,
+        has_request_cache_salt: bool,
+        media_boundaries: Vec<(usize, [u8; 32])>,
     ) -> PyResult<Self> {
+        let key = py_array_to_vec_i64(py, key)?;
+        validate_media_boundaries(&media_boundaries, key.len())?;
         Ok(InsertParamsBinding {
             rotation_base,
-            key: py_array_to_vec_i64(py, key)?,
+            key,
             value,
             extra_key,
             cache_salt,
+            request_cache_salt,
+            has_request_cache_salt,
+            media_boundaries,
             session_id,
             mamba_value,
             mamba_host_value,
@@ -574,6 +711,17 @@ impl InsertParamsBinding {
             priority,
             track_adopted_ranges,
         })
+    }
+}
+
+impl InsertParamsBinding {
+    pub fn namespace(&self) -> KeyNamespaceRef<'_> {
+        request_namespace(
+            self.extra_key.as_deref(),
+            self.cache_salt.as_deref(),
+            self.request_cache_salt.as_deref(),
+            self.has_request_cache_salt,
+        )
     }
 }
 
@@ -597,7 +745,7 @@ pub struct MatchResultBinding {
 
 impl MatchResultBinding {
     /// Move a core match result across the boundary.
-    fn from_match_result(py: Python<'_>, result: MatchResult) -> PyResult<Self> {
+    pub fn from_match_result(py: Python<'_>, result: MatchResult) -> PyResult<Self> {
         Ok(MatchResultBinding {
             device_prefix_len: result.device_prefix_len,
             last_device_node_id: result.last_device_node_id,
@@ -641,7 +789,7 @@ pub struct InsertStepResultBinding {
 
 impl InsertStepResultBinding {
     /// Move a core insert step across the boundary.
-    fn from_insert_step(py: Python<'_>, step: InsertStepResult) -> PyResult<Self> {
+    pub fn from_insert_step(py: Python<'_>, step: InsertStepResult) -> PyResult<Self> {
         let result = match step.result {
             Some(result) => Some(Py::new(
                 py,
@@ -658,7 +806,7 @@ impl InsertStepResultBinding {
 
 impl InsertResultBinding {
     /// Move a core insert result across the boundary.
-    fn from_insert_result(py: Python<'_>, result: InsertResult) -> PyResult<Self> {
+    pub fn from_insert_result(py: Python<'_>, result: InsertResult) -> PyResult<Self> {
         Ok(InsertResultBinding {
             rotation_tail_declined: result.rotation_tail_declined,
             prefix_len: result.prefix_len,
@@ -724,7 +872,7 @@ impl DecLockRefParamsBinding {
 
 impl DecLockRefParamsBinding {
     /// Convert into the tree core's dec-lock params.
-    fn to_dec_lock_ref_params(&self) -> PyResult<DecLockRefParams> {
+    pub fn to_dec_lock_ref_params(&self) -> PyResult<DecLockRefParams> {
         Ok(DecLockRefParams {
             node_id: self.node_id,
             skipped_lock_components: component_set_from_py(&self.skipped_lock_components)?,
@@ -759,7 +907,7 @@ impl IncLockRefResultBinding {
 }
 
 impl IncLockRefResultBinding {
-    fn from_result(result: crate::unified_tree_core::IncLockRefResult) -> Self {
+    pub fn from_result(result: crate::unified_tree_core::IncLockRefResult) -> Self {
         Self {
             delta: result.delta,
             node_id: result.node_id,
@@ -775,7 +923,7 @@ impl IncLockRefResultBinding {
 }
 
 /// Parse Python component-type ids into a component set.
-fn component_set_from_py(component_types: &[u8]) -> PyResult<ComponentSet> {
+pub fn component_set_from_py(component_types: &[u8]) -> PyResult<ComponentSet> {
     component_types
         .iter()
         .map(|ct| parse_component_type(*ct))
@@ -783,7 +931,7 @@ fn component_set_from_py(component_types: &[u8]) -> PyResult<ComponentSet> {
 }
 
 /// Convert a Python component-keyed tracker into the core's counts.
-fn tracker_from_py(tracker: HashMap<u8, usize>) -> PyResult<HashMap<ComponentType, usize>> {
+pub fn tracker_from_py(tracker: HashMap<u8, usize>) -> PyResult<HashMap<ComponentType, usize>> {
     tracker
         .into_iter()
         .map(|(ct, freed)| Ok((parse_component_type(ct)?, freed)))
@@ -791,7 +939,7 @@ fn tracker_from_py(tracker: HashMap<u8, usize>) -> PyResult<HashMap<ComponentTyp
 }
 
 /// Convert the core's tracker back into Python component-keyed counts.
-fn tracker_to_py(tracker: HashMap<ComponentType, usize>) -> HashMap<u8, usize> {
+pub fn tracker_to_py(tracker: HashMap<ComponentType, usize>) -> HashMap<u8, usize> {
     tracker
         .into_iter()
         .map(|(ct, freed)| (component_type_to_u8(ct), freed))
@@ -803,16 +951,16 @@ fn tracker_to_py(tracker: HashMap<ComponentType, usize>) -> HashMap<u8, usize> {
 /// freed tensors.
 #[pyclass(get_all)]
 pub struct EvictDeviceNextNodeResultBinding {
-    node_id: Option<NodeId>,
-    mamba_backup_node_id: Option<NodeId>,
-    swa_backup_node_id: Option<NodeId>,
-    swa_backup_num_tokens: usize,
-    made_progress: bool,
-    unbacked_tokens: usize,
-    tracker: HashMap<u8, usize>,
-    new_device_frees: Py<PyDict>,
-    new_host_frees: Py<PyDict>,
-    cache_actions: Py<PyList>,
+    pub node_id: Option<NodeId>,
+    pub mamba_backup_node_id: Option<NodeId>,
+    pub swa_backup_node_id: Option<NodeId>,
+    pub swa_backup_num_tokens: usize,
+    pub made_progress: bool,
+    pub unbacked_tokens: usize,
+    pub tracker: HashMap<u8, usize>,
+    pub new_device_frees: Py<PyDict>,
+    pub new_host_frees: Py<PyDict>,
+    pub cache_actions: Py<PyList>,
 }
 
 /// Leaf-eviction step result: the backup action for an unbacked
@@ -820,44 +968,44 @@ pub struct EvictDeviceNextNodeResultBinding {
 /// and this step's newly freed tensors.
 #[pyclass(get_all)]
 pub struct EvictDeviceLeafResultBinding {
-    backup_kv: Option<Py<PyAny>>,
-    unbacked_tokens: usize,
-    tracker: HashMap<u8, usize>,
-    new_device_frees: Py<PyDict>,
-    new_host_frees: Py<PyDict>,
-    cache_actions: Py<PyList>,
+    pub backup_kv: Option<Py<PyAny>>,
+    pub unbacked_tokens: usize,
+    pub tracker: HashMap<u8, usize>,
+    pub new_device_frees: Py<PyDict>,
+    pub new_host_frees: Py<PyDict>,
+    pub cache_actions: Py<PyList>,
 }
 
 /// Drop-subtree result: whether the drop happened, this step's
 /// per-component evicted counts, and the subtree's newly freed tensors.
 #[pyclass(get_all)]
 pub struct DropSubtreeResultBinding {
-    dropped: bool,
-    tracker: HashMap<u8, usize>,
-    new_device_frees: Py<PyDict>,
-    new_host_frees: Py<PyDict>,
-    cache_actions: Py<PyList>,
+    pub dropped: bool,
+    pub tracker: HashMap<u8, usize>,
+    pub new_device_frees: Py<PyDict>,
+    pub new_host_frees: Py<PyDict>,
+    pub cache_actions: Py<PyList>,
 }
 
 /// Demote result: this step's per-component evicted counts and the
 /// demoted node's newly freed tensors.
 #[pyclass(get_all)]
 pub struct DemoteResultBinding {
-    tracker: HashMap<u8, usize>,
-    new_device_frees: Py<PyDict>,
-    new_host_frees: Py<PyDict>,
-    cache_actions: Py<PyList>,
+    pub tracker: HashMap<u8, usize>,
+    pub new_device_frees: Py<PyDict>,
+    pub new_host_frees: Py<PyDict>,
+    pub cache_actions: Py<PyList>,
 }
 
 /// Python-visible device->storage backup spec.
 #[pyclass(get_all)]
 pub struct StorageBackupSpecBinding {
-    host_value: Py<PyAny>,
+    pub host_value: Py<PyAny>,
     /// Raw native-endian int64 bytes; python rebuilds them via array("q").frombytes.
-    token_ids: Py<PyBytes>,
-    hash_value: Option<Vec<String>>,
-    prefix_keys: Option<Vec<String>>,
-    comp_xfers: Py<PyDict>,
+    pub token_ids: Py<PyBytes>,
+    pub hash_value: Option<Vec<String>>,
+    pub prefix_keys: Option<Vec<String>>,
+    pub comp_xfers: Py<PyDict>,
 }
 
 #[pyclass(get_all)]
@@ -867,6 +1015,7 @@ pub struct BufferBackupSnapshotBinding {
     parent_is_root: bool,
     parent_last_hash: Option<String>,
     key_token_ids: Py<PyBytes>,
+    media_boundaries: Vec<(usize, [u8; 32])>,
     extra_key: Option<String>,
     cache_salt: Option<String>,
     is_bigram: bool,
@@ -875,7 +1024,7 @@ pub struct BufferBackupSnapshotBinding {
 }
 
 impl BufferBackupSnapshotBinding {
-    fn from_snapshot(py: Python<'_>, snapshot: BufferBackupSnapshot) -> Self {
+    pub fn from_snapshot(py: Python<'_>, snapshot: BufferBackupSnapshot) -> Self {
         let mut token_bytes = Vec::with_capacity(snapshot.token_ids.len() * 8);
         for token in snapshot.token_ids {
             token_bytes.extend_from_slice(&token.to_ne_bytes());
@@ -886,6 +1035,7 @@ impl BufferBackupSnapshotBinding {
             parent_is_root: snapshot.parent_is_root,
             parent_last_hash: snapshot.parent_last_hash,
             key_token_ids: PyBytes::new(py, &token_bytes).unbind(),
+            media_boundaries: snapshot.media_boundaries,
             extra_key: snapshot.extra_key,
             cache_salt: snapshot.cache_salt,
             is_bigram: snapshot.is_bigram,
@@ -916,9 +1066,9 @@ impl From<BufferBackupState> for BufferBackupStateBinding {
 /// positions, and preceding slots.
 #[pyclass(get_all)]
 pub struct KvCanaryWalkResultBinding {
-    slot_indices: Py<PyAny>,
-    positions: Py<PyAny>,
-    prev_slot_indices: Py<PyAny>,
+    pub slot_indices: Py<PyAny>,
+    pub positions: Py<PyAny>,
+    pub prev_slot_indices: Py<PyAny>,
 }
 
 /// Host-eviction drive result: this step's per-component evicted counts
@@ -932,46 +1082,38 @@ pub struct HostEvictionResultBinding {
 }
 
 impl HostEvictionResultBinding {
-    fn from_eviction_step(py: Python<'_>, result: EvictionStepResult) -> PyResult<Self> {
+    pub fn from_eviction_step(py: Python<'_>, result: EvictionStepResult) -> PyResult<Self> {
         Ok(Self {
             tracker: tracker_to_py(result.tracker),
-            new_device_frees: frees_to_py(py, result.device_frees)?,
+            new_device_frees: device_frees_to_py(py, result.device_frees)?,
             new_host_frees: frees_to_py(py, result.host_frees)?,
             cache_actions: cache_actions_to_py(py, result.cache_actions)?,
         })
     }
 }
 
-type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
-
-/// The generic UnifiedTreeCore adapter the per-key-type pyclasses delegate to;
-/// the Mutex makes the Send-only core satisfy pyclass's Sync bound.
-struct TreeCoreBinding<Core> {
-    core: Mutex<Core>,
-    /// The core's construction device, kept outside the Mutex for pre-lock validation.
-    device: Device,
-    /// The core's page size, kept outside the Mutex for pre-lock validation.
-    page_size: usize,
-}
+pub type TreePathNodeInfoTuple = (NodeId, NodeId, usize, usize, Option<usize>, usize);
 
 // Send + Sync lets detach release the GIL around core calls.
-macro_rules! tree_core_methods {
-    ($core:ident) => {
-        impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<$core<K>> {
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tree_core_methods {
+    ($adapter:ident, $core:ident) => {
+        impl<K: ChildKeyType + Send + Sync> self::$adapter<self::$core<K>> {
             /// Build a tree core for the tree's slots (each slot's id and family)
             /// from the cache's init params.
-            fn new(init_params: &TreeCoreInitParamsBinding, slots: Vec<(u8, String)>) -> PyResult<Self> {
+            fn new(py: Python<'_>, init_params: &TreeCoreInitParamsBinding, slots: Vec<(u8, String)>) -> PyResult<Self> {
                 let slots = slots
                     .into_iter()
                     .map(|(slot, family)| Ok((parse_component_type(slot)?, parse_family(&family)?)))
                     .collect::<PyResult<Vec<_>>>()?;
-                let params = init_params.to_cache_init_params()?;
-                $core::<K>::validate_init_params(&params, &slots)
+                let params = init_params.to_cache_init_params(py)?;
+                self::$core::<K>::validate_init_params(&params, &slots)
                     .map_err(PyValueError::new_err)?;
-                let device = params.device;
+                let device = init_params.empty_device_indices.bind(py).getattr("device")?.unbind();
                 let page_size = params.page_size;
-                Ok(TreeCoreBinding {
-                    core: Mutex::new($core::new_with_slots(params, slots)),
+                Ok(Self {
+                    core: Mutex::new(self::$core::new_with_slots(params, slots)),
                     device,
                     page_size,
                 })
@@ -979,34 +1121,42 @@ macro_rules! tree_core_methods {
 
             /// Lock the core for one adapter call. A panic can leave a mutation half-applied,
             /// so a poisoned core is never reused.
-            fn core(&self) -> std::sync::MutexGuard<'_, $core<K>> {
+            fn core(&self) -> ::std::sync::MutexGuard<'_, self::$core<K>> {
                 self.core.lock().unwrap_or_else(|_| {
                     panic!("Rust TreeCore mutex poisoned; refusing to reuse state after an earlier panic")
                 })
             }
 
             /// Lock the core for an O(1) read, releasing the GIL only to wait for a busy core.
-            fn core_attached(&self, py: Python<'_>) -> std::sync::MutexGuard<'_, $core<K>> {
-                pyo3::sync::MutexExt::lock_py_attached(&self.core, py).unwrap_or_else(|_| {
+            fn core_attached(&self, py: Python<'_>) -> ::std::sync::MutexGuard<'_, self::$core<K>> {
+                $crate::pyo3::sync::MutexExt::lock_py_attached(&self.core, py).unwrap_or_else(|_| {
                     panic!("Rust TreeCore mutex poisoned; refusing to reuse state after an earlier panic")
                 })
             }
 
+            // tch::Device cannot represent every torch backend. Read device metadata
+            // through Python while attached, before taking the tree lock or mutating it.
+            fn validate_tensor_device(&self, py: Python<'_>, value: &Tensor) -> PyResult<()> {
+                let value = tensor_to_py(py, value.shallow_clone())?;
+                let device = value.bind(py).getattr("device")?;
+                if !device.eq(self.device.bind(py))? {
+                    return Err(PyValueError::new_err(format!(
+                        "tensor device {} does not match the tree core device {}",
+                        device, self.device.bind(py)
+                    )));
+                }
+                Ok(())
+            }
+
             /// Reject an insert value whose dtype, device, or length cannot cover the key.
-            fn validate_insert_value(&self, value: &Tensor, key_atom_len: usize) -> PyResult<()> {
+            fn validate_insert_value(&self, py: Python<'_>, value: &Tensor, key_atom_len: usize) -> PyResult<()> {
                 if value.kind() != Kind::Int64 {
                     return Err(PyValueError::new_err(format!(
                         "insert value must be an int64 tensor, got {:?}",
                         value.kind()
                     )));
                 }
-                if value.device() != self.device {
-                    return Err(PyValueError::new_err(format!(
-                        "insert value device {:?} does not match the tree core device {:?}",
-                        value.device(),
-                        self.device
-                    )));
-                }
+                self.validate_tensor_device(py, value)?;
                 let aligned_key_len = key_atom_len / self.page_size * self.page_size;
                 let value_len = value.size().first().copied().unwrap_or(0);
                 if value_len < aligned_key_len as i64 {
@@ -1028,16 +1178,18 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
-                let params = MatchPrefixParams {
-                    key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
-                };
-                let result = py.detach(|| self.core().match_prefix(&params));
+                // borrow media inputs and prepare only visited pages, without holding the GIL
+                let result = py.detach(|| {
+                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let params = MatchPrefixParams {
+                        key: &key,
+                        namespace: KeyNamespaceRef::new(
+                            params.extra_key.as_deref(),
+                            params.cache_salt.as_deref(),
+                        ),
+                    };
+                    self.core().match_prefix(&params)
+                });
                 MatchResultBinding::from_match_result(py, result)
             }
 
@@ -1047,11 +1199,12 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> (usize, NodeId, usize) {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
-                let namespace =
-                    KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
-                py.detach(|| self.core().match_full_device_prefix(key, namespace))
+                py.detach(|| {
+                    let key = K::query_key(&params.key, &params.media_boundaries);
+                    let namespace =
+                        KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
+                    self.core().match_full_device_prefix(&key, namespace)
+                })
             }
 
             fn swa_tombstone_ranges(
@@ -1061,7 +1214,7 @@ macro_rules! tree_core_methods {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 py.detach(|| {
@@ -1079,10 +1232,11 @@ macro_rules! tree_core_methods {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
+                let key = K::key_with_media(Cow::Borrowed(&params.key), &params.media_boundaries);
                 let namespace =
                     KeyNamespaceRef::new(params.extra_key.as_deref(), params.cache_salt.as_deref());
                 let swa_values = swa_values.0;
+                self.validate_tensor_device(py, &swa_values)?;
                 let actions = py
                     .detach(move || {
                         self.core().attach_swa_window(
@@ -1110,11 +1264,10 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
+                let key = K::query_key(&params.key, &params.media_boundaries);
                 let value: PyTensor = params.value.bind(py).extract()?;
                 // The value covers key atoms (bigram: raw len - 1), so validate the converted key.
-                self.validate_insert_value(&value.0, key.atom_len())?;
+                self.validate_insert_value(py, &value.0, key.query_len())?;
                 let mamba_value = match &params.mamba_value {
                     Some(mamba_value) => Some(mamba_value.bind(py).extract::<PyTensor>()?.0),
                     None => None,
@@ -1127,11 +1280,8 @@ macro_rules! tree_core_methods {
                 };
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
-                    key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
+                    key: &key,
+                    namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
                     mamba_value,
@@ -1156,11 +1306,10 @@ macro_rules! tree_core_methods {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertStepResultBinding> {
-                let key = K::key_from(Cow::Borrowed(&params.key));
-                let key = key.as_ref();
+                let key = K::query_key(&params.key, &params.media_boundaries);
                 let value: PyTensor = params.value.bind(py).extract()?;
                 // The value covers key atoms (bigram: raw len - 1), so validate the converted key.
-                self.validate_insert_value(&value.0, key.atom_len())?;
+                self.validate_insert_value(py, &value.0, key.query_len())?;
                 let mamba_value = match &params.mamba_value {
                     Some(mamba_value) => Some(mamba_value.bind(py).extract::<PyTensor>()?.0),
                     None => None,
@@ -1173,11 +1322,8 @@ macro_rules! tree_core_methods {
                 };
                 let params = InsertParams {
                     rotation_base: params.rotation_base,
-                    key,
-                    namespace: KeyNamespaceRef::new(
-                        params.extra_key.as_deref(),
-                        params.cache_salt.as_deref(),
-                    ),
+                    key: &key,
+                    namespace: params.namespace(),
                     session_id: params.session_id.as_deref(),
                     value: value.0,
                     mamba_value,
@@ -1283,7 +1429,7 @@ macro_rules! tree_core_methods {
                     })
                     .map_err(node_access_error)?;
                 Ok((
-                    frees_to_py(py, device_frees)?,
+                    device_frees_to_py(py, device_frees)?,
                     frees_to_py(py, host_frees)?,
                     cache_actions_to_py(py, cache_actions)?,
                 ))
@@ -1314,7 +1460,7 @@ macro_rules! tree_core_methods {
                     })
                     .map_err(node_access_error)?;
                 Ok((
-                    frees_to_py(py, device_frees)?,
+                    device_frees_to_py(py, device_frees)?,
                     frees_to_py(py, host_frees)?,
                     cache_actions_to_py(py, cache_actions)?,
                 ))
@@ -1380,13 +1526,7 @@ macro_rules! tree_core_methods {
                         value.kind()
                     )));
                 }
-                if value.device() != self.device {
-                    return Err(PyValueError::new_err(format!(
-                        "component device value device {:?} does not match the tree core device {:?}",
-                        value.device(),
-                        self.device
-                    )));
-                }
+                self.validate_tensor_device(py, &value)?;
                 py.detach(|| {
                     self.core()
                         .set_component_device_value(node_id, component_type, value)
@@ -1461,7 +1601,7 @@ macro_rules! tree_core_methods {
                     made_progress,
                     unbacked_tokens: result.unbacked_tokens,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -1502,7 +1642,7 @@ macro_rules! tree_core_methods {
                     made_progress: true,
                     unbacked_tokens: result.unbacked_tokens,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -1528,7 +1668,7 @@ macro_rules! tree_core_methods {
                         .map(|backup| backup.into_py_tagged(py))
                         .transpose()?,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -1676,6 +1816,7 @@ macro_rules! tree_core_methods {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
+            #[allow(clippy::too_many_arguments)]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -1685,8 +1826,14 @@ macro_rules! tree_core_methods {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                request_cache_salt: Option<String>,
+                has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
-                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
                 let host_value = host_value.0;
                 if host_value.kind() != Kind::Int64 {
                     return Err(PyValueError::new_err(format!(
@@ -1698,10 +1845,16 @@ macro_rules! tree_core_methods {
                     .detach(move || {
                         self.core().insert_host_in_namespace(
                             node_id,
-                            KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                            request_namespace(
+                                extra_key.as_deref(),
+                                cache_salt.as_deref(),
+                                request_cache_salt.as_deref(),
+                                has_request_cache_salt,
+                            ),
                             key,
                             host_value,
                             hash_value,
+                            rotation_base,
                         )
                     })
                     .map_err(tree_core_runtime_error)?;
@@ -1816,9 +1969,25 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// Whether an auxiliary component has device data missing from host.
+            fn needs_incremental_component_backup(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<bool> {
+                py.detach(|| self.core().needs_incremental_component_backup(node_id))
+                    .map_err(node_access_error)
+            }
+
             /// Whether the node is a (default or named) root.
             fn is_root(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 py.detach(|| self.core().is_root(node_id))
+                    .map_err(node_access_error)
+            }
+
+            /// The parent node's external handle, or None for the root.
+            fn parent_node_id(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<NodeId>> {
+                py.detach(|| self.core().parent_node_id(node_id))
                     .map_err(node_access_error)
             }
 
@@ -1876,6 +2045,33 @@ macro_rules! tree_core_methods {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 py.detach(|| self.core().rotation_base_of(node_id))
+                    .map_err(node_access_error)
+            }
+
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<Option<i64>> {
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
+                py.detach(|| {
+                    self.core().rotation_base_below(
+                        node_id,
+                        KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                        &key,
+                    )
+                })
+                .map_err(node_access_error)
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                py.detach(|| self.core().rotation_phase_of(node_id))
                     .map_err(node_access_error)
             }
 
@@ -2009,7 +2205,7 @@ macro_rules! tree_core_methods {
                     .map_err(tree_core_assertion_error)?;
                 Ok(DemoteResultBinding {
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2031,12 +2227,7 @@ macro_rules! tree_core_methods {
                         skip_full_duplicate_reclaim,
                     )
                 });
-                Ok(HostEvictionResultBinding {
-                    tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
-                    new_host_frees: frees_to_py(py, result.host_frees)?,
-                    cache_actions: cache_actions_to_py(py, result.cache_actions)?,
-                })
+                HostEvictionResultBinding::from_eviction_step(py, result)
             }
 
             /// Evict shallow Mamba device checkpoints beyond the per-path cap on the
@@ -2049,12 +2240,7 @@ macro_rules! tree_core_methods {
                 let result = py
                     .detach(move || self.core().evict_excess_path_states(tail_node_id))
                     .map_err(node_access_error)?;
-                Ok(HostEvictionResultBinding {
-                    tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
-                    new_host_frees: frees_to_py(py, result.host_frees)?,
-                    cache_actions: cache_actions_to_py(py, result.cache_actions)?,
-                })
+                HostEvictionResultBinding::from_eviction_step(py, result)
             }
 
             /// Bump the reference count on a node's host-side component locks.
@@ -2089,6 +2275,10 @@ macro_rules! tree_core_methods {
             /// Set the write-back (vs write-through) policy; decided at HiCache init.
             fn set_is_write_back(&self, py: Python<'_>, is_write_back: bool) {
                 py.detach(|| self.core().set_is_write_back(is_write_back));
+            }
+
+            fn set_mamba_path_cap_counts_host(&self, py: Python<'_>, enabled: bool) {
+                py.detach(|| self.core().set_mamba_path_cap_counts_host(enabled));
             }
 
             /// The current write-back (vs write-through) policy.
@@ -2132,60 +2322,27 @@ macro_rules! tree_core_methods {
                 py.detach(|| self.core().record_all_cleared_event());
             }
 
+            fn storage_event_metadata(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<(Vec<String>, Py<PyList>)>
+            where
+                for<'py> Vec<K::Atom>: IntoPyObject<'py>,
+            {
+                let (keys, events) = py
+                    .detach(|| self.core().storage_event_metadata(node_id))
+                    .map_err(node_access_error)?;
+                Ok((keys, kv_events_to_py(py, events)?))
+            }
+
             /// Drain the queued placement events as tagged tuples.
             fn take_events(&self, py: Python<'_>) -> PyResult<Py<PyList>>
             where
                 for<'py> Vec<K::Atom>: IntoPyObject<'py>,
             {
                 let events = py.detach(|| self.core().take_events());
-                let list = PyList::empty(py);
-                for event in events {
-                    match event {
-                        KvCacheEvent::BlockStored {
-                            block_hashes,
-                            parent_block_hash,
-                            token_ids,
-                            block_size,
-                            medium,
-                            cache_salt,
-                            session_id,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_stored",
-                                block_hashes,
-                                parent_block_hash,
-                                token_ids,
-                                block_size,
-                                medium.as_str(),
-                                cache_salt.map(|salt| salt.to_string()),
-                                session_id.map(|session_id| session_id.to_string()),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::BlockRemoved {
-                            block_hashes,
-                            medium,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_removed",
-                                block_hashes,
-                                medium.as_str(),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::AllBlocksCleared => {
-                            let item: Py<PyAny> = ("all_blocks_cleared",).into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                    }
-                }
-                Ok(list.unbind())
+                kv_events_to_py(py, events)
             }
 
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock
@@ -2201,7 +2358,7 @@ macro_rules! tree_core_methods {
                 Ok(DropSubtreeResultBinding {
                     dropped,
                     tracker: tracker_to_py(result.tracker),
-                    new_device_frees: frees_to_py(py, result.device_frees)?,
+                    new_device_frees: device_frees_to_py(py, result.device_frees)?,
                     new_host_frees: frees_to_py(py, result.host_frees)?,
                     cache_actions: cache_actions_to_py(py, result.cache_actions)?,
                 })
@@ -2311,19 +2468,10 @@ macro_rules! tree_core_methods {
             }
         }
 
-        #[cfg(feature = "inspection")]
-        impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<$core<K>> {
+        $crate::__tree_inspection! { @adapter
+        impl<K: ChildKeyType + Send + Sync> self::$adapter<self::$core<K>> {
             fn inspect_contains_node(&self, py: Python<'_>, node_id: NodeId) -> bool {
                 py.detach(|| self.core().inspect_contains_node(node_id))
-            }
-
-            fn inspect_get_parent_node_id(
-                &self,
-                py: Python<'_>,
-                node_id: NodeId,
-            ) -> PyResult<Option<NodeId>> {
-                py.detach(|| self.core().inspect_get_parent_node_id(node_id))
-                    .map_err(node_access_error)
             }
 
             fn inspect_get_child_node_ids(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Vec<NodeId>> {
@@ -2657,38 +2805,13 @@ macro_rules! tree_core_methods {
                 cache_salt: Option<String>,
                 value_chunks: Vec<PyTensor>,
                 best_value_len: usize,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<MatchResultBinding> {
                 let component_type = parse_component_type(component_type)?;
-                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
-                let InspectionMatchResultInput {
-                    device_prefix_len,
-                    last_device_node: last_device_node_id,
-                    last_host_node: last_host_node_id,
-                    best_match_node: best_match_node_id,
-                    last_visited_node_id,
-                    full_device_match_len,
-                    host_hit_length,
-                    swa_host_hit_length,
-                    swa_branching_seqlen,
-                    mamba_host_hit_length,
-                    mamba_branching_seqlen,
-                    full_kv_hit_length,
-                } = result;
-                let result = MatchResult {
-                    device_prefix_len,
-                    last_device_node_id,
-                    last_host_node_id,
-                    best_match_node_id,
-                    last_visited_node_id,
-                    full_device_match_len,
-                    host_hit_length,
-                    swa_host_hit_length,
-                    swa_branching_seqlen,
-                    mamba_host_hit_length,
-                    mamba_branching_seqlen,
-                    full_kv_hit_length,
-                    cache_actions: Vec::new(),
-                };
+                let raw = py_array_to_vec_i64(py, key)?;
+                validate_media_boundaries(&media_boundaries, raw.len())?;
+                let key = K::key_with_media(Cow::Owned(raw), &media_boundaries).into_owned();
+                let result = result.into_match_result();
                 let value_chunks = value_chunks
                     .into_iter()
                     .map(|value| value.0)
@@ -2724,7 +2847,9 @@ macro_rules! tree_core_methods {
             }
         }
 
-        impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<$core<K>> {
+        }
+
+        impl<K: ChildKeyType + Send + Sync> self::$adapter<self::$core<K>> {
             /// Print the tree structure for debugging.
             fn pretty_print(&self, py: Python<'_>) {
                 py.detach(|| self.core().pretty_print());
@@ -2733,30 +2858,62 @@ macro_rules! tree_core_methods {
     };
 }
 
+#[doc(hidden)]
+#[cfg(feature = "inspection")]
+#[macro_export]
+macro_rules! __tree_inspection {
+    (@adapter $item:item) => { $item };
+    (@python $name:ident; {$($common:item)*} {$($inspect:item)*} {$($extra:item)*}) => {
+        #[$crate::pyo3::pymethods]
+        impl self::$name { $($common)* $($inspect)* $($extra)* }
+    };
+}
+
+#[doc(hidden)]
+#[cfg(not(feature = "inspection"))]
+#[macro_export]
+macro_rules! __tree_inspection {
+    (@adapter $item:item) => {};
+    (@python $name:ident; {$($common:item)*} {$($inspect:item)*} {$($extra:item)*}) => {
+        #[$crate::pyo3::pymethods]
+        impl self::$name { $($common)* $($extra)* }
+    };
+}
+
 // The delegate surface is identical for every key type; the macro stamps the
 // pyclass + pymethods pair per concrete key.
+#[macro_export]
 macro_rules! tree_core_binding {
     (
-        core = $core:ident;
+        adapter = $adapter:ident; core = $core:ident;
         $($(#[$doc:meta])* $name:ident, $key:ty $(, { $($extra:item)* })?;)+
     ) => {
-        tree_core_methods!($core);
+        struct $adapter<Core> {
+            core: ::std::sync::Mutex<Core>,
+            /// The core's construction device, kept outside the Mutex for pre-lock validation.
+            device: $crate::pyo3::Py<$crate::pyo3::PyAny>,
+            /// The core's page size, kept outside the Mutex for pre-lock validation.
+            page_size: usize,
+        }
         $(
         $(#[$doc])*
-        #[pyclass]
+        #[$crate::pyo3::pyclass]
         pub struct $name {
-            inner: TreeCoreBinding<$core<$key>>,
+            inner: $adapter<$core<$key>>,
         }
-
-        #[pymethods]
-        impl $name {
+        )+
+        const _: () = {
+        use $crate::python_bindings::*;
+        $crate::__tree_core_methods!($adapter, $core);
+        $(
+        $crate::__tree_inspection! { @python $name; {
             /// Build a tree core for the tree's slots (each slot's id and family)
             /// from the cache's init params.
             #[new]
-            fn new(init_params: &TreeCoreInitParamsBinding, slots: Vec<(u8, String)>) -> PyResult<Self> {
+            fn new(py: Python<'_>, init_params: &TreeCoreInitParamsBinding, slots: Vec<(u8, String)>) -> PyResult<Self> {
                 catch_native_panic(|| {
-                    Ok($name {
-                        inner: TreeCoreBinding::<$core<$key>>::new(init_params, slots)?,
+                    Ok(Self {
+                        inner: self::$adapter::<self::$core<$key>>::new(py, init_params, slots)?,
                     })
                 })
             }
@@ -2775,6 +2932,8 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<MatchResultBinding> {
+                // setters can change the constructor-validated snapshot before lookup
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.match_prefix(py, params))
             }
 
@@ -2784,6 +2943,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &MatchParamsBinding,
             ) -> PyResult<(usize, NodeId, usize)> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| Ok(self.inner.match_full_device_prefix(py, params)))
             }
 
@@ -2794,6 +2954,7 @@ macro_rules! tree_core_binding {
                 start: usize,
                 end: usize,
             ) -> PyResult<Vec<(usize, usize)>> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.swa_tombstone_ranges(py, params, start, end))
             }
 
@@ -2805,6 +2966,7 @@ macro_rules! tree_core_binding {
                 window_end: usize,
                 swa_values: PyTensor,
             ) -> PyResult<Py<PyList>> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| {
                     self.inner
                         .attach_swa_window(py, params, window_start, window_end, swa_values)
@@ -2822,6 +2984,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertResultBinding> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.insert(py, params))
             }
 
@@ -2831,6 +2994,7 @@ macro_rules! tree_core_binding {
                 py: Python<'_>,
                 params: &InsertParamsBinding,
             ) -> PyResult<InsertStepResultBinding> {
+                validate_media_boundaries(&params.media_boundaries, params.key.len())?;
                 catch_native_panic(|| self.inner.begin_insert(py, params))
             }
 
@@ -3154,7 +3318,8 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, request_cache_salt = None, has_request_cache_salt = false, rotation_base = None, media_boundaries = Vec::new()))]
+            #[allow(clippy::too_many_arguments)]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3164,10 +3329,24 @@ macro_rules! tree_core_binding {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                request_cache_salt: Option<String>,
+                has_request_cache_salt: bool,
+                rotation_base: Option<i64>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
-                        py, node_id, extra_key, key, host_value, hash_value, cache_salt,
+                        py,
+                        node_id,
+                        extra_key,
+                        key,
+                        host_value,
+                        hash_value,
+                        cache_salt,
+                        request_cache_salt,
+                        has_request_cache_salt,
+                        rotation_base,
+                        media_boundaries,
                     )
                 })
             }
@@ -3246,9 +3425,23 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.node_backuped(py, node_id))
             }
 
+            /// Whether an auxiliary component has device data missing from host.
+            fn needs_incremental_component_backup(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<bool> {
+                catch_native_panic(|| self.inner.needs_incremental_component_backup(py, node_id))
+            }
+
             /// Whether the node is a (default or named) root.
             fn is_root(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.is_root(py, node_id))
+            }
+
+            /// The parent node's external handle, or None for the root.
+            fn parent_node_id(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<NodeId>> {
+                catch_native_panic(|| self.inner.parent_node_id(py, node_id))
             }
 
             /// The node's last page hash, or None when it was never hashed.
@@ -3303,6 +3496,25 @@ macro_rules! tree_core_binding {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 catch_native_panic(|| self.inner.rotation_base_of(py, node_id))
+            }
+
+            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None, media_boundaries = Vec::new()))]
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+                media_boundaries: Vec<(usize, [u8; 32])>,
+            ) -> PyResult<Option<i64>> {
+                catch_native_panic(|| {
+                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt, media_boundaries)
+                })
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                catch_native_panic(|| self.inner.rotation_phase_of(py, node_id))
             }
 
             fn dfs_weight_order(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<Vec<usize>> {
@@ -3453,6 +3665,14 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| Ok(self.inner.is_write_back(py)))
             }
 
+            /// Make the per-path Mamba cap count and free host copies; decided at HiCache init.
+            fn set_mamba_path_cap_counts_host(&self, py: Python<'_>, enabled: bool) -> PyResult<()> {
+                catch_native_panic(|| {
+                    self.inner.set_mamba_path_cap_counts_host(py, enabled);
+                    Ok(())
+                })
+            }
+
             /// Set the write-through backup hit threshold; decided at HiCache init.
             fn set_write_through_threshold(&self, py: Python<'_>, threshold: i64) -> PyResult<()> {
                 catch_native_panic(|| {
@@ -3495,6 +3715,11 @@ macro_rules! tree_core_binding {
                     self.inner.record_all_cleared_event(py);
                     Ok(())
                 })
+            }
+
+            /// Get storage keys and their placement-event metadata.
+            fn storage_event_metadata(&self, py: Python<'_>, node_id: NodeId) -> PyResult<(Vec<String>, Py<PyList>)> {
+                catch_native_panic(|| self.inner.storage_event_metadata(py, node_id))
             }
 
             /// Drain the queued placement events as tagged tuples.
@@ -3606,41 +3831,27 @@ macro_rules! tree_core_binding {
 
             // ==== Test-only inspection surface ====
 
-            #[cfg(feature = "inspection")]
+        } {
             fn inspect_contains_node(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.inspect_contains_node(py, node_id)))
             }
 
-            #[cfg(feature = "inspection")]
-            fn inspect_get_parent_node_id(
-                &self,
-                py: Python<'_>,
-                node_id: NodeId,
-            ) -> PyResult<Option<NodeId>> {
-                catch_native_panic(|| self.inner.inspect_get_parent_node_id(py, node_id))
-            }
-
-            #[cfg(feature = "inspection")]
             fn inspect_get_child_node_ids(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Vec<NodeId>> {
                 catch_native_panic(|| self.inner.inspect_get_child_node_ids(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_node_key_length(&self, py: Python<'_>, node_id: NodeId) -> PyResult<usize> {
                 catch_native_panic(|| self.inner.inspect_get_node_key_length(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_node_token_ids(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Vec<i64>> {
                 catch_native_panic(|| self.inner.inspect_get_node_token_ids(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_node_key_bigram(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.inspect_is_node_key_bigram(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_component_host_value(
                 &self,
                 py: Python<'_>,
@@ -3653,7 +3864,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_component_device_lock_ref(
                 &self,
                 py: Python<'_>,
@@ -3666,7 +3876,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_component_host_lock_ref(
                 &self,
                 py: Python<'_>,
@@ -3679,12 +3888,10 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_node_hit_count(&self, py: Python<'_>, node_id: NodeId) -> PyResult<i64> {
                 catch_native_panic(|| self.inner.inspect_get_node_hit_count(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_write_through_pending_id(
                 &self,
                 py: Python<'_>,
@@ -3693,12 +3900,10 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.inspect_get_write_through_pending_id(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_external_cache_stored(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.inspect_is_external_cache_stored(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_node_in_device_lru(
                 &self,
                 py: Python<'_>,
@@ -3711,7 +3916,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_node_in_host_lru(
                 &self,
                 py: Python<'_>,
@@ -3724,7 +3928,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_component_device_lru_node_ids(
                 &self,
                 py: Python<'_>,
@@ -3736,27 +3939,22 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_device_evictable_leaf(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.inspect_is_device_evictable_leaf(py, node_id)))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_host_evictable_leaf(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| Ok(self.inner.inspect_is_host_evictable_leaf(py, node_id)))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_is_device_leaf(&self, py: Python<'_>, node_id: NodeId) -> PyResult<bool> {
                 catch_native_panic(|| self.inner.inspect_is_device_leaf(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_get_all_node_ids(&self, py: Python<'_>) -> PyResult<Vec<NodeId>> {
                 catch_native_panic(|| Ok(self.inner.inspect_get_all_node_ids(py)))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_component_protected_size(
                 &self,
                 py: Python<'_>,
@@ -3768,7 +3966,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             #[pyo3(signature = (node_id, hash_values = None))]
             fn inspect_set_node_hash_values(
                 &self,
@@ -3782,7 +3979,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             #[pyo3(signature = (node_id, component_type, value = None))]
             fn inspect_set_component_device_value_raw(
                 &self,
@@ -3797,7 +3993,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             #[pyo3(signature = (node_id, component_type, value = None))]
             fn inspect_set_component_host_value_raw(
                 &self,
@@ -3812,7 +4007,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_set_component_device_lock_ref(
                 &self,
                 py: Python<'_>,
@@ -3826,7 +4020,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_remove_node_from_device_lru(
                 &self,
                 py: Python<'_>,
@@ -3839,7 +4032,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_insert_node_into_host_lru(
                 &self,
                 py: Python<'_>,
@@ -3852,7 +4044,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_set_component_evictable_size(
                 &self,
                 py: Python<'_>,
@@ -3865,7 +4056,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_set_component_protected_size(
                 &self,
                 py: Python<'_>,
@@ -3878,17 +4068,14 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_update_duplicate_tracking(&self, py: Python<'_>, node_id: NodeId) -> PyResult<()> {
                 catch_native_panic(|| self.inner.inspect_update_duplicate_tracking(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_advance_insert_walk_once(&self, py: Python<'_>) -> PyResult<()> {
                 catch_native_panic(|| self.inner.inspect_advance_insert_walk_once(py))
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_evict_component(
                 &self,
                 py: Python<'_>,
@@ -3902,7 +4089,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_validate_cascade_evict(
                 &self,
                 py: Python<'_>,
@@ -3916,7 +4102,6 @@ macro_rules! tree_core_binding {
                 })
             }
 
-            #[cfg(feature = "inspection")]
             fn inspect_cleanup_tombstone_ancestors(
                 &self,
                 py: Python<'_>,
@@ -3925,9 +4110,8 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| self.inner.inspect_cleanup_tombstone_ancestors(py, node_id))
             }
 
-            #[cfg(feature = "inspection")]
             #[allow(clippy::too_many_arguments)]
-            #[pyo3(signature = (component_type, result, key, extra_key, cache_salt, value_chunks, best_value_len))]
+            #[pyo3(signature = (component_type, result, key, extra_key, cache_salt, value_chunks, best_value_len, media_boundaries = Vec::new()))]
             fn inspect_finalize_component_match_result(
                 &self,
                 py: Python<'_>,
@@ -3938,6 +4122,7 @@ macro_rules! tree_core_binding {
                 cache_salt: Option<String>,
                 value_chunks: Vec<PyTensor>,
                 best_value_len: usize,
+                media_boundaries: Vec<(usize, [u8; 32])>,
             ) -> PyResult<MatchResultBinding> {
                 catch_native_panic(|| {
                     self.inner.inspect_finalize_component_match_result(
@@ -3949,11 +4134,11 @@ macro_rules! tree_core_binding {
                         cache_salt,
                         value_chunks,
                         best_value_len,
+                        media_boundaries,
                     )
                 })
             }
 
-            #[cfg(feature = "inspection")]
             #[pyo3(signature = (node_id, write_back = false))]
             fn inspect_build_backup_node_ids(
                 &self,
@@ -3967,6 +4152,7 @@ macro_rules! tree_core_binding {
                 })
             }
 
+        } {
             /// Print the tree structure for debugging.
             fn pretty_print(&self, py: Python<'_>) -> PyResult<()> {
                 catch_native_panic(|| {
@@ -3975,8 +4161,9 @@ macro_rules! tree_core_binding {
                 })
             }
             $($($extra)*)?
-        }
+        } }
         )+
+        };
     };
 }
 
@@ -3999,8 +4186,8 @@ impl<K: ChildKeyType + Send + Sync> TreeCoreBinding<UnifiedTreeCore<K>> {
 // Stamps the UnifiedTreeCore pyclasses, each with the joint-eviction forwarders.
 macro_rules! unified_tree_core_bindings {
     ($($(#[$doc:meta])* $name:ident, $key:ty;)+) => {
-        tree_core_binding! {
-            core = UnifiedTreeCore;
+        $crate::tree_core_binding! {
+            adapter = TreeCoreBinding; core = UnifiedTreeCore;
             $(
             $(#[$doc])*
             $name,
@@ -4041,20 +4228,29 @@ unified_tree_core_bindings! {
     /// cross the boundary as raw token ids and pair up rust-side.
     RustBigramUnifiedTreeCoreBinding,
     Vec<(i64, i64)>;
+
+    /// Causal multimodal keys retain a full identity at every logical position.
+    RustMediaUnifiedTreeCoreBinding,
+    Vec<MediaToken>;
+
+    RustMediaBigramUnifiedTreeCoreBinding,
+    Vec<(MediaToken, MediaToken)>;
 }
 
 /// Per-page chained hashes over raw token ids.
 #[pyfunction]
-#[pyo3(signature = (token_ids, prior_hash, page_size, is_bigram = false))]
+#[pyo3(signature = (token_ids, prior_hash, page_size, is_bigram = false, media_boundaries = Vec::new()))]
 fn get_hash_str(
     py: Python<'_>,
     token_ids: &Bound<'_, PyAny>,
     prior_hash: Option<String>,
     page_size: usize,
     is_bigram: bool,
+    media_boundaries: Vec<(usize, [u8; 32])>,
 ) -> PyResult<Vec<String>> {
     catch_native_panic(|| {
         let raw = py_array_to_vec_i64(py, token_ids)?;
+        validate_media_boundaries(&media_boundaries, raw.len())?;
         if page_size == 0 {
             return Err(PyValueError::new_err("page_size must be positive"));
         }
@@ -4071,7 +4267,25 @@ fn get_hash_str(
             )));
         }
         Ok(py.detach(move || {
-            if is_bigram {
+            if !media_boundaries.is_empty() && is_bigram {
+                let key = <Vec<(MediaToken, MediaToken)> as ChildKeyType>::key_with_media(
+                    Cow::Owned(raw),
+                    &media_boundaries,
+                )
+                .into_owned();
+                crate::node::get_hash_str::<Vec<(MediaToken, MediaToken)>>(
+                    &key,
+                    prior_hash.as_deref(),
+                    page_size,
+                )
+            } else if !media_boundaries.is_empty() {
+                let key = <Vec<MediaToken> as ChildKeyType>::key_with_media(
+                    Cow::Owned(raw),
+                    &media_boundaries,
+                )
+                .into_owned();
+                crate::node::get_hash_str::<Vec<MediaToken>>(&key, prior_hash.as_deref(), page_size)
+            } else if is_bigram {
                 let key = <Vec<(i64, i64)> as ChildKeyType>::key_from(Cow::Owned(raw)).into_owned();
                 crate::node::get_hash_str::<Vec<(i64, i64)>>(&key, prior_hash.as_deref(), page_size)
             } else {
@@ -4102,6 +4316,8 @@ fn register_mem_cache_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HostEvictionResultBinding>()?;
     m.add_class::<RustUnifiedTreeCoreBinding>()?;
     m.add_class::<RustBigramUnifiedTreeCoreBinding>()?;
+    m.add_class::<RustMediaUnifiedTreeCoreBinding>()?;
+    m.add_class::<RustMediaBigramUnifiedTreeCoreBinding>()?;
     Ok(())
 }
 

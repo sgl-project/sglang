@@ -8,6 +8,22 @@ MESSAGE = "<|message|>"
 EOM = "<|eom|>"
 EOT = "<|eot|>"
 START = "<|start|>"
+END_OF_TEXT = "<|end_of_text|>"
+# IDs from the Muse checkpoints' tokenizer_config.json (Glimmer and Spark Open
+# share the tokenizer).
+MUSE_SPECIAL_TOKEN_IDS = {
+    END_OF_TEXT: 200001,
+    EOM: 200007,
+    EOT: 200008,
+    START: 200022,
+    MESSAGE: 200023,
+}
+
+# Recipients with a fixed role; any other recipient is a tool.
+REASONING_RECIPIENT = "self"
+ANSWER_RECIPIENT = "user"
+COMMENTARY_RECIPIENT = "commentary"
+ROLE_RECIPIENTS = (ANSWER_RECIPIENT, REASONING_RECIPIENT, COMMENTARY_RECIPIENT)
 
 # ATEM payload markers.
 FUNCTION_CALLS_OPEN = "<atem:function_calls>"

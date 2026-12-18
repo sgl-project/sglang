@@ -1,0 +1,26 @@
+{
+  "checkpoint": "Qwen/Qwen3-ASR-0.6B",
+  "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+  "generator": "tests/scripts/generate_qwen3_asr_parity.py",
+  "platform": "Darwin arm64",
+  "torch": "2.15.0",
+  "transformers": "5.19.0",
+  "samples": 16001,
+  "stored_frames": 104,
+  "padding_value": -1.022200107574463,
+  "mask_sha256": "7514e8b2f1b2cbd059018baad8fc14c01dc51b53c0a33b9c491d25aa052581d6",
+  "max_abs_error": 0.0001,
+  "rms_error": 2e-06,
+  "known_gap": {
+    "stage": "Qwen3-ASR-0.6B float32 log-mel features",
+    "reason": "CPU FFT rounding differs even between Python x86-64 and arm64 (max 3.02e-5).",
+    "observed_max_abs": 3.1e-05,
+    "observed_max_rms": 3.77e-07,
+    "calibration_clips": 8,
+    "calibration_platform": "Linux x86_64",
+    "calibration_torch": "2.14.1+cu130",
+    "calibration_transformers": "5.19.0",
+    "calibration_sglang_commit": "2764e6aa1b6e2f2e41163b131aa7ea1fcbec2402",
+    "discussion": "https://github.com/sgl-project/sglang/pull/51205#discussion_r4750436723"
+  }
+}

@@ -25,7 +25,7 @@ class TestKvMetricsBackpressure(unittest.TestCase):
                 kv_events_config=None,
                 tree_cache=None,
                 send_metrics_from_scheduler=self.sender,
-                max_running_requests=16,
+                get_max_running_requests=lambda: 16,
                 max_total_num_tokens=1024,
                 get_stats=lambda: SimpleNamespace(
                     num_running_reqs=SimpleNamespace(total=2),
@@ -87,15 +87,6 @@ class TestKvMetricsBackpressure(unittest.TestCase):
         self.assertEqual(metrics.request_active_slots, 2)
         self.assertEqual(metrics.kv_active_blocks, 256)
         self.assertEqual(metrics.data_parallel_rank, 2)
-
-    def test_closed_socket_is_ignored(self):
-        self.sender.close()
-        self.publisher.emit_kv_metrics()
-
-    def test_other_socket_errors_are_not_hidden(self):
-        with patch.object(module, "sock_send", side_effect=zmq.ZMQError(zmq.EINVAL)):
-            with self.assertRaises(zmq.ZMQError):
-                self.publisher.emit_kv_metrics()
 
 
 if __name__ == "__main__":

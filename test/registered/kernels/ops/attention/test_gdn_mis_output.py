@@ -20,7 +20,7 @@ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
@@ -523,7 +523,9 @@ class TestGDNMISOutput(CustomTestCase):
                         cache_indices=slots,
                     )
                     backend.kernel_dispatcher = gdn_backend.GDNKernelDispatcher(
-                        LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.TRITON
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
+                        LinearAttnKernelBackend.TRITON,
                     )
                     extend = backend.kernel_dispatcher.extend
 

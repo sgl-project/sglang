@@ -37,6 +37,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     from sglang.multimodal_gen.configs.pipeline_configs.sana_wm import (
         SanaWMRealtimeConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+        ViduS3PipelineConfig,
+    )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.cosmos_dreams_realtime_adapter import (
         CosmosDreamsRealtimeAdapter,
     )
@@ -48,6 +51,9 @@ def _register_builtin_realtime_model_adapters() -> None:
     )
     from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.sana_wm_realtime_adapter import (
         SanaWMRealtimeAdapter,
+    )
+    from sglang.multimodal_gen.runtime.entrypoints.openai.realtime.adapters.vidu_s3_realtime_adapter import (
+        ViduS3RealtimeAdapter,
     )
 
     register_realtime_model_adapter(
@@ -63,6 +69,7 @@ def _register_builtin_realtime_model_adapters() -> None:
         SanaWMRealtimeAdapter,
     )
     register_realtime_model_adapter(NomasPipelineConfig, NomasRealtimeAdapter)
+    register_realtime_model_adapter(ViduS3PipelineConfig, ViduS3RealtimeAdapter)
     _BUILTIN_ADAPTERS_REGISTERED = True
 
 

@@ -1,0 +1,101 @@
+# Runs PR Test Base's base-c-test-4-gpu-gb300 suite on NVIDIA's OSS CI Hub
+# GB300 runners, through the same rootless execution profile as the manual
+# pilot in pr-test.yml (enable_nvidia_gb300).
+#
+# Non-blocking by construction: this is its own workflow, so its result never
+# reaches PR Test Base, pr-test-finish or any PR's checks, and a job queued on
+# an unavailable NVIDIA pool holds only this run open. Our own 4-gpu-gb300
+# lane in PR Test Base keeps running the same suite.
+name: NV OSS CI Hub GB300 (non-blocking)
+
+on:
+  schedule:
+    # Offset from PR Test Base's 11:00 / 23:00 UTC runs.
+    - cron: '0 5,17 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nv-oss-ci-hub-gb300-${{ github.ref }}
+  cancel-in-progress: false
+
+# Read-only, as in pr-test.yml. The NVIDIA job itself receives no secrets.
+permissions:
+  actions: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  # run_all_tests skips the paths-filter, so main_package is 'true'. Partitions
+  # come from pr-test.yml, the same plan the suite gets there.
+  check-changes:
+    if: github.repository == 'sgl-project/sglang'
+    uses: ./.github/workflows/_pr-test-check-changes.yml
+    with:
+      run_all_tests: true
+    secrets: inherit
+
+  # gb300 is Grace: the NVIDIA profile installs the aarch64 Rust extension and
+  # router builds, as in pr-test.yml.
+  rust-ext-build-aarch64:
+    if: github.repository == 'sgl-project/sglang'
+    uses: ./.github/workflows/_pr-test-rust-ext-build.yml
+    with:
+      runs_on: ubuntu-22.04-arm
+      collect_runs_on: ubuntu-22.04-arm
+      artifact_name: rust-ext-aarch64
+      cache_key_prefix: rust-ext-aarch64-cp312
+    secrets: inherit
+
+  sgl-router-build-aarch64:
+    if: github.repository == 'sgl-project/sglang'
+    uses: ./.github/workflows/_pr-test-sgl-router-build.yml
+    with:
+      runs_on: ubuntu-22.04-arm
+      artifact_name: sgl-router-aarch64
+    secrets: inherit
+
+  nv-oss-ci-hub-gb300:
+    name: NV OSS CI Hub GB300
+    needs: [check-changes, rust-ext-build-aarch64, sgl-router-build-aarch64]
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: base-c-test-4-gpu-gb300
+      runner_config: 4-gpu-gb300
+      nvidia_gb300: true
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      # A scheduled run has no inputs; this workflow is the opt-in.
+      caller_inputs: '{"enable_nvidia_gb300": true}'
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      rust_ext_artifact: ${{ needs.rust-ext-build-aarch64.outputs.artifact_name }}
+      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
+      run_timeout_minutes: '150'
+      timeout_per_file: '7200'
+      job_timeout_minutes: '240'
+    # No secret inheritance: read-only shared weights, released kernel wheels.
+
+  # Names the owner on the run page, so a red run here is not read as an
+  # SGLang CI failure.
+  report:
+    needs: nv-oss-ci-hub-gb300
+    if: always() && github.repository == 'sgl-project/sglang'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Summarize the NV OSS CI Hub result
+        env:
+          RESULT: ${{ needs.nv-oss-ci-hub-gb300.result }}
+        run: |
+          {
+            echo "## NV OSS CI Hub GB300: ${RESULT}"
+            echo
+            echo "NVIDIA-operated GB300 runners running base-c-test-4-gpu-gb300 (non-blocking)."
+            echo "This result does not gate any SGLang PR or PR Test Base. Runner or image"
+            echo "problems go to the NVIDIA OSS CI Hub team; test failures that also appear"
+            echo "on our own 4-gpu-gb300 lane are SGLang failures."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RESULT" != "success" ]; then
+            echo "::error title=NV OSS CI Hub GB300 (non-blocking)::NVIDIA GB300 lane ${RESULT}; it does not gate SGLang CI. Compare with our own 4-gpu-gb300 lane in PR Test Base before triaging."
+            exit 1
+          fi

@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_indices
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
@@ -66,7 +66,7 @@ def check_dcp_mla_draft(draft_hf_config) -> None:
         return
     # Only the ROCm MLA forward (SGLANG_USE_AITER) hands this backend a DCP verify
     # window with gathered heads and merges its rank-local partials.
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         raise ValueError(
             "On ROCm, DFLASH mla drafts run on the triton draft attention backend "
             "under --dcp-size > 1 only with SGLANG_USE_AITER=1; otherwise serve "

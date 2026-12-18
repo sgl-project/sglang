@@ -27,14 +27,11 @@ from functools import partial
 from itertools import repeat
 from typing import (
     Callable,
-    Dict,
     Final,
     Iterable,
     List,
     Literal,
     Optional,
-    Sequence,
-    Set,
     Tuple,
     Type,
     Union,
@@ -226,82 +223,6 @@ def nchw_to(x: torch.Tensor, fmt: Format):
     return x
 
 
-def resample_patch_embed(
-    patch_embed,
-    new_size: List[int],
-    interpolation: str = "bicubic",
-    antialias: bool = True,
-    verbose: bool = False,
-):
-    """Resample the weights of the patch embedding kernel to target resolution.
-    We resample the patch embedding kernel by approximately inverting the effect
-    of patch resizing.
-
-    Code based on:
-      https://github.com/google-research/big_vision/blob/b00544b81f8694488d5f36295aeb7972f3755ffe/big_vision/models/proj/flexi/vit.py
-
-    With this resizing, we can for example load a B/8 filter into a B/16 model
-    and, on 2x larger input image, the result will match.
-
-    Args:
-        patch_embed: original parameter to be resized.
-        new_size (tuple(int, int): target shape (height, width)-only.
-        interpolation (str): interpolation for resize
-        antialias (bool): use anti-aliasing filter in resize
-        verbose (bool): log operation
-    Returns:
-        Resized patch embedding kernel.
-    """
-    import numpy as np
-
-    try:
-        from torch import vmap
-    except ImportError:
-        from torch.func import vmap
-
-    assert len(patch_embed.shape) == 4, "Four dimensions expected"
-    assert len(new_size) == 2, "New shape should only be hw"
-    old_size = patch_embed.shape[-2:]
-    if tuple(old_size) == tuple(new_size):
-        return patch_embed
-
-    if verbose:
-        logger.info(
-            f"Resize patch embedding {patch_embed.shape} to {new_size}, w/ {interpolation} interpolation."
-        )
-
-    def resize(x_np, _new_size):
-        x_tf = torch.Tensor(x_np)[None, None, ...]
-        x_upsampled = F.interpolate(
-            x_tf, size=_new_size, mode=interpolation, antialias=antialias
-        )[0, 0, ...].numpy()
-        return x_upsampled
-
-    def get_resize_mat(_old_size, _new_size):
-        mat = []
-        for i in range(np.prod(_old_size)):
-            basis_vec = np.zeros(_old_size)
-            basis_vec[np.unravel_index(i, _old_size)] = 1.0
-            mat.append(resize(basis_vec, _new_size).reshape(-1))
-        return np.stack(mat).T
-
-    resize_mat = get_resize_mat(old_size, new_size)
-    resize_mat_pinv = torch.tensor(
-        np.linalg.pinv(resize_mat.T), device=patch_embed.device
-    )
-
-    def resample_kernel(kernel):
-        resampled_kernel = resize_mat_pinv @ kernel.reshape(-1)
-        return resampled_kernel.reshape(new_size)
-
-    v_resample_kernel = vmap(vmap(resample_kernel, 0, 0), 1, 1)
-    orig_dtype = patch_embed.dtype
-    patch_embed = patch_embed.float()
-    patch_embed = v_resample_kernel(patch_embed)
-    patch_embed = patch_embed.to(orig_dtype)
-    return patch_embed
-
-
 # Copied from:
 # https://github.com/deepseek-ai/Janus/tree/main/janus/models/siglip_vit.py
 class PatchEmbed(nn.Module):
@@ -350,53 +271,6 @@ class PatchEmbed(nn.Module):
         grid_size = tuple([s // p for s, p in zip(img_size, self.patch_size)])
         num_patches = grid_size[0] * grid_size[1]
         return img_size, grid_size, num_patches
-
-    def set_input_size(
-        self,
-        img_size: Optional[Union[int, Tuple[int, int]]] = None,
-        patch_size: Optional[Union[int, Tuple[int, int]]] = None,
-    ):
-        new_patch_size = None
-        if patch_size is not None:
-            new_patch_size = to_2tuple(patch_size)
-        if new_patch_size is not None and new_patch_size != self.patch_size:
-            with torch.no_grad():
-                new_proj = nn.Conv2d(
-                    self.proj.in_channels,
-                    self.proj.out_channels,
-                    kernel_size=new_patch_size,
-                    stride=new_patch_size,
-                    bias=self.proj.bias is not None,
-                )
-                new_proj.weight.copy_(
-                    resample_patch_embed(self.proj.weight, new_patch_size, verbose=True)
-                )
-                if self.proj.bias is not None:
-                    new_proj.bias.copy_(self.proj.bias)
-                self.proj = new_proj
-            self.patch_size = new_patch_size
-        img_size = img_size or self.img_size
-        if img_size != self.img_size or new_patch_size is not None:
-            self.img_size, self.grid_size, self.num_patches = self._init_img_size(
-                img_size
-            )
-
-    def feat_ratio(self, as_scalar=True) -> Union[Tuple[int, int], int]:
-        if as_scalar:
-            return max(self.patch_size)
-        else:
-            return self.patch_size
-
-    def dynamic_feat_size(self, img_size: Tuple[int, int]) -> Tuple[int, int]:
-        """Get grid (feature) size for given image size taking account of dynamic padding.
-        NOTE: must be torchscript compatible so using fixed tuple indexing
-        """
-        if self.dynamic_img_pad:
-            return math.ceil(img_size[0] / self.patch_size[0]), math.ceil(
-                img_size[1] / self.patch_size[1]
-            )
-        else:
-            return img_size[0] // self.patch_size[0], img_size[1] // self.patch_size[1]
 
     def forward(self, x):
         B, C, H, W = x.shape
@@ -872,36 +746,6 @@ class VisionTransformer(nn.Module):
             nn.init.normal_(self.cls_token, std=1e-6)
         named_apply(init_weights_vit_timm, self)
 
-    @torch.jit.ignore
-    def no_weight_decay(self) -> Set:
-        return {"pos_embed", "cls_token", "dist_token"}
-
-    @torch.jit.ignore
-    def group_matcher(self, coarse: bool = False) -> Dict:
-        return dict(
-            stem=r"^cls_token|pos_embed|patch_embed",  # stem and embed
-            blocks=[(r"^blocks\.(\d+)", None), (r"^norm", (99999,))],
-        )
-
-    @torch.jit.ignore
-    def get_classifier(self) -> nn.Module:
-        return self.head
-
-    def reset_classifier(self, num_classes: int, global_pool=None) -> None:
-        self.num_classes = num_classes
-        if global_pool is not None:
-            assert global_pool in ("", "avg", "token", "map")
-            if global_pool == "map" and self.attn_pool is None:
-                assert False, (
-                    "Cannot currently add attention pooling in reset_classifier()."
-                )
-            elif global_pool != "map " and self.attn_pool is not None:
-                self.attn_pool = None  # remove attention pooling
-            self.global_pool = global_pool
-        self.head = (
-            nn.Linear(self.embed_dim, num_classes) if num_classes > 0 else nn.Identity()
-        )
-
     def _pos_embed(self, x: torch.Tensor) -> torch.Tensor:
         if self.dynamic_img_size:
             B, H, W, C = x.shape
@@ -934,28 +778,6 @@ class VisionTransformer(nn.Module):
             x = x + pos_embed
 
         return self.pos_drop(x)
-
-    def _intermediate_layers(
-        self,
-        x: torch.Tensor,
-        n: Union[int, Sequence] = 1,
-    ) -> List[torch.Tensor]:
-        outputs, num_blocks = [], len(self.blocks)
-        take_indices = set(
-            range(num_blocks - n, num_blocks) if isinstance(n, int) else n
-        )
-
-        # forward pass
-        x = self.patch_embed(x)
-        x = self._pos_embed(x)
-        x = self.patch_drop(x)
-        x = self.norm_pre(x)
-        for i, blk in enumerate(self.blocks):
-            x = blk(x)
-            if i in take_indices:
-                outputs.append(x)
-
-        return outputs
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
@@ -1962,9 +1784,6 @@ class MultiModalityCausalLM(MultiModalityPreTrainedModel):
         )
 
         return hidden_states
-
-    def prepare_gen_img_embeds(self, image_ids: torch.LongTensor):
-        return self.gen_aligner(self.gen_embed(image_ids))
 
     def pad_input_ids(self, input_ids: array, image_inputs: MultimodalInputs) -> array:
         im_start_id = image_inputs.im_start_id

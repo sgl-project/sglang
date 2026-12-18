@@ -15,22 +15,23 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
+import socket
 import tempfile
 import threading
-from typing import Any, Dict
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, Optional
 from urllib.parse import urlparse
 
 from starlette.routing import Mount
 
 from sglang.srt.environ import envs
 from sglang.srt.observability.func_timer import enable_func_timer
-from sglang.srt.runtime_context import describe_kv_events_publisher, get_serving
+from sglang.srt.runtime_context import describe_kv_events_publisher
 from sglang.srt.server_args import redact_server_args_secrets
-from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
 logger = logging.getLogger(__name__)
 
@@ -59,16 +60,20 @@ def set_prometheus_multiproc_dir():
 
 
 def add_prometheus_middleware(app):
-    # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
-    from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
+    from sglang.srt.observability.prometheus_exposition import (
+        PrometheusExpositionProcess,
+        make_offloaded_metrics_app,
+    )
 
-    registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    renderer = PrometheusExpositionProcess()
+    metrics_route = Mount("/metrics", make_offloaded_metrics_app(renderer))
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
     app.routes.append(metrics_route)
+    # Callers with a lifespan await renderer.aclose() on shutdown; otherwise the
+    # helper exits when this process does.
+    return renderer
 
 
 class UvicornAccessLogFilter(logging.Filter):
@@ -212,6 +217,11 @@ def build_server_info(server_args, scheduler_info: Dict[str, Any]) -> Dict[str, 
     result["launch_command"] = server_args.launch_command
     result.update(scheduler_info)
     result["kv_events"] = describe_kv_events_publisher(server_args)
+    # A PD prefill answers a request naming no bootstrap host and asking for at
+    # most one token by itself; sgl-router reads this before sending one.
+    result["prefill_answers_alone"] = (
+        server_args.disaggregation_transfer_backend != "fake"
+    )
     return result
 
 
@@ -242,35 +252,321 @@ def build_model_info_fields(model_config, server_args) -> Dict[str, Any]:
     return result
 
 
-def start_follower_grpc_server(server_args, scheduler_info: Dict[str, Any]):
-    """Expose GetServerInfo only, without constructing a TokenizerManager.
+def make_metrics_only_asgi_app():
+    """Return ``(asgi_app, renderer)`` serving offloaded Prometheus ``/metrics`` alone (GET/HEAD).
 
-    The snapshot is taken after scheduler readiness. This does not launch a
-    sidecar or enable inference/control RPCs.
+    Every other path — including ``/metrics/`` and subpaths, OpenAPI docs,
+    health probes, and inference routes — returns 404 with no redirects.
+    ASGI lifespan shutdown closes the exposition helper subprocess.
     """
-    serving = get_serving()
-    if serving.grpc_port is None:
-        return None
-    if envs.SGLANG_RUST_SERVER.get():
-        return None
-
-    from sglang.srt.rust_extensions import load_rust_extension
-    from sglang.srt.sampling.watermarking.core import redact_watermark_secrets
-
-    grpc_native = load_rust_extension("sglang.srt.rust_extensions._grpc")
-    return grpc_native.start_metadata_server(
-        host=serving.host,
-        port=serving.grpc_port,
-        server_info_json=json.dumps(
-            msgspec_to_builtins(
-                redact_watermark_secrets(build_server_info(server_args, scheduler_info))
-            ),
-            default=str,
-        ),
+    from sglang.srt.observability.prometheus_exposition import (
+        PrometheusExpositionProcess,
+        make_offloaded_metrics_app,
     )
 
+    renderer = PrometheusExpositionProcess()
+    prometheus_app = make_offloaded_metrics_app(renderer)
 
-def launch_dummy_health_check_server(host, port, enable_metrics):
+    async def metrics_only_app(scope, receive, send):
+        scope_type = scope["type"]
+        if scope_type == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await renderer.aclose()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if scope_type != "http":
+            return
+
+        if scope["path"] != "/metrics":
+            body = b"Not Found"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 404,
+                    "headers": [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        method = scope["method"]
+        if method not in ("GET", "HEAD"):
+            body = b"Method Not Allowed"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 405,
+                    "headers": [
+                        (b"allow", b"GET, HEAD"),
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        if method == "HEAD":
+            # Forward response headers verbatim while suppressing body bytes.
+            async def send_head(message):
+                if message["type"] == "http.response.body":
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": b"",
+                            "more_body": False,
+                        }
+                    )
+                else:
+                    await send(message)
+
+            await prometheus_app(scope, receive, send_head)
+            return
+
+        await prometheus_app(scope, receive, send)
+
+    return metrics_only_app, renderer
+
+
+@dataclass(frozen=True)
+class DedicatedMetricsServerHandle:
+    """Bound port, worker thread, and exposition renderer for a metrics server."""
+
+    port: int
+    thread: threading.Thread
+    renderer: Any
+
+
+def reserve_metrics_socket(host: str, port: int) -> socket.socket:
+    """Bind ``host:port`` for the dedicated metrics server before model load.
+
+    Mirrors ``http_server._reserve_http_socket`` (``SO_REUSEADDR``, bound
+    without ``listen()`` so ``connect()`` gets ``ECONNREFUSED`` until uvicorn
+    starts, and non-inheritable so ``spawn``-ed child processes never hold the
+    descriptor). Deliberate differences from ``_reserve_http_socket``:
+
+    1. Fails fast on ``OSError`` with a message naming ``--metrics-server-port``
+       instead of warning and falling back, so an occupied metrics port fails
+       launch before model load.
+    2. Clears ``IPV6_V6ONLY`` on wildcard ``::`` so both IPv4 and IPv6 scrapers
+       can reach the metrics port (matching the Rust frontend's listener and
+       multi-worker uvicorn on dual-stack hosts).
+    3. Resolves non-IP hostnames explicitly via ``_get_addrinfos_for_bind`` and
+       binds the first resolved address family (matching ``try_bind_socket``,
+       rather than returning ``None`` or binding every address a hostname
+       resolves to; pass a literal IP such as ``0.0.0.0`` or ``::`` for
+       explicit wildcard binding).
+
+    Note: on Linux, a non-listening ``SO_REUSEADDR`` bind blocks pickers that
+    probe without ``SO_REUSEADDR`` (such as ``get_free_port_below_ephemeral``),
+    so random port allocation skips it; deterministic derived ports checked via
+    ``is_port_available`` (which sets ``SO_REUSEADDR``) still rely on
+    ``PortArgs.init_new``'s explicit collision check.
+    """
+    import ipaddress
+
+    from sglang.srt.utils.network import NetworkAddress, _get_addrinfos_for_bind
+
+    def _bind_one(
+        family: int,
+        socktype: int,
+        proto: int,
+        sockaddr: tuple,
+        *,
+        dual_stack_v6: bool,
+    ) -> socket.socket:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.set_inheritable(False)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and dual_stack_v6:
+                try:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError as err:
+                    logger.warning(
+                        f"Could not clear IPV6_V6ONLY on metrics socket "
+                        f"{sockaddr}: {err}; IPv4 scrapers may not reach it"
+                    )
+            sock.bind(sockaddr)
+            return sock
+        except BaseException:
+            sock.close()
+            raise
+
+    display_addr = NetworkAddress(host, port).to_host_port_str()
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        family = socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET
+        try:
+            return _bind_one(
+                family,
+                socket.SOCK_STREAM,
+                0,
+                (host, port),
+                dual_stack_v6=(family == socket.AF_INET6 and ip_obj.is_unspecified),
+            )
+        except OSError as err:
+            raise OSError(
+                err.errno,
+                f"Could not bind --metrics-server-port on {display_addr}: "
+                f"{err.strerror or err}",
+            ) from err
+
+    last_err: Optional[OSError] = None
+    for family, socktype, proto, _, sockaddr in _get_addrinfos_for_bind(host, port):
+        try:
+            is_v6_unspecified = (
+                family == socket.AF_INET6
+                and isinstance(sockaddr[0], str)
+                and ipaddress.ip_address(sockaddr[0]).is_unspecified
+            )
+            return _bind_one(
+                family,
+                socktype,
+                proto,
+                sockaddr,
+                dual_stack_v6=is_v6_unspecified,
+            )
+        except OSError as err:
+            last_err = err
+
+    raise OSError(
+        last_err.errno if last_err is not None else None,
+        f"Could not bind --metrics-server-port on {display_addr}: "
+        f"{(last_err.strerror or last_err) if last_err is not None else 'no address resolved'}",
+    ) from last_err
+
+
+@contextmanager
+def dedicated_metrics_server(
+    host: str,
+    port: int,
+    *,
+    reserved_socket: Optional[socket.socket] = None,
+    startup_timeout: float = 10.0,
+    shutdown_timeout: float = 5.0,
+) -> Iterator[DedicatedMetricsServerHandle]:
+    """Run a metrics-only HTTP server in a daemon thread with bounded cleanup.
+
+    Uses ``reserved_socket`` if pre-bound during startup, otherwise binds the
+    listening socket synchronously before starting the thread so bind failures
+    (such as ``EADDRINUSE``) raise before the main API server starts.
+    """
+    import asyncio
+
+    import uvicorn
+
+    from sglang.srt.utils.network import NetworkAddress
+
+    sock = (
+        reserved_socket
+        if reserved_socket is not None
+        else reserve_metrics_socket(host, port)
+    )
+    bound_port = sock.getsockname()[1]
+    ready = threading.Event()
+    startup_error: list[BaseException] = []
+
+    class _MetricsUvicornServer(uvicorn.Server):
+        def install_signal_handlers(self) -> None:
+            # The main process owns SIGINT/SIGTERM; never register from a helper thread.
+            return
+
+        async def startup(self, sockets=None) -> None:
+            await super().startup(sockets=sockets)
+            if self.started:
+                ready.set()
+
+    metrics_app, renderer = make_metrics_only_asgi_app()
+    config = uvicorn.Config(
+        metrics_app,
+        host=host,
+        port=bound_port,
+        timeout_keep_alive=envs.SGLANG_TIMEOUT_KEEP_ALIVE.get(),
+        loop="asyncio",
+        log_config=None,
+        log_level="warning",
+        access_log=False,
+    )
+    server = _MetricsUvicornServer(config=config)
+
+    def run_server() -> None:
+        try:
+            asyncio.run(server.serve(sockets=[sock]))
+        except BaseException as exc:
+            startup_error.append(exc)
+            logger.error(f"Dedicated metrics server failed: {exc}")
+        finally:
+            ready.set()
+            logger.info(
+                f"Dedicated metrics server stopped at "
+                f"{NetworkAddress(host, bound_port).to_host_port_str()}"
+            )
+
+    thread = threading.Thread(
+        target=run_server, daemon=True, name="metrics-http-server"
+    )
+    thread.start()
+
+    if not ready.wait(timeout=startup_timeout):
+        server.should_exit = True
+        thread.join(timeout=shutdown_timeout)
+        with suppress(OSError):
+            sock.close()
+        raise TimeoutError(
+            f"Dedicated metrics server did not start within {startup_timeout}s on "
+            f"{NetworkAddress(host, bound_port).to_host_port_str()}"
+        )
+
+    if startup_error or not server.started:
+        server.should_exit = True
+        thread.join(timeout=shutdown_timeout)
+        with suppress(OSError):
+            sock.close()
+        if startup_error:
+            raise startup_error[0]
+        raise RuntimeError(
+            f"Dedicated metrics server failed to start on "
+            f"{NetworkAddress(host, bound_port).to_host_port_str()}"
+        )
+
+    logger.info(
+        f"Dedicated metrics server started at "
+        f"{NetworkAddress(host, bound_port).to_host_port_str()}"
+    )
+    try:
+        yield DedicatedMetricsServerHandle(
+            port=bound_port, thread=thread, renderer=renderer
+        )
+    finally:
+        server.should_exit = True
+        thread.join(timeout=shutdown_timeout)
+        if thread.is_alive():
+            logger.warning(
+                f"Dedicated metrics server thread did not exit within {shutdown_timeout}s"
+            )
+            helper = renderer._helper
+            if helper is not None and helper.proc.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    helper.proc.terminate()
+        with suppress(OSError):
+            sock.close()
+
+
+def launch_dummy_health_check_server(
+    host, port, enable_metrics, *, mount_metrics: bool = True
+):
     import asyncio
 
     import uvicorn
@@ -298,7 +594,8 @@ def launch_dummy_health_check_server(host, port, enable_metrics):
 
     # Add prometheus middleware
     if enable_metrics:
-        add_prometheus_middleware(app)
+        if mount_metrics:
+            add_prometheus_middleware(app)
         enable_func_timer()
 
     config = uvicorn.Config(

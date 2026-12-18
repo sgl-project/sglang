@@ -9,7 +9,7 @@ register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 # The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 import unittest
 
@@ -18,7 +18,7 @@ import torch
 try:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
-        _require_entry_contiguous_dst,
+        _require_entry_contiguous,
         fused_conv_window_scatter_multi,
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
@@ -27,7 +27,7 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
-    _require_entry_contiguous_dst = None
+    _require_entry_contiguous = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
@@ -285,42 +285,6 @@ def _make_envelope_views(device="cpu"):
     return conv_views, temporal
 
 
-class TestScatterDstLayoutContract(unittest.TestCase):
-    """The scatter wrappers' dst contract (CPU, no kernel launch).
-
-    Derived property: the Triton kernels index dst through its REAL
-    ``stride(0)``/``stride(1)`` plus a FLAT in-entry element offset, so the
-    layout contract is "arbitrary layer/slot strides, contiguous trailing
-    entry dims" — NOT ``dst.is_contiguous()``. The blanket contiguity assert
-    the wrappers used to carry rejected the unified pool's envelope-strided
-    views (DSPARK verify commit under --enable-unified-memory); the relaxed
-    check must keep accepting them while still rejecting a dst whose entry
-    dims the kernels would mis-address."""
-
-    def setUp(self):
-        if _require_entry_contiguous_dst is None:
-            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
-
-    def test_envelope_strided_views_accepted(self):
-        conv_views, temporal = _make_envelope_views()
-        # Precondition: the views really are envelope-strided (else the
-        # property below is vacuous).
-        self.assertFalse(temporal.is_contiguous())
-        self.assertFalse(conv_views[0].is_contiguous())
-        # dst = temporal (5-D) for the dense scatter, conv (4-D) for the
-        # conv-window scatter; entry dims start at 2 for both.
-        _require_entry_contiguous_dst(temporal, 2, "test")
-        _require_entry_contiguous_dst(conv_views[0], 2, "test")
-
-    def test_entry_noncontiguous_dst_rejected(self):
-        # A dst whose ENTRY dims are strided (inner transpose) would be
-        # mis-addressed by the flat in-entry offset; the check must not have
-        # degraded to always-pass.
-        dst = torch.zeros(2, 4, 8, 3).transpose(-1, -2)  # entry dims strided
-        with self.assertRaises(ValueError):
-            _require_entry_contiguous_dst(dst, 2, "test")
-
-
 class TestMambaStateScatterEnvelopeDst(unittest.TestCase):
     """End-to-end: both scatter wrappers accept the unified pool's
     envelope-strided dst views and address slots through the real strides
@@ -390,6 +354,78 @@ class TestMambaStateScatterEnvelopeDst(unittest.TestCase):
 
         torch.testing.assert_close(temporal, expect_temporal)
         torch.testing.assert_close(conv_views[0], expect_conv)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_scatter_from_request_entry_scratch(self):
+        """A verify scratch that is one part of a multi-part, multi-layer request
+        entry (rows strided by the entry, layers by the part) scatters through
+        its strides; a negative source row is skipped by both scatters."""
+        from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+        from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+        torch.manual_seed(11)
+        device = torch.device("cuda")
+        conv_views, temporal = _make_envelope_views(device=device)
+        layers, slots = temporal.shape[0], temporal.shape[1]
+        state_shape = tuple(temporal.shape[2:])
+        conv_shape = tuple(conv_views[0].shape[2:])
+        D, units, B = 3, 9, 5
+        layout = TensorEntryLayout(
+            (
+                TensorPartDecl(
+                    name="ssm",
+                    shape=(D, *state_shape),
+                    dtype=temporal.dtype,
+                    layer_ids=tuple(range(layers)),
+                ),
+                TensorPartDecl(
+                    name="conv",
+                    shape=(D, *conv_shape),
+                    dtype=conv_views[0].dtype,
+                    layer_ids=tuple(range(layers)),
+                ),
+                TensorPartDecl(name="cursor", shape=(), dtype=torch.int32),
+            )
+        )
+        raw = torch.empty(units * layout.entry_bytes, dtype=torch.uint8, device=device)
+        parts = layout.views(raw, units)
+        src_ssm, src_conv = parts["ssm"], parts["conv"]
+        src_ssm.copy_(torch.randn_like(src_ssm))
+        src_conv.copy_(torch.randn_like(src_conv))
+        self.assertFalse(src_ssm.is_contiguous())
+
+        dst_indices = torch.randperm(slots, device=device)[:B].to(torch.int32)
+        step_indices = torch.tensor([2, 0, -1, 1, 2], device=device)
+        src_rows = torch.tensor([7, 2, 4, -1, 5], device=device, dtype=torch.int32)
+        temporal_before = temporal.clone()
+        conv_before = conv_views[0].clone()
+
+        fused_mamba_state_scatter_with_mask(
+            temporal, src_ssm, dst_indices, step_indices, src_rows
+        )
+        fused_conv_window_scatter_with_mask(
+            conv_views[0], src_conv, dst_indices, step_indices, src_rows
+        )
+
+        valid = (step_indices >= 0) & (src_rows >= 0)
+        d = dst_indices[valid].long()
+        s = src_rows[valid].long()
+        t = step_indices[valid]
+        expect_temporal = temporal_before.clone()
+        expect_temporal[:, d] = src_ssm[:, s, t]
+        expect_conv = conv_before.clone()
+        expect_conv[:, d] = src_conv[:, s, t]
+        self.assertTrue(torch.equal(temporal, expect_temporal))
+        self.assertTrue(torch.equal(conv_views[0], expect_conv))
+
+        with self.assertRaisesRegex(ValueError, "src entry dims"):
+            fused_mamba_state_scatter_with_mask(
+                temporal,
+                src_ssm.transpose(-1, -2),
+                dst_indices,
+                step_indices,
+                src_rows,
+            )
 
 
 @unittest.skipUnless(

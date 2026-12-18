@@ -22,7 +22,7 @@ Currently, MindSpore models are provided by an independent package `sgl-mindspor
 </Note>
 
 <CodeGroup>
-```shell Install
+```bash Install
 git clone https://github.com/mindspore-lab/sgl-mindspore.git
 cd sgl-mindspore
 pip install -e .
@@ -68,7 +68,7 @@ for prompt, output in zip(prompts, outputs):
 ```
 </CodeGroup>
 
-### Start server
+### Start Server
 
 Launch a server with MindSpore backend:
 
@@ -109,7 +109,7 @@ python3 -m sglang.launch_server \
 
 ### Debug Mode
 
-Enable sglang debug logging by log-level argument.
+Enable SGLang debug logging by log-level argument.
 
 <CodeGroup>
 ```bash Debug Mode
@@ -123,7 +123,7 @@ python3 -m sglang.launch_server \
 ```
 </CodeGroup>
 
-Enable mindspore info and debug logging by setting environments.
+Enable MindSpore info and debug logging by setting environments.
 
 <CodeGroup>
 ```bash Set Log Level
@@ -137,7 +137,7 @@ export GLOG_v=0  # DEBUG
 Use the following environment variable to explicitly select the devices to use.
 
 <CodeGroup>
-```shell Select Devices
+```bash Select Devices
 export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7  # to set device
 ```
 </CodeGroup>
@@ -147,7 +147,7 @@ export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7  # to set device
 In case of some environment with special communication environment, users need set some environment variables.
 
 <CodeGroup>
-```shell Disable LCCL
+```bash Disable LCCL
 export MS_ENABLE_LCCL=off # current not support LCCL communication mode in SGLang-MindSpore
 ```
 </CodeGroup>
@@ -157,7 +157,7 @@ export MS_ENABLE_LCCL=off # current not support LCCL communication mode in SGLan
 In case of some environment with special protobuf version, users need set some environment variables to avoid binary version mismatch.
 
 <CodeGroup>
-```shell Fix Protobuf
+```bash Fix Protobuf
 export PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python  # to avoid protobuf binary version mismatch
 ```
 </CodeGroup>

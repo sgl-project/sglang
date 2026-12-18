@@ -207,13 +207,8 @@ CASES = [
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("score_type", ["max", "lse"])
-@pytest.mark.parametrize(
-    "bs,nqh,nkh,hd,blk,with_sink,seq_pat,ib,lb,tk",
-    CASES,
-)
-def test_flash_decode_with_topk_idx(
-    bs, nqh, nkh, hd, blk, with_sink, seq_pat, ib, lb, tk, score_type
+def _check_flash_decode(
+    bs, nqh, nkh, hd, blk, with_sink, seq_pat, ib, lb, tk, score_type, *, score_only
 ):
     torch.manual_seed(42)
     seq_lens, mkl = make_seq_lens(seq_pat, bs, blk)
@@ -228,6 +223,7 @@ def test_flash_decode_with_topk_idx(
         with_sink=with_sink,
     )
 
+    index_args = {"disable_index_value": True} if score_only else {}
     o_new, topk_new, _ = flash_decode_with_topk_idx(
         q,
         sink,
@@ -241,6 +237,7 @@ def test_flash_decode_with_topk_idx(
         tk,
         ib,
         lb,
+        **index_args,
         score_type=score_type,
     )
     o_ref, topk_ref = pytorch_reference(
@@ -257,12 +254,15 @@ def test_flash_decode_with_topk_idx(
         lb,
         score_type=score_type,
     )
-    o_ref = o_ref.to(o_new.dtype)
-
-    # --- attention output vs reference ---
-    assert torch.allclose(
-        o_new.float(), o_ref.float(), rtol=RTOL_VS_REF, atol=ATOL_VS_REF
-    ), f"vs ref max abs diff {(o_new.float() - o_ref.float()).abs().max().item():.4e}"
+    if score_only:
+        assert o_new is None, "expected None output when disable_index_value=True"
+    else:
+        o_ref = o_ref.to(o_new.dtype)
+        assert torch.allclose(
+            o_new.float(), o_ref.float(), rtol=RTOL_VS_REF, atol=ATOL_VS_REF
+        ), (
+            f"vs ref max abs diff {(o_new.float() - o_ref.float()).abs().max().item():.4e}"
+        )
 
     # --- topk set match vs reference ---
     for h in range(nqh):
@@ -293,75 +293,47 @@ def test_flash_decode_with_topk_idx(
     "bs,nqh,nkh,hd,blk,with_sink,seq_pat,ib,lb,tk",
     CASES,
 )
-def test_flash_decode_score_only(
+def test_flash_decode_with_topk_idx(
     bs, nqh, nkh, hd, blk, with_sink, seq_pat, ib, lb, tk, score_type
 ):
-    torch.manual_seed(42)
-    seq_lens, mkl = make_seq_lens(seq_pat, bs, blk)
-
-    q, sink, k_cache, v_cache, req_to_token, seq_lens_t, mkl, slot_ids = build_inputs(
+    _check_flash_decode(
         bs,
         nqh,
         nkh,
         hd,
-        seq_lens,
-        max_kv_len=mkl,
-        with_sink=with_sink,
-    )
-
-    o_new, topk_new, _ = flash_decode_with_topk_idx(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        mkl,
-        slot_ids,
         blk,
-        tk,
+        with_sink,
+        seq_pat,
         ib,
         lb,
-        disable_index_value=True,
-        score_type=score_type,
-    )
-    _, topk_ref = pytorch_reference(
-        q,
-        sink,
-        k_cache,
-        v_cache,
-        req_to_token,
-        seq_lens_t,
-        slot_ids,
-        blk,
         tk,
+        score_type,
+        score_only=False,
+    )
+
+
+@pytest.mark.parametrize("score_type", ["max", "lse"])
+@pytest.mark.parametrize(
+    "bs,nqh,nkh,hd,blk,with_sink,seq_pat,ib,lb,tk",
+    CASES,
+)
+def test_flash_decode_score_only(
+    bs, nqh, nkh, hd, blk, with_sink, seq_pat, ib, lb, tk, score_type
+):
+    _check_flash_decode(
+        bs,
+        nqh,
+        nkh,
+        hd,
+        blk,
+        with_sink,
+        seq_pat,
         ib,
         lb,
-        score_type=score_type,
+        tk,
+        score_type,
+        score_only=True,
     )
-
-    assert o_new is None, "expected None output when disable_index_value=True"
-
-    for h in range(nqh):
-        for b in range(bs):
-            sl = seq_lens[b]
-            num_blocks = (sl + blk - 1) // blk
-            actual_k = min(tk, num_blocks)
-            set_new = set(topk_new[h, b, :actual_k].tolist())
-            set_ref = set(topk_ref[h, b, :actual_k].tolist())
-            assert set_new == set_ref, (
-                f"topk mismatch at h={h} b={b}: kernel={set_new} ref={set_ref}"
-            )
-
-    for b in range(bs):
-        sl = seq_lens[b]
-        num_blocks = (sl + blk - 1) // blk
-        actual_k = min(tk, num_blocks)
-        if actual_k < tk:
-            invalid = topk_new[:, b, actual_k:]
-            assert (invalid == -1).all(), (
-                f"sentinel fail at b={b}: expected -1, got {invalid[invalid != -1].tolist()}"
-            )
 
 
 def test_flash_decode_jit_topk_trivial_rows_skip_score_writes():

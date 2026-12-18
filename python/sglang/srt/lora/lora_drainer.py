@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 
 import msgspec
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +49,8 @@ class LoRADrainer:
     adapter that will leave the batch soonest.
     """
 
-    def __init__(self, max_loras_per_batch: int, max_wait_time_secs: float = 0.0):
-        self.max_loras_per_batch = max_loras_per_batch
+    def __init__(self, max_device_loras: int, max_wait_time_secs: float = 0.0):
+        self.max_device_loras = max_device_loras
         self.max_wait_time_secs = max_wait_time_secs
         self.drained_adapter_to_drain: Dict[Optional[str], Drain] = {}
 
@@ -79,7 +79,7 @@ class LoRADrainer:
                 del self.drained_adapter_to_drain[adapter]
 
         # Pinned adapters reserve slots even when they have no running requests.
-        if len(running_adapters | pinned_loras) >= self.max_loras_per_batch:
+        if len(running_adapters | pinned_loras) >= self.max_device_loras:
             starving_adapters = self._starving_adapters(waiting_queue)
             self._start_drains(starving_adapters, running_reqs, pinned_loras)
 

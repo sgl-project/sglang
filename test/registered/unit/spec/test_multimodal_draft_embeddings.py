@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _MutatingLanguageModel:
@@ -30,7 +30,8 @@ def test_eagle_mm_embeddings_survive_in_place_target_updates(algorithm):
     forward_batch = SimpleNamespace(
         forward_mode=ForwardMode.EXTEND,
         contains_mm_inputs=lambda: True,
-        mm_inputs=[SimpleNamespace()],
+        rids=["draft-mm"],
+        mm_inputs=[SimpleNamespace(mm_items=[])],
         extend_prefix_lens_cpu=[0],
         extend_seq_lens_cpu=[4],
         input_embeds=None,

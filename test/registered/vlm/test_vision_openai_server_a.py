@@ -29,7 +29,7 @@ from sglang.test.vlm_utils import (
     VideoOpenAITestMixin,
 )
 
-register_cuda_ci(est_time=641, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=983, stage="extra-a", runner_config="1-gpu-large")
 
 
 # --- Qwen3-VL grounding regression (deepstack fusion) --------------------------
@@ -180,11 +180,9 @@ class TestQwen2VLContextLengthServer(CustomTestCase):
                 temperature=0,
             )
 
-        # context length is checked first, then max_req_input_len, which is calculated from the former
         assert (
             "Multimodal prompt is too long after expanding multimodal tokens."
             in str(cm.exception)
-            or "is longer than the model's context length" in str(cm.exception)
         )
 
 

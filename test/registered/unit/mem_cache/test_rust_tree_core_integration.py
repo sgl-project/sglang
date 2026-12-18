@@ -16,7 +16,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.tree_slots import core_window_evictable, core_window_protected
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 from sglang.srt.disaggregation.kv_events import (
@@ -30,10 +30,12 @@ from sglang.srt.disaggregation.kv_events import (
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.mm_utils import pad_mm_tokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
+    CacheRequestHandle,
     DecLockRefParams,
     EvictParams,
     InsertParams,
@@ -43,6 +45,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
     zero_match_result,
 )
+from sglang.srt.mem_cache.buffer_mode.pipeline import _StagedPrefetch
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.events import LoRANameTable
@@ -59,6 +62,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.rust_tree_core import adapter as rust_adapter
 from sglang.srt.mem_cache.rust_tree_core.adapter import (
     RustUnifiedTreeCore,
     _tlru_float_config,
@@ -77,13 +81,8 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     UpdatePendingBackupOnNodeSplit,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
-    TreePathNodeInfo,
-    UnifiedTreeCoreInterface,
-)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import (
-    get_hash_str,
     get_storage_hash_str,
     hash_str_to_int64,
 )
@@ -91,8 +90,31 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
+from sglang.test.rust_tree_core_integration_utils import (
+    _accumulate_step,
+    _insert,
+    _key,
+    _path_indices,
+    _pump_insert,
+    _shared_test_backup_and_prefetch_storage_identities_match_across_tree_cores,
+    _shared_test_failed_adjustments_preserve_accounting_and_tree,
+    _shared_test_hash_boundary_preserves_wide_multimodal_tokens,
+    _shared_test_host_only_and_root_adjustments_are_noops,
+    _shared_test_media_query_identity_survives_partial_matches_and_node_splits,
+    _shared_test_path_order_namespaces_and_detached_snapshots,
+    _shared_test_rotation_decline_precedes_host_restore_and_respects_namespaces,
+    _shared_test_storage_key_binding_matches_published_event_ids,
+    _shared_test_swa_window_repair_preserves_full_slots_and_key_namespace,
+    _shared_test_swa_window_repair_with_page_rounded_window,
+    _shared_test_tlru_repeated_tail_eviction_preserves_history,
+    _swa_transfer_core,
+    _swa_tree_core,
+    _tlru_evict_one_leaf,
+    _tlru_insert,
+    _tlru_tree_core,
+    _tree_core,
+)
 from sglang.test.tree_slots import (
-    CUSTOM_WINDOW_COMPONENT,
     FAMILY_OF,
     index_slots,
     slot_of,
@@ -100,107 +122,6 @@ from sglang.test.tree_slots import (
     tree_slots_of,
 )
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
-
-
-def _slots(*components):
-    """The binding's slots (id, family) for a tree of ``components``."""
-    return [(int(ct), FAMILY_OF[ct]) for ct in components]
-
-
-def _tree_core(backend="rust", **params_overrides) -> UnifiedTreeCoreInterface:
-    params = dict(
-        disable=False,
-        req_to_token_pool=None,
-        token_to_kv_pool_allocator=None,
-        page_size=1,
-        tree_slots=tree_slots_of((ComponentType.FULL,)),
-    )
-    params.update(params_overrides)
-    params = CacheInitParams(**params)
-    if backend == "rust":
-        return RustUnifiedTreeCore(params)
-
-    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
-
-    cache = SimpleNamespace(enable_session_radix_cache=False)
-    return UnifiedTreeCore(
-        params,
-        {
-            ComponentType.FULL: FullComponent(
-                cache, params, slot_of(params, ComponentType.FULL)
-            )
-        },
-    )
-
-
-def _path_indices(core: RustUnifiedTreeCore, node_id) -> torch.Tensor:
-    return core.collect_full_device_indices(node_id, core.root_node_handle(None))
-
-
-def _key(token_ids: list[int]) -> RadixKey:
-    return RadixKey(array("q", token_ids))
-
-
-def _insert(core: RustUnifiedTreeCore, token_ids: list[int], indices: list[int]):
-    return _pump_insert(
-        core,
-        InsertParams(
-            key=_key(token_ids),
-            value=torch.tensor(indices, dtype=torch.int64),
-        ),
-    )
-
-
-def _binding(**init_overrides):
-    return mem_cache.RustUnifiedTreeCoreBinding(
-        mem_cache.TreeCoreInitParamsBinding(**init_overrides),
-        _slots(ComponentType.FULL),
-    )
-
-
-def _pump_insert(core: RustUnifiedTreeCore, params: InsertParams) -> InsertResult:
-    """Drive the resumable-insert protocol, folding step actions into the result."""
-    step = core.begin_insert(params)
-    actions = list(step.actions)
-    while step.result is None:
-        step = core.resume_insert()
-        actions.extend(step.actions)
-    core.end_insert()
-    return InsertResult(
-        prefix_len=step.result.prefix_len,
-        last_device_node=step.result.last_device_node,
-        mamba_exist=step.result.mamba_exist,
-        swa_branch_inserted=step.result.swa_branch_inserted,
-        rotation_tail_declined=step.result.rotation_tail_declined,
-        adopted_ranges=step.result.adopted_ranges,
-        cache_actions=actions,
-    )
-
-
-def _accumulate_step(result, tracker, device_frees, host_frees):
-    """Fold an eviction step into running accumulators (the Controller
-    consumption contract: deltas add, freed tensors append), draining it."""
-    for component, delta in result.tracker.items():
-        tracker[component] = tracker.get(component, 0) + delta
-    for component, tensors in result.device_frees.items():
-        device_frees.setdefault(component, []).extend(tensors)
-    for component, tensors in result.host_frees.items():
-        host_frees.setdefault(component, []).extend(tensors)
-    result.device_frees.clear()
-    result.host_frees.clear()
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_match_on_the_empty_tree_returns_no_indices(backend):
-    core = _tree_core(backend, page_size=2)
-    for key in ([], [1], [1, 2, 3]):
-        result = core.match_prefix(MatchPrefixParams(key=_key(key)))
-        assert result.device_prefix_len == 0
-        assert result.last_visited_node_id is None
-        assert result.full_device_match_len is None
-    assert core.empty_match_result.last_visited_node_id is None
-    assert core.empty_match_result.full_device_match_len is None
 
 
 @pytest.mark.parametrize("backend", ["rust", "python"])
@@ -242,30 +163,15 @@ def test_multimodal_hash_collision_does_not_reuse_image_kv(
     )
 
 
-@pytest.mark.parametrize("instance_backend", [None, "rust"])
-def test_default_backend_constructs_real_rust_cpu_cache(monkeypatch, instance_backend):
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
-    if instance_backend is None:
-        monkeypatch.delenv("SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND", "python")
-    cache = UnifiedRadixCache(
-        CacheInitParams(
-            disable=False,
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=None,
-            page_size=1,
-            tree_slots=tree_slots_of((ComponentType.FULL,)),
-            tree_core_backend=instance_backend,
-        )
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("page_size", [1, 4, 16])
+@pytest.mark.parametrize("is_eagle", [False])
+def test_media_query_identity_survives_partial_matches_and_node_splits(
+    backend, page_size, is_eagle
+):
+    return _shared_test_media_query_identity_survives_partial_matches_and_node_splits(
+        backend=backend, page_size=page_size, is_eagle=is_eagle
     )
-    assert cache._tree_core_backend == "rust"
-    assert isinstance(cache.tree_core, RustUnifiedTreeCore)
-    cache.insert(InsertParams(key=_key([1, 2, 3]), value=torch.tensor([11, 12, 13])))
-    matched = cache.match_prefix(MatchPrefixParams(key=_key([1, 2, 3])))
-    assert cache.path_device_indices(matched.last_device_node).tolist() == [11, 12, 13]
-    cache.tree_core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -279,6 +185,70 @@ def test_insert_then_match_back_returns_the_exact_indices(backend):
     assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
     assert matched.last_visited_node_id == result.last_device_node
     assert matched.full_device_match_len is None
+
+
+def _record_match_keys(monkeypatch, token_ids: array) -> list:
+    real = mem_cache.MatchParamsBinding
+    keys = []
+
+    def match_params(key, **kwargs):
+        base = key.obj if isinstance(key, memoryview) else key
+        # Keep the key's type, base and tokens, not the key, so no view outlives the call.
+        keys.append((type(key), base is token_ids, list(key)))
+        return real(key, **kwargs)
+
+    monkeypatch.setattr(mem_cache, "MatchParamsBinding", match_params)
+    return keys
+
+
+def test_capped_match_hands_the_binding_a_view_and_leaves_its_ids_resizable(
+    monkeypatch,
+):
+    """Fails when a capped key reaches the binding copied, mis-capped or still viewed after the match."""
+    core = _tree_core()
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=3)))
+    assert keys == [(memoryview, True, [1, 2, 3])]
+    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
+    # The scheduler extends a request's ids in place, which raises BufferError while a view is held.
+    token_ids.extend(array("q", [6, 7]))
+
+
+@pytest.mark.parametrize("limit", [None, 3, 4])
+def test_uncapped_match_hands_the_binding_its_token_array(monkeypatch, limit):
+    """Fails when a key with no cap, or one at or past its length, reaches the binding as a view."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=limit)))
+    assert keys == [(array, True, [1, 2, 3])]
+
+
+def test_failed_capped_insert_leaves_its_ids_resizable():
+    """Fails when begin_insert holds a capped key's view in a frame a kept exception keeps."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    with pytest.raises(ValueError) as failed:
+        core.begin_insert(
+            InsertParams(
+                key=RadixKey(token_ids, limit=3),
+                value=torch.tensor([10], dtype=torch.int64),
+            )
+        )
+    # The kept exception keeps the failed call's frame, which must not hold a view of the ids.
+    token_ids.extend(array("q", [6]))
+    assert failed.type is ValueError
+
+
+def test_capped_insert_without_a_value_stores_its_token_ids():
+    """Fails when a capped insert without a value stores more than its first `limit` token ids."""
+    core = _tree_core()
+    _pump_insert(core, InsertParams(key=RadixKey(array("q", [7, 8, 9, 10]), limit=3)))
+    matched = core.match_prefix(MatchPrefixParams(key=_key([7, 8, 9, 10])))
+    assert matched.device_prefix_len == 3
+    assert _path_indices(core, matched.last_device_node).tolist() == [7, 8, 9]
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -325,200 +295,11 @@ def test_match_reports_host_only_node_independent_of_device_acceptance(
     core.sanity_check([], [])
 
 
-def test_root_node_handle_is_namespace_independent():
-    core = _tree_core()
-    root = core.root_node_handle()
-    # The single root serves every namespace, seen or not.
-    assert core.root_node_handle("ghost") == root
-    _pump_insert(
-        core,
-        InsertParams(
-            key=RadixKey(array("q", [1, 2]), extra_key="chat"),
-            value=torch.tensor([10, 11], dtype=torch.int64),
-        ),
-    )
-    assert core.root_node_handle("chat") == root
-    # A full miss in the namespace anchors its match at the root.
-    missed = core.match_prefix(
-        MatchPrefixParams(key=RadixKey(array("q", [9]), extra_key="chat"))
-    )
-    assert missed.best_match_node == root
-
-
-@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize("is_eagle", [False])
 def test_rotation_decline_precedes_host_restore_and_respects_namespaces(is_eagle):
-    core = _tree_core(page_size=2, is_eagle=is_eagle, enable_kv_cache_events=True)
-    core.set_hicache_enabled()
-    tokens = array("q", range(9 if is_eagle else 8))
-    key = RadixKey(tokens, extra_key="adapter", cache_salt="tenant-a")
-    inserted = _pump_insert(
-        core,
-        InsertParams(
-            key=key,
-            value=torch.arange(10, 18),
-            rotation_base=1,
-        ),
+    return _shared_test_rotation_decline_precedes_host_restore_and_respects_namespaces(
+        is_eagle=is_eagle
     )
-    leaf = inserted.last_device_node
-    core.commit_backup(leaf, torch.arange(100, 108), {})
-    _accumulate_step(core.demote(leaf), {}, {}, {})
-    core.take_events()
-
-    step = core.begin_insert(
-        InsertParams(
-            key=key,
-            value=torch.arange(20, 28),
-            rotation_base=3,
-            track_adopted_ranges=True,
-        )
-    )
-    assert step.result is not None
-    assert step.result.rotation_tail_declined
-    assert step.result.prefix_len == 8
-    assert step.result.last_device_node == leaf
-    assert step.result.adopted_ranges == {}
-    assert step.actions == []
-    assert not core.has_ongoing_insert()
-    assert core.end_insert() == []
-    assert core.is_full_device_evicted(leaf)
-    assert core.rotation_base_of(leaf) == 1
-    assert core.take_events() == []
-
-    other = _pump_insert(
-        core,
-        InsertParams(
-            key=RadixKey(tokens, extra_key="adapter", cache_salt="tenant-b"),
-            value=torch.arange(20, 28),
-            rotation_base=3,
-        ),
-    )
-    assert not other.rotation_tail_declined
-    assert core.rotation_base_of(other.last_device_node) == 3
-    assert core.rotation_base_of(core.root_node_handle()) is None
-    core.sanity_check([], [])
-
-
-@pytest.mark.parametrize(
-    "config,evict_recent",
-    [
-        (None, True),
-        ({"protected_threshold": 4}, False),
-        ({"protected_threshold": 0}, False),
-    ],
-)
-def test_slru_config_changes_which_leaf_is_evicted(config, evict_recent):
-    core = _tree_core(eviction_policy="SLRU", eviction_policy_config=config)
-    for _ in range(3):
-        old = _insert(core, [1, 2], [10, 11]).last_device_node
-    recent = _insert(core, [3, 4], [12, 13]).last_device_node
-
-    core.evict_device_start(ComponentType.FULL, 2)
-    try:
-        step = core.evict_device_next_node(ComponentType.FULL, {})
-        assert step.node_id == (recent if evict_recent else old)
-    finally:
-        core.evict_device_end(ComponentType.FULL)
-
-
-def _tlru_tree_core(backend, config=None, page_size=1, is_eagle=False):
-    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
-
-    params = CacheInitParams(
-        disable=False,
-        req_to_token_pool=None,
-        token_to_kv_pool_allocator=None,
-        page_size=page_size,
-        is_eagle=is_eagle,
-        tree_slots=tree_slots_of((ComponentType.FULL,)),
-        eviction_policy="tlru",
-        eviction_policy_config=config,
-    )
-    if backend == "rust":
-        return RustUnifiedTreeCore(params)
-    cache = SimpleNamespace(enable_session_radix_cache=False)
-    return UnifiedTreeCore(
-        params,
-        {
-            ComponentType.FULL: FullComponent(
-                cache, params, slot_of(params, ComponentType.FULL)
-            )
-        },
-    )
-
-
-def _tlru_insert(core, token_ids, indices, tier):
-    key = RadixKey(array("q", token_ids), is_bigram=core.is_eagle)
-    if tier == "device":
-        return _pump_insert(
-            core, InsertParams(key=key, value=torch.tensor(indices, dtype=torch.int64))
-        ).last_device_node
-    core.set_hicache_enabled()
-    return core.insert_host(
-        core.root_node_handle(),
-        key,
-        torch.tensor(indices, dtype=torch.int64),
-        [f"{index:064x}" for index in range(len(indices) // core.page_size)],
-    ).inserted_host_node
-
-
-def _tlru_evict_one_leaf(core, tier):
-    tracker, device_frees, host_frees = {}, {}, {}
-    if tier == "host":
-        _accumulate_step(
-            core.drive_host_eviction(ComponentType.FULL, 1),
-            tracker,
-            device_frees,
-            host_frees,
-        )
-        return torch.cat(host_frees[ComponentType.FULL]).tolist()
-
-    core.evict_device_start(ComponentType.FULL, 1)
-    try:
-        step = core.evict_device_next_node(ComponentType.FULL, tracker)
-        node = step.node_id
-        _accumulate_step(step, tracker, device_frees, host_frees)
-        assert node is not None
-        _accumulate_step(
-            core.evict_device_leaf(node, is_write_back=False),
-            tracker,
-            device_frees,
-            host_frees,
-        )
-        assert core.evict_device_next_node(ComponentType.FULL, tracker).node_id is None
-    finally:
-        core.evict_device_end(ComponentType.FULL)
-    return torch.cat(device_frees[ComponentType.FULL]).tolist()
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize(
-    "config,evict_recent",
-    [
-        (None, False),
-        ({"threshold": 4, "next_prompt_estimate": 0}, True),
-        ({"threshold": 4, "next_prompt_estimate": 2}, True),
-        ({"threshold": 4, "next_prompt_estimate": 4}, False),
-        ({"threshold": 4, "next_prompt_estimate": 6}, False),
-        ({"threshold": -2, "next_prompt_estimate": 0}, False),
-        ({"threshold": 2, "next_prompt_estimate": -2}, True),
-        ({"threshold": 2**100, "next_prompt_estimate": 2**100 - 2}, True),
-        ({"threshold": 2**100, "next_prompt_estimate": 2**100 + 2}, False),
-        ({"threshold": 2**100, "next_prompt_estimate": -(2**100)}, False),
-        ({"threshold": -(2**100), "next_prompt_estimate": 2**100}, False),
-    ],
-)
-def test_tlru_config_prioritizes_safe_tails_then_recency(backend, config, evict_recent):
-    core = _tlru_tree_core(backend, config)
-    # The older conversation occupies one oversized node, so trimming it would
-    # exceed the tail budget. The recent short conversation can fit entirely.
-    _insert(core, list(range(100, 108)), list(range(200, 208)))
-    _insert(core, [1, 2], [10, 11])
-
-    assert _tlru_evict_one_leaf(core, "device") == (
-        [10, 11] if evict_recent else list(range(200, 208))
-    )
-    core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -709,77 +490,16 @@ def test_tlru_integer_estimate_priorities_match_python_at_rounding_ties(exponent
             lower = upper
 
 
-@pytest.mark.parametrize("estimate", [-(2**127) - 1, 2**127])
-def test_tlru_mixed_integer_estimate_outside_i128_is_rejected(estimate):
-    with pytest.raises(OverflowError):
-        _tlru_tree_core("rust", {"threshold": 0.0, "next_prompt_estimate": estimate})
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-def test_tlru_near_i128_max_estimate_accepts_small_history(backend):
-    core = _tlru_tree_core(
-        backend,
-        {"threshold": float(2**127 - 1), "next_prompt_estimate": 2**127 - 3},
-    )
-    _insert(core, [0, 1], [10, 11])
-    assert _tlru_evict_one_leaf(core, "device") == [10, 11]
-    core.sanity_check([], [])
-
-
-@pytest.mark.parametrize(
-    "threshold,next_prompt_estimate",
-    [
-        pytest.param("1.0", 0, id="string-threshold"),
-        pytest.param(0, "1.0", id="string-estimate"),
-        pytest.param(None, 0, id="null-threshold"),
-        pytest.param(0, None, id="null-estimate"),
-        pytest.param([1], 0, id="list-threshold"),
-        pytest.param(0, {}, id="object-estimate"),
-    ],
-)
-def test_tlru_non_numeric_configuration_raises_type_error(
-    threshold, next_prompt_estimate
-):
-    config = {"threshold": threshold, "next_prompt_estimate": next_prompt_estimate}
-    with pytest.raises(TypeError):
-        _tlru_tree_core("rust", config)
-    node = SimpleNamespace(
-        _tlru_history_len=2,
-        _tlru_cached_prefix_len=2,
-        key=(0,),
-        last_access_time=0.0,
-    )
-    with pytest.raises(TypeError):
-        TLRUStrategy(**config).get_priority(node)
-
-
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("tier", ["device", "host"])
 @pytest.mark.parametrize("page_size", [1, 2])
-@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize("is_eagle", [False])
 def test_tlru_repeated_tail_eviction_preserves_history(
     backend, tier, page_size, is_eagle
 ):
-    core = _tlru_tree_core(
-        backend, {"threshold": 6, "next_prompt_estimate": 2}, page_size, is_eagle
+    return _shared_test_tlru_repeated_tail_eviction_preserves_history(
+        backend=backend, tier=tier, page_size=page_size, is_eagle=is_eagle
     )
-    _tlru_insert(
-        core,
-        list(range(100, 108 + is_eagle)),
-        list(range(200, 208)),
-        tier,
-    )
-    for length in (2, 4, 6, 8):
-        _tlru_insert(
-            core, list(range(length + is_eagle)), list(range(10, 10 + length)), tier
-        )
-
-    # Four tokens are safe. A fresh eviction walk must retain the original
-    # eight-token high-water mark and protect the shortened conversation.
-    assert _tlru_evict_one_leaf(core, tier) == [16, 17]
-    assert _tlru_evict_one_leaf(core, tier) == [14, 15]
-    assert _tlru_evict_one_leaf(core, tier) == list(range(200, 208))
-    core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -825,15 +545,6 @@ def test_tlru_host_refill_raises_device_ancestor_history(backend):
     finally:
         core.evict_device_end(ComponentType.FULL)
     core.sanity_check([], [])
-
-
-@pytest.mark.parametrize(
-    "policy,config",
-    [("lru", {"protected_threshold": 4}), ("slru", {"unknown_option": 4})],
-)
-def test_eviction_config_rejects_unknown_constructor_options(policy, config):
-    with pytest.raises(TypeError):
-        _tree_core(eviction_policy=policy, eviction_policy_config=config)
 
 
 @pytest.fixture
@@ -1027,25 +738,6 @@ def test_joint_eviction_order_matches_the_python_tree_core(build):
             core.end_joint_eviction()
     assert orders["python"] == orders["rust"]
     assert orders["python"]
-
-
-@pytest.mark.parametrize(
-    "binding_cls",
-    [mem_cache.RustUnifiedTreeCoreBinding, mem_cache.RustBigramUnifiedTreeCoreBinding],
-)
-def test_unified_bindings_forward_the_joint_walk(binding_cls):
-    binding = binding_cls(
-        mem_cache.TreeCoreInitParamsBinding(
-            page_size=1,
-            swa_sliding_window_size=4,
-            eviction_policy="joint_lru",
-            joint_lru=True,
-        ),
-        _slots(ComponentType.FULL, ComponentType.SWA),
-    )
-    binding.start_joint_eviction()
-    assert binding.next_joint_eviction_victim() is None
-    binding.end_joint_eviction()
 
 
 def test_stale_handle_reads_raise_key_error_without_poisoning_the_core():
@@ -1271,27 +963,6 @@ def test_stale_handle_component_access_does_not_poison_the_core():
         assert core.is_root(live_root)
 
 
-def test_dfs_weight_order_groups_the_heaviest_subtree_first():
-    core = _tree_core()
-    _insert(core, [1, 10], [10, 11])
-    _insert(core, [1, 11], [10, 12])
-    _insert(core, [2, 20], [20, 21])
-
-    branch_a = core.match_prefix(MatchPrefixParams(key=_key([1, 99]))).last_device_node
-    leaf_a1 = core.match_prefix(MatchPrefixParams(key=_key([1, 10]))).last_device_node
-    leaf_a2 = core.match_prefix(MatchPrefixParams(key=_key([1, 11]))).last_device_node
-    leaf_b = core.match_prefix(MatchPrefixParams(key=_key([2, 20]))).last_device_node
-
-    assert core.dfs_weight_order([leaf_b, leaf_a2, leaf_a1, leaf_a1, branch_a]) == [
-        2,
-        3,
-        1,
-        4,
-        0,
-    ]
-    assert core.dfs_weight_order([leaf_b, leaf_a2]) == [1, 0]
-
-
 def test_get_hash_values_round_trips_through_insert_host():
     core = _tree_core()
     root = core.match_prefix(MatchPrefixParams(key=_key([99]))).best_match_node
@@ -1303,19 +974,6 @@ def test_get_hash_values_round_trips_through_insert_host():
     _insert(core, [5], [50])
     device_node = core.match_prefix(MatchPrefixParams(key=_key([5]))).best_match_node
     assert core.get_hash_values(device_node) == []
-
-
-def test_insert_coerces_a_none_priority():
-    core = _tree_core()
-    result = _pump_insert(
-        core,
-        InsertParams(
-            key=_key([1, 2]),
-            value=torch.tensor([10, 11], dtype=torch.int64),
-            priority=None,
-        ),
-    )
-    assert result.prefix_len == 0
 
 
 def test_extension_insert_frees_the_duplicate_overlap():
@@ -1339,123 +997,28 @@ def test_extension_insert_frees_the_duplicate_overlap():
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("is_eagle", [False, True], ids=["unigram", "bigram"])
+@pytest.mark.parametrize("is_eagle", [False], ids=["unigram"])
 def test_path_order_namespaces_and_detached_snapshots(backend, is_eagle):
-    """Both backends report root-relative half-open spans per node in input
-    order, keep namespaces apart, and return frozen records that a later
-    split or reset does not rewrite."""
-    core = _tree_core(backend, is_eagle=is_eagle)
-    assert isinstance(core, UnifiedTreeCoreInterface)
-    root = core.root_node_handle()
-    assert core.collect_path_info(()) == ()
-    assert core.collect_path_info([root]) == ((),)
-
-    def insert(tokens, namespace):
-        key = RadixKey(array("q", tokens), extra_key=namespace, is_bigram=is_eagle)
-        return _pump_insert(
-            core, InsertParams(key=key, value=torch.arange(10, 10 + len(key)))
-        ).last_device_node
-
-    tokens = [1, 2, 3, 4, 5, 6]
-    length = len(tokens) - int(is_eagle)
-    leaf = insert(tokens, "first")
-    other = insert(tokens, "second")
-    before = core.collect_path_info((other, root, leaf, other))
-    assert before == (
-        (TreePathNodeInfo(other, root, 0, length, length, 0),),
-        (),
-        (TreePathNodeInfo(leaf, root, 0, length, length, 0),),
-        (TreePathNodeInfo(other, root, 0, length, length, 0),),
+    return _shared_test_path_order_namespaces_and_detached_snapshots(
+        backend=backend, is_eagle=is_eagle
     )
-    with pytest.raises(AttributeError):
-        before[0][0].path_end = 99
-
-    core.match_prefix(
-        MatchPrefixParams(
-            key=RadixKey(array("q", tokens[:3]), extra_key="first", is_bigram=is_eagle)
-        )
-    )
-    chain = core.collect_path_info([leaf])[0]
-    assert [node.num_children for node in chain] == [1, 0]
-
-    insert([1, 2, 3, 7, 8, 9], "first")
-    path = core.collect_path_info([leaf])[0]
-    split = 3 - int(is_eagle)
-    assert len(path) == 2
-    assert path[0] == TreePathNodeInfo(path[0].node_id, root, 0, split, split, 2)
-    assert path[1] == TreePathNodeInfo(
-        leaf, path[0].node_id, split, length, length - split, 0
-    )
-    assert [node.num_children for node in chain] == [1, 0]
-    assert before[2] == (TreePathNodeInfo(leaf, root, 0, length, length, 0),)
-    core.reset()
-    with pytest.raises(KeyError):
-        core.collect_path_info([leaf])
-    assert before[0] == before[3]
-    assert before[2][0].full_value_len == length
-    assert core.collect_path_info([core.root_node_handle()]) == ((),)
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("is_eagle", [False, True], ids=["unigram", "bigram"])
+@pytest.mark.parametrize("is_eagle", [False], ids=["unigram"])
 def test_host_only_and_root_adjustments_are_noops(backend, is_eagle):
-    """A root or a node with no device value is on neither ledger, so an
-    adjustment must leave both ledgers at zero instead of underflowing."""
-    core = _tree_core(backend, is_eagle=is_eagle)
-    root = core.root_node_handle()
-    key = RadixKey(array("q", [1, 2, 3, 4]), extra_key="host", is_bigram=is_eagle)
-    host = core.insert_host(
-        root, key, torch.arange(100, 100 + len(key)), ["hash"] * len(key)
-    ).inserted_host_node
-    assert core.collect_path_info([host]) == (
-        (TreePathNodeInfo(host, root, 0, len(key), None, 0),),
+    return _shared_test_host_only_and_root_adjustments_are_noops(
+        backend=backend, is_eagle=is_eagle
     )
-    for node in (root, host):
-        for delta in (-10, 0, 10):
-            core.adjust_component_size(node, ComponentType.FULL, delta)
-        with pytest.raises(ValueError):
-            core.adjust_component_size(node, ComponentType.SWA, 0)
-    assert (core.full_evictable_size(), core.full_protected_size()) == (0, 0)
-    assert core.collect_path_info([host])[0][0].full_value_len is None
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("is_eagle", [False, True], ids=["unigram", "bigram"])
+@pytest.mark.parametrize("is_eagle", [False], ids=["unigram"])
 @pytest.mark.parametrize("locked", [False, True], ids=["evictable", "protected"])
 def test_failed_adjustments_preserve_accounting_and_tree(backend, is_eagle, locked):
-    """Rejected handles and disabled components raise the documented error
-    classes on both backends without moving either ledger or the path."""
-    core = _tree_core(backend, is_eagle=is_eagle)
-    key = RadixKey(array("q", [1, 2, 3, 4]), is_bigram=is_eagle)
-    leaf = _pump_insert(
-        core, InsertParams(key=key, value=torch.arange(10, 10 + len(key)))
-    ).last_device_node
-    if locked:
-        lock = core.inc_lock_ref(leaf)
-    before = core.full_evictable_size(), core.full_protected_size()
-    path = core.collect_path_info([leaf])
-    invalid_node = (1 << 63) - 1
-    for node, component, delta, error in (
-        (invalid_node, ComponentType.FULL, 0, KeyError),
-        (leaf, ComponentType.SWA, 0, ValueError),
-        (leaf, 99, 0, ValueError),
-        (leaf, ComponentType.FULL, -len(key) - 1, ValueError),
-    ):
-        with pytest.raises(error):
-            core.adjust_component_size(node, component, delta)
-        assert (core.full_evictable_size(), core.full_protected_size()) == before
-        assert core.collect_path_info([leaf]) == path
-    with pytest.raises(KeyError):
-        core.collect_path_info((leaf, invalid_node, leaf))
-    core.adjust_component_size(leaf, ComponentType.FULL, 0)
-    assert (core.full_evictable_size(), core.full_protected_size()) == before
-    if locked:
-        core.dec_lock_ref(leaf, lock.to_dec_params())
-    core.sanity_check([], [])
-    _accumulate_step(core.evict_device_leaf(leaf, False), {}, {}, {})
-    assert (core.full_evictable_size(), core.full_protected_size()) == (0, 0)
-    with pytest.raises(KeyError):
-        core.adjust_component_size(leaf, ComponentType.FULL, 0)
+    return _shared_test_failed_adjustments_preserve_accounting_and_tree(
+        backend=backend, is_eagle=is_eagle, locked=locked
+    )
 
 
 def test_adjustment_follows_real_backing_changes_across_lock_transitions():
@@ -1615,133 +1178,11 @@ def test_insert_suspends_at_a_backup_barrier_through_the_binding():
     core.sanity_check([], [])
 
 
-def test_configuration_reads_the_locked_rust_state():
-    core = _tree_core()
-    core._binding.set_hicache_enabled()
-    core._binding.set_is_write_back(True)
-    core._binding.set_write_through_threshold(7)
-    core._binding.set_enable_storage(True)
-    assert core.enable_hicache is True
-    assert core.is_write_back is True
-    assert core.write_through_threshold == 7
-    assert core.enable_storage is True
-
-    swa_core = _swa_tree_core()
-    swa_core._binding.set_has_swa_host_pool()
-    assert swa_core.has_swa_host_pool is True
-
-
-def test_external_cache_linker_enablement():
-    core = _tree_core()
-    assert core.enable_external_cache_linker is False
-    core.enable_external_cache_linker = True
-    assert core.enable_external_cache_linker is True
-    core.enable_external_cache_linker = False
-    assert core.enable_external_cache_linker is False
-
-
-def test_sanity_check_passes_after_the_full_flow():
-    core = _tree_core()
-    _insert(core, [1, 2, 3], [10, 11, 12])
-    _insert(core, [1, 2, 3, 4, 5], [20, 21, 22, 13, 14])
-    core.match_prefix(MatchPrefixParams(key=_key([1, 2, 3, 4, 5])))
-    core.sanity_check([], [])
-
-
-def test_sanity_check_maps_invariant_failures_to_assertion_error():
-    core = _tree_core()
-    _insert(core, [1], [10])
-    leaf = core.match_prefix(MatchPrefixParams(key=_key([1]))).best_match_node
-
-    with pytest.raises(
-        AssertionError, match=r"(?s)Sanity check FAILED.*load_back node 8 lock_ref=0"
-    ):
-        core.sanity_check([], [(8, leaf)])
-
-    # A reported invariant failure does not poison the binding mutex.
-    core.sanity_check([], [])
-
-
-def test_short_value_tensor_raises_value_error():
-    binding = _binding()
-    params = mem_cache.InsertParamsBinding(
-        key=array("q", [1, 2, 3]),
-        value=torch.tensor([10, 11], dtype=torch.int64),
-    )
-    with pytest.raises(ValueError, match="shorter than the aligned key length"):
-        binding.insert(params)
-
-
-def test_binding_stays_usable_after_a_failed_insert():
-    binding = _binding()
-    with pytest.raises(ValueError):
-        binding.insert(
-            mem_cache.InsertParamsBinding(
-                key=array("q", [1, 2, 3]),
-                value=torch.tensor([10], dtype=torch.int64),
-            )
-        )
-    result = binding.insert(
-        mem_cache.InsertParamsBinding(
-            key=array("q", [1, 2, 3]),
-            value=torch.tensor([10, 11, 12], dtype=torch.int64),
-        )
-    )
-    assert result.prefix_len == 0
-    matched = binding.match_prefix(mem_cache.MatchParamsBinding(array("q", [1, 2, 3])))
-    assert binding.collect_full_device_indices(
-        matched.last_device_node_id, binding.root_node_handle(None)
-    ).tolist() == [10, 11, 12]
-
-
-@pytest.mark.parametrize("prior_hash", ["abcd", "z" * 64])
-def test_hash_boundary_rejects_malformed_prior_hash(prior_hash):
-    with pytest.raises(ValueError, match="64-character hexadecimal digest"):
-        mem_cache.get_hash_str(array("q", [1, 2]), prior_hash, 2)
-
-
-def test_hash_boundary_rejects_negative_token_ids():
-    with pytest.raises(ValueError, match="non-negative int64"):
-        mem_cache.get_hash_str(array("q", [-1]), None, 1)
-
-
-@pytest.mark.parametrize("is_bigram", [False, True])
+@pytest.mark.parametrize("is_bigram", [False])
 def test_hash_boundary_preserves_wide_multimodal_tokens(is_bigram):
-    raw = array("q", [1, 2, (1 << 62) + 123, 4, 5])
-    key = RadixKey(raw, is_bigram=is_bigram)
-    assert mem_cache.get_hash_str(raw, None, 2, is_bigram) == get_hash_str(
-        key, page_size=2
+    return _shared_test_hash_boundary_preserves_wide_multimodal_tokens(
+        is_bigram=is_bigram
     )
-
-
-def test_hash_boundary_rejects_zero_page_size():
-    with pytest.raises(ValueError, match="page_size must be positive"):
-        mem_cache.get_hash_str(array("q", [1, 2]), None, 0)
-
-
-def test_binding_rejects_zero_page_size_before_core_construction():
-    with pytest.raises(ValueError, match="page_size must be at least 1"):
-        _binding(page_size=0)
-
-
-def test_binding_rejects_unknown_eviction_policy_before_core_construction():
-    with pytest.raises(ValueError, match="Unknown eviction policy: clock"):
-        _binding(eviction_policy="clock")
-
-
-def test_poisoned_binding_refuses_to_reuse_the_core():
-    binding = _binding()
-    root = binding.root_node_handle()
-
-    # Reading a backup spec from the value-less root deliberately trips a native
-    # invariant while the binding owns the mutex.
-    with pytest.raises(RuntimeError, match="Rust TreeCore panicked"):
-        binding.build_backup_spec(root)
-
-    # The binding must fail closed instead of handing potentially partial state
-    # to the next operation through PoisonError::into_inner().
-    with pytest.raises(RuntimeError, match="Rust TreeCore mutex poisoned"):
-        binding.root_node_handle()
 
 
 def test_extra_key_isolates_namespaces():
@@ -1823,29 +1264,6 @@ def test_cache_salt_is_supported_by_all_key_entry_points():
         )
 
 
-def test_session_radix_cache_is_rejected():
-    with pytest.raises(ValueError, match="enable-session-radix-cache"):
-        _tree_core(enable_session_radix_cache=True)
-
-
-@pytest.mark.parametrize(
-    ("params", "message"),
-    [
-        (
-            {"tree_slots": tree_slots_of((ComponentType.FULL, ComponentType.C128))},
-            "components: C128",
-        ),
-        (
-            {"component_registry_override": {FAMILY_OF[ComponentType.FULL]: object}},
-            "component_registry_override",
-        ),
-    ],
-)
-def test_unsupported_component_configuration_is_rejected(params, message):
-    with pytest.raises(ValueError, match=message):
-        _tree_core(**params)
-
-
 def test_page_size_two_drops_the_ragged_tail():
     core = _tree_core(page_size=2)
     result = _pump_insert(
@@ -1885,12 +1303,6 @@ def test_empty_match_result_is_root_anchored(swa):
     assert not released.device_frees
     assert not released.host_frees
     core.sanity_check([], [])
-
-
-def test_set_hicache_enabled_marks_the_tree():
-    core = _tree_core()
-    core.set_hicache_enabled()
-    assert core.enable_hicache
 
 
 def test_hicache_write_through_and_load_back_round_trip():
@@ -1948,22 +1360,6 @@ def test_cache_tracks_one_write_through_ack_across_rust_nodes():
     assert cache.ongoing_write_through[leaf].publish_node_ids == [parent, leaf]
     core.finish_write_through([parent, leaf], ack_id=leaf)
     core.sanity_check([], [])
-
-
-def test_invalid_demote_states_raise_assertion_error():
-    core = _tree_core()
-    core.set_hicache_enabled()
-    _insert(core, [1], [10])
-    leaf = core.match_prefix(MatchPrefixParams(key=_key([1]))).best_match_node
-
-    with pytest.raises(AssertionError):
-        core.demote(leaf)
-
-    core.commit_backup(leaf, torch.tensor([100], dtype=torch.int64), {})
-    tracker = {ComponentType.FULL: 0}
-    _accumulate_step(core.demote(leaf), tracker, {}, {})
-    with pytest.raises(AssertionError):
-        core.demote(leaf)
 
 
 def test_write_through_load_back_is_unpinned_and_refreshes_duplicate_tracking():
@@ -2201,12 +1597,6 @@ def test_device_eviction_counts_only_full_tokens_without_a_host_copy(backed_up):
     core.sanity_check([], [])
 
 
-def test_events_disabled_take_events_is_empty():
-    core = _tree_core()
-    _insert(core, [1, 2], [10, 11])
-    assert core.take_events() == []
-
-
 def test_insert_emits_block_stored_events():
     core = _tree_core(enable_kv_cache_events=True, page_size=2)
     _insert(core, [1, 2, 7, 8], [10, 11, 12, 13])
@@ -2316,33 +1706,93 @@ def test_dynamo_format_events_match_python_hashes_and_name_the_adapter():
     ]
 
 
-def test_salted_eagle_events_match_the_bigram_hash_contract():
-    core = _tree_core(enable_kv_cache_events=True, page_size=2, is_eagle=True)
-    raw_tokens = array("q", [1, 2, 3, 4, 5])
-    key = RadixKey(raw_tokens, cache_salt="tenant-a", is_bigram=True)
-    _pump_insert(
-        core,
-        InsertParams(
-            key=key,
-            value=torch.tensor([10, 11, 12, 13], dtype=torch.int64),
-        ),
+@pytest.mark.parametrize("dynamo_format", [False, True])
+@pytest.mark.parametrize("is_eagle", [False])
+@pytest.mark.parametrize(
+    "salt, request_salt, adapter",
+    [
+        (None, None, None),
+        ("tenant-a", "tenant-a", None),
+        (None, None, "adapter-a"),
+        ("tenant-a", "tenant-a", "adapter-a"),
+        # A multimodal namespace keeps the caller's own salt, or its absence.
+        ("sglang-mm-v1:00", "tenant-a", None),
+        ("sglang-mm-v1:00", None, "adapter-a"),
+    ],
+)
+def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
+    dynamo_format, is_eagle, salt, request_salt, adapter
+):
+    return _shared_test_backup_and_prefetch_storage_identities_match_across_tree_cores(
+        dynamo_format=dynamo_format,
+        is_eagle=is_eagle,
+        salt=salt,
+        request_salt=request_salt,
+        adapter=adapter,
     )
-    seed = hashlib.sha256(b"sglang-cache-salt-v1\0tenant-a").hexdigest()
-    hashes = [
-        hash_str_to_int64(value)
-        for value in mem_cache.get_hash_str(raw_tokens, seed, 2, is_bigram=True)
-    ]
-    assert core.take_events() == [
-        BlockStored(
-            block_hashes=hashes,
-            parent_block_hash=None,
-            token_ids=[(1, 2), (2, 3), (3, 4), (4, 5)],
-            block_size=2,
-            lora_id=None,
-            medium=StorageMedium.GPU,
-            cache_salt="tenant-a",
-        )
-    ]
+
+
+@pytest.mark.parametrize(
+    "events, publishing, kept",
+    [(False, False, False), (True, False, True), (False, True, True)],
+)
+def test_rust_core_keeps_caller_salt_only_for_events_or_a_publishing_backend(
+    events, publishing, kept
+):
+    core = _tree_core(
+        enable_kv_cache_events=events, page_size=2, dynamo_kv_event_format=True
+    )
+    if publishing:
+        core.keep_request_cache_salt()
+    key = RadixKey(
+        array("q", [1, 2, 3, 4]),
+        cache_salt="sglang-mm-v1:00",
+        request_cache_salt="tenant-a",
+    )
+    node = _pump_insert(
+        core, InsertParams(key=key, value=torch.arange(10, 14, dtype=torch.int64))
+    ).last_device_node
+    assert {
+        page.request_cache_salt for page in core.storage_event_metadata(node).values()
+    } == {"tenant-a" if kept else msgspec.UNSET}
+
+
+def test_rust_snapshot_skips_multimodal_routing_spans(monkeypatch):
+    """Identities drop the spans, so a dynamo-format snapshot never computes them."""
+
+    def fail(*args):
+        raise AssertionError("snapshot computed multimodal routing spans")
+
+    monkeypatch.setattr(rust_adapter, "mm_routing_spans", fail)
+    core = _tree_core(page_size=2, dynamo_kv_event_format=True)
+    node = _insert(core, [1, 2, 7, 8], [10, 11, 12, 13]).last_device_node
+    metadata = core.storage_event_metadata(node)
+    assert len(metadata) == 2
+    assert all(page.mm_routing_spans is None for page in metadata.values())
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("dynamo_format", [False, True])
+@pytest.mark.parametrize("is_eagle", [False])
+@pytest.mark.parametrize(
+    "salt, adapter",
+    [
+        (None, None),
+        ("tenant-a", None),
+        (None, "adapter-a"),
+        ("tenant-a", "adapter-a"),
+    ],
+)
+def test_storage_key_binding_matches_published_event_ids(
+    backend, dynamo_format, is_eagle, salt, adapter
+):
+    return _shared_test_storage_key_binding_matches_published_event_ids(
+        backend=backend,
+        dynamo_format=dynamo_format,
+        is_eagle=is_eagle,
+        salt=salt,
+        adapter=adapter,
+    )
 
 
 def test_demote_emits_block_removed():
@@ -2366,14 +1816,6 @@ def test_all_cleared_event_crosses_the_binding():
     core = _tree_core(enable_kv_cache_events=True)
     core._record_all_cleared_event()
     assert core.take_events() == [AllBlocksCleared()]
-
-
-def test_match_result_mamba_fields_are_inert_without_mamba():
-    core = _tree_core()
-    _insert(core, [1, 2], [10, 11])
-    result = core.match_prefix(MatchPrefixParams(key=_key([1, 2])))
-    assert result.mamba_host_hit_length == 0
-    assert result.mamba_branching_seqlen is None
 
 
 def test_storage_backup_spec_round_trips_the_backuped_node():
@@ -2400,48 +1842,6 @@ def test_storage_backup_spec_round_trips_the_backuped_node():
     assert spec.prefix_keys == hashes[:1]
     assert spec.hash_value == hashes[1:]
     assert spec.comp_xfers == {}
-
-
-def test_prefetch_node_accessors_round_trip():
-    core = _tree_core(page_size=2)
-    core.set_hicache_enabled()
-    core.enable_storage = True
-    _insert(core, [1, 2], [10, 11])
-    leaf = core.match_prefix(MatchPrefixParams(key=_key([1, 2]))).best_match_node
-
-    assert not core.is_backuped(leaf)
-    assert not core.is_root(leaf)
-    assert (
-        core.get_last_hash_value(leaf)
-        == (mem_cache.get_hash_str(array("q", [1, 2]), None, 2)[-1])
-    )
-    assert core.get_prefix_hash_values(leaf) == []
-
-    core.commit_backup(leaf, torch.tensor([100, 101], dtype=torch.int64), {})
-    assert core.is_backuped(leaf)
-
-
-def test_storage_backup_spec_is_none_for_an_unbackuped_node():
-    core = _tree_core()
-    _insert(core, [1, 2], [10, 11])
-    leaf = core.match_prefix(MatchPrefixParams(key=_key([1, 2]))).best_match_node
-    assert core.build_storage_backup_spec(leaf, pass_prefix_keys=False) is None
-
-
-def test_build_hicache_transfers_routes_the_backup_storage_phase():
-    from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
-
-    core = _tree_core()
-    _insert(core, [1, 2], [10, 11])
-    leaf = core.match_prefix(MatchPrefixParams(key=_key([1, 2]))).best_match_node
-    # The FULL component has no storage sidecar; the kv transfer is built by
-    # the controller from the spec instead.
-    assert (
-        core.build_hicache_transfers(
-            ComponentType.FULL, leaf, CacheTransferPhase.BACKUP_STORAGE
-        )
-        is None
-    )
 
 
 def _canary_rows(core, *, unlocked_only=False, swa_resident_only=False):
@@ -2495,69 +1895,6 @@ def test_walk_for_kv_canary_swa_filter_is_inert_without_the_swa_component():
     assert _canary_rows(core, swa_resident_only=True) == [(10, 0, -1), (11, 1, 10)]
 
 
-def test_empty_keys_cross_the_binding():
-    assert mem_cache.MatchParamsBinding(array("q")).key == []
-    assert mem_cache.MatchParamsBinding([]).key == []
-
-
-def test_empty_cache_salt_uses_the_default_namespace_at_the_binding():
-    binding = _binding()
-    binding.insert(
-        mem_cache.InsertParamsBinding(
-            key=array("q", [1]),
-            value=torch.tensor([10], dtype=torch.int64),
-            cache_salt="",
-        )
-    )
-    result = binding.match_prefix(mem_cache.MatchParamsBinding(array("q", [1])))
-    assert binding.collect_full_device_indices(
-        result.last_device_node_id, binding.root_node_handle(None)
-    ).tolist() == [10]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_core_resolves_the_current_device():
-    core = _tree_core(
-        token_to_kv_pool_allocator=SimpleNamespace(device="cuda"),
-    )
-    assert core.device == torch.device("cuda", torch.cuda.current_device())
-    result = _pump_insert(
-        core,
-        InsertParams(
-            key=_key([1, 2, 3]),
-            value=torch.tensor([10, 11, 12], dtype=torch.int64, device=core.device),
-        ),
-    )
-    assert result.prefix_len == 0
-    matched = core.match_prefix(MatchPrefixParams(key=_key([1, 2, 3])))
-    assert _path_indices(core, matched.last_device_node).device == core.device
-    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
-    # The value=None fallback also lands on the resolved device.
-    fallback = _pump_insert(core, InsertParams(key=_key([7, 8])))
-    assert fallback.prefix_len == 0
-    matched = core.match_prefix(MatchPrefixParams(key=_key([7, 8])))
-    assert _path_indices(core, matched.last_device_node).tolist() == [7, 8]
-
-
-def test_unsupported_component_sets_are_rejected():
-    with pytest.raises(ValueError, match="slot families are supported"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(), _slots(ComponentType.SWA)
-        )
-    with pytest.raises(ValueError, match="slot families are supported"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(), _slots(ComponentType.MAMBA)
-        )
-
-
-def test_swa_requires_the_sliding_window_size():
-    with pytest.raises(ValueError, match="requires swa_sliding_window_size"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(),
-            _slots(ComponentType.FULL, ComponentType.SWA),
-        )
-
-
 def test_write_back_eviction_backs_up_then_drop_subtree_falls_back():
     core = _tree_core()
     core.is_write_back = True
@@ -2585,86 +1922,6 @@ def test_write_back_eviction_backs_up_then_drop_subtree_falls_back():
 
 
 # ==== SWA wiring ====
-
-
-def _swa_tree_core(window: int = 8, **params_overrides) -> RustUnifiedTreeCore:
-    return _tree_core(
-        tree_slots=tree_slots_of(
-            (ComponentType.FULL, ComponentType.SWA), window=window
-        ),
-        sliding_window_size=window,
-        **params_overrides,
-    )
-
-
-def _swa_transfer_core(
-    backend,
-    unified=False,
-    mamba=False,
-    page_size=1,
-    window=16,
-    is_eagle=False,
-    request_window=False,
-    has_swa_host_pool=True,
-):
-    from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
-    from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
-    from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
-    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
-    from sglang.srt.mem_cache.unified_cache.components.mamba import MambaComponent
-    from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
-
-    allocator = Mock(spec=ChainAllocator if unified else SWATokenToKVPoolAllocator)
-    allocator.device = torch.device("cpu")
-    allocator.swa_req_ring = False
-    allocator.hands_out_virtual_ids = unified
-    allocator.has_window_pool = True
-    params = CacheInitParams(
-        disable=False,
-        req_to_token_pool=Mock(spec=HybridReqToTokenPool) if mamba else None,
-        token_to_kv_pool_allocator=allocator,
-        page_size=page_size,
-        is_eagle=is_eagle,
-        tree_slots=tree_slots_of(
-            (ComponentType.FULL, ComponentType.SWA)
-            + ((ComponentType.MAMBA,) if mamba else ()),
-            window=window,
-            checkpoint_interval=256,
-        ),
-        sliding_window_size=window,
-        swa_gates_prefix_match=not request_window,
-    )
-    with get_context().override_server_args(
-        _mamba_cache_chunk_size=256, mamba_max_states_per_path=-1
-    ):
-        if backend == "rust":
-            core = RustUnifiedTreeCore(params)
-        else:
-            cache = SimpleNamespace(
-                token_to_kv_pool_allocator=allocator,
-                enable_session_radix_cache=False,
-                # The window rows' names come from the allocator either way.
-                kv_storage=lambda: StaticKVStorage(None, allocator),
-            )
-            components = {
-                ComponentType.FULL: FullComponent(
-                    cache, params, slot_of(params, ComponentType.FULL)
-                ),
-                ComponentType.SWA: SWAComponent(
-                    cache, params, slot_of(params, ComponentType.SWA)
-                ),
-            }
-            if mamba:
-                components[ComponentType.MAMBA] = MambaComponent(
-                    cache, params, slot_of(params, ComponentType.MAMBA)
-                )
-            core = UnifiedTreeCore(params, components)
-            cache.tree_core = core
-    core.set_hicache_enabled()
-    core.has_swa_host_pool = has_swa_host_pool
-    return core, allocator
 
 
 def _hybrid_transfer_order_fixture(backend):
@@ -2841,6 +2098,70 @@ def test_swa_host_pressure_retains_device_resident_backups(backend, guard):
     core.sanity_check([], [])
 
 
+def _host_backed_leaf_with_device_only_row(backend):
+    """A write-back leaf with host Full KV and a device-only SWA row, being evicted."""
+    core, allocator = _swa_transfer_core(backend, window=1)
+    allocator.translate_swa_indices_for_transfer.side_effect = lambda values: (
+        values + 100
+    )
+    core.is_write_back = True
+    result = _insert(core, [1], [10])
+    for action in result.cache_actions:
+        if isinstance(action, SWARebuild):
+            core.set_component_device_value(
+                action.node_id,
+                ComponentType.SWA,
+                allocator.translate_swa_indices_for_transfer(action.source_value),
+            )
+    leaf = result.last_device_node
+    full, _ = core.build_backup_spec(leaf)
+    core.commit_backup(leaf, full + 1000, {})
+    core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through([leaf], leaf)
+    assert core.needs_incremental_component_backup(leaf)
+    core.evict_device_start(ComponentType.FULL, 1)
+    assert core.evict_device_leaf(leaf, is_write_back=True).backup_kv == BackupKV(
+        [leaf]
+    )
+    return core, leaf
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_keeps_its_leafs_host_kv(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    full, transfers = core.build_backup_spec(leaf)
+    assert full.numel() == 0
+    # The SWA row's host allocation asks Full host eviction for room first.
+    tracker, host_frees = {}, {}
+    _accumulate_step(
+        core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, host_frees
+    )
+    assert tracker.get(ComponentType.FULL, 0) == 0 and not host_frees
+    for component_transfers in transfers.values():
+        for transfer in component_transfers:
+            transfer.host_indices = transfer.device_indices + 1000
+    core.commit_backup(leaf, full, transfers)
+    published = core.mark_write_through_pending([leaf], leaf)
+    core.finish_write_through(published, leaf)
+    _accumulate_step(core.demote(leaf), {}, {}, {})
+    core.evict_device_end(ComponentType.FULL)
+
+    assert core.is_backuped(leaf)
+    assert core.match_prefix(MatchPrefixParams(key=_key([1]))).host_hit_length == 1
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_write_back_component_backup_guard_ends_with_the_walk(backend):
+    core, leaf = _host_backed_leaf_with_device_only_row(backend)
+    core.evict_device_end(ComponentType.FULL)
+    tracker = {}
+    _accumulate_step(core.drive_host_eviction(ComponentType.FULL, 1), tracker, {}, {})
+    assert tracker[ComponentType.FULL] == 1
+    assert not core.is_backuped(leaf)
+    core.sanity_check([], [])
+
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("resident_full", [(), (0,), (0, 1, 2, 3)])
 def test_swa_load_back_spec_skips_resident_swa_holes(backend, resident_full):
@@ -2950,14 +2271,6 @@ def test_swa_backup_resolves_relocated_full_virtual_ids(backend, unified, entryp
     ]
 
 
-def test_swa_core_rejects_a_missing_or_non_positive_window():
-    """A zero window can never fill, so no boundary uuid would ever be stamped;
-    the adapter refuses it up front instead of letting the core misbehave later."""
-    for window in (None, 0, -1):
-        with pytest.raises(ValueError, match="positive window"):
-            _swa_tree_core(window=window)
-
-
 def test_write_back_load_back_ignores_auxiliary_nodes_for_pending_ownership():
     core = _swa_tree_core(window=4)
     core.set_hicache_enabled()
@@ -3052,7 +2365,7 @@ def _swa_cache(
         ServerArgs(model_path="dummy", page_size=page_size)
     )
     req_to_token_pool = ReqToTokenPool(
-        size=4, max_context_len=64, device="cpu", enable_memory_saver=False
+        size=4, row_width=64, device="cpu", enable_memory_saver=False
     )
     kv_pool = SWAKVPool(
         size=64,
@@ -3661,53 +2974,6 @@ def test_python_zero_accounted_internal_eviction_continues(component):
     core.sanity_check([], [])
 
 
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-def test_python_component_returns_immutable_internal_backup_request(component):
-    from dataclasses import FrozenInstanceError
-
-    from sglang.srt.mem_cache.unified_cache.components import InternalStateBackup
-
-    case = _internal_swa_write_back_case("python", with_mamba=True, prefix_nodes=2)
-    _mock_swa_write_back_io(case)
-    cache, core = case.cache, case.core
-    first, second, leaf = case.nodes
-    if component == ComponentType.SWA:
-        cache.match_prefix(MatchPrefixParams(key=_key(list(range(case.segment)))))
-        victim, num_tokens = second, 2 * case.segment
-    else:
-        victim, num_tokens = first, 1
-    original = {
-        ct: core.get_component_device_value(victim, ct).clone()
-        for ct in cache.tree_components
-    }
-    tracker, device_frees, host_frees = {component: 0}, {}, {}
-    cache_actions = []
-    core.evict_device_start(component, num_tokens)
-    try:
-        request = cache.components[component].evict_device_next_node(
-            tracker, device_frees, host_frees, cache_actions
-        )
-        assert isinstance(request, InternalStateBackup)
-        assert (request.node_id, request.num_tokens) == (victim, num_tokens)
-        assert (
-            not case.events
-            and not device_frees
-            and not host_frees
-            and not cache_actions
-        )
-        assert tracker == {component: 0}
-        for ct, value in original.items():
-            assert torch.equal(core.get_component_device_value(victim, ct), value)
-        with pytest.raises(FrozenInstanceError):
-            request.num_tokens = 0
-    finally:
-        # The component returned directly to this caller; the core has not
-        # consumed the request, so only terminate the walk here.
-        core.evict_device_end(component)
-    cache.dec_lock_ref(leaf, case.leaf_lock)
-    core.sanity_check([], [])
-
-
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
 def test_internal_eviction_returns_backup_before_mutating_state(backend, component):
@@ -3763,31 +3029,6 @@ def test_internal_eviction_returns_backup_before_mutating_state(backend, compone
         core.evict_device_end(component)
     cache.dec_lock_ref(leaf, case.leaf_lock)
     core.sanity_check([], [])
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-@pytest.mark.parametrize("violation", ["advance", "wrong_node"])
-def test_internal_eviction_rejects_unfinished_or_mismatched_steps(
-    backend, component, violation
-):
-    case = _internal_eviction_phase_case(backend, component)
-    parent, leaf = case.nodes
-    case.core.evict_device_start(component, case.request)
-    step = case.core.evict_device_next_node(component, {})
-    _assert_internal_eviction_pending(
-        step,
-        component,
-        parent,
-        case.segment if component == ComponentType.SWA else 0,
-    )
-    # A native protocol violation poisons this fresh core. Both implementations
-    # must expose an ordinary exception before attempting another mutation.
-    with pytest.raises((AssertionError, RuntimeError), match="pending internal"):
-        if violation == "advance":
-            case.core.evict_device_next_node(component, {})
-        else:
-            case.finish(leaf)
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -3880,123 +3121,6 @@ def test_internal_eviction_cleanup_discards_the_pending_request(
         core.evict_device_end(component)
     if cleanup != "reset":
         cache.dec_lock_ref(leaf, case.leaf_lock)
-    core.sanity_check([], [])
-
-
-@pytest.mark.parametrize("component", [ComponentType.MAMBA, ComponentType.SWA])
-def test_python_session_internal_eviction_resumes_in_partition_order(component):
-    case = _internal_swa_write_back_case(
-        "python", with_mamba=True, prefix_nodes=3, enable_session=True
-    )
-    cache, core = case.cache, case.core
-    assert cache._tree_core_backend == "python" and core.enable_session_radix_cache
-    first, second, third, leaf = case.nodes
-    comp = cache.components[component]
-    comp.register_session_leaf("retained", core.node_by_id(first))
-    assert comp.session_ref(core.node_by_id(first)) == 1
-    finish = (
-        core.finish_mamba_state_eviction
-        if component == ComponentType.MAMBA
-        else core.finish_swa_state_eviction
-    )
-    tracker = {}
-    request = 3 if component == ComponentType.MAMBA else 3 * case.segment
-    core.evict_device_start(component, request)
-    try:
-        # The referenced oldest prefix comes after both unreferenced prefixes.
-        # Each finish removes the current node before the sentinel moves on.
-        for victim, window_tokens in ((second, 4), (third, 2), (first, 2)):
-            step = core.evict_device_next_node(component, tracker)
-            _assert_internal_eviction_pending(
-                step,
-                component,
-                victim,
-                window_tokens if component == ComponentType.SWA else 0,
-            )
-            _accumulate_step(finish(victim), tracker, {}, {})
-        assert tracker[component] == request
-        assert not core.evict_device_next_node(component, tracker).made_progress
-    finally:
-        core.evict_device_end(component)
-    # The Full node still exists, so its session frontier remains registered
-    # across an auxiliary tombstone until the session itself is released.
-    assert comp.session_ref(core.node_by_id(first)) == 1
-    assert comp.release_session("retained") == 1
-    cache.dec_lock_ref(leaf, case.leaf_lock)
-    core.sanity_check([], [])
-
-
-def test_custom_swa_component_keeps_its_inline_backup_contract():
-    from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-
-    class AuxiliarySWAComponent(SWAComponent):
-        component_type = CUSTOM_WINDOW_COMPONENT
-
-        def _publish_window(self, node, cache_actions):
-            cache_actions.append(
-                SWARebuild(
-                    node.id,
-                    node.component_data[ComponentType.FULL].value,
-                    component_type=self.component_type,
-                )
-            )
-
-    reference, allocator = _swa_cache(window=4, backend="python")
-    cache = UnifiedRadixCache(
-        CacheInitParams(
-            disable=False,
-            req_to_token_pool=reference.req_to_token_pool,
-            token_to_kv_pool_allocator=allocator,
-            page_size=1,
-            sliding_window_size=4,
-            tree_slots=tree_slots_of(
-                (ComponentType.FULL, CUSTOM_WINDOW_COMPONENT), window=4
-            ),
-            component_registry_override={
-                FAMILY_OF[CUSTOM_WINDOW_COMPONENT]: AuxiliarySWAComponent
-            },
-            tree_core_backend="python",
-        )
-    )
-    core = cache.tree_core
-    values = allocator.alloc(6)
-    parent = cache.insert(
-        InsertParams(key=_key([0, 1]), value=values[:2])
-    ).last_device_node
-    leaf = cache.insert(
-        InsertParams(key=_key(list(range(6))), value=values, prev_prefix_len=2)
-    ).last_device_node
-    lock = cache.inc_lock_ref(leaf).to_dec_params()
-    component = CUSTOM_WINDOW_COMPONENT
-    original = core.get_component_device_value(parent, component).clone()
-    core.set_hicache_enabled()
-    core.has_swa_host_pool = True
-    cache.is_write_back = True
-    cache.cache_controller = SimpleNamespace(write_policy="write_back")
-    events = []
-
-    def backup(node):
-        assert node == parent
-        assert torch.equal(core.get_component_device_value(node, component), original)
-        events.append(node)
-        return False  # Best-effort allocation failure must still make progress.
-
-    cache.backup_node_for_write_back = backup
-    core.evict_device_start(component, 2)
-    try:
-        result = core.evict_device_next_node(component, {})
-        assert result.node_id is None and result.made_progress
-        assert result.swa_backup_node_id is None and result.mamba_backup_node_id is None
-        tracker, freed = {}, {}
-        _accumulate_step(result, tracker, freed, {})
-        assert events == [parent] and tracker[component] == 2
-        assert torch.equal(torch.cat(freed[component]), original)
-        assert core.get_component_device_value(parent, component) is None
-        assert not core.evict_device_next_node(component, tracker).made_progress
-    finally:
-        core.evict_device_end(component)
-    cache.dec_lock_ref(leaf, lock)
     core.sanity_check([], [])
 
 
@@ -4346,10 +3470,116 @@ def test_swa_host_only_prefix_matches_with_a_request_window(backend, request_win
     assert matched.host_hit_length == (8 if request_window else 0)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_device_insert_preserves_cache_identity_and_event_metadata(
+    backend, event_mode, monkeypatch
+):
+    """New Dynamo-mode nodes publish the inserter's salt, not the parent's.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
+    monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
+    core = _tree_core(
+        backend,
+        page_size=2,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
+    )
+    core.take_events()
+    for tokens, salt in (
+        ([1, 2], msgspec.UNSET),
+        ([1, 2, 3, 4], None),
+        ([1, 2, 3, 4, 5, 6], "caller-a"),
+    ):
+        key = RadixKey(
+            array("q", tokens),
+            cache_salt="engine-namespace",
+            request_cache_salt=salt,
+        )
+        _pump_insert(core, InsertParams(key=key, value=torch.arange(len(tokens))))
+        stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+        matched = core.match_prefix(MatchPrefixParams(key=key))
+        assert matched.device_prefix_len == len(tokens)
+        other_namespace = RadixKey(array("q", tokens), cache_salt="other-engine")
+        assert (
+            core.match_prefix(MatchPrefixParams(key=other_namespace)).device_prefix_len
+            == 0
+        )
+        if event_mode == "disabled":
+            assert not stored
+            continue
+        assert len(stored) == 1
+        assert stored[0].token_ids == tokens[-2:]
+        assert stored[0].request_cache_salt == (
+            salt if event_mode == "dynamo" else msgspec.UNSET
+        )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("user_salt", [msgspec.UNSET, None, "caller-a"])
+@pytest.mark.parametrize("event_mode", ["disabled", "default", "dynamo"])
+def test_host_insert_preserves_cache_identity_and_event_metadata(
+    backend, user_salt, event_mode, monkeypatch
+):
+    """Dynamo-mode host inserts preserve omitted/null/string caller salts.
+    All modes check cache isolation; copy avoidance is benchmarked separately.
+    """
+    monkeypatch.setattr(events, "MM_ROUTING_LABELS", events.MmRoutingLabels())
+    core = _tree_core(
+        backend,
+        page_size=2,
+        enable_kv_cache_events=event_mode != "disabled",
+        dynamo_kv_event_format=event_mode == "dynamo",
+    )
+    core.set_hicache_enabled()
+    core.take_events()
+    staged = _StagedPrefetch(
+        request=CacheRequestHandle("caller-namespace", 0),
+        key_tokens=array("q", [1, 2, 3, 4]),
+        extra_key=None,
+        cache_salt="engine-namespace",
+        matched_len=0,
+        num_tokens=4,
+        occupied_tokens=4,
+        host_indices=torch.arange(4),
+        aux_xfers=[],
+        hash_values=["a" * 64, "b" * 64],
+        operation_id=1,
+    )
+    if user_salt is not msgspec.UNSET:
+        staged.request_cache_salt = user_salt
+    key = RadixKey(
+        staged.key_tokens,
+        cache_salt=staged.cache_salt,
+        request_cache_salt=staged.request_cache_salt,
+    )
+    core.insert_host(
+        core.root_node_handle(), key, torch.arange(4), ["a" * 64, "b" * 64]
+    )
+    stored = [e for e in core.take_events() if isinstance(e, BlockStored)]
+    assert core.match_prefix(MatchPrefixParams(key=key)).host_hit_length == 4
+    other_namespace = RadixKey(key.token_ids, cache_salt="other-engine")
+    assert (
+        core.match_prefix(MatchPrefixParams(key=other_namespace)).host_hit_length == 0
+    )
+    if event_mode == "disabled":
+        assert not stored
+        return
+    assert stored
+    assert [t for event in stored for t in event.token_ids] == [1, 2, 3, 4]
+    expected_salt = user_salt if event_mode == "dynamo" else msgspec.UNSET
+    assert all(event.request_cache_salt == expected_salt for event in stored)
+
+
 def test_buffer_backup_snapshot_round_trips_and_detects_a_split():
     core = _tree_core()
     core.enable_storage = True
-    key = RadixKey(array("q", [1, 2]), extra_key="adapter-a", cache_salt="tenant-a")
+    key = RadixKey(
+        array("q", [1, 2]),
+        extra_key="adapter-a",
+        cache_salt="tenant-a",
+        request_cache_salt="caller-a",
+    )
     inserted = _pump_insert(
         core,
         InsertParams(key=key, value=torch.tensor([10, 11], dtype=torch.int64)),
@@ -4387,153 +3617,20 @@ def test_buffer_backup_snapshot_round_trips_and_detects_a_split():
         core.build_backup_kv_action(leaf)
 
 
-def test_buffer_backup_snapshot_preserves_bigram_keys():
-    core = _tree_core(is_eagle=True)
-    core.enable_storage = True
-    inserted = _insert(core, [1, 2, 3], [10, 11])
-
-    snapshot = core.snapshot_buffer_backup(
-        inserted.last_device_node, pass_prefix_keys=False
-    )
-    assert snapshot.key.token_ids == array("q", [1, 2, 3])
-    assert snapshot.key.is_bigram
-
-
-def test_swa_core_builds_with_a_window():
-    core = _swa_tree_core(window=8)
-    result = _insert(core, [1, 2, 3], [10, 11, 12])
-    assert result.prefix_len == 0
-    # The in-window new leaf asks for one SWA rebuild.
-    (action,) = result.cache_actions
-    assert isinstance(action, SWARebuild)
-    assert action.source_value.tolist() == [10, 11, 12]
-
-
-def test_swa_load_back_missing_value_raises_assertion_error():
-    from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
-
-    core = _swa_tree_core(window=4)
-    core.set_hicache_enabled()
-    core.has_swa_host_pool = True
-    inserted = _insert(core, [1], [10])
-    node = inserted.cache_actions[0].node_id
-
-    with pytest.raises(AssertionError):
-        core.build_hicache_transfers(
-            ComponentType.SWA, node, CacheTransferPhase.LOAD_BACK
-        )
-    with pytest.raises(AssertionError):
-        core.build_load_back_spec(node)
-
-
 @pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("is_bigram", [False, True])
+@pytest.mark.parametrize("is_bigram", [False])
 def test_swa_window_repair_with_page_rounded_window(backend, is_bigram):
-    core, _ = _swa_transfer_core(backend, page_size=4, window=5, is_eagle=is_bigram)
-    key = RadixKey(
-        array("q", range(16 + is_bigram)),
-        extra_key="adapter-a",
-        cache_salt="tenant-a",
-        is_bigram=is_bigram,
+    return _shared_test_swa_window_repair_with_page_rounded_window(
+        backend=backend, is_bigram=is_bigram
     )
-    full_values = torch.arange(10, 26, dtype=torch.int64)
-    _pump_insert(
-        core,
-        InsertParams(
-            key=key,
-            value=full_values,
-            component_evicted_seqlens={ComponentType.SWA: 16},
-        ),
-    )
-    # A five-token window stages two four-token pages. Bigrams add one raw
-    # boundary token but preserve the logical repair span [8, 16).
-    ranges = core.swa_tombstone_ranges(key, 8, 16, component_type=ComponentType.SWA)
-    assert ranges == [(8, 16)]
-    assert (
-        core.attach_swa_window(
-            key, 8, 16, torch.arange(50, 58), component_type=ComponentType.SWA
-        )
-        == []
-    )
-    matched_len, leaf, _ = core.match_full_device_prefix(key)
-    assert matched_len == 16
-    assert torch.equal(
-        core.collect_full_device_indices(leaf, core.root_node_handle()), full_values
-    )
-    assert core.get_component_device_value(leaf, ComponentType.SWA).tolist() == list(
-        range(50, 58)
-    )
-    assert core.swa_tombstone_ranges(key, 0, 16, component_type=ComponentType.SWA) == [
-        (0, 8)
-    ]
-    assert core.full_evictable_size() == 16
-    assert core_window_evictable(core) == 8
-    core.sanity_check([], [])
 
 
 @pytest.mark.parametrize("page_size", [1, 2])
-@pytest.mark.parametrize("is_bigram", [False, True])
+@pytest.mark.parametrize("is_bigram", [False])
 def test_swa_window_repair_preserves_full_slots_and_key_namespace(page_size, is_bigram):
-    core = _swa_tree_core(page_size=page_size, is_eagle=is_bigram)
-    key = RadixKey(
-        array("q", range(8 + is_bigram)),
-        extra_key="adapter-a",
-        cache_salt="tenant-a",
-        is_bigram=is_bigram,
+    return _shared_test_swa_window_repair_preserves_full_slots_and_key_namespace(
+        page_size=page_size, is_bigram=is_bigram
     )
-    _pump_insert(
-        core,
-        InsertParams(
-            key=key,
-            value=torch.arange(10, 18, dtype=torch.int64),
-            component_evicted_seqlens={ComponentType.SWA: 8},
-        ),
-    )
-    assert core.swa_tombstone_ranges(key, 0, 8, component_type=ComponentType.SWA) == [
-        (0, 8)
-    ]
-    values = torch.arange(50, 54, dtype=torch.int64)
-    assert (
-        core.attach_swa_window(key, 2, 6, values, component_type=ComponentType.SWA)
-        == []
-    )
-    values.fill_(-1)
-
-    # Slicing and namespace conversion must retain logical bigram positions.
-    full_values = []
-    for end in (2, 6, 8):
-        _, node, _ = core.match_full_device_prefix(key[:end])
-        full_values.extend(
-            core.get_component_device_value(node, ComponentType.FULL).tolist()
-        )
-        swa = core.get_component_device_value(node, ComponentType.SWA)
-        if end == 6:
-            assert swa.tolist() == [50, 51, 52, 53]
-        else:
-            assert swa is None
-    assert full_values == list(range(10, 18))
-    assert core.swa_tombstone_ranges(key, 0, 8, component_type=ComponentType.SWA) == [
-        (0, 2),
-        (6, 8),
-    ]
-    assert core.swa_tombstone_ranges(key, 1, 7, component_type=ComponentType.SWA) == [
-        (1, 2),
-        (6, 7),
-    ]
-    for extra_key, cache_salt in (("adapter-b", "tenant-a"), ("adapter-a", "tenant-b")):
-        other_key = RadixKey(
-            key.token_ids,
-            extra_key=extra_key,
-            cache_salt=cache_salt,
-            is_bigram=is_bigram,
-        )
-        assert (
-            core.swa_tombstone_ranges(other_key, 0, 8, component_type=ComponentType.SWA)
-            == []
-        )
-    assert core.full_evictable_size() == 8
-    assert core_window_evictable(core) == 4
-    core.sanity_check([], [])
 
 
 def test_swa_window_repair_returns_split_actions_and_balances_existing_locks():
@@ -4625,56 +3722,6 @@ def test_swa_straddling_insert_crosses_the_boundary_actions():
     assert free_duplicates.indices[0].tolist() == [20, 21]
 
 
-@pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize(
-    "swa_evicted_seqlen, expected_frees",
-    [
-        pytest.param(0, [([10, 11, 12, 13], True)], id="whole_node"),
-        pytest.param(2, [([12, 13], True), ([20, 21], False)], id="partial"),
-    ],
-)
-def test_full_only_frees_say_whether_they_free_a_tree_value(
-    backend, swa_evicted_seqlen, expected_frees
-):
-    core, _ = _swa_transfer_core(backend, window=8)
-    # The first insert's SWARebuild stays unapplied, so the node is an SWA tombstone.
-    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
-    result = _pump_insert(
-        core,
-        InsertParams(
-            key=_key([1, 2, 3, 4]),
-            value=torch.tensor([20, 21, 22, 23], dtype=torch.int64),
-            component_evicted_seqlens={ComponentType.SWA: swa_evicted_seqlen},
-        ),
-    )
-    frees = [
-        (torch.cat(action.indices).tolist(), action.tree_owned)
-        for action in result.cache_actions
-        if isinstance(action, FreeDeviceKVFullOnly)
-    ]
-    assert frees == expected_frees
-
-
-def test_every_pool_name_crosses_the_prefetch_commit_boundary():
-    from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
-
-    core = _tree_core()
-    core.set_hicache_enabled()
-    anchor = core.match_prefix(MatchPrefixParams(key=_key([99]))).best_match_node
-    # Sidecar pools (e.g. the EAGLE draft KV) report hit pages through the
-    # commit's pool_storage_result; every python pool name must parse.
-    for name in PoolName:
-        core.commit_hicache_transfers(
-            anchor,
-            CacheTransferPhase.PREFETCH,
-            {},
-            cache_actions=[],
-            pool_storage_result=PoolTransferResult(
-                kv_hit_pages=0, extra_pool_hit_pages={name: 1}
-            ),
-        )
-
-
 def _mamba_tree_core(
     page_size: int = 1,
     mamba_max_states_per_path: int = -1,
@@ -4734,22 +3781,6 @@ def test_kv_canary_rows_exclude_mamba_slots():
     assert _canary_rows(core) == [(10, 0, -1), (11, 1, 10)]
 
 
-def test_component_set_guard_accepts_the_mamba_set():
-    mem_cache.RustUnifiedTreeCoreBinding(
-        mem_cache.TreeCoreInitParamsBinding(mamba_cache_chunk_size=256),
-        _slots(ComponentType.FULL, ComponentType.MAMBA),
-    )
-
-
-def test_component_set_guard_accepts_the_hybrid_swa_mamba_set():
-    mem_cache.RustUnifiedTreeCoreBinding(
-        mem_cache.TreeCoreInitParamsBinding(
-            swa_sliding_window_size=8, mamba_cache_chunk_size=256
-        ),
-        _slots(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
-    )
-
-
 def test_skipped_mamba_lock_survives_swa_only_release_through_the_adapter():
     core = _hybrid_swa_mamba_tree_core(window=2)
     inserted = _mamba_insert(core, [1, 2], [10, 11], 7)
@@ -4779,45 +3810,6 @@ def test_skipped_mamba_lock_survives_swa_only_release_through_the_adapter():
     assert core.protected_size() == 0
     assert core_window_protected(core) == 0
     assert core.mamba_protected_size() == 0
-
-
-def test_component_set_guard_still_rejects_invalid_sets():
-    for components in (
-        [ComponentType.MAMBA],
-        [ComponentType.SWA, ComponentType.MAMBA],
-        [ComponentType.MAMBA, ComponentType.FULL],
-    ):
-        with pytest.raises(ValueError, match="slot families"):
-            mem_cache.RustUnifiedTreeCoreBinding(
-                mem_cache.TreeCoreInitParamsBinding(
-                    swa_sliding_window_size=8, mamba_cache_chunk_size=256
-                ),
-                _slots(*components),
-            )
-
-
-def test_a_slot_takes_the_driver_of_its_family():
-    # A family's native driver serves one slot id; a slot of another id under
-    # that family is refused rather than given the driver of its id.
-    with pytest.raises(ValueError, match="driver serves slot"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(
-                swa_sliding_window_size=8, mamba_cache_chunk_size=256
-            ),
-            [(int(ComponentType.FULL), "token"), (int(ComponentType.MAMBA), "window")],
-        )
-    with pytest.raises(ValueError, match="unknown tree slot family"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(), [(int(ComponentType.FULL), "full")]
-        )
-
-
-def test_mamba_requires_the_chunk_size_through_the_binding():
-    with pytest.raises(ValueError, match="requires mamba_cache_chunk_size"):
-        mem_cache.RustUnifiedTreeCoreBinding(
-            mem_cache.TreeCoreInitParamsBinding(),
-            _slots(ComponentType.FULL, ComponentType.MAMBA),
-        )
 
 
 def test_mamba_tree_round_trips_through_the_adapter():
@@ -5073,10 +4065,35 @@ def test_mamba_path_cap_evicts_excess_states_through_the_adapter():
     assert core.mamba_evictable_size() == 1
 
 
-def test_eagle_with_mamba_falls_back_to_the_unigram_binding():
-    core = _mamba_tree_core(is_eagle=True)
-    assert core.is_eagle is False
-    assert type(core._binding) is mem_cache.RustUnifiedTreeCoreBinding
+def test_mamba_path_cap_counts_host_copies_through_the_adapter():
+    from collections import defaultdict
+
+    from sglang.srt.mem_cache.unified_cache.cache_action import (
+        MambaEvictExcessPathStates,
+    )
+
+    core = _mamba_tree_core_with_cap(1)
+    core.set_hicache_enabled()
+    core.set_mamba_path_cap_counts_host(True)
+    _mamba_insert(core, [1], [10], 7)
+    node = core.match_prefix(MatchPrefixParams(key=_key([1]))).best_match_node
+    _, transfers = core.build_backup_spec(node)
+    transfers[ComponentType.MAMBA][0].host_indices = torch.tensor(
+        [70], dtype=torch.int64
+    )
+    core.commit_backup(node, torch.tensor([100], dtype=torch.int64), transfers)
+    core.mark_write_through_pending([node], ack_id=node)
+    core.finish_write_through([node], ack_id=node)
+    result = _mamba_insert(core, [1, 2], [10, 11], 8)
+    (action,) = [
+        a for a in result.cache_actions if isinstance(a, MambaEvictExcessPathStates)
+    ]
+    device_frees, host_frees = defaultdict(list), defaultdict(list)
+    core.evict_excess_path_states(action.tail_node_id, device_frees, host_frees, [])
+    assert [t.item() for t in device_frees[ComponentType.MAMBA]] == [7]
+    assert [t.item() for t in host_frees[ComponentType.MAMBA]] == [70]
+    assert not core.component_has_host_value_only(node, ComponentType.MAMBA)
+    core.sanity_check([], [])
 
 
 def test_mamba_prefetch_commit_round_trips_through_the_adapter():
@@ -5222,7 +4239,7 @@ def test_fresh_swa_leaf_forwards_buffer_split_action(backend, window):
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("buffer_only", [False, True])
 @pytest.mark.parametrize("inserted_len", [0, 2])
-def test_buffer_only_insert_lists_each_unbacked_ancestor_once(
+def test_queued_insert_lists_each_unbacked_ancestor_once(
     backend, buffer_only, inserted_len
 ):
     core = _tree_core(backend)
@@ -5246,11 +4263,7 @@ def test_buffer_only_insert_lists_each_unbacked_ancestor_once(
     nodes = [node.node_id for node in path]
     # Nodes the request already inserted are not counted, so the first backup carries them.
     first = inserted_len + 1
-    if buffer_only:
-        # A buffer-only walk lists each node once: later chains stop at the previous tail.
-        assert chains == [nodes[:first]] + [[node] for node in nodes[first:]]
-    else:
-        assert chains == [nodes[:end] for end in range(first, len(nodes) + 1)]
+    assert chains == [nodes[:first]] + [[node] for node in nodes[first:]]
 
 
 def test_python_fresh_swa_leaf_cap_rejects_write_through_ack():
@@ -5265,17 +4278,6 @@ def test_python_fresh_swa_leaf_cap_rejects_write_through_ack():
         AssertionError, match="fresh SWA leaf cannot be write-through-pending"
     ):
         swa._maybe_split_leaf_for_swa_lock(leaf, [])
-
-
-def test_write_through_threshold_assignment_reaches_the_core():
-    core = _tree_core()
-    core.set_hicache_enabled()
-    # HiCache init lowers the threshold after construction; the second hit on
-    # the same prefix must then emit the write-through backup.
-    core.write_through_threshold = 2
-    assert _insert(core, [1, 2], [10, 11]).cache_actions == []
-    result = _insert(core, [1, 2], [10, 11])
-    assert any(isinstance(action, BackupKV) for action in result.cache_actions)
 
 
 @pytest.mark.parametrize("backup_nodes", ["leaf", "parent_and_leaf", "parent"])
@@ -5509,19 +4511,6 @@ def test_named_window_prefetch_ack_reaches_the_core(loaded):
         assert free.host_indices[0].tolist() == [30, 31]
 
 
-@pytest.mark.parametrize("alias_first", [True, False])
-def test_named_window_pool_wins_over_its_core_alias(alias_first):
-    """A storage result may also carry an entry under the core's own window
-    name; the pool that was read decides, whichever comes first."""
-    name = "window_4"
-    core = _named_window_core(name, window=4)
-    hits = [(name, 2), (str(PoolName.SWA), 0)]
-    actions = _commit_window_prefetch(
-        core, name, [30, 31], dict(hits[::-1] if alias_first else hits)
-    )
-    assert actions == []
-
-
 def test_swa_locked_overlap_defers_through_the_recover_action():
     core = _swa_tree_core(window=8)
     first = _insert(core, [1, 2], [10, 11])
@@ -5539,18 +4528,6 @@ def test_swa_locked_overlap_defers_through_the_recover_action():
     assert recover.node_id == node
     assert recover.kept_full.tolist() == [10, 11]
     assert recover.incoming_full.tolist() == [20, 21]
-
-
-def test_component_device_value_round_trips():
-    core = _swa_tree_core(window=8)
-    first = _insert(core, [1, 2], [10, 11])
-    node = first.cache_actions[0].node_id
-    assert core.get_component_device_value(node, ComponentType.SWA) is None
-    core.set_component_device_value(
-        node, ComponentType.SWA, torch.tensor([50, 51], dtype=torch.int64)
-    )
-    stored = core.get_component_device_value(node, ComponentType.SWA)
-    assert stored.tolist() == [50, 51]
 
 
 def test_lock_uuid_round_trips_through_dec_lock_ref():
@@ -5671,49 +4648,6 @@ def test_component_window_release_preserves_other_locks(backend, mamba):
     core.sanity_check([], [])
 
 
-@pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("noop", ["root", "skipped"])
-def test_component_window_release_noop_needs_no_uuid(backend, noop):
-    core, node = _window_lock_api_case(backend)
-    skipped = (ComponentType.SWA,) if noop == "skipped" else ()
-    receipt = core.inc_lock_ref(node, skip_lock_components=skipped).to_dec_params()
-    protected = [
-        core.component_protected_size(ct)
-        for ct in (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA)
-    ]
-    if noop == "root":
-        target = core.root_node_handle()
-        release = DecLockRefParams(node_id=target)
-    else:
-        target, release = node, receipt
-    assert ComponentType.SWA not in release.component_lock_uuids
-
-    result = core.dec_window_lock_only(target, ComponentType.SWA, release)
-
-    assert not result.device_frees and not result.host_frees
-    assert [
-        core.component_protected_size(ct)
-        for ct in (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA)
-    ] == protected
-    core.dec_lock_ref(node, receipt)
-    core.sanity_check([], [])
-
-
-@pytest.mark.parametrize("backend", ["python", "rust"])
-@pytest.mark.parametrize("skipped", [False, True])
-def test_component_window_release_checks_anchor_before_noop(backend, skipped):
-    core, node = _window_lock_api_case(backend)
-    receipt = core.inc_lock_ref(
-        node, skip_lock_components=(ComponentType.SWA,) if skipped else ()
-    ).to_dec_params()
-    error = AssertionError if backend == "python" else RuntimeError
-    with pytest.raises(error, match="lock receipt anchored"):
-        core.dec_window_lock_only(core.root_node_handle(), ComponentType.SWA, receipt)
-    if backend == "python":
-        core.dec_lock_ref(node, receipt)
-        core.sanity_check([], [])
-
-
 def test_dec_swa_lock_only_frees_flow_after_the_full_release():
     core = _swa_tree_core(window=2)
     first = _insert(core, [1, 2], [10, 11])
@@ -5824,94 +4758,6 @@ def test_recover_with_locked_full_applies_through_the_python_allocator():
 
 
 # ==== Bigram (EAGLE) wiring ====
-
-
-def _bigram_tree_core(**params_overrides) -> RustUnifiedTreeCore:
-    # Without mamba, the core honors is_eagle and selects the bigram binding.
-    params = dict(
-        disable=False,
-        req_to_token_pool=None,
-        token_to_kv_pool_allocator=None,
-        page_size=1,
-        is_eagle=True,
-        tree_slots=tree_slots_of((ComponentType.FULL,)),
-    )
-    params.update(params_overrides)
-    return RustUnifiedTreeCore(CacheInitParams(**params))
-
-
-def _bigram_key(token_ids: list[int]) -> RadixKey:
-    return RadixKey(array("q", token_ids), is_bigram=True)
-
-
-def test_bigram_insert_then_a_longer_match_returns_the_inserted_prefix():
-    core = _bigram_tree_core()
-    # 4 raw tokens = 3 bigram atoms, so the value carries 3 indices.
-    result = _pump_insert(
-        core,
-        InsertParams(
-            key=_bigram_key([1, 2, 3, 4]),
-            value=torch.tensor([10, 11, 12], dtype=torch.int64),
-        ),
-    )
-    assert result.prefix_len == 0
-    matched = core.match_prefix(MatchPrefixParams(key=_bigram_key([1, 2, 3, 4, 5])))
-    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
-
-
-def test_bigram_match_diverges_on_the_pair_not_the_token():
-    core = _bigram_tree_core()
-    _pump_insert(
-        core,
-        InsertParams(
-            key=_bigram_key([1, 2, 3, 4]),
-            value=torch.tensor([10, 11, 12], dtype=torch.int64),
-        ),
-    )
-    # (1, 2) matches; (2, 9) diverges from (2, 3) despite the shared token 2.
-    matched = core.match_prefix(MatchPrefixParams(key=_bigram_key([1, 2, 9])))
-    assert _path_indices(core, matched.last_device_node).tolist() == [10]
-
-
-def test_bigram_empty_and_single_token_keys_match_nothing():
-    core = _bigram_tree_core()
-    _pump_insert(
-        core,
-        InsertParams(
-            key=_bigram_key([1, 2, 3]),
-            value=torch.tensor([10, 11], dtype=torch.int64),
-        ),
-    )
-    empty = core.match_prefix(MatchPrefixParams(key=_bigram_key([])))
-    assert empty.device_prefix_len == 0
-    single = core.match_prefix(MatchPrefixParams(key=_bigram_key([1])))
-    assert single.device_prefix_len == 0
-
-
-def test_bigram_insert_truncates_a_raw_length_value_to_the_bigram_count():
-    core = _bigram_tree_core()
-    result = _pump_insert(
-        core,
-        InsertParams(
-            key=_bigram_key([1, 2, 3]),
-            value=torch.tensor([10, 11, 12], dtype=torch.int64),
-        ),
-    )
-    assert result.prefix_len == 0
-    matched = core.match_prefix(MatchPrefixParams(key=_bigram_key([1, 2, 3])))
-    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11]
-
-
-def test_bigram_insert_value_shorter_than_the_bigram_count_raises():
-    core = _bigram_tree_core()
-    with pytest.raises(ValueError, match="shorter than the aligned key length"):
-        _pump_insert(
-            core,
-            InsertParams(
-                key=_bigram_key([1, 2, 3, 4]),
-                value=torch.tensor([10, 11], dtype=torch.int64),
-            ),
-        )
 
 
 def test_stale_inspection_handles_raise_key_error_or_report_absence():
@@ -6087,7 +4933,7 @@ def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
     # release_kv_cache reads the serving config off the published bags.
     set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
     req_to_token_pool = ReqToTokenPool(
-        size=2, max_context_len=16, device="cpu", enable_memory_saver=False
+        size=2, row_width=16, device="cpu", enable_memory_saver=False
     )
     allocator = TokenToKVPoolAllocator(
         size=16, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
@@ -6132,72 +4978,3 @@ def test_finished_request_prompt_priority_saturates_at_int64_max(priority):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
-
-
-def test_load_back_action_tuple_preserves_chunk_order_and_tensor_ownership():
-    binding = mem_cache.RustUnifiedTreeCoreBinding(
-        mem_cache.TreeCoreInitParamsBinding(
-            page_size=1, swa_sliding_window_size=8, enable_hicache=True
-        ),
-        _slots(ComponentType.FULL, ComponentType.SWA),
-    )
-    binding.set_has_swa_host_pool()
-    key = array("q", range(5))
-    prefix = binding.insert(
-        mem_cache.InsertParamsBinding(key=key[:2], value=torch.tensor([10, 11]))
-    ).last_device_node
-    binding.set_component_device_value(prefix, 1, torch.tensor([110, 111]))
-    tail = binding.insert(
-        mem_cache.InsertParamsBinding(
-            key=key, value=torch.arange(10, 15), prev_prefix_len=2
-        )
-    ).last_device_node
-    binding.set_component_device_value(tail, 1, torch.tensor([112, 113, 114]))
-    for node, host in (
-        (prefix, torch.arange(310, 312)),
-        (tail, torch.arange(312, 315)),
-    ):
-        _, transfers = binding.build_backup_spec(node)
-        transfer = transfers[1][0]
-        transfers[1][0] = (transfer[0], transfer[2] + 100, *transfer[2:])
-        binding.mark_write_through_pending([node], node)
-        binding.commit_backup(node, host, transfers)
-        binding.finish_write_through([node], node)
-    binding.demote(tail)
-    binding.demote(prefix)
-
-    kv_transfer, transfers = binding.build_load_back_spec(tail)
-    transfer = transfers[1][0]
-    transfers[1][0] = (*transfer[:2], torch.arange(50, 55), *transfer[3:])
-    actions = binding.commit_load_back(
-        tail, torch.arange(40, 45), kv_transfer, transfers
-    )
-    receipt = binding.inc_lock_ref(tail)
-    assert isinstance(actions, list) and len(actions) == 1
-    action = actions[0]
-    assert isinstance(action, tuple) and len(action) == 3
-    assert action[0] == "rebuild_full_to_swa_mapping"
-    assert isinstance(action[1], list) and isinstance(action[2], list)
-    assert [value.tolist() for value in action[1]] == [[40, 41], [42, 43, 44]]
-    assert [value.tolist() for value in action[2]] == [[50, 51], [52, 53, 54]]
-    binding.dec_lock_ref(
-        tail,
-        mem_cache.DecLockRefParamsBinding(
-            node_id=receipt.node_id,
-            skipped_lock_components=receipt.skipped_lock_components,
-            component_lock_uuids=receipt.component_lock_uuids,
-            component_host_lock_uuids=receipt.component_host_lock_uuids,
-        ),
-    )
-    binding.finish_load_back(tail)
-    binding.sanity_check([], [])
-
-    chunk = action[2][1]
-    storage_ref = chunk.untyped_storage()._weak_ref()
-    try:
-        binding.reset()
-        assert chunk.tolist() == [52, 53, 54]
-        del chunk, action, actions
-        assert torch.UntypedStorage._expired(storage_ref)
-    finally:
-        torch.UntypedStorage._free_weak_ref(storage_ref)

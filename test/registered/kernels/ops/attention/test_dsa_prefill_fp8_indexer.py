@@ -339,12 +339,17 @@ def test_fp8_indexer_tail_split(heads):
 @pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
 @pytest.mark.parametrize("heads", HEADS)
 @pytest.mark.parametrize("cell", ["short_rows_mixed", "mixed4_r1024"])
-def test_fp8_indexer_topk(cell, heads):
+@pytest.mark.parametrize("row_slice", [False, True])
+def test_fp8_indexer_topk(cell, heads, row_slice):
     """The fp8 indexer + fp32 top-k pair returns the top-k keys of DeepGEMM's logits, offset by
     `out_offsets`, -1 past min(topk, len); keys whose logits lie within the scores' split error
     (1e-5 of the row's max |logit|) of the k-th may swap."""
     ks, ke, keys = make_ragged(CELLS[cell])
     q, w, kv, sf = gen_inputs(ks.numel(), keys, 5, heads=heads)
+    if row_slice:
+        # A ShardQ rank scores one contiguous row block, cut mid-request.
+        lo, hi = ks.numel() // 3, 2 * ks.numel() // 3
+        ks, ke, q, w = ks[lo:hi], ke[lo:hi], q[lo:hi], w[lo:hi]
     out = fp8_indexer_topk(q, w, kv, sf, ks, ke, TOPK, out_offsets=ks)
     torch.cuda.synchronize()
     lens = (ke - ks).long()

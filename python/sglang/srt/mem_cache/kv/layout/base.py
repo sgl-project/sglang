@@ -7,7 +7,8 @@ from typing import ClassVar, Optional, Tuple
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.layout.fused_draft import DraftRegion
+from sglang.srt.mem_cache.kv.decl import DraftPartDecl
+from sglang.srt.mem_cache.layout.fused_draft import check_draft_part
 from sglang.srt.mem_cache.layout.token_major import ROW_ALIGN_BYTES
 
 
@@ -39,16 +40,6 @@ def dense_rows(arena, name: str) -> int:
     return arena.extent_entries(name) // unit * unit
 
 
-def _store_dtype_for(kv_cache_dtype: torch.dtype) -> torch.dtype:
-    if kv_cache_dtype in (
-        torch.float8_e5m2,
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fnuz,
-    ):
-        return torch.uint8
-    return kv_cache_dtype
-
-
 @dataclass(frozen=True, kw_only=True)
 class SubPoolSpec(ABC):
     """Abstract per-slot layout of one sub-pool's band in a `KVArena`.
@@ -74,10 +65,10 @@ class SubPoolSpec(ABC):
     name: str
     layer_num: int
     grow_direction: str  # "up" | "down" | "float"
-    # Fused draft region riding in this sub-pool's entries; None = unfused.
-    # Each kind accepts the region kind its entry can lay out, after the host
-    # block at `draft_offset_in_entry()`.
-    draft_region: Optional[DraftRegion] = None
+    # Fused draft part riding in this sub-pool's entries; None = unfused.
+    # Each kind accepts the draft geometry its entry can lay out, after the
+    # host block at `draft_offset_in_entry()`.
+    draft_part: Optional[DraftPartDecl] = None
 
     def __post_init__(self):
         assert self.grow_direction in self._allowed_grow_directions, (
@@ -85,8 +76,10 @@ class SubPoolSpec(ABC):
             f"{self._allowed_grow_directions}; got {self.grow_direction!r}"
         )
         assert self.layer_num > 0 or (
-            self.layer_num == 0 and self.draft_region is not None
+            self.layer_num == 0 and self.draft_part is not None
         ), "an empty target band must carry declared draft parts"
+        if self.draft_part is not None:
+            check_draft_part(self.draft_part)
 
     @abstractmethod
     def entry_bytes(self) -> int:
@@ -111,3 +104,4 @@ class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
     dcp_size: int = 1
     dcp_rank: int = 0
     pin_memory: bool = True
+    io_backend: str = "kernel"

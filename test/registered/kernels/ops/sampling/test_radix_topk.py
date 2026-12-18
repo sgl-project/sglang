@@ -6,7 +6,7 @@ import torch
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 _DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 

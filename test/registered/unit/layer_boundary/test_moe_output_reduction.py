@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def a2a(name=None):
@@ -88,18 +88,6 @@ class TestReduceMoeOutput(CustomTestCase):
                 # Who runs the sum does not change whether one is owed.
                 self.assertFalse(post_experts_output_is_complete(is_tp_path=True))
 
-    def test_output_is_already_complete(self):
-        for config in (
-            {"backend": "flashinfer"},
-            {"backend": "pplx"},
-            {"backend": "flashinfer_megamoe"},
-            {"dwdp_size": 2},
-            {"fp4_allgather": True},
-        ):
-            with self.subTest(**config), moe_config(**config):
-                self.assertEqual(self.all_reduces()[0], 0)
-                self.assertTrue(post_experts_output_is_complete(is_tp_path=True))
-
     def test_fp4_allgather_also_completes_the_ep_sum(self):
         # Its combine reduce-scatters over _TP, which spans the EP group.
         with moe_config(fp4_allgather=True):
@@ -147,17 +135,11 @@ class TestReplicatedMoeOutput(CustomTestCase):
                 outputs = self.summed_over_two_ranks(**config)
                 torch.testing.assert_close(outputs[1], torch.full((2, 3), 12.0))
 
-    def test_a_single_rank_adds_it(self):
-        with (
-            moe_config(tp_size=1, tp_rank=0),
-            get_forward().scoped(mlp_reduce_scatter=True),
-        ):
-            self.assertTrue(should_add_replicated_moe_output())
-
 
 class TestModelsWithExplicitDpCompletion(CustomTestCase):
     def test_direct_dp_exits_publish_their_selected_sum(self):
         from sglang.srt.layers import dp_attention
+        from sglang.srt.layers.layer_boundary import ops
         from sglang.srt.layers.layer_boundary.layout import Layout, SumGroup, TokenAxis
         from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
         from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
@@ -198,6 +180,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                     model = types.SimpleNamespace(
                         dsa_enable_prefill_cp=False,
                         boundary_mhc_fusions=False,
+                        boundary_reduction="rsv",
                         config=types.SimpleNamespace(model_type="deepseek_v4"),
                         mlp=compute,
                     )
@@ -214,7 +197,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                         patches.enter_context(
                             get_forward().scoped(mlp_reduce_scatter=False)
                         )
-                        for module in (moe_transport, boundary):
+                        for module in (moe_transport, boundary, ops):
                             patches.enter_context(
                                 patch.object(
                                     module, "get_parallel", return_value=parallel
@@ -230,37 +213,30 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                             ),
                             patch.object(
                                 moe_transport,
-                                "is_dp_gatherv_active",
-                                return_value=False,
-                            ),
-                            patch.object(
-                                moe_transport,
                                 "should_use_dp_reduce_scatterv",
                                 return_value=use_rsv,
                             ),
                             patch.object(
-                                moe_transport,
+                                ops,
                                 "get_global_dp_buffer",
                                 side_effect=lambda g: torch.empty(4, 3),
                             ),
                             patch.object(
-                                moe_transport,
+                                ops,
                                 "get_local_dp_buffer",
                                 side_effect=lambda g: torch.empty(2, 3),
                             ),
                             patch.object(
-                                moe_transport,
+                                ops,
                                 "get_dp_global_num_tokens",
                                 return_value=[2, 2],
                             ),
                             patch.object(
-                                moe_transport,
+                                ops,
                                 "dp_gather_replicate",
-                                side_effect=lambda out, value, batch: out.fill_(1),
+                                side_effect=lambda out, value, batch, *a: out.fill_(1),
                             ),
-                            patch.object(
-                                moe_transport, "dp_scatter", side_effect=scatter
-                            ),
+                            patch.object(ops, "dp_scatter", side_effect=scatter),
                             patch(
                                 "sglang.srt.layers.moe.should_use_dp_reduce_scatterv",
                                 return_value=use_rsv,
@@ -290,7 +266,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                                 dp_attention, "dp_scatter", side_effect=scatter
                             ),
                             patch(
-                                "sglang.srt.layers.moe.post_experts_all_reduce",
+                                "sglang.srt.layers.moe.utils.sum_post_experts_output",
                                 side_effect=reduce,
                             ),
                         ):

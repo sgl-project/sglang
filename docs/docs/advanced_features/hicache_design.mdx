@@ -102,19 +102,15 @@ After local matching, for the parts not found in L1 or L2, the system queries L3
 
 After prefetching stops, the data already fetched is used together with the local data for the prefill computation.
 
-For **timeout** strategy, HiCache introduces three configuration parameters to support fine-grained control over prefetch timeout conditions:
+For **timeout** strategy, HiCache introduces two configuration parameters to support fine-grained control over prefetch timeout conditions:
 
-* `prefetch_timeout_base`: the base timeout, representing overhead unrelated to the number of tokens (e.g., scheduling and synchronization). Default: `2` seconds.
-* `prefetch_timeout_per_ki_token`: the incremental timeout per thousand tokens. Default: `0.1` seconds per 1024 tokens.
-* `prefetch_timeout_max`: the upper bound applied to the linear timeout, preventing very long prompts from waiting unboundedly. Default: `30` seconds.
+* `prefetch_timeout_base`: the base timeout, representing overhead unrelated to the number of tokens (e.g., scheduling and synchronization). Default: `1` second.
+* `prefetch_timeout_per_ki_token`: the incremental timeout per thousand tokens. Default: `0.25` seconds per 1024 tokens.
 
 The timeout is computed as:
 
 ```python Example
-timeout = min(
-    prefetch_timeout_max,
-    prefetch_timeout_base + prefetch_timeout_per_ki_token * num_token_to_fetch / 1024,
-)
+timeout = prefetch_timeout_base + prefetch_timeout_per_ki_token * num_token_to_fetch / 1024
 ```
 
 ### Data Write-back
@@ -190,9 +186,9 @@ The startup handshake and `GET /get_hicache_l3_cache_layout` use the same layout
 
 - **`--enable-hierarchical-cache`**: Enable hierarchical cache functionality. This is required to use HiCache.
 
-- **`--hicache-ratio HICACHE_RATIO`**: The ratio of the size of host KV cache memory pool to the size of device pool. For example, a value of 2 means the host memory pool is twice as large as the device memory pool. The value of this parameter must be greater than 1, as the current implementation requires the host memory allocated for the KV cache to be larger than the device memory allocated for the KV cache.
+- **`--hicache-ratio HICACHE_RATIO`**: The ratio of the size of host KV cache memory pool to the size of device pool. For example, a value of 2 means the host memory pool is twice as large as the device memory pool. A value greater than 1 is recommended: a host pool that is not larger than the device pool still works, but the server logs a warning and the L2 cache is less effective. When unset, the ratio resolves to 2.0 in cache mode and 1.2 in `buffer_only` mode; a decode server that uses the host pool only as a retraction backup defaults it to 0.2 (raised, when `--hicache-size` is unset, to fit one maximum-length request, or two when `--disaggregation-decode-host-receive-threshold` is below 1). When `--hicache-size` is unset too, the ratio may then be lowered to fit within `--hicache-host-memory-fraction` (default 0.8) of host memory.
 
-- **`--hicache-size HICACHE_SIZE`**: The size of host KV cache memory pool in gigabytes. This parameter overrides `hicache-ratio` if set. For example, `--hicache-size 30` allocates 30GB (1GB = 1e9 bytes) for the host memory pool **for each rank**. If there are 8 ranks, then the total memory size is 240GB. Just like `hicache-ratio`, the value of this parameter must be larger than the size of device memory allocated for KV cache.
+- **`--hicache-size HICACHE_SIZE`**: The size of host KV cache memory pool in gigabytes. This parameter overrides `hicache-ratio` if set. For example, `--hicache-size 30` allocates 30GB (1GB = 1e9 bytes) for the host memory pool **for each rank**. If there are 8 ranks, then the total memory size is 240GB. Just like `hicache-ratio`, a value larger than the size of device memory allocated for KV cache is recommended.
 
 **Note**: `--hicache-ratio` and `--hicache-size` are two critical parameters. In general, a larger HiCache size leads to a higher cache hit rate, which improves prefill performance. However, the relationship between cache size and hit rate is not linear. Once most reusable KV data—especially hot tokens—are already cached, further increasing the size may yield only marginal performance gains. Users can set these parameters based on their workload characteristics and performance requirements.
 

@@ -11,7 +11,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.unified_allocator_fixtures import arena_of
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _spec(heads=1, draft=None):
@@ -24,17 +24,15 @@ def _spec(heads=1, draft=None):
         kv_cache_dtype=torch.float8_e4m3fn,
         is_mxfp8=True,
         grow_direction="down",
-        draft_region=draft,
+        draft_part=draft,
     )
 
 
 def _view(spec):
     placement = (
         None
-        if spec.draft_region is None
-        else FusedDraftPlacement.from_counts(
-            counts={"full": (1,)}, regions={"full": spec.draft_region}
-        )
+        if spec.draft_part is None
+        else FusedDraftPlacement.from_parts({"full": spec.draft_part})
     )
     arena = arena_of(
         [spec],

@@ -24,12 +24,14 @@ from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.utils.device import is_sm80_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_marlin_utils import (
+    _run_single_gemm,
     awq_marlin_quantize,
     make_nvfp4_weight_and_ref,
     marlin_quantize,
 )
 
-register_cuda_ci(est_time=720, stage="extra-a", runner_config="1-gpu-large")
+# A cold SM90 run takes about 25 minutes to build and exercise these variants.
+register_cuda_ci(est_time=1500, stage="extra-a", runner_config="1-gpu-large")
 
 
 def stack_and_dev(tensors: list[torch.Tensor]):
@@ -86,60 +88,6 @@ def _setup_moe_weights(e, n, k, quant_type, group_size, act_order, dtype):
     zeros = stack_and_dev(zeros_l) if zeros_l else None
 
     return w_ref, qweight, scales, zeros, g_idx, sort_indices
-
-
-def _run_single_gemm(
-    fn,
-    a,
-    c,
-    qweight,
-    scales,
-    zeros,
-    g_idx,
-    sort_indices,
-    workspace,
-    sorted_token_ids,
-    expert_ids,
-    num_tokens_post_padded,
-    topk_weights,
-    quant_type,
-    block_size_m,
-    topk,
-    size_m,
-    size_n,
-    size_k,
-    mul_topk_weights,
-    is_k_full,
-    use_atomic_add,
-):
-    return fn(
-        a,
-        c,
-        qweight,
-        None,  # b_bias
-        scales,
-        None,  # global_scale
-        zeros,
-        g_idx,
-        sort_indices,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        topk_weights,
-        moe_block_size=block_size_m,
-        top_k=topk,
-        mul_topk_weights=mul_topk_weights,
-        is_ep=False,
-        b_q_type=quant_type,
-        size_m=size_m,
-        size_n=size_n,
-        size_k=size_k,
-        is_k_full=is_k_full,
-        use_atomic_add=use_atomic_add,
-        use_fp32_reduce=True,
-        is_zp_float=False,
-    )
 
 
 def generate_test_cases():
@@ -881,7 +829,6 @@ def _check_marlin_inactive_routes(
     ):
         flags = get_flags().moe
         flag_values = {name: getattr(flags, name) for name in flags.__struct_fields__}
-        flag_values["in_speculative_scope"] = False
         with (
             flags.override(**flag_values),
             get_parallel().override(
@@ -1251,9 +1198,12 @@ def test_muse_marlin_inactive_routes(
     layer.quant_config = SimpleNamespace(group_size=16)
     layer.moe_runner_config = SimpleNamespace(is_gated=True)
     layer.params_dtype = dtype
+    layer.expert_tp_size = 1
     layer.intermediate_size_per_partition = intermediate
     layer.num_local_experts = local_experts
     layer.global_num_experts = 4 if use_expert_map else local_experts
+    # The test shapes are not the tuned SM90 W4A16 shape; exercise the Marlin path.
+    layer.use_fused_w4a16 = False
     layer._expert_map = (
         torch.tensor([-1, -1, 0, 1], device="cuda", dtype=torch.int32)
         if use_expert_map

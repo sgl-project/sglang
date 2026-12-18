@@ -2,12 +2,12 @@ import unittest
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 MAMBA_STATE = object()
 
@@ -24,12 +24,15 @@ class _MambaPool:
 
 
 class _Allocator:
+    cpu_retraction_draft_pools = ()
+    cpu_retraction_draft_owns_state = ()
+
     def __init__(self, carries_mamba: bool, state):
         self.cpu_copy_carries_mamba = carries_mamba
         self.state = state
         self.loaded_kv = None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return "kv"
 
     def load_cpu_copy(

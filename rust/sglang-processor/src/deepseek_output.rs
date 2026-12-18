@@ -273,17 +273,48 @@ impl DeepSeekOutputParser {
     }
 
     fn release_pending_ids(&mut self) -> Vec<u32> {
-        if self.stop_hold_chars == 0 {
-            return std::mem::take(&mut self.pending_ids);
-        }
         let mut held = self.pending_ids.len();
         while held > 0
+            && self.stop_hold_chars > 0
             && self.stop_hold_chars > self.decode(&self.pending_ids[held..]).chars().count()
         {
             held -= 1;
         }
+        let held = self.char_boundary(&self.pending_ids, held);
         let pending = self.pending_ids.split_off(held);
         std::mem::replace(&mut self.pending_ids, pending)
+    }
+
+    fn char_boundary(&self, ids: &[u32], end: usize) -> usize {
+        (1..=end)
+            .rev()
+            .find(|&cut| {
+                !self
+                    .decode(&ids[cut.saturating_sub(MAX_UTF8_BYTES)..cut])
+                    .ends_with('\u{fffd}')
+            })
+            .unwrap_or(0)
+    }
+
+    fn without_split_char(&self, mut ids: Vec<u32>) -> Vec<u32> {
+        let cut = self.char_boundary(&ids, ids.len());
+        if cut == ids.len() {
+            return ids;
+        }
+        let text = self.decode(&ids[cut..]);
+        match self
+            .tokenizer
+            .encode_fast(text.trim_end_matches('\u{fffd}'), false)
+        {
+            Ok(encoding) => {
+                ids.truncate(cut);
+                ids.extend_from_slice(encoding.get_ids());
+            }
+            Err(error) => {
+                tracing::warn!(%error, "deepseek-recipe output: split character re-encode failed")
+            }
+        }
+        ids
     }
 
     /// The last engine chunk: its ids, less the matched stop, and its reason.
@@ -306,6 +337,7 @@ impl DeepSeekOutputParser {
             }
             _ => {}
         }
+        let ids = self.without_split_char(ids);
         let mut chunks = Vec::new();
         if !ids.is_empty() {
             chunks = self.push(InferenceChunk::Tokens {
@@ -487,4 +519,54 @@ pub(crate) fn select_new_output_ids(
         return &output_ids[..count.min(output_ids.len())];
     }
     output_ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_level_parser() -> DeepSeekOutputParser {
+        // ByteLevel spelling Â maps to the first byte of ¢, which the
+        // next token supplies as its second byte.
+        let tokenizer = Tokenizer::from_bytes(
+            r#"{
+                "model": {"type": "BPE", "vocab": {"x": 0, "a": 1, "aÂ": 2, "¢": 3}, "merges": []},
+                "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+            }"#
+            .as_bytes(),
+        )
+        .unwrap();
+        DeepSeekOutputOptions {
+            tokenizer: Arc::new(tokenizer),
+            special_tokens: Arc::new(deepseek_v4_special_tokens()),
+            thinking_stage: None,
+            parse_tool_calls: true,
+            parse_json_output: false,
+            separate_reasoning: true,
+            stream_reasoning: true,
+            keep_matched_stop: false,
+            stop_hold_chars: 0,
+        }
+        .parser()
+    }
+
+    #[test]
+    fn length_finish_keeps_complete_text_before_split_character() {
+        let ids = [0, 2];
+        for split in 0..=ids.len() {
+            let mut parser = byte_level_parser();
+            let mut content = parser.step(&ids[..split], None).content;
+            content += &parser.finish(&ids[split..], DeepSeekFinish::Length).content;
+            assert_eq!(content, "xa", "split at {split}");
+            assert_eq!(parser.num_consumed_tokens(), ids.len());
+        }
+    }
+
+    #[test]
+    fn split_character_completes_across_chunks() {
+        let mut parser = byte_level_parser();
+        let mut content = parser.step(&[0, 2], None).content;
+        content += &parser.finish(&[3], DeepSeekFinish::Length).content;
+        assert_eq!(content, "xa¢");
+    }
 }

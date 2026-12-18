@@ -3,7 +3,9 @@ title: "Cache-DiT Acceleration"
 description: "Configure Cache-DiT acceleration for diffusion inference."
 tag: "approx"
 ---
-SGLang integrates [Cache-DiT](https://github.com/vipshop/cache-dit), a caching acceleration engine for Diffusion Transformers (DiT), to achieve up to **1.69x inference speedup** with minimal quality loss.
+[Cache-DiT](https://github.com/vipshop/cache-dit) reuses intermediate DiT
+results across denoising steps. This can reduce latency but can also change
+the generated output.
 
 ## Overview
 
@@ -19,10 +21,9 @@ with DBCache caching (see [Quantization](#quantization)).
 
 ## Basic Usage
 
-Cache-DiT is a **per-request** switch: each request decides whether to run
-cached or lossless, and requests with different Cache-DiT settings never share
-a batch. The `SGLANG_CACHE_DIT_*` environment variables remain available as
-server-wide defaults for requests that leave the switch unset.
+You can enable or disable Cache-DiT per request. Requests with different
+Cache-DiT settings never share a batch. The `SGLANG_CACHE_DIT_*` environment
+variables set server-wide defaults for requests that leave the switch unset.
 
 Enable it for a single generation:
 
@@ -755,54 +756,27 @@ See [Environment Variables](./environment_variables) for the complete list.
 
 ## Supported Models
 
-SGLang Diffusion x Cache-DiT supports almost all models originally supported in SGLang Diffusion:
+Support depends on the pipeline and parallelism settings, not just the model
+family. Examples include:
 
-<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
-  <colgroup>
-    <col style={{width: "30%"}} />
-    <col style={{width: "70%"}} />
-  </colgroup>
-  <thead>
-    <tr style={{borderBottom: "2px solid #d55816"}}>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Model Family</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Example Models</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Wan</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Wan2.1, Wan2.2</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Flux</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>FLUX.1-dev, FLUX.2-dev, FLUX.3 Image Klein</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Z-Image</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Z-Image-Turbo</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Qwen</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Qwen-Image, Qwen-Image-Edit, Qwen-Image 2.1</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Hunyuan</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>HunyuanVideo</td>
-    </tr>
-    <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MiniMax</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MiniMax-H3 (T2VA, FL2VA, and Ref2VA)</td>
-    </tr>
-  </tbody>
-</table>
+| Pipeline | Coverage |
+| --- | --- |
+| Wan2.1, Wan2.2, HunyuanVideo | Video generation |
+| FLUX.1-dev, FLUX.2-dev, Z-Image-Turbo | Image generation |
+| [FLUX.3 Image Klein](/cookbook/diffusion/FLUX/FLUX.3) | Runs without Cache-DiT when sequence parallelism is active. |
+| Qwen-Image, Qwen-Image-Edit, Qwen-Image 2.1 | Image generation or editing, depending on the checkpoint |
+| [MiniMax-H3](/cookbook/diffusion/MiniMax/MiniMax-H3) | T2VA, FL2VA and Ref2VA. The separate MiniMax-H3-Image pipeline does not support Cache-DiT. |
 
 ## Performance Tips
 
-1. **Start with defaults**: The default parameters work well for most models
-2. **Use TaylorSeer**: It typically improves both speed and quality
-3. **Tune R threshold**: Lower values = better quality, higher values = faster
-4. **SCM for extra speed**: Use `medium` preset for good speed/quality balance
-5. **Warmup matters**: Higher warmup = more stable caching decisions
+Compare Cache-DiT on and off with the same checkpoint, hardware, prompt,
+seed, and sampling settings. Measure end-to-end latency after warmup and check
+output quality across representative inputs. For video, check temporal
+consistency as well as individual frames.
+
+Tune `residual_diff_threshold` first. A higher threshold allows more reuse
+but can increase output differences. Evaluate TaylorSeer or SCM separately
+before combining them.
 
 ## Limitations
 

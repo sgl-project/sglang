@@ -7,6 +7,7 @@ including content format detection and message processing.
 import logging
 
 import jinja2
+import jinja2.meta
 import transformers.utils.chat_template_utils as hf_chat_utils
 
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
@@ -180,6 +181,16 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
     return False
 
 
+def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
+    """Whether the template reads the top-level render variable ``name``."""
+    if not isinstance(chat_template, str):
+        return False
+    jinja_ast = _try_extract_ast(chat_template)
+    return jinja_ast is not None and name in jinja2.meta.find_undeclared_variables(
+        jinja_ast
+    )
+
+
 def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
     if not isinstance(chat_template, str):
         return False
@@ -239,6 +250,21 @@ def process_content_for_template_format(
     if not isinstance(msg_dict.get("content"), list):
         # Already a string or None, no processing needed
         return {k: v for k, v in msg_dict.items() if v is not None}
+
+    # Templates read prior-turn reasoning from reasoning_content, not from content
+    # parts, so fold assistant thinking parts into it unless it is set, even to "".
+    if (
+        msg_dict.get("role") == "assistant"
+        and msg_dict.get("reasoning_content") is None
+    ):
+        thinking = [
+            chunk["thinking"] if chunk.get("thinking") is not None else chunk["text"]
+            for chunk in msg_dict["content"]
+            if isinstance(chunk, dict)
+            and chunk.get("type") in ("thinking", "reasoning")
+        ]
+        if thinking:
+            msg_dict = {**msg_dict, "reasoning_content": "".join(thinking)}
 
     if content_format == "openai" or use_dpsk_v32_encoding:
         # OpenAI format: preserve structured content list, normalize types

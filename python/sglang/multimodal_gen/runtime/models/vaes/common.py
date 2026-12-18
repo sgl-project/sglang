@@ -313,12 +313,16 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
             tile_latent_stride_height,
             tile_latent_stride_width,
         ) = self._spatial_tile_geometry()
-        tile_latent_min_num_frames = (
-            self.tile_sample_min_num_frames // self.temporal_compression_ratio
-        )
-        tile_latent_stride_num_frames = (
-            self.tile_sample_stride_num_frames // self.temporal_compression_ratio
-        )
+        if self.use_temporal_tiling:
+            tile_latent_min_num_frames = (
+                self.tile_sample_min_num_frames // self.temporal_compression_ratio
+            )
+            tile_latent_stride_num_frames = (
+                self.tile_sample_stride_num_frames // self.temporal_compression_ratio
+            )
+        else:
+            # every tile spans the clip, as in spatial_tiled_decode
+            tile_latent_min_num_frames = tile_latent_stride_num_frames = T
 
         blend_height = self.tile_sample_min_height - self.tile_sample_stride_height
         blend_width = self.tile_sample_min_width - self.tile_sample_stride_width
@@ -415,6 +419,14 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
                 start_shape += mul_shape
                 global_idx += 1
 
+        if not self.use_temporal_tiling:
+            return self._merge_spatial_tiles(
+                data[0],
+                blend_height,
+                blend_width,
+                self.tile_sample_stride_height,
+                self.tile_sample_stride_width,
+            )
         result_slices = []
         last_slice_data = None
         for i, tem_data in enumerate(data):

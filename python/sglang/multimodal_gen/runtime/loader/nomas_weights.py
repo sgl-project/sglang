@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.quanto_int8_confi
     QuantoInt8Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+    BlockActivationFp8LinearMethod,
     Fp8Config,
     validate_fp8_block_device,
 )
@@ -90,6 +91,37 @@ class Fp8Linear(ReplicatedLinear):
 
     def forward(self, x):
         return super().forward(x)[0]
+
+    def project_pair(self, x, other):
+        from torch.nn.modules import module
+
+        # Offload hooks and instrumented projections must still see both calls.
+        if (
+            module._global_forward_pre_hooks
+            or module._global_forward_hooks
+            or any(
+                type(layer) is not Fp8Linear
+                or type(layer.quant_method) is not BlockActivationFp8LinearMethod
+                or layer._forward_pre_hooks
+                or layer._forward_hooks
+                or layer._compiled_call_impl is not None
+                or "forward" in vars(layer)
+                or "apply" in vars(layer.quant_method)
+                or layer.bias is not None
+                or layer.training
+                for layer in (self, other)
+            )
+            or self.quant_method.quant_config is not other.quant_method.quant_config
+            or self.input_size_per_partition != other.input_size_per_partition
+            or self.orig_dtype != other.orig_dtype
+        ):
+            return self(x), other(x)
+
+        prepared = self.quant_method.prepare_input(self, x)
+        return (
+            self.quant_method.apply_prepared(self, x, prepared),
+            other.quant_method.apply_prepared(other, x, prepared),
+        )
 
 
 def inspect_nomas_fp8_checkpoint(weight_files):

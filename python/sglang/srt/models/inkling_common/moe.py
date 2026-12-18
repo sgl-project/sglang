@@ -1033,7 +1033,7 @@ class InklingMoE(nn.Module):
         allow_lora_overlap = True
         if lora_compatible_layout_enabled() and get_lora().lora_backend != "triton_v2":
             # ===== TO BE REFACTORED ====
-            from sglang.srt.lora.trtllm_lora_temp.inkling_dense import (
+            from sglang.srt.models.inkling_common.sink_lora import (
                 allow_inkling_moe_two_stream,
             )
 

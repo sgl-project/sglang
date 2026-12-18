@@ -38,11 +38,13 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
                 GDNKernelDispatcher(
                     LinearAttnKernelBackend.INTEL_XPU,
                     LinearAttnKernelBackend.TRITON,
+                    LinearAttnKernelBackend.TRITON,
                 )
             with self.assertRaisesRegex(ValueError, "requires Intel XPU"):
                 GDNKernelDispatcher(
                     LinearAttnKernelBackend.TRITON,
                     LinearAttnKernelBackend.INTEL_XPU,
+                    LinearAttnKernelBackend.TRITON,
                 )
 
     def test_intel_xpu_selects_standalone_kernels_by_phase(self):
@@ -58,11 +60,12 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         self.assertIsInstance(dispatcher.verify_kernel, XpuGDNKernel)
         self.assertIsInstance(dispatcher.tree_verify_kernel, XpuGDNKernel)
 
-    def test_intel_xpu_verify_defaults_to_triton_when_not_selected(self):
+    def test_intel_xpu_runs_a_triton_verify(self):
         with patch.object(gdn_backend, "is_xpu", return_value=True):
             dispatcher = GDNKernelDispatcher(
                 LinearAttnKernelBackend.INTEL_XPU,
                 LinearAttnKernelBackend.INTEL_XPU,
+                LinearAttnKernelBackend.TRITON,
             )
 
         self.assertIsInstance(dispatcher.verify_kernel, TritonGDNKernel)

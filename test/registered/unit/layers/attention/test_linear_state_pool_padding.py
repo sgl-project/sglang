@@ -14,8 +14,7 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 def _kernel():
     kernel = FlashInferGDNKernel.__new__(FlashInferGDNKernel)
-    kernel.use_state_pool = False
-    kernel._prefill_needs_fp32_state = False
+    kernel._prefill_needs_fp32_state = True
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._alignment_fallback_warned = False
@@ -31,16 +30,16 @@ def _states():
 
 
 class TestLinearStatePoolPadding(CustomTestCase):
-    def test_sm90_decode_keeps_padding_out_of_reserved_tail(self):
-        """Padded decode reads the backed sink and never overwrites a live or tail row."""
+    def test_decode_hands_flashinfer_the_pool_and_raw_indices(self):
+        """Decode updates the pool in place on every architecture; FlashInfer maps padding to the sink."""
         kernel = _kernel()
         states = _states()
+        indices = torch.tensor([1, -1, -1, 0], dtype=torch.int32)
         captured = {}
 
         def decode(**kw):
-            captured["state"] = kw["state"].clone()
-            changes = torch.arange(1, 5, dtype=states.dtype).view(4, 1, 1, 1)
-            return torch.full_like(kw["v"], 7), kw["state"] + changes
+            captured.update(kw)
+            return torch.full_like(kw["v"], 7), None
 
         kernel._decode_fn = decode
         qkv = torch.ones((1, 4, 1, 4))
@@ -51,26 +50,25 @@ class TestLinearStatePoolPadding(CustomTestCase):
             qkv,
             gate,
             gate,
-            A_log=torch.zeros(1),
+            A_log=torch.zeros(1, dtype=torch.bfloat16),
             dt_bias=torch.zeros(1),
             ssm_states=states,
-            cache_indices=torch.tensor([1, -1, -1, 0], dtype=torch.int32),
+            cache_indices=indices,
             query_start_loc=torch.arange(5, dtype=torch.int32),
         )
-        torch.testing.assert_close(captured["state"][0], torch.full((1, 4, 4), 3.0))
-        self.assertEqual(torch.count_nonzero(captured["state"][1:]), 0)
-        torch.testing.assert_close(states[1], torch.full((1, 4, 4), 4.0))
-        self.assertEqual(torch.count_nonzero(states[0]), 0)
+        self.assertIsNone(captured["state"])
+        self.assertIs(captured["initial_state"], states)
+        torch.testing.assert_close(captured["initial_state_indices"], indices)
+        self.assertEqual(captured["A_log"].dtype, torch.float32)
         torch.testing.assert_close(states[2:], torch.full((6, 1, 4, 4), 19.0))
-        torch.testing.assert_close(result[:, :1], torch.full((1, 1, 1, 4), 7.0))
-        self.assertEqual(torch.count_nonzero(result[:, 1:]), 0)
+        torch.testing.assert_close(result, torch.full((1, 4, 1, 4), 7.0))
 
-    def test_flashinfer_prefill_uses_the_same_sink_for_every_architecture(self):
+    def test_flashinfer_prefill_uses_the_same_sink_for_either_state_dtype(self):
         """Empty prefill lanes neither gather reserved-tail state nor scatter into it."""
-        for state_pool in (False, True):
-            with self.subTest(state_pool=state_pool):
+        for needs_fp32_state in (True, False):
+            with self.subTest(needs_fp32_state=needs_fp32_state):
                 kernel = _kernel()
-                kernel.use_state_pool = state_pool
+                kernel._prefill_needs_fp32_state = needs_fp32_state
                 states = _states()
                 captured = {}
 

@@ -428,6 +428,48 @@ sgl-router \
 2. Routes requests to the worker with the longest cached prefix of the prompt, if it matches at least `--cache-affinity-min-matched-tokens` tokens
 3. Falls back to `power_of_two` when no worker has such a prefix or the preferred worker is at an admission limit; with `--affinity-mode balanced`, it also switches away from the preferred worker when that worker is much more loaded than an alternative (`--affinity-load-factor`, `--affinity-load-gap`)
 
+### Tuning Balanced Affinity
+
+`--affinity-mode balanced` lets the router move a request off the worker that holds its cached prefix when that worker is much more loaded than an alternative. Both of these must hold before the request is moved:
+
+```text
+owner_load - alternative_load  >  --affinity-load-gap
+owner_load                     >  --affinity-load-factor * alternative_load
+```
+
+With the default `--affinity-balanced-by prefill-tokens`, each side is that worker's reported waiting uncached tokens **plus the tokens this request would make it prefill**. That second term is what makes the factor workload-dependent:
+
+- on the prefix owner it is only the uncached tail of the prompt,
+- on the alternative it is the **whole prompt**, because the alternative has to prefill from scratch.
+
+So `alternative_load` can never be smaller than the prompt, and the ratio test reads roughly:
+
+```text
+owner_waiting_tokens  >  --affinity-load-factor * (alternative_waiting_tokens + prompt_tokens)
+```
+
+Two consequences:
+
+1. **The trigger scales with prompt length, and so does the price of being wrong.** Every move costs one full re-prefill of the prompt: a few hundred tokens on short prompts, but tens of thousands on the long, highly reusable prompts typical of agentic and multi-turn traffic.
+2. **The alternative is already biased low.** It comes from `power_of_two`, which samples two admissible workers and keeps the lighter one, so a small factor compares the owner against a deliberately light worker and fires on ordinary load variance rather than on a real hotspot.
+
+Setting the factor too low is self-reinforcing: each move adds a full prefill to the fleet, which raises waiting tokens everywhere, which pushes more requests over the threshold. It shows up as prefill token throughput and prefix cache misses rising together while the request rate is flat or falling.
+
+**Choosing a value**
+
+| Workload | Suggested `--affinity-load-factor` |
+|---|---|
+| Short prompts, little prefix reuse | `2` - `4` |
+| Mixed chat, prompts of a few thousand tokens | `4` (default) |
+| Agentic, multi-turn, long system prompts or documents: tens of thousands of tokens with high reuse | `6` - `10` |
+| Prefix reuse matters more than balancing tail latency | raise until moves are rare, or use `--affinity-mode prefer`, which never moves |
+
+Tune against what you can measure rather than by feel. Raise the factor until the workers' reported prefix cache hit rate stops sagging as the request rate climbs, and until total prefill token throughput stops growing faster than prompt token demand. For a budget: a move costs about one prompt of extra prefill, so a move rate of `d` on `R` requests/s with mean prompt length `L` adds roughly `R * d * L` tokens/s of prefill work. Keep that small against the fleet's measured prefill capacity: a few percent, not tens of percent.
+
+If you are unsure, start with `--affinity-mode prefer` (the default), note the cache hit rate it gives you, then switch to `balanced` and raise the factor until the hit rate comes back.
+
+`--affinity-load-gap` is a deadband in the same unit (default 1024 tokens, or 4 requests with `--affinity-balanced-by running-requests`). It only suppresses moves between workers that are nearly equal and is not a substitute for the factor.
+
 ### Best Practices
 
 1. **Start with `cache_aware` policy** - It provides the best balance between cache locality and load distribution for most workloads

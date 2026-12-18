@@ -133,6 +133,17 @@ Keep `tag: NEW` on the new page and strip it from same-vendor siblings (≤1 per
 validate from `docs/`: `mint validate`, `mint broken-links`, and `mint dev` for a visual
 smoke test.
 
+Set recipe tags in frontmatter. Every model page needs output `modalities` (e.g. `[video, audio]`).
+Use `use_cases` for curated groups and `capabilities` for searchable tags. Only add tags such
+as `moe`, `reasoning`, or `tool-calling` when the checkpoint or recipe supports them.
+`dllm` identifies a model family, not the decoding method; state any decoding limits in
+the description. Optional `highlights: ["720p", "4–15 seconds"]` are non-clickable details.
+
+From the repository root, run `node docs/scripts/gen_cookbook_model_index.mjs` to generate
+both the recipe's tag row and `docs/src/snippets/cookbook/model-index.jsx` from the same
+frontmatter. The script defines the vocabulary and exits 1 when it rewrites files.
+Commit the generated changes and use `--check` to verify them without writing.
+
 > Diffusion / omni / specbundle pages follow their own category structure — don't force the
 > autoregressive config-driven template on them.
 
