@@ -361,15 +361,23 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
       bias = static_cast<const TB*>(p.bias_alt);
     }
   }
-  // Before the wait: routing bias is a static weight, independent of the preceding router GEMM.
+  // Before the wait: MuseSpark passes its static expert_bias parameter directly,
+  // independent of the preceding router GEMM. Generic callers (e.g. fused_topk
+  // sigmoid) may allocate or cast bias right before the kernel, so load post-wait.
   AlignedVector<TB, VB> bv[L / VB];
-  if constexpr (kBias) {
+  if constexpr (kBias && kMuseSpark) {
 #pragma unroll
     for (uint32_t i = 0; i < L / VB; ++i) {
       bv[i].load(assume_global(bias + base), i);
     }
   }
   PDLWaitPrimary<kUsePDL>();
+  if constexpr (kBias && !kMuseSpark) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
   // Keep non-MuseSpark paths without an explicit trigger (see note at kernel end).
   if constexpr (kMuseSpark) {
     PDLTriggerSecondary<kUsePDL>();

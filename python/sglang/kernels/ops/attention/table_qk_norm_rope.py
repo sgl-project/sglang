@@ -135,6 +135,7 @@ def table_qk_norm_rope_(
     axis_map: Optional[torch.Tensor] = None,
     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     q_out: Optional[torch.Tensor] = None,
+    use_pdl: bool = False,
 ) -> None:
     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
 
@@ -196,8 +197,8 @@ def table_qk_norm_rope_(
         grid = (T, num_heads + num_k_heads)
     else:
         grid = (T, triton.cdiv(num_heads, heads_per_program))
-    use_pdl = is_arch_support_pdl() and T <= _TABLE_QK_PDL_MAX_M
-    pdl = {"USE_PDL": True, "launch_pdl": True} if use_pdl else {}
+    launch_pdl = use_pdl and is_arch_support_pdl() and T <= _TABLE_QK_PDL_MAX_M
+    pdl = {"USE_PDL": True, "launch_pdl": True} if launch_pdl else {}
     _table_qk_norm_rope_kernel[grid](
         qkv,
         q_weight,
