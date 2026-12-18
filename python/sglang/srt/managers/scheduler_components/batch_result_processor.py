@@ -609,7 +609,7 @@ class SchedulerBatchResultProcessor:
                             and result.grammar_rejected_rows[i]
                         )
                     else:
-                        _, grammar_rejected = self._accept_grammar_tokens(
+                        grammar_rejected = self._accept_prefill_grammar_token(
                             req, next_token_id
                         )
                 discard_output = discard_finish_reason is not None or grammar_rejected
@@ -1157,6 +1157,29 @@ class SchedulerBatchResultProcessor:
                     has_draft_proposals=result.has_draft_proposals,
                 )
 
+    def _accept_prefill_grammar_token(self, req: Req, token_id: int) -> bool:
+        """Advance the grammar FSM over a single prefill token without list
+        allocations or a redundant termination check.
+
+        Returns whether the token was rejected.
+        """
+        try:
+            req.grammar.accept_token(token_id)
+            return False
+        except ValueError as e:
+            logger.error(
+                f"Grammar accept_token failed for req {req.rid} with token "
+                f"{token_id}: {e}"
+            )
+            req.request_finish(
+                FINISH_ABORT(
+                    f"Grammar accept_token failed: {e}",
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                )
+            )
+            return True
+
     def _accept_grammar_tokens(
         self, req: Req, tokens: Union[int, List[int]]
     ) -> Tuple[List[int], bool]:
@@ -1248,10 +1271,11 @@ class SchedulerBatchResultProcessor:
                     and req.beam_group is None
                     and not is_prefill_only
                 ):
-                    retained, grammar_rejected_rows[i] = self._accept_grammar_tokens(
+                    rejected = self._accept_prefill_grammar_token(
                         req, next_token_ids[i]
                     )
-                    output_ids.append(retained)
+                    grammar_rejected_rows[i] = rejected
+                    output_ids.append([] if rejected else [next_token_ids[i]])
                 else:
                     output_ids.append([next_token_ids[i]])
         result.output_ids = output_ids

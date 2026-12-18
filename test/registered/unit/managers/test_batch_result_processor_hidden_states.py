@@ -528,7 +528,7 @@ class TestPrefillGrammar(CustomTestCase):
             sampling_params=sp,
         )
         req.grammar = grammar
-        req.kv.holds_kv = True
+        req.kv.req_pool_idx = 0
         batch = SimpleNamespace(
             reqs=[req],
             chunked_req=None,
@@ -536,7 +536,7 @@ class TestPrefillGrammar(CustomTestCase):
             forward_mode=ForwardMode.EXTEND,
             return_logprob=False,
             return_hidden_states=False,
-            return_hidden_states_mode=None,
+            return_hidden_states_mode=CaptureHiddenMode.NULL,
             is_prefill_only=False,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             spec_info=None,
@@ -577,7 +577,7 @@ class TestPrefillGrammar(CustomTestCase):
             _TerminateOnFirstToken(reject=False)
         )
 
-        self.assertEqual(req.output_ids, [8])
+        self.assertEqual(list(req.output_ids), [8])
         self.assertEqual(req.grammar.accepted, [8])
         self.assertIsInstance(req.finished_reason, FINISH_MATCHED_TOKEN)
         self.assertEqual(req.finished_reason.matched, 8)
@@ -590,7 +590,7 @@ class TestPrefillGrammar(CustomTestCase):
             _TerminateOnFirstToken(reject=True)
         )
 
-        self.assertEqual(req.output_ids, [])
+        self.assertEqual(list(req.output_ids), [])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertTrue(req.grammar.finished)
         processor.tree_cache.finish.assert_called_once_with(
@@ -606,7 +606,7 @@ class TestPrefillGrammar(CustomTestCase):
 
         self.assertEqual(result.output_ids, [[]])
         self.assertEqual(result.grammar_rejected_rows, [True])
-        self.assertEqual(req.output_ids, [])
+        self.assertEqual(list(req.output_ids), [])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertTrue(req.grammar.finished)
         processor.tree_cache.finish.assert_called_once_with(
