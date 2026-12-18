@@ -103,6 +103,7 @@ from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    dspark_split_accept_group,
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
@@ -598,6 +599,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _megakernel_dflash_runtime = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _split_accept_group = None
     _selector_sampler_cls = _SelectorDraftSampler
 
     @property
@@ -648,6 +650,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # Under dp attention, peer DP ranks run different (idle) paths, so
         # spec broadcasts must stay within the attn-TP group.
         self._tp_sync = SpecTpSync(get_dp_tp_group())
+        self._split_accept_group = dspark_split_accept_group()
         check_simulate_acc_token_mode()
         # The forced lengths overwrite accept_len after its broadcast, so every rank
         # draws them from the same server-seeded stream.
@@ -964,8 +967,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._logged_aux_graph_mismatch = False
         self._mamba_commit_buffers = None
         self._use_commit_metadata = (
-            is_cuda() and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
-        )
+            is_cuda() or is_hip()
+        ) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
         self._use_aux_graph = (
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -2315,6 +2318,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=block,
                 cutoff_verify_lens=cutoff_verify_lens,
                 block_verification=self._block_verification,
+                split_group=self._split_accept_group,
             )
         finally:
             # Here, not before the next write: candidate_ids may be a view of a

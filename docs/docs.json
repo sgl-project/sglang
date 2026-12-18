@@ -919,9 +919,9 @@
     }
   ],
   "colors": {
-    "primary": "#d55816",
-    "light": "#d55816",
-    "dark": "#d55816"
+    "primary": "#b8440b",
+    "light": "#f0854e",
+    "dark": "#9e3908"
   },
   "background": {
     "decoration": "grid",
@@ -1882,7 +1882,7 @@
                 ]
               },
               {
-                "group": "Disaggregated serving",
+                "group": "Disaggregated Serving",
                 "pages": [
                   "docs/sglang-diffusion/disaggregation",
                   "docs/sglang-diffusion/disaggregation/stage-deployments",

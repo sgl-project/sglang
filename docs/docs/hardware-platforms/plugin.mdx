@@ -475,7 +475,7 @@ python -c "from sglang.srt.platforms import current_platform; print(current_plat
     </tr>
     <tr>
       <td><code>get_torch_distributed_backend_str()</code></td>
-      <td>Lookup by device type, <code>"gloo"</code> otherwise</td>
+      <td>Lookup by device type, <code>{"\"gloo\""}</code> otherwise</td>
       <td><strong>Active</strong></td>
       <td>Distributed backend string (e.g. "nccl", "hccl")</td>
     </tr>
@@ -589,7 +589,7 @@ field defaults to the conservative answer.
     <tr>
       <td><code>prefill_only_noop_kv_pool</code></td>
       <td><code>False</code></td>
-      <td><code>--prefill-only-disable-kv-cache</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
+      <td><code>{"--prefill-only-disable-kv-cache"}</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
     </tr>
   </tbody>
 </table>
@@ -623,17 +623,17 @@ field defaults to the conservative answer.
     <tr>
       <td><code>get_speculative_graph_runner_cls(algorithm, phase)</code></td>
       <td><code>return None</code></td>
-      <td>EAGLE draft graph runner for <code>"draft_decode"</code> or <code>"draft_extend"</code> on the built-in worker, constructed like the built-in runner for that phase. <code>None</code> runs the phase eagerly; not consulted when <code>capabilities.graph_capture</code> is False.</td>
+      <td>EAGLE draft graph runner for <code>{"\"draft_decode\""}</code> or <code>{"\"draft_extend\""}</code> on the built-in worker, constructed like the built-in runner for that phase. <code>None</code> runs the phase eagerly; not consulted when <code>capabilities.graph_capture</code> is False.</td>
     </tr>
     <tr>
       <td><code>get_speculative_worker_cls(algorithm)</code></td>
       <td><code>return None</code></td>
-      <td>Worker class that replaces the built-in speculative worker, for any algorithm. It is constructed with the built-in worker&#39;s keyword arguments, must expose the same scheduler-facing interface, and must reject flags it cannot serve (such as multi-layer EAGLE). <code>--speculative-adaptive</code> falls back to static parameters with a platform worker, since only the built-in worker implements it. EAGLE, EAGLE3, NEXTN (asked as <code>"EAGLE"</code>) and STANDALONE also require <code>supports_speculative_algorithm(algorithm)</code> to return True.</td>
+      <td>Worker class that replaces the built-in speculative worker, for any algorithm. It is constructed with the built-in worker&#39;s keyword arguments, must expose the same scheduler-facing interface, and must reject flags it cannot serve (such as multi-layer EAGLE). <code>{"--speculative-adaptive"}</code> falls back to static parameters with a platform worker, since only the built-in worker implements it. EAGLE, EAGLE3, NEXTN (asked as <code>{"\"EAGLE\""}</code>) and STANDALONE also require <code>supports_speculative_algorithm(algorithm)</code> to return True.</td>
     </tr>
     <tr>
-      <td><code>get_kv_pool_cls(kind=...)</code></td>
+      <td><code>{"get_kv_pool_cls(kind=...)"}</code></td>
       <td><code>return None</code></td>
-      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>"mha"</code> / <code>"mla"</code> / <code>"dsa"</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
+      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>{"\"mha\""}</code> / <code>{"\"mla\""}</code> / <code>{"\"dsa\""}</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
     </tr>
     <tr>
       <td><code>supports_kv_cache_dtype(kv_cache_dtype)</code></td>
@@ -652,18 +652,18 @@ field defaults to the conservative answer.
     </tr>
     <tr>
       <td><code>get_compile_backend(mode)</code></td>
-      <td><code>"inductor"</code></td>
+      <td><code>{"\"inductor\""}</code></td>
       <td>Compilation backend string</td>
     </tr>
     <tr>
       <td><code>get_dispatch_key_name()</code></td>
-      <td><code>"native"</code></td>
+      <td><code>{"\"native\""}</code></td>
       <td>BaseFusedOp (fused-op) dispatch key name</td>
     </tr>
     <tr>
       <td><code>get_group_coordinator_device(local_rank)</code></td>
-      <td><code>torch.device("cpu")</code></td>
-      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>torch.device(f"mydev:{local_rank}")</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
+      <td><code>{"torch.device(\"cpu\")"}</code></td>
+      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>{`torch.device(f"mydev:{local_rank}")`}</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
     </tr>
   </tbody>
 </table>
