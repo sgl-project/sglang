@@ -2,6 +2,7 @@
 settings read from the checkpoint's config, tensor-parallel GDP sharding, GDP
 state snapshots for the radix cache, and the processor's image-token rows."""
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -558,6 +559,49 @@ class TestVideo(CustomTestCase):
         self.assertEqual(out[:1], [1])
         self.assertEqual(out[-1], 4)
         self.assertEqual(sum(t == 18 for t in out), 3 * 4 + 2)
+
+    def test_evs_splice_hands_the_model_one_span(self):
+        layout = VideoLayout(
+            video_token_id=30,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+            side=56,
+            grid=2,
+            sampling=VideoSampling(),
+            pruning_rate=0.5,
+            rescale_factor=1 / 255,
+            image_mean=(0.5,) * 3,
+            image_std=(0.5,) * 3,
+        )
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 5)])
+        items = [image]
+        out = splice_videos(
+            input_ids=[1, 30, 2, 3, 18, 18, 4],
+            videos=[_Video(3, 30.0, side=56)],
+            mm_items=items,
+            tokenizer=_Tokenizer(),
+            layout=layout,
+        )
+        video = items[1]
+        self.assertEqual(len(video.offsets), 1)
+        start, end = video.offsets[0]
+        self.assertEqual(out[start : end + 1], [18] * (end - start + 1))
+        self.assertEqual(out[image.offsets[0][0] : image.offsets[0][1] + 1], [18, 18])
+
+        data = video.model_specific_data
+        features = torch.randn(3 * 2 * 2, 8)
+        table = torch.randn(2000, 8)
+        rows = evs_video_embeddings(
+            features=features,
+            grid=math.isqrt(features.shape[0] // len(data["image_sizes"])),
+            pruning_rate=layout.pruning_rate,
+            labels=data["evs_labels"],
+            break_id=data["image_break_id"],
+            end_id=data["image_end_id"],
+            embed_tokens=lambda t: F.embedding(t, table),
+        )
+        self.assertEqual(rows.shape[0], end - start + 1)
 
     def test_evs_keeps_changed_tokens_and_rebuilds_rows(self):
         # 3 frames of a 2 x 2 grid at rate 0.5 keep 6 of 12 tokens: all of
