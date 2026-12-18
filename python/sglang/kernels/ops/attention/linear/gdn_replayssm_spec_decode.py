@@ -63,6 +63,7 @@ _TILED_COMMIT_WARPS_SM107_TEP = 4
 # Warps of the tiled commit while tiled_commit_warps is active; None keeps the default above. Each element's fold
 # order does not depend on the warp count.
 _TILED_COMMIT_WARPS_OVERRIDE = None
+_ISL2_LAB_LOGGED: set = set()  # ISL2 lab: (warps, capturing) pairs logged
 
 
 @contextlib.contextmanager
@@ -1588,6 +1589,15 @@ def commit_gdn_replayssm_circular(
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     # Explicit opt-in owns supported tiles, including FN CUDA-commit arms.
     tiled = _use_tiled_commit(d_cache, k_cache, H, HV, V, K)
+    if tiled and (_tiled_commit_num_warps(), torch.cuda.is_current_stream_capturing()) not in _ISL2_LAB_LOGGED:
+        _ISL2_LAB_LOGGED.add((_tiled_commit_num_warps(), torch.cuda.is_current_stream_capturing()))
+        import logging
+
+        logging.getLogger(__name__).info(
+            "ISL2_LAB_ENGAGED commit warps=%d capturing=%d ctas=%d", _tiled_commit_num_warps(),
+            int(torch.cuda.is_current_stream_capturing()),
+            (V // _TILED_COMMIT_BV) * B * (HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM),
+        )
     if use_cuda and not tiled and _commit_cuda(
         checkpoint_state=checkpoint_state,
         d_cache=d_cache,

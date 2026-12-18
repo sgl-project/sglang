@@ -77,6 +77,12 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # ISL2 (lab): Rubin TEP tiled GDN commit warps (ship 4; 1 = M20) and the merged graph's draft metadata in line
+    # after the extend (M20) instead of on a branch at the graph start (ship)
+    "SGLANG_ISL2_LAB_COMMIT_WARPS": [("sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode",
+                                      "_TILED_COMMIT_WARPS_SM107_TEP", lambda v: int(("4" if v is None else v) or 4))],
+    "SGLANG_ISL2_LAB_META_LATE": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner",
+                                   "_ISL2_LAB_META_LATE", _b())],
     # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
     "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
                                 lambda v: int(("0" if v is None else v) or 0))],

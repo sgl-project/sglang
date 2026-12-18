@@ -80,6 +80,8 @@ _Q38C_EXTEND_TOP1_GRAPH = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() or envs.SGLANG
 # _publish finalizes it (no torch argmax); 2 = also keep the head's BF16 logits (no FP32 widening copy).
 _EXTEND_FOLD = int(os.environ.get("SGLANG_Q38_EXTEND_FOLD", "0") or 0)
 _EXTEND_FOLD_LOGGED: set = set()
+# ISL2 lab (q38_ab key, read at each merged capture): 1 = the draft metadata in line after the extend, as on M20
+_ISL2_LAB_META_LATE = os.environ.get("SGLANG_ISL2_LAB_META_LATE", "0") == "1"
 _EH_STATS = [0, 0]  # SGLANG_Q38_EAGER_EH: rounds whose own hidden copy was skipped / still made
 
 
@@ -753,6 +755,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         side = torch.cuda.Stream()
 
         def merged():
+            if _ISL2_LAB_META_LATE:
+                ret = run_once()
+                meta()
+                return ret, run(top1 if top1 is not None else _g4_rs_top1(ret), ret.hidden_states[:1])
             cur = torch.cuda.current_stream()
             side.wait_stream(cur)
             with torch.cuda.stream(side):
@@ -778,6 +784,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     q38_ab.apply(i)
                     self.backend._capture_one(replace(akey, variant_label="g4m"), merged, hooks)
                     logger.info("Q38_AB_G4_CAPTURE arm=%d key=%s", i, replace(akey, variant_label="g4m"))
+                    logger.info("ISL2_LAB_ENGAGED g4 arm=%d meta_late=%d", i, int(_ISL2_LAB_META_LATE))
                 q38_ab.apply(0)
         except G4Refused as e:
             logger.warning("Merged draft extend + draft graph refused at capture: %s", e)
