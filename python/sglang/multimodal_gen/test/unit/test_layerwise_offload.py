@@ -64,6 +64,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_co
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -84,6 +85,14 @@ class _FakeEvent:
 
 
 class _FakeDeviceModule:
+    @staticmethod
+    def synchronize():
+        pass
+
+    @staticmethod
+    def empty_cache():
+        pass
+
     Stream = _FakeStream
     Event = _FakeEvent
 
@@ -198,11 +207,14 @@ class _LayerwiseComponent(torch.nn.Module, LayerwiseOffloadableModuleMixin):
 
 class _TestServerArgs(SimpleNamespace):
     canonical_residency_mode = ServerArgs.canonical_residency_mode
+    configured_residency_mode = ServerArgs.configured_residency_mode
     explicit_residency_mode = ServerArgs.explicit_residency_mode
     _legacy_component_offload_flag = staticmethod(
         ServerArgs._legacy_component_offload_flag
     )
     residency_mode = ServerArgs.residency_mode
+    auto_residency_mode = ServerArgs.auto_residency_mode
+    host_pin_budget = ServerArgs.host_pin_budget
     is_arg_explicitly_set = ServerArgs.is_arg_explicitly_set
     is_explicit_layerwise_offload_component = (
         ServerArgs.is_explicit_layerwise_offload_component
@@ -213,6 +225,9 @@ class _TestServerArgs(SimpleNamespace):
     )
     _parse_component_value_map = staticmethod(ServerArgs._parse_component_value_map)
     layerwise_tuning_for = ServerArgs.layerwise_tuning_for
+    is_layerwise_residency_policy_explicit = (
+        ServerArgs.is_layerwise_residency_policy_explicit
+    )
     node_local_gpu_worker_count = ServerArgs.node_local_gpu_worker_count
 
 
@@ -589,6 +604,88 @@ def test_snapshot_and_layerwise_share_the_residency_managers_pin_budget(monkeypa
     transformer.disable_offload()
     layerwise.release_host_stores()
     assert budget.committed_bytes == 64
+
+
+class TestAutoResidencyLayerwiseHooks:
+    @pytest.fixture(autouse=True)
+    def _cpu_device(self, monkeypatch):
+        monkeypatch.setattr(
+            layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+        )
+        monkeypatch.setattr(
+            layerwise_offload_mod.current_platform, "device_type", "cpu"
+        )
+        # allocate on the CPU, but resolve placement as on an accelerator host
+        monkeypatch.setattr(
+            layerwise_offload_mod.current_platform, "is_cpu", lambda: False
+        )
+
+    def test_lazy_layerwise_setup_spends_from_the_managers_ledger(self, monkeypatch):
+        monkeypatch.setattr(
+            host_memory_budget, "host_copies_are_redundant", lambda: False
+        )
+        monkeypatch.setattr(
+            host_memory_budget, "host_memory_available_bytes", lambda: 40 * 1024**3
+        )
+        transformer = _NestedDummyModel()
+        modules = {"transformer": transformer}
+        args = _server_args(
+            component_residency={"transformer": LAYERWISE_OFFLOAD}, num_gpus=8, nnodes=2
+        )
+        pipeline = SimpleNamespace(
+            modules=modules, _stage_name_mapping={}, component_residency_strategies={}
+        )
+        budget = ComponentResidencyManager(pipeline, args).host_pin_budget
+
+        assert args.host_pin_budget() is budget
+        assert budget.available_bytes == 10 * 1024**3
+        assert configure_layerwise_offload_modules(modules, args) == ["transformer"]
+        assert transformer.layerwise_offload_managers[0]._pin_budget is budget
+
+    @pytest.mark.parametrize(
+        "auto_mode, layerwise",
+        [
+            (None, True),
+            (RESIDENT, False),
+            (COMPONENT_OFFLOAD, False),
+            (LAYERWISE_OFFLOAD, True),
+        ],
+    )
+    def test_auto_residency_mode_gates_default_layerwise_setup(
+        self, auto_mode, layerwise
+    ):
+        module = _NestedEncoderDummyModel()
+        args = _server_args(
+            layerwise_offload_components=["text_encoder"],
+            _auto_residency_modes={}
+            if auto_mode is None
+            else {"text_encoder": auto_mode},
+        )
+
+        configured = configure_layerwise_offload_modules(
+            {"text_encoder": module}, args, component_names=["text_encoder"]
+        )
+
+        assert configured == (["text_encoder"] if layerwise else [])
+        assert is_layerwise_offloaded_module(module) == layerwise
+
+    def test_explicit_residency_policy_is_scoped_to_the_selected_component(self):
+        assert not _server_args().is_layerwise_residency_policy_explicit(
+            "transformer", dit_group=True
+        )
+        args = _server_args(
+            _explicit_arg_names={"dit_layerwise_residency_policy"},
+            dit_layerwise_residency_policy=RESIDENCY_POLICY_STRIDED,
+            layerwise_residency_policy={"text_encoder": RESIDENCY_POLICY_STRIDED},
+        )
+
+        assert args.is_layerwise_residency_policy_explicit(
+            "transformer", dit_group=True
+        )
+        assert args.is_layerwise_residency_policy_explicit(
+            "text_encoder", dit_group=False
+        )
+        assert not args.is_layerwise_residency_policy_explicit("vae", dit_group=False)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -2267,6 +2364,145 @@ def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
             assert torch.equal(param, originals[name].to(use.target_dtype)), name
             assert param.dtype == use.target_dtype, name
         strategy.finish_use(comp, use, SimpleNamespace())
+
+
+class _TwoGroupLinearStack(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["first", "second"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(2)])
+        self.second = torch.nn.ModuleList([torch.nn.Linear(4, 4) for _ in range(3)])
+
+    def forward(self, x):
+        for block in [*self.first, *self.second]:
+            x = block(x)
+        return x
+
+
+@pytest.mark.parametrize("failing_group", [0, 1])
+def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_group):
+    """A layer load that fails while disabling offload (e.g. a CUDA OOM) must
+    leave every layer group streaming, so later forwards still produce outputs."""
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[failing_group]
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(manager, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        model.disable_offload()
+
+    assert torch.equal(model(x), expected)
+    assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
+def test_failed_disable_releases_partially_bound_layer(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    block = model.first[1]
+    block.weight = torch.nn.Parameter(block.weight.detach().t())
+    block.other = torch.nn.Parameter(torch.ones(4, 4).t())
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[0]
+    manager.release_all()
+    original = torch.empty_strided
+    allocations = 0
+
+    def fail_second_allocation(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            assert block.weight.numel() == 16
+            raise RuntimeError("second strided allocation")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", fail_second_allocation)
+        with pytest.raises(RuntimeError, match="second strided allocation"):
+            model.disable_offload()
+
+    assert block.weight.numel() == block.other.numel() == 1
+    assert not manager._gpu_layers
+    assert torch.equal(model(x), expected)
+
+
+def test_failed_disable_does_not_retry_failed_courier(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[1]
+    collected = []
+
+    def collect(index):
+        collected.append(index)
+        raise RuntimeError("courier failed")
+
+    def fail_load():
+        manager._mapped_courier = SimpleNamespace(
+            pending=lambda index: True,
+            collect=collect,
+            close=lambda: None,
+            stats={
+                "layers": 0,
+                "direct_read_bytes": 0,
+                "cached_layers": 0,
+                "probes": 0,
+                "probe_fraction_sum": 0.0,
+            },
+        )
+        manager._courier_inflight.add(1)
+        raise RuntimeError("original allocation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "load_all_layers", fail_load)
+        patch.setattr(
+            manager, "prefetch_layer", lambda *a, **kw: pytest.fail("retried transfer")
+        )
+        with pytest.raises(RuntimeError, match="original allocation failure"):
+            model.disable_offload()
+
+    assert collected == [1]
+    assert not manager._courier_inflight
+    assert manager._mapped_courier is None
+    assert torch.equal(model(x), expected)
+
+
+def test_lora_context_re_enables_targets_disabled_before_a_failure(monkeypatch):
+    """When disabling offload fails on one LoRA target, the targets already
+    disabled must be re-armed rather than left resident with offload off."""
+    _patch_fake_device(monkeypatch)
+    modules = {
+        name: _TwoGroupLinearStack() for name in ("transformer", "transformer_2")
+    }
+    for module in modules.values():
+        module.configure_layerwise_offload(_server_args())
+    pipeline = SimpleNamespace(modules=modules)
+    pipeline._lora_module = LoRAPipeline._lora_module.__get__(pipeline)
+
+    def _oom():
+        raise RuntimeError("CUDA out of memory")
+
+    failing = modules["transformer_2"].layerwise_offload_managers[0]
+    monkeypatch.setattr(failing, "load_all_layers", _oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        with LoRAPipeline._temporarily_disable_offload(
+            pipeline, target="all", use_module_names_only=True
+        ):
+            pass
+
+    first = modules["transformer"]
+    assert all(manager.enabled for manager in first.layerwise_offload_managers)
+    assert all(manager._forward_hooks for manager in first.layerwise_offload_managers)
 
 
 def test_enable_offload_rearms_after_disable(monkeypatch):

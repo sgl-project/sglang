@@ -130,6 +130,8 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    # Per-rank KV heads of a paged draft KV ring; 0 without one.
+    draft_kv_ring_head_num: int = 0
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.
@@ -255,6 +257,17 @@ class BaseKVSender(ABC):
 
     def pop_decode_prefix_len(self) -> int:
         return 0
+
+    def prefetch_send_indices(self, seq_len: int) -> None:
+        """The scheduler is queuing the host copies of the indices this
+        request's last send takes, before the forward that computes its KV up
+        to ``seq_len`` launches. A sender that copies indices of its own at
+        send time may queue those copies here, on the same stream; the event
+        recorded after this call covers them."""
+
+    def drop_prefetched_send_indices(self) -> None:
+        """The request's rows may have changed since prefetch_send_indices:
+        the send copies its indices again."""
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
