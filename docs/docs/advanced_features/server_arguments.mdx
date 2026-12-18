@@ -3096,15 +3096,27 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-aux-hidden-states`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Capture auxiliary hidden states on the target model without running a speculative draft. `--speculative-algorithm` then only names the capture convention (EAGLE3, DFLASH or DSPARK) and is reset to `None`, so no draft is loaded. Requests with `return_hidden_states` receive the concatenated aux hidden states in place of the last-layer hidden states. Sets `--return-hidden-states-mode` to `full` when unset. Requires `pp_size == 1`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Capture auxiliary hidden states on the target model. Use `--aux-hidden-state-capture` (`eagle3`, `dflash`, or `dspark`) to select the capture convention (`dflash` and `dspark` may coexist with `--speculative-algorithm NEXTN`); when `--aux-hidden-state-capture` is omitted, `--speculative-algorithm` (`EAGLE3`, `DFLASH`, or `DSPARK`) names the convention and is reset to `None`. Requests with `return_hidden_states` receive the concatenated aux hidden states in place of the last-layer hidden states. Sets `--return-hidden-states-mode` to `full` when unset. Requires `pp_size == 1`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--aux-hidden-state-capture`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Auxiliary hidden-state capture convention on the target model (`eagle3`, `dflash`, or `dspark`) when `--enable-return-aux-hidden-states` is set. Target `dflash` and `dspark` capture may coexist with `--speculative-algorithm NEXTN`; when omitted, legacy `--speculative-algorithm EAGLE3/DFLASH/DSPARK` names the capture convention and resets speculative decoding to `None`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>eagle3</code>, <code>dflash</code>, <code>dspark</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--return-aux-hidden-state-layer-ids`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Target-model layer ids for the selected capture convention. Required for DFLASH and DSPARK; EAGLE3 defaults to the model's EAGLE3 layers. Draft-checkpoint ids can differ: DFLASH uses zero-based layer-output ids for Llama and Qwen3, but layer-input ids for Muse Glimmer. For a Muse `DFlash2DraftModel` or `MuseGlimmerAssistantModel` draft, output-layer id 4 becomes capture id 5; this conversion is not automatic.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>List[int]</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-mtp-hidden-states`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Capture shifted post-norm hidden states from the target checkpoint's native MTP/NextN layer on prefill via `--speculative-algorithm NEXTN` (defaulted when unset) and attach `mtp_hidden_states` to `LogitsProcessorOutput` for in-process `ForwardObserver` consumers. Sets `--return-hidden-states-mode` to `full` and `--chunked-prefill-size` to `-1` when unset. Requires `pp_size == 1` and `--disable-radix-cache`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-routed-experts`</td>

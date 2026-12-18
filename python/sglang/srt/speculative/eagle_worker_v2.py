@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -186,6 +187,53 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
     if isinstance(graph_runner, PrefillCudaGraphRunner):
         return graph_runner.max_num_tokens
     return 0
+
+
+def _select_target_hidden_states_for_draft(
+    logits_output: LogitsProcessorOutput,
+) -> Optional[torch.Tensor]:
+    """Select target hidden states feeding native MTP/EAGLE draft extend.
+
+    When target auxiliary hidden-state capture (DFLASH/DSPARK) is active,
+    ``logits_output.hidden_states`` holds packed aux layers while
+    ``logits_output.last_hidden_states`` holds the post-norm target output.
+    """
+    if logits_output.last_hidden_states is not None:
+        return logits_output.last_hidden_states
+    return logits_output.hidden_states
+
+
+def shift_prefill_mtp_hidden_states(
+    raw_mtp_hidden: torch.Tensor,
+    extend_lens: List[int],
+) -> torch.Tensor:
+    """Shift raw draft-extend MTP states right by 1 per request (row 0 = 0)."""
+    total_tokens = sum(int(length) for length in extend_lens)
+    if raw_mtp_hidden.shape[0] != total_tokens:
+        raise RuntimeError(
+            f"Native MTP draft extend returned {raw_mtp_hidden.shape[0]} rows for "
+            f"{total_tokens} prefill tokens."
+        )
+    if total_tokens == 0:
+        return torch.zeros_like(raw_mtp_hidden)
+
+    out = torch.empty_like(raw_mtp_hidden)
+    if total_tokens > 1:
+        out[1:].copy_(raw_mtp_hidden[:-1])
+
+    starts: List[int] = []
+    cursor = 0
+    for extend_len in extend_lens:
+        length = int(extend_len)
+        if length < 0:
+            raise ValueError(f"Expected non-negative extend_len, got {length}.")
+        if length > 0:
+            starts.append(cursor)
+        cursor += length
+    if starts:
+        start_idx = torch.tensor(starts, dtype=torch.long, device=raw_mtp_hidden.device)
+        out.index_fill_(0, start_idx, 0)
+    return out
 
 
 class EagleDraftWorker(EagleDraftWorkerBase):
@@ -1158,6 +1206,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         next_token_ids: torch.Tensor,
         mm_input_embeds: Optional[torch.Tensor] = None,
         iteration_ids: Optional[IterationIds] = None,
+        capture_mtp_hidden_into: Optional[LogitsProcessorOutput] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -1222,6 +1271,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             next_token_ids=next_token_ids,
             mm_input_embeds=mm_input_embeds,
             iteration_ids=iteration_ids,
+            capture_mtp_hidden_into=capture_mtp_hidden_into,
         )
 
     def _can_split_prefill_draft_extend(self) -> bool:
@@ -1253,6 +1303,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # The indexer top-k capturer copies the top-k rows per forward; the KV-only
             # pass computes none. Read the flag: this runs before the capturer exists.
             and not get_exec().features.enable_return_indexer_topk
+            and not get_exec().features.enable_return_mtp_hidden_states
         )
 
     def _draft_extend_for_prefill_split(
@@ -1311,6 +1362,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         mm_input_embeds: Optional[torch.Tensor],
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
+        capture_mtp_hidden_into: Optional[LogitsProcessorOutput] = None,
     ) -> EagleDraftInput:
         # Draft-extend spec_info for the extend forward; carries only
         # hidden_states + shape info.
@@ -1322,13 +1374,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
         # Run forward (LAST mode: only the final hidden state per request,
-        # to feed the next draft step which expects [bs, hidden_dim]).
+        # to feed the next draft step which expects [bs, hidden_dim]; FULL when
+        # capturing all prefill MTP hidden states).
         # STANDALONE skips hidden states end-to-end.
-        capture_hidden_mode = (
-            CaptureHiddenMode.NULL
-            if self.speculative_algorithm.is_standalone()
-            else CaptureHiddenMode.LAST
-        )
+        capture_mtp_hidden = capture_mtp_hidden_into is not None
+        if self.speculative_algorithm.is_standalone():
+            capture_hidden_mode = CaptureHiddenMode.NULL
+        elif capture_mtp_hidden:
+            capture_hidden_mode = CaptureHiddenMode.FULL
+        else:
+            capture_hidden_mode = CaptureHiddenMode.LAST
         forward_batch = ForwardBatch.init_new(
             batch,
             self.draft_runner,
@@ -1382,11 +1437,48 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 logits_output.next_token_logits, batch.sampling_info, False
             )
             topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+        draft_seed_hidden = logits_output.hidden_states
+        if capture_mtp_hidden and not forward_batch.forward_mode.is_idle():
+            prefix_lens = forward_batch.extend_prefix_lens_cpu
+            if prefix_lens is not None and any(int(p) > 0 for p in prefix_lens):
+                raise RuntimeError(
+                    "--enable-return-mtp-hidden-states requires unchunked prefill "
+                    "with prefix_len == 0 (--disable-radix-cache "
+                    "--chunked-prefill-size -1)."
+                )
+            raw_mtp_hidden = (
+                logits_output.last_hidden_states
+                if logits_output.last_hidden_states is not None
+                else logits_output.hidden_states
+            )
+            if raw_mtp_hidden is None:
+                raise RuntimeError(
+                    "Native MTP draft extend did not return hidden states under "
+                    "CaptureHiddenMode.FULL."
+                )
+            extend_lens = forward_batch.extend_seq_lens_cpu
+            if extend_lens is None:
+                raise RuntimeError(
+                    "Missing extend_seq_lens_cpu during MTP prefill capture."
+                )
+            capture_mtp_hidden_into.mtp_hidden_states = shift_prefill_mtp_hidden_states(
+                raw_mtp_hidden, extend_lens
+            )
+            if (
+                draft_seed_hidden is not None
+                and forward_batch.extend_seq_lens is not None
+                and draft_seed_hidden.shape[0] != forward_batch.batch_size
+            ):
+                last_index = (
+                    torch.cumsum(forward_batch.extend_seq_lens, dim=0) - 1
+                ).long()
+                draft_seed_hidden = draft_seed_hidden[last_index]
+
         return EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
             draft_probs=probs if use_rejection_sampling else None,
-            hidden_states=logits_output.hidden_states,
+            hidden_states=draft_seed_hidden,
             bonus_tokens=next_token_ids,
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
@@ -1458,7 +1550,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Batch 2: Draft extend
         draft_extend_input = EagleDraftExtendInput(
-            hidden_states=batch_result.logits_output.hidden_states,
+            hidden_states=_select_target_hidden_states_for_draft(
+                batch_result.logits_output
+            ),
             # accept_lens includes the bonus token; correct drafts exclude it.
             num_correct_drafts=num_correct_drafts,
             num_accept_tokens=batch_result.accept_lens,
@@ -1906,13 +2000,22 @@ class EAGLEWorkerV2(BaseSpecWorker):
             if self.speculative_algorithm.is_standalone()
             else CaptureHiddenMode.FULL
         )
+        defer_observer = (
+            self._draft_worker is not None
+            and self.target_worker.model_runner.forward_observer is not None
+        )
         batch_output = self.target_worker.forward_batch_generation(
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
             capture_hidden_mode=target_capture_mode,
             return_iteration_ids=self._draft_worker is not None,
+            run_forward_observer=not defer_observer,
         )
         iteration_ids, batch_output.iteration_ids = batch_output.iteration_ids, None
+        observer_forward_batch, batch_output.observer_forward_batch = (
+            batch_output.observer_forward_batch,
+            None,
+        )
 
         # Spec_v2 convention: batch.seq_lens = length BEFORE this iter's tokens.
         # Extend processed L prompt tokens; next verify iter expects same L.
@@ -1937,20 +2040,42 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ),
             )
 
-        # Draft prefill
-        with (
-            draft_tp_context(self.draft_worker.parallel_layout),
-            draft_model_scope(),
-            spec_stage_span("draft_extend"),
-        ):
-            batch_output.next_draft_input = self.draft_worker._draft_extend_for_prefill(
-                batch,
-                batch_output.logits_output.hidden_states,
-                batch_output.next_token_ids,
-                batch_output.logits_output.mm_input_embeds,
-                iteration_ids=iteration_ids,
+        capture_mtp_into = (
+            batch_output.logits_output
+            if get_exec().features.enable_return_mtp_hidden_states
+            else None
+        )
+        orig_input_ids = batch.input_ids
+        orig_spec_info = batch.spec_info
+        try:
+            # Draft prefill
+            with (
+                draft_tp_context(self.draft_worker.parallel_layout),
+                draft_model_scope(),
+                spec_stage_span("draft_extend"),
+            ):
+                batch_output.next_draft_input = (
+                    self.draft_worker._draft_extend_for_prefill(
+                        batch,
+                        _select_target_hidden_states_for_draft(
+                            batch_output.logits_output
+                        ),
+                        batch_output.next_token_ids,
+                        batch_output.logits_output.mm_input_embeds,
+                        iteration_ids=iteration_ids,
+                        capture_mtp_hidden_into=capture_mtp_into,
+                    )
+                )
+        finally:
+            if defer_observer:
+                batch.input_ids = orig_input_ids
+                batch.spec_info = orig_spec_info
+
+        if defer_observer:
+            self.target_worker.maybe_run_forward_observer(
+                batch, observer_forward_batch, batch_output
             )
-            return batch_output
+        return batch_output
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, pp_proxy_tensors

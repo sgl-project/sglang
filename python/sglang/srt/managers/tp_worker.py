@@ -684,6 +684,24 @@ class TpModelWorker(BaseTpWorker):
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
 
+    def maybe_run_forward_observer(
+        self,
+        batch: Optional[ScheduleBatch],
+        forward_batch: Optional[ForwardBatch],
+        batch_result: GenerationBatchResult,
+    ) -> None:
+        if (
+            batch is not None
+            and forward_batch is not None
+            and (observer := self.model_runner.forward_observer) is not None
+        ):
+            batch_result.forward_auxiliary_output = observer.after_forward(
+                batch,
+                forward_batch,
+                batch_result.logits_output,
+                can_run_graph=batch_result.can_run_cuda_graph,
+            )
+
     def _samples_behind_barrier(
         self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
     ) -> bool:
@@ -712,6 +730,7 @@ class TpModelWorker(BaseTpWorker):
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
         input_ids_from_graph: bool = False,
+        run_forward_observer: bool = True,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
@@ -804,16 +823,10 @@ class TpModelWorker(BaseTpWorker):
                 ),
                 kv_weight_version_record=out.kv_weight_version_record,
             )
-            if (
-                batch is not None
-                and (observer := self.model_runner.forward_observer) is not None
-            ):
-                batch_result.forward_auxiliary_output = observer.after_forward(
-                    batch,
-                    forward_batch,
-                    logits_output,
-                    can_run_graph=can_run_cuda_graph,
-                )
+            if run_forward_observer:
+                self.maybe_run_forward_observer(batch, forward_batch, batch_result)
+            elif self.model_runner.forward_observer is not None:
+                batch_result.observer_forward_batch = forward_batch
 
             capture_pre_sample_logits(batch, forward_batch, logits_output)
 

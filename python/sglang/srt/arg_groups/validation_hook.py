@@ -1186,11 +1186,13 @@ _AUX_HIDDEN_STATE_CAPTURE_METHODS = ("EAGLE3", "DFLASH", "DSPARK")
 
 
 def handle_aux_hidden_state_capture(server_args: Any):
-    """--enable-return-aux-hidden-states: aux capture on a target without a draft.
+    """Resolve --enable-return-aux-hidden-states and --aux-hidden-state-capture.
 
-    Must run before anything reads speculative_algorithm: with the flag, that
-    argument only names the capture convention and is reset to None here, so
-    the speculative stack stays off.
+    Must run before handle_mtp_hidden_state_capture and handle_speculative_decoding.
+    When --aux-hidden-state-capture is explicitly given, target DFLASH/DSPARK aux
+    capture may coexist with --speculative-algorithm NEXTN; when omitted, legacy
+    --speculative-algorithm EAGLE3/DFLASH/DSPARK names the capture convention and
+    is reset to None.
     """
     cfg = resolving_view(server_args)
     if not cfg.enable_return_aux_hidden_states:
@@ -1199,18 +1201,64 @@ def handle_aux_hidden_state_capture(server_args: Any):
                 "--return-aux-hidden-state-layer-ids requires "
                 "--enable-return-aux-hidden-states."
             )
+        if cfg.aux_hidden_state_capture is not None:
+            raise ValueError(
+                "--aux-hidden-state-capture requires --enable-return-aux-hidden-states."
+            )
         return
-    method = (cfg.speculative_algorithm or "").upper()
-    if method not in _AUX_HIDDEN_STATE_CAPTURE_METHODS:
-        raise ValueError(
-            "--enable-return-aux-hidden-states needs --speculative-algorithm "
-            "EAGLE3, DFLASH or DSPARK to name the capture convention, got "
-            f"{cfg.speculative_algorithm!r}."
+
+    keep_spec_algorithm = False
+    if cfg.aux_hidden_state_capture is not None:
+        method = cfg.aux_hidden_state_capture.upper()
+        if method not in _AUX_HIDDEN_STATE_CAPTURE_METHODS:
+            raise ValueError(
+                "--aux-hidden-state-capture must be 'eagle3', 'dflash', "
+                f"or 'dspark', got {cfg.aux_hidden_state_capture!r}."
+            )
+        spec_algo = (
+            cfg.speculative_algorithm.upper()
+            if cfg.speculative_algorithm is not None
+            else None
         )
+        if spec_algo is not None:
+            if spec_algo != "NEXTN":
+                raise ValueError(
+                    "--aux-hidden-state-capture only coexists with "
+                    "--speculative-algorithm NEXTN (or unset), got "
+                    f"{cfg.speculative_algorithm!r}."
+                )
+            if method not in ("DFLASH", "DSPARK"):
+                raise ValueError(
+                    f"--aux-hidden-state-capture {cfg.aux_hidden_state_capture!r} "
+                    "cannot be combined with --speculative-algorithm NEXTN; only "
+                    "'dflash' and 'dspark' can coexist with NEXTN."
+                )
+            keep_spec_algorithm = True
+        elif cfg.enable_return_mtp_hidden_states and method not in ("DFLASH", "DSPARK"):
+            raise ValueError(
+                f"--aux-hidden-state-capture {cfg.aux_hidden_state_capture!r} "
+                "cannot be combined with --enable-return-mtp-hidden-states; only "
+                "'dflash' and 'dspark' can coexist with NEXTN."
+            )
+    else:
+        method = (cfg.speculative_algorithm or "").upper()
+        if method not in _AUX_HIDDEN_STATE_CAPTURE_METHODS:
+            raise ValueError(
+                "--enable-return-aux-hidden-states needs --speculative-algorithm "
+                "EAGLE3, DFLASH or DSPARK (or --aux-hidden-state-capture) to name "
+                f"the capture convention, got {cfg.speculative_algorithm!r}."
+            )
+        if cfg.enable_return_mtp_hidden_states and method not in ("DFLASH", "DSPARK"):
+            raise ValueError(
+                f"--enable-return-mtp-hidden-states cannot be combined with {method} "
+                "auxiliary hidden-state capture; only DFLASH and DSPARK can coexist "
+                "with NEXTN."
+            )
+
     if cfg.speculative_draft_model_path is not None:
         raise ValueError(
-            "--enable-return-aux-hidden-states captures without a draft; drop "
-            "--speculative-draft-model-path."
+            "--enable-return-aux-hidden-states captures without an external draft; "
+            "drop --speculative-draft-model-path."
         )
     if cfg.pp_size != 1:
         raise ValueError(
@@ -1236,12 +1284,88 @@ def handle_aux_hidden_state_capture(server_args: Any):
                 "--return-aux-hidden-state-layer-ids must not repeat a layer, got "
                 f"{list(layer_ids)}."
             )
+    resolutions: dict[str, Any] = {"aux_hidden_state_capture": method.lower()}
+    if not keep_spec_algorithm:
+        resolutions["speculative_algorithm"] = None
     declare_resolution(
         server_args,
         "_handle_aux_hidden_state_capture",
-        speculative_algorithm=None,
-        aux_hidden_state_capture=method.lower(),
+        **resolutions,
     )
+
+
+def handle_mtp_hidden_state_capture(server_args: Any):
+    """Validate and resolve --enable-return-mtp-hidden-states via NEXTN."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_return_mtp_hidden_states:
+        return
+    spec_algo = (
+        cfg.speculative_algorithm.upper()
+        if cfg.speculative_algorithm is not None
+        else None
+    )
+    if spec_algo not in (None, "NEXTN"):
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires --speculative-algorithm "
+            f"NEXTN (or unset), got {cfg.speculative_algorithm!r}."
+        )
+    if cfg.speculative_draft_model_path is not None:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states captures the target checkpoint's "
+            "native MTP layer; drop --speculative-draft-model-path."
+        )
+    if cfg.enable_multi_layer_eagle:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states is not supported with "
+            "--enable-multi-layer-eagle."
+        )
+    if cfg.pp_size != 1:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states only supports pp_size == 1."
+        )
+    if not cfg.disable_radix_cache:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires --disable-radix-cache: "
+            "radix prefix cache hits cannot reproduce shifted MTP KV states across "
+            "requests."
+        )
+    if cfg.chunked_prefill_size is not None and cfg.chunked_prefill_size > 0:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires unchunked prefill "
+            f"(--chunked-prefill-size -1), got {cfg.chunked_prefill_size}."
+        )
+    if cfg.enable_mixed_chunk:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states is incompatible with "
+            "--enable-mixed-chunk."
+        )
+    if cfg.return_hidden_states_mode not in (None, "full"):
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires "
+            "--return-hidden-states-mode full, got "
+            f"{cfg.return_hidden_states_mode!r}."
+        )
+
+    resolutions: dict[str, Any] = {}
+    if cfg.speculative_algorithm is None:
+        resolutions["speculative_algorithm"] = "NEXTN"
+    if cfg.chunked_prefill_size is None:
+        resolutions["chunked_prefill_size"] = -1
+    if (
+        not cfg.speculative_adaptive
+        and cfg.speculative_num_steps is None
+        and cfg.speculative_eagle_topk is None
+        and cfg.speculative_num_draft_tokens is None
+    ):
+        resolutions["speculative_num_steps"] = 1
+        resolutions["speculative_eagle_topk"] = 1
+        resolutions["speculative_num_draft_tokens"] = 2
+    if resolutions:
+        declare_resolution(
+            server_args,
+            "_handle_mtp_hidden_state_capture",
+            **resolutions,
+        )
 
 
 def check_two_batch_overlap(server_args: Any):
