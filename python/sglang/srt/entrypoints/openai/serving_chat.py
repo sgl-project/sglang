@@ -287,6 +287,32 @@ class _WebSearchUsage(msgspec.Struct):
         )
 
 
+class _WebTokenBudget(msgspec.Struct):
+    """What a web-search answer has left of the one ceiling and floor it was
+    asked for; every turn it takes, the server's own among them, spends from
+    these. ``remaining_tokens`` is None when the caller set no ceiling."""
+
+    remaining_tokens: int | None
+    remaining_min_tokens: int
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining_tokens is not None and self.remaining_tokens <= 0
+
+    def debit(self, completion_tokens: int) -> None:
+        if self.remaining_tokens is not None:
+            self.remaining_tokens -= completion_tokens
+        self.remaining_min_tokens = max(
+            0, self.remaining_min_tokens - completion_tokens
+        )
+
+
+class _LiveWebSearchTurn(msgspec.Struct):
+    """The generation a web-search stream is on, None between its turns."""
+
+    request: GenerateReqInput | None = None
+
+
 class _ClosingStreamingResponse(StreamingResponse):
     """Close the body iterator however streaming ends.
 
@@ -882,8 +908,7 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         messages: list[Any],
         allow_builtins: bool,
-        remaining_tokens: int | None,
-        remaining_min_tokens: int,
+        tokens: _WebTokenBudget,
         rid: str | None,
     ) -> ChatCompletionRequest:
         """Build the chat request for a continuation turn of the web tool loop."""
@@ -901,12 +926,12 @@ class OpenAIServingChat(OpenAIServingBase):
             # the id the caller holds reaches whichever turn is generating.
             "rid": rid,
         }
-        if remaining_tokens is not None:
-            updates["max_completion_tokens"] = remaining_tokens
+        if tokens.remaining_tokens is not None:
+            updates["max_completion_tokens"] = tokens.remaining_tokens
             updates["max_tokens"] = None
             # The floor is on the whole answer: a turn cannot be asked for more
             # than its ceiling, which SamplingParams.verify rejects outright.
-            updates["min_tokens"] = remaining_min_tokens
+            updates["min_tokens"] = tokens.remaining_min_tokens
         turn_request = request.model_copy(update=updates)
         if not allow_builtins:
             # With no caller tools, tool_choice="none" already renders no tool
@@ -917,17 +942,38 @@ class OpenAIServingChat(OpenAIServingBase):
             ]
         return turn_request
 
-    async def _convert_web_turn(
-        self, turn_request: ChatCompletionRequest, raw_request: Request
+    async def _web_turn(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request,
+        *,
+        turn: int,
+        adapted_request: GenerateReqInput,
+        messages: list[Any],
+        allow_builtins: bool,
+        tokens: _WebTokenBudget,
     ) -> tuple[GenerateReqInput, ChatCompletionRequest]:
-        """Convert a continuation turn the way OpenAIServingBase converts a request."""
+        """The request pair turn ``turn`` generates from.
+
+        Turn 0 is the one the base handler already converted; a continuation
+        turn is converted the way OpenAIServingBase converts a request.
+        """
+        if turn == 0:
+            return adapted_request, request
+        turn_request = self._web_turn_request(
+            request,
+            messages=messages,
+            allow_builtins=allow_builtins,
+            tokens=tokens,
+            rid=adapted_request.rid,
+        )
         received_time = monotonic_time()
         loop = asyncio.get_running_loop()
-        adapted_request, processed_request = await loop.run_in_executor(
+        turn_adapted, processed_request = await loop.run_in_executor(
             None, self._convert_to_internal_request, turn_request, raw_request
         )
-        adapted_request.received_time = received_time
-        return adapted_request, processed_request
+        turn_adapted.received_time = received_time
+        return turn_adapted, processed_request
 
     async def _chat_with_web_search(
         self,
@@ -944,26 +990,23 @@ class OpenAIServingChat(OpenAIServingBase):
         working_messages = list(request.messages)
         all_executions: list[WebToolExecution] = []
         usage = _WebSearchUsage()
-        remaining_tokens = request.effective_max_tokens
-        remaining_min_tokens = request.min_tokens
+        tokens = _WebTokenBudget(
+            remaining_tokens=request.effective_max_tokens,
+            remaining_min_tokens=request.min_tokens,
+        )
         last_response: ChatCompletionResponse | None = None
 
         for turn in range(max_turns + 1):
             allow_builtins = turn < max_turns and not budget.exhausted(config)
-            if turn == 0:
-                turn_adapted, turn_request = adapted_request, request
-            else:
-                turn_adapted, turn_request = await self._convert_web_turn(
-                    self._web_turn_request(
-                        request,
-                        messages=working_messages,
-                        allow_builtins=allow_builtins,
-                        remaining_tokens=remaining_tokens,
-                        remaining_min_tokens=remaining_min_tokens,
-                        rid=adapted_request.rid,
-                    ),
-                    raw_request,
-                )
+            turn_adapted, turn_request = await self._web_turn(
+                request,
+                raw_request,
+                turn=turn,
+                adapted_request=adapted_request,
+                messages=working_messages,
+                allow_builtins=allow_builtins,
+                tokens=tokens,
+            )
             response = await self._chat_completion_response(
                 turn_adapted, turn_request, raw_request, wire=wire
             )
@@ -971,11 +1014,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 return response
 
             last_response = response
-            turn_completion_tokens = usage.add_response(response.usage)
-            if remaining_tokens is not None:
-                remaining_tokens -= turn_completion_tokens
-            remaining_min_tokens = max(0, remaining_min_tokens - turn_completion_tokens)
-            out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
+            tokens.debit(usage.add_response(response.usage))
 
             if not response.choices:
                 break
@@ -989,7 +1028,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 allow_builtins
                 and builtin_calls
                 and choice.finish_reason == "tool_calls"
-                and not out_of_tokens
+                and not tokens.exhausted
                 and not client_calls
             ):
                 call_specs = [
@@ -1022,7 +1061,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # A turn left with no client call did not really stop on tool_calls;
             # a turn the engine cut short keeps the reason it was cut short for.
             if not client_calls and choice.finish_reason == "tool_calls":
-                choice.finish_reason = "length" if out_of_tokens else "stop"
+                choice.finish_reason = "length" if tokens.exhausted else "stop"
             break
 
         if last_response is None:
@@ -1071,21 +1110,24 @@ class OpenAIServingChat(OpenAIServingBase):
         # The first turn's wire frames the outer response too: its id, finish
         # reasons and usage shape are the ones the caller sees.
         wire = self.chat_wire.new_response(request, created=created)
+        live_turn = _LiveWebSearchTurn(request=adapted_request)
         generator = self._generate_web_search_stream(
-            adapted_request, request, raw_request, wire=wire, created=created
+            adapted_request,
+            request,
+            raw_request,
+            wire=wire,
+            created=created,
+            live_turn=live_turn,
         )
         # Kick-start the generator so a failure with nothing streamed yet (a
         # prompt over max_model_len) is an HTTP error, not an SSE error body.
         first_chunk = await generator.__anext__()
-        stream_done = False
 
         async def prepend_first_chunk():
-            nonlocal stream_done
             try:
                 yield first_chunk
                 async for chunk in generator:
                     yield chunk
-                stream_done = True
             finally:
                 await generator.aclose()
 
@@ -1097,7 +1139,7 @@ class OpenAIServingChat(OpenAIServingBase):
             # Every turn ran under the one rid, which a request the caller sends
             # next may hold by the time this cleanup runs.
             background=self.tokenizer_manager.create_abort_task(
-                adapted_request, is_finished=lambda: stream_done
+                adapted_request, live_request=lambda: live_turn.request
             ),
         )
 
@@ -1108,6 +1150,7 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
         wire: chat_encoding_adapters.ChatWireResponse,
         created: int,
+        live_turn: _LiveWebSearchTurn,
     ) -> AsyncGenerator[str, None]:
         """Stream one answer, running web tools between the turns it takes."""
         session = request._web_tools
@@ -1116,8 +1159,10 @@ class OpenAIServingChat(OpenAIServingBase):
         max_turns = config.max_calls
         working_messages = list(request.messages)
         usage = _WebSearchUsage()
-        remaining_tokens = request.effective_max_tokens
-        remaining_min_tokens = request.min_tokens
+        tokens = _WebTokenBudget(
+            remaining_tokens=request.effective_max_tokens,
+            remaining_min_tokens=request.min_tokens,
+        )
         stream_id = wire.response_id(adapted_request.rid)
         continuous_usage_stats = (
             session.continuous_usage_stats and wire.continuous_usage
@@ -1158,26 +1203,23 @@ class OpenAIServingChat(OpenAIServingBase):
             turn_usage: dict[str, Any] | None = None
             end_usage: dict[str, Any] | None = None
             try:
-                if turn == 0:
-                    turn_adapted, turn_request = adapted_request, request
-                    turn_wire = wire
-                else:
-                    turn_adapted, turn_request = await self._convert_web_turn(
-                        self._web_turn_request(
-                            request,
-                            messages=working_messages,
-                            allow_builtins=allow_builtins,
-                            remaining_tokens=remaining_tokens,
-                            remaining_min_tokens=remaining_min_tokens,
-                            rid=adapted_request.rid,
-                        ),
-                        raw_request,
-                    )
-                    # A wire response tracks one generation: reusing the first
-                    # turn's would replay its reasoning boundary and provenance.
-                    turn_wire = self.chat_wire.new_response(
-                        turn_request, created=created
-                    )
+                turn_adapted, turn_request = await self._web_turn(
+                    request,
+                    raw_request,
+                    turn=turn,
+                    adapted_request=adapted_request,
+                    messages=working_messages,
+                    allow_builtins=allow_builtins,
+                    tokens=tokens,
+                )
+                # A wire response tracks one generation: reusing the first
+                # turn's would replay its reasoning boundary and provenance.
+                turn_wire = (
+                    wire
+                    if turn == 0
+                    else self.chat_wire.new_response(turn_request, created=created)
+                )
+                live_turn.request = turn_adapted
                 async with aclosing(
                     self._generate_chat_stream(
                         turn_adapted, turn_request, raw_request, wire=turn_wire
@@ -1262,6 +1304,9 @@ class OpenAIServingChat(OpenAIServingBase):
                                 internal_content=internal_content,
                             )
 
+                # This turn's generation is over: a disconnect from here on has
+                # nothing of ours to abort until the next turn starts one.
+                live_turn.request = None
                 held_back, held_internal = tool_calls.flush()
                 if held_back:
                     streamed_any = True
@@ -1271,14 +1316,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         internal_content=held_internal,
                     )
 
-                turn_completion_tokens = usage.add_stream_chunk(turn_usage or end_usage)
-                if remaining_tokens is not None:
-                    remaining_tokens -= turn_completion_tokens
-                remaining_min_tokens = max(
-                    0, remaining_min_tokens - turn_completion_tokens
-                )
-                out_of_tokens = remaining_tokens is not None and remaining_tokens <= 0
-
+                tokens.debit(usage.add_stream_chunk(turn_usage or end_usage))
                 final_finish_reason = turn_finish_reason
                 builtin_calls = tool_calls.builtin_calls()
                 has_client_calls = tool_calls.has_client_calls()
@@ -1288,7 +1326,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     allow_builtins
                     and builtin_calls
                     and turn_finish_reason == "tool_calls"
-                    and not out_of_tokens
+                    and not tokens.exhausted
                     and not has_client_calls
                 ):
                     executions = await execute_web_tool_calls(
@@ -1307,7 +1345,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if turn_finish_reason == "tool_calls" and not has_client_calls:
                     # Every call this turn was internal and was suppressed, so
                     # the caller is not waiting on a tool result.
-                    final_finish_reason = "length" if out_of_tokens else "stop"
+                    final_finish_reason = "length" if tokens.exhausted else "stop"
                     final_matched_stop = None
                 break
             except Exception as e:

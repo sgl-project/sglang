@@ -3919,14 +3919,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return None
 
     def create_abort_task(
-        self, obj: GenerateReqInput, *, is_finished: Optional[Callable[[], bool]] = None
+        self,
+        obj: GenerateReqInput,
+        *,
+        live_request: Optional[Callable[[], Optional[GenerateReqInput]]] = None,
     ):
-        # Abort the request if the client is disconnected. ``is_finished`` tells
-        # a response that may outlive one generation, such as the web-search
-        # loop, that its own are all done and the rid is free for a new request.
+        # Abort the request if the client is disconnected. ``live_request``
+        # returns the generation a response running several of them in turn,
+        # such as the web-search loop, is on right now, or None when it is
+        # between turns or done: only a state that generation still owns is
+        # aborted, never a request the caller sent next under the same rid.
         async def abort_request():
             await asyncio.sleep(2)
-            if is_finished is not None and is_finished():
+            if live_request is not None:
+                live = live_request()
+                state = self.rid_to_state.get(live.rid) if live is not None else None
+                if state is not None and state.obj is live:
+                    self.abort_request(live.rid)
                 return
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:

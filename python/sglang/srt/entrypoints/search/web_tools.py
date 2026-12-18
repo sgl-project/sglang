@@ -678,9 +678,11 @@ def build_url_citations(
 
 
 # A URL as an answer writes one: markdown brackets, quotes and the parentheses
-# around a link end it, so a result is cited by its whole URL and not as the
-# prefix of a deeper page the answer links instead.
-_ANSWER_URL = re.compile(r"https?://[^\s<>\"'`\[\]()\\{}]+")
+# around a link end it, while a pair balanced inside the URL stays part of it
+# (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
+# its whole URL and not as the prefix of a deeper page the answer links instead.
+_URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
+_ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
 _URL_SENTENCE_PUNCTUATION = ".,;:!?"
 
 

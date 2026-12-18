@@ -3088,27 +3088,31 @@ class TestChatDisconnectAbort(CustomTestCase):
 
         asyncio.run(drive())
 
-    def test_finished_response_cleanup_spares_a_reused_rid(self):
-        """A response that ran several generations, as the web-search loop
-        does, is done when it says so: its delayed cleanup must not abort the
-        request a client sent next under the same rid."""
+    def test_delayed_cleanup_only_aborts_the_generation_it_names(self):
+        """A response that runs several generations, as the web-search loop
+        does, names the one it is on: its delayed cleanup must abort that one
+        and not a request the client sent next under the same rid."""
 
         async def drive():
             tm = _make_tokenizer_manager(self)
             tm.server_args.tokenizer_worker_num = 1
             tm._dispatch_to_scheduler = Mock()
-            first = _make_req_state("job")
-            first.obj.is_single = True
-            cleanup = tm.create_abort_task(first.obj, is_finished=lambda: True)
-
+            mine = _make_req_state("job")
+            mine.obj.is_single = True
             # The client reused the rid; that request is live when cleanup runs.
             reused = _make_req_state("job")
             reused.dispatched = True
             tm.rid_to_state["job"] = reused
-            with patch("asyncio.sleep", new_callable=AsyncMock):
-                await cleanup()
+
+            for live in (mine.obj, None):
+                with patch("asyncio.sleep", new_callable=AsyncMock):
+                    await tm.create_abort_task(mine.obj, live_request=lambda: live)()
             self.assertEqual(tm._dispatch_to_scheduler.call_args_list, [])
             self.assertFalse(reused.abort_sent)
+
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await tm.create_abort_task(mine.obj, live_request=lambda: reused.obj)()
+            self.assertTrue(reused.abort_sent)
 
         asyncio.run(drive())
 
