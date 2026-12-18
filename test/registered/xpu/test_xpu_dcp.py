@@ -2,7 +2,7 @@ import math
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import torch
 
@@ -280,19 +280,20 @@ class TestMlaDCPMatchesFullAttention(CustomTestCase):
             bs * self.MAX_TOKENS, dtype=torch.int32, device=device
         ).view(bs, self.MAX_TOKENS)
 
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        backend.use_mla = True
-        backend.dcp_size = dcp_size
-        backend.dcp_rank = rank
-        backend.dcp_group = group
-        backend.page_size = self.PAGE_SIZE
-        backend.num_local_heads = heads // dcp_size
-        backend.max_kv_len = self.MAX_TOKENS
-        backend.device = device
-        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
-        # kv_layers is a property over token_to_kv_pool.layer_router.
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: kv))
+        backend = SimpleNamespace(
+            use_mla=True,
+            dcp_size=dcp_size,
+            dcp_rank=rank,
+            dcp_group=group,
+            page_size=self.PAGE_SIZE,
+            num_local_heads=heads // dcp_size,
+            max_kv_len=self.MAX_TOKENS,
+            device=device,
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            kv_layers=SimpleNamespace(read=lambda _: SimpleNamespace(key=lambda: kv)),
+        )
+        backend._ensure_mla_workspaces = MethodType(
+            XPUAttentionBackend._ensure_mla_workspaces, backend
         )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
@@ -302,7 +303,7 @@ class TestMlaDCPMatchesFullAttention(CustomTestCase):
             seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int32),
             out_cache_loc=None,
         )
-        backend._init_forward_metadata_dcp(batch)
+        XPUAttentionBackend._init_forward_metadata_dcp(backend, batch)
         layer = SimpleNamespace(
             layer_id=0,
             tp_q_head_num=heads,
@@ -310,7 +311,9 @@ class TestMlaDCPMatchesFullAttention(CustomTestCase):
             head_dim=self.DIM,
             scaling=self.DIM**-0.5,
         )
-        return backend._forward_decode_dcp_mla(q.flatten(1), None, layer)
+        return XPUAttentionBackend._forward_decode_dcp_mla(
+            backend, q.flatten(1), None, layer
+        )
 
     def _assert_matches(self, *, dcp_size, seq_lens, heads=8):
         torch.manual_seed(0)
@@ -638,6 +641,70 @@ class TestXPUDCPStartupChecks(CustomTestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "not supported"):
                     _check_xpu_dcp_mla(view, model_config, 1, 2)
+
+    def test_mha_missing_architectures_rejected(self):
+        from sglang.srt.arg_groups.attention_hook import _check_xpu_dcp_mha
+
+        for architectures in (None, []):
+            with self.subTest(architectures=architectures):
+                model_config = SimpleNamespace(
+                    v_head_dim=128,
+                    head_dim=128,
+                    hf_config=SimpleNamespace(architectures=architectures),
+                    get_num_kv_heads=lambda tp, dcp=1: 8 // (tp // dcp),
+                )
+                with self.assertRaisesRegex(ValueError, "needs each rank to hold"):
+                    _check_xpu_dcp_mha(SimpleNamespace(), model_config, 4, 2, 4)
+
+
+class TestXPUMlaWorkspaceSizing(CustomTestCase):
+    def test_local_heads_follow_the_attention_tp_width(self):
+        from unittest.mock import patch
+
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.layers.attention import xpu_backend
+
+        heads = 16
+        runner = SimpleNamespace(
+            sliding_window_size=None,
+            model_config=SimpleNamespace(
+                is_encoder_decoder=False,
+                hf_text_config=SimpleNamespace(num_attention_heads=heads),
+                attention_arch=AttentionArch.MLA,
+            ),
+            device="xpu",
+            req_to_token_pool=SimpleNamespace(req_to_token=None, row_width=256),
+            token_to_kv_pool=SimpleNamespace(
+                layer_router=SimpleNamespace(routes_to=lambda _: False)
+            ),
+            runner_ids=None,
+            kv_cache_dtype=torch.bfloat16,
+            kv_cache_dtype_str="auto",
+            page_size=64,
+            is_hybrid_swa=False,
+            is_draft_worker=False,
+        )
+        spec = SimpleNamespace(
+            speculative_eagle_topk=None, speculative_num_draft_tokens=None
+        )
+        exec_config = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+        for tp_size, attn_tp_size in ((2, 2), (4, 2), (4, 1)):
+            parallel = SimpleNamespace(
+                tp_size=tp_size,
+                attn_tp_size=attn_tp_size,
+                attn_dcp_size=1,
+                attn_dcp_rank=0,
+            )
+            with (
+                self.subTest(tp_size=tp_size, attn_tp_size=attn_tp_size),
+                patch.object(xpu_backend, "get_parallel", return_value=parallel),
+                patch.object(xpu_backend, "get_spec", return_value=spec),
+                patch.object(xpu_backend, "get_exec", return_value=exec_config),
+            ):
+                backend = xpu_backend.XPUAttentionBackend(runner)
+                self.assertEqual(backend.num_local_heads, heads // attn_tp_size)
 
 
 class TestXPUDCPBackendGates(CustomTestCase):

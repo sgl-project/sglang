@@ -167,10 +167,10 @@ def _check_xpu_dcp_mha(
         == model_config.get_num_kv_heads(tp_size)
     )
     if not kv_head_layout_supported:
+        arch = (model_config.hf_config.architectures or [None])[0]
         raise ValueError(
             f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
-            f"its DCP group's KV heads, which "
-            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
+            f"its DCP group's KV heads, which {arch} does not. Use a smaller "
             "--dcp-size."
         )
 
@@ -187,6 +187,7 @@ def _check_xpu_dcp_mha(
 
 def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.runtime_context import attn_tp_size_of
 
     view = resolved_view(server_args)
     tp_size, dcp_size = view.tp_size, view.dcp_size
@@ -217,7 +218,7 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
             "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
         )
 
-    attn_tp_size = tp_size // view.attn_cp_size
+    attn_tp_size = attn_tp_size_of(view)
     if is_dsa:
         _check_xpu_dcp_dsa(view, model_config)
     elif use_mla_backend(server_args):

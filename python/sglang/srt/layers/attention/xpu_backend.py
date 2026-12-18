@@ -243,7 +243,7 @@ class XPUAttentionBackend(AttentionBackend):
         )
         self.tp_size = get_parallel().tp_size
         assert self.num_attention_heads % self.tp_size == 0
-        self.num_local_heads = self.num_attention_heads // self.tp_size
+        self.num_local_heads = self.num_attention_heads // get_parallel().attn_tp_size
         self.device = model_runner.device
         self.decode_cuda_graph_metadata = {}
         self.target_verify_metadata = {}
