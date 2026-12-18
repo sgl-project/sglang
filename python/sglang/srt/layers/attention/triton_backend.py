@@ -1161,11 +1161,11 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read the draft's window keys from its per-request KV ring. Only ROCm
-        reads it here: a GQA DSpark draft's window rails, or a DFLASH MLA draft's DCP
-        window verify."""
+        """Read the draft's window keys from its per-request KV ring, on ROCm only;
+        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
         if _is_hip and not self.use_mla:
-            _draft_hip.set_gqa_draft_kv_ring(self, ring)
+            self.gqa_draft_kv_ring_hip = ring
+            self.verify_reads_window_kv_only = True
             return
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring

@@ -170,11 +170,6 @@ class MlaDcpWindowVerify:
         return out.squeeze(0).flatten(1), lse * math.log2(math.e)
 
 
-def set_gqa_draft_kv_ring(backend: TritonAttnBackend, ring: DFlashDraftKVRing) -> None:
-    backend.gqa_draft_kv_ring_hip = ring
-    backend.verify_reads_window_kv_only = True
-
-
 def ring_window_rails(
     backend: TritonAttnBackend,
     req_pool_indices: torch.Tensor,

@@ -3384,7 +3384,7 @@ class KVCacheConfigurator:
         # The pool adds one padding page.
         ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
         logger.info(
-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+            "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
             rows,
             ring_bytes / (1 << 30),
         )

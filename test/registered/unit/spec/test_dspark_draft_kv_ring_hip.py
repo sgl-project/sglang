@@ -31,6 +31,12 @@ from sglang.srt.speculative.dspark_components import dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
     rocm_dspark_gqa_ring_unsupported_reason,
 )
+from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
+    TargetHiddenKvInjector,
+)
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    TargetVerifyExecutor,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -38,6 +44,8 @@ from sglang.test.test_utils import CustomTestCase, published_topology
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 POOL, WINDOW = 16, 64
+# Pool ids a reverted writer would use instead of ring rows.
+POOL_ID = 9999
 GQA_DRAFT = SimpleNamespace(
     architectures=["DSparkDraftModel"],
     layer_types=["sliding_attention"] * 5,
@@ -90,6 +98,49 @@ def _make_triton_backend(*, window):
         patch.object(triton_backend, "mambaish_config", return_value=None),
     ):
         return triton_backend.TritonAttnBackend(model_runner=runner)
+
+
+class _RecordingRing:
+    """Ring rows are 1000 + position for prefill and 2000 + position for verify."""
+
+    def __init__(self):
+        self.calls = []
+
+    def extend_locs(self, *, req_pool_indices, positions, extend_lens, seq_ends):
+        self.calls.append(("extend", req_pool_indices, extend_lens, seq_ends))
+        return 1000 + positions.to(torch.int64)
+
+    def block_locs(self, req_pool_indices, positions, block_size):
+        self.calls.append(("block", req_pool_indices, block_size))
+        return 2000 + positions.to(torch.int64)
+
+
+class _PoolPlan:
+    def write_ids(self, runner_ids, *, cols=None, kind=None):
+        return torch.full((32,), POOL_ID, dtype=torch.int64)
+
+
+def _ring_injector(*, block):
+    """A real injector whose draft model records each KV write."""
+    writes = []
+    plan = _PoolPlan()
+    injector = TargetHiddenKvInjector(
+        draft_model=SimpleNamespace(
+            is_mrope_enabled=False,
+            write_target_hidden_kv=lambda **kw: writes.append(kw),
+        ),
+        draft_model_runner=SimpleNamespace(token_to_kv_pool=object(), runner_ids=None),
+        model_runner=SimpleNamespace(
+            device="cpu",
+            prefill_attention_backend_str="torch_native",
+            runner_ids=SimpleNamespace(own_plan=lambda batch: plan),
+        ),
+        device="cpu",
+        verify_num_draft_tokens=block,
+        block_pos_offsets=torch.arange(block),
+    )
+    injector.draft_kv_ring = _RecordingRing()
+    return injector, plan, writes
 
 
 def _reason(draft=GQA_DRAFT, verify_mode="static", **overrides):
@@ -331,6 +382,86 @@ class TestDSparkDraftKVRingHipUnit(CustomTestCase):
         self.assertIs(backend.gqa_draft_kv_ring_hip, ring)
         self.assertTrue(backend.verify_reads_window_kv_only)
         self.assertEqual(rails["swa"].kv_indptr.tolist(), [0, 3, 8])
+
+    def test_prefill_and_verify_writers_address_the_ring(self):
+        """Prefill and verify commit must write draft KV to ring rows, not pool ids, keeping partial acceptance."""
+        block = 4
+        injector, plan, writes = _ring_injector(block=block)
+        slots = torch.tensor([1, 2], dtype=torch.int64)
+        placement = injector.place_prefill(
+            SimpleNamespace(
+                extend_lens=[3, 2],
+                prefix_lens=[0, 4],
+                out_cache_loc=torch.zeros(5, dtype=torch.int64),
+                req_pool_indices=slots,
+            )
+        )
+        self.assertEqual(placement.cache_loc.tolist(), [1000, 1001, 1002, 1004, 1005])
+        kind, _, extend_lens, seq_ends = injector.draft_kv_ring.calls[0]
+        self.assertEqual(kind, "extend")
+        self.assertEqual(extend_lens.tolist(), [3, 2])
+        self.assertEqual(seq_ends.tolist(), [3, 6])
+
+        executor = TargetVerifyExecutor(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    model_config=SimpleNamespace(hf_text_config=SimpleNamespace())
+                ),
+                random_seed=0,
+            ),
+            gamma=block - 1,
+            verify_num_draft_tokens=block,
+            model_runner=None,
+            kv_injector=injector,
+            tp_sync=None,
+        )
+        positions_2d = torch.tensor([[3, 4, 5, 6], [6, 7, 8, 9]])
+        commit_lens = torch.tensor([2, 1], dtype=torch.int32)
+        executor.commit_hidden(
+            batch=SimpleNamespace(req_pool_indices=slots),
+            layout=None,
+            hidden_strided=None,
+            verify_window=SimpleNamespace(
+                positions_2d=positions_2d,
+                verify_cache_loc_2d=torch.empty(2, block),
+                iteration_ids=plan,
+            ),
+            logits_output=SimpleNamespace(hidden_states=torch.zeros(2 * block, 8)),
+            commit_lens=commit_lens,
+            bs=2,
+            run_compact=False,
+        )
+        self.assertEqual(injector.draft_kv_ring.calls[-1][0], "block")
+        self.assertEqual(injector.draft_kv_ring.calls[-1][2], block)
+        (write,) = writes
+        self.assertTrue(
+            torch.equal(write["cache_loc"], 2000 + positions_2d.reshape(-1))
+        )
+        self.assertTrue(torch.equal(write["cache_loc_2d"], 2000 + positions_2d))
+        self.assertEqual(write["commit_lens"].tolist(), [2, 1])
+        # iteration_ids=None leaves no pool-addressed SWA write beside the ring rows.
+        self.assertIsNone(write["swa_loc"])
+
+    def test_alloc_memory_pool_hands_the_ring_to_injector_and_proposer(self):
+        """The worker's ring reaches the KV injector and the draft proposer, the two ring writers."""
+        ring = object()
+        with (
+            _draft_worker() as worker,
+            patch.object(
+                dspark_worker_v2,
+                "maybe_build_dspark_draft_kv_ring",
+                lambda **kwargs: ring,
+            ),
+        ):
+            worker._draft_worker.alloc_memory_pool = lambda **kwargs: None
+            worker.model_runner.req_to_token_pool = SimpleNamespace(
+                req_to_token=torch.zeros(4, 1)
+            )
+            worker.draft_model_runner.token_to_kv_pool = None
+            worker.alloc_memory_pool()
+        self.assertIs(worker.draft_kv_ring, ring)
+        self.assertIs(worker._kv_injector.draft_kv_ring, ring)
+        self.assertIs(worker._proposer.draft_kv_ring, ring)
 
     def test_ring_hicache_plan_and_non_last_pp_rank_init(self):
         """A ring worker plans no HiCache host copy, and non-last PP ranks initialize draft_kv_ring=None."""

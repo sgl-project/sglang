@@ -1091,7 +1091,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         resolve_rocm_dspark_draft_kv_ring,
     )
 
-    resolve_rocm_dspark_draft_kv_ring(server_args, _load_draft_hf_config)
+    resolve_rocm_dspark_draft_kv_ring(
+        server_args=server_args, load_draft_hf_config=_load_draft_hf_config
+    )
 
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,

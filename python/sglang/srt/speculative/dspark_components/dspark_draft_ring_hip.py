@@ -19,13 +19,17 @@ from sglang.srt.speculative.dflash_utils import (
 )
 
 if TYPE_CHECKING:
+    import torch
+    from transformers import PretrainedConfig
+
+    from sglang.srt.mem_cache.memory_pool import KVCache
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
 
 
 def resolve_rocm_dspark_draft_kv_ring(
-    server_args: ServerArgs, load_draft_hf_config: Callable[[Any], Any]
+    *, server_args: ServerArgs, load_draft_hf_config: Callable[[Any], Any]
 ) -> None:
     # The switch turns the ring on or fails the launch with the reason.
     # Runs after the draft backend is final; the draft config loads only if allowed.
@@ -110,10 +114,10 @@ def rocm_dspark_gqa_ring_unsupported_reason(
 
 def maybe_build_dspark_draft_kv_ring(
     *,
-    draft_hf_config,
-    draft_pool,
+    draft_hf_config: PretrainedConfig,
+    draft_pool: KVCache,
     req_to_token_rows: int,
-    device,
+    device: torch.device,
     log_rank_zero: bool,
 ) -> Optional[DFlashDraftKVRing]:
     if not get_spec().speculative_dflash_draft_kv_ring:

@@ -216,7 +216,7 @@ def _fill_ring_window_meta(
             BLOCK_BS=block_bs,
         )
         return kv_lens, starts
-    # Nonnegative int64, so each kv_len stays within [0, window] and the offsets in bound.
+    # Nonnegative int64, so each kv_len stays within [0, window] and offsets in bound.
     lens = seq_lens[:bs].to(torch.int64).clamp_min(0)
     floors = min_pos.index_select(0, req_slots.to(torch.int64)).to(torch.int64)
     starts = torch.maximum(floors, lens - window).clamp_min(0)
