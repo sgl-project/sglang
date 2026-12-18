@@ -112,7 +112,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 **RTX PRO 6000, RTX 5090 and DGX Spark.** Each runs on one GPU at TP1 / EP1 with the FA4 attention backend and the default BF16 GEMM backend, which on these GPUs adds small-batch decode GEMVs. The DSpark recipes verify 8 draft tokens per step and turn on four `SGLANG_OPT_*` speculative-decoding optimizations; on RTX PRO 6000 and RTX 5090 they cap `--max-running-requests` at 4. RTX 5090 (32 GB) caps the context at 65536 tokens for Balanced and 32768 for DSpark to fit its KV pool. DGX Spark sets `MAX_JOBS=4` and `--mem-fraction-static 0.45`. Each of these six recipes scored 93.6–94.2% on all 1319 gsm8k questions as printed.
 
-**AMD.** MI350X and MI355X (both gfx950) run the same recipes, on the Triton attention backend with `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, because the image's default INT8 quick reduce is lossy. Other ROCm GPUs refuse at launch. For PD, use the NiXL transfer backend: it matched a colocated server token for token, while Mooncake over TCP did not.
+**AMD.** MI350X and MI355X (both gfx950) run the same recipes, on the Triton attention backend with `ROCM_QUICK_REDUCE_QUANTIZATION=NONE`, because the image's default INT8 quick reduce is lossy. Other ROCm GPUs refuse at launch. For PD, use the NIXL transfer backend: it matched a colocated server token for token, while Mooncake over TCP did not.
 
 **TPU7x.** One TPU7x host (4 chips, 8 TensorCores) runs TP8 / EP8 on sglang-torchtpu. The first start compiles the serving shapes (about 10 minutes); later starts reuse the compilation cache.
 

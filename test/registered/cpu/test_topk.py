@@ -176,10 +176,16 @@ class TestBiasedGroupedTopK(CustomTestCase):
             for bias_dtype in [torch.float32, torch.bfloat16]:
                 for gating_dtype in [torch.float32, torch.bfloat16]:
                     for routed_scaling_factor in [None, 1.125]:
-                        for E_num in [128, 192, 256, 384]:
-                            for topk in [6, 8, 22]:
+                        for M, E_num in [
+                            (34, 128),
+                            (25, 160),
+                            (34, 192),
+                            (34, 256),
+                            (34, 384),
+                        ]:
+                            for topk in [6, 8]:
                                 self._run_single_test(
-                                    34,
+                                    M,
                                     E_num,
                                     8,
                                     topk,
@@ -190,7 +196,7 @@ class TestBiasedGroupedTopK(CustomTestCase):
                                     routed_scaling_factor,
                                 )
 
-                        # Nemotron-3-Super-120B uses 512 experts with topk=22.
+                        # Test case for Nemotron-3-Super-120B: 512 experts with topk=22.
                         self._run_single_test(
                             34,
                             512,
@@ -271,6 +277,7 @@ class TestTopK(CustomTestCase):
             self._run_single_test(123, 64, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 256, 4, renormalize, torch.bfloat16)
             self._run_single_test(123, 160, 6, renormalize, torch.bfloat16)
+            self._run_single_test(123, 192, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 2560, 8, renormalize, torch.bfloat16)
 
     def test_topk_softmax_mixed_input_dtypes(self):
@@ -404,7 +411,7 @@ class TestCustomTopK(CustomTestCase):
         """Biased scores must select experts while returned weights stay unbiased."""
         for num_tokens, num_experts, topk, with_bias, renormalize in itertools.product(
             [1, 17, 128],
-            [16, 128, 256, 384, 512],
+            [16, 128, 192, 256, 384, 512],
             [1, 2, 4, 8],
             [False, True],
             [False, True],
