@@ -136,19 +136,6 @@ def _undo_failed_move(
             module.__dict__[_PARTIAL_MOVE_ATTR] = mark_before
 
 
-def _mark_partial_move(
-    module: nn.Module, *, device: torch.device, dtype: torch.dtype | None
-) -> None:
-    if any(
-        _same_device(tensor.device, device)
-        for tensor in chain(module.parameters(), module.buffers())
-    ):
-        _set_partial_move_mark(module, dtype=dtype)
-    elif module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
-        # pointed back whole; a dtype an earlier failure left mixed stays pending
-        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
-
-
 def _set_partial_move_mark(module: nn.Module, *, dtype: torch.dtype | None) -> None:
     # a failure without a dtype keeps the cast an earlier failure left pending
     if dtype is not None or _PARTIAL_MOVE_ATTR not in module.__dict__:
