@@ -863,6 +863,12 @@ def _use_attn_tp_ngram() -> bool:
     return is_dp_attention_enabled() and envs.SGLANG_USE_ATTN_TP_NGRAM.get()
 
 
+# PLE on DEP decode: SHARED_DP_ROLE makes TP rank 0 the node table's creator and the other ranks attachers
+# (--ple-offload-backend shared); AB_SYMM allocates the lookup output in symmetric memory on attention-TP ranks.
+_PLE_SHARED_DP_ROLE = os.environ.get("SGLANG_Q38_PLE_SHARED_DP_ROLE") == "1"
+_PLE_AB_SYMM = os.environ.get("SGLANG_Q38_PLE_AB_SYMM") == "1"
+
+
 class Qwen4ExpPLEGroupedNorm(nn.Module):
     def __init__(
         self,
@@ -1315,6 +1321,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # table so the generic loader does not stage it back to GPU unnecessarily.
         self.quant_method = None
 
+        if _PLE_SHARED_DP_ROLE and backend == "shared" and self.use_attn_tp_group and is_dp_attention_enabled():
+            # One DEP server holds the node's table: TP rank 0 creates it, the other ranks attach.
+            shared_role = "creator" if get_parallel().tp_rank == 0 else "attacher"
         source_weight = embedding.weight
         tag = (
             f"rows{self.shard_indices.org_vocab_start_index}"
@@ -1366,7 +1375,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self, shape: Tuple[int, ...], device: torch.device
     ) -> torch.Tensor:
         allocation_context = nullcontext()
-        if self.tp_size > 1:
+        if self.tp_size > 1 or (_PLE_AB_SYMM and self.use_attn_tp_group):
             allocation_context = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
