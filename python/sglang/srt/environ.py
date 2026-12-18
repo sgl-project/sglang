@@ -1763,6 +1763,11 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # Kernel choices of `--mm-attention-backend auto`, one file per GPU and
+    # software stack; set to an empty string to measure on every start.
+    SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR = EnvStr(
+        lambda: _default_cache_subdir("vision_attention_auto")
+    )
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
@@ -2970,6 +2975,7 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    SGLANG_REQUIRED_PLUGINS = EnvTuple(())
     # Keep the legacy exact "1" check in sync with the simulator bootstrap.
     SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
