@@ -62,8 +62,42 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
-        # Kept across one eviction walk; without session refs no priority changes mid-walk.
+        # Persistent lazy min-heaps keyed by session_ref_eviction_strategy(node).
+        self._device_eviction_heap: Optional[list] = None
+        self._evict_device_heap: list = []
         self._host_eviction_heap: Optional[list] = None
+        self._declined_device_nodes: list[UnifiedTreeNode] = []
+
+    def reset_eviction_state(self) -> None:
+        self._device_eviction_heap = None
+        self._evict_device_heap = []
+        self._host_eviction_heap = None
+        self._declined_device_nodes.clear()
+
+    def _supports_persistent_heap(self) -> bool:
+        return bool(
+            getattr(self.tree_core.eviction_strategy, "monotonic_priority", False)
+        )
+
+    def _push_leaf_if_active(self, heap: Optional[list], node: UnifiedTreeNode) -> None:
+        if heap is not None and self.session_ref_eviction_strategy is not None:
+            heapq.heappush(heap, (self.session_ref_eviction_strategy(node), node))
+
+    def _ensure_persistent_heap(
+        self,
+        heap: Optional[list],
+        leaves: set[UnifiedTreeNode],
+    ) -> list:
+        """Return a bounded persistent lazy heap, or build a fresh one."""
+        if (
+            not self._supports_persistent_heap()
+            or heap is None
+            or len(heap) > 2 * len(leaves) + 64
+        ):
+            rebuilt = [(self.session_ref_eviction_strategy(n), n) for n in leaves]
+            heapq.heapify(rebuilt)
+            return rebuilt
+        return heap
 
     def _ensure_eviction_strategy(self) -> None:
         if self.session_ref_eviction_strategy is None:
@@ -71,12 +105,27 @@ class FullComponent(TreeComponent):
                 self.tree_core.eviction_strategy.get_priority
             )
 
+    def _on_session_ref_decreased(self, node: UnifiedTreeNode) -> None:
+        if self.session_ref_eviction_strategy is None:
+            return
+        if (
+            self._device_eviction_heap is not None
+            and self.tree_core._is_device_walk_candidate(node)
+        ):
+            self._push_leaf_if_active(self._device_eviction_heap, node)
+        if (
+            self._host_eviction_heap is not None
+            and node in self.tree_core.evictable_host_leaves
+        ):
+            self._push_leaf_if_active(self._host_eviction_heap, node)
+
     def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
         node = leaf
         while node is not None and node is not self.tree_core.root_node:
             cd = node.component_data[self.component_type]
             assert cd.session_ref > 0
             cd.session_ref -= 1
+            self._on_session_ref_decreased(node)
             node = node.parent
 
     def _advance_session_coverage(
@@ -111,6 +160,7 @@ class FullComponent(TreeComponent):
             cd = node.component_data[self.component_type]
             assert cd.session_ref > 0
             cd.session_ref -= 1
+            self._on_session_ref_decreased(node)
             node = node.parent
 
     def create_match_validator(
@@ -193,11 +243,12 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
-        self._evict_device_heap = [
-            (self.session_ref_eviction_strategy(n), n)
-            for n in self.tree_core.evictable_device_leaves
-        ]
-        heapq.heapify(self._evict_device_heap)
+        self._declined_device_nodes.clear()
+        self._evict_device_heap = self._ensure_persistent_heap(
+            self._device_eviction_heap, self.tree_core.evictable_device_leaves
+        )
+        if self._supports_persistent_heap():
+            self._device_eviction_heap = self._evict_device_heap
 
     def _evict_device_next_node(
         self,
@@ -213,30 +264,49 @@ class FullComponent(TreeComponent):
             and lv.parent is not None
             and self.tree_core._is_device_walk_candidate(lv.parent)
         ):
-            heapq.heappush(
-                self._evict_device_heap,
-                (self.session_ref_eviction_strategy(lv.parent), lv.parent),
-            )
+            self._push_leaf_if_active(self._evict_device_heap, lv.parent)
         self._evict_device_last_node = None
-        while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
-            _, x = heapq.heappop(self._evict_device_heap)
-            if not self.tree_core._is_device_walk_candidate(x):
+        heap = self._evict_device_heap
+        is_candidate = self.tree_core._is_device_walk_candidate
+        get_prio = self.session_ref_eviction_strategy
+        persistent = self._supports_persistent_heap()
+        while tracker[ct] < self._evict_device_request_cnt and heap:
+            prio, x = heapq.heappop(heap)
+            if not is_candidate(x):
                 continue
+            if persistent:
+                cur_prio = get_prio(x)
+                if cur_prio != prio:
+                    heapq.heappush(heap, (cur_prio, x))
+                    continue
             self._evict_device_last_node = x
             return x.id
         return None
 
     def _evict_device_end(self) -> None:
+        if self._supports_persistent_heap() and self._device_eviction_heap is not None:
+            for n in self._declined_device_nodes:
+                if n in self.tree_core.evictable_device_leaves:
+                    self._push_leaf_if_active(self._device_eviction_heap, n)
+        else:
+            self._device_eviction_heap = None
+            self._host_eviction_heap = None
+        self._declined_device_nodes.clear()
         self._evict_device_heap = []
         self._evict_device_last_node = None
-        self._host_eviction_heap = None
+
+    def on_device_leaf_added(self, node: UnifiedTreeNode) -> None:
+        self._push_leaf_if_active(self._device_eviction_heap, node)
+
+    def on_device_drop_declined(self, node: UnifiedTreeNode) -> None:
+        if self._device_eviction_heap is not None:
+            if self.is_evict_device_ongoing:
+                self._declined_device_nodes.append(node)
+            else:
+                self._push_leaf_if_active(self._device_eviction_heap, node)
 
     def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
-        if self._host_eviction_heap is not None:
-            heapq.heappush(
-                self._host_eviction_heap,
-                (self.session_ref_eviction_strategy(node), node),
-            )
+        self._push_leaf_if_active(self._host_eviction_heap, node)
 
     def drive_host_eviction(
         self,
@@ -250,27 +320,29 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         if tracker[self.component_type] >= num_tokens:
             return
-        if self._host_eviction_heap is None:
-            self._host_eviction_heap = [
-                (self.session_ref_eviction_strategy(n), n)
-                for n in self.tree_core.evictable_host_leaves
-            ]
-            heapq.heapify(self._host_eviction_heap)
-        heap = self._host_eviction_heap
+        host_leaves = self.tree_core.evictable_host_leaves
+        heap = self._ensure_persistent_heap(self._host_eviction_heap, host_leaves)
+        persistent = self._supports_persistent_heap()
+        # Keep _host_eviction_heap active for the loop so _evict_host_leaf
+        # collapsing a parent triggers on_host_leaf_added onto this heap.
+        self._host_eviction_heap = heap
         ct = self.component_type
+        get_prio = self.session_ref_eviction_strategy
         try:
             while tracker[ct] < num_tokens and heap:
-                _, x = heapq.heappop(heap)
-                if x not in self.tree_core.evictable_host_leaves:
+                prio, x = heapq.heappop(heap)
+                if x not in host_leaves:
                     continue
+                if persistent:
+                    cur_prio = get_prio(x)
+                    if cur_prio != prio:
+                        heapq.heappush(heap, (cur_prio, x))
+                        continue
                 self.tree_core._evict_host_leaf(
                     x, tracker, device_frees, host_frees, cache_actions=cache_actions
                 )
         finally:
-            if not (
-                self.is_evict_device_ongoing
-                and not self.tree_core.enable_session_radix_cache
-            ):
+            if not persistent:
                 self._host_eviction_heap = None
 
     def acquire_component_lock(
@@ -457,9 +529,12 @@ class FullComponent(TreeComponent):
             offset = 0
             for n in loaded:
                 cd = n.component_data[ct]
+                was_evicted = cd.value is None
                 n_len = len(cd.host_value)
                 cd.value = device_indices[offset : offset + n_len].clone()
                 offset += n_len
+                if was_evicted and n.parent is not None:
+                    n.parent.device_child_count += 1
                 # Full uses leaf sets, not LRU. A value materialized under
                 # lock is protected; the last release moves it to evictable.
                 ledger = self.reclaimable_value_len(n)
@@ -467,7 +542,10 @@ class FullComponent(TreeComponent):
                     self.tree_core.component_protected_size_[ct] += ledger
                 else:
                     self.tree_core.component_evictable_size_[ct] += ledger
+            for n in loaded:
                 self.tree_core._update_evictable_leaf_sets(n)
+            if loaded and loaded[0].parent is not None:
+                self.tree_core._update_evictable_leaf_sets(loaded[0].parent)
 
             self.tree_core._update_evictable_leaf_sets(node)
 

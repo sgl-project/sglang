@@ -155,6 +155,10 @@ class UnifiedTreeNode:
         self.write_through_pending_id: Optional[int] = None
         # Queued for its demote by the running write-back eviction walk.
         self.write_back_queued = False
+        # Maintained O(1) counts of direct children holding device Full KV
+        # (and those additionally write_back_queued) for leaf/walk checks.
+        self.device_child_count: int = 0
+        self.queued_device_child_count: int = 0
         # Anchor NodeId of an in-flight H->D load-back reading this node's
         # host slots; such host copies must not be reclaimed until the ack.
         self.load_back_pending_id: Optional[int] = None
@@ -565,6 +569,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             if component.is_evict_device_ongoing:
                 component.evict_device_end()
+        self.components_by_type[BASE_COMPONENT_TYPE].reset_eviction_state()
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
         # Maintains the NodeId -> active tree node mapping.
@@ -1707,6 +1712,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             component.redistribute_on_node_split(new_parent=new_node, child=child)
         new_node.parent.children[key.child_key(self.page_size)] = new_node
+        if child.component_data[BASE_COMPONENT_TYPE].value is not None:
+            new_node.device_child_count = 1
+            if child.write_back_queued:
+                new_node.queued_device_child_count = 1
+                new_node.parent.queued_device_child_count -= 1
 
         # Buffer-mode dependencies are tracked by the cache, without an ack here.
         action: Optional[CacheAction | ComponentAction] = None
@@ -1764,6 +1774,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node.rotation_base = rotation_base
         new_node.component_data[BASE_COMPONENT_TYPE].value = value.clone()
         parent.children[key.child_key(self.page_size)] = new_node
+        parent.device_child_count += 1
         self.component_evictable_size_[BASE_COMPONENT_TYPE] += self.components_by_type[
             BASE_COMPONENT_TYPE
         ].reclaimable_value_len(new_node)
@@ -1787,6 +1798,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         cd = node.component_data[ct]
         assert cd.value is None
         cd.value = fresh_value.clone()
+        if node.parent is not None:
+            node.parent.device_child_count += 1
         n = self.components_by_type[ct].reclaimable_value_len(node)
         if cd.lock_ref > 0:
             self.component_protected_size_[ct] += n
@@ -1806,7 +1819,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _update_evictable_leaf_sets(self, node: UnifiedTreeNode) -> None:
         """Update both device and host leaf sets for a node."""
         if self._is_device_leaf(node):
-            self.evictable_device_leaves.add(node)
+            if node not in self.evictable_device_leaves:
+                self.evictable_device_leaves.add(node)
+                self.components_by_type[BASE_COMPONENT_TYPE].on_device_leaf_added(node)
         else:
             self.evictable_device_leaves.discard(node)
 
@@ -2096,6 +2111,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         )
         node.write_back_queued = True
         self._write_back_queued_count += 1
+        if node.parent is not None:
+            node.parent.queued_device_child_count += 1
         if covered:
             for covered_node in covered:
                 if covered_node is not node:
@@ -2166,6 +2183,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node.load_back_pending_id is not None or any(
             cd.lock_ref > 0 or cd.host_lock_ref > 0 for cd in node.component_data
         ):
+            self.components_by_type[BASE_COMPONENT_TYPE].on_device_drop_declined(node)
             return result
         descendants: list[UnifiedTreeNode] = []
         stack = list(node.children.values())
@@ -2178,6 +2196,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     cd.lock_ref > 0 or cd.host_lock_ref > 0 for cd in cur.component_data
                 )
             ):
+                self.components_by_type[BASE_COMPONENT_TYPE].on_device_drop_declined(
+                    node
+                )
                 return result
             descendants.append(cur)
             stack.extend(cur.children.values())
@@ -2436,6 +2457,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if node.write_back_queued:
             node.write_back_queued = False
             self._write_back_queued_count -= 1
+            if node.parent is not None:
+                node.parent.queued_device_child_count -= 1
         trigger = self.components_by_type[BASE_COMPONENT_TYPE]
         self._evict_component_and_detach_lru(
             node,
@@ -2498,6 +2521,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Now that all components (including SWA which depends on Full.value)
         # have been freed, we can safely tombstone Full.value.
         # This is deferred from evict_component because free_swa needs it.
+        had_full = node.component_data[BASE_COMPONENT_TYPE].value is not None
         if (
             target is EvictLayer.DEVICE
             and trigger.component_type == BASE_COMPONENT_TYPE
@@ -2507,7 +2531,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if EvictLayer.DEVICE in target and base_evicted:
             node.component_data[BASE_COMPONENT_TYPE].value = None
 
+        full_tombstoned = (
+            had_full and node.component_data[BASE_COMPONENT_TYPE].value is None
+        )
+        if full_tombstoned and node.parent is not None:
+            node.parent.device_child_count -= 1
+            if node.write_back_queued:
+                node.parent.queued_device_child_count -= 1
+
         self._update_evictable_leaf_sets(node)
+        if (
+            full_tombstoned
+            and trigger.component_type != BASE_COMPONENT_TYPE
+            and node.parent is not None
+        ):
+            self._update_evictable_leaf_sets(node.parent)
 
     def _is_cascade_evict_leaf(self, node: UnifiedTreeNode, target: EvictLayer) -> bool:
         if target == EvictLayer.DEVICE:
@@ -2561,6 +2599,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key = node.key.child_key(self.page_size)
         v = node.parent.children.pop(key, None)
         assert v == node
+        if node.component_data[BASE_COMPONENT_TYPE].value is not None:
+            node.parent.device_child_count -= 1
         # Deleted nodes must not linger in duplicate tracking as ghosts.
         self.full_host_duplicates.pop(node.id, None)
         self._unregister_node(node)
@@ -2702,15 +2742,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         Only the Full (base) component is required; auxiliary components
         (Mamba, SWA) are not mandatory for D-leaf membership."""
-        ct = BASE_COMPONENT_TYPE
-        if node is self.root_node or node.evicted:
+        if node is self.root_node or node.evicted or node.device_child_count > 0:
             return False
         if any(cd.lock_ref > 0 for cd in node.component_data):
-            return False
-        if any(
-            child.component_data[ct].value is not None
-            for child in node.children.values()
-        ):
             return False
         return True
 
@@ -2723,11 +2757,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _is_evictable_after_queued_children(self, node: UnifiedTreeNode) -> bool:
         """D-leaf once the queued victims below it are demoted."""
-        ct = BASE_COMPONENT_TYPE
         if (
             node is self.root_node
             or node.evicted
             or node.write_back_queued
+            or node.device_child_count != node.queued_device_child_count
             or any(cd.lock_ref > 0 for cd in node.component_data)
             or (
                 node.write_through_pending_id is not None
@@ -2735,10 +2769,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         ):
             return False
-        return all(
-            child.component_data[ct].value is None or child.write_back_queued
-            for child in node.children.values()
-        )
+        return True
 
     def _is_device_walk_candidate(self, node: UnifiedTreeNode) -> bool:
         """The Full device walk may take the node: an unqueued D-leaf, or
@@ -3464,14 +3495,32 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
         if self.root_node.parent is not None:
             E("[Root] root has a parent pointer")
-        # Parent ↔ child bidirectional consistency
+        # Parent ↔ child bidirectional consistency and child device counters
         for node in all_nodes:
+            exp_dev_children = 0
+            exp_queued_children = 0
             for child in node.children.values():
                 if child.parent is not node:
                     pid = child.parent.id if child.parent else None
                     E(f"[Tree] child {child.id} parent={pid}, expected {node.id}")
                 if child.key is None:
                     E(f"[Tree] node {child.id} has no key")
+                if child.component_data[FCT].value is not None:
+                    exp_dev_children += 1
+                    if child.write_back_queued:
+                        exp_queued_children += 1
+                elif child.write_back_queued:
+                    E(f"[Tree] evicted child {child.id} has write_back_queued=True")
+            if node.device_child_count != exp_dev_children:
+                E(
+                    f"[Tree] node {node.id} device_child_count="
+                    f"{node.device_child_count} != {exp_dev_children}"
+                )
+            if node.queued_device_child_count != exp_queued_children:
+                E(
+                    f"[Tree] node {node.id} queued_device_child_count="
+                    f"{node.queued_device_child_count} != {exp_queued_children}"
+                )
 
         # ── PART 2: Per-node state machine and leaf qualification ──
         expected_dev_leaves: set[UnifiedTreeNode] = set()
