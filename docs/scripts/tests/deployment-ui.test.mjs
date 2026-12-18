@@ -1114,7 +1114,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(communitySrc, /justifyContent:\s*"center"/);
   assert.match(communitySrc, /typeof n\[v\] === "number" \? n\[v\] : 0/);
   assert.doesNotMatch(communitySrc, /type="checkbox" style=\{\{ marginTop:/);
-  assert.match(cssSource, /\.sg-checkbox-row > input\[type="checkbox"\]\s*\{[^}]*font:\s*inherit;[^}]*margin:\s*0\.13em 0 0 !important;/);
+  assert.match(cssSource, /\.sg-checkbox-row > input\[type="checkbox"\]\s*\{[^}]*font:\s*inherit;[^}]*width:\s*0\.875rem;[^}]*height:\s*0\.875rem;[^}]*margin:\s*0\.08rem 0 0 !important;/);
   assert.doesNotMatch(popularSrc, /aria-label="Previous model"[^>]*>\s*\u2039/);
   assert.doesNotMatch(popularSrc, /aria-label="Next model"[^>]*>\s*\u203a/);
   assert.match(popularSrc, /aria-label="Previous model"[\s\S]{0,160}<svg\b/);
@@ -1247,6 +1247,9 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-mamba-calc code\s*\{[^}]*padding-block:\s*3px !important;/);
   assert.match(cssSource, /\.sgd-builder-section-heading\s*\{[^}]*flex-wrap:\s*wrap;/);
   assert.match(cssSource, /\.sg-command-visualizer\.sg-specbundle :not\(\.sg-checkbox-row\) > input\[type="checkbox"\]\s*\{[^}]*margin:\s*0 !important;/);
+  assert.doesNotMatch(cssSource, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="range"\]\)/);
+  assert.match(cssSource, /#content-container\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*sg-content-shell;/);
+  assert.match(cssSource, /@container sg-content-shell \(max-width: 54rem\)\s*\{\s*#content-side-layout\s*\{\s*display:\s*none !important;\s*\}/);
   const popularModelsCfg = readFileSync(new URL("src/snippets/configs/popular-models.jsx", root), "utf8");
   for (const expectedTag of ['"14 platforms"', '"5 platforms"', '"13 platforms"', '"7 platforms"', '"9 platforms"', '"10 platforms"', '"23 platforms"']) {
     assert.ok(popularModelsCfg.includes(expectedTag), `popular-models.jsx missing ${expectedTag}`);

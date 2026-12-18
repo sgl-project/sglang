@@ -1505,15 +1505,17 @@ const run = async () => {
       });
       await page.waitForTimeout(100);
       const attnZoomR5 = await page.evaluate(() => {
-        const toc = document.querySelector("#table-of-contents-content");
-        const tocLeft = toc ? toc.getBoundingClientRect().left : 9999;
-        const maxTableRight = Math.max(0, ...[...document.querySelectorAll(".prose table")].map((t) => t.getBoundingClientRect().right));
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
+        const overflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
         document.documentElement.style.zoom = "";
-        return { tocLeft: Math.round(tocLeft), maxTableRight: Math.round(maxTableRight) };
+        return { tocHidden, caW, overflowX };
       });
       record(
-        "Attention Backend zoom 1.5 (Round-5): tables stay clear of right TOC rail",
-        attnZoomR5.maxTableRight <= attnZoomR5.tocLeft - 4,
+        "Attention Backend zoom 1.5 (Round-5): right TOC hides so main content expands without overflow",
+        attnZoomR5.tocHidden && attnZoomR5.caW >= 600 && attnZoomR5.overflowX <= 0,
         JSON.stringify(attnZoomR5),
       );
 
@@ -1523,15 +1525,19 @@ const run = async () => {
       });
       await page.waitForTimeout(100);
       const diffZoomR5 = await page.evaluate(() => {
+        const side = document.querySelector("#content-side-layout");
+        const ca = document.querySelector("#content-area");
+        const tocHidden = !side || getComputedStyle(side).display === "none";
+        const caW = ca ? Math.round(ca.getBoundingClientRect().width) : 0;
         const heading = document.querySelector(".sgd-builder-section-heading");
         const overflow = heading ? heading.scrollWidth - heading.clientWidth : 99;
         const navTablists = document.querySelectorAll('nav[role="tablist"]').length;
         document.documentElement.style.zoom = "";
-        return { overflow, navTablists };
+        return { tocHidden, caW, overflow, navTablists };
       });
       record(
-        "Diffusion Builder zoom 1.5 (Round-5): zero heading clip and zero <nav role=tablist>",
-        diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
+        "Diffusion Builder zoom 1.5 (Round-5): right TOC hides, wide main content, zero heading clip and zero <nav role=tablist>",
+        diffZoomR5.tocHidden && diffZoomR5.caW >= 600 && diffZoomR5.overflow <= 1 && diffZoomR5.navTablists === 0,
         JSON.stringify(diffZoomR5),
       );
 
@@ -1610,14 +1616,17 @@ const run = async () => {
         const cb = document.querySelector('.sg-specbundle label.sg-checkbox-row > input[type="checkbox"]');
         const rg = document.querySelector('.sg-specbundle [role="radiogroup"]');
         const lblId = rg ? rg.getAttribute("aria-labelledby") : null;
+        const trimmedInputs = [...document.querySelectorAll('.sg-specbundle input:not([type="checkbox"]):not([type="radio"])')]
+          .filter((el) => getComputedStyle(el).textBoxTrim === "trim-both").length;
         return {
           cbMarginTop: cb ? parseFloat(getComputedStyle(cb).marginTop) : 0,
           hasRadiogroupLabel: Boolean(lblId && document.getElementById(lblId)),
+          trimmedInputs,
         };
       });
       record(
-        "SpecBundle Usage (Round-5): checkbox optical margin preserved and radiogroup aria-labelledby wired",
-        sbA11yR5.cbMarginTop > 0.5 && sbA11yR5.hasRadiogroupLabel,
+        "SpecBundle Usage (Round-5): checkbox optical margin, radiogroup label, and unclipped input descenders/commas",
+        sbA11yR5.cbMarginTop >= 1.0 && sbA11yR5.cbMarginTop <= 1.6 && sbA11yR5.hasRadiogroupLabel && sbA11yR5.trimmedInputs === 0,
         JSON.stringify(sbA11yR5),
       );
 

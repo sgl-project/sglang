@@ -273,6 +273,23 @@
   color: #a1a1a1 !important;
 }
 
+/* Hide the right TOC rail whenever the main content shell narrows (1280px laptops,
+ * 125%-150% zoom, or 24px text zoom) so main content stays wide and readable. */
+#content-container {
+  container-type: inline-size;
+  container-name: sg-content-shell;
+}
+
+@container sg-content-shell (max-width: 54rem) {
+  #content-side-layout {
+    display: none !important;
+  }
+
+  #content-area {
+    width: 100% !important;
+  }
+}
+
 /* Cookbook directory and cards (/src/snippets/_model_directory.jsx). */
 .sgc-anchor-targets {
   position: relative;
@@ -1152,16 +1169,6 @@ html.dark .sg-command-visualizer input[type="range"],
   .sg-mamba-calc,
   .sg-modal-box
 ) :is(button, a) :is(span, div):has(> svg) > span:not(:has(*)),
-:is(
-  .sg-command-visualizer,
-  .sgd-command-builder,
-  .sg-community-notes,
-  .sgc-dir,
-  .sg-specbundle,
-  .sg-agentx,
-  .sg-mamba-calc,
-  .sg-modal-box
-) input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
 .sg-command-visualizer .sg-command-select-value,
 .sg-command-visualizer .sg-command-select-option-label,
 .sgd-builder-select-value,
@@ -1241,9 +1248,9 @@ html.dark .sg-command-visualizer input[type="range"],
 .sg-checkbox-row > input[type="checkbox"] {
   flex-shrink: 0;
   font: inherit;
-  width: 1.1667em;
-  height: 1.1667em;
-  margin: 0.13em 0 0 !important;
+  width: 0.875rem;
+  height: 0.875rem;
+  margin: 0.08rem 0 0 !important;
   accent-color: #D45D44;
   cursor: pointer;
 }
