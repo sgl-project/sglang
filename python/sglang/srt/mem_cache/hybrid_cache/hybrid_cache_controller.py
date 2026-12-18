@@ -551,7 +551,7 @@ class HybridCacheController(BaseHiCacheController):
                 "Restart with this backend selected to create compatible host pools."
             )
         enable_pp_ticket = (
-            self.host_memory_mode == "buffer_only"
+            self.host_memory_mode in ("buffer_only", "hybrid")
             and self.pp_group is not None
             and torch.distributed.get_world_size(group=self.pp_group) > 1
         )
@@ -589,9 +589,17 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        try:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception:
+            # A resident sidecar allocation can fail after the anchor and
+            # worker threads were created. Leave runtime attach retryable.
+            self.detach_storage_backend()
+            raise
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -1019,9 +1027,10 @@ class HybridCacheController(BaseHiCacheController):
         return domain.can_fit_many_then(domain_requests, (), empty=empty)
 
     def prefetch_rate_limited(self) -> bool:
-        if self.host_memory_mode == "buffer_only" and uses_shared_host_layout(
-            self.mem_pool_host.anchor_entry.host_pool
-        ):
+        if self.host_memory_mode in (
+            "buffer_only",
+            "hybrid",
+        ) and uses_shared_host_layout(self.mem_pool_host.anchor_entry.host_pool):
             # Shared-arena occupancy includes the Full and SWA byte footprint.
             return self.prefetch_tokens_occupied >= self.prefetch_capacity_limit
         return super().prefetch_rate_limited()
@@ -1892,6 +1901,10 @@ class HybridCacheController(BaseHiCacheController):
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+
+        if isinstance(host_pool, HybridHostPool):
+            host_indices = host_pool.physical_indices(host_indices)
         if uses_shared_host_layout(host_pool):
             return host_indices, device_indices
         if write_back_jit and host_pool.can_use_write_back_jit:

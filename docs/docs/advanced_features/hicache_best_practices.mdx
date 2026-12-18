@@ -423,3 +423,81 @@ python3 -m sglang.launch_server \
 
 ***
 *This document will be continuously updated based on community feedback and new features. Contributions and suggestions are welcome!*
+
+## Separate staging and resident host pools
+
+Use `--hicache-host-memory-mode hybrid` to keep frequently used storage pages
+on the host while reserving a separate quota for in-flight transfers.
+For example, the following flags reserve approximately half the device KV
+capacity for staging and one device KV capacity for resident pages.
+
+```bash
+--enable-hierarchical-cache \
+--hicache-storage-backend mooncake \
+--hicache-host-memory-mode hybrid \
+--hicache-buffer-ratio 0.5 \
+--hicache-cache-ratio 1.0 \
+--hicache-write-policy write_through
+```
+
+### Memory budget
+
+`--hicache-buffer-ratio` is an alias for `--hicache-ratio`. In hybrid mode,
+it controls staging. `--hicache-cache-ratio` controls the resident cache.
+Both use the device KV pool size per rank, including participating sidecars.
+Allow for page rounding and metadata, then multiply by local ranks when
+estimating machine RAM. The quotas stay fixed until restart. Free resident
+capacity cannot admit a transfer when staging is full.
+
+If you omit both ratios, staging defaults to 1.2 and residency to 1.0.
+Automatic sizing applies the host-memory budget to the sum and shrinks both
+proportionally. Setting either ratio disables automatic shrinking. Allocation
+still checks available memory. Hybrid mode rejects `--hicache-size`.
+
+Native MHA/MLA pools and their DSA/draft sidecars allocate both quotas in a
+single arena using the configured pinned/RDMA allocator. Account for the full
+arena when budgeting pinned and registered memory. Logical-page-sharded pools
+and specialized layouts without a shared arena copy between staging and a
+separate resident slab. Startup logs report whether a pool shares pages.
+
+### Data flow and eviction
+
+- The resident cache sits on the storage I/O path. Writes still go to storage.
+  With a shared arena, successful storage reads and writes retain a reference
+  to the physical page. In replicated MLA, only storage writers populate the
+  cache on backup. Readers populate their caches on subsequent prefetches.
+- On a hit, a logical staging ID refers to the resident page. The transfer
+  reads it directly, avoiding a remote read and a CPU payload copy. The
+  operation still consumes staging quota and follows existing prefetch
+  thresholds, stop policies and backpressure rules. Logical IDs stay consistent
+  across ranks. Physical IDs resolve independently per pool before I/O.
+- Eviction drops the least recently used cache reference. In-flight operations
+  retain their pages through completion or cancellation, including H2D
+  acknowledgements. A retried read gets a private destination if another
+  reference still owns the page.
+- A prefix hit requires KV and all required `ALL_PAGES` sidecars for each
+  page in one tier. A partial bundle split across tiers may miss. If eviction
+  races a fetch, the fetch retries storage. Missing pages follow the existing
+  incomplete-prefix and recomputation path.
+- Engine flush clears local resident entries. Detaching storage releases
+  cache references. The transfer arena remains allocated for the host pool's
+  lifetime. Both operations preserve shared remote data.
+
+### Support and metrics
+
+Hybrid mode supports `mooncake` and `file`, full-attention KV and `ALL_PAGES`
+sidecars such as DSA indexer and draft pools. It excludes recurrent-state
+and window pools, DCP, decode instances, and unified memory with PP greater
+than one. Prefill CP uses the existing buffer-mode rank consensus.
+
+The storage-prefetch counters include both resident and remote reads. Track
+local activity with the following per-pool metrics.
+
+- `sglang:hicache_resident_capacity_bytes`
+- `sglang:hicache_resident_used_bytes`
+- `sglang:hicache_resident_pages_total{result="hit|miss|evicted"}`
+
+These count physical pool pages. Adding KV and indexer counters would double
+count prompt tokens. Use backend metrics for remote traffic. Compare TTFT,
+CPU bandwidth, pinned memory, and staging shortfalls at a fixed total host
+budget on your target model and parallel configuration.

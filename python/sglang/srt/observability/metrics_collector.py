@@ -2337,6 +2337,7 @@ class StorageMetrics:
     backup_pgs: List[int] = field(default_factory=list)
     prefetch_bandwidth: List[float] = field(default_factory=list)
     backup_bandwidth: List[float] = field(default_factory=list)
+    host_cache: List[dict] = field(default_factory=list)
 
 
 class StorageMetricsCollector(_StatLoggerDIMixin):
@@ -2345,12 +2346,29 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
         labels: Dict[str, str],
     ):
         from prometheus_client import Counter as _PromCounter
+        from prometheus_client import Gauge as _PromGauge
         from prometheus_client import Histogram as _PromHistogram
 
         Counter = self._counter_cls or _PromCounter
+        Gauge = self._gauge_cls or _PromGauge
         Histogram = self._histogram_cls or _PromHistogram
 
         self.labels = labels
+        self.host_cache_capacity_bytes = Gauge(
+            name="sglang:hicache_resident_capacity_bytes",
+            documentation="Capacity of the independent hybrid resident host cache.",
+            labelnames=list(labels.keys()) + ["pool"],
+        )
+        self.host_cache_used_bytes = Gauge(
+            name="sglang:hicache_resident_used_bytes",
+            documentation="Occupied bytes in the hybrid resident host cache.",
+            labelnames=list(labels.keys()) + ["pool"],
+        )
+        self.host_cache_pages = Counter(
+            name="sglang:hicache_resident_pages_total",
+            documentation="Hybrid resident page-cache hits, misses and evictions.",
+            labelnames=list(labels.keys()) + ["pool", "result"],
+        )
 
         self.prefetched_tokens_total = Counter(
             name="sglang:prefetched_tokens_total",
@@ -2595,6 +2613,14 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
             return
 
         assert isinstance(storage_metrics, StorageMetrics)
+        for stats in storage_metrics.host_cache:
+            labels = {**self.labels, "pool": stats["pool"]}
+            self.host_cache_capacity_bytes.labels(**labels).set(stats["capacity_bytes"])
+            self.host_cache_used_bytes.labels(**labels).set(stats["used_bytes"])
+            for result in ("hit", "miss", "evicted"):
+                self.host_cache_pages.labels(**labels, result=result).inc(
+                    stats[f"{result}_pages"]
+                )
 
         for v in storage_metrics.prefetch_pgs:
             self._log_histogram(self.histogram_prefetch_pgs, v)

@@ -45,6 +45,94 @@ def _windowed(pool, full_layers=None, swa_layers=None):
 
 
 class TestHiCacheAutoSize(CustomTestCase):
+    def test_hybrid_defaults_budget_both_pools_and_preserve_the_split(self):
+        from functools import partial
+        from tempfile import TemporaryDirectory
+
+        from sglang.srt.mem_cache.hicache_storage import (
+            HiCacheFile,
+            HiCacheStorageConfig,
+        )
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            build_kv_host_pool,
+        )
+        from sglang.srt.mem_cache.pool_host.hybrid import HybridHostPool
+        from sglang.srt.mem_cache.storage.host_cache import HostCacheStorage
+
+        pool = MHATokenToKVPool(
+            size=128,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=4,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=pool), storage=None
+            ),
+            page_size=2,
+        )
+        rank_budget = 20_000
+        host_free = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 4 * rank_budget
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_host_memory_mode="hybrid",
+                hicache_storage_backend="file",
+                hicache_ratio=1.2,
+                hicache_cache_ratio=1.0,
+            ),
+            patch.object(base, "ranks_per_host", return_value=4),
+            patch.object(base, "available_host_memory_bytes", return_value=host_free),
+            sizing.auto_size_hicache(params, None, enabled=True),
+            TemporaryDirectory() as directory,
+            patch(
+                "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler.get_mha_host_pool_cls",
+                return_value=partial(MHATokenToKVPoolHost, pin_memory=False),
+            ),
+        ):
+            memory = get_memory()
+            self.assertLess(memory.hicache_ratio + memory.hicache_cache_ratio, 2.2)
+            self.assertAlmostEqual(
+                memory.hicache_ratio / memory.hicache_cache_ratio, 1.2
+            )
+            host = build_kv_host_pool(kv_pool=pool, page_size=2)
+            self.assertIsInstance(host, HybridHostPool)
+            config = HiCacheStorageConfig(
+                tp_rank=0,
+                tp_size=1,
+                pp_rank=0,
+                pp_size=1,
+                attn_cp_rank=0,
+                attn_cp_size=1,
+                is_mla_model=False,
+                enable_storage_metrics=False,
+                is_page_first_layout=False,
+                model_name="test",
+            )
+            store = HostCacheStorage(
+                HiCacheFile(config, file_path=directory),
+                memory.hicache_cache_ratio / memory.hicache_ratio,
+            )
+            try:
+                store.register_mem_pool_host(host)
+                resident_bytes = store.caches["kv"].stats("kv")["capacity_bytes"]
+                self.assertEqual(
+                    host.backing_pool.size * host.size_per_token,
+                    host.size * host.size_per_token + resident_bytes,
+                )
+                self.assertLessEqual(
+                    host.size * host.size_per_token + resident_bytes, 0.8 * rank_budget
+                )
+            finally:
+                store.close()
+                host.destroy()
+
     def test_hybrid_target_draft_uses_its_sidecar_slot_capacity(self):
         # EAGLE3 can pair a hybrid target with a plain MHA draft. Full drafts
         # follow full target slots; SWA drafts follow the smaller SWA capacity.

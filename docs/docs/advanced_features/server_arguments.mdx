@@ -2312,14 +2312,26 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON object</td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-ratio`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The ratio of the size of host KV cache memory pool to the size of device pool. When unset, it resolves to 2.0 in cache mode, 1.2 in `buffer_only` mode, or 0.2 for backup-only host-pool decode retraction.</td>
+      <td style={{padding: "9px 12px"}}>`--hicache-host-memory-mode`</td>
+      <td style={{padding: "9px 12px"}}>Defaults to cache. Eligible integrated GPUs with storage default to buffer_only. Hybrid provides separate staging and resident quotas with shared pages on supported layouts.</td>
+      <td style={{padding: "9px 12px"}}>`None` (auto)</td>
+      <td style={{padding: "9px 12px"}}>cache, buffer_only, hybrid</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px"}}>`--hicache-cache-ratio`</td>
+      <td style={{padding: "9px 12px"}}>Hybrid-only resident host cache / device KV capacity ratio. Added to the staging ratio for host memory budgeting.</td>
+      <td style={{padding: "9px 12px"}}>`1.0 in hybrid, unset otherwise`</td>
+      <td style={{padding: "9px 12px"}}>Positive float</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-ratio`<br/>`--hicache-buffer-ratio`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Host/device KV capacity ratio. In hybrid mode this sizes staging only. Defaults to 2.0 in cache mode, 1.2 in buffer_only or hybrid mode, or 0.2 for backup-only decode retraction. Auto-sizing reduces both hybrid ratios proportionally unless either is explicit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-size`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The size of host KV cache memory pool in gigabytes, which will override the hicache_ratio if set.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The size of host KV cache memory pool in gigabytes, which overrides hicache_ratio if set. Unsupported in hybrid mode; use its two ratios.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
