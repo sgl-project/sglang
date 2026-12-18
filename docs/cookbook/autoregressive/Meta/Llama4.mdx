@@ -8,8 +8,9 @@ capabilities: [vlm, mllm, vqa, moe, tool-calling]
 
 <div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
-import { Llama4ScoutDeployment } from '/src/snippets/autoregressive/llama4-scout-deployment.jsx';
-import { Llama4MaverickDeployment } from '/src/snippets/autoregressive/llama4-maverick-deployment.jsx';
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config as llama4ScoutConfig } from "/src/snippets/configs/meta-llama/llama4-scout.jsx";
+import { config as llama4MaverickConfig } from "/src/snippets/configs/meta-llama/llama4-maverick.jsx";
 
 ## 1. Model Introduction
 
@@ -43,9 +44,9 @@ This section provides a progressive guide from quick deployment to performance o
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model variant, deployment strategy, and thinking capabilities.
 
-<Llama4ScoutDeployment />
+<Deployment config={llama4ScoutConfig} />
 
-<Llama4MaverickDeployment />
+<Deployment config={llama4MaverickConfig} />
 
 ### 3.2 Configuration Tips
 
