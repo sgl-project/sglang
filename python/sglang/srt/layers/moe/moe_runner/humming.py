@@ -400,11 +400,11 @@ class HummingRunnerCore(MoeRunnerCore):
         if self.gemm1_clamp_limit is None:
             torch.square(torch.relu(inputs), out=outputs)
             return
-        # Mistral 5: relu(c * tanh(x / c))^2, the soft clamp taken in FP32,
-        # the same ops as the Triton runner's relu2 branch.
-        c = self.gemm1_clamp_limit
-        clamped = (c * torch.tanh(inputs.float() / c)).to(inputs.dtype)
-        torch.square(torch.relu(clamped), out=outputs)
+        from sglang.srt.layers.mistral5_kernels import clamped_relu2
+
+        # Mistral 5: relu(c * tanh(x / c))^2 in FP32, as the Blackwell CuTe-DSL
+        # epilogue computes it.
+        clamped_relu2(inputs, self.gemm1_clamp_limit, out=outputs)
 
     def _prepare_input(
         self,

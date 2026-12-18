@@ -911,13 +911,22 @@ def _clamped_relu2_kernel(
 def clamped_relu2(
     x: torch.Tensor,
     clamp_limit: float = 16.0,
+    *,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused soft-clamped squared ReLU: ``relu(c * tanh(x.float() / c))^2``."""
+    """Fused soft-clamped squared ReLU: ``relu(c * tanh(x.float() / c))^2``;
+    ``out`` must be contiguous and shaped like ``x``."""
     if not math.isfinite(clamp_limit) or clamp_limit <= 0.0:
         raise ValueError(f"clamp_limit must be finite and > 0, got {clamp_limit!r}.")
     if not x.is_contiguous():
         x = x.contiguous()
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
+    elif out.shape != x.shape or not out.is_contiguous():
+        raise ValueError(
+            f"out must be contiguous with shape {tuple(x.shape)}, got "
+            f"{tuple(out.shape)}."
+        )
     num_elements = x.numel()
     if num_elements == 0:
         return out
