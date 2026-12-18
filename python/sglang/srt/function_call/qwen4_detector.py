@@ -336,6 +336,11 @@ def _parse_parameters(
     key: Optional[str] = None
     value_lines: list[str] = []
 
+    def store_value() -> None:
+        # A CR before the closing line belongs to its delimiter. CRLFs
+        # between value lines belong to the argument.
+        values[key] = "\n".join(value_lines).removesuffix("\r")
+
     def close_unterminated() -> None:
         if not repair:
             raise _malformed(f"a parameter has no {_PARAMETER_CLOSE} line")
@@ -345,9 +350,10 @@ def _parse_parameters(
             raise _malformed(
                 f"a parameter ends with a closing line other than {_PARAMETER_CLOSE}"
             )
-        values[key] = "\n".join(value_lines)
+        store_value()
 
-    for index, line in enumerate(lines):
+    for index, raw_line in enumerate(lines):
+        line = raw_line.removesuffix("\r")
         if key is None:
             key = _parameter_key(line)
             if key is not None:
@@ -356,7 +362,7 @@ def _parse_parameters(
                 raise _malformed("text outside a parameter")
             continue
         if line == _PARAMETER_CLOSE:
-            values[key] = "\n".join(value_lines)
+            store_value()
             key = None
             continue
         if (
@@ -367,7 +373,7 @@ def _parse_parameters(
             # A misspelled closing line such as </parameter1>.
             if not value_lines:
                 raise _malformed("a parameter has no value")
-            values[key] = "\n".join(value_lines)
+            store_value()
             repaired = True
             key = None
             continue
@@ -384,7 +390,7 @@ def _parse_parameters(
                 key, value_lines = next_key, []
                 continue
             embedded.add(next_key)
-        value_lines.append(line)
+        value_lines.append(raw_line)
     if key is not None:
         close_unterminated()
         repaired = True
@@ -459,7 +465,7 @@ def _decode_block(
     function = _function(name, tools)
     parameters = function.parameters if function is not None else None
     root_schema = parameters if isinstance(parameters, dict) else None
-    arguments, repaired = _read_arguments(block.body.replace("\r\n", "\n"), root_schema)
+    arguments, repaired = _read_arguments(block.body, root_schema)
     if (
         function is not None
         and function.strict
