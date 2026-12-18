@@ -1433,6 +1433,42 @@ def _static_state_entries(
         if row_ptrs:
             add(StateType.REQUEST_ROW, row_ptrs, row_lens, row_item_lens)
 
+    if draft_token_to_kv_pool is not None:
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        if isinstance(draft_token_to_kv_pool, SWAKVPool):
+            draft_swa_ptrs, draft_swa_lens, draft_swa_item_lens = (
+                draft_token_to_kv_pool.get_state_buf_infos()
+            )
+            if draft_swa_ptrs:
+                if getattr(draft_token_to_kv_pool, "swa_uses_full_indices", False):
+                    raise RuntimeError(
+                        "Disaggregated transfer of a SWAKVPool draft with "
+                        "swa_uses_full_indices=True is not supported"
+                    )
+                if (
+                    not isinstance(token_to_kv_pool, BaseSWAKVPool)
+                    or token_to_kv_pool.full_to_swa_index_mapping
+                    is not draft_token_to_kv_pool.full_to_swa_index_mapping
+                ):
+                    raise RuntimeError(
+                        "Draft SWAKVPool PD transfer requires target and draft "
+                        "pools to share full_to_swa_index_mapping"
+                    )
+                draft_swa_layout = (
+                    draft_token_to_kv_pool.swa_kv_pool.kv_cache_layout
+                    if isinstance(draft_token_to_kv_pool.swa_kv_pool, MHATokenToKVPool)
+                    else None
+                )
+                add(
+                    StateType.SWA,
+                    draft_swa_ptrs,
+                    draft_swa_lens,
+                    draft_swa_item_lens,
+                    kv_layout=draft_swa_layout,
+                    view=lambda: draft_token_to_kv_pool.swa_kv_pool,
+                )
+
     # The recurrent state pool, when the KV pool does not describe it (a
     # window KV pool beside a state sub-pool).
     if StateType.MAMBA not in types and state_pool is not None:

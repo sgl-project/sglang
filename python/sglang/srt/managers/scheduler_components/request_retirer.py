@@ -49,6 +49,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        has_unbacked_draft_state: bool = False,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -57,6 +58,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.has_unbacked_draft_state = has_unbacked_draft_state
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -145,6 +147,7 @@ class RequestRetirer:
                 self.tree_cache.req_to_token_pool,
                 self.tree_cache.token_to_kv_pool_allocator,
                 get_disagg().disaggregation_decode_retraction_backup,
+                has_unbacked_draft_state=self.has_unbacked_draft_state,
             )
         else:
             resumable = req.resumable_by_rebootstrap

@@ -185,6 +185,7 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         self._fuse_alpha = None
         self._f_rnn_rows = None
         self._f_rnn_buf = None
+        self._dflare_norm = None
         for layer_id, layer in enumerate(self.layers):
             attn = layer.self_attn
             attn.attn.window_anchor_at_start = layer_id in config.local_layer_ids
@@ -276,20 +277,36 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         alpha = self._fuse_alpha[row].to(targets.dtype)
         return mix_rmsnorm(targets, alpha, norm.weight, norm.variance_epsilon)
 
+    def prune_to_ctx_kv_injection(self) -> None:
+        if self.markov_head is not None:
+            self._dflare_norm = self.markov_head.dflare_norm
+        super().prune_to_ctx_kv_injection()
+
     def compute_f_rnn(self, target_hidden_last):
         targets = target_hidden_last.view(
             target_hidden_last.shape[0],
             self.num_context_features,
             self.config.hidden_size,
         )
-        return self._mix_norm(targets, -1, self.markov_head.dflare_norm)
+        norm = (
+            self.markov_head.dflare_norm
+            if self.markov_head is not None
+            else self._dflare_norm
+        )
+        assert norm is not None
+        return self._mix_norm(targets, -1, norm)
+
+    def load_f_rnn(
+        self, req_pool_indices: torch.Tensor, features: torch.Tensor
+    ) -> torch.Tensor:
+        assert self._f_rnn_buf is not None
+        staged = features.to(device=self._f_rnn_buf.device, dtype=self._f_rnn_buf.dtype)
+        self._f_rnn_buf.index_copy_(0, req_pool_indices.view(-1).long(), staged)
+        return staged
 
     def store_f_rnn(self, req_pool_indices, target_hidden_rows):
-        assert self._f_rnn_buf is not None
         features = self.compute_f_rnn(target_hidden_rows)
-        self._f_rnn_buf.index_copy_(
-            0, req_pool_indices.view(-1).long(), features.to(self._f_rnn_buf.dtype)
-        )
+        return self.load_f_rnn(req_pool_indices, features)
 
     def store_verify_commit(
         self, *, req_pool_indices, verify_hidden, commit_lens, stride, valid=None

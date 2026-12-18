@@ -1022,7 +1022,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 token_indices=logits_output.hidden_states_token_indices,
                 target_hidden_is_projected=target_hidden_is_projected,
             )
-        self._on_prefill_target_hidden(batch, logits_output.hidden_states)
+        draft_hidden_states = self._on_prefill_target_hidden(
+            batch, logits_output.hidden_states
+        )
         # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
         logits_output.hidden_states = None
         logits_output.hidden_states_token_indices = None
@@ -1030,6 +1032,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch_output.next_draft_input = make_next_draft_input(
             bonus_tokens=next_token_ids,
             new_seq_lens=new_seq_lens,
+            hidden_states=draft_hidden_states,
         )
         return batch_output
 

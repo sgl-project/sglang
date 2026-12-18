@@ -131,7 +131,7 @@ class CustomSpecAlgo:
         # Conservative default: the larger KV reserve.
         return True
 
-    def carries_draft_hidden_states(self) -> bool:
+    def carries_draft_hidden_states(self, hf_config=None) -> bool:
         return False
 
     def has_draft_model(self) -> bool:

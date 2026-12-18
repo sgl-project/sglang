@@ -810,6 +810,8 @@ def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> b
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
+    # Spare slot in cached_tokens carrying whether output_hidden_states was written.
+    HIDDEN_STATES_VALID_SLOT = 7
 
     @classmethod
     def hidden_states_buffer_index(
@@ -966,6 +968,7 @@ class MetadataBuffers:
         """Reset the fields the next owner reads before its prefill writes
         them, so it sees "not yet written" instead of the previous owner's."""
         self.bootstrap_room[idx] = 0
+        self.cached_tokens[idx, self.HIDDEN_STATES_VALID_SLOT] = 0
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
 
@@ -1091,9 +1094,11 @@ class MetadataBuffers:
             req.output_ids[0] if first_output_id is None else first_output_id
         )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
-        # counts and slots 4-6 are reused for multimodal prompt token counts
-        # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
-        # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
+        # counts, slots 4-6 hold multimodal prompt token counts, and slot 7
+        # holds the hidden_states validity flag (slots 8-15 remain spare).
+        # This avoids adding new RDMA buffers.
+        # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video
+        #           7=hidden_states_valid.
         self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
         self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
         self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
@@ -1153,15 +1158,19 @@ class MetadataBuffers:
             ].copy_(torch.from_numpy(chunk.logprobs))
         # For PD + spec decode
         if req.hidden_states_tensor is not None:
-            # speculative_eagle_topk should not be greater than 16 currently
-            topk = req.output_topk_p.size(0)
+            self.cached_tokens[
+                req.metadata_buffer_index, self.HIDDEN_STATES_VALID_SLOT
+            ] = 1
+            if req.output_topk_p is not None and req.output_topk_index is not None:
+                # speculative_eagle_topk should not be greater than 16 currently
+                topk = req.output_topk_p.size(0)
 
-            self.output_topk_p[req.metadata_buffer_index, :topk].copy_(
-                req.output_topk_p
-            )
-            self.output_topk_index[req.metadata_buffer_index, :topk].copy_(
-                req.output_topk_index
-            )
+                self.output_topk_p[req.metadata_buffer_index, :topk].copy_(
+                    req.output_topk_p
+                )
+                self.output_topk_index[req.metadata_buffer_index, :topk].copy_(
+                    req.output_topk_index
+                )
             self.output_hidden_states[req.metadata_buffer_index].copy_(
                 req.hidden_states_tensor
             )
@@ -1173,6 +1182,10 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
+        else:
+            self.cached_tokens[
+                req.metadata_buffer_index, self.HIDDEN_STATES_VALID_SLOT
+            ] = 0
         # Store bootstrap_room for validation on decode side
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
@@ -1677,17 +1690,22 @@ def remap_draft_layer_ids(layer_ids: List[int], num_hidden_layers: int) -> List[
 
 
 def _draft_entry_layer_ids(*, pool, num_entries: int) -> List[int]:
+    if num_entries == 0:
+        return []
     if pool.layer_router.wrapped_view() is not None:
         ids = pool.get_kv_layer_ids()
     else:
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kv_view = pool.full_kv_pool if isinstance(pool, SWAKVPool) else pool
         # Pools register k0..k(L-1) then v0..v(L-1), so ids repeat once per
         # group; derive the group count rather than assuming MHA vs MLA.
-        if pool.layer_num <= 0 or num_entries % pool.layer_num != 0:
+        if kv_view.layer_num <= 0 or num_entries % kv_view.layer_num != 0:
             raise RuntimeError(
                 "Draft KV buffers must register a whole number of per-layer "
-                f"groups: entries={num_entries}, layers={pool.layer_num}"
+                f"groups: entries={num_entries}, layers={kv_view.layer_num}"
             )
-        ids = list(range(pool.layer_num)) * (num_entries // pool.layer_num)
+        ids = list(range(kv_view.layer_num)) * (num_entries // kv_view.layer_num)
     if len(ids) != num_entries:
         raise RuntimeError(
             "Draft KV layer ids must cover every registered entry: "

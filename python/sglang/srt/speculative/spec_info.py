@@ -217,10 +217,20 @@ class SpeculativeAlgorithm(Enum):
         per-topk page rounding; see get_decode_ahead."""
         return not self.is_ngram()
 
-    def carries_draft_hidden_states(self) -> bool:
+    def carries_draft_hidden_states(self, hf_config=None) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
-        states (EAGLE-family only; STANDALONE's vanilla draft ignores them)."""
-        return self.is_eagle()
+        states (EAGLE-family, or Inkling2 MTP under DSPARK which carries its
+        per-request f_rnn recurrent state; STANDALONE's vanilla draft ignores
+        them)."""
+        if self.is_eagle():
+            return True
+        if self.is_dspark() and hf_config is not None:
+            from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+
+            return getattr(hf_config, "architectures", None) in [
+                [a] for a in INKLING2_ARCHS
+            ]
+        return False
 
     def has_draft_model(self) -> bool:
         """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY

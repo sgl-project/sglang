@@ -1319,7 +1319,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.request_retirer.retire_unadmitted(req)
             return
         if is_retracted and retraction_needs_rebootstrap(
-            self.token_to_kv_pool_allocator
+            self.token_to_kv_pool_allocator,
+            has_unbacked_draft_state=getattr(
+                self.request_retirer, "has_unbacked_draft_state", False
+            ),
         ):
             req.time_stats.set_retract_time()
             is_retracted = False
@@ -3674,7 +3677,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if not self.spec_algorithm.is_none():
             decode_req.req.output_topk_p = output_topk_p
             decode_req.req.output_topk_index = output_topk_index
-            decode_req.req.hidden_states_tensor = output_hidden_states
+            has_hidden_states = (
+                _is_fake_transfer(decode_req.req)
+                or cached_tokens[MetadataBuffers.HIDDEN_STATES_VALID_SLOT].item() != 0
+            )
+            decode_req.req.hidden_states_tensor = (
+                output_hidden_states if has_hidden_states else None
+            )
             if (
                 output_dsa_topk_indices is not None
                 and torch.all(output_dsa_topk_indices < 0).item()
@@ -4412,6 +4421,11 @@ class SchedulerDisaggregationDecodeMixin:
         if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
             # No extend ran here, so the decode corpus has none of the prompt yet.
             self.draft_worker.insert_prompt_tails(batch)
+        draft_worker = getattr(self, "draft_worker", None)
+        if draft_worker is not None and hasattr(
+            draft_worker, "import_disagg_prebuilt_state"
+        ):
+            draft_worker.import_disagg_prebuilt_state(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:

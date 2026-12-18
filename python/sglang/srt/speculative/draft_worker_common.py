@@ -137,9 +137,10 @@ def make_draft_input_v2(
     *,
     bonus_tokens: torch.Tensor,
     new_seq_lens: torch.Tensor,
+    hidden_states: Optional[torch.Tensor] = None,
 ) -> DFlashDraftInputV2:
     bs = int(new_seq_lens.numel())
-    topk_p, topk_index, hidden_states = _zero_width_relay_fields(
+    topk_p, topk_index, default_hidden_states = _zero_width_relay_fields(
         bs, bonus_tokens.device
     )
     return DFlashDraftInputV2(
@@ -147,7 +148,9 @@ def make_draft_input_v2(
         topk_index=topk_index,
         bonus_tokens=bonus_tokens.to(dtype=torch.int64),
         new_seq_lens=new_seq_lens.to(dtype=torch.int64),
-        hidden_states=hidden_states,
+        hidden_states=(
+            default_hidden_states if hidden_states is None else hidden_states
+        ),
     )
 
 
