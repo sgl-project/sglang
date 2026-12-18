@@ -165,6 +165,7 @@ class Gemma4VisionAttention(nn.Module):
             bias=config.attention_bias,
             quant_config=quant_config,
             prefix=prefix,
+            use_clipped_linears=config.use_clipped_linears,
         )
         self.o_proj = ClippableRowParallelLinear(
             input_size=config.num_attention_heads * config.head_dim,
@@ -172,6 +173,7 @@ class Gemma4VisionAttention(nn.Module):
             bias=config.attention_bias,
             quant_config=quant_config,
             prefix=add_prefix("o_proj", prefix),
+            use_clipped_linears=config.use_clipped_linears,
         )
 
         self.q_norm = Gemma4RMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -288,6 +290,7 @@ class Gemma4VisionMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=prefix,
+            use_clipped_linears=config.use_clipped_linears,
         )
         self.down_proj = ClippableRowParallelLinear(
             input_size=config.intermediate_size,
@@ -295,6 +298,7 @@ class Gemma4VisionMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("down_proj", prefix),
+            use_clipped_linears=config.use_clipped_linears,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
