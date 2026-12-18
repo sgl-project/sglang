@@ -161,6 +161,8 @@ if not _is_npu:
         cutedsl_paged_mqa_logits,
         deepgemm_paged_mqa_logits_native,
         deepgemm_paged_mqa_logits_split,
+        gfx950_paged_mqa_logits,
+        gfx950_paged_mqa_logits_serves,
     )
 else:
     aiter_paged_mqa_logits = None
@@ -1962,9 +1964,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
             )
 
+        # The in-tree gfx950 kernel, one query per row, measured faster on MI355X than
+        # both aiter paths below (verify rows and persistent schedule); re-measure on aiter bumps.
+        gluon_logits = (
+            _use_aiter_preshuffle
+            and self.paged_mqa_logits_backend.is_aiter()
+            and gfx950_paged_mqa_logits_serves(
+                q_fp8[:q_offset], kv_cache_fp8, kv_block_size=block_kv
+            )
+        )
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
-        if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(
-            forward_batch, q_fp8, block_tables, page_size, q_offset, B, next_n, dcp_size
+        if (
+            not gluon_logits
+            and _use_aiter_gfx95
+            and dsa_indexer_hip.verify_shares_index_k(
+                forward_batch,
+                q_fp8,
+                block_tables,
+                page_size,
+                q_offset,
+                B,
+                next_n,
+                dcp_size,
+            )
         ):
             logits = dsa_indexer_hip.verify_paged_mqa_logits(
                 forward_batch, layer_id, q_fp8, kv_cache_fp8, weights, seqlens_32_2d,
@@ -1984,7 +2006,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             row_lens = seqlens_32_2d.view(-1) if dcp_size > 1 else seqlens_32
             schedule_kwargs = {}
             # gfx950: balance the grid over each row's real length, not a fixed split
-            if _use_aiter_preshuffle and _is_gfx95_supported:
+            if _use_aiter_preshuffle and _is_gfx95_supported and not gluon_logits:
                 schedule_kwargs["persistent_schedule"] = (
                     dsa_indexer_hip.paged_logits_persistent_schedule(
                         forward_batch, layer_id, row_lens, max_seq_len
@@ -1993,17 +2015,31 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # DP-attention can pad q/weights beyond the real metadata rows.
             # Aiter has no q_offset argument, so trim its inputs explicitly;
             # top-k padding is restored below for the downstream consumer.
-            logits = aiter_paged_mqa_logits(
-                q_fp8[:q_offset],
-                kv_cache_fp8,
-                weights[:q_offset],
-                row_lens,
-                block_tables,
-                max_seq_len,
-                preshuffle=_use_aiter_preshuffle,
-                kv_block_size=block_kv,
-                **schedule_kwargs,
-            )
+            if gluon_logits:
+                print_info_once(
+                    "DSA indexer: paged MQA logits run the gfx950 Gluon kernel"
+                )
+                logits = gfx950_paged_mqa_logits(
+                    q_fp8[:q_offset],
+                    kv_cache_fp8,
+                    weights[:q_offset],
+                    row_lens,
+                    block_tables,
+                    max_seq_len,
+                    kv_block_size=block_kv,
+                )
+            else:
+                logits = aiter_paged_mqa_logits(
+                    q_fp8[:q_offset],
+                    kv_cache_fp8,
+                    weights[:q_offset],
+                    row_lens,
+                    block_tables,
+                    max_seq_len,
+                    preshuffle=_use_aiter_preshuffle,
+                    kv_block_size=block_kv,
+                    **schedule_kwargs,
+                )
         elif _is_xpu:
             logits = sgl_fp8_paged_mqa_logits(
                 q_fp8[:q_offset],

@@ -103,6 +103,46 @@ def _gluon_paged_mqa_logits():
     return gluon_paged_mqa_logits
 
 
+def gfx950_paged_mqa_logits_serves(
+    q_fp8: torch.Tensor, kv_cache_fp8: torch.Tensor, *, kv_block_size: int
+) -> bool:
+    """Whether gfx950_paged_mqa_logits takes these inputs: gfx950, preshuffled
+    64-token pages, 32 heads x 128, 1 to 128 rows."""
+    gluon = _gluon_paged_mqa_logits()
+    return gluon is not None and gluon.supported(
+        q_fp8, kv_cache_fp8, preshuffle=True, kv_block_size=kv_block_size
+    )
+
+
+def gfx950_paged_mqa_logits(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_seq_len: int,
+    *,
+    kv_block_size: int,
+) -> torch.Tensor:
+    """aiter_paged_mqa_logits with one query per row and a preshuffled cache, on the
+    in-tree gfx950 kernel (gluon_paged_mqa_logits.py)."""
+    logits = torch.empty(
+        (q_fp8.shape[0], max_seq_len), device=q_fp8.device, dtype=torch.float32
+    )
+    _gluon_paged_mqa_logits().gluon_fp8_paged_mqa_logits(
+        q_fp8.unsqueeze(1),
+        kv_cache_fp8,
+        weights,
+        logits,
+        seq_lens,
+        block_tables,
+        max_seq_len,
+        Preshuffle=True,
+        KVBlockSize=kv_block_size,
+    )
+    return logits
+
+
 def aiter_paged_mqa_logits(
     q_fp8: torch.Tensor,
     kv_cache_fp8: torch.Tensor,
@@ -119,20 +159,7 @@ def aiter_paged_mqa_logits(
     """With ``next_n > 1``, rows ``b * next_n + j`` form request ``b``:
     ``seq_lens[b]`` and ``block_tables[b]`` are per request, and row ``j``
     scores columns ``<= seq_lens[b] - next_n + j``."""
-    # gfx950 one-query-per-row calls: the in-tree re-tuned kernel (see
-    # gluon_paged_mqa_logits.py); everything else keeps aiter's.
-    gluon = _gluon_paged_mqa_logits()
-    if (
-        next_n == 1
-        and persistent_schedule is None
-        and gluon is not None
-        and gluon.supported(
-            q_fp8, kv_cache_fp8, preshuffle=preshuffle, kv_block_size=kv_block_size
-        )
-    ):
-        fn = gluon.gluon_fp8_paged_mqa_logits
-    else:
-        from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits as fn
+    from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 
     q_fp8 = q_fp8.view(-1, next_n, q_fp8.shape[1], q_fp8.shape[2])
     batch_size, next_n, _, _ = q_fp8.shape
@@ -141,7 +168,7 @@ def aiter_paged_mqa_logits(
         device=q_fp8.device,
         dtype=torch.float32,
     )
-    fn(
+    deepgemm_fp8_paged_mqa_logits(
         q_fp8,
         kv_cache_fp8,
         weights,
