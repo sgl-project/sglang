@@ -104,6 +104,7 @@ def configure_kv_cache_dtype(
             )
     elif server_args_kv_cache_dtype in (
         "manifold_2b2b",
+        "manifold_s4d_2b2b",
         "manifold_4b4b",
         "manifold_5b5b_fp16",
     ):

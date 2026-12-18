@@ -64,10 +64,11 @@ with `--dcp-size` above 1 (the DCP read of the packed record is wired for
 
 ### ManifoldKV Format (2–5 Bit Training-Free)
 
-ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA and Intel XPU (`head_dim` in `{64, 128, 256}`, MHA/GQA models). Each 64-token sub-block stores Haar-rotated Lloyd-Max codes, FP16 rotated DC means, and a 0-byte per-token sign-bit DC gate packed into bit 15 of the FP16 scale, paired with 0-byte fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, exact BF16 sinks (`0..3`), and a 64-token exact BF16 recent-token tail ring:
+ManifoldKV provides training-free, zero-calibration 2-, 4-, and 5-bit paged KV-cache compression on CUDA (with native Ada/Hopper/Blackwell `sm_89+` FP8-MMA Tensor Core decode) and Intel XPU (`head_dim` in `{64, 128, 256, 512}`, MHA/GQA models). Each 64-token sub-block stores Haar-rotated Lloyd-Max or Signed-4D (S4D-2b) codes, FP16 rotated DC means, and a 0-byte per-token sign-bit DC gate packed into bit 15 of the FP16 scale, paired with 0-byte fused post-RoPE Cauchy-Schwarz preconditioning for QK-norm models, exact BF16 sinks (`0..3`), and a 64-token exact BF16 recent-token tail ring:
 
 - **`manifold_4b4b`**: ~3.66× KV compression (`140 B/head` at `D=128`), lossless quality
-- **`manifold_2b2b`**: ~6.74× KV compression (`76 B/head` at `D=128`), maximum concurrency
+- **`manifold_s4d_2b2b`**: ~6.74× KV compression (`76 B/head` at `D=128`), Signed-4D 16-shape 2-bit vector quantization with L1 codebook LUT (matches 8D $E_8$ quality while beating native FP8 throughput)
+- **`manifold_2b2b`**: ~6.74× KV compression (`76 B/head` at `D=128`), scalar 2-bit maximum concurrency
 - **`manifold_5b5b_fp16`**: ~2.98× KV compression (`172 B/head` at `D=128`), near-exact quality
 
 Passing `--kv-cache-dtype manifold_*` automatically selects `--attention-backend manifold` and `--page-size 64`. For mixed-mixer hybrid architectures (e.g., Mamba/GDN + Attention), Value scaling defaults to `SGLANG_MANIFOLD_VALUE_SCALE=auto` (automatically selecting finite-D projection scaling on hybrids and OLS on dense Transformers; overridable via `ols` or `proj_exact`).
