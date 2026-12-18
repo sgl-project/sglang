@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import copy
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from transformers import PretrainedConfig
+from transformers import Gemma4Config, PretrainedConfig
 
 from sglang.srt.configs.nano_nemotron_vl import NemotronH_Nano_Omni_Reasoning_V3_Config
 from sglang.srt.configs.nemotron_h import NemotronHConfig
 from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.hf_transformers import get_config, get_hf_text_config
 from sglang.srt.layers.linear import MergedColumnParallelLinear
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
 from sglang.srt.runtime_context import reset_context
@@ -25,13 +28,11 @@ register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
 
 
 def pad_config(
-    text: SimpleNamespace | PretrainedConfig,
-    tp: int,
-    block: list[int] | None = None,
-    **attributes: object,
+    hf_config: PretrainedConfig, tp: int, block: list[int] | None = None
 ) -> None:
+    text = get_hf_text_config(hf_config)
     model = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type="test", **attributes),
+        hf_config=hf_config,
         hf_text_config=text,
         num_attention_heads=text.num_attention_heads,
         get_total_num_kv_heads=lambda: text.num_key_value_heads,
@@ -93,7 +94,7 @@ class TestCPUTPPadding(unittest.TestCase):
                     linear_num_key_heads=16,
                     linear_num_value_heads=16 * ratio,
                 )
-                pad_config(text, tp, [128], text_config=text)
+                pad_config(PretrainedConfig(text_config=text), tp, [128])
                 self.assertEqual(text.linear_num_key_heads_cpu, 18)
                 self.assertEqual(text.linear_num_value_heads_cpu, 18 * ratio)
                 with parallel_scope(tp_size=tp, attn_tp_size=tp, moe_tp_size=tp):
@@ -101,28 +102,39 @@ class TestCPUTPPadding(unittest.TestCase):
                 self.assertEqual(state.shape.temporal[0], 18 * ratio // tp)
 
     def test_vision_and_sliding_heads(self) -> None:
-        for tp in (2, 3, 6):
+        config = Gemma4Config(
+            text_config=dict(
+                num_hidden_layers=6,
+                num_attention_heads=16,
+                num_key_value_heads=8,
+                num_global_key_value_heads=2,
+                attention_k_eq_v=True,
+                head_dim=256,
+                global_head_dim=512,
+            ),
+            vision_config=dict(
+                num_attention_heads=16,
+                num_key_value_heads=16,
+                head_dim=72,
+                hidden_size=1152,
+                intermediate_size=4304,
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            parsed = get_config(directory, trust_remote_code=False)
+
+        for tp, swa_kv_heads in ((2, 8), (3, 9), (6, 12)):
             with self.subTest(tp=tp):
-                text = SimpleNamespace(
-                    num_attention_heads=16,
-                    num_key_value_heads=2,
-                    head_dim=512,
-                    swa_num_key_value_heads=8,
-                    swa_head_dim=256,
-                )
-                vision = SimpleNamespace(
-                    model_type="gemma4_vision",
-                    num_attention_heads=16,
-                    num_key_value_heads=16,
-                    head_dim=72,
-                    hidden_size=1152,
-                    intermediate_size=4304,
-                )
-                pad_config(text, tp, text_config=text, vision_config=vision)
+                model = copy.deepcopy(parsed)
+                pad_config(model, tp)
+                text, vision = model.text_config, model.vision_config
                 self.assertEqual(vision.num_attention_heads, 16 if tp == 2 else 18)
                 self.assertEqual(vision.num_key_value_heads, vision.num_attention_heads)
                 self.assertEqual(vision.intermediate_size % tp, 0)
                 self.assertEqual(vision.head_dim, 72)
+                self.assertEqual(text.num_key_value_heads, tp)
+                self.assertEqual(text.swa_num_key_value_heads, swa_kv_heads)
                 self.assertEqual(text.num_attention_heads, 8 * text.num_key_value_heads)
                 if tp != 2:
                     self.assertEqual(
@@ -139,7 +151,7 @@ class TestCPUTPPadding(unittest.TestCase):
                     moe_intermediate_size=1856,
                     moe_shared_expert_intermediate_size=3712,
                 )
-                pad_config(text, tp, [64], llm_config=text)
+                pad_config(PretrainedConfig(llm_config=text), tp, [64])
                 with parallel_scope(tp_size=tp, attn_tp_size=tp, moe_tp_size=tp):
                     state = text.mamba2_cache_params
                 self.assertEqual(state.mamba2_local_groups, groups // tp)

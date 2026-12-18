@@ -226,16 +226,10 @@ def update_intermediate_size(model_config, attr_name, intermediate_padding_size)
 
 
 def update_config(model_config, attr_name, new_value):
-    config_name = model_config.__class__.__name__
-    if hasattr(model_config, attr_name):
-        old_value = getattr(model_config, attr_name)
-        if old_value != new_value:
-            log_debug_on_rank0(
-                logger,
-                f"Updating {config_name}.{attr_name} from {old_value} to {new_value}",
-            )
-    else:
-        log_debug_on_rank0(logger, f"Setting {config_name}.{attr_name} to {new_value}")
+    # Transformers can reject global reads of per-layer attributes, even in hasattr.
+    log_debug_on_rank0(
+        logger, f"Setting {type(model_config).__name__}.{attr_name} to {new_value}"
+    )
     setattr(model_config, attr_name, new_value)
 
 
