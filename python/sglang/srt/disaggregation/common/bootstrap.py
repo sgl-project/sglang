@@ -347,6 +347,15 @@ class DeferredBootstrap:
             state.failed_retry_counts[endpoint] = count
             return count < self.max_failed_notify_retries
 
+    def accepts_transfer(self, room: int, endpoint: Endpoint) -> bool:
+        """A different rank's readiness can trigger TRANSFER even after rejection here."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or state.failed:
+                return False
+            endpoints = state.next_endpoints if state.concluded else state.endpoints
+            return endpoint in endpoints
+
     def cancel(self, room: int, endpoint: Endpoint | None = None) -> bool:
         """Accept ABORT only from a registered endpoint once the room has one."""
         with self.lock:

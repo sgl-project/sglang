@@ -85,10 +85,10 @@ class TestNPUKvChecksum(unittest.TestCase):
             "sgl_kernel_npu.operators.mem_cache.adler32_strided_checksum",
             wraps=adler32_strided_checksum,
         ) as npu_checksum:
-            self.assertEqual(computer.compute(kv_idx, state_idx), expected)
+            self.assertEqual(computer.compute(kv_idx, [state_idx, state_idx]), expected)
             npu_checksum.assert_called_once()
         states[1][2, 0] += 1
-        self.assertNotEqual(computer.compute(kv_idx, state_idx), expected)
+        self.assertNotEqual(computer.compute(kv_idx, [state_idx, state_idx]), expected)
 
 
 if __name__ == "__main__":

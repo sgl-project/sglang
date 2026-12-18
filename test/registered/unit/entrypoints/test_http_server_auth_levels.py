@@ -32,6 +32,7 @@ SERVED_BY_DIFFUSION = {
     "/v1/actions/generations",
     "/v1/actions/metadata",
     "/v1/actions/realtime",
+    "/v1/actions/sessions/{session_id:path}",
     "/v1/images/edits",
     "/v1/images/generations",
     "/v1/images/{image_id}/content",
