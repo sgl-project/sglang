@@ -1899,6 +1899,7 @@ class RequestOutputStats(
     video_tokens: int
     # None when metrics are off, for embedding, or when the request's own are off.
     time_stats: Optional[SchedulerOutputTimeStats]
+    spec_target_only_ct: int = 0
 
 
 def flat_top_logprobs_layout(
@@ -2809,8 +2810,9 @@ class GetInternalStateReqOutput(BaseReq, kw_only=True):
 
 
 class SetInternalStateReq(BaseReq, kw_only=True):
-    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state).
-    server_args: Dict[str, Union[int, float]]
+    # Only numeric scheduler knobs are accepted (see Scheduler.set_internal_state);
+    # None resets a knob that takes it, such as max_running_requests_cap.
+    server_args: Dict[str, Optional[Union[int, float]]]
 
 
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
@@ -3023,6 +3025,10 @@ class UnloadLoRAAdapterReqInput(BaseReq, kw_only=True):
         )
 
 
+# Placeholder lora_path of a tensor-loaded adapter: it has no path to reload from.
+TENSOR_LORA_PATH = "__tensor__"
+
+
 class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
     lora_name: str
     # The PEFT adapter_config.json, already JSON — a tighter type would only add
@@ -3042,7 +3048,7 @@ class LoadLoRAAdapterFromTensorsReqInput(BaseReq, kw_only=True):
         return LoRARef(
             lora_id=self.lora_id,
             lora_name=self.lora_name,
-            lora_path="__tensor__",
+            lora_path=TENSOR_LORA_PATH,
             pinned=self.pinned,
         )
 
