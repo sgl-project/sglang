@@ -305,6 +305,7 @@ class WeightUpdater:
                     if isinstance(rollback_loader, ShardedStateLoader):
                         _discard_pending_weight_halves(model)
                         rollback_loader.reload_weights(model, self.model_config)
+                        self._refresh_npu_conv_weights(model)
                         model._weights_invalid_error = None
                     elif isinstance(rollback_loader, DefaultModelLoader):
                         model_load_weights(
