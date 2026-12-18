@@ -62,6 +62,17 @@ class TestNumericsPolicy(unittest.TestCase):
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
         )
 
+    def test_rms_norm_stays_on_aten(self):
+        registry = pytest.importorskip("torch._native.registry")
+        with patch.object(registry, "deregister_op_overrides") as deregister:
+            apply_numerics_policy(
+                allow_cudnn_tf32=True,
+                allow_bf16_reduced_precision_reduction=True,
+            )
+        deregister.assert_called_once_with(
+            disable_op_symbols=["_fused_rms_norm", "_fused_rms_norm_backward"]
+        )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -119,7 +119,7 @@ def load_collected_shards(*, data_glob: str) -> tuple[torch.Tensor, torch.Tensor
     prefix_mask_shards: list[torch.Tensor] = []
     shard_gamma: Optional[int] = None
     for shard_path in shard_paths:
-        shard = torch.load(shard_path, map_location="cpu")
+        shard = torch.load(shard_path, map_location="cpu", weights_only=True)
         shard_logits = shard["logits"]
         shard_prefix_mask = shard["prefix_mask"]
         if shard_logits.shape != shard_prefix_mask.shape:
