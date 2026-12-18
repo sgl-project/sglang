@@ -149,6 +149,7 @@ const SECTIONS: &[Section] = &[
             ("kv_transfer_latency_ms", Some(Zero::Float)),
             ("decode_host_pool_blocked", Some(Zero::Int)),
             ("decode_host_staged_landed_reqs", Some(Zero::Int)),
+            ("prefill_bootstrap_reserved_reqs", Some(Zero::Int)),
         ],
     },
     Section {
