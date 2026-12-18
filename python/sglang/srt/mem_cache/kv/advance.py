@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import msgspec
 
-from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
+from sglang.srt.mem_cache.kv.alloc.demand import window_retire_to
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -100,6 +100,7 @@ def retire_window_rows(
     retain_floor: int | None = None,
     free_segment: Callable[..., None] | None = None,
     eviction_interval: int = 1,
+    reprefill_tail_tokens: int = 0,
 ) -> None:
     """Free the rows of a request's ``window_sub_pool`` that fell out of its
     window since its cursor, keeping what a prefix-sharing cache needs and
@@ -129,25 +130,17 @@ def retire_window_rows(
     # (the trailing floor keeps it page-aligned). A prefix-sharing cache keeps
     # whole pages, so the last leaf, below page_floor(seq_len), is never
     # all-tombstone.
-    evict_threshold = pre_len - retained_window_tokens(
-        sliding_window_size,
-        page_size,
-        supports_prefix_sharing=supports_prefix_sharing,
+    new_evicted_seqlen = window_retire_to(
+        evicted_seqlen,
+        pre_len,
+        window=sliding_window_size,
+        page_size=page_size,
+        shares_prefixes=supports_prefix_sharing,
+        reprefill_tail_tokens=reprefill_tail_tokens,
+        replay_page_size=window_page_size,
+        retain_floor=retain_floor,
+        group_size=window_page_size if cp_sharded else 1,
     )
-    if retain_floor is not None and supports_prefix_sharing:
-        # The caller owns where the floor is (see BasePrefixCache.swa_retain_floor);
-        # this only promises not to free past it. Without prefix sharing a retained
-        # checkpoint could never be matched, so holding it is pure cost.
-        evict_threshold = min(evict_threshold, retain_floor)
-
-    new_evicted_seqlen = max(evicted_seqlen, evict_threshold)
-
-    if page_size > 1:
-        new_evicted_seqlen = (new_evicted_seqlen // page_size) * page_size
-    if cp_sharded:
-        # Release complete logical groups so every rank frees the same span.
-        group_size = from_cp_sharded(page_size)
-        new_evicted_seqlen = (new_evicted_seqlen // group_size) * group_size
 
     if new_evicted_seqlen > evicted_seqlen:
         free_slots = req_to_token_pool.req_to_token[

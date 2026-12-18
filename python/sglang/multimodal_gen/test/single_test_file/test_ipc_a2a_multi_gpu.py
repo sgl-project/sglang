@@ -148,6 +148,21 @@ def _worker() -> int:
                     f"pipelined {(s_local, heads, head_dim, groups)} call {call}"
                 )
 
+    # one bounded wait for the inputs and one for the outputs per call, whatever
+    # the group count: a wait kernel holds an SM while later groups attend
+    bounded = []
+    wait_peers = IPC_A2A_MULTI.wait_peers
+
+    def counted(*args, **kwargs):
+        bounded.append(args)
+        wait_peers(*args, **kwargs)
+
+    IPC_A2A_MULTI.wait_peers = counted
+    ulysses_pipelined_attention(q, k, v, _attend, groups)
+    del IPC_A2A_MULTI.wait_peers
+    if len(bounded) != 2:
+        failures.append(f"{len(bounded)} wait kernels in one call of {groups} groups")
+
     # fill: the caller writes each destination's q/k itself (H3's QK-norm does),
     # own blocks straight into this rank's receive slot; v moves on its own
     def transform(t, scale):
