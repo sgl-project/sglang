@@ -5,7 +5,8 @@ this model run with, keyed on the server's layout. Each is set only when the
 environment does not already name it, and only on SM103, so every other device
 keeps its defaults. SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 turns the whole set off.
 Rubin (SM107) takes its own set for the layouts in _RUBIN_LAYOUT_DEFAULTS (the TP/EP decode
-set first, then the GB300 _TP values); its other layouts keep the values their recipes name.
+set first, plus _RUBIN_TP_C1_DEFAULTS at --max-running-requests 1, then the GB300 _TP values);
+its other layouts keep the values their recipes name.
 """
 
 import logging
@@ -427,6 +428,13 @@ _GB300_ENV_DEFAULTS = (
 
 # Rubin TP/EP decode: these win over the GB300 values of the same names. The Rubin TEP decode kernels
 # that need no switch are gated in code (dp_attention.is_sm107_tep).
+# Rubin TEP at --max-running-requests 1 only: RB engages on rows-4 verify alone and its copies cost ~64.5 GiB/GPU of KV.
+_RUBIN_TP_C1_DEFAULTS = {
+    # Rank-balanced MoE: every EP rank holds all 512 experts and runs a quarter of each verify step's routed union
+    # (same bits as EP). 0 turns it off.
+    "SGLANG_Q38_MOE_RB": "1",
+}
+
 _RUBIN_TP_DEFAULTS = {
     "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
     # Greedy-draft fast paths stay off: rejection sampling needs the draft probabilities.
@@ -455,9 +463,6 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_HCX5_UT": "132",
     # QSA block top-k with a one-round SBI selection (same ids as the served SBI).
     "SGLANG_SBI1R": "1",
-    # Rank-balanced MoE: every EP rank holds all 512 experts and runs a quarter of each verify step's routed union
-    # (same bits as EP; ~68 GB more weights per GPU). 0 turns it off.
-    "SGLANG_Q38_MOE_RB": "1",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",
@@ -677,6 +682,8 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
     if rubin and layout not in _RUBIN_LAYOUT_DEFAULTS:
         return
     sets = [_RUBIN_LAYOUT_DEFAULTS[layout]] if rubin else []
+    if rubin and layout == _TP and _per_rank_requests(cfg) <= 1:
+        sets.append(_RUBIN_TP_C1_DEFAULTS)
     if not rubin or layout == _TP:
         sets += [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
     if not rubin and layout == _DP and _per_rank_requests(cfg) <= _MID_BATCH_PER_RANK:
