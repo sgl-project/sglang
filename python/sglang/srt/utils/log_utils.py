@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import logging.config
 import os
 import re
 import socket
@@ -13,7 +14,7 @@ from logging.handlers import TimedRotatingFileHandler
 from multiprocessing import parent_process
 from typing import List, Optional, Union
 
-import orjson
+import meteorjson
 import torch
 import torch.distributed as dist
 
@@ -231,7 +232,7 @@ def configure_logger(server_args, prefix: str = ""):
                 f"{SGLANG_LOGGING_CONFIG_PATH} but it does not exist!"
             )
         with open(SGLANG_LOGGING_CONFIG_PATH, encoding="utf-8") as file:
-            custom_config = orjson.loads(file.read())
+            custom_config = meteorjson.loads(file.read())
         logging.config.dictConfig(custom_config)
         return
     maybe_ms = ".%(msecs)03d" if envs.SGLANG_LOG_MS.get() else ""
@@ -269,7 +270,6 @@ def configure_logger(server_args, prefix: str = ""):
 
 @functools.lru_cache(None)
 def print_warning_once(msg: str) -> None:
-    # Set the stacklevel to 2 to print the caller's line info
     logger.warning(msg)
 
 
