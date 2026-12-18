@@ -38,7 +38,7 @@ from sglang.srt.managers.io_struct import (
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import PushedToRanks
+from sglang.srt.managers.load_snapshot import PushedToRanks, UnsentToRanks
 from sglang.srt.managers.mm_utils import ShmPointerMMData
 from sglang.srt.managers.multi_tokenizer_mixin import MultiTokenizerRouter
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
@@ -1684,6 +1684,42 @@ async def test_shm_budget_enforces_max_queued_requests_and_waiting_timeout():
         assert writer.budget.live_waiter_count() == 0
         await finish(mgr, "hold", "done", hold)
 
+    # A took two slots before two text requests filled the scheduler queue.
+    # B's recomputed local share is still one, but there is no global slot.
+    with (
+        _writer_ctx(64, full=True, max_queued_requests=4, tokenizer_worker_num=2) as (
+            a,
+            writer_a,
+            _,
+        ),
+        _writer_ctx(64, full=True, max_queued_requests=4, tokenizer_worker_num=2) as (
+            b,
+            writer_b,
+            _,
+        ),
+    ):
+        rows = bytearray(2 * UnsentToRanks._row_width(1) * 8)
+        for row, worker in enumerate((a, b)):
+            worker.unsent_to_ranks = UnsentToRanks(1, rows, row=row)
+            worker.tokenizer_ipc_name = f"ipc_{row}"
+            worker._dispatch_to_scheduler = Mock(return_value=None)
+        held_a = await writer_a.budget.acquire(64)
+        held_b = await writer_b.budget.acquire(64)
+        tasks = [_spawn_gen(a, rid) for rid in ("a1", "a2")]
+        await asyncio.sleep(0)
+        assert b.unsent_to_ranks.shm_waiters() == 2
+        b._scheduler_waiting_reqs = lambda: 2
+        await assert_503(_spawn_gen(b, "b1"), "queue is full")
+        assert writer_b.budget.live_waiter_count() == 0
+        assert b.unsent_to_ranks.shm_waiters() == 2
+        held_a.release()
+        held_b.release()
+        for task, rid in zip(tasks, ("a1", "a2")):
+            await asyncio.sleep(0)
+            assert a.rid_to_state[rid].dispatched
+            await finish(a, rid, "done", task)
+        assert b.unsent_to_ranks.shm_waiters() == 0
+
     # 2. SGLANG_REQ_WAITING_TIMEOUT expires a queued SHM waiter.
     with (
         envs.SGLANG_REQ_WAITING_TIMEOUT.override(0.05),
@@ -1785,6 +1821,31 @@ async def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abor
         assert sched_sent[-1].rid == "early"
         assert not router.pending_aborts
         sched_sent.clear()
+
+        # The waiter timed out before receiving the broadcast. No worker
+        # will acknowledge the abort, and no generate can consume it.
+        for abort_first in (True, False):
+            rid = "timed-out"
+            track = io_struct.ShmWaiterTrackReq(rid=rid, http_worker_ipc="ipc_a")
+            abort = io_struct.AbortReq(rid=rid, from_non_owner=True)
+            to_router.extend([abort, track] if abort_first else [track, abort])
+            await drain()
+            assert rid in router.pending_aborts
+            for sender in ("ipc_b", "ipc_a"):
+                to_router.append(
+                    io_struct.ShmWaiterTrackReq(
+                        rid=rid, http_worker_ipc=sender, active=False
+                    )
+                )
+                await drain()
+                assert (rid in router.pending_aborts) == (sender != "ipc_a")
+            assert rid not in router._shm_waiter_workers
+            sched_sent.clear()
+            to_router.append(_request(torch.zeros(1), rid=rid))
+            await drain()
+            assert len(sched_sent) == 1
+            assert isinstance(sched_sent[0], TokenizedEmbeddingReqInput)
+            sched_sent.clear()
 
         # 1. Single-rid cross-worker abort wakes waiter past PendingAbortTable.TTL.
         held, t_r1 = await queue_on_a("r1")

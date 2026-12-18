@@ -291,10 +291,10 @@ class ShmByteBudget:
             request_count=request_count,
         )
         self._waiters.append(entry)
-        if on_wait_start is not None:
-            on_wait_start()
         admitted = False
         try:
+            if on_wait_start is not None:
+                on_wait_start()
             if timeout_s is not None and timeout_s > 0:
                 admitted = await asyncio.wait_for(waiter, timeout=timeout_s)
             else:

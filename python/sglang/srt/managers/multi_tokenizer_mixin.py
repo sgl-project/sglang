@@ -558,16 +558,18 @@ class MultiTokenizerRouter:
                     if self._shm_waiter_workers is None:
                         self._shm_waiter_workers = {}
                     if recv_obj.active:
-                        # The worker may dispatch before it sees the broadcast.
-                        # Keep the abort until acknowledged or replayed.
+                        # A broadcast can lose the race to dispatch or to a
+                        # timeout. Keep the owner until we know which won.
+                        self._shm_waiter_workers[rid] = ipc_name
                         if rid in self.pending_aborts:
                             self.socket_mapping.send_output(
                                 ipc_name, AbortBroadcastReq(rid=rid, abort_all=False)
                             )
-                        else:
-                            self._shm_waiter_workers[rid] = ipc_name
                     elif self._shm_waiter_workers.get(rid) == ipc_name:
+                        # No generate will follow this unregister. An abort
+                        # for this waiter must not survive into the next RID.
                         del self._shm_waiter_workers[rid]
+                        self.pending_aborts.discard(rid)
                 continue
 
             if isinstance(recv_obj, AbortConsumedReq):
@@ -582,8 +584,8 @@ class MultiTokenizerRouter:
                 if recv_obj.abort_all:
                     target_ipcs = set(self.all_worker_ipcs)
                     if waiters:
+                        # Keep ownership for late unregisters and dispatches.
                         target_ipcs.update(waiters.values())
-                        waiters.clear()
                     if target_ipcs:
                         broadcast = AbortBroadcastReq(abort_all=True)
                         for ipc_name in target_ipcs:
@@ -592,16 +594,12 @@ class MultiTokenizerRouter:
                     # The scheduler drops an abort for a rid it has not received yet.
                     self.pending_aborts.record(recv_obj.rid)
                     if waiters and recv_obj.rid:
-                        matched = [
-                            (w_rid, ipc_name)
+                        target_ipcs = {
+                            ipc_name
                             for w_rid, ipc_name in waiters.items()
                             if recv_obj.matches(w_rid)
-                        ]
-                        if matched:
-                            target_ipcs = set()
-                            for w_rid, ipc_name in matched:
-                                del waiters[w_rid]
-                                target_ipcs.add(ipc_name)
+                        }
+                        if target_ipcs:
                             broadcast = AbortBroadcastReq(
                                 rid=recv_obj.rid, abort_all=False
                             )
