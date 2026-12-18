@@ -1,0 +1,593 @@
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sglang.kernels.ops.kv_canary.consts import RealKvHashMode
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    refuse_unsupported_at_serving,
+)
+from sglang.srt.kv_canary.storage import static
+from sglang.srt.kv_canary.storage.api import CanaryCarriage
+from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4MXBlock16KVCacheMethod,
+    NVFP4KVCacheMethod,
+    UnquantizedKVCacheMethod,
+)
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseDSATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MHATokenToKVPool,
+    MHATokenToKVPoolFP4,
+    MHATokenToKVPoolMXFP8,
+    MLATokenToKVPool,
+)
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+# Byte hashing over every row the labels cover.
+_ALL = {"real_kv_hash_mode": RealKvHashMode.ALL}
+
+
+def _mha_pool(layout: str = "nhd", pool_class: type = MHATokenToKVPool) -> object:
+    pool = _bare(pool_class)
+    pool.kv_cache_layout = layout
+    pool.quant_method = UnquantizedKVCacheMethod()
+    pool.k_scale_buffer = pool.native_k_scale_buffer = None
+    return pool
+
+
+def _scaled_mha_pool(*, linear: bool, native: bool) -> MHATokenToKVPool:
+    """An MHA pool whose FP4 quantization method keeps per-slot block scales:
+    token-linear, or in the native layout some backends read."""
+    pool = _mha_pool()
+    pool.quant_method = (
+        FP4MXBlock16KVCacheMethod()
+        if linear
+        else NVFP4KVCacheMethod(num_layers=1, device="cpu")
+    )
+    pool.k_scale_buffer = [object()] if linear else None
+    pool.native_k_scale_buffer = [object()] if native else None
+    return pool
+
+
+def _fp4_pool() -> MHATokenToKVPoolFP4:
+    pool = _bare(MHATokenToKVPoolFP4)
+    pool.kv_cache_layout = "nhd"
+    pool.quant_method = UnquantizedKVCacheMethod()
+    pool.k_scale_buffer = [object()]
+    return pool
+
+
+def _bare(pool_class: type) -> object:
+    # Only pool metadata is consulted. Use a CPU test double for each pool
+    # class, keeping its name for diagnostics and its layout properties.
+    return _POOL_METADATA[pool_class]()
+
+
+def _dsa_pool(index_kpool: int = 1) -> DSATokenToKVPool:
+    pool = _bare(DSATokenToKVPool)
+    pool.index_kpool = index_kpool
+    return pool
+
+
+def _window_pool(*, full: object, window: object) -> SWAKVPool:
+    pool = _bare(SWAKVPool)
+    pool.full_kv_pool = full
+    pool.swa_kv_pool = window
+    return pool
+
+
+def _deepseek_v4_pool(
+    *, swa_kv_pool: object = SimpleNamespace(size=128), ring_size=None
+) -> DeepSeekV4TokenToKVPool:
+    pool = _bare(DeepSeekV4TokenToKVPool)
+    pool.swa_kv_pool = swa_kv_pool
+    pool.swa_req_ring_size = ring_size
+    return pool
+
+
+def _hybrid_linear_pool(full: object, pool_class: type = HybridLinearKVPool) -> object:
+    pool = _bare(pool_class)
+    pool.full_kv_pool = full
+    return pool
+
+
+def _mla_window_pool() -> SWAKVPool:
+    return _window_pool(full=_bare(MLATokenToKVPool), window=_bare(MLATokenToKVPool))
+
+
+_POOL_METADATA = {
+    cls: type(cls.__name__, (SimpleNamespace, cls), {})
+    for cls in (
+        MHATokenToKVPool,
+        MHATokenToKVPoolMXFP8,
+        MHATokenToKVPoolFP4,
+        SWAKVPool,
+        MLATokenToKVPool,
+        DSATokenToKVPool,
+        HybridLinearKVPool,
+        DeepSeekV4TokenToKVPool,
+        HiSparseDSATokenToKVPool,
+        QSATokenToKVPool,
+    )
+}
+
+
+class TestInstallGate(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        served = {
+            stub for cls, stub in _POOL_METADATA.items() if cls in static._SERVED_POOLS
+        }
+        self.enterContext(mock.patch.object(static, "_SERVED_POOLS", served))
+
+    def _refusal(self, *, pool: object, **config) -> str:
+        with self.assertRaises(ValueError) as ctx:
+            refuse_unsupported_at_install(pool=pool, config=CanaryGateConfig(**config))
+        return str(ctx.exception)
+
+    def test_supported_configurations_pass(self):
+        for pool, config in (
+            (_mha_pool(), CanaryGateConfig()),
+            (
+                _mha_pool(),
+                CanaryGateConfig(
+                    speculative_algorithm="STANDALONE", disable_radix_cache=True
+                ),
+            ),
+            (
+                _window_pool(full=_mha_pool(), window=_mha_pool()),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE", speculative_eagle_topk=1
+                ),
+            ),
+            (
+                _mha_pool(),
+                CanaryGateConfig(
+                    disaggregation_mode="decode", decode_retraction_backup="cpu_tensor"
+                ),
+            ),
+            (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), CanaryGateConfig()),
+            (_bare(MLATokenToKVPool), CanaryGateConfig()),
+            (_mla_window_pool(), CanaryGateConfig()),
+            (
+                _hybrid_linear_pool(_mha_pool()),
+                CanaryGateConfig(disaggregation_mode="decode"),
+            ),
+            (_hybrid_linear_pool(_bare(MLATokenToKVPool)), CanaryGateConfig()),
+            # Multi-layer EAGLE over a window pool (MiMo-V2), and an MLA pool
+            # with its NextN draft (DeepSeek-V3).
+            (
+                _window_pool(full=_mha_pool(), window=_mha_pool()),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                ),
+            ),
+            (
+                _bare(MLATokenToKVPool),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE", speculative_eagle_topk=1
+                ),
+            ),
+            # The token check on multi-layer EAGLE, with whole prompts.
+            (
+                _window_pool(full=_mha_pool(), window=_mha_pool()),
+                CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                    verify_token_check=True,
+                    chunked_prefill_size=-1,
+                ),
+            ),
+            (_mha_pool("hnd"), CanaryGateConfig(fold_v_into_fingerprint=True, **_ALL)),
+            (_hybrid_linear_pool(_mha_pool("hnd")), CanaryGateConfig(**_ALL)),
+            (_mha_pool("vectorized_5d"), CanaryGateConfig(**_ALL)),
+            # No byte hashing: nothing of V is read.
+            (
+                _mha_pool("vectorized_5d"),
+                CanaryGateConfig(fold_v_into_fingerprint=True),
+            ),
+            (_dsa_pool(), CanaryGateConfig(**_ALL)),
+            (
+                _window_pool(full=_dsa_pool(), window=_bare(MLATokenToKVPool)),
+                CanaryGateConfig(**_ALL),
+            ),
+            (_hybrid_linear_pool(_dsa_pool()), CanaryGateConfig(**_ALL)),
+            # Identity labels need no index key bytes.
+            (_dsa_pool(index_kpool=4), CanaryGateConfig()),
+        ):
+            with self.subTest(pool=type(pool).__name__, config=config):
+                refuse_unsupported_at_install(pool=pool, config=config)
+
+    def test_eagle_pd_decode_retraction_backends(self):
+        for backup in (None, "cpu_tensor", "none", "host_pool"):
+            with self.subTest(backup=backup):
+                config = CanaryGateConfig(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    disaggregation_mode="decode",
+                    decode_retraction_backup=backup,
+                )
+                if backup == "host_pool":
+                    with self.assertRaisesRegex(ValueError, "host_pool"):
+                        refuse_unsupported_at_install(pool=_mha_pool(), config=config)
+                else:
+                    refuse_unsupported_at_install(pool=_mha_pool(), config=config)
+
+    def test_each_unsupported_feature_is_refused_by_name(self):
+        """Each feature that would give false alarms is named at startup; a
+        refusal dropped from the gate turns into silent false violations."""
+        cases = (
+            (dict(enable_unified_memory=True), "--enable-unified-memory"),
+            (dict(enable_hierarchical_cache=True), "--enable-hierarchical-cache"),
+            (dict(dcp_size=2), "--dcp-size"),
+            (dict(enable_kv_cache_sharding=True), "--enable-kv-cache-sharding"),
+            (dict(enable_nvidia_megakernel=True), "--enable-nvidia-megakernel"),
+            (dict(speculative_algorithm="STANDALONE"), "--disable-radix-cache"),
+            (dict(speculative_algorithm="DFLASH"), "--speculative-algorithm DFLASH"),
+            (dict(speculative_algorithm="NGRAM"), "--speculative-algorithm NGRAM"),
+            (
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=4),
+                "--speculative-eagle-topk",
+            ),
+            (
+                dict(
+                    speculative_algorithm="EAGLE",
+                    speculative_eagle_topk=1,
+                    enable_multi_layer_eagle=True,
+                    verify_token_check=True,
+                    chunked_prefill_size=1024,
+                ),
+                "with multi-layer EAGLE and chunked prefill",
+            ),
+            (
+                dict(speculative_algorithm="STANDALONE", disaggregation_mode="decode"),
+                "--speculative-algorithm STANDALONE with PD disaggregation",
+            ),
+            (
+                dict(disaggregation_mode="decode", decode_host_receive_threshold=0.5),
+                "--disaggregation-decode-host-receive-threshold",
+            ),
+            (
+                dict(
+                    disaggregation_mode="decode", decode_retraction_backup="host_pool"
+                ),
+                "--disaggregation-decode-retraction-backup host_pool",
+            ),
+        )
+        for config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=_mha_pool(), **config))
+
+    def test_unsupported_pools_are_refused_by_name(self):
+        """A sub-pool whose rows the labels do not cover yet is named even
+        inside a served window or hybrid pool."""
+        ring = _window_pool(full=_mha_pool(), window=_mha_pool())
+        ring.swa_req_ring_size = 128
+        cases = (
+            (object(), {}, "the object KV pool"),
+            (_mha_pool("page_major"), {}, "the page_major KV cache layout"),
+            (
+                _hybrid_linear_pool(_mha_pool("page_major")),
+                {},
+                "the page_major KV cache layout",
+            ),
+            (
+                _window_pool(
+                    full=_bare(HiSparseDSATokenToKVPool),
+                    window=_bare(MLATokenToKVPool),
+                ),
+                {},
+                "sliding-window attention over the HiSparseDSATokenToKVPool pool",
+            ),
+            (ring, {}, "a per-request sliding-window ring"),
+            (
+                _hybrid_linear_pool(_mha_pool(), pool_class=QSATokenToKVPool),
+                {},
+                "the QSATokenToKVPool KV pool",
+            ),
+            (
+                _deepseek_v4_pool(),
+                dict(disaggregation_mode="prefill"),
+                "DeepSeek-V4 with PD disaggregation",
+            ),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
+
+    def test_a_hash_mode_a_format_cannot_cover_is_refused_by_name(self):
+        """A vectorized_5d token's V elements are spread over 16-byte chunks of
+        several tokens, and a pooled DSA index key covers several tokens; with
+        byte hashing either would be fingerprinted wrong or not at all."""
+        cases = (
+            (
+                _mha_pool("vectorized_5d"),
+                dict(fold_v_into_fingerprint=True, **_ALL),
+                "SGLANG_KV_CANARY_ENABLE_MHA_V with the vectorized_5d KV cache layout",
+            ),
+            (
+                _hybrid_linear_pool(_dsa_pool(index_kpool=4)),
+                dict(real_kv_hash_mode=RealKvHashMode.PARTIAL),
+                "--kv-canary-real-data partial with DSA index keys pooled",
+            ),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
+
+    def test_families_without_an_end_to_end_test_refuse_their_features(self):
+        """Window over MLA and vectorized_5d have unit coverage only; hybrid
+        linear pools are not run with pipeline stages or a draft (a stage may
+        hold no KV layer); HND and DSA ran plain only, and multi-layer EAGLE on
+        one server only. An HND pool refuses PD itself. Each PD case is a
+        prefill's: on a decode a pool whose backup drops its labels is refused
+        for that alone."""
+        hybrid = _hybrid_linear_pool(_mha_pool())
+        eagle = dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1)
+        multi_layer = dict(
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            enable_multi_layer_eagle=True,
+        )
+        cases = (
+            (
+                _mha_pool(),
+                dict(**multi_layer, disaggregation_mode="decode"),
+                "multi-layer EAGLE with PD disaggregation",
+            ),
+            (
+                _mha_pool(),
+                dict(**multi_layer, pp_size=2),
+                "multi-layer EAGLE with --pp-size > 1",
+            ),
+            (
+                _mha_pool("hnd"),
+                dict(pp_size=2),
+                "the hnd KV cache layout with --pp-size",
+            ),
+            (_mha_pool("hnd"), eagle, "the hnd KV cache layout with speculative"),
+            (
+                _mha_pool("vectorized_5d"),
+                dict(disaggregation_mode="prefill"),
+                "the vectorized_5d KV cache layout with PD disaggregation",
+            ),
+            (
+                _mha_pool("vectorized_5d"),
+                dict(pp_size=2),
+                "the vectorized_5d KV cache layout with --pp-size",
+            ),
+            (
+                _mha_pool("vectorized_5d"),
+                eagle,
+                "the vectorized_5d KV cache layout with speculative",
+            ),
+            (
+                _dsa_pool(),
+                dict(disaggregation_mode="prefill"),
+                "DSA with PD disaggregation",
+            ),
+            (
+                _hybrid_linear_pool(_dsa_pool()),
+                dict(disaggregation_mode="prefill"),
+                "DSA with PD disaggregation",
+            ),
+            (_dsa_pool(), dict(pp_size=2), "DSA with --pp-size > 1"),
+            (_dsa_pool(), eagle, "DSA with speculative decoding"),
+            (
+                _mla_window_pool(),
+                dict(disaggregation_mode="prefill"),
+                "sliding-window attention over MLA with PD disaggregation",
+            ),
+            (
+                _mla_window_pool(),
+                dict(pp_size=2),
+                "sliding-window attention over MLA with --pp-size > 1",
+            ),
+            (
+                _mla_window_pool(),
+                eagle,
+                "sliding-window attention over MLA with speculative decoding",
+            ),
+            (hybrid, dict(pp_size=2), "hybrid linear attention with --pp-size > 1"),
+            (hybrid, eagle, "hybrid linear attention with speculative decoding"),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
+
+    def test_deepseek_v4_without_pd_passes(self):
+        refuse_unsupported_at_install(
+            pool=_deepseek_v4_pool(), config=CanaryGateConfig()
+        )
+
+    def test_deepseek_v4_is_refused_where_its_window_labels_do_not_reach(self):
+        """Only DeepSeek-V4's paged window sub-pool is labelled, by identity
+        alone: a pool without one, byte hashing, pipeline stages, drafts and
+        PD are each refused by name."""
+        cases = (
+            (_deepseek_v4_pool(swa_kv_pool=None), {}, "without a paged window pool"),
+            (_deepseek_v4_pool(ring_size=256), {}, "without a paged window pool"),
+            (
+                _deepseek_v4_pool(),
+                dict(real_kv_hash_mode=RealKvHashMode.PARTIAL),
+                "--kv-canary-real-data partial with DeepSeek-V4",
+            ),
+            (
+                _deepseek_v4_pool(),
+                dict(real_kv_hash_mode=RealKvHashMode.ALL),
+                "--kv-canary-real-data all with DeepSeek-V4",
+            ),
+            (_deepseek_v4_pool(), dict(pp_size=2), "DeepSeek-V4 with --pp-size > 1"),
+            (
+                _deepseek_v4_pool(),
+                dict(speculative_algorithm="EAGLE", speculative_eagle_topk=1),
+                "DeepSeek-V4 with speculative decoding",
+            ),
+            (
+                _deepseek_v4_pool(),
+                dict(disaggregation_mode="decode"),
+                "DeepSeek-V4 with PD disaggregation",
+            ),
+        )
+        for pool, config, name in cases:
+            with self.subTest(name=name):
+                self.assertIn(name, self._refusal(pool=pool, **config))
+
+    def test_a_pd_decode_refuses_a_pool_whose_backup_drops_labels(self):
+        """A PD decode backs a retracted request's KV up through the pool's CPU
+        copy; a pool whose labels that copy does not carry is refused on a
+        decode, with that one reason standing for PD, and kept on a prefill."""
+        decode = self._refusal(pool=_mha_pool("hnd"), disaggregation_mode="decode")
+        self.assertIn("its retraction backup does not carry its labels", decode)
+        # A prefill backs nothing up: it takes the HND pool.
+        refuse_unsupported_at_install(
+            pool=_mha_pool("hnd"),
+            config=CanaryGateConfig(disaggregation_mode="prefill"),
+        )
+        # Window over MLA is also untested with PD: on a decode the carriage
+        # reason stands alone, on a prefill the untested one.
+        decode = self._refusal(pool=_mla_window_pool(), disaggregation_mode="decode")
+        self.assertIn(
+            "sliding-window attention over the MLATokenToKVPool pool on a PD "
+            "decode: its retraction backup does not carry its labels",
+            decode,
+        )
+        self.assertNotIn("with PD disaggregation", decode)
+        prefill = self._refusal(pool=_mla_window_pool(), disaggregation_mode="prefill")
+        self.assertIn(
+            "sliding-window attention over MLA with PD disaggregation", prefill
+        )
+        decode = self._refusal(
+            pool=_bare(DSATokenToKVPool), disaggregation_mode="decode"
+        )
+        self.assertIn(
+            "the DSATokenToKVPool KV pool on a PD decode: its retraction backup",
+            decode,
+        )
+        self.assertNotIn("DSA with PD disaggregation", decode)
+        prefill = self._refusal(
+            pool=_bare(DSATokenToKVPool), disaggregation_mode="prefill"
+        )
+        self.assertIn("DSA with PD disaggregation", prefill)
+        # Its labels travel by no transfer: one PD reason, not a second one.
+        v4 = self._refusal(pool=_deepseek_v4_pool(), disaggregation_mode="decode")
+        self.assertEqual(v4.count("PD"), 1)
+        self.assertNotIn("retraction backup", v4)
+
+    def test_a_pd_decode_refuses_a_pool_whose_backup_drops_its_scales(self):
+        """Scales an FP4 KV cache keeps in the native layout are left behind
+        by its CPU copy: refused on a PD decode by name, taken on a PD
+        prefill. The copy carries per-token scales, so a pool keeping only
+        those is taken on both."""
+        native = _scaled_mha_pool(linear=False, native=True)
+        self.assertIn(
+            "the nvfp4 KV cache on a PD decode: its retraction backup does not "
+            "carry its labels",
+            self._refusal(pool=native, disaggregation_mode="decode"),
+        )
+        for pool, name, modes in (
+            (native, "nvfp4", ("prefill",)),
+            (
+                _scaled_mha_pool(linear=True, native=False),
+                "fp4_mx_block16",
+                ("prefill", "decode"),
+            ),
+            (_fp4_pool(), "MHATokenToKVPoolFP4", ("prefill", "decode")),
+        ):
+            for mode in modes:
+                with self.subTest(pool=name, mode=mode):
+                    refuse_unsupported_at_install(
+                        pool=pool, config=CanaryGateConfig(disaggregation_mode=mode)
+                    )
+
+
+class TestRetractionCarriage(CustomTestCase):
+    def test_carriage_per_family(self):
+        """The retraction backup carries labels only through a CPU copy the
+        label wrapper handles; claiming it for another family would let a PD
+        decode restore KV without its labels."""
+        cases = (
+            (_mha_pool(), True),
+            (_mha_pool("hnd"), False),
+            (_mha_pool("vectorized_5d"), False),
+            # The MHA copy carries per-token scales, as FP4 keeps them, and
+            # leaves those of the native layout behind.
+            (_fp4_pool(), True),
+            (_scaled_mha_pool(linear=True, native=False), True),
+            (_scaled_mha_pool(linear=False, native=True), False),
+            (_scaled_mha_pool(linear=True, native=True), False),
+            (_window_pool(full=_mha_pool(), window=_mha_pool()), True),
+            (_window_pool(full=_mha_pool(), window=_fp4_pool()), True),
+            (
+                _window_pool(
+                    full=_mha_pool(), window=_scaled_mha_pool(linear=False, native=True)
+                ),
+                False,
+            ),
+            (_bare(MLATokenToKVPool), True),
+            # An MXFP8 chunk carries its scales beside K and V, a list too.
+            (_mha_pool(pool_class=MHATokenToKVPoolMXFP8), True),
+            (_mla_window_pool(), False),
+            (_hybrid_linear_pool(_mha_pool()), True),
+            (_hybrid_linear_pool(_bare(MLATokenToKVPool)), True),
+            (_hybrid_linear_pool(_mha_pool("hnd")), False),
+            (_hybrid_linear_pool(_fp4_pool()), True),
+            (
+                _hybrid_linear_pool(_scaled_mha_pool(linear=False, native=True)),
+                False,
+            ),
+            # A DSA pool's copy is a dict.
+            (_bare(DSATokenToKVPool), False),
+            (
+                _window_pool(
+                    full=_bare(DSATokenToKVPool), window=_bare(DSATokenToKVPool)
+                ),
+                False,
+            ),
+            (_hybrid_linear_pool(_bare(DSATokenToKVPool)), False),
+        )
+        for pool, retraction in cases:
+            with self.subTest(pool=type(pool).__name__, retraction=retraction):
+                self.assertEqual(
+                    StaticCanaryStorage.carriage_of(pool),
+                    CanaryCarriage(pd=True, retraction=retraction),
+                )
+        self.assertEqual(
+            StaticCanaryStorage.carriage_of(_deepseek_v4_pool()),
+            CanaryCarriage(pd=False, retraction=False),
+        )
+
+
+class TestServingGate(CustomTestCase):
+    def test_sweep_needs_the_unified_radix_cache(self):
+        other_cache = object()
+        with self.assertRaisesRegex(ValueError, "--kv-canary-sweep-interval"):
+            refuse_unsupported_at_serving(
+                tree_cache_type=type(other_cache), sweep_interval=4
+            )
+        refuse_unsupported_at_serving(
+            tree_cache_type=type(other_cache), sweep_interval=0
+        )
+        refuse_unsupported_at_serving(
+            tree_cache_type=UnifiedRadixCache, sweep_interval=4
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

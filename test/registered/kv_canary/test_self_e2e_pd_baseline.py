@@ -28,6 +28,24 @@ class TestPDBaselineSwa(CanaryPDFixture):
         self.assert_no_violation(side="decode")
 
 
+# At its default memory fraction a PD decode leaves the one-layer hybrid too
+# little room beside its recurrent state, with the canary off as well.
+_HYBRID_PD_ARGS = (*CanaryPDFixture.extra_server_args, "--mem-fraction-static", "0.8")
+
+
+class TestPDBaselineHybridLinear(CanaryPDFixture):
+    """The full-attention band rides PD beside the hybrid's state components. The
+    prefill's warmup sends an image, whose forward rewrites its input ids in place."""
+
+    model_mode = "hybrid_linear"
+    extra_server_args = _HYBRID_PD_ARGS
+
+    def test_clean_pd_run_produces_no_canary_violation_on_either_side(self) -> None:
+        self.send_parallel_short_requests(n=4)
+        self.assert_no_violation(side="prefill")
+        self.assert_no_violation(side="decode")
+
+
 class TestPDBaselineEagle(CanaryPDFixture):
     """An EAGLE draft's label rows ride after the target's in one component, and
     the decode's draft forwards check them; a fake-transfer warmup request has
@@ -55,6 +73,13 @@ class TestPDRetractionMha(CanaryPDFixture):
         )
         self.assertGreater(num_retractions, 0)
         self.assert_no_violation(side="decode")
+
+
+class TestPDRetractionHybridLinear(TestPDRetractionMha):
+    """The hybrid's backup wraps its KV sub-pool's copy, which carries the labels."""
+
+    model_mode = "hybrid_linear"
+    extra_server_args = _HYBRID_PD_ARGS
 
 
 class TestPDRetractionEagle(TestPDRetractionMha):

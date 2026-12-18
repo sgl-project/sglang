@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 import torch
 
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.gate import (
+    CanaryGateConfig,
+    refuse_unsupported_at_install,
+    role_switch_refusal,
+)
 from sglang.srt.kv_canary.pd_labels import (
     label_state_entries,
     label_wire_key,
@@ -18,10 +23,7 @@ from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
 from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
 from sglang.srt.kv_canary.storage.static import StaticCanaryStorage
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolFP4
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -57,6 +59,23 @@ def torch_reference_conflicts_with_decode_graph(device: torch.device) -> bool:
     )
 
 
+def refuse_role_switch(
+    *, model_runners: Iterable[ModelRunner], new_role: str
+) -> Optional[str]:
+    """Why the canary cannot keep checking these runners' pools after a live
+    PD role switch to ``new_role``, or None. Asked before the switch tears
+    anything down, so a refusal leaves the old role serving."""
+    for runner in model_runners:
+        if (manager := runner.canary_manager) is None:
+            continue
+        refusal = role_switch_refusal(
+            pool=runner.token_to_kv_pool, canary=manager.config, new_role=new_role
+        )
+        if refusal is not None:
+            return refusal
+    return None
+
+
 def install_canary(
     *,
     model_runner: ModelRunner,
@@ -66,19 +85,10 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
-    # Preserve the original top-level pool types until configuration validation
-    # covers the other storage layouts. MXFP8 inherits from MHA, so match exactly.
-    pool = model_runner.token_to_kv_pool
-    if type(pool) not in (
-        MHATokenToKVPool,
-        MHATokenToKVPoolFP4,
-        SWAKVPool,
-        DeepSeekV4TokenToKVPool,
-    ):
-        raise NotImplementedError(
-            f"kv-canary does not support {type(pool).__name__}. Run without --kv-canary."
-        )
-
+    refuse_unsupported_at_install(
+        pool=model_runner.token_to_kv_pool,
+        config=CanaryGateConfig.from_runtime(canary=config),
+    )
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
         "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "
@@ -108,7 +118,7 @@ def install_canary(
         # checks no row's token.
         config = dataclasses.replace(config, enable_verify_token_assert=False)
     storage = StaticCanaryStorage.attach(
-        pool=pool,
+        pool=model_runner.token_to_kv_pool,
         config=config,
         device=device,
         kv_token_id_vs_position_offset=kv_token_id_vs_position_offset,

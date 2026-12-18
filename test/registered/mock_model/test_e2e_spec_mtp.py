@@ -11,6 +11,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mock_model.utils import (
     MOCK_MTP_MODEL_ARGS,
     MOCK_MTP_MODEL_PATH,
+    MOCK_NEXTN_MODEL_ARGS,
+    MOCK_NEXTN_MODEL_PATH,
     MockModelBenchResult,
     run_mock_model_bench_server_traffic,
 )
@@ -90,6 +92,16 @@ class TestE2ESpeculativeMtp(CustomTestCase):
             random_output_len=512,
         )
         self._assert_checked(result, runners=_MTP_RUNNERS)
+
+    def test_nextn_draft_on_mla_runs_clean(self) -> None:
+        """DeepSeek-V3's NextN layer drafts all three steps over its own MLA
+        pool."""
+        result = run_mock_model_bench_server_traffic(
+            model_path=MOCK_NEXTN_MODEL_PATH,
+            extra_server_args=[*MOCK_NEXTN_MODEL_ARGS, *_THREE_DRAFT_STEPS],
+            input_check_enabled=False,
+        )
+        self._assert_checked(result, runners=("target", "draft"))
 
 
 if __name__ == "__main__":
