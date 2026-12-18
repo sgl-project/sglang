@@ -301,7 +301,7 @@ def _fused_scale_shift_4d_kernel(
     frame_seqlen,
     BLOCK_N: tl.constexpr,
 ):
-    pid_row = tl.program_id(0)
+    pid_row = tl.program_id(0).to(tl.int64)
     pid_col = tl.program_id(1)
 
     col_offsets = pid_col * BLOCK_N + tl.arange(0, BLOCK_N)
