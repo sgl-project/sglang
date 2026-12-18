@@ -428,7 +428,7 @@ class DsparkInfoDumper:
                 "clamped reads, and budgets chosen from them over-trim. "
                 "Re-profile with a wider sweep.",
                 self._sps_clamped,
-                len(self._sps_window) + self._sps_clamped,
+                len(self._sps_window),
                 ", ".join(
                     f"{mode}={count}"
                     for mode, count in sorted(self._sps_clamp_modes.items())
