@@ -200,7 +200,7 @@ def register(moe: DeepseekV2MoE) -> None:
         ),
         (
             fused > 1
-            or (fused == 0 and not hasattr(moe, "shared_experts"))
+            or (fused == 0 and getattr(moe, "shared_experts", None) is None)
             or (fused == 0 and moe._shared_expert_tp1),
             "it needs exactly one shared expert, fused or TP-sharded",
         ),
@@ -367,7 +367,8 @@ def maybe_forward(
     # The compiled graph holds the stock path; a logger call here would break the trace.
     if torch.compiler.is_compiling():
         return None
-    hosted = moe._mega_moe_tp
+    # None: the flag is off, or register() never ran on this layer (a test's stand-in).
+    hosted = getattr(moe, "_mega_moe_tp", None)
     # No runner: the block belongs to a model that was never finalized (a draft).
     if hosted is None or hosted.runner is None:
         return None

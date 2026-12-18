@@ -86,6 +86,8 @@ def test_startup_check_reads_only_existing_server_args():
         check_aiter_mega_moe_tp_compat(args(2))
         with pytest.raises(ValueError, match="--tp-size < 2"):
             check_aiter_mega_moe_tp_compat(args(1))
+        with pytest.raises(ValueError, match="an MoE all-to-all backend"):
+            check_aiter_mega_moe_tp_compat(args(2, moe_a2a_backend="deepep"))
         # GLM-5.3-Flash admits LayerNorm SP, whose extend passes give each rank its
         # own rows; the kernel's fused all-reduce sums the same rows across ranks.
         with pytest.raises(ValueError, match="LayerNorm sequence parallelism"):

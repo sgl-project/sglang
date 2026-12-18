@@ -38,7 +38,7 @@ def check_aiter_mega_moe_tp_compat(server_args: ServerArgs) -> None:
         (not get_platform().is_hip, "a non-ROCm platform"),
         (cfg.tp_size < 2, "--tp-size < 2 (the kernel fuses the TP all-reduce)"),
         (cfg.ep_size > 1 or cfg.moe_dp_size > 1, "expert or MoE data parallelism"),
-        (cfg.moe_a2a_backend != "none", "an MoE all-to-all backend"),
+        (cfg.moe_a2a_backend not in (None, "none"), "an MoE all-to-all backend"),
         (cfg.pp_size > 1, "pipeline parallelism"),
         (cfg.nnodes > 1, "multi-node TP (hipIpc symmetric memory is single-node)"),
         (attn_dp_enabled_of(cfg) or cfg.attn_cp_size > 1, "attention DP or CP"),
