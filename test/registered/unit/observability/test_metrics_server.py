@@ -251,9 +251,7 @@ class TestDedicatedMetricsServer(CustomTestCase):
                     ) as mock_http_metrics,
                     patch.object(http_server, "_wait_and_warmup"),
                 ):
-                    # Set serving_chat_class on tokenizer_manager stub so OpenAI handlers
-                    # initialize cleanly; the lifespan hangs the web search backend off
-                    # the chat handler it returns, so that cannot be None.
+                    # Set serving_chat_class on tokenizer_manager stub so OpenAI handlers initialize cleanly.
                     http_server._global_state.tokenizer_manager = SimpleNamespace(
                         serving_chat_class=lambda *a, **kw: SimpleNamespace(),
                         server_args=sa,
