@@ -429,7 +429,7 @@ SGLang supports various environment variables that can be used to configure its 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | Plan the next step on a separate stream to overlap with the current step (Overlap Spec V2). | `false` |
-| `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale. | `false` |
+| `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip the draft forward while adaptive spec is at steps=0: decode draft_extend, and prefill when DP attention is off. Saves draft compute, but the draft KV of those tokens is never written, so later drafts on them (including radix-cached prefixes) accept less. Verify stays exact. | `false` |
 | `SGLANG_SANITIZE_NAN_LOGITS` | Sanitize NaN logits before sampling kernels and emit a throttled warning. | `false` |
 
 ## EPLB (Expert Parallel Load Balancing)
