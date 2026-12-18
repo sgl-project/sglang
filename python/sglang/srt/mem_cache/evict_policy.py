@@ -9,22 +9,34 @@ if TYPE_CHECKING:
 
 
 class EvictionStrategy(ABC):
+    # Contract for persistent lazy min-heaps: True iff an existing node's
+    # get_priority(node) is guaranteed never to decrease while it remains an
+    # evictable leaf (so lazy re-evaluation on pop is sufficient without
+    # per-touch re-pushes).
+    monotonic_priority: bool = False
+
     @abstractmethod
     def get_priority(self, node: TreeNode) -> Union[float, Tuple]:
         pass
 
 
 class LRUStrategy(EvictionStrategy):
+    monotonic_priority = True
+
     def get_priority(self, node: TreeNode) -> float:
         return node.last_access_time
 
 
 class LFUStrategy(EvictionStrategy):
+    monotonic_priority = True
+
     def get_priority(self, node: TreeNode) -> Tuple[int, float]:
         return (node.hit_count, node.last_access_time)
 
 
 class FIFOStrategy(EvictionStrategy):
+    monotonic_priority = True
+
     def get_priority(self, node: TreeNode) -> float:
         return node.creation_time
 
@@ -35,6 +47,8 @@ class MRUStrategy(EvictionStrategy):
 
 
 class FILOStrategy(EvictionStrategy):
+    monotonic_priority = True
+
     def get_priority(self, node: TreeNode) -> float:
         return -node.creation_time
 
@@ -95,6 +109,8 @@ class StateCostStrategy(EvictionStrategy):
     get_priority matches LRUStrategy.
     """
 
+    monotonic_priority = True
+
     # Defaults are the GLM-5.3-Flash prefill-time fit published by FlashStates, in
     # seconds; only the ratio d/e affects the order, and other models may want
     # their own.
@@ -119,6 +135,8 @@ class StateCostStrategy(EvictionStrategy):
 
 
 class SLRUStrategy(EvictionStrategy):
+    monotonic_priority = True
+
     def __init__(self, protected_threshold: int = 2):
         self.protected_threshold = protected_threshold
 
