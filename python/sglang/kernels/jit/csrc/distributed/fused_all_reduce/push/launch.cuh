@@ -31,6 +31,9 @@ enum LaunchFlags : uint32_t {
   // Push with one multicast store to the plane's multicast VA instead of one unicast store per rank (the host picks
   // this instantiation when the plane has a multicast VA).
   MULTICAST = 4,
+  // Release the dependent grid right after the poll, before the epilogue, at up to `kMhcEarlyTriggerRows` rows (the
+  // DeepSeek V4 mHC hop); otherwise after the epilogue.
+  TRIGGER_AFTER_POLL = 8,
 };
 
 // Geometry, workspace and launch of the 1-shot kernel, or with `kTwoShot` the 2-shot kernel (which ignores
@@ -75,6 +78,7 @@ struct PushLauncher {
       launch(kernel);
     } else {
       constexpr bool kTriggerAfterPush = kFlags & TRIGGER_AFTER_PUSH;
+      constexpr bool kTriggerAfterPoll = kFlags & TRIGGER_AFTER_POLL;
       constexpr bool kMulticast = kFlags & MULTICAST;
       constexpr uint32_t kOccupancy = kFlags & ONE_WAVE ? 1 : 0;
       constexpr auto kernel = fused_all_reduce_1shot<
@@ -83,6 +87,7 @@ struct PushLauncher {
           kClusterSize,
           kUsePDL,
           kTriggerAfterPush,
+          kTriggerAfterPoll,
           kMulticast,
           kOccupancy,
           PrologueT,

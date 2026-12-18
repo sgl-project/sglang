@@ -247,6 +247,17 @@ class BaseSpecWorker(ABC):
         """Reader reaches from committed length, keyed by actual storage band."""
         return {}
 
+    def note_result_readback(self, copy_done: torch.cuda.Event) -> None:
+        """The scheduler's readback of this step's result, recorded on a stream that
+        does not order with the forward. A worker whose next replay rewrites the
+        buffers that readback reads waits for it there (DSpark); others ignore it."""
+
+    def flush_deferred_draft_kv_before_slot_reuse(self) -> None:
+        """PD decode, before the prealloc queue hands KV slots to an incoming
+        transfer or a retracted request's restore: write any draft KV store
+        deferred past the last verify (DSpark with a bound runtime); a no-op
+        otherwise."""
+
     def weight_update_runners(self) -> list[tuple[str, ModelRunner]]:
         """(role, runner) pairs weight ops apply to; [] when the draft owns no weights."""
         # NGRAM and UNO have no draft model

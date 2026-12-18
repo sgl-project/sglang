@@ -146,6 +146,9 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.kernel_plugins.nvidia.binding import (
+    note_prefix_ready,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
@@ -2086,6 +2089,17 @@ class Scheduler(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
         )
+        if (
+            (is_cuda() or _is_hip)
+            and not self._gpu_work_on_forward_stream()
+            and self.copy_stream.cuda_stream == self.forward_stream.cuda_stream
+        ):
+            # CUDA/HIP streams come from a fixed round-robin pool: a readback stream
+            # that aliases forward_stream queues the next step's GPU work behind the
+            # copy. copy_done still gates every host read of the result.
+            self.copy_stream = allocate_distinct_stream(
+                self.device_module, (self.forward_stream,)
+            )
         self.copy_stream_ctx: CudaStreamContext = self.device_module.stream(
             self.copy_stream
         )
@@ -5103,6 +5117,9 @@ class Scheduler(
                     [req for req in last_batch.reqs if req not in self.running_reqs],
                     self.running_reqs,
                 )
+                # All of them: a mixed batch's decode rows were written outside
+                # decode too.
+                note_prefix_ready(self, last_batch.reqs)
                 if running_batch.is_empty():
                     running_batch = last_batch
                 else:
@@ -6352,6 +6369,9 @@ class Scheduler(
                         batch_result = self.model_worker.forward_batch_generation(
                             batch, **fwd_kwargs
                         )
+                        # A DSpark step whose input launch gathered batch.seq_lens:
+                        # the schedule stream's later reads wait for that launch.
+                        self.future_map.fence_seq_lens(self.schedule_stream)
                         # Deferred decode graph I/O owns this step's relay.
                         if batch.spec_algorithm.is_none() and not input_ids_from_graph:
                             self.future_map.publish(future_indices, batch.seq_lens + 1)
@@ -6726,14 +6746,25 @@ class Scheduler(
         self.copy_stream.wait_stream(self.forward_stream)
         if batch_result.side_stream_done is not None:
             self.copy_stream.wait_event(batch_result.side_stream_done)
+        # A worker whose next replay rewrites the graph buffers this copy reads waits
+        # for it there (copy_stream does not order with forward_stream).
+        fence = (
+            self.model_worker.note_result_readback
+            if self.copy_stream is not self.forward_stream
+            else None
+        )
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
+                if fence is not None:
+                    fence(batch_result.copy_done)
             elif batch.return_hidden_states or batch.spec_algorithm.is_dspark():
                 # Hidden states and the DSpark accept lengths are views of CUDA
                 # graph buffers that the next replay rewrites; only a copy queued
                 # right behind this forward reads them in time.
                 copy_fn()
+                if fence is not None:
+                    fence(batch_result.copy_done)
             else:
                 batch_result.copy_done = self.async_d2h_worker.submit(copy_fn)
 

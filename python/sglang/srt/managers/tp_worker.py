@@ -126,6 +126,11 @@ class BaseTpWorker(ABC):
             self.model_runner.swa_max_total_num_tokens,
         )
 
+    def note_result_readback(self, copy_done: torch.cuda.Event) -> None:
+        """The scheduler's readback of this step's result, recorded on a stream that
+        does not order with the forward. A worker whose next replay rewrites the
+        buffers that readback reads waits for it there (DSpark); others ignore it."""
+
     @property
     def graph_memory_usage(self) -> dict[str, float]:
         runners = self.model_runner_list or [self.model_runner]

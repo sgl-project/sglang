@@ -164,6 +164,19 @@ class IterationIds:
         batch.out_cache_loc = slots
         batch.out_cache_loc_virtual = None
 
+    def bind_written(
+        self, batch, reader: RunnerIds, *, cols: Cols, write_ids: torch.Tensor
+    ):
+        """`bind`, for a pass-through `reader` whose full-attention write ids for
+        ``cols`` a kernel already wrote to ``write_ids`` (the step-input launch,
+        into the draft graph's input slot), so no column gather runs."""
+        assert not self.is_translated_for(reader)
+        batch.iteration_ids = self
+        batch.iteration_cols = cols
+        batch.out_cache_loc = write_ids
+        batch.out_cache_loc_virtual = None
+        batch.out_cache_loc_is_physical = True
+
     def write_ids(
         self,
         reader: RunnerIds,

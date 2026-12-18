@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import pkgutil
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -66,6 +66,16 @@ class DSparkRuntime(Protocol):
         """The worker's ``clear_cache_pool``: the KV slots were just freed."""
 
 
+@runtime_checkable
+class SupportsSlotReuseFlush(Protocol):
+    """An optional DSparkRuntime phase. PD decode only, on the forward stream, before
+    the prealloc queue hands KV slots to an incoming transfer or a retracted request's
+    restore: write any draft KV store the runtime deferred past its last verify. A
+    runtime that defers none across a slot reuse does not define it."""
+
+    def flush_before_slot_reuse(self) -> None: ...
+
+
 # ---- Binding: the worker state a runtime may read.
 
 
@@ -101,6 +111,23 @@ BINDINGS: dict[str, WorkerMember] = {
     "commit_target_mamba_states": WorkerMember(
         "_commit_target_mamba_states_after_verify", Callable
     ),
+    # Per-step phases a runtime's round runs itself. Declaring one is a promise:
+    # - wait_result_readback() -> bool: the round calls it, in every round it serves,
+    #   before its first launch that rewrites the buffers the previous step's result
+    #   readback reads; the worker then no longer waits before decode_round.
+    # - take_step_input_relay(batch, *, launches) -> StepInputRelay | None: the round
+    #   consumes the step inputs the FutureMap deferred by calling this before
+    #   anything reads batch.seq_lens or the bonus, and leaves them in place in a
+    #   round it declines; the worker then no longer gathers them before decode_round.
+    #   ``launches``: the round runs the step-input launch. A relay it returns goes to
+    #   that launch (alloc_verify_window(relay=)), then to note_relay_step_inputs;
+    #   None means the inputs are in place.
+    "wait_result_readback": WorkerMember("_wait_result_readback", Callable),
+    "take_step_input_relay": WorkerMember("_take_step_input_relay", Callable),
+    "note_relay_step_inputs": WorkerMember("_note_relay_step_inputs", Callable),
+    # (*, bs, req_pool_indices, seq_lens) -> DraftSlots | None: the draft graph's input
+    # slots, for alloc_verify_window(draft_slots=) with anchor_ids.
+    "fused_input_slots": WorkerMember("_fused_input_slots", Callable),
 }
 
 
