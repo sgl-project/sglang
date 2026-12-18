@@ -62,26 +62,24 @@ These controls are not universal across realtime models. HY-Nomas uses an
 event-segment cache; follow its [cache settings](/cookbook/diffusion/HY-Nomas/HY-Nomas#kv-cache-budget)
 instead of applying sliding-window controls.
 
-For supported LingBot World deployments, the server-level
-`--kv-cache-quant {off,int4,int2}` option compresses completed cache chunks.
-It is disabled by default and is lossy when enabled. Start with `int4`; use
-`int2` only when the additional memory reduction is worth the larger quality
-risk.
+On LingBot-World realtime, use either `--kv-cache-varq int4` or
+`--kv-cache-quant int4` (QVG) to compress completed cache chunks. Both are
+lossy and disabled by default. The window must fit the sink prefix and the
+entire current chunk.
 
-See [Causal KV-Cache Quantization](./quantization#causal-kv-cache-quantization)
-for installation, storage policy, tuning options, memory/latency tradeoffs, and
-current limitations.
+See [Causal KV-Cache Quantization](/docs/sglang-diffusion/quantization#causal-kv-cache-quantization)
+for installation, supported models, storage policy, tuning options, and the
+SM80 scale limitation for QVG.
 
 <Warning>
-QVG KV-cache quantization currently supports only the LingBot realtime
-sliding-window-and-sink path. It does not apply to Cosmos-Dreams, HY-Nomas,
-SANA-WM realtime, LongLive 2.0
-pinned sinks, global sinks, or dynamically growing caches.
+LongLive 2.0 multi-shot requests (`multi_shot_sink=True`) pin a global sink.
+They raise `ValueError` before cache allocation only when QVG or VAR-Q is
+enabled. With both quantizers off, BF16 multi-shot still uses the dense cache.
 </Warning>
 
 ## Deployment Considerations
 
-- Keep `--kv-cache-quant off` when bit-exact BF16 cache behavior is required.
+- Keep both `--kv-cache-quant off` and `--kv-cache-varq off` when bit-exact BF16 cache behavior is required.
 - Benchmark a representative session length. Short clips may not exercise cold-cache packing and can hide both its memory benefit and packing overhead.
 - Treat sequence parallelism as model-specific. Follow the model cookbook and the [Sequence Parallelism](./ring_sp_performance) guide instead of assuming one mesh is best for every realtime pipeline.
 - Realtime WebSocket clients must send an initialization message before control events. The exact MessagePack schema and output encoding are documented in each model cookbook.

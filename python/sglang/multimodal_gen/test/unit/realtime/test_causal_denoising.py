@@ -197,6 +197,8 @@ def test_causal_dmd_forward_context_uses_prepare_hooks(monkeypatch):
     assert ctx.device == torch.device("cpu")
     assert ctx.scheduler == "scheduler"
     assert ctx.timesteps.tolist() == [9]
+    assert torch.equal(ctx.latents, latents)
+    # A normal tensor is passed through without an extra copy.
     assert ctx.latents is latents
     assert ctx.prompt_embeds == ["prompt"]
     assert ctx.image_kwargs == {"image": torch.float16}
@@ -209,6 +211,21 @@ def test_causal_dmd_forward_context_uses_prepare_hooks(monkeypatch):
         6,
     )
     assert seen["frame_shape"] == (5, 6)
+
+    # An inference-mode latent cannot be written in place, so it is copied
+    # into a normal tensor of equal value.
+    with torch.inference_mode():
+        inference_latents = torch.zeros(2, 3, 4, 5, 6, dtype=latents.dtype)
+    stage._get_causal_dmd_latents = MethodType(
+        lambda self, batch: inference_latents, stage
+    )
+    ctx_inference = stage._prepare_causal_dmd_forward_context(
+        SimpleNamespace(),
+        SimpleNamespace(),
+    )
+    assert torch.equal(ctx_inference.latents, inference_latents)
+    assert ctx_inference.latents is not inference_latents
+    assert not torch.is_inference(ctx_inference.latents)
 
 
 def test_causal_dmd_block_updates_context_after_denoising():
