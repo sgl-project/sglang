@@ -17,6 +17,13 @@ import torch
 from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
+try:
+    from flash_mla import flash_mla_sparse_mqa_fp8_fwd as _sparse_mqa_fp8_fwd
+    from flash_mla import flash_mla_sparse_mqa_fwd as _sparse_mqa_fwd
+except ImportError:
+    # Wheels before the SM100 sparse-MQA kernels; the Triton kernels serve instead.
+    _sparse_mqa_fwd = _sparse_mqa_fp8_fwd = None
+
 # 512 fp8 values + 4 fp32 scales; the V4.1 formats have the same size, which is
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
@@ -266,7 +273,7 @@ def flash_mla_sparse_fwd_small_heads(
 def has_sparse_mqa() -> bool:
     """Whether the installed wheel carries the SM100 sparse-MQA kernels behind
     the functions below."""
-    return hasattr(flash_mla, "flash_mla_sparse_mqa_fwd")
+    return _sparse_mqa_fwd is not None and _sparse_mqa_fp8_fwd is not None
 
 
 def flash_mla_sparse_mqa_fwd(
@@ -276,9 +283,7 @@ def flash_mla_sparse_mqa_fwd(
     scores use K, the output sums V. q is ``[s_q, 1..128, 256]`` bf16 and
     indices ``[s_q, 1, topk]`` int32 (``-1`` masked, topk a multiple of 128).
     Returns (output, max_logits, lse), the statistics natural-log."""
-    return flash_mla.flash_mla_sparse_mqa_fwd(
-        q, kv, indices, sm_scale, attn_sink, topk_length, out
-    )
+    return _sparse_mqa_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)
 
 
 def flash_mla_sparse_mqa_fp8_fwd(
@@ -286,12 +291,4 @@ def flash_mla_sparse_mqa_fp8_fwd(
 ):
     """``flash_mla_sparse_mqa_fwd`` over uint8 ``[s_kv, 1, 528]`` rows
     ``[K e4m3 | V e4m3 | 4 fp32 power-of-two scales, one per 128 values]``."""
-    return flash_mla.flash_mla_sparse_mqa_fp8_fwd(
-        q, kv, indices, sm_scale, attn_sink, topk_length, out
-    )
-
-
-def sparse_mqa_fp8_gather_bf16(kv, rows, out=None):
-    """Dequantize the 528-byte rows ``kv[rows]`` into bf16 ``[len(rows), 1, 512]``
-    rows; zeros for row ids outside ``[0, s_kv)``."""
-    return flash_mla.sparse_mqa_fp8_gather_bf16(kv, rows, out)
+    return _sparse_mqa_fp8_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)

@@ -3,6 +3,7 @@
 and FlashMLA's SM100 kernels where installed, against an fp32 reference, on
 BF16 rows and on the 528-byte fp8_ds_mla rows the sparse MQA KV pool writes."""
 
+import functools
 import unittest
 
 import torch
@@ -17,7 +18,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 HEAD_DIM, TOPK = 256, 2048
 
@@ -78,14 +79,23 @@ class TestSparseMqa(CustomTestCase):
 
     def _check(self, kernel, rows, ref_kv, q, indices, lengths, name):
         scale = HEAD_DIM**-0.5
-        out = kernel(q, rows, indices.unsqueeze(1), scale, None, lengths, None)[0]
+        out = kernel(q, rows, indices.unsqueeze(1), scale, None, lengths)[0]
         ref = _reference(q, ref_kv, indices, lengths.tolist(), scale)
         err = ((out.float() - ref).norm() / ref.norm()).item()
         self.assertLess(err, 1e-2, name)
 
     def test_kernels_match_reference(self):
         flashmla = _flashmla_kernels()
-        kernels = [("triton", triton_sparse_mqa_fwd, triton_sparse_mqa_fp8_fwd)]
+        # 48 rows leave SMs idle, so Triton splits the keys unless told not to;
+        # one split runs the single-pass kernels that serve prefill.
+        kernels = [
+            (
+                f"triton num_splits={num_splits}",
+                functools.partial(triton_sparse_mqa_fwd, num_splits=num_splits),
+                functools.partial(triton_sparse_mqa_fp8_fwd, num_splits=num_splits),
+            )
+            for num_splits in (None, 1)
+        ]
         if flashmla is not None:
             kernels.append(("flashmla", *flashmla))
         # Mistral 5 Flash at TP4 (8), Nano (16), Flash at TP1 (32).

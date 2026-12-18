@@ -540,9 +540,10 @@ def _get_processor(
         image_processor_backend,
         kwargs,
     )
-    if isinstance(processor, PreTrainedTokenizerBase) and getattr(
-        config, "model_type", None
-    ) in ("pixtral", MISTRAL_LARGE_5_MODEL_TYPE):
+    if isinstance(processor, PreTrainedTokenizerBase) and config.model_type in (
+        "pixtral",
+        MISTRAL_LARGE_5_MODEL_TYPE,
+    ):
         processor = wrap_as_pixtral(processor, config)
 
     tokenizer = get_tokenizer_from_processor(processor)

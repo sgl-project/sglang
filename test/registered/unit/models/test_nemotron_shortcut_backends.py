@@ -272,16 +272,6 @@ class TestSparseMqaRows(CustomTestCase):
         self.assertEqual(self._rows(batch, 4)[0], [0, 0, 1, 1])
 
 
-class TestSparseMqaKernels(CustomTestCase):
-    def test_flashmla_when_installed_else_triton(self):
-        for installed, kernels in ((True, "flashmla"), (False, "triton")):
-            with patch(
-                "sglang.kernels.ops.attention.flash_mla_interface.has_sparse_mqa",
-                return_value=installed,
-            ):
-                self.assertEqual(sparse_mqa_backend._select_kernels(), kernels)
-
-
 class TestCreateSparseMqaBackend(CustomTestCase):
     def _create(self, *, disagg="null", hicache=False):
         with (

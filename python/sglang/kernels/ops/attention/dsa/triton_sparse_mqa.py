@@ -6,8 +6,6 @@ sparse-MQA fallback.
 - ``triton_sparse_mqa_fwd``: BF16 ``[K | V]`` rows.
 - ``triton_sparse_mqa_fp8_fwd``: 528-byte ``fp8_ds_mla`` rows
   ``[K e4m3 (256) | V e4m3 (256) | 4 fp32 power-of-two scales]``.
-- ``triton_sparse_mqa_fp8_gather_bf16``: exact dequantization of selected FP8
-  rows into a BF16 ``[K | V]`` workspace.
 
 The attention kernels take 1..128 query heads, a per-row ``topk_length``, and
 mask ``-1`` / out-of-range indices without reading those rows; they return
@@ -671,47 +669,6 @@ def _sparse_mqa_merge_kernel(
         tl.store(max_logits_ptr + lse_off, max_l, mask=mask_h)
 
 
-@triton.jit(
-    do_not_specialize=["s_kv", "num_rows"],
-    do_not_specialize_on_alignment=["rows_ptr"],
-)
-def _gather_mqa_fp8_rows_kernel(
-    kv_fp8_ptr: tl.tensor,
-    kv_u8_ptr: tl.tensor,
-    kv_row_stride: tl.tensor,
-    s_kv: tl.tensor,
-    rows_ptr: tl.tensor,
-    num_rows: tl.tensor,
-    out_ptr: tl.tensor,
-    out_row_stride: tl.tensor,
-    GROUP_SIZE: tl.constexpr,
-) -> None:
-    row = tl.program_id(0).to(tl.int64)
-    if row >= num_rows:
-        return
-    idx = tl.load(rows_ptr + row)
-    valid = (idx >= 0) & (idx < s_kv)
-    src_off = idx.to(tl.int64) * kv_row_stride
-    dst_base = out_ptr + row * out_row_stride
-    cols = tl.arange(0, GROUP_SIZE)
-    scale_base = kv_u8_ptr + src_off + 4 * GROUP_SIZE
-    for g in tl.static_range(4):
-        scale = tl.load(
-            (scale_base + g * 4).to(tl.pointer_type(tl.float32)),
-            mask=valid,
-            other=0.0,
-        )
-        vals = tl.load(
-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
-        tl.store(
-            dst_base + g * GROUP_SIZE + cols,
-            (vals * scale).to(tl.bfloat16),
-        )
-
-
 @functools.lru_cache(maxsize=256)
 def _choose_num_kv_splits(
     num_tokens: int, num_head_groups: int, index_topk: int, sm_count: int
@@ -1036,52 +993,3 @@ def triton_sparse_mqa_fp8_fwd(
         num_splits,
         is_fp8=True,
     )
-
-
-def triton_sparse_mqa_fp8_gather_bf16(
-    kv: torch.Tensor,
-    rows: torch.Tensor,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
-    rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
-    assert kv.ndim == 3 and kv.shape[1] == 1 and kv.shape[2] == FP8_ROW_BYTES, (
-        f"Expected kv shape (S_kv, 1, {FP8_ROW_BYTES}), got {tuple(kv.shape)}"
-    )
-    assert kv.dtype == torch.uint8, f"Expected uint8 FP8 kv cache, got {kv.dtype}"
-    assert kv.stride(-1) == 1 and kv.data_ptr() % 4 == 0 and kv.stride(0) % 4 == 0, (
-        f"Expected 4-byte aligned FP8 kv with contiguous rows, got "
-        f"ptr%4={kv.data_ptr() % 4} and strides {kv.stride()}"
-    )
-    assert rows.ndim == 1 and rows.dtype == torch.int32 and rows.stride(-1) == 1, (
-        f"Expected contiguous 1D int32 rows, got {rows.dtype} shape "
-        f"{tuple(rows.shape)} strides {rows.stride()}"
-    )
-    num_rows = rows.shape[0]
-    if out is None:
-        out = torch.empty(
-            (num_rows, 1, 2 * _HEAD_DIM), dtype=torch.bfloat16, device=kv.device
-        )
-    else:
-        assert out.shape == (num_rows, 1, 2 * _HEAD_DIM), (
-            f"Expected out shape {(num_rows, 1, 2 * _HEAD_DIM)}, got {tuple(out.shape)}"
-        )
-        assert out.dtype == torch.bfloat16, f"Expected bfloat16 out, got {out.dtype}"
-        assert out.stride(-1) == 1, (
-            f"Expected contiguous last dim on out, got strides {out.stride()}"
-        )
-    if num_rows == 0:
-        return out
-    _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
-        kv,
-        kv.stride(0),
-        kv.shape[0],
-        rows,
-        num_rows,
-        out,
-        out.stride(0),
-        GROUP_SIZE=_GROUP_SIZE,
-        num_warps=2,
-    )
-    return out

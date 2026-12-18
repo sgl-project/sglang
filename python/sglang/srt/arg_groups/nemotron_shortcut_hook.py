@@ -52,19 +52,14 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     _default_per_token_activation(moe_runner_backend, quantization)
 
 
-_MISTRAL_LARGE_5_BACKEND_FIELDS = (
-    "attention_backend",
-    "prefill_attention_backend",
-    "decode_attention_backend",
-)
-
-
 def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     defaults = {}
-    for field in _MISTRAL_LARGE_5_BACKEND_FIELDS:
-        backend = getattr(cfg, field)
+    for flag, backend in (
+        ("--attention-backend", cfg.attention_backend),
+        ("--prefill-attention-backend", cfg.prefill_attention_backend),
+        ("--decode-attention-backend", cfg.decode_attention_backend),
+    ):
         if backend not in (None, "sparse_mqa"):
-            flag = "--" + field.replace("_", "-")
             raise ValueError(
                 f"Mistral 5 attention runs on the sparse_mqa backend; got {flag} {backend}."
             )
