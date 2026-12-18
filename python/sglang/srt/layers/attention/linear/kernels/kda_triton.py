@@ -29,6 +29,12 @@ if not is_cpu():
     from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
         fused_sigmoid_gating_delta_rule_update,
     )
+else:
+    import sgl_kernel  # noqa: F401
+
+    fused_sigmoid_gating_delta_rule_update = (
+        torch.ops.sgl_kernel.fused_sigmoid_gating_delta_rule_update_cpu
+    )
 
 
 class TritonKDAKernel(LinearAttnKernelBase):
