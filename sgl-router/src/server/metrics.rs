@@ -305,6 +305,9 @@ pub enum StreamOutcome {
     StreamErrorEvent,
     /// The upstream byte stream failed.
     UpstreamError,
+    /// The router cut the stream because no upstream bytes arrived within
+    /// `--stream-idle-timeout-secs`.
+    IdleTimeout,
     /// The client disconnected before the stream finished.
     ClientDisconnect,
     /// The router's stale-request deadline aborted the stream.
@@ -317,9 +320,10 @@ pub(crate) fn classify_stream_end(end: StreamEnd) -> StreamOutcome {
     match end.reason {
         StreamEndReason::Expired => StreamOutcome::Expired,
         StreamEndReason::Aborted => StreamOutcome::Aborted,
-        StreamEndReason::UpstreamError
-        | StreamEndReason::IdleTimeout
-        | StreamEndReason::PumpPanicked => StreamOutcome::UpstreamError,
+        StreamEndReason::UpstreamError | StreamEndReason::PumpPanicked => {
+            StreamOutcome::UpstreamError
+        }
+        StreamEndReason::IdleTimeout => StreamOutcome::IdleTimeout,
         _ if end.saw_error_event => StreamOutcome::StreamErrorEvent,
         StreamEndReason::ClientDisconnect => StreamOutcome::ClientDisconnect,
         StreamEndReason::Completed => StreamOutcome::Ok,
@@ -332,6 +336,7 @@ impl StreamOutcome {
             Self::Ok => "ok",
             Self::StreamErrorEvent => "stream_error_event",
             Self::UpstreamError => "upstream_error",
+            Self::IdleTimeout => "idle_timeout",
             Self::ClientDisconnect => "client_disconnect",
             Self::Expired => "expired",
             Self::Aborted => "aborted",
@@ -1876,7 +1881,7 @@ mod tests {
             (StreamEndReason::Completed, Ok),
             (StreamEndReason::ClientDisconnect, ClientDisconnect),
             (StreamEndReason::UpstreamError, UpstreamError),
-            (StreamEndReason::IdleTimeout, UpstreamError),
+            (StreamEndReason::IdleTimeout, IdleTimeout),
             (StreamEndReason::PumpPanicked, UpstreamError),
             (StreamEndReason::Expired, Expired),
             (StreamEndReason::Aborted, Aborted),
