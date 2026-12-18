@@ -4,11 +4,12 @@ description: Run LTX-2 and LTX-2.3 video generation pipelines with SGLang Diffus
 metatags:
     description: "Deploy and use LTX-2 and LTX-2.3 video generation models with SGLang Diffusion, including one-stage, two-stage, HQ, TI2V, and LoRA examples."
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v, i2v]
+highlights: ["one/two-stage", "1088p HQ"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "text-to-video", "image-to-video", "one/two-stage", "1088p HQ"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><span>one/two-stage</span><span>1088p HQ</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Lightricks/ltx2.jsx';
@@ -136,6 +137,8 @@ The examples below spell out the current SGLang sampling defaults for reproducib
 | `Lightricks/LTX-2` | 768x512 | 121 | 40 |
 | `Lightricks/LTX-2.3` | 768x512 | 121 | 30 |
 | `Lightricks/LTX-2.3` with `LTX2TwoStageHQPipeline` | 1920x1088 | 121 | 15 |
+
+Choose `8k + 1` frames to get the requested duration. For example, `--num-frames 128` rounds down to 121 frames. Both video and audio use the adjusted count.
 
 #### 4.1.1 LTX-2 one-stage text-to-video
 

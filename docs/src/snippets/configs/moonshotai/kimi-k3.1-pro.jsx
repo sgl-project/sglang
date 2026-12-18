@@ -274,7 +274,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -331,9 +331,9 @@ export const config = {
       transferBackends: [
         { id: "mooncake", label: "Mooncake" },
         {
-          id: "nixl", label: "NiXL",
+          id: "nixl", label: "NIXL",
           disable: [{ when: { hw: ["m890", "810e"] },
-            reason: "The PPU recipes use Mooncake; NiXL has not been validated." }, { when: { hw: ["b300", "gb300", "mi350x", "mi355x"] },
+            reason: "The PPU recipes use Mooncake; NIXL has not been validated." }, { when: { hw: ["b300", "gb300", "mi350x", "mi355x"] },
             reason: "Kimi K3.1 Pro with DCP rejects any PD transfer backend other than Mooncake on either role, and every Kimi K3.1 Pro decode recipe here runs DCP." }],
         },
       ],
@@ -1490,7 +1490,7 @@ export const config = {
         "--tp-size 16",
         "--ep-size 16",
         "--pp-size 4",
-        "--enable-shared-experts-attn-tp",
+        "--shared-experts-tp-size 16",
         "--enable-dense-mlp-attn-tp",
         "--mem-fraction-static 0.72",
         "--chunked-prefill-size 8192",

@@ -75,7 +75,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -191,10 +191,10 @@ sgl-eval run gsm8k \\
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        // NiXL ignores --disaggregation-ib-device; its UCX backend needs the NIC pinned via
+        // NIXL ignores --disaggregation-ib-device; its UCX backend needs the NIC pinned via
         // UCX_NET_DEVICES or every KV transfer hangs to the 300s timeout (§3.3). Baked in here
         // for the IB-based HGX platforms; also expect a ~38s one-time UCX cold-start.
-        { id: "nixl",     label: "NiXL",
+        { id: "nixl",     label: "NIXL",
           env: ["UCX_NET_DEVICES=mlx5_0:1"],
           envWhen: { hw: ["h200", "b200", "b300"] } },
       ],
