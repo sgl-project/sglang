@@ -687,9 +687,18 @@ class TestQwenTokenizedMedia(CustomTestCase):
         proc = QwenVLImageProcessor(cfg, sa, b, None)
         self.addCleanup(lambda: (proc.shutdown(), reset_context()))
         img = [Image.new("RGB", (64, 64))]
-        r = asyncio.run(proc.process_mm_data_async(img, ids, GenerateReqInput()))
-        got = (seen, r.input_ids[:3], EOS in r.input_ids, r.mm_items[0].offsets[0][0])
-        self.assertEqual(got, ([ids], ids[:3], False, 3))
+        # Composed from artifacts by default, without the processor call; the
+        # whole-prompt call is the fallback. Both keep the request's token ids.
+        for process, calls in (
+            (proc.process_mm_data_async, []),
+            (proc._process_mm_data_uncached, [ids]),
+        ):
+            with self.subTest(path=process.__name__):
+                seen.clear()
+                r = asyncio.run(process(img, ids, GenerateReqInput()))
+                offset = r.mm_items[0].offsets[0][0]
+                got = (seen, r.input_ids[:3], EOS in r.input_ids, offset)
+                self.assertEqual(got, (calls, ids[:3], False, 3))
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
