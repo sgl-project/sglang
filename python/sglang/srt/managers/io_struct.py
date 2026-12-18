@@ -2826,7 +2826,6 @@ class SetInternalStateReq(BaseReq, kw_only=True):
     eplb_interval: Optional[EplbIntervalUpdate] = None
 
 
-
 class SetInternalStateReqOutput(BaseReq, kw_only=True):
     updated: bool
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from math import sqrt
 
 import torch
@@ -74,7 +74,7 @@ class IntervalScore:
         )
 
     def evidence(self):
-        fields = asdict(self)
+        fields = vars(self).copy()
         del fields["forward_load_squares"]
         return dict(fields, forward_load_rms=self.forward_load_rms)
 
@@ -256,22 +256,19 @@ class IntervalReplay:
         changed = torch.count_nonzero(old != new).item()
         if not changed:
             return 0, 0
-        # Check membership in the old rank-local inventory. Sorting avoids
-        # materializing a pairwise [layers, ranks, slots, slots] comparison.
-        inventory = old.reshape(old.shape[0], self.ep_size, -1).sort(dim=-1).values
-        requested = new.reshape_as(inventory).contiguous()
-        positions = torch.searchsorted(inventory, requested).clamp_max_(
-            inventory.shape[-1] - 1
-        )
-        incoming = torch.count_nonzero(
-            inventory.gather(-1, positions) != requested
-        ).item()
-        return changed, incoming
+        # Logical IDs are dense and each expert has at least one slot.
+        # Reordering replicas within a rank does not require any imports.
+        layers, slots = old.shape
+        shape = (layers, self.ep_size, -1)
+        local = old.new_zeros((layers, self.ep_size, slots), dtype=torch.bool)
+        local.scatter_(-1, old.reshape(shape).long(), True)
+        present = local.gather(-1, new.reshape(shape).long())
+        return changed, new.numel() - present.count_nonzero().item()
 
     def result(self, *, allow_trial=False, excluded=()):
         spans = (self.first_scores, self.scores)
-        target, reason = self._choose_interval(
-            spans, allow_trial=allow_trial, excluded=excluded
+        target, reason = self.choose_interval(
+            allow_trial=allow_trial, excluded=excluded
         )
         evidence = {
             str(interval): [span[interval].evidence() for span in spans]
@@ -279,7 +276,8 @@ class IntervalReplay:
         }
         return target, reason, evidence
 
-    def _choose_interval(self, spans, *, allow_trial, excluded):
+    def choose_interval(self, *, allow_trial, excluded):
+        spans = (self.first_scores, self.scores)
         if any(
             2 * s[self.current].active_samples < s[self.current].sampled_forwards
             for s in spans

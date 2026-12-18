@@ -79,28 +79,37 @@ class IntervalWindow:
                     totals.add_(row)
             return totals
 
-        # A direct host-to-device tensor constructor can synchronize the stream.
+        counts = self._select_rows(slots).sum(dim=0, dtype=torch.int64)
+        return counts if totals is None else totals.add_(counts)
+
+    def _select_rows(self, slots):
+        # Avoid an implicit synchronous index upload from Python lists on NPU.
         indices = torch.tensor(
             slots, dtype=torch.long, device="cpu", pin_memory=not self._buffer.is_cpu
         ).to(self._buffer.device, non_blocking=True)
-        counts = self._buffer.index_select(0, indices).sum(dim=0, dtype=torch.int64)
-        return counts if totals is None else totals.add_(counts)
+        return self._buffer.index_select(0, indices)
 
     def sample_recent(self, steps: int, sample_count: int, seed: int = 0):
         """Stratified rows from the last block, in chronological order."""
         if not 0 < steps <= min(len(self._buffer), self.samples_written):
             raise ValueError("Requested steps are outside the recorder window")
-        n = min(steps, sample_count)
+        size = len(self._buffer)
+        start = (self.samples_written - steps) % size
+        if steps <= sample_count:
+            if start + steps <= size:
+                return self._buffer[start : start + steps].clone()
+            return torch.cat(
+                (self._buffer[start:], self._buffer[: start + steps - size])
+            )
+
         rng = random.Random(seed)
-        offsets = (
-            range(steps)
-            if steps == n
-            else [rng.randrange(i * steps // n, (i + 1) * steps // n) for i in range(n)]
+        n = sample_count
+        return self._select_rows(
+            [
+                (start + rng.randrange(i * steps // n, (i + 1) * steps // n)) % size
+                for i in range(n)
+            ]
         )
-        indices = [
-            (self.samples_written - steps + i) % len(self._buffer) for i in offsets
-        ]
-        return self._buffer[indices]
 
     def snapshot(self):
         """Owned chronological rows for export; unused rows follow the valid prefix."""

@@ -167,6 +167,16 @@ class RejectedTrial:
     batch_mix: dict | None
     routing_counts: torch.Tensor | None
 
+    def matches(self, baseline, route_overlap):
+        """Retry only when the batch mix or routing mix has changed."""
+        if route_overlap is not None and route_overlap < MIN_ROUTING_OVERLAP:
+            return False
+        overlap = sum(
+            min(weight, self.batch_mix.get(shape, 0))
+            for shape, weight in baseline.shape_fractions().items()
+        )
+        return overlap >= MIN_COVERAGE
+
 
 @dataclass(frozen=True, slots=True)
 class _BatchShape:
@@ -503,9 +513,7 @@ def routing_overlap(previous, current, group):
     return min(1.0, shared.item()) if dist.get_rank(group) == 0 else None
 
 
-def baseline_hold_reason(
-    baseline, rejected_mix, route_overlap=None, *, colocated=False
-):
+def baseline_hold_reason(baseline, *, colocated=False):
     if not _has_baseline_samples(baseline, MIN_TIMINGS):
         return "waiting for comparable baseline device samples"
     if colocated:
@@ -518,15 +526,6 @@ def baseline_hold_reason(
             window = _normalize_rank_window(rank, reference, rank, colocated=colocated)
             if window.eligible and not _has_baseline_samples(window, MIN_PHASE_TIMINGS):
                 return "waiting for comparable per-rank baseline samples"
-    if rejected_mix:
-        overlap = sum(
-            min(weight, rejected_mix.get(shape, 0))
-            for shape, weight in baseline.shape_fractions().items()
-        )
-        if overlap >= MIN_COVERAGE and (
-            route_overlap is None or route_overlap >= MIN_ROUTING_OVERLAP
-        ):
-            return "candidate already regressed on a similar batch mix and routing mix"
     return None
 
 

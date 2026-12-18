@@ -39,6 +39,28 @@ def _interval_replay_fallback(cfg):
     return None
 
 
+def _pd_defaults(server_args, cfg):
+    """Return the measured Ascend 910C V4 Flash EP16 profile, if applicable."""
+    if not (
+        cfg.disaggregation_mode in ("prefill", "decode")
+        and cfg.ep_size == cfg.attn_dp_size == 16
+        and cfg.ep_num_redundant_experts == 16
+        and cfg.quantization == "modelslim"
+    ):
+        return None
+
+    from sglang.srt.utils.device import get_device_name
+
+    hf = model_config_of(server_args).hf_config
+    if (
+        "DeepseekV4ForCausalLM" in (hf.architectures or [])
+        and getattr(hf, "n_routed_experts", None) == 256
+        and (get_device_name() or "").lower().startswith(("ascend910_93", "ascend910c"))
+    ):
+        return (50, 50) if cfg.disaggregation_mode == "prefill" else (4000, 1000)
+    return None
+
+
 def resolve_interval(server_args, cfg):
     source = "_handle_expert_distribution_metrics"
     if cfg.eplb_interval_policy not in ("recommend", "auto") or not cfg.enable_eplb:
@@ -70,29 +92,14 @@ def resolve_interval(server_args, cfg):
     window = cfg.expert_distribution_recorder_buffer_size
     interval = cfg.eplb_rebalance_num_iterations
     if interval is None:
-        interval = 1000
-        if (
-            cfg.disaggregation_mode in ("prefill", "decode")
-            and cfg.ep_size == cfg.attn_dp_size == 16
-            and cfg.ep_num_redundant_experts == 16
-            and cfg.quantization == "modelslim"
-        ):
-            from sglang.srt.utils.device import get_device_name
-
-            hf = model_config_of(server_args).hf_config
-            if (
-                "DeepseekV4ForCausalLM" in (hf.architectures or [])
-                and getattr(hf, "n_routed_experts", None) == 256
-                and (get_device_name() or "")
-                .lower()
-                .startswith(("ascend910_93", "ascend910c"))
-            ):
-                source = "ascend_pd_eplb_interval"
-                interval, default_window = (
-                    (50, 50) if cfg.disaggregation_mode == "prefill" else (4000, 1000)
-                )
-                if window is None:
-                    window = default_window
+        profile = _pd_defaults(server_args, cfg)
+        if profile is None:
+            interval = 1000
+        else:
+            source = "ascend_pd_eplb_interval"
+            interval, default_window = profile
+            if window is None:
+                window = default_window
     if window is None:
         window = interval
     if window <= 0 or not 0 < interval <= 2**31 - 1:

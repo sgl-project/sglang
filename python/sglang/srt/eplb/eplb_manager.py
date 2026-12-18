@@ -51,27 +51,24 @@ class EPLBManager:
         self._get_expert_location_updater = get_expert_location_updater
         self._get_expert_backup_client = get_expert_backup_client
         self._get_weight_updater = get_weight_updater
-        self._rebalance_layers_per_chunk = (
-            get_exec().moe.eplb_rebalance_layers_per_chunk
-        )
-        self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
+        moe = get_exec().moe
+        self._rebalance_layers_per_chunk = moe.eplb_rebalance_layers_per_chunk
+        self._rebalance_num_iterations = moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
         self.interval_controller = None
-        if get_exec().moe.eplb_interval_policy != "fixed":
+        if moe.eplb_interval_policy == "fixed":
+            # The fixed recorder clears its counts after every check.
+            assert (
+                self._rebalance_num_iterations
+                >= moe.expert_distribution_recorder_buffer_size
+            ), "The fixed EPLB interval must be at least the recorder window size."
+        else:
             from sglang.srt.hardware_backend.npu.eplb_interval.controller import (
                 IntervalController,
             )
 
             self.interval_controller = IntervalController(model_config)
-
-        assert (
-            self.interval_controller is not None
-            or get_exec().moe.eplb_rebalance_num_iterations
-            >= get_exec().moe.expert_distribution_recorder_buffer_size
-        ), (
-            "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
-        )
 
         if not get_global_expert_distribution_recorder().recording:
             get_global_expert_distribution_recorder().start_record()

@@ -411,9 +411,7 @@ class IntervalController:
         decision = None
         if self.rank == 0:
             decision = (
-                baseline_hold_reason(
-                    baseline, None, colocated=self.role == "colocated"
-                ),
+                baseline_hold_reason(baseline, colocated=self.role == "colocated"),
                 {
                     **baseline.coverage(),
                     "repeatable_shape_samples": baseline.samples_in_repeated_shapes(),
@@ -426,38 +424,9 @@ class IntervalController:
             return target
 
         routing_counts = self._routing_snapshot(ring)
-        excluded = set()
-        while (rejected := self.rejected_trials.get(target)) is not None:
-            overlap = routing_overlap(
-                rejected.routing_counts, routing_counts, self.group
-            )
-            hold_reason, overlap = self._broadcast_decision(
-                (
-                    baseline_hold_reason(
-                        baseline,
-                        rejected.batch_mix,
-                        overlap,
-                        colocated=self.role == "colocated",
-                    ),
-                    overlap,
-                )
-                if self.rank == 0
-                else None
-            )
-            self.evidence["rejected_routing_overlap"] = overlap
-            if hold_reason is None:
-                break
-            excluded.add(target)
-            self.evidence["rejected_candidates"] = sorted(excluded)
-            alternate = (
-                self.replay.result(allow_trial=True, excluded=excluded)[0]
-                if self.rank == 0
-                else None
-            )
-            target = self._broadcast_decision(alternate)
-            if target in excluded or target is None or target == self.interval:
-                self.reason = hold_reason
-                return self.interval
+        target = self._skip_rejected_candidates(target, baseline, routing_counts)
+        if target == self.interval:
+            return target
 
         self.trial = IntervalTrial(
             previous=self.interval,
@@ -472,6 +441,36 @@ class IntervalController:
         self.timings.events.clear()
         self.last_applied = self.step
         self.reason = "trial in progress; comparing matched forward shapes"
+        return target
+
+    def _skip_rejected_candidates(self, target, baseline, routing_counts):
+        # Only the coordinator owns the timing baseline. Broadcast the next
+        # candidate together with the overlap so all ranks take the same path.
+        excluded = set()
+        while (rejected := self.rejected_trials.get(target)) is not None:
+            overlap = routing_overlap(
+                rejected.routing_counts, routing_counts, self.group
+            )
+            decision = None
+            if self.rank == 0:
+                candidate = target
+                if rejected.matches(baseline, overlap):
+                    candidate, _ = self.replay.choose_interval(
+                        allow_trial=True, excluded=excluded | {target}
+                    )
+                decision = candidate, overlap
+            candidate, overlap = self._broadcast_decision(decision)
+            self.evidence["rejected_routing_overlap"] = overlap
+            if candidate == target:
+                break
+            excluded.add(target)
+            self.evidence["rejected_candidates"] = sorted(excluded)
+            if candidate == self.interval:
+                self.reason = (
+                    "candidate already regressed on a similar batch mix and routing mix"
+                )
+                return self.interval
+            target = candidate
         return target
 
     def finish_check(self, elapsed_ms, recorder, proposed=None):
