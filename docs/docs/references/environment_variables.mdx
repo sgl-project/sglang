@@ -363,6 +363,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` | JSON parameters passed to the NIXL backend. | `{}` |
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
+| `SGLANG_ENABLE_DECODE_PREALLOC_BACKFILL` | Allow a smaller request to reserve KV space when an earlier request is blocked in the standard PD decode preallocation queue. A scan can skip up to eight blocked requests. Each blocked request can be overtaken by at most four successful reservations. Priority scheduling, pipeline parallelism and specialized cache modes retain their existing ordering. | `false` |
 
 ## Mooncake KV Store & Transfer
 
