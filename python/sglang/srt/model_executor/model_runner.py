@@ -1707,6 +1707,10 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        if self.device == "npu" and get_exec().moe.enable_paged_experts:
+            from sglang.srt.hardware_backend.npu.moe.paged_method import install
+
+            self.paged_experts = install(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (

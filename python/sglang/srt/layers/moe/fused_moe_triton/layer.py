@@ -610,7 +610,12 @@ class FusedMoE(torch.nn.Module):
                     self.use_deep_gemm,
                 )
             if get_exec().moe.enable_paged_experts:
-                from sglang.srt.layers.moe.paged_experts import make_for_layer
+                if _is_npu:
+                    from sglang.srt.hardware_backend.npu.moe.paged_method import (
+                        make_for_layer,
+                    )
+                else:
+                    from sglang.srt.layers.moe.paged_experts import make_for_layer
 
                 self.quant_method = make_for_layer(
                     layer=self, base_method=self.quant_method
