@@ -306,6 +306,8 @@ fn terminal_output_logs_finish_and_keeps_the_request() {
         message: Some("Abort in waiting queue".into()),
         status_code: Some(503),
         err_type: None,
+        error_frame: None,
+        extra: Default::default(),
     })));
     record.observe(&ResponseItem::Done(chunk(&rid, "b", &[2], Some(abort))));
 
