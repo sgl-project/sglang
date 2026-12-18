@@ -58,6 +58,26 @@ class HipDriverTest(unittest.TestCase):
             getattr(self.lib, name).return_value = 0
         self.lib.hipGetErrorString.return_value = b"test failure"
         self.enterContext(mock.patch.object(hip, "_hip", return_value=self.lib))
+        # The transport resolves the device and reads free memory through the
+        # platform, which on ROCm is torch.cuda. Stating it here keeps these
+        # cases off the host's own platform, which need not be an AMD one and
+        # on a GPU-less runner implements neither.
+        self.enterContext(
+            mock.patch.object(
+                transport,
+                "current_platform",
+                SimpleNamespace(
+                    device_type="rocm",
+                    is_cuda_alike=lambda: True,
+                    get_device=lambda device_id=0: torch.device("cpu"),
+                    get_available_memory=lambda device_id=0: torch.cuda.mem_get_info(
+                        device_id
+                    ),
+                    empty_cache=lambda: torch.cuda.empty_cache(),
+                    synchronize=lambda: torch.cuda.synchronize(),
+                ),
+            )
+        )
         self.fds = [os.memfd_create("mock-hip-native") for _ in range(2)]
         for fd in self.fds:
             self.addCleanup(os.close, fd)
@@ -83,7 +103,7 @@ class HipDriverTest(unittest.TestCase):
         self.lib.hipMemSetAccess.side_effect = [0, 1]
         with (
             mock.patch("sglang.srt.weight_cache.transport.is_hip", return_value=True),
-            mock.patch("torch.cuda.current_device", return_value=3),
+            mock.patch("torch.accelerator.current_device_index", return_value=3),
         ):
             backend = VmmFdTransportBackend()
             with self.assertRaisesRegex(RuntimeError, "hipMemSetAccess"):
@@ -98,7 +118,7 @@ class HipDriverTest(unittest.TestCase):
             mock.patch.object(
                 hip, "export_hip_posix_fd", side_effect=lambda _: os.dup(self.fds[0])
             ),
-            mock.patch("torch.cuda.current_device", return_value=3),
+            mock.patch("torch.accelerator.current_device_index", return_value=3),
         ):
             exporter = VmmFdTransportBackend()
             exporter._handles = [123, 124]
@@ -144,6 +164,7 @@ class HipDriverTest(unittest.TestCase):
         free = [(768, 2048), (768, 2048), (256, 2048), (768, 2048)]
         try:
             with (
+                mock.patch("torch.accelerator.current_device_index", return_value=0),
                 mock.patch("torch.cuda.mem_get_info", side_effect=free),
                 mock.patch("torch.cuda.synchronize"),
                 mock.patch("torch.cuda.empty_cache"),
