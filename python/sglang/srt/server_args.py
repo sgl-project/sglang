@@ -70,6 +70,7 @@ from sglang.srt.speculative.decoupled_spec_io import DecoupledSpecIpcConfig
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_free_port_below_ephemeral,
+    is_port_available,
     wait_port_available,
 )
 
@@ -1045,6 +1046,38 @@ class PortArgs:
                             f"--metrics-server-port ({metrics_server_port}) collides with "
                             f"internal {port_name} ({internal_port})"
                         )
+            # Single-node attention DP derives a contiguous TCP port block from
+            # --port. Adjacent --port values therefore produce overlapping
+            # blocks (e.g. 5000 -> 5233..5239 and 5001 -> 5234..5240). Probe
+            # the whole block up front so the overlap fails with an actionable
+            # error instead of a later ZMQ bind racing with the first server.
+            if (
+                dp_rank is None
+                and not reuses_primary_ports
+                and not is_joiner
+                and not dist_init_overridden
+                and server_args.nnodes == 1
+                and server_args.dist_init_addr is None
+            ):
+                block_start = min(dist_init_port, port_base)
+                block_end = max(
+                    dist_init_port,
+                    port_base + NUM_DERIVED_PORTS - 1,
+                    scheduler_input_port,
+                )
+                busy_ports = [
+                    port
+                    for port in range(block_start, block_end + 1)
+                    if not is_port_available(port)
+                ]
+                if busy_ports:
+                    raise ValueError(
+                        f"Attention-DP derives TCP ports {block_start}-{block_end} "
+                        f"from --port {server_args.port}, but port {busy_ports[0]} "
+                        "is already in use. Another server on this host may be "
+                        "using an overlapping derived port block; choose --port "
+                        f"values at least {NUM_DERIVED_PORTS + 1} apart."
+                    )
             try:
                 if dp_rank is None and not reuses_primary_ports:
                     if not (is_joiner or dist_init_overridden):
