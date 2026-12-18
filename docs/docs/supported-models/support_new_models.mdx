@@ -61,7 +61,7 @@ should give the same text output and very similar prefill logits:
   ```
 - Get the SGLang output:
   ```bash Command
-  python3 -m sglang.benchmark.one_batch --correct --model [new model]
+  python3 -m sglang.benchmark.model_batch --correct --model [new model]
   ```
 
 ### Add the Model to the Test Suite
@@ -70,7 +70,7 @@ Compare the new model against HF Transformers on your local machine with
 [test_generation_models.py](https://github.com/sgl-project/sglang/blob/main/test/registered/e2e/models/test_generation_models.py):
 add a `ModelCase` for it to `CI_MODELS` locally and run the command below. Report the results on demonstrative
 benchmarks (GSM8K, MMLU, MMMU, MMMU-Pro, etc.) in your PR. \\
-For VLMs, also include a test in `test_vision_openai_server_&#123;x&#125;.py` (e.g. [test_vision_openai_server_a.py](https://github.com/sgl-project/sglang/blob/main/test/registered/vlm/test_vision_openai_server_a.py)).
+For VLMs, also include a test in `test_vision_openai_server_{x}.py` (e.g. [test_vision_openai_server_a.py](https://github.com/sgl-project/sglang/blob/main/test/registered/vlm/test_vision_openai_server_a.py)).
 
 ```bash Run Test
 python3 -m unittest test_generation_models.TestGenerationModels
@@ -78,7 +78,7 @@ python3 -m unittest test_generation_models.TestGenerationModels
 
 ### Benchmark
 
-- **(Required) MMMU**: follow MMMU benchmark [README.md](https://github.com/sgl-project/sglang/blob/main/benchmark/mmmu/README.md) to get SGLang vs. HF Transformer accuracy comparison. The accuracy score from SGLang run should not be much lower than that from HF Transformer run. Similarly, follow https://docs.sglang.io/developer_guide/benchmark_and_profiling.html to get performance comparison: TTFT and throughput must meet or exceed baselines (e.g., HF Transformer).
+- **(Required) MMMU**: follow MMMU benchmark [README.md](https://github.com/sgl-project/sglang/blob/main/benchmark/mmmu/README.md) to get SGLang vs. HF Transformer accuracy comparison. The accuracy score from SGLang run should not be much lower than that from HF Transformer run. Similarly, follow the [Benchmark and Profiling guide](/docs/developer_guide/benchmark_and_profiling) to get performance comparison: TTFT and throughput must meet or exceed baselines (e.g., HF Transformer).
 - **(Optional) Other evals**: If you ran other evals, please note the results in PR description.
 
 ## Port a Model from vLLM to SGLang
