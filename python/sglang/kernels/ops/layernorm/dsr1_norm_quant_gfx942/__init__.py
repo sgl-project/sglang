@@ -71,10 +71,11 @@ def _kernels(device):
     return fns
 
 
-def takes_quantized_input(proj):
+def takes_quantized_input(proj, use_dsa):
     block = getattr(getattr(proj, "quant_method", None), "weight_block_size", None)
     return (
-        getattr(proj, "aiter_bpreshuffled", False)
+        not use_dsa
+        and getattr(proj, "aiter_bpreshuffled", False)
         and proj.weight.dtype == torch.float8_e4m3fnuz
         and block is not None
         and list(block) == [128, 128]

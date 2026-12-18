@@ -803,7 +803,7 @@ class DeepseekMLARocmForwardMixin:
                 _use_aiter
                 and self.q_a_layernorm.variance_epsilon
                 == self.kv_a_layernorm.variance_epsilon
-                and takes_quantized_input(self.q_b_proj)
+                and takes_quantized_input(self.q_b_proj, self.use_dsa)
                 and (
                     qk := try_qk_rmsnorm_quant(
                         q,

@@ -3280,7 +3280,8 @@ class DeepseekV2DecoderLayer(nn.Module):
             return ""
         if not hasattr(proj, "aiter_bpreshuffled"):
             return "fp8_pending"
-        return "fp8_dsr1_gfx942" if takes_quantized_input(proj) else ""
+        use_dsa = getattr(self.self_attn, "use_dsa", False)
+        return "fp8_dsr1_gfx942" if takes_quantized_input(proj, use_dsa) else ""
 
     def _resolve_gfx95_quant_format(self) -> str:
         """Re-evaluate after weights are loaded if still pending."""

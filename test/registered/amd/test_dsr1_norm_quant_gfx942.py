@@ -96,6 +96,13 @@ class TestDsr1NormQuantGfx942(CustomTestCase):
                 ref = _linear(q_ref, w_q_b)
                 self.assertTrue(torch.equal(_linear(q8, w_q_b, scale), ref), f"{m=}")
 
+    def test_dsa_keeps_aiter_path(self):
+        proj = mock.Mock(aiter_bpreshuffled=True)
+        proj.weight = _w(3072, D.Q_LORA)[0]
+        proj.quant_method.weight_block_size = [128, 128]
+        self.assertTrue(D.takes_quantized_input(proj, False))
+        self.assertFalse(D.takes_quantized_input(proj, True))
+
     def test_fallback(self):
         w = torch.ones(D.HIDDEN, device="cuda").bfloat16()
         x = _x(4, D.HIDDEN, "randn")
