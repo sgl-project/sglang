@@ -985,7 +985,7 @@ pub(crate) fn is_selector_empty(selector: &str) -> bool {
 }
 
 /// Normalize validated equality terms for comparison, matching runtime whitespace
-/// and `=`/`==` handling. Term order does not affect matching.
+/// and `=`/`==` handling. Term order and repetition do not affect matching.
 fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
     let mut terms: Vec<_> = selector
         .split(',')
@@ -1000,6 +1000,7 @@ fn canonical_selector(selector: &str) -> Vec<(&str, &str)> {
         })
         .collect();
     terms.sort_unstable();
+    terms.dedup();
     terms
 }
 
@@ -1323,6 +1324,20 @@ mod k8s_discovery_config_tests {
         assert!(
             matches!(err, ConfigError::IdenticalPdSelectors),
             "expected IdenticalPdSelectors, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn mode_pd_rejects_identical_selectors_with_repeated_terms() {
+        let err = resolve_mode(
+            None,
+            Some("app=sglang,role=prefill,app==sglang"),
+            Some("app=sglang,role=prefill"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ConfigError::IdenticalPdSelectors),
+            "got {err:?}"
         );
     }
 
