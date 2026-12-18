@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import torch
@@ -18,7 +19,10 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
 
 
+logger = logging.getLogger(__name__)
+
 _BUFFER_NAME = "ascend_ops_mega_moe"
+_MX_DISPATCH_QUANT_MODE = 4
 
 
 def _mega_moe_ops():
@@ -41,12 +45,9 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(x, config, state, quant_mode, quant_dtype):
-    # A dispatcher can change its routing width between phases.
+def _get_symm_buffer(device, config, group, capacity, topk, quant_mode, quant_dtype):
     # Validate every call against the provider's one-buffer-per-group contract.
     buffers = get_buffer(_BUFFER_NAME, dict)
-    topk = state.topk_ids.shape[1]
-    capacity = state.buffer_capacity
     geometry = dict(
         num_experts=config.num_experts,
         num_max_tokens_per_rank=capacity,
@@ -57,16 +58,16 @@ def _get_symm_buffer(x, config, state, quant_mode, quant_dtype):
         dispatch_quant_mode=quant_mode,
         dispatch_quant_out_dtype=quant_dtype,
     )
-    entry = buffers.get(state.group)
+    entry = buffers.get(group)
     if entry is None:
         _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
         # The CANN provider looks up an initialized HCCL communicator.
-        backend = state.group._get_backend(x.device)
-        rank = torch.distributed.get_rank(state.group)
+        backend = group._get_backend(device)
+        rank = torch.distributed.get_rank(group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(state.group, **geometry)
-        buffers[state.group] = (geometry, buffer)
+        buffer = get_symm_buffer_for_mega_moe(group, **geometry)
+        buffers[group] = (geometry, buffer)
     else:
         registered_geometry, buffer = entry
         if geometry != registered_geometry:
@@ -87,7 +88,8 @@ def destroy_mega_moe_buffers() -> None:
             del buffers[key]
 
 
-def unallocated_arch35_workspace_gib() -> int:
+def prepare_arch35_workspace(model, device, *, allow_preallocation: bool) -> int:
+    """Allocate the W4A4 EP buffer before profiling or return a manual GiB reserve."""
     from sglang.srt.environ import envs
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
     from sglang.srt.layers.moe.utils import (
@@ -96,21 +98,56 @@ def unallocated_arch35_workspace_gib() -> int:
     )
     from sglang.srt.runtime_context import get_parallel
 
-    reserve = envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB.get()
     if not (
-        reserve
-        and get_moe_a2a_backend().is_ascend_ops()
+        get_moe_a2a_backend().is_ascend_ops()
         and get_moe_ascend_ops_config().uses_fused_op
         and is_npu_arch35()
     ):
         return 0
+
+    override = envs.SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB
+    reserve = override.get()
     if reserve < 0:
         raise ValueError("SGLANG_NPU_A5_MEGAMOE_WORKSPACE_GIB must be nonnegative")
 
     group = get_parallel().moe_ep_group.device_group
     if group in get_resources().buffers.get(_BUFFER_NAME, {}):
         return 0
-    return reserve
+    if override.is_set() or not allow_preallocation:
+        return reserve
+
+    from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
+        _get_float4_e2m1fn_x2_dtype,
+    )
+    from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+        NPUW4A4MXFP4MoEMethod,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
+
+    for layer in model.modules():
+        dispatcher = getattr(layer, "dispatcher", None)
+        if (
+            isinstance(dispatcher, AscendOpsDispatcher)
+            and dispatcher.ep_group is group
+            and isinstance(getattr(layer, "w2_kernel", None), NPUW4A4MXFP4MoEMethod)
+        ):
+            fp4 = _get_float4_e2m1fn_x2_dtype()
+            if type(fp4) is not int:
+                raise RuntimeError("MegaMoE MXFP4 requires the torch_npu FP4 enum")
+            buffer = _get_symm_buffer(
+                torch.device(device),
+                layer.moe_runner_config,
+                group,
+                dispatcher._fused_buffer_capacity,
+                dispatcher.top_k,
+                _MX_DISPATCH_QUANT_MODE,
+                fp4,
+            )
+            size = getattr(buffer, "ccl_buffer_size", None)
+            if size is not None:
+                logger.info("Arch35 W4A4 MegaMoE provider buffer: %d bytes", size)
+            break
+    return 0
 
 
 def prepare_mega_moe_arch22_weights(
@@ -294,7 +331,7 @@ def run_mega_moe(
     ):
         if type(layer.w13_kernel) is not type(kernel):
             raise ValueError("arch35 MegaMoE requires homogeneous W13/W2 MXFP formats")
-        quant_mode, quant_dtype = 4, torch.float8_e4m3fn
+        quant_mode, quant_dtype = _MX_DISPATCH_QUANT_MODE, torch.float8_e4m3fn
         w13, s13, b13 = _arch35_expert_args(layer, "w13")
         w2, s2, b2 = _arch35_expert_args(layer, "w2")
         if isinstance(kernel, (NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)):
@@ -331,7 +368,15 @@ def run_mega_moe(
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(x, config, state, quant_mode, quant_dtype),
+        sym_buffer=_get_symm_buffer(
+            x.device,
+            config,
+            state.group,
+            state.buffer_capacity,
+            ids.shape[1],
+            quant_mode,
+            quant_dtype,
+        ),
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,

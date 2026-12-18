@@ -80,10 +80,7 @@ class TestArch35MegaMoEDispatch(unittest.TestCase):
         config = MoeRunnerConfig(
             num_experts=16, hidden_size=64, intermediate_size_per_partition=32
         )
-        state = SimpleNamespace(
-            group=group, buffer_capacity=8, topk_ids=torch.tensor([[0, 1]])
-        )
-        x = torch.zeros(1, 64)
+        device = torch.device("cpu")
         buffers = {}
         allocate = Mock(return_value=object())
         with (
@@ -91,14 +88,19 @@ class TestArch35MegaMoEDispatch(unittest.TestCase):
             patch.object(mega_moe, "_mega_moe_ops", return_value=(None, allocate)),
             patch.object(torch.distributed, "get_rank", return_value=0),
         ):
-            buffer = mega_moe._get_symm_buffer(x, config, state, 4, torch.float8_e4m3fn)
+            buffer = mega_moe._get_symm_buffer(
+                device, config, group, 8, 2, 4, torch.float8_e4m3fn
+            )
             self.assertIs(
-                mega_moe._get_symm_buffer(x, config, state, 4, torch.float8_e4m3fn),
+                mega_moe._get_symm_buffer(
+                    device, config, group, 8, 2, 4, torch.float8_e4m3fn
+                ),
                 buffer,
             )
-            state.topk_ids = torch.tensor([[0, 1, 2]])
             with self.assertRaisesRegex(ValueError, "identical symmetric"):
-                mega_moe._get_symm_buffer(x, config, state, 4, torch.float8_e4m3fn)
+                mega_moe._get_symm_buffer(
+                    device, config, group, 8, 3, 4, torch.float8_e4m3fn
+                )
         allocate.assert_called_once()
 
 

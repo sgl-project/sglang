@@ -3701,6 +3701,16 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
+        workspace_gib = 0
+        if self.device == "npu" and not self.is_draft_worker:
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                prepare_arch35_workspace,
+            )
+
+            # A resident provider buffer is included in the free-memory probe.
+            workspace_gib = prepare_arch35_workspace(
+                self.model, self.device, allow_preallocation=not solo_join
+            )
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,
@@ -3709,18 +3719,9 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
-        if self.device == "npu" and not self.is_draft_worker:
-            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
-                unallocated_arch35_workspace_gib,
-            )
-
-            # The native provider registers this workspace after the KV memory probe.
-            workspace_gib = unallocated_arch35_workspace_gib()
-            if workspace_gib:
-                slack_gb += workspace_gib
-                logger.info(
-                    "NPU Arch35 MegaMoE workspace reserve: %d GiB", workspace_gib
-                )
+        if workspace_gib:
+            slack_gb += workspace_gib
+            logger.info("NPU Arch35 MegaMoE workspace reserve: %d GiB", workspace_gib)
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
