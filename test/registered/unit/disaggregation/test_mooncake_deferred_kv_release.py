@@ -86,6 +86,20 @@ def _last_chunk() -> TransferKVChunk:
     )
 
 
+def _mock_transfer_parallel(testcase) -> None:
+    """transfer_worker reads get_parallel() on the last chunk, but these tests
+    build managers with __new__ and never publish the parallel namespace."""
+    patcher = patch(
+        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+        return_value=SimpleNamespace(
+            enable_dsa_cache_layer_split=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class TestMooncakeAbortNotification(
     DeferredAbortNotificationScenarios,
     TaggedAbortNotificationScenarios,
@@ -95,6 +109,9 @@ class TestMooncakeAbortNotification(
     room = ROOM
     decode_ip = DECODE_IP
     decode_port = DECODE_PORT
+
+    def setUp(self):
+        _mock_transfer_parallel(self)
 
     def _make_abort_manager(self, status: KVPoll | None):
         return _manager(status=status)
@@ -288,6 +305,9 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
     """A PP prefill stage that sends its last chunk before its first token
     (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND) leaves the aux write to the last stage."""
 
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_last_chunk_without_aux_sends_state_and_concludes(self):
         manager = _manager()
         TestMooncakeAbortNotification._prepare_worker(self, manager)
@@ -395,6 +415,9 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
 
 class TestPrefillReleaseAfterDrain(CustomTestCase):
     """Prefill release always waits on the count the drained ACK relies on."""
+
+    def setUp(self):
+        _mock_transfer_parallel(self)
 
     def test_release_covers_the_chunk_in_flight_and_queued_chunks_are_dropped(self):
         """Another rank failed the room while this rank's worker reads one chunk

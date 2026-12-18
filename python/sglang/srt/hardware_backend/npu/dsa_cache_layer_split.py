@@ -116,9 +116,7 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                     self.kr_cache_dim,
                 ),
                 dtype=(
-                    torch.bfloat16
-                    if self.dsa_kv_cache_store_c8
-                    else self.rope_dtype
+                    torch.bfloat16 if self.dsa_kv_cache_store_c8 else self.rope_dtype
                 ),
                 device=self.device,
             )
@@ -154,18 +152,8 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
             # views); dtypes follow the owned buffers, so scratch stays compatible.
             _k_dtype = self.k_buffer.dtype
             _v_dtype = self.v_buffer.dtype
-            _k_bytes = (
-                kv_pages
-                * self.page_size
-                * self.kv_cache_dim
-                * _k_dtype.itemsize
-            )
-            _v_bytes = (
-                kv_pages
-                * self.page_size
-                * self.kr_cache_dim
-                * _v_dtype.itemsize
-            )
+            _k_bytes = kv_pages * self.page_size * self.kv_cache_dim * _k_dtype.itemsize
+            _v_bytes = kv_pages * self.page_size * self.kr_cache_dim * _v_dtype.itemsize
             remote_kv_all = torch.empty(
                 _k_bytes + _v_bytes, dtype=torch.uint8, device=self.device
             )
@@ -261,9 +249,7 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
                 units.append(
                     (
                         None,
-                        self.remote_k_buffer.view(-1, self.kv_cache_dim)[
-                            :slice_tokens
-                        ],
+                        self.remote_k_buffer.view(-1, self.kv_cache_dim)[:slice_tokens],
                     )
                 )
             # Layouts that carry the rope inside the main KV record (e.g. GLM's

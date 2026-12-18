@@ -104,6 +104,17 @@ def _request_blacklisted_session(manager, now: float) -> None:
 
 
 class TestMooncakeFailedSessionProbe(CustomTestCase):
+    def setUp(self):
+        patcher = patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+            return_value=SimpleNamespace(
+                enable_dsa_cache_layer_split=False,
+                enable_cp_tp_group_sharing=False,
+            ),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_failing_probe_backs_off_to_the_cap(self):
         manager = _manager(idle_timeout=1e9)
 
