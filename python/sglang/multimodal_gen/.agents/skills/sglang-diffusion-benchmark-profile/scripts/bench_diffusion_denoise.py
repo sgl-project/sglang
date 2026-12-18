@@ -2316,16 +2316,10 @@ def main():
             "and one task-owned model cache."
         ),
     )
-    compile_group = parser.add_mutually_exclusive_group()
-    compile_group.add_argument(
+    parser.add_argument(
         "--torch-compile",
         action="store_true",
         help="Opt in to a torch.compile comparison. Presets run eager by default.",
-    )
-    compile_group.add_argument(
-        "--no-torch-compile",
-        action="store_true",
-        help="Deprecated compatibility flag; eager is already the default.",
     )
     parser.add_argument(
         "--model-cache-root",
@@ -2370,10 +2364,9 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     warmup = not args.no_warmup
-    torch_compile = args.torch_compile and not args.no_torch_compile
-    if args.quality_bcg_matrix and torch_compile:
+    if args.quality_bcg_matrix and args.torch_compile:
         parser.error("--quality-bcg-matrix cannot be combined with --torch-compile")
-    if args.breakable_cuda_graph and torch_compile:
+    if args.breakable_cuda_graph and args.torch_compile:
         parser.error("--breakable-cuda-graph cannot be combined with --torch-compile")
     if args.bcg_text_buckets and not (
         args.breakable_cuda_graph or args.quality_bcg_matrix
@@ -2418,7 +2411,7 @@ def main():
                     args.label,
                     output_dir,
                     warmup=warmup,
-                    torch_compile=torch_compile,
+                    torch_compile=args.torch_compile,
                     quality=args.quality,
                     breakable_cuda_graph=args.breakable_cuda_graph,
                     bcg_text_buckets=args.bcg_text_buckets,

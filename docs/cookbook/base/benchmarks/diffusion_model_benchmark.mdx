@@ -1,5 +1,6 @@
 ---
-title: Diffusion Models Benchmark Documentation
+title: Diffusion Model Benchmarks
+sidebarTitle: Diffusion Models
 metatags:
     description: "Benchmark diffusion model serving throughput and latency with SGLang - supports image and video generation with flexible configurations."
 ---
@@ -10,7 +11,7 @@ metatags:
 
 ### 1.1 Benchmarking in Low Concurrency
 
-Run a benchmark on a local server (port 30000) generating 1 videos/images from the `vbench` dataset.
+Run a benchmark on a local server (port 30000) generating 1 video/image from the `vbench` dataset.
 
 ```bash Command
 # For text to video: such as Wan2.2-T2V-A14B-Diffusers
@@ -112,7 +113,7 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
   <thead>
     <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Argument</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Choices</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Choices / Default</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Description</th>
     </tr>
   </thead>
@@ -164,11 +165,11 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--num-frames`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of frames to generate (Specific to Video backends).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of frames to generate (specific to video backends).</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--fps`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Frames Per Second configuration (Specific to Video backends).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Frames per second configuration (specific to video backends).</td>
     </tr>
   </tbody>
 </table>
@@ -225,6 +226,6 @@ python3 -m sglang.multimodal_gen.benchmarks.bench_serving \
 
 ## 3. Metrics
 
-- `Request Throughput` (req/s), Output Throughput (tok/s)
-- `Latency Mean` (ms): Time to Per Step
-- `Peak Memory Max` (ms): Max Memory Usage during running
+- `Request Throughput` (req/s), `Output Throughput` (outputs/s)
+- `Latency Mean` (s): Mean latency per request
+- `Peak Memory Max` (MB): Maximum GPU memory usage during the benchmark run
