@@ -1244,6 +1244,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # gfx950 DeepSeek-V4 TP MoE (no EP, no a2a), 1-16384 rows: the router gate (or the fused
+    # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
+    # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
+    SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.

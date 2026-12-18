@@ -27,6 +27,17 @@ except Exception:  # noqa: BLE001
     _HAS_AITER = False
 
 
+def _gfx950() -> bool:
+    import torch
+
+    return (
+        _HAS_AITER
+        and bool(torch.version.hip)
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx950")
+    )
+
+
 class TestApplyRows(CustomTestCase):
     def test_rows_apply_only_while_aiter_lacks_them(self):
         """A row replaces aiter's only over its base kernel and adds only a missing shape,
@@ -150,6 +161,81 @@ class TestInTreeTables(CustomTestCase):
                     self.assertEqual(
                         stats[tables.SUPERSEDED] + stats[tables.MISSING], 0, stats
                     )
+
+    @unittest.skipUnless(_gfx950(), "gfx950 (MI35x) only")
+    def test_deepseek_v4_tp8_rows_run_their_own_kernels(self):
+        """aiter drops a row it cannot run (an Opus stage it rejects, a FlyDSL name outside
+        its catalog) for its heuristic, without an error: every applied DeepSeek-V4 row
+        must resolve to its own kernels."""
+        import aiter.fused_moe as fm
+        import aiter.tuned_gemm as tg
+
+        for table, csv_name, check in (
+            (tables.FMOE, "deepseek_v4_tp8.csv", self._check_fmoe_row),
+            (tables.GEMM_BF16, "deepseek_v4.csv", self._check_router_gemm_row),
+        ):
+            csv_path = os.path.join(tables.CONFIG_DIR, table.name, csv_name)
+            tables.install_intree_table(
+                table, table.csv_paths(), out_dir=os.path.join(self.tmp, "out")
+            )
+            resolved = pd.read_csv(getattr(AITER_CONFIGS, table.attr))
+            resolved_kernels = {
+                key: tables.norm_kernel(row, table.kernel_cols)
+                for key, (_, row) in zip(
+                    tables.row_keys(resolved, table.key_cols), resolved.iterrows()
+                )
+            }
+            rows = tables.read_intree_rows(table, [csv_path])
+            for key, (_, row) in zip(
+                tables.row_keys(rows, table.key_cols), rows.iterrows()
+            ):
+                # rows aiter superseded (possibly all of them) are aiter's business
+                if resolved_kernels.get(key) == tables.norm_kernel(
+                    row, table.kernel_cols
+                ):
+                    with self.subTest(table=table.name, row=key):
+                        check(fm, tg, row)
+        fm.cfg_2stages = None
+        tg.get_GEMM_A16W16_config_.cache_clear()
+
+    def _check_fmoe_row(self, fm, tg, row):
+        import torch
+        from aiter import ActivationType, QuantType, dtypes
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        fm.cfg_2stages = None
+        md = fm.get_2stage_cfgs(
+            *(
+                int(row[c])
+                for c in ("token", "model_dim", "inter_dim", "expert", "topk")
+            ),
+            torch.bfloat16,
+            dtypes.fp8,
+            dtypes.fp4x2,
+            QuantType.per_1x32,
+            True,
+            ActivationType.Silu,
+            False,
+            0,
+            0,
+            True,
+            GateMode.INTERLEAVE,  # DeepSeek-V4's gate/up layout
+            opus_weights_shuffled=True,
+            input_dtype=torch.bfloat16,
+        )
+        self.assertEqual(md.stage1.keywords["kernelName"], row["kernelName1"])
+        self.assertEqual(md.stage2.keywords["kernelName"], row["kernelName2"])
+        self.assertEqual(md.block_m, int(row["block_m"]))
+
+    def _check_router_gemm_row(self, fm, tg, row):
+        tg.get_GEMM_A16W16_config_.cache_clear()
+        cfg = tg.get_GEMM_A16W16_tuned_config(
+            int(row["M"]), 384, 7168, False, "torch.bfloat16", "torch.bfloat16"
+        )
+        self.assertEqual(cfg["libtype"], row["libtype"])
+        self.assertEqual(int(cfg["solidx"]), int(row["solidx"]))
+        if row["libtype"] == "flydsl":
+            self.assertEqual(cfg["kernelName"], row["kernelName"])
 
 
 class TestTritonJson(CustomTestCase):
