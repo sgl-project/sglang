@@ -939,6 +939,8 @@ class TestDflashDraftKvBudget(CustomTestCase):
         """Empty writes are no-ops. A strided key or RoPE slice must use its actual columns."""
         import torch
 
+        from sglang.srt.platforms.cpu import CpuSRTPlatform
+
         pool = self._fp8_pool(draft=True)
         layer = SimpleNamespace(layer_id=0)
         loc = torch.tensor([1, 3])
@@ -952,7 +954,10 @@ class TestDflashDraftKvBudget(CustomTestCase):
             parts = list(rows.split([pool.kv_lora_rank, pool.qk_rope_head_dim], dim=-1))
             parts[side] = parts[side].repeat_interleave(2, dim=-1)[..., ::2]
             dst.zero_()
-            with get_parallel().override(attn_dcp_rank=0):
+            with (
+                patch("sglang.srt.platforms.current_platform", CpuSRTPlatform()),
+                get_parallel().override(attn_dcp_rank=0),
+            ):
                 pool.set_mla_kv_buffer(layer, loc, *parts)
             self.assertTrue(
                 torch.equal(dst[loc], rows.to(pool.dtype).view(torch.uint8))
