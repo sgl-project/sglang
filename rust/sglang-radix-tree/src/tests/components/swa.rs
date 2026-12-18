@@ -1135,17 +1135,18 @@ fn insert_overlap_can_preserve_unlocked_full_ids() {
             ..Default::default()
         };
         let mut actions = Vec::new();
-        let consumed_from = swa_component(8).update_component_on_insert_overlap(
-            &mut tc,
-            leaf,
-            4,
-            0,
-            params.value.shallow_clone(),
-            &params,
-            true,
-            &mut result,
-            &mut actions,
-        );
+        let consumed_from = swa_component(8)
+            .preserving_full_ids()
+            .update_component_on_insert_overlap(
+                &mut tc,
+                leaf,
+                4,
+                0,
+                params.value.shallow_clone(),
+                &params,
+                &mut result,
+                &mut actions,
+            );
         assert_eq!(consumed_from, window_start);
         assert_eq!(tc.arena.node(leaf).id, original_id);
         assert_eq!(tc.arena.node(leaf).device_lock_ref(FULL), 0);
