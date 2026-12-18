@@ -139,14 +139,16 @@ class TestNpuNzWeightCopy(CustomTestCase):
                     expected[1].chunk(2)[half].copy_(ref)
                     torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
 
-    def _check_stack(self, *, tp, rows, budget, blocks, windowed=False, flat_src=False):
+    def _check_stack(
+        self, *, tp, rows, budget, blocks, pad=0, windowed=False, flat_src=False
+    ):
         from sglang.srt.hardware_backend.npu import utils
         from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
         from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
         # Leave a sentinel expert on each side to catch out-of-window writes.
         expected = torch.full(
-            (5 if windowed else 3, 2 * rows, 512), -1, dtype=torch.bfloat16
+            (5 if windowed else 3, 2 * (rows + pad), 512), -1, dtype=torch.bfloat16
         )
         dst = self._nz(expected)
         window = slice(1, 4) if windowed else slice(None)
@@ -168,7 +170,9 @@ class TestNpuNzWeightCopy(CustomTestCase):
                     _CopyTrace() as trace,
                 ):
                     FusedMoE._load_w13(self.layer, dst[window], 1, shard, src)
-                expected[window].chunk(2, 1)[half].copy_(local)
+                projection = expected[window].chunk(2, 1)[half]
+                projection[:, :rows].copy_(local)
+                projection[:, rows:].zero_()
                 torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
                 self.assertEqual(trace.clones, [n * size for n in blocks])
                 self.assertEqual(trace.copies, [(n, n * 512 * 512) for n in blocks])
@@ -176,6 +180,12 @@ class TestNpuNzWeightCopy(CustomTestCase):
     def test_nz_stacked_experts(self):
         for tp in (1, 2):
             self._check_stack(tp=tp, rows=256, budget=2, blocks=[2, 1])
+
+    def test_nz_logical_padding(self):
+        # Each projection must zero its own tail and leave the other half intact.
+        self._check_stack(
+            tp=1, rows=240, pad=16, budget=2, blocks=[2, 1], windowed=True
+        )
 
     def test_nz_padded_expert_window(self):
         # NZ pads the two 255-row projections to 512 physical rows.
