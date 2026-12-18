@@ -72,15 +72,132 @@ def _per_token_group_quant_8bit_v2_custom_op(
                                  output_q (num_experts, tokens_pad, hidden), masked_m (num_experts,)
     """
     masked_layout = masked_m is not None
+    if masked_layout:
+        if input.dim() != 3 or output_q.dim() != 3 or output_s.dim() != 3:
+            raise ValueError(
+                "masked_m layout requires 3D input, output_q, and output_s, "
+                f"got input={input.dim()}D, output_q={output_q.dim()}D, "
+                f"output_s={output_s.dim()}D"
+            )
+        if (
+            output_s.shape[0] < input.shape[0]
+            or masked_m.dim() < 1
+            or masked_m.shape[0] < input.shape[0]
+        ):
+            raise ValueError(
+                "output_s/masked_m expert dim is smaller than input.shape[0]"
+            )
+    else:
+        if (
+            input.dim() < 2
+            or output_q.dim() != input.dim()
+            or output_s.dim() != input.dim()
+        ):
+            raise ValueError(
+                "input, output_q, and output_s must have matching rank >= 2, "
+                f"got input={input.dim()}D, output_q={output_q.dim()}D, "
+                f"output_s={output_s.dim()}D"
+            )
+    if input.shape[:-1] != output_q.shape[:-1]:
+        raise ValueError(
+            f"input leading shape {tuple(input.shape[:-1])} must match "
+            f"output_q leading shape {tuple(output_q.shape[:-1])}"
+        )
+    if output_q.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"output_q last dim ({output_q.shape[-1]}) must be divisible "
+            f"by group_size ({group_size})"
+        )
+    expected_in_last = output_q.shape[-1] * (2 if fuse_silu_and_mul else 1)
+    if input.shape[-1] != expected_in_last:
+        raise ValueError(
+            f"input last dim ({input.shape[-1]}) must equal {expected_in_last} "
+            f"(fuse_silu_and_mul={fuse_silu_and_mul})"
+        )
     numel = input.numel()
     num_groups = numel // group_size // (2 if fuse_silu_and_mul else 1)
     if num_groups == 0:  # empty input -> grid 0 -> cudaErrorInvalidConfiguration
         return
     num_local_experts = input.shape[0] if masked_layout else 1
     last = output_q.dim() - 1
-    is_column_major = output_s.stride(last - 1) < output_s.stride(last)
     hidden_dim_num_groups = output_q.shape[last] // group_size
     num_tokens_per_expert = output_q.shape[last - 1]
+    expected_scale_cols = (
+        (hidden_dim_num_groups + 3) // 4
+        if output_s.dtype == torch.int32
+        else hidden_dim_num_groups
+    )
+
+    # Validate output_s dtype, capacity, and physical layout:
+    # 1) Packed UE8M0 uses column-major int32 storage (unit token stride and
+    #    non-overlapping column stride), including tight T == 1 (1, 1) views.
+    # 2) Contiguous FP32 UE8M0 scales (including transposed singleton [T, 1]
+    #    views with stride (1, T) and unmasked 3D+ batches) use row-major FP32.
+    if output_s.dtype == torch.int32:
+        if not scale_ue8m0:
+            raise ValueError("int32 packed output_s requires scale_ue8m0=True")
+        if num_tokens_per_expert > 1 and output_s.stride(last - 1) != 1:
+            raise ValueError(
+                "Packed int32 UE8M0 output_s must be column-major "
+                "with unit token stride"
+            )
+        if (
+            expected_scale_cols > 1
+            and output_s.stride(last) < num_tokens_per_expert
+        ):
+            raise ValueError(
+                "Packed int32 UE8M0 output_s column stride must be "
+                ">= num_tokens_per_expert"
+            )
+        is_column_major = True
+    elif output_s.dtype == torch.float32:
+        if scale_ue8m0:
+            if output_s.is_contiguous():
+                is_column_major = False
+            elif output_s.stride(last - 1) < output_s.stride(last):
+                raise ValueError(
+                    "Column-major UE8M0 scales require int32 packed output_s; "
+                    "got float32"
+                )
+            else:
+                is_column_major = False
+        else:
+            is_column_major = output_s.stride(last - 1) < output_s.stride(last)
+    else:
+        raise ValueError(f"Unsupported output_s dtype: {output_s.dtype}")
+
+    if is_column_major:
+        if not masked_layout and input.dim() > 2:
+            raise ValueError("Unmasked column-major scales require 2D tensors")
+        if (
+            output_s.shape[last - 1] < num_tokens_per_expert
+            or output_s.shape[last] < expected_scale_cols
+        ):
+            raise ValueError(
+                f"output_s shape {tuple(output_s.shape)} is too small for "
+                f"({num_tokens_per_expert}, {expected_scale_cols})"
+            )
+    else:
+        # Row-major kernel indexes output_s flat by offset_num_groups.
+        if not output_s.is_contiguous():
+            raise ValueError("Row-major float32 output_s must be contiguous")
+        if not masked_layout and input.dim() > 2:
+            if output_s.shape[:-2] != output_q.shape[:-2]:
+                raise ValueError(
+                    f"output_s batch shape {tuple(output_s.shape[:-2])} must "
+                    f"match output_q batch shape {tuple(output_q.shape[:-2])}"
+                )
+        row_tokens_ok = (
+            output_s.shape[last - 1] == num_tokens_per_expert
+            if input.dim() > 2
+            else output_s.shape[last - 1] >= num_tokens_per_expert
+        )
+        if not row_tokens_ok or output_s.shape[last] != hidden_dim_num_groups:
+            raise ValueError(
+                f"Row-major output_s shape {tuple(output_s.shape)} does not "
+                f"match output_q ({num_tokens_per_expert}, "
+                f"{hidden_dim_num_groups})"
+            )
     scale_expert_stride = output_s.stride(0) if masked_layout else 0
     scale_hidden_stride = output_s.stride(last)
 

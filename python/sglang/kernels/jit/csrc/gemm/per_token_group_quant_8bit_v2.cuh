@@ -476,22 +476,33 @@ struct PerTokenGroupQuant8bitV2Kernel {
           masked_m);
     };
 
-    if (is_column_major) {
+    if (masked_layout) {
+      host::RuntimeCheck(
+          is_column_major && scale_ue8m0,
+          "masked_m layout requires column-major packed UE8M0 scales");
+      if (fuse_silu_and_mul)
+        launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
+      else
+        launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::false_type{});
+    } else if (is_column_major) {
       if (scale_ue8m0) {
-        if (fuse_silu_and_mul) {
-          if (masked_layout)
-            launch_with_config(TypeTag<MaskedLayoutScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
-          else
-            launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
-        } else {
+        if (fuse_silu_and_mul)
+          launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::true_type{}, std::true_type{});
+        else
           launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::true_type{}, std::false_type{});
-        }
+      } else if (fuse_silu_and_mul) {
+        launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::false_type{}, std::true_type{});
       } else {
         launch_with_config(TypeTag<NaiveScheduler>{}, std::true_type{}, std::false_type{}, std::false_type{});
       }
     } else {
       if (scale_ue8m0) {
-        launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::true_type{}, std::false_type{});
+        if (fuse_silu_and_mul)
+          launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::true_type{}, std::true_type{});
+        else
+          launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::true_type{}, std::false_type{});
+      } else if (fuse_silu_and_mul) {
+        launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::false_type{}, std::true_type{});
       } else {
         launch_with_config(TypeTag<NaiveScheduler>{}, std::false_type{}, std::false_type{}, std::false_type{});
       }
