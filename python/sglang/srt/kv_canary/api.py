@@ -187,6 +187,9 @@ def _attach_to_model_runner(
     *, model_runner: ModelRunner, manager: CanaryManager
 ) -> None:
     _patch_model_forward(model_runner=model_runner, manager=manager)
+    # A decode graph runs its capture-head hooks ahead of its in-graph read-done
+    # marker; the patched forward's head then finds the forward resolved.
+    model_runner.capture_head_hooks.insert(0, manager.capture_head_hook)
 
 
 def _patch_model_forward(*, model_runner: ModelRunner, manager: CanaryManager) -> None:

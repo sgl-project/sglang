@@ -31,6 +31,8 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
@@ -432,6 +434,73 @@ class TestSubclassSeams(CustomTestCase):
         r._init_capture_attn_metadata(backend, "fb")
         r._run_capture_tail_hooks("out", "fb", 6)
         self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
+
+
+class TestKvCanaryReadFence(CustomTestCase):
+    """The KV canary resolves its rows inside a decode graph. Its read-done
+    marker may stand for the canary's reads only if every graph recorded it
+    after the canary resolved; a pre-replay event never can."""
+
+    def _captured_runner(self, *, canary):
+        r = SimpleNamespace(
+            _canary_reads_after_marker=False,
+            backend=SimpleNamespace(supports_shared_read_events=True),
+        )
+        r.device_module = SimpleNamespace(is_current_stream_capturing=lambda: True)
+        r.model_runner = SimpleNamespace(canary_manager=canary)
+        r.in_graph_metadata_prep_done = SimpleNamespace(record=lambda: None)
+        DecodeCudaGraphRunner._record_in_graph_metadata_prep_done(r)
+        return r
+
+    def test_read_end_follows_the_canary_resolve(self):
+        resolved = SimpleNamespace(
+            shared_reads_done=True, reads_shared_tables_after_forward=False
+        )
+        unresolved = SimpleNamespace(
+            shared_reads_done=False, reads_shared_tables_after_forward=False
+        )
+        cases = (
+            (None, SharedReadEnds.PRE_REPLAY, SharedReadEnds.PRE_REPLAY),
+            (resolved, SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY),
+            (resolved, SharedReadEnds.IN_REPLAY, SharedReadEnds.IN_REPLAY),
+            # A capture that recorded the marker before the canary resolved.
+            (unresolved, SharedReadEnds.IN_REPLAY, SharedReadEnds.POST_REPLAY),
+            (unresolved, SharedReadEnds.PRE_REPLAY, SharedReadEnds.POST_REPLAY),
+        )
+        for canary, declared, expected in cases:
+            with self.subTest(canary=canary, declared=declared):
+                r = self._captured_runner(canary=canary)
+                backend = SimpleNamespace(shared_read_ends=lambda fm: declared)
+                self.assertIs(
+                    DecodeCudaGraphRunner._resolve_shared_read_ends(
+                        r, backend, ForwardMode.DECODE
+                    ),
+                    expected,
+                )
+
+    def test_a_canary_read_after_the_forward_publishes_no_event(self):
+        """The post-forward window perturbation reads the window table after
+        the replay returns: an event recorded at the marker or right after
+        replay would let the scheduler rewrite the table first. Whatever the
+        backend declares, no event is published and the scheduler waits for
+        the whole forward."""
+        perturbed = SimpleNamespace(
+            shared_reads_done=False, reads_shared_tables_after_forward=True
+        )
+        for declared in (
+            SharedReadEnds.PRE_REPLAY,
+            SharedReadEnds.IN_REPLAY,
+            SharedReadEnds.POST_REPLAY,
+        ):
+            with self.subTest(declared=declared):
+                r = self._captured_runner(canary=perturbed)
+                backend = SimpleNamespace(shared_read_ends=lambda fm: declared)
+                self.assertIs(
+                    DecodeCudaGraphRunner._resolve_shared_read_ends(
+                        r, backend, ForwardMode.DECODE
+                    ),
+                    SharedReadEnds.UNKNOWN,
+                )
 
 
 class TestInstalledRunnerClass(CustomTestCase):

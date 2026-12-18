@@ -324,6 +324,8 @@ class EagerRunner(BaseRunner):
                 model_runner,
                 shared_read_ends,
                 torch.get_device_module(model_runner.device),
+                # CP runs the canary's bracket on each rank's shard instead.
+                canary_batch=None if cp_active else forward_batch,
             )
 
         if not cp_active:

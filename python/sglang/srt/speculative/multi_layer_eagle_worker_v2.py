@@ -1126,6 +1126,31 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             staged and can_run_decode_cuda_graph and batch_result.can_run_cuda_graph
         )
 
+        if self.last_draft_extend_staged:
+            self._finish_staged_reads()
+
+    def _finish_staged_reads(self) -> None:
+        """Staging covers attention. Draft canaries still read during replay.
+
+        The scheduler takes the target's event for a staged extend. Advance
+        that boundary to the last draft's marker, or withhold the event if a
+        late reader or a missing marker prevents early reuse.
+        """
+        target = self.target_worker.model_runner
+        if target.shared_read_done_event is None:
+            return
+        if not any(r.canary_manager is not None for r in self.draft_runner_list):
+            return
+        last = self.cuda_graph_runner_for_draft_extend.runners[-1]
+        late = any(
+            r.canary_manager is not None
+            and r.canary_manager.reads_shared_tables_after_forward
+            for r in self.draft_runner_list
+        )
+        target.shared_read_done_event = (
+            None if late or last is None else last.canary_read_done
+        )
+
 
 class MultiLayerEagleWorkerV2(BaseSpecWorker):
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS

@@ -56,6 +56,9 @@ def _torch_reduce_minimum(tensors: list[torch.Tensor]) -> torch.Tensor:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _PreOpsMaybeInsideGraphOutput:
+    """What a forward's resolve read from the scheduler-shared tables; the head,
+    the tail and canary info read only this."""
+
     verify_plans: tuple[VerifyPlan, ...]
     write_plans: tuple[WritePlan, ...]
     # Per band, the label row of each new token as resolved before the forward.
@@ -138,6 +141,8 @@ class SingleForwardManager:
         self._phase_checker = SimplePhaseChecker(
             initial_phase=_SingleForwardPhase.IDLE, device=device
         )
+        # Set by resolve, taken by the forward's head.
+        self._resolved: Optional[_PreOpsMaybeInsideGraphOutput] = None
 
         self._output_buffer = PostOpsInsideGraphOutputBuffer.allocate(
             num_kernel_tags=int(device_state.kernel_run_counters.shape[0]),
@@ -167,6 +172,11 @@ class SingleForwardManager:
     @property
     def phase_checker(self) -> SimplePhaseChecker:
         return self._phase_checker
+
+    @property
+    def resolved(self) -> bool:
+        """Whether this forward has resolved and its head has yet to run."""
+        return self._resolved is not None
 
     def pre_ops_outside_graph(
         self, *, maybe_inaccurate_forward_batch: ForwardBatch
@@ -200,13 +210,16 @@ class SingleForwardManager:
                 offsets=self._workspace.plan_input.history_offsets,
             )
 
-    def pre_ops_maybe_inside_graph(
-        self, forward_batch: ForwardBatch
-    ) -> _PreOpsMaybeInsideGraphOutput:
+    def resolve(self, forward_batch: ForwardBatch) -> None:
+        """Reads the request and window tables for this forward, once, into the
+        plans, rows and inputs its head, tail and canary info use."""
+        assert self._resolved is None, (
+            "kv-canary: a forward resolved again before its head ran"
+        )
         self._phase_checker.update(
             expect_phase=_SingleForwardPhase.AFTER_PRE_OUT,
             next_phase=_SingleForwardPhase.AFTER_PRE_MAYBE_IN,
-            caller_name="SingleForwardManager.pre_ops_maybe_inside_graph",
+            caller_name="SingleForwardManager.resolve",
         )
 
         verify_plans = self._workspace.verify_plans
@@ -247,17 +260,11 @@ class SingleForwardManager:
             rows[: inputs.out_cache_loc.shape[0]] for rows in self._workspace.write_rows
         )
 
-        violation_log = self._device_state.violation_log
-        num_tokens = int(forward_batch.positions.shape[0])
-        expected_inputs_slice = expected_inputs.slice(num_tokens)
-
         for group_idx, group in enumerate(self._bands):
-            verify_plan = verify_plans[group_idx]
-            write_plan = write_plans[group_idx]
             invoke_plan(
                 plan_input=plan_input,
-                verify_plan=verify_plan,
-                write_plan=write_plan,
+                verify_plan=verify_plans[group_idx],
+                write_plan=write_plans[group_idx],
                 write_rows=write_rows[group_idx],
                 group=group,
                 num_label_rows=self._num_label_rows[group_idx],
@@ -268,36 +275,52 @@ class SingleForwardManager:
             if self._swa_divergence_report is not None:
                 self._swa_divergence_report.observe_after_invoke_plan(
                     group=group,
-                    verify_plan=verify_plan,
+                    verify_plan=verify_plans[group_idx],
                 )
-            launch_endpoints_per_forward(
-                endpoints=self._endpoints,
-                group=group,
-                tag_filter=_is_head_tag,
-                verify_plan=verify_plan,
-                write_plan=write_plan,
-                write_rows=write_rows[group_idx],
-                inputs=inputs,
-                expected_inputs=expected_inputs_slice,
-                violation_log=violation_log,
-                real_kv_hash_mode=self._config.real_kv_hash_mode,
-                enable_write_input_assert=enable_write_input_assert,
-                enable_verify_token_assert=self._config.enable_verify_token_assert,
-                skip_unknown_stored_token=self._labels_guesses,
-            )
         self._snapshot_last_written_rows(
             write_plans=write_plans,
             write_rows=write_rows,
             batch_size=int(forward_batch.batch_size),
         )
-
-        return _PreOpsMaybeInsideGraphOutput(
+        self._resolved = _PreOpsMaybeInsideGraphOutput(
             verify_plans=verify_plans,
             write_plans=write_plans,
             write_rows=write_rows,
             inputs=inputs,
             expected_inputs=expected_inputs,
         )
+
+    def pre_ops_maybe_inside_graph(
+        self, forward_batch: ForwardBatch
+    ) -> _PreOpsMaybeInsideGraphOutput:
+        """The head: resolves the forward unless its runner already did, then
+        verifies its prefix rows and stamps its new rows."""
+        if self._resolved is None:
+            self.resolve(forward_batch)
+        resolved, self._resolved = self._resolved, None
+
+        num_tokens = int(forward_batch.positions.shape[0])
+        expected_inputs_slice = resolved.expected_inputs.slice(num_tokens)
+        enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
+            forward_batch
+        )
+        for group_idx, group in enumerate(self._bands):
+            launch_endpoints_per_forward(
+                endpoints=self._endpoints,
+                group=group,
+                tag_filter=_is_head_tag,
+                verify_plan=resolved.verify_plans[group_idx],
+                write_plan=resolved.write_plans[group_idx],
+                write_rows=resolved.write_rows[group_idx],
+                inputs=resolved.inputs,
+                expected_inputs=expected_inputs_slice,
+                violation_log=self._device_state.violation_log,
+                real_kv_hash_mode=self._config.real_kv_hash_mode,
+                enable_write_input_assert=enable_write_input_assert,
+                enable_verify_token_assert=self._config.enable_verify_token_assert,
+                skip_unknown_stored_token=self._labels_guesses,
+            )
+        return resolved
 
     def _snapshot_last_written_rows(
         self,

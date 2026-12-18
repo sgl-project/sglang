@@ -290,15 +290,47 @@ class CanaryManager:
         finally:
             self._model_forward_bracket_depth -= 1
 
+    def resolve(self, forward_batch: ForwardBatch) -> None:
+        """Does the active forward's canary reads of the request and window
+        tables now. A runner calls it before it publishes the forward's
+        read-done event; the forward's head then reads only what it resolved."""
+        self._active_single_forward_manager().resolve(forward_batch)
+
+    def capture_head_hook(self, graph_runner, forward_batch: ForwardBatch) -> None:
+        # The graph's first nodes, ahead of the in-graph read-done marker.
+        self.resolve(forward_batch)
+
+    @property
+    def reads_shared_tables_after_forward(self) -> bool:
+        """Whether a canary read of a scheduler-shared table follows the forward
+        outside it (the configured post-forward window perturbation): no event
+        a runner records for the forward covers it."""
+        return self._perturb_manager.reads_window_table_after_forward
+
+    @property
+    def shared_reads_done(self) -> bool:
+        """Whether the active forward has done every canary read of a
+        scheduler-shared table, so its runner may publish its read-done event."""
+        index = self._active_single_forward_manager_index
+        return (
+            index is not None
+            and self._single_forward_managers[index].resolved
+            and not self.reads_shared_tables_after_forward
+        )
+
     def pre_ops_maybe_inside_graph(
         self, forward_batch: ForwardBatch
     ) -> _PreOpsMaybeInsideGraphOutput:
+        return self._active_single_forward_manager().pre_ops_maybe_inside_graph(
+            forward_batch
+        )
+
+    def _active_single_forward_manager(self) -> SingleForwardManager:
         assert self._active_single_forward_manager_index is not None, (
-            "kv-canary: pre_ops_maybe_inside_graph called without active SingleForwardManager; "
+            "kv-canary: forward ops called without active SingleForwardManager; "
             "caller must wrap in CanaryManager.with_active_single_forward_manager(i)"
         )
-        sfm = self._single_forward_managers[self._active_single_forward_manager_index]
-        return sfm.pre_ops_maybe_inside_graph(forward_batch)
+        return self._single_forward_managers[self._active_single_forward_manager_index]
 
     def post_ops_maybe_inside_graph(
         self,
