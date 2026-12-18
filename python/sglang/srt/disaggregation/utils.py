@@ -1422,6 +1422,11 @@ def draft_kv_ring_row_pairs(
     """The (prefill, decode) ring rows a DRAFT_RING transfer copies, from two
     position-matched ``transfer_rows``: a position goes only where both ranks
     own it (row 0 marks one a rank does not own under DCP)."""
+    if len(src_rows) != len(dst_rows):
+        raise ValueError(
+            "DRAFT_RING transfer_rows length mismatch: "
+            f"prefill={len(src_rows)}, decode={len(dst_rows)}"
+        )
     pairs = [(a, b) for a, b in zip(src_rows, dst_rows) if a and b]
     return [a for a, _ in pairs], [b for _, b in pairs]
 
@@ -2080,6 +2085,16 @@ def setup_state_kv_args(
     kv_args.state_layer_ids = []
     kv_args.state_conv_shard_groups = []
     kv_args.swa_kv_cache_layout = None
+    kv_args.draft_kv_ring_paged = False
+    kv_args.draft_kv_ring_head_num = 0
+    kv_args.draft_kv_ring_rows_per_req = None
+    kv_args.draft_kv_ring_window_left = None
+    kv_args.corrector_ring_window = None
+    kv_args.spec_ring_draftless_pp_stage = bool(
+        (empty_draft_kv_ring or empty_corrector_context)
+        and draft_kv_ring is None
+        and corrector_context is None
+    )
     owner_view = storage.view(storage.owner)
     # V4's KVCache is organized by compression-ratio buckets rather than by layer.
     kv_args.mla_compression_ratios = (
@@ -2130,6 +2145,7 @@ def setup_state_kv_args(
             owner_view.index_bytes_per_token - key_bytes,
         )
     if corrector_context is not None:
+        kv_args.corrector_ring_window = int(corrector_context.ring.rows_per_req)
         append_state_component(
             kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
         )
@@ -2140,8 +2156,10 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
-        kv_args.draft_kv_ring_paged = draft_kv_ring.paged
-        if draft_kv_ring.paged:
+        kv_args.draft_kv_ring_paged = bool(draft_kv_ring.paged)
+        kv_args.draft_kv_ring_rows_per_req = int(draft_kv_ring.rows_per_req)
+        kv_args.draft_kv_ring_window_left = int(draft_kv_ring.window_left)
+        if kv_args.draft_kv_ring_paged:
             # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
             kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
         append_state_component(
@@ -2243,6 +2261,131 @@ def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:
         "algorithm": algorithm.name,
         "num_draft_entries": kv_args.num_draft_entries,
     }
+
+
+def get_spec_ring_layout(kv_args: KVArgs) -> Optional[Dict[str, Any]]:
+    """Active DFLASH draft / corrector ring layout for PD handshake.
+
+    Returns a non-empty layout dict for ranks owning an active ring, ``{}`` for
+    a draft-hosting DFLASH rank with no active rings (so dense targets with no
+    other state entries still detect one-sided ring mismatches), and ``None``
+    for non-DFLASH servers or draftless PP stages.
+
+    A paged (MHA) ring transfers its whole per-request block in ring order, so
+    both sides must share ``rows_per_req``. An unpaged (MLA) ring transfers
+    ``window_left + 1`` positions in position order, so ``rows_per_req`` may
+    differ across DCP sizes while ``window_left`` must match.
+    """
+    layout: Dict[str, Any] = {}
+    if bool(kv_args.draft_kv_ring_paged):
+        rows_per_req = kv_args.draft_kv_ring_rows_per_req
+        if rows_per_req is not None:
+            layout["draft_ring"] = {"paged": True, "rows_per_req": int(rows_per_req)}
+    else:
+        window_left = kv_args.draft_kv_ring_window_left
+        if window_left is not None:
+            layout["draft_ring"] = {"paged": False, "window_left": int(window_left)}
+    corrector_window = kv_args.corrector_ring_window
+    if corrector_window is not None:
+        layout["corrector_ring"] = {"window": int(corrector_window)}
+    if layout:
+        return layout
+    if (
+        not kv_args.spec_ring_draftless_pp_stage
+        and kv_args.num_draft_entries > 0
+    ):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        if SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_dflash_family():
+            return {}
+    return None
+
+
+def ring_wire_names(
+    wire: Optional[List[List[Optional[str]]]],
+    wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None,
+) -> set[str]:
+    """Return ring state names (``draft_ring`` / ``corrector_ring``) present in wire(s)."""
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    ring_names = {StateType.DRAFT_RING.value, StateType.CORRECTOR_RING.value}
+    found: set[str] = set()
+    sources = []
+    if wire:
+        sources.append(wire)
+    if wires:
+        sources.extend(stage for stage in wires if stage)
+    for stage_wire in sources:
+        for entry in stage_wire:
+            if isinstance(entry, (list, tuple)) and entry and entry[0] in ring_names:
+                found.add(entry[0])
+    return found
+
+
+def check_spec_ring_layout(
+    prefill_layout: Optional[Dict[str, Any]],
+    decode_layout: Optional[Dict[str, Any]],
+    *,
+    prefill_spec_kv_layout: Optional[dict] = None,
+    decode_spec_kv_layout: Optional[dict] = None,
+    prefill_ring_entries: Optional[set[str]] = None,
+    decode_ring_entries: Optional[set[str]] = None,
+) -> None:
+    """Refuse PD peers whose active draft/corrector ring layouts disagree.
+
+    Raises ``ValueError`` so callers in ``try_ensure_parallel_info`` can reject
+    only the incompatible prefill address without terminating the decode server.
+    """
+    if prefill_layout is not None and not isinstance(prefill_layout, dict):
+        raise ValueError(
+            "Malformed prefill spec_ring_layout: expected dict or None, "
+            f"got {type(prefill_layout).__name__}"
+        )
+    if decode_layout is not None and not isinstance(decode_layout, dict):
+        raise ValueError(
+            "Malformed decode spec_ring_layout: expected dict or None, "
+            f"got {type(decode_layout).__name__}"
+        )
+    if bool(prefill_spec_kv_layout) and "draft_ring" in (decode_layout or {}):
+        raise ValueError(
+            "Speculative ring layout mismatch between prefill and decode: "
+            f"prefill uses injected draft KV ({prefill_spec_kv_layout}) while "
+            f"decode uses draft_ring ({decode_layout})."
+        )
+    if bool(decode_spec_kv_layout) and "draft_ring" in (prefill_layout or {}):
+        raise ValueError(
+            "Speculative ring layout mismatch between prefill and decode: "
+            f"prefill uses draft_ring ({prefill_layout}) while "
+            f"decode uses injected draft KV ({decode_spec_kv_layout})."
+        )
+    if (
+        prefill_ring_entries is not None
+        and decode_ring_entries is not None
+        and prefill_ring_entries != decode_ring_entries
+    ):
+        raise ValueError(
+            "Speculative ring layout mismatch between prefill and decode: "
+            f"prefill state wire has rings {sorted(prefill_ring_entries)} "
+            f"while decode has rings {sorted(decode_ring_entries)}."
+        )
+    if prefill_layout is None or decode_layout is None:
+        return
+    if prefill_layout == decode_layout:
+        return
+    mismatches = [
+        (key, prefill_layout.get(key), decode_layout.get(key))
+        for key in sorted(prefill_layout.keys() | decode_layout.keys())
+        if prefill_layout.get(key) != decode_layout.get(key)
+    ]
+    raise ValueError(
+        "Speculative ring layout mismatch between prefill and decode, as "
+        f"(ring, prefill, decode): {mismatches}. Both servers must use the "
+        "same ring mode (paged vs unpaged), with equal rows_per_req for paged "
+        "rings (align --speculative-num-draft-tokens, --page-size, and draft "
+        "sliding window) and equal window for unpaged/corrector rings."
+    )
 
 
 def get_pd_kv_layout(token_to_kv_pool) -> Optional[str]:

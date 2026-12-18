@@ -1,13 +1,21 @@
 """The EAGLE/NEXTN draft's DSA index cache and kpool tail of a hybrid DSA pool
 (e.g. GLM-5.3-Flash) register behind the target's, in the same components."""
 
+import json
 import unittest
 from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.disaggregation import utils
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
-from sglang.srt.disaggregation.utils import setup_state_kv_args
+from sglang.srt.disaggregation.utils import (
+    check_spec_ring_layout,
+    draft_kv_ring_row_pairs,
+    get_spec_ring_layout,
+    setup_state_kv_args,
+    state_wire,
+)
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, HybridLinearKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -105,10 +113,13 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         storage = StaticKVStorage(None, allocator, num_hidden_layers=NUM_LAYERS)
         ring = SimpleNamespace(
             paged=False,
+            rows_per_req=131,
+            window_left=1023,
             ring_buf_infos=lambda: (["ring"], [64], [8]),
             floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
         )
         corrector = SimpleNamespace(
+            ring=SimpleNamespace(rows_per_req=32),
             buf_infos=lambda: (["window"], [128], [32]),
             floor_buf_infos=lambda: (["window_floor"], [16], [4]),
         )
@@ -130,6 +141,320 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             self.assertEqual(kv_args.state_types[-4:], tail)
             self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
             self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
+
+    def _ring_kv_args(
+        self,
+        *,
+        paged: bool = True,
+        rows_per_req: int = 2176,
+        window_left: int = 2047,
+        empty_draft: bool = False,
+        corrector_window: int | None = None,
+        empty_corrector: bool = False,
+    ):
+        allocator = SimpleNamespace(
+            storage=None, state=None, get_kvcache=lambda: self.target
+        )
+        storage = StaticKVStorage(None, allocator, num_hidden_layers=NUM_LAYERS)
+        ring = (
+            None
+            if empty_draft
+            else SimpleNamespace(
+                paged=paged,
+                pool=SimpleNamespace(head_num=4) if paged else None,
+                rows_per_req=rows_per_req,
+                window_left=window_left,
+                ring_buf_infos=lambda: (["ring"], [64], [8]),
+                floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+            )
+        )
+        corrector = (
+            None
+            if corrector_window is None
+            else SimpleNamespace(
+                ring=SimpleNamespace(rows_per_req=corrector_window),
+                buf_infos=lambda: (["window"], [128], [32]),
+                floor_buf_infos=lambda: (["window_floor"], [16], [4]),
+            )
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(
+            kv_args,
+            storage,
+            total_kv_layers=NUM_LAYERS,
+            draft_kv_ring=ring,
+            empty_draft_kv_ring=empty_draft,
+            corrector_context=corrector,
+            empty_corrector_context=empty_corrector,
+        )
+        layout = get_spec_ring_layout(kv_args)
+        # Round-trip through JSON as the HTTP bootstrap route does.
+        return kv_args, json.loads(json.dumps(layout)) if layout is not None else None
+
+    def test_spec_ring_layout_handshake(self):
+        paged_args, paged_a = self._ring_kv_args(
+            paged=True, rows_per_req=2176, window_left=2047
+        )
+        _, paged_b = self._ring_kv_args(paged=True, rows_per_req=2240, window_left=2047)
+        _, mla_dcp1 = self._ring_kv_args(
+            paged=False, rows_per_req=1033, window_left=1023
+        )
+        _, mla_dcp8 = self._ring_kv_args(
+            paged=False, rows_per_req=131, window_left=1023
+        )
+        _, mla_other = self._ring_kv_args(
+            paged=False, rows_per_req=521, window_left=511
+        )
+        empty_args, empty_layout = self._ring_kv_args(
+            empty_draft=True, empty_corrector=True
+        )
+
+        # state_wire keeps 2-element ring entries for new-prefill -> old-decode
+        # rolling upgrades; ring geometry travels in optional spec_ring_layout.
+        self.assertEqual(
+            state_wire(paged_args)[-2:],
+            [["draft_ring", None], ["request_row", None]],
+        )
+        self.assertEqual(paged_a, {"draft_ring": {"paged": True, "rows_per_req": 2176}})
+        self.assertEqual(
+            mla_dcp1, {"draft_ring": {"paged": False, "window_left": 1023}}
+        )
+        self.assertIsNone(empty_layout)
+        self.assertIsNone(empty_args.draft_kv_ring_rows_per_req)
+        self.assertIsNone(empty_args.corrector_ring_window)
+
+        # Matching paged rows_per_req, unpaged MLA across DCP sizes, and None
+        # (draftless PP stage or legacy peer) all pass.
+        check_spec_ring_layout(paged_a, paged_a)
+        check_spec_ring_layout(mla_dcp1, mla_dcp8)
+        check_spec_ring_layout(None, paged_a)
+        check_spec_ring_layout(paged_a, None)
+
+        # Paged rows_per_req mismatch (either direction), paged vs unpaged, and
+        # unpaged window_left mismatch are all refused at handshake.
+        for prefill, decode in (
+            (paged_a, paged_b),
+            (paged_b, paged_a),
+            (paged_a, mla_dcp1),
+            (mla_dcp1, paged_a),
+            (mla_dcp1, mla_other),
+            (mla_other, mla_dcp1),
+            ({}, paged_a),
+            (paged_a, {}),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "Speculative ring layout mismatch"
+            ):
+                check_spec_ring_layout(prefill, decode)
+
+        _, corr_32 = self._ring_kv_args(
+            paged=False, rows_per_req=131, window_left=1023, corrector_window=32
+        )
+        _, corr_16 = self._ring_kv_args(
+            paged=False, rows_per_req=131, window_left=1023, corrector_window=16
+        )
+        check_spec_ring_layout(corr_32, corr_32)
+        for prefill, decode in ((corr_32, corr_16), (corr_16, corr_32)):
+            with self.assertRaisesRegex(
+                ValueError, "Speculative ring layout mismatch"
+            ):
+                check_spec_ring_layout(prefill, decode)
+
+    def test_try_ensure_parallel_info_isolates_bad_prefill_and_dense_one_sided_ring(
+        self,
+    ):
+        from unittest.mock import patch
+
+        from sglang.srt.disaggregation.common import conn as common_conn
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+
+        ring_wire = [["draft_ring", None], ["request_row", None]]
+        corr_wire = [["corrector_ring", None], ["request_row", None]]
+        paged_2176 = {"draft_ring": {"paged": True, "rows_per_req": 2176}}
+        paged_2240 = {"draft_ring": {"paged": True, "rows_per_req": 2240}}
+        corr_32 = {"corrector_ring": {"window": 32}}
+        dflash_kv = {"algorithm": "DFLASH", "num_draft_entries": 4}
+
+        def _make_decode_mgr(*, spec_ring_layout, spec_kv_layout=None, wire=None):
+            mgr = CommonKVManager.__new__(CommonKVManager)
+            mgr.prefill_info_table = {}
+            mgr.transfer_backend = "mooncake"
+            mgr.supported_versions = {0: (0, 0)}
+            mgr.kv_args = KVArgs()
+            mgr.kv_args.page_size = 64
+            mgr.kv_args.engine_rank = 0
+            if wire == ring_wire:
+                mgr.kv_args.state_types = [StateType.DRAFT_RING, StateType.REQUEST_ROW]
+                mgr.kv_args.state_window_sizes = [None, None]
+                mgr.kv_args.state_sub_pools = [None, None]
+            elif wire == corr_wire:
+                mgr.kv_args.state_types = [
+                    StateType.CORRECTOR_RING,
+                    StateType.REQUEST_ROW,
+                ]
+                mgr.kv_args.state_window_sizes = [None, None]
+                mgr.kv_args.state_sub_pools = [None, None]
+            else:
+                mgr.kv_args.state_types = []
+                mgr.kv_args.state_window_sizes = []
+                mgr.kv_args.state_sub_pools = []
+            mgr.kv_cache_dtype_str = "bfloat16"
+            mgr.kv_layout = None
+            mgr.dsv41_spec_layout = None
+            mgr.spec_kv_layout = spec_kv_layout
+            mgr.spec_ring_layout = spec_ring_layout
+            mgr.attn_tp_size = 1
+            mgr.attn_cp_size = 1
+            mgr.pp_size = 1
+            mgr.pp_rank = 0
+            mgr.dcp_size = 1
+            mgr.is_mla_backend = False
+            mgr.is_hybrid_mla_backend = False
+            mgr._resolve_rank_mapping = lambda _info: None
+            return mgr
+
+        def _route_resp(payload):
+            return SimpleNamespace(status_code=200, json=lambda: payload, text="")
+
+        base = {
+            "attn_tp_size": 1,
+            "attn_cp_size": 1,
+            "dp_size": 1,
+            "pp_size": 1,
+            "follow_bootstrap_room": True,
+            "page_size": 64,
+            "kv_cache_dtype": "bfloat16",
+            "transfer_backend": "mooncake",
+        }
+
+        # 1. Router-pool isolation: incompatible prefill returns False (no crash,
+        # not cached), while healthy prefill in the same pool succeeds.
+        mgr = _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire)
+        responses = {
+            "bad:8998": {**base, "state_wire": ring_wire, "spec_ring_layout": paged_2240},
+            "good:8998": {**base, "state_wire": ring_wire, "spec_ring_layout": paged_2176},
+        }
+        with patch.object(
+            common_conn.requests,
+            "get",
+            side_effect=lambda url, **_kw: _route_resp(
+                responses["bad:8998" if "bad:8998" in url else "good:8998"]
+            ),
+        ):
+            with self.assertLogs(common_conn.logger, level="ERROR") as cm:
+                self.assertFalse(mgr.try_ensure_parallel_info("bad:8998"))
+            self.assertIn("Speculative ring layout mismatch", "\n".join(cm.output))
+            self.assertNotIn("bad:8998", mgr.prefill_info_table)
+            self.assertTrue(mgr.try_ensure_parallel_info("good:8998"))
+            self.assertIn("good:8998", mgr.prefill_info_table)
+
+        # 2. Dense & hybrid one-sided cases (both directions) plus malformed
+        # non-dict spec_ring_layout: all isolated via False without raising.
+        dsa_wire = [["dsa", None]]
+        hybrid_ring_wire = [["dsa", None], *ring_wire]
+        for label, decode_mgr, prefill_payload, expected_err in (
+            (
+                "dense_target_only_vs_draft_ring_decode",
+                _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire),
+                dict(base),
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "dense_non_ring_dflash_vs_draft_ring_decode",
+                _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire),
+                {**base, "spec_kv_layout": dflash_kv, "spec_ring_layout": {}},
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "dense_draft_ring_prefill_vs_non_ring_dflash_decode",
+                _make_decode_mgr(
+                    spec_ring_layout={}, spec_kv_layout=dflash_kv, wire=[]
+                ),
+                {**base, "state_wire": ring_wire, "spec_ring_layout": paged_2176},
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "dense_correctorless_dflash_vs_corrector_decode",
+                _make_decode_mgr(
+                    spec_ring_layout=corr_32,
+                    spec_kv_layout=dflash_kv,
+                    wire=corr_wire,
+                ),
+                {**base, "spec_kv_layout": dflash_kv, "spec_ring_layout": {}},
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "hybrid_target_only_vs_draft_ring_decode",
+                _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire),
+                {**base, "state_wire": dsa_wire},
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "hybrid_draft_ring_prefill_vs_target_only_decode",
+                _make_decode_mgr(spec_ring_layout=None, wire=[]),
+                {
+                    **base,
+                    "state_wire": hybrid_ring_wire,
+                    "spec_ring_layout": paged_2176,
+                },
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "old_ring_prefill_no_layout_vs_non_ring_dflash_decode",
+                _make_decode_mgr(
+                    spec_ring_layout={}, spec_kv_layout=dflash_kv, wire=[]
+                ),
+                {**base, "state_wire": ring_wire},
+                "Speculative ring layout mismatch",
+            ),
+            (
+                "malformed_list_spec_ring_layout",
+                _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire),
+                {**base, "state_wire": ring_wire, "spec_ring_layout": []},
+                "Malformed prefill spec_ring_layout",
+            ),
+        ):
+            with (
+                self.subTest(label=label),
+                patch.object(
+                    common_conn.requests,
+                    "get",
+                    return_value=_route_resp(prefill_payload),
+                ),
+                self.assertLogs(common_conn.logger, level="ERROR") as cm,
+            ):
+                self.assertFalse(decode_mgr.try_ensure_parallel_info("peer:8998"))
+                self.assertIn(expected_err, "\n".join(cm.output))
+                self.assertNotIn("peer:8998", decode_mgr.prefill_info_table)
+
+        # Rolling upgrade: older prefill predating spec_ring_layout with matching
+        # ring state_wire still pairs with new ring-enabled decode.
+        rolling_mgr = _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire)
+        with patch.object(
+            common_conn.requests,
+            "get",
+            return_value=_route_resp({**base, "state_wire": ring_wire}),
+        ):
+            self.assertTrue(rolling_mgr.try_ensure_parallel_info("old-ring:8998"))
+            self.assertIn("old-ring:8998", rolling_mgr.prefill_info_table)
+
+        # Draft-hosting non-ring DFLASH rank publishes {} (not None), while
+        # draftless PP stage still publishes None.
+        dense_kv = KVArgs()
+        dense_kv.num_draft_entries = 4
+        with patch.object(
+            utils,
+            "get_spec",
+            return_value=SimpleNamespace(speculative_algorithm="DFLASH"),
+        ):
+            self.assertEqual(get_spec_ring_layout(dense_kv), {})
+            dense_kv.spec_ring_draftless_pp_stage = True
+            self.assertIsNone(get_spec_ring_layout(dense_kv))
+
+    def test_draft_kv_ring_row_pairs_rejects_mismatched_lengths(self):
+        self.assertEqual(draft_kv_ring_row_pairs([0, 2, 3], [4, 5, 0]), ([2], [5]))
+        with self.assertRaisesRegex(ValueError, "length mismatch"):
+            draft_kv_ring_row_pairs([1, 2, 3], [4, 5])
 
 
 if __name__ == "__main__":

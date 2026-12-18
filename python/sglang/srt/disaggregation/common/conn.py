@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Any,
     Dict,
     List,
     Literal,
@@ -85,13 +86,16 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
+    check_spec_ring_layout,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
     get_spec_kv_layout,
+    get_spec_ring_layout,
     is_abort_failure_reason,
+    ring_wire_names,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -185,6 +189,7 @@ class PrefillServerInfo:
     enable_dsa_cache_layer_split: bool = False
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
+    spec_ring_layout: Optional[Dict[str, Any]] = None
     kv_layout: Optional[str] = None
     watermark_policy: Optional[str] = None
     # The (state type, sub-pool, window tail) entries every prefill rank registers;
@@ -307,6 +312,7 @@ class CommonKVManager(BaseKVManager):
     kv_layout: Optional[str] = None
     dsv41_spec_layout: Optional[dict] = None
     spec_kv_layout: Optional[dict] = None
+    spec_ring_layout: Optional[Dict[str, Any]] = None
 
     # Logical-page KV sharding (PD prefill only): this rank's slot in the
     # shard group. Each rank owns a subset of logical KV pages.
@@ -362,6 +368,7 @@ class CommonKVManager(BaseKVManager):
         self.kv_layout = args.kv_layout
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
+        self.spec_ring_layout = get_spec_ring_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
@@ -2036,6 +2043,24 @@ class CommonKVManager(BaseKVManager):
                 f"must use the same --dsv4-attn-backend and SGLANG_DSV4_KV_LAYOUT."
             )
 
+        # Validate ring layout before _check_prefill_state_entries so one-sided
+        # or mismatched ring peers are isolated per bootstrap_addr without
+        # raising an uncaught RuntimeError that terminates the decode server.
+        try:
+            check_spec_ring_layout(
+                info.spec_ring_layout,
+                self.spec_ring_layout,
+                prefill_spec_kv_layout=info.spec_kv_layout,
+                decode_spec_kv_layout=self.spec_kv_layout,
+                prefill_ring_entries=ring_wire_names(
+                    info.state_wire, info.state_wires
+                ),
+                decode_ring_entries=ring_wire_names(state_wire(self.kv_args)),
+            )
+        except ValueError as exc:
+            logger.error(f"Incompatible prefill server {bootstrap_addr}: {exc}")
+            return False
+
         self._check_prefill_state_entries(info)
 
         local_layout = self.dsv41_spec_layout
@@ -2306,6 +2331,8 @@ class CommonKVManager(BaseKVManager):
         )
         if self.kv_args.watermark_policy is not None:
             payload["watermark_policy"] = self.kv_args.watermark_policy
+        if self.spec_ring_layout is not None:
+            payload["spec_ring_layout"] = self.spec_ring_layout
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -3918,6 +3945,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.kv_layout: Optional[str] = None
         self.dsv41_spec_layout: Optional[dict] = None
         self.spec_kv_layout: Optional[dict] = None
+        self.spec_ring_layout: Optional[Dict[str, Any]] = None
         self.watermark_policy: Optional[str] = None
         self.state_wire_by_stage: Dict[int, Optional[list]] = {}
         self.aux_item_lens: Optional[List[int]] = None
@@ -4016,6 +4044,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         prefill_http_port = data.get("prefill_http_port")
         dsv41_spec_layout = data.get("dsv41_spec_layout")
         spec_kv_layout = data.get("spec_kv_layout")
+        spec_ring_layout = data.get("spec_ring_layout")
         aux_item_lens = data.get("aux_item_lens")
         if aux_item_lens is not None:
             aux_item_lens = [int(x) for x in aux_item_lens]
@@ -4044,6 +4073,14 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ):
             return web.Response(
                 text="Speculative KV layout differs across prefill ranks", status=400
+            )
+        if (
+            self.spec_ring_layout is not None
+            and spec_ring_layout is not None
+            and self.spec_ring_layout != spec_ring_layout
+        ):
+            return web.Response(
+                text="Speculative ring layout differs across prefill ranks", status=400
             )
         policy = data.get("decode_allocation_policy", "early")
         if self._registered_count and self.decode_allocation_policy != policy:
@@ -4075,6 +4112,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.dsv41_spec_layout = dsv41_spec_layout
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
+        if self.spec_ring_layout is None:
+            self.spec_ring_layout = spec_ring_layout
         self.decode_allocation_policy = policy
         self.watermark_policy = watermark_policy
         self.aux_item_lens = aux_item_lens
@@ -4187,6 +4226,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 kv_layout=self.kv_layout,
                 dsv41_spec_layout=self.dsv41_spec_layout,
                 spec_kv_layout=self.spec_kv_layout,
+                spec_ring_layout=self.spec_ring_layout,
                 watermark_policy=self.watermark_policy,
                 state_wire=self._state_wire(),
                 state_wires=self._state_wires(),
@@ -4207,6 +4247,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("dsv41_spec_layout")
             if info.spec_kv_layout is None:
                 payload.pop("spec_kv_layout")
+            if info.spec_ring_layout is None:
+                payload.pop("spec_ring_layout")
             if info.kv_layout is None:
                 payload.pop("kv_layout")
             if info.transfer_backend is None:

@@ -57,6 +57,8 @@ struct PrefillServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     spec_kv_layout: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    spec_ring_layout: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     watermark_policy: Option<String>,
     /// The PD state entries every pipeline stage registers alike; omitted
     /// when there are none, as a server that predates them answers.
@@ -143,6 +145,7 @@ struct Topology {
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
+    spec_ring_layout: Option<serde_json::Value>,
     watermark_policy: Option<String>,
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
     /// registered them; every rank of a stage registers the same ones.
@@ -251,6 +254,8 @@ struct Route {
     dsv41_spec_layout: Option<serde_json::Value>,
     #[serde(default)]
     spec_kv_layout: Option<serde_json::Value>,
+    #[serde(default)]
+    spec_ring_layout: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "parse_int_opt")]
     prefill_http_port: Option<i64>,
     #[serde(default)]
@@ -286,6 +291,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
+    let mut ring_mismatch = false;
     let mut watermark_mismatch = false;
     let mut state_wire_mismatch = false;
     let mut aux_item_lens_mismatch = false;
@@ -300,6 +306,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         spec_mismatch = topo.spec_kv_layout.is_some()
             && body.spec_kv_layout.is_some()
             && topo.spec_kv_layout != body.spec_kv_layout;
+        ring_mismatch = topo.spec_ring_layout.is_some()
+            && body.spec_ring_layout.is_some()
+            && topo.spec_ring_layout != body.spec_ring_layout;
         state_wire_mismatch = topo
             .state_wire_by_stage
             .get(&body.pp_rank)
@@ -311,6 +320,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         if wire_mismatch
             || layout_mismatch
             || spec_mismatch
+            || ring_mismatch
             || state_wire_mismatch
             || watermark_mismatch
             || aux_item_lens_mismatch
@@ -324,6 +334,9 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
+        }
+        if topo.spec_ring_layout.is_none() {
+            topo.spec_ring_layout = body.spec_ring_layout.clone();
         }
         topo.state_wire_by_stage
             .insert(body.pp_rank, body.state_wire.clone());
@@ -352,15 +365,20 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .get_or_insert(body.enable_dsa_cache_layer_split.unwrap_or(false));
         topo.stores_to_linker
             .get_or_insert(body.stores_to_linker.unwrap_or(false));
-        topo.prefill_ranks.insert(
-            (dp_group, body.attn_cp_rank, body.attn_tp_rank, body.pp_rank),
-            PrefillRankInfo {
-                rank_ip: body.rank_ip.clone(),
-                rank_port: body.rank_port,
-                watermark_policy: body.watermark_policy.clone(),
-            },
-        );
-        topo.registered_count += 1;
+        if topo
+            .prefill_ranks
+            .insert(
+                (dp_group, body.attn_cp_rank, body.attn_tp_rank, body.pp_rank),
+                PrefillRankInfo {
+                    rank_ip: body.rank_ip.clone(),
+                    rank_port: body.rank_port,
+                    watermark_policy: body.watermark_policy.clone(),
+                },
+            )
+            .is_none()
+        {
+            topo.registered_count += 1;
+        }
         topo
     });
 
@@ -380,6 +398,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "Speculative KV layout differs across prefill ranks",
+        );
+    }
+    if ring_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Speculative ring layout differs across prefill ranks",
         );
     }
     if watermark_mismatch {
@@ -461,6 +485,7 @@ async fn route_get(
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
+            spec_ring_layout: topo.spec_ring_layout.clone(),
             watermark_policy: topo.watermark_policy.clone(),
             // No state entries are stated as none, as a server that predates
             // them answers, so an older decode reads a dense prefill's answer.
@@ -805,6 +830,58 @@ mod tests {
         assert_eq!(status, 200);
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["spec_kv_layout"], layout);
+    }
+
+    #[test]
+    fn spec_ring_layout_rank_compatibility() {
+        let (_rt, addr) = start_on_free_port();
+        let layout = serde_json::json!({
+            "draft_ring": {"paged": true, "rows_per_req": 2176}
+        });
+        let draftless = put_route(serde_json::json!({"pp_size": 2, "pp_rank": 0}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&draftless)).0, 200);
+
+        let active = put_route(serde_json::json!({
+            "pp_size": 2, "pp_rank": 1, "spec_ring_layout": layout,
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&active)).0, 200);
+        assert_eq!(sentinel_info(addr)["spec_ring_layout"], layout);
+
+        let incompatible = put_route(serde_json::json!({
+            "pp_size": 2, "pp_rank": 1,
+            "spec_ring_layout": {"draft_ring": {"paged": true, "rows_per_req": 2240}},
+        }));
+        let (status, body) = request(addr, "PUT", "/route", Some(&incompatible));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("Speculative ring layout differs"), "{body}");
+    }
+
+    #[test]
+    fn spec_ring_layout_retried_draftless_put_waits_for_active_stage() {
+        let (_rt, addr) = start_on_free_port();
+        let layout = serde_json::json!({
+            "draft_ring": {"paged": true, "rows_per_req": 2176}
+        });
+        let draftless = put_route(serde_json::json!({"pp_size": 2, "pp_rank": 0}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&draftless)).0, 200);
+        // Retrying the same draftless rank must not satisfy readiness before stage 1 registers.
+        assert_eq!(request(addr, "PUT", "/route", Some(&draftless)).0, 200);
+        assert_eq!(
+            request(
+                addr,
+                "GET",
+                "/route?prefill_dp_rank=-1&prefill_cp_rank=-1&target_tp_rank=-1&target_pp_rank=-1",
+                None
+            )
+            .0,
+            503
+        );
+
+        let active = put_route(serde_json::json!({
+            "pp_size": 2, "pp_rank": 1, "spec_ring_layout": layout,
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&active)).0, 200);
+        assert_eq!(sentinel_info(addr)["spec_ring_layout"], layout);
     }
 
     /// A window entry as Python's `state_wire(kv_args)` states it: (state

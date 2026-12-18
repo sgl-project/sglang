@@ -18,7 +18,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -1144,16 +1144,15 @@ class TestDisaggregationWire(unittest.TestCase):
             decode = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=64)
             src_ptrs, _, src_lens = prefill.get_buf_infos()
             dst_ptrs, _, dst_lens = decode.get_buf_infos()
-            args = SimpleNamespace(
-                aux_data_ptrs=src_ptrs,
-                aux_item_lens=src_lens,
-                kv_cache_dtype_str="auto",
-                kv_layout=None,
-                kv_item_lens=[],
-                state_item_lens=[],
-                system_dp_rank=0,
-                pp_rank=0,
-            )
+            args = KVArgs()
+            args.aux_data_ptrs = src_ptrs
+            args.aux_item_lens = src_lens
+            args.kv_cache_dtype_str = "auto"
+            args.kv_layout = None
+            args.kv_item_lens = []
+            args.state_item_lens = []
+            args.system_dp_rank = 0
+            args.pp_rank = 0
             manager = CommonKVManager(args, DisaggregationMode.DECODE, server_args)
             self.addCleanup(manager._zmq_ctx.term)
             self.assertTrue(manager.exchange_aux_item_lens)
@@ -5176,19 +5175,18 @@ def _construct_common_kv_manager(
     exchange_aux_item_lens=None,
     transfer_backend="mooncake",
 ):
-    kv_args = SimpleNamespace(
-        kv_cache_dtype_str="bfloat16",
-        kv_layout=None,
-        watermark_policy=None,
-        kv_item_lens=[],
-        state_item_lens=[],
-        state_types=[],
-        system_dp_rank=0,
-        pp_rank=0,
-        page_size=page_size,
-        aux_data_ptrs=list(aux_data_ptrs),
-        aux_item_lens=list(aux_item_lens),
-    )
+    kv_args = KVArgs()
+    kv_args.kv_cache_dtype_str = "bfloat16"
+    kv_args.kv_layout = None
+    kv_args.watermark_policy = None
+    kv_args.kv_item_lens = []
+    kv_args.state_item_lens = []
+    kv_args.state_types = []
+    kv_args.system_dp_rank = 0
+    kv_args.pp_rank = 0
+    kv_args.page_size = page_size
+    kv_args.aux_data_ptrs = list(aux_data_ptrs)
+    kv_args.aux_item_lens = list(aux_item_lens)
 
     class _TestManager(manager_cls):
         def __init__(self, args, disaggregation_mode, server_args):

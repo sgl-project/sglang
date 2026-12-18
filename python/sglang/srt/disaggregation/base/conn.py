@@ -131,6 +131,12 @@ class KVArgs:
     page_size: int
     draft_rows_dcp_collapsed: bool = False
     draft_kv_ring_paged: bool = False
+    # Active DFLASH draft / corrector ring geometry for PD spec_ring_layout
+    # handshake; None on draftless PP stages (empty_*) or when the ring is off.
+    draft_kv_ring_rows_per_req: Optional[int] = None
+    draft_kv_ring_window_left: Optional[int] = None
+    corrector_ring_window: Optional[int] = None
+    spec_ring_draftless_pp_stage: bool = False
     # Per-rank KV heads of a paged draft KV ring; 0 without one.
     draft_kv_ring_head_num: int = 0
     # for system dp
