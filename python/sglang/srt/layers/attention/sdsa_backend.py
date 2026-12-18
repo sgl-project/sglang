@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -658,13 +659,10 @@ class _UnionPlan(msgspec.Struct, frozen=True):
                     )
                 )
 
-        def to_device(values: list[int], dtype: torch.dtype) -> torch.Tensor:
-            return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
-
-        row_groups = to_device(row_groups, torch.int32)
-        requests = to_device(requests, torch.int32)
-        offsets = to_device(offsets, torch.int64)
-        dense = to_device(dense, torch.int32)
+        row_groups = async_h2d(row_groups, dtype=torch.int32, device=device)
+        requests = async_h2d(requests, dtype=torch.int32, device=device)
+        offsets = async_h2d(offsets, dtype=torch.int64, device=device)
+        dense = async_h2d(dense, dtype=torch.int32, device=device)
         bitmap = torch.zeros(
             max(
                 (compact_nvfp4_bitmap_numel(n, keys) for *_, keys, _, n in layouts),
