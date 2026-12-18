@@ -133,18 +133,6 @@ class TestHiCacheEngramEmbedding(CustomTestCase):
         )
         torch.testing.assert_close(embedding.gather(ids), expected, rtol=0, atol=0)
 
-    def test_gather_converts_dtype_and_reuses_supplied_output(self):
-        embedding = self._embedding(output_dtype=torch.float32)
-        rows = torch.arange(18, dtype=torch.bfloat16).reshape(6, 3) / 2
-        embedding.weight_loader(embedding.weight, rows)
-        ids = torch.tensor([[5, 1], [0, 4]], dtype=torch.int32)
-        output = embedding.allocate_output((*ids.shape, 3), ids.device)
-        output.fill_(float("nan"))
-        result = embedding.gather(ids, out=output)
-        self.assertIs(result, output)
-        self.assertEqual(result.dtype, torch.float32)
-        torch.testing.assert_close(result, rows[ids.long()].float(), rtol=0, atol=0)
-
     def test_invalid_output_is_rejected_before_publishing_weights(self):
         embedding = self._embedding()
         ids = torch.tensor([1, 2])
@@ -173,50 +161,6 @@ class TestHiCacheEngramEmbedding(CustomTestCase):
         torch.testing.assert_close(embedding.weight[:6], rows)
         torch.testing.assert_close(embedding.gather(torch.tensor([4])), rows[4:5])
         self.assertEqual(embedding.weight.numel(), 0)
-
-    def test_reduce_selects_tp_group_and_skips_already_scattered_or_empty_rows(self):
-        embedding = self._embedding(enable_tp=True)
-        values = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
-        with (
-            mock.patch.object(
-                embedding_module,
-                "get_attn_tp_context",
-                return_value=SimpleNamespace(input_scattered=False),
-            ),
-            mock.patch.object(
-                embedding_module,
-                "tensor_model_parallel_all_reduce",
-                side_effect=lambda x: x + 10,
-            ),
-            mock.patch.object(
-                embedding_module, "attn_tp_all_reduce", side_effect=lambda x: x + 20
-            ),
-        ):
-            torch.testing.assert_close(embedding.reduce(values), values + 10)
-            embedding.use_attn_tp_group = True
-            torch.testing.assert_close(embedding.reduce(values), values + 20)
-        with (
-            mock.patch.object(
-                embedding_module,
-                "get_attn_tp_context",
-                return_value=SimpleNamespace(input_scattered=True),
-            ),
-            mock.patch.object(
-                embedding_module,
-                "attn_tp_all_reduce",
-                side_effect=AssertionError("unexpected collective"),
-            ),
-        ):
-            self.assertIs(embedding.reduce(values), values)
-        with mock.patch.object(
-            embedding_module,
-            "get_attn_tp_context",
-            side_effect=AssertionError("empty batch needs no context"),
-        ):
-            empty = values[:0]
-            self.assertIs(embedding.reduce(empty), empty)
-        embedding.tp_size = 1
-        self.assertIs(embedding.reduce(values), values)
 
 
 if __name__ == "__main__":

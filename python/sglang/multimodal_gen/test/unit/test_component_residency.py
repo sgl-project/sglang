@@ -1,11 +1,15 @@
+import gc
 import sys
 import weakref
+from contextlib import contextmanager
+from itertools import chain
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
@@ -35,6 +39,11 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
+    _release_device_state,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    enter_use_dtype,
+    use_dtype_copies_dtype,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     weight_snapshot,
@@ -607,6 +616,558 @@ def test_component_offload_warmup_preload_partial_oom_moves_module_to_cpu(
     assert all(tensor.device.type == "cpu" for tensor in module.state_dict().values())
 
 
+class _OutOfMemoryOnFirstMove(torch.nn.Linear):
+    def __init__(self, before_failure=None) -> None:
+        super().__init__(4, 4)
+        self.failures_left = 1
+        self.before_failure = before_failure
+
+    def _apply(self, fn, recurse=True):
+        if self.failures_left:
+            self.failures_left -= 1
+            if self.before_failure is not None:
+                self.before_failure()
+            # stands for the device copy a failing Module._apply frame holds
+            in_frame = torch.ones(1)
+            self.frame_local = weakref.ref(in_frame)
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return super()._apply(fn, recurse)
+
+
+def _partially_movable_module() -> torch.nn.Module:
+    # the first child moves before the failure and carries a buffer and a tied weight
+    module = torch.nn.Sequential(
+        torch.nn.Linear(4, 4), _OutOfMemoryOnFirstMove(), torch.nn.Linear(4, 4)
+    )
+    module[0].register_buffer("scale", torch.ones(4))
+    module[2].weight = module[0].weight
+    return module
+
+
+def _tensor_refs(module: torch.nn.Module) -> list[tuple]:
+    return [
+        (owner, tensors, name, tensor, tensor.data_ptr())
+        for owner in module.modules()
+        for tensors in (owner._parameters, owner._buffers)
+        for name, tensor in tensors.items()
+        if tensor is not None
+    ]
+
+
+def _assert_points_at_original_tensors(refs: list[tuple]) -> None:
+    for owner, tensors, name, tensor, data_ptr in refs:
+        assert tensors[name] is tensor, name
+        assert tensor.device.type == "cpu", name
+        assert tensor.data_ptr() == data_ptr, name
+
+
+def _assert_whole_module_on(module: torch.nn.Module, device: torch.device) -> None:
+    assert {
+        tensor.device for tensor in chain(module.parameters(), module.buffers())
+    } == {device}
+
+
+def _test_device(name: str) -> torch.device:
+    if name == "cuda":
+        return torch.device("cuda", torch.cuda.current_device())
+    if name == "mps":
+        return torch.device("mps", 0)
+    return torch.device(name)
+
+
+_requires_accelerator = pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.backends.mps.is_available()),
+    reason="requires an accelerator",
+)
+
+# meta replaces each Parameter on a move; CUDA and MPS set .data on it instead
+_ROLLBACK_DEVICES = [
+    "meta",
+    pytest.param(
+        "cuda",
+        marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+    ),
+    pytest.param(
+        "mps",
+        marks=pytest.mark.skipif(
+            not torch.backends.mps.is_available(), reason="requires MPS"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device_name", _ROLLBACK_DEVICES)
+@pytest.mark.parametrize(
+    "strategy_cls",
+    [ResidentStrategy, ComponentOffloadStrategy, SnapshotOffloadStrategy],
+)
+def test_failed_device_move_points_back_at_original_tensors(
+    monkeypatch, strategy_cls, device_name
+):
+    """A move that fails partway must leave every tensor on its original host storage,
+    since readiness checks read one tensor and would take a split module for loaded."""
+    device = _test_device(device_name)
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    # GB10 and Jetson take the shared-pool path, which marks instead of pointing back
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    module = _partially_movable_module()
+    refs = _tensor_refs(module)
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = strategy_cls()
+
+    with pytest.raises(torch.OutOfMemoryError) as raised:
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    # the executor runs finish_request while the error is still alive
+    assert raised.value is not None and module[1].frame_local() is None
+    _assert_points_at_original_tensors(refs)
+    assert module[2].weight is module[0].weight
+    if strategy_cls is SnapshotOffloadStrategy:
+        snapshot = weight_snapshot(module)
+        assert {name: tensor.data_ptr() for name, tensor in snapshot.items()} == {
+            name: parameter.data_ptr() for name, parameter in module.named_parameters()
+        }
+    strategy.prepare_for_use(module, use, ResidencyState())
+    _assert_whole_module_on(module, device)
+
+
+@pytest.mark.parametrize(
+    "strategy_cls", [ComponentOffloadStrategy, SnapshotOffloadStrategy]
+)
+def test_warmup_preload_after_partial_device_oom_loads_the_whole_module(
+    monkeypatch, strategy_cls
+):
+    """After a partial OOM, the warmup preload and the next use must load every tensor."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    module = _partially_movable_module()
+    use = ComponentUse(
+        "TextEncodingStage", "text_encoder", preferred_ready_after_request=True
+    )
+    state = ResidencyState(batch_is_warmup=True)
+    strategy = strategy_cls()
+
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, state)
+    strategy.finish_request(module, use, state, preferred=True)
+    strategy.prepare_for_use(module, use, state)
+
+    _assert_whole_module_on(module, device)
+
+
+@pytest.mark.parametrize(
+    "fits, shared_pool",
+    [
+        (True, False),
+        (False, False),
+        (True, True),
+        # meta tensors cannot go back to the host
+        pytest.param(False, True, marks=_requires_accelerator),
+    ],
+)
+def test_next_use_after_a_failed_begin_use_and_warmup_cleanup_loads_everything(
+    monkeypatch, fits, shared_pool
+):
+    """begin_use raises, the executor's finally runs finish_request on a warmup batch, and
+    whether the preload fits or falls back to finish_use the next use loads every tensor."""
+    device = (
+        _test_device("cuda" if torch.cuda.is_available() else "mps")
+        if shared_pool and not fits
+        else torch.device("meta")
+    )
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(
+        current_platform, "device_shares_host_memory", lambda: shared_pool
+    )
+    monkeypatch.setattr(
+        residency_strategies, "_device_free_bytes", lambda: 1 << 40 if fits else 0
+    )
+    module = _partially_movable_module()
+    use = ComponentUse(
+        "TextEncodingStage", "text_encoder", preferred_ready_after_request=True
+    )
+    stage = _Stage(use)
+    pipeline = SimpleNamespace(
+        modules={"text_encoder": module},
+        _stage_name_mapping={"stage": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
+    strategy = ComponentOffloadStrategy()
+    manager.strategy_for = lambda component_name, module: strategy
+
+    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
+    with pytest.raises(torch.OutOfMemoryError):
+        manager.begin_use(use, module=module)
+    manager.finish_request()
+    manager.begin_request([stage], SimpleNamespace(is_warmup=False), server_args)
+    manager.begin_use(use, module=module)
+
+    _assert_whole_module_on(module, device)
+
+
+def test_shared_pool_move_frees_host_tensors_as_they_go_and_marks_a_partial_move(
+    monkeypatch,
+):
+    """Where host and device share one pool, holding the host originals until the move
+    returns would double the load peak; a failed move instead stays split and marked."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    moved_first = torch.nn.Linear(4, 4)
+    moved_first.register_buffer("scale", torch.ones(4))
+    host_storages = [
+        StorageWeakRef(tensor.untyped_storage())
+        for tensor in chain(moved_first.parameters(), moved_first.buffers())
+    ]
+    freed_before_failure = []
+
+    def check_host_storages():
+        gc.collect()
+        freed_before_failure.extend(storage.expired() for storage in host_storages)
+
+    # the reference tensor moves first; meta replaces each Parameter, so the one the
+    # readiness check holds stays alive and is left out of host_storages
+    module = torch.nn.Sequential(
+        torch.nn.Linear(1, 1),
+        moved_first,
+        _OutOfMemoryOnFirstMove(check_host_storages),
+        torch.nn.Linear(4, 4),
+    )
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = ComponentOffloadStrategy()
+
+    with pytest.raises(torch.OutOfMemoryError) as raised:
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert raised.value is not None and module[2].frame_local() is None
+    assert freed_before_failure == [True, True, True]
+    assert module[0].weight.device == device
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    assert not residency_strategies._module_ready_on_local_device(module)
+
+
+def _fail_a_shared_pool_move(monkeypatch, device):
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: True)
+    module = _partially_movable_module()
+    use = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = ComponentOffloadStrategy()
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    return module, strategy, use
+
+
+def _record_moves_to(monkeypatch, module, device) -> list:
+    moves = []
+    to = module.to
+
+    def record(*args, **kwargs):
+        if torch.device(args[0]) == device:
+            moves.append(args)
+        return to(*args, **kwargs)
+
+    monkeypatch.setattr(module, "to", record)
+    return moves
+
+
+def test_first_whole_move_clears_the_partial_move_mark(monkeypatch):
+    """Once a whole move succeeds, the one-tensor fast path must apply again;
+    a mark left behind would move the whole module again on every later use."""
+    device = torch.device("meta")
+    module, strategy, use = _fail_a_shared_pool_move(monkeypatch, device)
+    moves = _record_moves_to(monkeypatch, module, device)
+
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+    assert residency_strategies._module_ready_on_local_device(module)
+    strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+
+
+@_requires_accelerator
+def test_finish_use_after_a_partial_move_clears_the_mark(monkeypatch):
+    """When warmup finds a partly moved module does not fit and offloads it, the mark must
+    go with it; the next use then loads the module once and later uses take the fast path."""
+    device = _test_device("cuda" if torch.cuda.is_available() else "mps")
+    module, strategy, use = _fail_a_shared_pool_move(monkeypatch, device)
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", lambda: 0)
+    moves = _record_moves_to(monkeypatch, module, device)
+
+    strategy.finish_request(
+        module, use, ResidencyState(batch_is_warmup=True), preferred=True
+    )
+    _assert_whole_module_on(module, torch.device("cpu"))
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+    strategy.prepare_for_use(module, use, ResidencyState())
+    strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+
+
+@pytest.mark.parametrize(
+    "in_between, device_name",
+    [
+        ("nothing", "cpu"),
+        ("use", "cpu"),
+        ("finish_use and use", "cpu"),
+        ("failed use and use", "cpu"),
+        # only a real host/device split lets a failed move point everything back
+        pytest.param(
+            "finish_use, failed use and use", "accelerator", marks=_requires_accelerator
+        ),
+    ],
+)
+def test_failed_on_device_cast_is_not_taken_for_ready(
+    monkeypatch, in_between, device_name
+):
+    """Tensors already on the device are cast in place and cannot be pointed back, so a cast
+    that fails partway must not pass the one-tensor check, even after uses (or failed uses)
+    that move the module without that dtype; the retry is bit-exact."""
+    if device_name == "accelerator":
+        device = _test_device("cuda" if torch.cuda.is_available() else "mps")
+    else:
+        device = torch.device(device_name)
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    module = torch.nn.Sequential(
+        torch.nn.Linear(4, 4), _OutOfMemoryOnFirstMove(), torch.nn.Linear(4, 4)
+    )
+    expected = {
+        name: tensor.detach().to(torch.bfloat16)
+        for name, tensor in module.state_dict().items()
+    }
+    module[1].failures_left = 0
+    module.to(device)
+    module[1].failures_left = 1
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+    use_without_dtype = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = ComponentOffloadStrategy()
+
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+    if in_between.startswith("finish_use"):
+        strategy.finish_use(module, use, ResidencyState())
+    if "failed use" in in_between:
+        module[1].failures_left = 1
+        with pytest.raises(torch.OutOfMemoryError):
+            strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
+        assert (
+            module.__dict__[residency_strategies._PARTIAL_MOVE_ATTR] is torch.bfloat16
+        )
+    if in_between.endswith("use"):
+        strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
+
+    assert {tensor.dtype for tensor in module.parameters()} == {
+        torch.bfloat16,
+        torch.float32,
+    }
+    assert not residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+    strategy.prepare_for_use(module, use, ResidencyState())
+    for name, tensor in module.state_dict().items():
+        assert torch.equal(tensor.cpu(), expected[name]), name
+
+
+def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
+    """A module on the device may keep a buffer on the host on purpose; its cast does not
+    look for host tensors to point back, so a failure after that buffer moved must still
+    leave the module marked, not ready, and loaded whole by the next use."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    scans = []
+    scan = residency_strategies._original_tensors
+
+    def record_scan(*args, **kwargs):
+        scans.append(args)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(residency_strategies, "_original_tensors", record_scan)
+    failing = _OutOfMemoryOnFirstMove()
+    failing.failures_left = 0
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Module(), failing)
+    module.to(device)
+    failing.failures_left = 1
+    module[1].register_buffer("freqs", torch.ones(4))
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+    strategy = ResidentStrategy()
+
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert scans == []
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    assert not residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert len(scans) == 1
+    _assert_whole_module_on(module, device)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+
+
+def test_same_device_treats_a_missing_index_as_the_current_device(monkeypatch):
+    """The MPS platform names its device without an index while tensors on it report
+    mps:0; telling them apart makes the rollback hold tensors cast on the device."""
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    same_device = residency_strategies._same_device
+    assert same_device(torch.device("mps"), torch.device("mps", 0))
+    assert same_device(torch.device("mps", 0), torch.device("mps"))
+    assert same_device(torch.device("meta"), torch.device("meta"))
+    assert not same_device(torch.device("mps"), torch.device("mps", 1))
+    assert not same_device(torch.device("cuda", 0), torch.device("cuda", 1))
+    assert not same_device(torch.device("cpu"), torch.device("meta"))
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")
+def test_on_device_cast_does_not_hold_pre_cast_tensors(monkeypatch):
+    """The MPS platform names its device without an index, so tensors already on it must
+    still be recognized and freed one by one while they are cast, as without rollback."""
+    monkeypatch.setattr(
+        residency_strategies, "get_local_torch_device", lambda: torch.device("mps")
+    )
+    cast_first = torch.nn.Linear(256, 256).to("mps")
+    pre_cast = [
+        StorageWeakRef(tensor.untyped_storage()) for tensor in cast_first.parameters()
+    ]
+    freed_while_casting = []
+
+    def check_pre_cast_storages():
+        torch.mps.synchronize()
+        gc.collect()
+        freed_while_casting.extend(storage.expired() for storage in pre_cast)
+
+    module = torch.nn.Sequential(
+        cast_first, _OutOfMemoryOnFirstMove(check_pre_cast_storages)
+    )
+    module[1].failures_left = 0
+    module.to("mps")
+    module[1].failures_left = 1
+
+    with pytest.raises(torch.OutOfMemoryError):
+        ResidentStrategy().prepare_for_use(
+            module,
+            ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.half),
+            ResidencyState(),
+        )
+
+    assert freed_while_casting == [True, True]
+
+
+@_requires_accelerator
+def test_failed_device_move_copies_swapped_parameters_back_to_the_host(monkeypatch):
+    """Setting .data back on a wrapper-subclass parameter can leave its inner tensors on
+    the device without raising, so such a module must be copied back instead."""
+    if torch.cuda.is_available():
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device("mps", 0)
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    from torch.testing._internal.two_tensor import TwoTensor
+
+    module = _partially_movable_module()
+    weight = module[0].weight.detach()
+    module[0].weight = torch.nn.Parameter(TwoTensor(weight.clone(), weight.clone()))
+
+    with pytest.raises(torch.OutOfMemoryError):
+        ResidentStrategy().prepare_for_use(
+            module, ComponentUse("TextEncodingStage", "text_encoder"), ResidencyState()
+        )
+
+    assert {module[0].weight.a.device.type, module[0].weight.b.device.type} == {"cpu"}
+    assert {tensor.device.type for tensor in module.parameters()} == {"cpu"}
+
+
+@pytest.mark.parametrize("wait_fails", [False, True])
+@pytest.mark.parametrize("shared_pool", [False, True])
+def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
+    monkeypatch, shared_pool, wait_fails
+):
+    """Copies queued on the prefetch stream write the device tensors a failed prefetch
+    drops, or, on a shared pool, the only copy later reads on the default stream use,
+    so that stream must finish before the error leaves the prefetch. A wait that fails
+    itself (an async CUDA error, Ctrl-C) must still leave the module pointed back and
+    marked without touching the device again; either way the next use loads it whole."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "device_shares_host_memory", lambda: shared_pool
+    )
+    module = _partially_movable_module()
+    refs = _tensor_refs(module)
+    devices_at_sync = []
+    default_stream, prefetch_stream = Mock(), Mock()
+
+    def synchronize():
+        devices_at_sync.append(module[0].weight.device)
+        if wait_fails:
+            raise KeyboardInterrupt
+
+    prefetch_stream.synchronize.side_effect = synchronize
+    streams = [default_stream]
+
+    @contextmanager
+    def use_stream(stream):
+        streams.append(stream)
+        try:
+            yield
+        finally:
+            streams.pop()
+
+    device_module = SimpleNamespace(
+        Stream=lambda device: prefetch_stream,
+        stream=use_stream,
+        current_stream=lambda: streams[-1],
+        Event=Mock,
+        empty_cache=Mock(),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda *args: device_module)
+    strategy = ComponentOffloadStrategy()
+    # an event left by an earlier prefetch no longer describes this load
+    strategy._ready_events["text_encoder"] = Mock()
+
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+
+    with pytest.raises(
+        KeyboardInterrupt if wait_fails else torch.OutOfMemoryError
+    ) as e:
+        strategy.prefetch_for_use(module, use, ResidencyState())
+
+    if wait_fails:
+        assert isinstance(e.value.__context__, torch.OutOfMemoryError)
+    assert devices_at_sync == [device]
+    default_stream.synchronize.assert_not_called()
+    if not shared_pool:
+        _assert_points_at_original_tensors(refs)
+    # a rollback that completed leaves no mark; a cut-short one leaves it conservatively
+    marked = residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    assert marked is (shared_pool or wait_fails)
+    assert device_module.empty_cache.called is not (shared_pool or wait_fails)
+    assert strategy._ready_events == {}
+
+    moves = _record_moves_to(monkeypatch, module, device)
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+
+
 def test_request_tail_uses_dynamic_component_instance():
     pipeline = SimpleNamespace(
         modules={},
@@ -1084,6 +1645,254 @@ def _manager_for_stage(stage, modules):
     manager.refresh_pipeline(pipeline)
     manager.begin_request([stage], SimpleNamespace(is_warmup=False), server_args)
     return manager, server_args
+
+
+def test_declared_use_dtypes_skips_components_whose_uses_disagree():
+    """Only a dtype every use agrees on may be baked into a layerwise host store;
+    an I2V VAE encodes in fp32 and decodes in bf16, so it keeps its load dtype."""
+    stage = _Stage(
+        ComponentUse("decode", "vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "i2v_vae", target_dtype=torch.float32),
+        ComponentUse("decode", "i2v_vae", target_dtype=torch.bfloat16),
+        ComponentUse("encode", "text_encoder"),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("vae", "i2v_vae", "text_encoder")
+    }
+    manager, _ = _manager_for_stage(stage, modules)
+
+    assert manager.declared_use_dtypes() == {"vae": torch.bfloat16}
+
+
+def _dtype_manager(stage, modules, residency="resident"):
+    pipeline = SimpleNamespace(
+        modules=modules,
+        _stage_name_mapping={"stage": stage},
+        component_residency_strategies={},
+    )
+    server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False,
+        residency_mode=lambda _: residency,
+        pin_cpu_memory=False,
+    )
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.refresh_pipeline(pipeline)
+    return manager
+
+
+_ENCODE_FP32 = ComponentUse("encode", "vae", target_dtype=torch.float32)
+_DECODE_BF16 = ComponentUse("decode", "vae", target_dtype=torch.bfloat16)
+
+
+def test_only_components_whose_uses_disagree_keep_load_dtype():
+    stage = _Stage(
+        ComponentUse("decode", "t2v_vae", target_dtype=torch.bfloat16),
+        _ENCODE_FP32,
+        _DECODE_BF16,
+        ComponentUse("encode", "text_encoder"),
+        ComponentUse("denoise", "text_encoder", target_dtype=torch.bfloat16),
+    )
+    modules = {
+        name: torch.nn.Linear(2, 2) for name in ("t2v_vae", "vae", "text_encoder")
+    }
+    manager = _dtype_manager(stage, modules)
+
+    assert {
+        name: manager.strategy_for(name, module).keep_load_dtype
+        for name, module in modules.items()
+    } == {"t2v_vae": False, "vae": True, "text_encoder": False}
+    t2v_vae = modules["t2v_vae"]
+    manager.strategy_for("t2v_vae", t2v_vae).prepare_for_use(
+        t2v_vae, stage.uses[0], ResidencyState()
+    )
+    assert t2v_vae.weight.dtype == torch.bfloat16
+    assert use_dtype_copies_dtype(t2v_vae) is None
+
+
+@pytest.mark.parametrize("before_first_request", [False, True])
+def test_reports_components_with_mixed_use_dtypes(before_first_request):
+    stages = [
+        _Stage(_ENCODE_FP32),
+        _Stage(ComponentUse("denoise", "transformer", target_dtype=torch.bfloat16)),
+        _Stage(_DECODE_BF16),
+    ]
+    manager = _dtype_manager(stages[0], {})
+
+    if before_first_request:
+        assert manager.components_with_mixed_use_dtypes(stages) == {"vae"}
+        assert manager._ordered_uses == ()
+    else:
+        manager.begin_request(
+            stages, SimpleNamespace(is_warmup=False), manager.server_args
+        )
+        assert manager.components_with_mixed_use_dtypes() == {"vae"}
+
+
+def test_placement_modules_include_lazy_request_components():
+    pipeline_module, stale_module, lazy_module = (
+        torch.nn.Linear(2, 2) for _ in range(3)
+    )
+    manager = _dtype_manager(_Stage(), {"transformer": pipeline_module})
+    manager._modules_seen = {
+        "transformer": stale_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+    assert manager.placement_modules() == {
+        "transformer": pipeline_module,
+        "condition_image_encoder": lazy_module,
+    }
+
+
+def test_invalidate_component_strategies_rebuilds_only_named_components():
+    modules = {name: torch.nn.Linear(2, 2) for name in ("vae", "text_encoder")}
+    manager = _dtype_manager(_Stage(), modules)
+    cached = {name: manager.strategy_for(name, m) for name, m in modules.items()}
+
+    manager.invalidate_component_strategies(["vae"])
+
+    assert manager.strategy_for("vae", modules["vae"]) is not cached["vae"]
+    assert (
+        manager.strategy_for("text_encoder", modules["text_encoder"])
+        is (cached["text_encoder"])
+    )
+
+
+@pytest.mark.parametrize(
+    "originals_device",
+    [
+        None,
+        pytest.param("cpu", marks=_requires_accelerator),
+    ],
+)
+def test_failed_enter_use_dtype_points_every_tensor_back_at_its_original(
+    monkeypatch, originals_device
+):
+    """A cast that fails partway must not leave tensors on copies leave_use_dtype cannot
+    find, which would silently run every later use in the copy dtype."""
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    module[0].register_buffer("scale", torch.ones(4))
+    if originals_device is not None:
+        # originals a previous use left on the device move to the host with the copies
+        module.to(_test_device("cuda" if torch.cuda.is_available() else "mps"))
+        originals_device = torch.device(originals_device)
+    refs = _tensor_refs(module)
+    original_to = torch.Tensor.to
+    casts = []
+
+    def fail_third_cast(tensor, *args, **kwargs):
+        if kwargs.get("dtype") == torch.float16:
+            casts.append(tensor)
+            if len(casts) == 3:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", fail_third_cast)
+    with pytest.raises(torch.OutOfMemoryError):
+        enter_use_dtype(module, torch.float16, originals_device=originals_device)
+    monkeypatch.setattr(torch.Tensor, "to", original_to)
+
+    # the two tensors cast before the failure had their originals moved, if asked to
+    moved = 0 if originals_device is None else 2
+    for index, (owner, tensors, name, tensor, data_ptr) in enumerate(refs):
+        assert tensors[name].dtype == torch.float32, name
+        if index < moved:
+            assert tensors[name].device == originals_device, name
+        else:
+            assert tensors[name] is tensor and tensor.data_ptr() == data_ptr, name
+    assert use_dtype_copies_dtype(module) is None
+
+
+@pytest.mark.parametrize(
+    "residency",
+    [
+        "resident",
+        pytest.param(
+            "component-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+        pytest.param(
+            "snapshot-offload",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_mixed_dtype_uses_never_round_the_load_dtype_weights(residency):
+    """An I2V VAE encodes in fp32 and decodes in bf16: no decode may round the
+    fp32 weights a later encode reads, or request 1 differs from request 2."""
+    module = torch.nn.Linear(8, 8)
+    original = {k: v.detach().clone() for k, v in module.state_dict().items()}
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, residency
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+
+    for _ in range(2):
+        for use in (_ENCODE_FP32, _DECODE_BF16):
+            strategy.prepare_for_use(module, use, state)
+            strategy.wait_for_use(module, use, state)
+            for name, tensor in module.state_dict().items():
+                expected = original[name].to(use.target_dtype)
+                assert tensor.dtype == use.target_dtype
+                torch.testing.assert_close(tensor.cpu(), expected, rtol=0, atol=0)
+            strategy.finish_use(module, use, state)
+    if residency != "resident":
+        assert module.weight.device.type == "cpu"
+        assert module.weight.dtype == torch.float32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_component_offload_decode_holds_only_the_dtype_copies():
+    """A decode that starts while the fp32 VAE is still on the device holds only
+    its bf16 copies there, as the in-place cast did."""
+    module = torch.nn.Linear(256, 256, bias=False)
+    original = module.weight.detach().clone()
+    manager = _dtype_manager(
+        _Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module}, "component-offload"
+    )
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated() - original.numel() * 4
+
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    torch.cuda.synchronize()
+
+    assert torch.cuda.memory_allocated() - baseline == original.numel() * 2
+    assert module.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        module.weight.cpu(), original.to(torch.bfloat16), rtol=0, atol=0
+    )
+    strategy.finish_use(module, _DECODE_BF16, state)
+    assert module.weight.device.type == "cpu"
+    assert module.weight.dtype == torch.float32
+    torch.testing.assert_close(module.weight, original, rtol=0, atol=0)
+
+
+def test_weight_update_and_sleep_reach_the_load_dtype_weights():
+    module = torch.nn.Linear(4, 4, bias=False)
+    manager = _dtype_manager(_Stage(_ENCODE_FP32, _DECODE_BF16), {"vae": module})
+    strategy = manager.strategy_for("vae", module)
+    state = ResidencyState()
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+
+    _release_device_state(module)
+    assert use_dtype_copies_dtype(module) is None
+    assert module.weight.dtype == torch.float32
+    strategy.prepare_for_use(module, _DECODE_BF16, state)
+    # not representable in bf16, so an update written into the copy would round
+    value = 1.0 + 2**-12
+    _load_weights_into_module(module, [("weight", torch.full((4, 4), value))])
+    strategy.prepare_for_use(module, _ENCODE_FP32, state)
+
+    assert module.weight.dtype == torch.float32
+    assert torch.all(module.weight.cpu() == value)
 
 
 def _server_args_with_component_offload(component_name):

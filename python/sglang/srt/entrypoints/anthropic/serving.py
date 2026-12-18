@@ -638,10 +638,12 @@ class AnthropicServing:
 
         # sgl-router's /v1/messages (protocol/anthropic/request.rs) places
         # inline system text the same way; keep the two in step.
+        leading_system = 0
         if self._merge_inline_system:
             for msg in anthropic_request.messages:
                 if msg.role != "system":
-                    continue
+                    break
+                leading_system += 1
                 text = _extract_system_text(msg.content)
                 if text:
                     system_parts.append(text)
@@ -667,9 +669,28 @@ class AnthropicServing:
                 openai_messages.append({"role": "user", "content": list(parts)})
             parts.clear()
 
+        def _attach_inline_system(text: Optional[str]) -> None:
+            if not text:
+                return
+            note = f"<system>{text}</system>"
+            prev = openai_messages[-1] if openai_messages else None
+            if prev is not None and prev.get("role") in ("user", "tool"):
+                content = prev.get("content")
+                if isinstance(content, str):
+                    prev["content"] = f"{content}\n\n{note}" if content else note
+                    return
+                if isinstance(content, list):
+                    content.append({"type": "text", "text": note})
+                    return
+            openai_messages.append({"role": "user", "content": note})
+
+        adapter = getattr(self.openai_serving_chat, "encoding_adapter", None)
+        joined_fn = getattr(adapter, "joined_assistant_indices", None)
         # Convert messages
-        for msg in anthropic_request.messages:
+        for index, msg in enumerate(anthropic_request.messages):
             if msg.role == "system" and self._merge_inline_system:
+                if index >= leading_system:
+                    _attach_inline_system(_extract_system_text(msg.content))
                 continue
             if isinstance(msg.content, str):
                 openai_messages.append({"role": msg.role, "content": msg.content})
@@ -679,8 +700,25 @@ class AnthropicServing:
             openai_msg = {"role": msg.role}
             content_parts: list[dict] = []
             tool_calls: list[dict] = []
+            use_join = msg.role == "assistant" and joined_fn is not None
+            if use_join:
 
-            if msg.role == "assistant":
+                def _flush_asst() -> None:
+                    nonlocal openai_msg, content_parts, tool_calls
+                    if content_parts:
+                        c0 = content_parts[0]
+                        t1 = len(content_parts) == 1 and c0["type"] == "text"
+                        openai_msg["content"] = c0["text"] if t1 else content_parts
+                    if tool_calls:
+                        openai_msg["tool_calls"] = tool_calls
+                    openai_messages.append(openai_msg)
+                    openai_msg, content_parts, tool_calls = (
+                        {"role": "assistant"},
+                        [],
+                        [],
+                    )
+
+            if msg.role == "assistant" and not use_join:
                 reasoning_content, reasoning_history = (
                     _convert_assistant_thinking_blocks(msg.content)
                 )
@@ -694,6 +732,18 @@ class AnthropicServing:
                 # the reasoning-history reconstruction above; skip them here
                 # to avoid double-injecting their text into the prompt.
                 if block.type in ("thinking", "redacted_thinking"):
+                    if use_join:
+                        rc, rh = _convert_assistant_thinking_blocks([block])
+                        if rc is not None:
+                            if content_parts or tool_calls:
+                                _flush_asst()
+                            prev = openai_msg.get("reasoning_content")
+                            val = f"{prev}\n{rc}" if prev else rc
+                            openai_msg["reasoning_content"] = val
+                        if rh is not None:
+                            if tool_calls:
+                                _flush_asst()
+                            content_parts.append({"type": "text", "text": rh})
                     continue
 
                 # ``is not None`` (not truthy) so an empty-string text block
@@ -701,6 +751,8 @@ class AnthropicServing:
                 # assistant turn whose only content is "" vanishes and
                 # subsequent user→user pairs trip strict chat templates.
                 if block.type == "text" and block.text is not None:
+                    if use_join and tool_calls:
+                        _flush_asst()
                     content_parts.append({"type": "text", "text": block.text})
 
                 elif block.type == "image" and block.source:
@@ -807,6 +859,9 @@ class AnthropicServing:
             )
 
         chat_request = ChatCompletionRequest(**request_data)
+        chat_request._is_anthropic_messages = True
+        if joined_fn is not None:
+            chat_request._joined_assistant_indices = joined_fn(openai_messages)
 
         if anthropic_request.thinking is not None:
             if anthropic_request.thinking.budget_tokens is not None:
@@ -889,17 +944,18 @@ class AnthropicServing:
                     continue
 
                 # Custom tools always have a validated input_schema
-                # (enforced at Pydantic parse time).
+                # (enforced at Pydantic parse time). Pass no description when the
+                # client sent none, as the OpenAI path does.
+                function = {"name": tool.name}
+                if tool.description is not None:
+                    function["description"] = tool.description
+                function["parameters"] = tool.input_schema
+                function["strict"] = tool.strict
                 converted_tools.append(
                     Tool(
                         type="function",
                         defer_loading=tool.defer_loading,
-                        function={
-                            "name": tool.name,
-                            "description": tool.description or "",
-                            "parameters": tool.input_schema,
-                            "strict": tool.strict,
-                        },
+                        function=function,
                     )
                 )
 
@@ -979,6 +1035,10 @@ class AnthropicServing:
                 system
                 if isinstance(system, str)
                 else [block.model_dump(exclude_none=True) for block in system]
+            )
+        if anthropic_request.output_config is not None:
+            body["output_config"] = anthropic_request.output_config.model_dump(
+                exclude_none=True, by_alias=True
             )
         choice = anthropic_request.tool_choice
         if choice is not None and choice.type == "none":
@@ -1408,6 +1468,8 @@ class AnthropicServing:
 
             # Usage-only chunk (empty choices with usage info)
             if not chunk.choices and chunk.usage:
+                for frame in _ensure_message_started(chunk.usage):
+                    yield frame
                 continue
 
             if not chunk.choices:
@@ -1436,13 +1498,9 @@ class AnthropicServing:
                 or (delta.content is not None and delta.content != "")
                 or chunk.usage
             )
-            # The finish_reason chunk should also flip message_started so a
-            # zero-content completion (the path that previously fired the
-            # 'Backend produced no content' error) emits the standard
-            # message_start before [DONE] closes the stream.
-            if (
-                has_delta_payload or choice.finish_reason is not None
-            ) and not message_started:
+            # A finish-only chunk carries no usage; the usage summary or
+            # [DONE] starts the message instead.
+            if has_delta_payload and not message_started:
                 yield _emit(_message_start_event(chunk.usage))
                 message_started = True
 

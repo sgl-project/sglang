@@ -34,6 +34,38 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 1
     )
 
 
+@pytest.mark.parametrize(
+    ("length", "padding", "num_sms", "shared_offsets", "expected_m"),
+    [
+        (6177, 31, 188, True, 128),
+        (6205, 19, 188, True, 128),
+        (3329, 31, 188, True, 64),  # Eight long CTAs in the final wide-tile wave.
+        (6177, 128, 188, True, 64),
+        (6177, 31, 110, True, 64),
+        (6177, 31, 188, False, 64),
+    ],
+)
+def test_sm120_packed_global_mha_query_tile(
+    length, padding, num_sms, shared_offsets, expected_m
+):
+    from sglang.kernels.ops.attention.fa4_sm120.flash_fwd import (
+        FlashAttentionForwardSm120,
+    )
+
+    assert FlashAttentionForwardSm120.get_fwd_tile_size(
+        128,
+        128,
+        num_batch=2,
+        num_head_kv=56,
+        qhead_per_kvhead=1,
+        seqlen_q=length,
+        seqlen_k=length,
+        is_plain_packed_self_attention=shared_offsets,
+        total_q_rows=(length + padding) * 56,
+        num_sms=num_sms,
+    ) == (expected_m, 64)
+
+
 def test_sm120_runtime_policy_delegates_decode_shapes():
     policy = get_flash_attention_v4_sm120_runtime_policy(
         device_capability=(12, 0),
@@ -58,6 +90,80 @@ def test_sm120_runtime_policy_delegates_decode_shapes():
     assert future_policy.num_splits == 0
     assert future_policy.decode_num_splits == 0
     assert not future_policy.decode_uses_static_max_seqlen_k
+
+
+@pytest.mark.parametrize(("q_len", "q_heads"), [(2, 6), (8, 16)])
+def test_sm120_short_query_auto_split_matches_unsplit_graph(
+    monkeypatch, q_len, q_heads
+):
+    sm120_forward_host.clear_launch_plans()
+    resolved_plans = []
+    original_resolve_plan = Sm120ForwardHost.resolve_plan
+
+    def recording_resolve_plan(**kwargs):
+        plan = original_resolve_plan(**kwargs)
+        resolved_plans.append((kwargs["requested_num_splits"], plan))
+        return plan
+
+    monkeypatch.setattr(
+        Sm120ForwardHost,
+        "resolve_plan",
+        staticmethod(recording_resolve_plan),
+    )
+    torch.manual_seed(20260904 + q_len)
+    kv_len, page_size, head_dim = 1024, 64, 128
+    q = torch.randn(q_len, q_heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(
+        kv_len // page_size,
+        page_size,
+        1,
+        head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn_like(k)
+    page_table = torch.arange(kv_len // page_size, device="cuda", dtype=torch.int32)[
+        None
+    ]
+    cache_seqlens = torch.tensor([kv_len], device="cuda", dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, q_len], device="cuda", dtype=torch.int32)
+
+    def run(num_splits, out):
+        return flash_attn_with_kvcache(
+            q,
+            k,
+            v,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=q_len,
+            max_seqlen_k=kv_len,
+            causal=True,
+            num_splits=num_splits,
+            pack_gqa=True,
+            out=out,
+        )
+
+    unsplit_out = torch.empty_like(q)
+    eager_auto_out = torch.empty_like(q)
+    graph_auto_out = torch.empty_like(q)
+    run(1, unsplit_out)
+    run(0, eager_auto_out)
+    torch.cuda.synchronize()
+
+    auto_plans = [plan for requested, plan in resolved_plans if requested == 0]
+    assert auto_plans
+    assert all(plan.num_splits > 1 for plan in auto_plans)
+    torch.testing.assert_close(eager_auto_out, unsplit_out, atol=2e-3, rtol=0.0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run(0, graph_auto_out)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert captured.data_ptr() == graph_auto_out.data_ptr()
+    torch.testing.assert_close(graph_auto_out, unsplit_out, atol=2e-3, rtol=0.0)
 
 
 @pytest.mark.parametrize(
@@ -1812,20 +1918,28 @@ def test_sm120_forward_only_varlen_cache_is_pack_order_independent(monkeypatch):
             for start, end in zip(alternate_offsets[:-1], alternate_offsets[1:])
         ]
     )
-    alternate_output = flash_attn_varlen_func(
-        q,
-        k,
-        v,
-        cu_seqlens_q=alternate_cu_seqlens,
-        cu_seqlens_k=alternate_cu_seqlens,
-        max_seqlen_q=max(alternate_lengths),
-        max_seqlen_k=max(alternate_lengths),
-        softmax_scale=head_dim**-0.5,
-        causal=True,
-        pack_gqa=False,
-    )
-    assert cache_hits[-1]
-    _assert_attention_close(alternate_output, alternate_reference)
+    # Equal shapes can represent self-attention or differently packed Q and K.
+    separate_offsets = alternate_cu_seqlens.clone()
+    for cu_k, expected_hit in (
+        (alternate_cu_seqlens, True),
+        (separate_offsets, False),
+        (separate_offsets, True),
+        (alternate_cu_seqlens, True),
+    ):
+        alternate_output = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=alternate_cu_seqlens,
+            cu_seqlens_k=cu_k,
+            max_seqlen_q=max(alternate_lengths),
+            max_seqlen_k=max(alternate_lengths),
+            softmax_scale=head_dim**-0.5,
+            causal=True,
+            pack_gqa=False,
+        )
+        assert cache_hits[-1] == expected_hit
+        _assert_attention_close(alternate_output, alternate_reference)
 
 
 def test_sm120_varlen_padding_ctas_are_inert_across_tile_specializations():

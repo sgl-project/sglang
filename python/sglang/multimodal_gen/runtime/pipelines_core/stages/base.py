@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
+from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 
 logger = init_logger(__name__)
 
@@ -423,7 +424,13 @@ class PipelineStage(StageDedupMixin, ABC):
         metrics = batch.metrics
         if metrics is not None and self.role_affinity == RoleType.DENOISER:
             metrics.denoising_stages.add(stage_name)
+        warmup_metrics = metrics if batch.is_warmup else None
+        previous_active_stage = (
+            warmup_metrics.active_stage_name if warmup_metrics is not None else None
+        )
         self._current_batch_is_warmup = batch.is_warmup
+        if warmup_metrics is not None:
+            warmup_metrics.active_stage_name = stage_name
         try:
             with StageProfiler(
                 stage_name,
@@ -433,8 +440,17 @@ class PipelineStage(StageDedupMixin, ABC):
                 and not (self.server_args and self.server_args.comfyui_mode),
                 perf_dump_path_provided=batch.perf_dump_path is not None,
             ):
-                result = self.forward(batch, server_args)
+                with media_budget(
+                    min(
+                        getattr(batch, "media_bytes_remaining", MAX_REQUEST_BYTES),
+                        MAX_REQUEST_BYTES,
+                    )
+                ) as budget:
+                    result = self.forward(batch, server_args)
+                    batch.media_bytes_remaining = budget.remaining
         finally:
+            if warmup_metrics is not None:
+                warmup_metrics.active_stage_name = previous_active_stage
             self._current_batch_is_warmup = previous_batch_is_warmup
             self._current_use_nvtx = False
 

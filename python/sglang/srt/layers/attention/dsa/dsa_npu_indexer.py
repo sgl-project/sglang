@@ -20,12 +20,19 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
 if is_npu():
-    import torch_npu
-    from sgl_kernel_npu.operators.indexer import mlp_lightning_indexer
+    from sgl_kernel_npu.operators.indexer import (
+        lightning_indexer,
+        mlp_lightning_indexer,
+    )
+    from sgl_kernel_npu.operators.quant import dynamic_quant
+    from sgl_kernel_npu.operators.rope import rotary_mul
 
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
 
@@ -48,17 +55,18 @@ def create_npu_hadamard_128(head_dim: int, device) -> torch.Tensor:
     return (_create_hadamard_128_cpu().to(device=device) / (128**0.5)).contiguous()
 
 
-def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
+def _quantize_npu_indexer_activation(
+    x, hadamard, dst_type, scale_type, *, kpool_query=False
+):
     assert x.dtype == torch.bfloat16 and x.shape[-1] == 128
     if x.numel() == 0:
         return (
             torch.empty_like(x, dtype=dst_type),
             torch.empty(x.shape[:-1], dtype=scale_type, device=x.device),
         )
-    rotated = x @ hadamard
-    quantized, scale = torch_npu.npu_dynamic_quant(
-        rotated.reshape(-1, 128), dst_type=dst_type
-    )
+    if not (kpool_query and dst_type == torch.int8):
+        x = x @ hadamard
+    quantized, scale = dynamic_quant(x.reshape(-1, 128), dst_type=dst_type)
     return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
 
 
@@ -205,6 +213,13 @@ def _get_indexer_query_shard(
     tp16. Planned once per forward from inputs identical across the group, so
     all ranks take the collective or none do.
     """
+    # Match the eager attention break's full-width layout without capturing
+    # shard lengths derived from the dummy request.
+    if is_in_prefill_graph_scope():
+        print_info_once(
+            "DSA indexer query sharding is off: prefill graph uses full queries"
+        )
+        return None
     if get_attn_tp_context().input_scattered:
         # A scattered input is already sliced.
         print_info_once(
@@ -320,7 +335,8 @@ class DSANPUIndexerMixin:
         # DSA prefill CP metadata is Ascend-local and is first consumed by this
         # indexer (before the attention backend's forward_extend), so prepare it
         # here rather than in the shared eager runner.
-        attn_backend = get_attn_backend()
+        backend = get_attn_backend()
+        attn_backend = backend
         # Hybrid models (Kimi K2/K3) wrap a full-attn and a linear backend;
         # unwrap before preparing CP metadata as well as reading it.
         if hasattr(attn_backend, "full_attn_backend"):
@@ -336,6 +352,10 @@ class DSANPUIndexerMixin:
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
         )
+        use_fused_lim = not is_prefill and getattr(
+            backend, "use_fused_sparse_kv", False
+        )
+        use_fp8_lim = use_fused_lim and backend.sparse_kv_manager.budget.uses_fp8_kv
 
         bs = q_lora.shape[0]
 
@@ -375,7 +395,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -419,11 +438,10 @@ class DSANPUIndexerMixin:
                         dim=-1,
                     )  # [rows, 64, 64 + 64]
                     q_pe = q_pe.view(bs_q, self.n_heads, 1, self.rope_head_dim)
-                    q_pe = torch_npu.npu_rotary_mul(q_pe, cos_q, sin_q).view(
+                    q_pe = rotary_mul(q_pe, cos_q, sin_q).view(
                         bs_q, self.n_heads, self.rope_head_dim
                     )  # [rows, n, d]
                     q = torch.cat([q_pe, q_nope], dim=-1)
-                    q.record_stream(self.alt_stream)
                     q_rope_event = self.alt_stream.record_event()
             else:
                 q_lora = (
@@ -439,7 +457,7 @@ class DSANPUIndexerMixin:
                     dim=-1,
                 )  # [rows, 64, 64 + 64]
                 q_pe = q_pe.view(bs_q, self.n_heads, 1, self.rope_head_dim)
-                q_pe = torch_npu.npu_rotary_mul(q_pe, cos_q, sin_q).view(
+                q_pe = rotary_mul(q_pe, cos_q, sin_q).view(
                     bs_q, self.n_heads, self.rope_head_dim
                 )  # [rows, n, d]
                 q = torch.cat([q_pe, q_nope], dim=-1)
@@ -450,7 +468,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -467,7 +484,7 @@ class DSANPUIndexerMixin:
             )  # [bs, 64 + 64]
 
             k_pe = k_pe.view(-1, 1, 1, self.rope_head_dim)
-            k_pe = torch.ops.npu.npu_rotary_mul(k_pe, cos, sin).view(
+            k_pe = rotary_mul(k_pe, cos, sin).view(
                 bs, 1, self.rope_head_dim
             )  # [bs, 1, d]
             k = torch.cat([k_pe, k_nope.unsqueeze(1)], dim=-1)  # [bs, 1, 128]
@@ -479,7 +496,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -633,9 +649,15 @@ class DSANPUIndexerMixin:
             and self.rotary_emb.is_neox_style
             and self.alt_stream is not None
         ):
-            torch.npu.current_stream().wait_event(q_rope_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(q_rope_event)
+            # LIM relies on the caller to keep auxiliary-stream inputs alive.
+            q.record_stream(forward_stream if use_fused_lim else self.alt_stream)
         if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-            torch.npu.current_stream().wait_event(weights_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(weights_event)
+            if use_fused_lim:
+                weights.record_stream(forward_stream)
         if _use_ag_after_qlora and input_on_attn_tp_slices:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
         # Take block tables from the (hybrid-unwrapped) full-attn backend:
@@ -653,8 +675,10 @@ class DSANPUIndexerMixin:
                 if is_prefill
                 else block_table,
             )
+        # Each TP rank needs a LIM plan for every request in its resident KV pool.
         if (
-            attn_backend.use_decode_indexer_request_shard
+            not use_fused_lim
+            and attn_backend.use_decode_indexer_request_shard
             and not input_on_attn_tp_slices
         ):
             request_width = None
@@ -716,6 +740,36 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
+            if use_fused_lim:
+                manager = backend.sparse_kv_manager
+                metadata = backend.forward_metadata
+                layer_index = layer_id - manager.start_layer
+                scales = {}
+                if use_fp8_lim:
+                    query, query_scale = _quantize_npu_indexer_activation(
+                        query,
+                        pool.indexer_hadamard_128,
+                        pool.index_k_store_dtype,
+                        pool.index_k_scale_dtype,
+                    )
+                    scales = {
+                        "query_scale": query_scale,
+                        "key_scale": pool.get_index_k_scale_buffer(layer_id),
+                    }
+                plan = manager.lim_adapter.select(
+                    query=query,
+                    weights=weights,
+                    key=past_key_states,
+                    block_table=block_table,
+                    forward_batch=forward_batch,
+                    slot_pool=manager.resident_pool.device_slot_map[layer_index],
+                    reuse_metadata=metadata.sparse_kv_lim_plan is not None,
+                    **scales,
+                )
+                manager.prepare_copy_sfa_plan(plan)
+                metadata.sparse_kv_lim_plan = plan
+                return plan.source_ids
+
             if use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(
                     query,
@@ -752,7 +806,7 @@ class DSANPUIndexerMixin:
                     key_quant_mode=0,
                 ).squeeze(1)
             else:
-                topk_indices = torch_npu.npu_lightning_indexer(
+                topk_indices = lightning_indexer(
                     query=query,
                     key=past_key_states,
                     weights=weights,
@@ -789,7 +843,7 @@ class DSANPUIndexerMixin:
             indexer_weights = indexer_weights.contiguous().view(
                 -1, indexer_weights.shape[-1]
             )
-        topk_indices = torch_npu.npu_lightning_indexer(
+        topk_indices = lightning_indexer(
             query=q,
             key=past_key_states,
             weights=indexer_weights,

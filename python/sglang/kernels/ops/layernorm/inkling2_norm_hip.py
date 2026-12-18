@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
 ATTN_RES_MAX_SOURCES = 16
 
 
@@ -429,6 +431,9 @@ def attn_res(
             )
         )
         assert normed.shape == (n_queries, tokens, hidden) and normed.is_contiguous()
+    # the split kernel and the wide chunk follow the batch size
+    invariant = is_batch_invariant_mode_enabled()
+    split = split and not invariant
     if split and not split_chunk:
         split_chunk = _split_chunk(tokens, n, n_queries)
     if split and split_chunk and 0 < tokens <= ATTN_RES_SPLIT_MAX_TOKENS:
@@ -471,7 +476,7 @@ def attn_res(
         return tuple((normed if norms is not None else scratch).unbind(0))
     # Swept on MI350X (idle, hidden 4608): small batches with few sources take the
     # whole hidden row in one 8192-wide chunk; otherwise 1024-wide chunks.
-    if tokens <= 64 and (n <= 5 or (n <= 9 and n_queries == 1)):
+    if tokens <= 64 and (n <= 5 or (n <= 9 and n_queries == 1)) and not invariant:
         block, num_warps = 8192, 16
     else:
         block, num_warps = 1024, 4

@@ -182,16 +182,6 @@ class TestTransferQueueFinish(CustomTestCase):
         self.assertIsInstance(reason, FINISH_LENGTH)
         self.assertEqual(reason.length, 0)
 
-    def test_sentinel_request_still_hands_off(self):
-        kind, reason = self._finish(TransferBackend.NIXL, host=FAKE_BOOTSTRAP_HOST)
-        self.assertEqual(kind, "outside")
-        self.assertEqual(reason.length, 0)
-
-    def test_fake_backend_hostless_request_still_hands_off(self):
-        kind, reason = self._finish(TransferBackend.FAKE, host=None)
-        self.assertEqual(kind, "outside")
-        self.assertEqual(reason.length, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

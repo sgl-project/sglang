@@ -1,0 +1,61 @@
+import unittest
+from types import SimpleNamespace
+
+import torch
+
+from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
+from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+
+
+class TestMLAPostCaptureLayout(CustomTestCase):
+    """KV-sharing consumer layers get 0 rows, and PD registration reports the rows
+    at the current pool size, not a larger reserved buffer."""
+
+    def _dsa_pool(self, *, size, reserved_rows):
+        pool = object.__new__(DSATokenToKVPool)
+        pool.size = size
+        pool.page_size = 64
+        pool.layer_num = 3
+        pool.skip_kv_layers = [False, True, False]
+        pool.kv_cache_dim = 8
+        pool.store_dtype = torch.uint8
+        pool.kv_buffer = [
+            torch.empty((0 if skip else reserved_rows, 1, 8), dtype=torch.uint8)
+            for skip in pool.skip_kv_layers
+        ]
+        return pool
+
+    def test_kv_sharing_consumer_layers_get_no_rows(self):
+        pool = self._dsa_pool(size=128, reserved_rows=192)
+        self.assertEqual([pool.layer_buffer_rows(i) for i in range(3)], [192, 0, 192])
+
+    def test_registration_covers_rows_at_current_size(self):
+        # A post-capture buffer reserved 1024 rows; the finalized pool has 128 slots.
+        pool = self._dsa_pool(size=128, reserved_rows=1024)
+        _, lens, item_lens = pool.get_contiguous_buf_infos()
+        self.assertEqual(lens, [192 * 8, 0, 192 * 8])
+        self.assertEqual(item_lens, [64 * 8] * 3)
+
+    def test_index_key_registration_covers_rows_at_current_size(self):
+        cache = object.__new__(IndexKeyCache)
+        cache.pool = SimpleNamespace(
+            page_size=64,
+            index_buf_size=128,
+            layer_num=2,
+            skip_topk_layers=[False, True],
+        )
+        cache.buffer = [
+            torch.empty((16, 32), dtype=torch.uint8),
+            torch.empty((0, 32), dtype=torch.uint8),
+        ]
+        _, lens, item_lens = cache.state_buf_infos()
+        self.assertEqual(lens, [3 * 32, 0])
+        self.assertEqual(item_lens, [32, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()

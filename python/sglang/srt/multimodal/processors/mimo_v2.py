@@ -24,11 +24,12 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.mimo_v2 import MiMoV2ForCausalLM
+from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.media_io import (
     ImageData,
     VideoData,
-    check_local_media_file,
     download_remote_media,
+    local_media_decoder_source,
     media_url_timeout,
     read_local_media_file,
 )
@@ -493,7 +494,7 @@ class MiMoProcessor:
             if isinstance(source, str):
                 if source.startswith("file://"):
                     source = unquote(urlparse(source).path)
-                source = check_local_media_file(source)
+                source = local_media_decoder_source(source)
             AudioDecoder(source)
             return True
         except Exception:
@@ -1791,11 +1792,14 @@ class MiMoV2Processor(BaseMultimodalProcessor):
                     contents.append(Content(type="text", content=text_part))
 
         loop = asyncio.get_running_loop()
+        # The audio pipeline runs on the CPU, so audio and text alone select no GPU.
+        visual = any(c.type in ("image", "video", "video_audio") for c in contents)
         try:
-            input_sample = await loop.run_in_executor(
-                self.io_executor,
-                lambda: self.mimo_processor.process(contents, verbose=False),
-            )
+            with cpu_only_media_tasks(not visual):
+                input_sample = await loop.run_in_executor(
+                    self.io_executor,
+                    lambda: self.mimo_processor.process(contents, verbose=False),
+                )
         except RuntimeError as e:
             logger.error(f"MiMo processor failed in process_mm_data_async: {e}")
             raise ValueError(f"Multimodal data is corrupted or cannot be decoded: {e}")

@@ -23,6 +23,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -68,6 +69,12 @@ def gemm_ag_supported(
                 and current_arch().is_sm(10, 3)
             )
             or (
+                comm.world_size in (4, 8)
+                and n in (2048, 4096, 8192)
+                and current_arch().is_sm(9, 0)
+                and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
+            )
+            or (
                 comm.world_size == 8
                 and n in (4096, 8192)
                 and m <= B200_PROJECTION_MAX_TOKENS
@@ -78,6 +85,20 @@ def gemm_ag_supported(
         and n % (comm.world_size * _VEC) == 0
         and m * n * 2 <= comm.request.push_slot_bytes
         and weight.is_contiguous()
+    )
+
+
+def all_gather_supported(
+    comm: Optional[WorkspaceLease], num_tokens: int, hidden_size: int
+) -> bool:
+    """Whether :func:`all_gather` can gather ``num_tokens`` bf16 rows of ``hidden_size``."""
+    return (
+        comm is not None
+        and comm.has_multicast
+        and comm.world_size >= 2
+        and 1 <= num_tokens <= MAX_TOKENS
+        and hidden_size % (comm.world_size * _VEC) == 0
+        and num_tokens * hidden_size * 2 <= comm.request.push_slot_bytes
     )
 
 

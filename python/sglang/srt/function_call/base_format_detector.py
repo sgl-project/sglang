@@ -3,7 +3,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Literal, Optional, Union
 
-import orjson
+import meteorjson
 from partial_json_parser.core.exceptions import MalformedJSON
 from partial_json_parser.core.options import Allow
 
@@ -24,6 +24,7 @@ from sglang.srt.function_call.utils import (
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    localize_root_refs,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,7 +110,7 @@ class BaseFormatDetector(ABC):
         Parses the text in one go. Returns success=True if the format matches, otherwise False.
         Note that leftover_text here represents "content that this parser will not consume further".
         """
-        action = orjson.loads(text)
+        action = meteorjson.loads(text)
         return StreamingParseResult(calls=self.parse_base_json(action, tools))
 
     def _ends_with_partial_token(self, buffer: str, bot_token: str) -> int:
@@ -393,6 +394,12 @@ class BaseFormatDetector(ABC):
         """
         raise NotImplementedError()
 
+    def finish_streaming_segments(
+        self, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Flush buffered output in generation order."""
+        return [self.finish(tools)]
+
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Called once when the stream ends; flush any buffered state.
 
@@ -466,7 +473,16 @@ class BaseFormatDetector(ABC):
         if not structural_tag_name or get_model_structural_tag is None:
             return None
 
-        converted_tools = [tool.model_dump() for tool in tools or []]
+        converted_tools = []
+        for tool in tools or []:
+            dumped = tool.model_dump()
+            function = dumped.get("function")
+            if isinstance(function, dict) and isinstance(
+                function.get("parameters"), dict
+            ):
+                parameters = function["parameters"]
+                function["parameters"] = localize_root_refs(parameters, parameters)
+            converted_tools.append(dumped)
         converted_tool_choice = (
             tool_choice.model_dump()
             if isinstance(tool_choice, ToolChoice)
