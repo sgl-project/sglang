@@ -711,9 +711,7 @@ def _use_flashinfer_batch_invariant_attention(server_args: Any) -> bool:
         flashinfer_batch_invariant_attention_of,
     )
 
-    return flashinfer_batch_invariant_attention_of(
-        resolved_view(server_args), log=True
-    )
+    return flashinfer_batch_invariant_attention_of(resolved_view(server_args), log=True)
 
 
 def handle_deterministic_inference(server_args: Any):
