@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_model
+from sglang.srt.runtime_context import get_exec, get_model, get_spec
 
 if TYPE_CHECKING:
     import torch
@@ -16,6 +16,30 @@ if TYPE_CHECKING:
 
 def pp_spec_stable_rows_enabled() -> bool:
     return envs.SGLANG_ENABLE_PP_SPEC.get()
+
+
+def kda_replayssm_verify_commits_in_place(draft_token_num: int) -> bool:
+    """Whether the verify updates `temporal` in place instead of writing the ring.
+
+    A one-token chain verify always accepts its token, so it runs as a decode
+    step and the commit can skip the fold. DSPARK and DFLASH commit through
+    ``update_mamba_state_after_mtp_verify``, which always folds, so the in-place
+    path is limited to EAGLE-family workers. NGRAM, UNO and STANDALONE also
+    commit through ``commit_mamba_states_after_verify``, but this predicate
+    keeps them on the fold path. Elastic EP also keeps the ring: a rank-fault
+    rebalance re-runs the forward, and the replay would read the `temporal` the
+    first pass already advanced, applying the root token twice. The KDA backend
+    and the commit must both call this.
+    """
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    return (
+        draft_token_num == 1
+        and get_exec().moe.elastic_ep_backend is None
+        and SpeculativeAlgorithm.from_string(
+            get_spec().speculative_algorithm
+        ).is_eagle()
+    )
 
 
 class LinearAttnKernelBackend(Enum):
@@ -127,24 +151,43 @@ def select_verify_intermediate_state_indices(
     return torch.where(valid, req_rows, torch.zeros_like(req_rows)).to(torch.int32)
 
 
+def request_scratch_rows(units, request_ids, out=None):
+    """Each request unit's verify scratch row: the unit itself, and for a padded
+    request (unit -1) the request sub-pool's padding unit, which request row 0
+    names. Never the sink's unit 0, whose bytes other sub-pools' padded rows
+    read. Recordable: one gather through the request table."""
+    import torch
+
+    row0 = torch.zeros(1, dtype=torch.int64, device=units.device)
+    padding = request_ids.ids(row0).to(units.dtype)
+    return torch.where(units < 0, padding, units, out=out)
+
+
 def verify_scratch_source_rows(
     *,
     by_request_unit: bool,
     state_slots: Optional[ForwardStateSlots],
     request_rows: Optional[torch.Tensor],
     num_requests: int,
+    request_ids=None,
 ) -> Optional[torch.Tensor]:
     """The verify scratch row each committed request reads; None: its batch position.
 
-    Request-unit scratch: the units ``state_slots`` carries, padding on the sink
-    unit 0, since the conv-window scatter does not skip a negative source row.
-    A static pool's scratch: stable request rows under PP spec, else batch
-    positions."""
+    Request-unit scratch: the units ``state_slots`` carries, padding on the
+    request sub-pool's padding unit (`request_scratch_rows`, through
+    ``request_ids``), since the conv-window scatter does not skip a negative
+    source row. A static pool's scratch: stable request rows under PP spec, else
+    batch positions."""
     if by_request_unit:
         assert state_slots is not None and state_slots.request_units is not None, (
             "request-unit verify scratch needs the request units its verify resolved"
         )
-        return state_slots.request_units[:num_requests].clamp(min=0)
+        assert request_ids is not None, (
+            "request-unit verify scratch pads on the request sub-pool's padding unit"
+        )
+        return request_scratch_rows(
+            state_slots.request_units[:num_requests], request_ids
+        )
     if pp_spec_stable_rows_enabled() and request_rows is not None:
         return request_rows[:num_requests]
     return None

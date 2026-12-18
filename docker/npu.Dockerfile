@@ -48,14 +48,12 @@ ARG PYTORCH_VERSION="2.13.0"
 ARG TORCHVISION_VERSION="0.28.0"
 ARG TORCHAUDIO_VERSION="2.11.0"
 ARG TORCH_NPU_VERSION="2.13.0"
+ARG MINDIESD_VERSION="3.3.3"
 ARG TORCH_NPU_INDEX_URL="https://ascend.devcloud.huaweicloud.com/pypi/simple/"
-
-ARG TRITON_AARCH64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_34_aarch64.whl"
-ARG TRITON_X86_64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_34_x86_64.whl"
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post3
+ARG SGLANG_KERNEL_NPU_TAG=2026.12.0.post7
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -125,20 +123,6 @@ ENV LC_ALL=en_US.UTF-8
 
 RUN git lfs install --system
 
-### Install MemFabric
-RUN set -eux; \
-    case "$DEVICE_TYPE" in \
-      950) MF_SOC_VERSION="A5" ;; \
-      a3)  MF_SOC_VERSION="A3" ;; \
-      *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
-           exit 1 ;; \
-    esac; \
-    ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261127" \
-        -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
-    command -v mfcli; \
-    mfcli kernel install --soc-version "$MF_SOC_VERSION"
-
 RUN ${PIP_INSTALL} \
     wheel==0.45.1 \
     pybind11 \
@@ -149,8 +133,6 @@ RUN ${PIP_INSTALL} \
     msgpack \
     cannbot-dsl==0.8.0
 
-RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
-
 ### Install PyTorch and PTA
 RUN set -eux; \
     ${PIP_INSTALL} torch==${PYTORCH_VERSION} \
@@ -160,15 +142,26 @@ RUN set -eux; \
     ${PIP_INSTALL} "torch-npu==${TORCH_NPU_VERSION}" \
         --index-url "${TORCH_NPU_INDEX_URL}"
 
+### Install MemFabric
+RUN set -eux; \
+    case "$DEVICE_TYPE" in \
+      950) MF_SOC_VERSION="A5" ;; \
+      a3)  MF_SOC_VERSION="A3" ;; \
+      *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
+           exit 1 ;; \
+    esac; \
+    ${PIP_INSTALL} \
+        "memfabric-hybrid==1.5.0.dev20261214" \
+        -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
+    command -v mfcli; \
+    TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "$MF_SOC_VERSION"
+
+RUN ${PIP_INSTALL} https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_$(arch).whl --force --no-deps
+
+### Install MindIE-SD without replacing the pinned Torch/TorchNPU stack.
+RUN ${PIP_INSTALL} --no-deps "mindiesd==${MINDIESD_VERSION}"
 ## Install triton-ascend
-RUN if [ "$TARGETARCH" = "arm64" ]; then \
-        ${PIP_INSTALL} "${TRITON_AARCH64}"; \
-    elif [ "$TARGETARCH" = "amd64" ]; then \
-        ${PIP_INSTALL} "${TRITON_X86_64}"; \
-    else \
-        echo "Unsupported architecture: $TARGETARCH"; \
-        exit 1; \
-    fi
+RUN ${PIP_INSTALL} triton-ascend==3.6.0.post3
 
 #Install SGLang
 RUN git clone https://github.com/sgl-project/sglang --branch ${SGLANG_TAG} /sgl-workspace/sglang && \

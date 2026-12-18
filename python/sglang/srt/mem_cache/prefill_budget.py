@@ -325,6 +325,7 @@ class PrefillBudget:
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
         """Return admission feasibility and a memory bound on the requested
         chunk. ``host_hit_tokens`` are the prompt tokens a host hit restores,
@@ -367,6 +368,7 @@ class PrefillBudget:
         window_host_hit_lengths: Optional[Mapping[str, int]] = None,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """Whether the selected shape fits. ``admitted_chunk_limit`` (the
         chunk limit admission chose) and ``cached_tokens`` are for budgets
@@ -413,6 +415,7 @@ class PrefillBudget:
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
         commit_unfinished: bool = False,
         raw_extend_input_len: int | None = None,
     ) -> None:
@@ -543,6 +546,7 @@ class SWAPrefillBudget(PrefillBudget):
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
         if not self._future_fits(total_tokens, state_slots, decode_projection):
             return False, None
@@ -626,6 +630,7 @@ class SWAPrefillBudget(PrefillBudget):
         window_host_hit_lengths: Optional[Mapping[str, int]] = None,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> bool:
         # The window estimate reads the limit only through min(extend, limit),
         # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
@@ -660,6 +665,7 @@ class SWAPrefillBudget(PrefillBudget):
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
         commit_unfinished: bool = False,
         raw_extend_input_len: int | None = None,
     ) -> None:
@@ -774,6 +780,7 @@ class ChainPrefillBudget(PrefillBudget):
         extra_tokens=0,
         cached_tokens=0,
         held_window_tokens: Optional[Mapping[str, int]] = None,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> KVDemand:
         """What one request still needs over this pool's windows, built for
         ``purpose`` as every site builds it (`demand.demand_inputs`).
@@ -794,6 +801,11 @@ class ChainPrefillBudget(PrefillBudget):
             extra_tokens,
             cached_tokens,
             tuple(sorted(held_window_tokens.items())) if held_window_tokens else (),
+            (
+                None
+                if credited_window_tokens is None
+                else tuple(sorted(credited_window_tokens.items()))
+            ),
         )
         demand = self._demands.get(key)
         if demand is None:
@@ -815,6 +827,7 @@ class ChainPrefillBudget(PrefillBudget):
                 host_hit_lengths=host_hit_lengths,
                 extra_tokens=extra_tokens,
                 held_window_tokens=held_window_tokens,
+                credited_window_tokens=credited_window_tokens,
                 shares_prefixes=self.retirement.shares_prefixes,
             ).demand()
             demand = msgspec.structs.replace(
@@ -969,6 +982,10 @@ class ChainPrefillBudget(PrefillBudget):
             self._one_state = False
             self._held_evictable = None
 
+    def admits(self, demand: KVDemand) -> bool:
+        # A pending hold could mask a negative candidate after addition.
+        return self._admits(demand.checked(self.allocator.window_pool_names()))
+
     def _admits(self, demand: KVDemand, **kwargs) -> bool:
         return self._fits(
             demand.full_tokens,
@@ -1029,6 +1046,7 @@ class ChainPrefillBudget(PrefillBudget):
         state_slots: int,
         request_rows: int,
         cached_tokens: int,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """The projection's peak as one demand, beside the prompt rows, windows
         and state slots (admission is monotone)."""
@@ -1039,6 +1057,7 @@ class ChainPrefillBudget(PrefillBudget):
             state_slots=state_slots,
             request_rows=request_rows,
             cached_tokens=cached_tokens,
+            credited_window_tokens=credited_window_tokens,
         )
         return self._fits(
             decode_projection.paged_input + decode_projection.peak_tokens(),
@@ -1080,6 +1099,7 @@ class ChainPrefillBudget(PrefillBudget):
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
         decode_projection: Optional[DecodeProjection] = None,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
         """Admit the whole request if it fits; otherwise, with chunking, at the
         largest chunk limit at which all of it fits an empty pool, if it fits now.
@@ -1120,6 +1140,7 @@ class ChainPrefillBudget(PrefillBudget):
                 request_rows=request_rows,
                 extra_tokens=extra_tokens,
                 cached_tokens=cached_tokens,
+                credited_window_tokens=credited_window_tokens,
             )
 
         def admit(limit):
@@ -1131,6 +1152,7 @@ class ChainPrefillBudget(PrefillBudget):
                 state_slots=state_slots,
                 request_rows=request_rows,
                 cached_tokens=cached_tokens,
+                credited_window_tokens=credited_window_tokens,
             ):
                 return False, None
             return True, limit
@@ -1302,6 +1324,7 @@ class ChainPrefillBudget(PrefillBudget):
         window_host_hit_lengths: Optional[Mapping[str, int]] = None,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """Whether the selected shape fits, priced at ``admitted_chunk_limit`` as
         admission priced it, with ``paged_input`` as the token sub-pool's charge."""
@@ -1321,6 +1344,7 @@ class ChainPrefillBudget(PrefillBudget):
                 - self.ceil_paged_tokens(extend_input_len)
                 - self.page_size,
                 cached_tokens=cached_tokens,
+                credited_window_tokens=credited_window_tokens,
             )
         )
 
@@ -1338,6 +1362,7 @@ class ChainPrefillBudget(PrefillBudget):
         deferred_max_new_tokens: int = 0,
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
+        credited_window_tokens: Optional[Mapping[str, int]] = None,
         commit_unfinished: bool = False,
         raw_extend_input_len: int | None = None,
     ) -> None:
@@ -1361,6 +1386,7 @@ class ChainPrefillBudget(PrefillBudget):
             + self.ceil_paged_tokens(unfinished_input_len)
             - self.ceil_paged_tokens(prompt_tokens),
             cached_tokens=cached_tokens,
+            credited_window_tokens=credited_window_tokens,
         )
         now = self.request_demand(
             extend_input_len,
@@ -1375,6 +1401,14 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def hold_at_least(self, full_tokens: int, window_tokens: Mapping[str, int]) -> None:
+        for name in window_tokens:
+            if name not in self.window_offsets:
+                raise KeyError(name)
+        self.total_offset = max(self.total_offset, full_tokens)
+        for name, tokens in window_tokens.items():
+            self.window_offsets[name] = max(self.window_offsets[name], tokens)
 
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit to each window what the running requests ``reqs`` may still
