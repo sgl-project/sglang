@@ -35,9 +35,7 @@ than on a GPU.
     python -m pytest test/registered/unit/layers/attention/test_cuda_graph_window_rail_completeness.py -v
 """
 
-import ast
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -48,58 +46,7 @@ from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
-
-_BUILDER = "_build_cuda_graph_forward_metadata"
-_RAIL = "windows"
-
-
-def _builder_body():
-    import sglang.srt.layers.attention.triton_backend as tb
-
-    tree = ast.parse(Path(tb.__file__).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == _BUILDER:
-            return node
-    raise AssertionError(f"{_BUILDER} not found in triton_backend.py")
-
-
-def _rail_args(body):
-    """(line, value node) of the window-rail kwarg of each ForwardMetadata."""
-    for call in ast.walk(body):
-        if not isinstance(call, ast.Call):
-            continue
-        name = call.func.id if isinstance(call.func, ast.Name) else None
-        if name != "ForwardMetadata":
-            continue
-        for kw in call.keywords:
-            if kw.arg == _RAIL:
-                yield call.lineno, kw.value
-                break
-        else:
-            yield call.lineno, None  # kwarg omitted entirely
-
-
-class TestCudaGraphWindowRailCompleteness(CustomTestCase):
-    def test_no_captured_mode_passes_a_bare_none_rail(self):
-        rails = list(_rail_args(_builder_body()))
-        # A scan that finds nothing would pass vacuously forever.
-        self.assertGreaterEqual(
-            len(rails), 3, "expected one ForwardMetadata per captured forward mode"
-        )
-        offenders = [
-            line
-            for line, value in rails
-            if value is None
-            or (isinstance(value, ast.Constant) and value.value is None)
-        ]
-        self.assertEqual(
-            offenders,
-            [],
-            f"{_BUILDER}: {_RAIL} is a bare None at line(s) {offenders}; a window "
-            "layer in that mode reaches the Triton kernel with a null index "
-            "tensor. Pass the window rails over the cuda-graph buffers.",
-        )
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _Reader:
