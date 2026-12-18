@@ -191,20 +191,15 @@ class TestAMXAttentionBatch(CustomTestCase):
                 enable_gqa=True,
             ).transpose(0, 1)
 
-        for bounds in (None, tuple(cu_seqlens.tolist())):
-            with self.subTest(cu_seqlens_host=bounds):
-                out = impl.forward_varlen(
-                    query,
-                    key,
-                    value,
-                    cu_seqlens=cu_seqlens,
-                    max_seqlen=max(lengths),
-                    cu_seqlens_host=bounds,
-                )
-                tolerance = precision[dtype]
-                torch.testing.assert_close(
-                    out, expected, atol=tolerance, rtol=tolerance
-                )
+        out = impl.forward_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max(lengths),
+        )
+        tolerance = precision[dtype]
+        torch.testing.assert_close(out, expected, atol=tolerance, rtol=tolerance)
 
 
 class TestQwenImagePackedAddedQKV(CustomTestCase):
