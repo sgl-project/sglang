@@ -200,6 +200,50 @@ class TestDsaKpoolMultiPool(CustomTestCase):
         )
         torch.testing.assert_close(actual_cache, expected_cache, atol=0, rtol=0)
 
+    def test_leading_neg_inf_score_does_not_poison_pool(self):
+        # Regression: online softmax with m=-inf and a leading -inf score
+        # computed exp(-inf - -inf)=NaN, poisoning denom/acc for the whole
+        # pool. A -inf slot must behave like a very negative finite score
+        # (prob 0), matching the two-pass kernels in the same module.
+        torch.manual_seed(42)
+        tail_k = torch.randn(
+            1, self.POOL_SIZE, INDEX_HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+        )
+        tail_score = torch.randn_like(tail_k)
+        ape = torch.zeros(
+            self.POOL_SIZE, INDEX_HEAD_DIM, dtype=torch.float32, device="cuda"
+        )
+        dummy_chunk = torch.zeros(
+            1, INDEX_HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+        )
+
+        def run(first_slot_score: float) -> torch.Tensor:
+            score = tail_score.clone()
+            score[0, 0] = first_slot_score
+            cache = self._empty_cache()
+            kpool_assemble_softmax_rotate_write_cache(
+                pool=self._pool(),
+                buf=cache,
+                chunk_k=dummy_chunk,
+                chunk_score=dummy_chunk,
+                tail_k=tail_k,
+                tail_score=score,
+                req_pool_idx=torch.zeros(1, dtype=torch.int64, device="cuda"),
+                n_from_tail=torch.full(
+                    (1,), self.POOL_SIZE, dtype=torch.int32, device="cuda"
+                ),
+                chunk_src_start=torch.zeros(1, dtype=torch.int64, device="cuda"),
+                tail_logical_base=torch.zeros(1, dtype=torch.int32, device="cuda"),
+                ape=ape,
+                loc=torch.zeros(1, dtype=torch.int64, device="cuda"),
+                round_scale=False,
+            )
+            return cache
+
+        torch.testing.assert_close(
+            run(float("-inf")), run(-1e30), atol=0, rtol=0
+        )
+
     def test_compresses_two_pools_when_draft_window_closes_two(self):
         self._run_compress_case(
             effective_n=self.NUM_DRAFT_TOKENS,
