@@ -1,11 +1,15 @@
 """Held routes and the held-routes store of routed-experts forcing."""
 
+import gc
+import os
+import tempfile
 import unittest
 
 import numpy as np
 import torch
 
 from sglang.srt.state_capturer.routed_experts_store import (
+    FileRows,
     HeldRoutes,
     HeldRoutesStore,
     RouteLayout,
@@ -249,6 +253,54 @@ class TestHeldRoutesStore(CustomTestCase):
             self.assertIsNone(segment.routes.base)
             self.assertFalse(segment.routes.flags.writeable)
         np.testing.assert_array_equal(_all_routes(held), _all_routes(rows))
+
+    def test_directory_keeps_rows_in_files(self):
+        """With a directory the store holds rows in files of its own subdirectory,
+        one per owned segment, and removes each with its last reference."""
+        rows = np.zeros((2, 2, 3), dtype=np.uint8)
+        self.assertIs(HeldRoutesStore(max_tokens=10).keep(rows), rows)
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = HeldRoutesStore(max_tokens=1000, directory=directory)
+            (own,) = os.listdir(directory)
+
+            def num_files():
+                return len(os.listdir(os.path.join(directory, own)))
+
+            first = store.admit("s", token_ids=range(11), force_len=0)
+            store.commit("s", token_ids=range(11), rows=_held(6, 4), admission=first)
+            self.assertEqual(num_files(), 2)
+            # The client kept only 8 rows: the cut segment is a view of its file.
+            tokens = list(range(9)) + [50, 51, 52]
+            admission = store.admit("s", token_ids=tokens, force_len=8)
+            self.assertIsNotNone(admission.rows.segments[1].routes.base)
+            expected = np.concatenate(
+                [_all_routes(_held(6, 4))[:8], _segment(8, 3).routes]
+            )
+            np.testing.assert_array_equal(_all_routes(admission.rows), expected[:8])
+
+            rows = admission.rows.extended(_segment(8, 3))
+            store.commit("s", token_ids=tokens, rows=rows, admission=admission)
+            del admission, rows  # the last references to the cut segment's file
+            self.assertEqual(num_files(), 3)
+            held = store.admit("s", token_ids=tokens, force_len=11).rows
+            for segment in held.segments:
+                self.assertIsInstance(segment.routes, FileRows)
+                self.assertIsNone(segment.routes.base)
+            np.testing.assert_array_equal(_all_routes(held), expected)
+            batch = build_forcing_batch(
+                held=[held], prefix_lens=[5], extend_lens=[8], layout=LAYOUT
+            )
+            self.assertEqual(int(batch.mask.sum()), 6)
+            np.testing.assert_array_equal(batch.routes[:6].numpy(), expected[5:])
+
+            store.invalidate("s")
+            self.assertEqual(num_files(), 3, "a running request keeps its rows")
+            del held, segment
+            self.assertEqual(num_files(), 0)
+            del store
+            gc.collect()
+            self.assertEqual(os.listdir(directory), [])
 
 
 class TestForcingBatch(CustomTestCase):
