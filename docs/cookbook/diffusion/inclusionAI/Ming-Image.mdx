@@ -146,6 +146,9 @@ The validated runtime scope is:
 - One B300: Design text-to-image at 1024 by 1024, 12 steps, BF16 lossless,
   including eager norm fusion, existing BCG replay with changed seeds, and
   fallback for uncaptured prompt shapes.
+- One H20: Design 0.2 generation and editing at 512 through HTTP, including
+  repeated requests with fixed inputs, and 1024 by 1024 generation compared
+  against the official `infer.py` with the same prompt, seed, and steps.
 
 These are functional checks, not quality-equivalence claims for lossy
 optimizations. Other GPU families and quantized checkpoints remain unverified.
