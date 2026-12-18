@@ -436,7 +436,6 @@ def _deferring_queue(decode_reqs):
     queue._update_handshake_waiters = MagicMock()
     queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
     queue._uses_swa_reservation = MagicMock(return_value=False)
-    queue._allocatable_token_budgets = MagicMock(return_value=1000)
     queue.req_to_token_pool = MagicMock()
     queue.req_to_token_pool.available_size.return_value = 4
     queue.req_to_token_pool.holds_state_slots = False
@@ -452,6 +451,7 @@ def _deferring_queue(decode_reqs):
     queue.token_to_kv_pool_allocator = SimpleNamespace(
         page_size=1,
         pools_share_memory=False,
+        available_size=lambda: 1000,
         sub_pool_roles=lambda: ("full", (), None),
         prealloc_fits=MagicMock(return_value=True),
         state=None,
@@ -468,6 +468,7 @@ def _deferring_queue(decode_reqs):
         enable_deferred_kv_release=False,
     )
     queue.tree_cache = MagicMock()
+    queue.tree_cache.full_evictable_size.return_value = 0
     queue.scheduler = MagicMock(
         enable_priority_scheduling=False,
         enable_hisparse=False,
@@ -971,7 +972,18 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 queue.draft_kv_ring = None
                 queue.corrector_context = None
                 queue._uses_swa_reservation = MagicMock(return_value=False)
-                queue._allocatable_token_budgets = MagicMock(return_value=64)
+                queue.scheduler = SimpleNamespace(
+                    running_batch=SimpleNamespace(reqs=[]),
+                    waiting_queue=[],
+                    last_batch=None,
+                    enable_hisparse=False,
+                    tp_worker=SimpleNamespace(is_hybrid_swa=False),
+                )
+                queue.transfer_queue = SimpleNamespace(
+                    queue=decode_queue(ListKind.PD_RECEIVING)
+                )
+                queue.num_reserved_decode_tokens = 0
+                tree_cache.evictable_size.return_value = 48
                 queue._prealloc_required = MagicMock(return_value=(32, {}))
                 queue._pending_state_slots = MagicMock(return_value=0)
                 queue._prealloc_demand = MagicMock(
@@ -983,6 +995,9 @@ class TestDecodePreallocReclaim(CustomTestCase):
                     )
                 )
                 with (
+                    get_disagg().override(
+                        disaggregation_decode_enable_radix_cache=True
+                    ),
                     patch(
                         "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
                         return_value=True,
@@ -1033,9 +1048,13 @@ class TestDecodePreallocReclaim(CustomTestCase):
                 if logical_tokens_cached:
                     allocator.logical_attn_allocator.alloc(logical_tokens_cached)
 
-                shortfall = allocator.reclaim_for_prealloc(
-                    None, KVDemand(full_tokens=32)
-                )
+                queue = _deferring_queue([])
+                queue.token_to_kv_pool_allocator = allocator
+                queue.scheduler.enable_hisparse = True
+                budget = queue._admission_budget(count_retracted=False)
+                demand = KVDemand(full_tokens=32)
+                self.assertEqual(budget.admits(demand), ready)
+                shortfall = allocator.reclaim_for_prealloc(None, demand)
 
                 if ready:
                     self.assertIsNone(shortfall)

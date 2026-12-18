@@ -415,6 +415,46 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
                         break
         self.assertEqual(verdicts, {True, False})
 
+    def test_separate_pool_keeps_signed_holds_and_restores_only_full(self):
+        from sglang.test.separate_buffer_allocator_double import (
+            separate_buffer_allocator_double,
+        )
+
+        storage = SimpleNamespace(
+            allocator=separate_buffer_allocator_double(), requests=None
+        )
+        allocator = storage.allocator
+        (window,) = allocator.window_pool_names()
+        allocator.sub_pool_roles.return_value = ("full", (window,), None)
+        allocator.full_available_size.return_value = 8
+        allocator.window_capacity_and_available.return_value = (16, 8)
+        storage.retained_window_lengths = lambda: {window: 16}
+        q = _decode_queue(
+            storage,
+            tail_prealloc=True,
+            tree_cache=_tree_cache(),
+            num_reserved_decode_tokens=-2,
+            retracted_queue=[],
+            transfer_queue=SimpleNamespace(queue=SimpleNamespace(items=list)),
+            scheduler=SimpleNamespace(
+                running_batch=SimpleNamespace(reqs=[]),
+                waiting_queue=[],
+                enable_hisparse=False,
+                last_batch=SimpleNamespace(
+                    reqs=[object()],
+                    forward_mode=SimpleNamespace(is_prebuilt=lambda: True),
+                ),
+            ),
+            _storage=lambda: storage,
+        )
+        with self._radix(False):
+            # The prebuilt batch contributes -2 to both limits. The three
+            # restore rows leave only seven FULL rows and ten window rows.
+            budget = q._admission_budget(count_retracted=True, restore_tokens=3)
+            self.assertTrue(budget.admits(KVDemand(7, {window: 10})))
+            self.assertFalse(budget.admits(KVDemand(8, {window: 10})))
+            self.assertFalse(budget.admits(KVDemand(7, {window: 11})))
+
     def test_shared_preallocation_requires_budget_admission(self):
         """An eight-row take used to bypass a reservation that could not fit
         when passed directly to the scalar admission API on shared memory."""
