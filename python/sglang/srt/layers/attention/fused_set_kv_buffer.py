@@ -38,8 +38,14 @@ def enable_fused_set_kv_buffer(forward_batch: ForwardBatch):
     if get_parallel().dcp_enabled:
         return False
     pool = get_token_to_kv_pool()
+    # It writes a row at its slot in the buffer `KVLayer.key` gives, which a
+    # layout whose rows are a region of each page does not have.
+    if pool.layer_router.paged_kv_only:
+        return False
     return (
         _is_cuda
+        # The CUDA writer views each buffer as one [heads * dim] row per slot.
+        and pool.layer_router.flat_token_rows
         and pool.dtype == torch.bfloat16
         and pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
         and not is_cp_active(forward_batch)
