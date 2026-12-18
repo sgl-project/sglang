@@ -427,6 +427,7 @@ class TargetVerifyExecutor:
             ),
             can_accept=local_can_vp_sharded,
             need_full_draft=False,
+            spans_replicas=vp_shard.spans_replicas,
         )
         if use_vp_sharded:
             accept_vp_shards(

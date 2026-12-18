@@ -144,6 +144,7 @@ def resolve_verify_shards(
     draft_vocab_size: int,
     can_accept: bool,
     need_full_draft: bool,
+    spans_replicas: bool = True,
 ) -> tuple[bool, torch.Tensor | None]:
     """Run the same collective sequence for active and idle (bs=0) peers."""
     shard = output.vocab_slice if output is not None else None
@@ -153,6 +154,7 @@ def resolve_verify_shards(
         has_target_shard=shard is not None,
         has_draft_shard=draft_logits is not None,
         need_draft_fallback=need_full_draft,
+        spans_replicas=spans_replicas,
     )
     if use_shards:
         return True, None

@@ -1192,6 +1192,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             ),
             can_accept=local_can_vp_sharded,
             need_full_draft=has_draft_vp and not sampling_info.facts.all_greedy,
+            spans_replicas=self._vp_shard.spans_replicas,
         )
         if draft_full is not None:
             draft_block = DraftBlockResult(

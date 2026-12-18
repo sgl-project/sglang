@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -37,6 +36,25 @@ def pack_and_gather_draft_meta(
     return vp_anchors, vp_temps
 
 
+_PLAN_CUDA_BUFS: dict[
+    tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _get_plan_cuda_bufs(
+    group: GroupCoordinator,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (id(group), group.device)
+    bufs = _PLAN_CUDA_BUFS.get(key)
+    if bufs is None:
+        gpu_buf = torch.empty((4,), dtype=torch.int32, device=group.device)
+        pin_in = torch.empty((4,), dtype=torch.int32, pin_memory=True)
+        pin_out = torch.empty((4,), dtype=torch.int32, pin_memory=True)
+        bufs = (gpu_buf, pin_in, pin_out)
+        _PLAN_CUDA_BUFS[key] = bufs
+    return bufs
+
+
 def vp_group_verify_plan(
     group: GroupCoordinator,
     *,
@@ -44,20 +62,42 @@ def vp_group_verify_plan(
     need_draft_fallback: bool,
     has_target_shard: bool,
     has_draft_shard: bool,
+    spans_replicas: bool = True,
 ) -> tuple[bool, bool]:
     """Agree across VP ranks on ``(use_vp_sharded, gather_draft_fallback)``."""
-    if group.world_size <= 1:
+    if group.world_size <= 1 or not spans_replicas:
         use_sharded = bool(can_vp_sharded)
         return use_sharded, (not use_sharded and bool(need_draft_fallback))
     # These flags are host metadata. A dedicated stream can exchange them
     # without waiting for unrelated kernels queued on the forward stream.
     use_cuda = group.device.type == "cuda"
-    stream = (
-        torch.cuda.stream(get_stream("dspark_verify_plan"))
-        if use_cuda
-        else nullcontext()
-    )
-    with stream:
+    if use_cuda:
+        gpu_buf, pin_in, pin_out = _get_plan_cuda_bufs(group)
+        pin_in[0] = int(not can_vp_sharded)
+        pin_in[1] = int(need_draft_fallback)
+        pin_in[2] = int(has_target_shard)
+        pin_in[3] = int(has_draft_shard)
+        plan_stream = get_stream("dspark_verify_plan")
+        pynccl = group.get_available_pynccl_comm()
+        with torch.cuda.stream(plan_stream):
+            gpu_buf.copy_(pin_in, non_blocking=True)
+            if pynccl is not None:
+                with pynccl.change_state(enable=True):
+                    pynccl.all_reduce(
+                        gpu_buf,
+                        op=torch.distributed.ReduceOp.SUM,
+                        stream=plan_stream,
+                    )
+            else:
+                torch.distributed.all_reduce(
+                    gpu_buf,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=group.device_group,
+                )
+            pin_out.copy_(gpu_buf, non_blocking=True)
+        plan_stream.synchronize()
+        vetoes, fallbacks, targets, drafts = pin_out.tolist()
+    else:
         flags = torch.tensor(
             [
                 int(not can_vp_sharded),
@@ -66,12 +106,12 @@ def vp_group_verify_plan(
                 int(has_draft_shard),
             ],
             dtype=torch.int32,
-            device=group.device if use_cuda else "cpu",
+            device="cpu",
         )
         torch.distributed.all_reduce(
             flags,
             op=torch.distributed.ReduceOp.SUM,
-            group=group.device_group if use_cuda else group.cpu_group,
+            group=group.cpu_group,
         )
         vetoes, fallbacks, targets, drafts = flags.tolist()
     if any(count not in (0, group.world_size) for count in (targets, drafts)):

@@ -151,6 +151,32 @@ class TestDsparkVpShardedAccept(CustomTestCase):
                     expected,
                 )
 
+        # Same-replica VP peers share identical inputs and skip the collective.
+        with patch("torch.distributed.all_reduce") as mock_all_reduce:
+            self.assertEqual(
+                vp_group_verify_plan(
+                    _FakeGroup(4),
+                    can_vp_sharded=True,
+                    need_draft_fallback=False,
+                    has_target_shard=True,
+                    has_draft_shard=True,
+                    spans_replicas=False,
+                ),
+                (True, False),
+            )
+            self.assertEqual(
+                vp_group_verify_plan(
+                    _FakeGroup(4),
+                    can_vp_sharded=False,
+                    need_draft_fallback=True,
+                    has_target_shard=True,
+                    has_draft_shard=True,
+                    spans_replicas=False,
+                ),
+                (False, True),
+            )
+            mock_all_reduce.assert_not_called()
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Triton kernel")
     def test_zero_residual_uses_a_valid_token(self):
         from sglang.kernels.ops.communication.dspark_sharded_accept import (
