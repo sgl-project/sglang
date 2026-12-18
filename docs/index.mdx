@@ -64,7 +64,7 @@ SGLang powers large-scale production deployments, generating trillions of tokens
 
 ## Get Started
 
-SGLang is an inference framework meant for production level serving.
+SGLang is an inference framework designed for production-grade serving.
 It is designed to deliver low-latency and high-throughput inference across a wide range of setups, from a single GPU to large distributed clusters.
 
 <CardGroup cols={2}>
@@ -80,8 +80,8 @@ It is designed to deliver low-latency and high-throughput inference across a wid
 For environment setup and other installation methods, see the [Installation guide](/docs/get-started/install).
 
 For image, video, audio, and action generation, start with
-[SGLang Diffusion](/docs/sglang-diffusion). Robot action-policy recipes are in the
-[Action Models cookbook](/cookbook/vla/intro).
+[SGLang Diffusion](/docs/sglang-diffusion). Robot action-policy recipes are listed under
+[Action](/cookbook/browse/by-modality#action) in the cookbook's By Modality page.
 
 ## News and latest blogs
 
@@ -90,17 +90,18 @@ For image, video, audio, and action generation, start with
   <div
     style={{
       display: "grid",
-      gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+      gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))",
       gap: "1rem",
       alignItems: "stretch",
     }}
   >
     <a
-      href="https://lmsys.org/blog/2026-11-27-sglang-intel/"
+      href="https://lmsys.org/blog/2026-12-11-sglang-generative-retrieval/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -117,8 +118,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/2026-11-25-sglang-intel/architecture.png"
-          alt="SGLang on Intel Xeon CPUs and Intel GPUs as First-Class Platforms: Execution Paths and Low-Precision Inference"
+          src="https://lmsys.org/images/blog/sglang-generative-retrieval/fig1-gr-overview.png"
+          alt="Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"
           style={{
             width: "100%",
             height: "100%",
@@ -128,7 +129,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -137,25 +138,27 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang on Intel Xeon CPUs and Intel GPUs as First-Class Platforms: Execution Paths and Low-Precision Inference"}
+          {"Generative Retrieval in SGLang: Production-Scale Constrained Beam Search"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 27, 2026"}
+          {"December 11, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-11-23-miles-true-on-policy/"
+      href="https://lmsys.org/blog/2026-12-08-qwen38-flash-next-mi355x/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -172,8 +175,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/miles-true-on-policy/preview.jpg"
-          alt="True On-Policy RL: Bit-Exact Rollout and Training with SGLang and Miles"
+          src="https://lmsys.org/images/blog/qwen38-flash-next-mi355x/inferencex_qwen3.8_flash_next.png"
+          alt="Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"
           style={{
             width: "100%",
             height: "100%",
@@ -183,7 +186,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -192,25 +195,27 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"True On-Policy RL: Bit-Exact Rollout and Training with SGLang and Miles"}
+          {"Qwen3.8-Flash-Next on AMD Instinct\u2122 MI355X: Fast Serving and Optimization with SGLang"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 23, 2026"}
+          {"December 8, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-11-23-ernie55-flash-low-latency/"
+      href="https://lmsys.org/blog/2026-12-04-sglang-v1/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -227,8 +232,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/ernie55-flash-low-latency/decode-progress.png"
-          alt="Toward the Decode Limit: ERNIE 5.5 Flash at 1074 tokens/s on SGLang"
+          src="https://lmsys.org/images/blog/sglang-v1/cover.png"
+          alt="Announcing SGLang v1.0"
           style={{
             width: "100%",
             height: "100%",
@@ -238,7 +243,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -247,25 +252,27 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"Toward the Decode Limit: ERNIE 5.5 Flash at 1074 tokens/s on SGLang"}
+          {"Announcing SGLang v1.0"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 23, 2026"}
+          {"December 4, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-11-19-deepseek-v41-h20/"
+      href="https://lmsys.org/blog/2026-12-02-paged-experts/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -282,8 +289,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/deepseek-v41-h20/cover.png"
-          alt="Optimizing DeepSeek-V4.1-Flash PD & Colocate Serving on H20-3e"
+          src="https://lmsys.org/images/blog/sglang-paged-experts/cover.png"
+          alt="Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"
           style={{
             width: "100%",
             height: "100%",
@@ -293,7 +300,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -302,25 +309,27 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"Optimizing DeepSeek-V4.1-Flash PD & Colocate Serving on H20-3e"}
+          {"Paged Experts: Serving MoE Models Larger Than Your GPU in SGLang"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 19, 2026"}
+          {"December 2, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-11-18-humming-sglang/"
+      href="https://lmsys.org/blog/2026-12-01-amazon-ergo/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -337,8 +346,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/humming-sglang/humming_sgl_preview.png"
-          alt="Humming in SGLang: Flexible Low-Bit Kernels for Efficient MoE Serving"
+          src="https://lmsys.org/images/blog/amazon-ergo/cover.png"
+          alt="SGLang and Miles Add Day-0 Support for Amazon Ergo"
           style={{
             width: "100%",
             height: "100%",
@@ -348,7 +357,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -357,25 +366,27 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"Humming in SGLang: Flexible Low-Bit Kernels for Efficient MoE Serving"}
+          {"SGLang and Miles Add Day-0 Support for Amazon Ergo"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 18, 2026"}
+          {"December 1, 2026"}
         </p>
       </div>
     </a>
     <a
-      href="https://lmsys.org/blog/2026-11-17-sglang-summit-recap/"
+      href="https://lmsys.org/blog/2026-11-30-project-iris/"
       target="_blank"
       rel="noopener noreferrer"
       style={{
-        display: "block",
+        display: "flex",
+        flexDirection: "column",
         border: "1px solid rgba(128, 128, 128, 0.3)",
         borderRadius: "0.75rem",
         overflow: "hidden",
@@ -392,8 +403,8 @@ For image, video, audio, and action generation, start with
         }}
       >
         <img
-          src="https://lmsys.org/images/blog/sglang-summit-2026/summit-opening-hall.webp"
-          alt="SGLang Summit 2026 Recap: Building Open AI Infrastructure Together"
+          src="https://lmsys.org/images/blog/sglang-project-iris/preview.png"
+          alt="Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification"
           style={{
             width: "100%",
             height: "100%",
@@ -403,7 +414,7 @@ For image, video, audio, and action generation, start with
           }}
         />
       </div>
-      <div style={{ padding: "0.9rem 1rem 1rem" }}>
+      <div style={{ flex: "1 1 auto", display: "flex", flexDirection: "column", padding: "0.9rem 1rem 1rem" }}>
         <p
           style={{
             margin: 0,
@@ -412,16 +423,17 @@ For image, video, audio, and action generation, start with
             fontSize: "0.98rem",
           }}
         >
-          {"SGLang Summit 2026 Recap: Building Open AI Infrastructure Together"}
+          {"Safety monitoring in SGLang: Reflection's AI safety tools add activation monitors and per-token content classification"}
         </p>
         <p
           style={{
-            margin: "0.55rem 0 0",
+            margin: "auto 0 0",
+            paddingTop: "0.55rem",
             fontSize: "0.85rem",
             opacity: 0.75,
           }}
         >
-          {"November 17, 2026"}
+          {"November 30, 2026"}
         </p>
       </div>
     </a>

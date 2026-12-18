@@ -15,12 +15,48 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.step3_vl import embed_step3_image_items
 from sglang.srt.models.step3_vl_10b import PerceptionEncoder
 from sglang.srt.models.step3p5 import Step3p5ForCausalLM
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.modality import Modality
+
+
+def build_step_vision_modules(
+    config: Step3p7Config, prefix: str = ""
+) -> Tuple[PerceptionEncoder, ColumnParallelLinear]:
+    vision_model = PerceptionEncoder(
+        config.vision_config,
+        ACT2FN[config.vision_config.hidden_act],
+        quant_config=None,
+        prefix=add_prefix("vision_model", prefix),
+    )
+    vit_large_projector = ColumnParallelLinear(
+        config.vision_config.width * 4,
+        config.text_config.hidden_size,
+        bias=config.projector_bias,
+        gather_output=True,
+        quant_config=None,
+        prefix=add_prefix("vit_large_projector", prefix),
+    )
+    return vision_model, vit_large_projector
+
+
+def is_step3p7_vision_weight(name: str) -> bool:
+    return "vision_model" in name or "vit_large_projector" in name
+
+
+def step3p7_vision_weight_name(name: str) -> str:
+    if name.startswith("model."):
+        name = name[len("model.") :]
+    name = name.replace(r".attn.in_proj_weight", r".attn.qkv_proj.weight")
+    name = name.replace(r".attn.in_proj_bias", r".attn.qkv_proj.bias")
+    name = name.replace(r".attn.out_proj.bias", r".attn.proj.bias")
+    name = name.replace(r".attn.out_proj.weight", r".attn.proj.weight")
+    name = name.replace(".mlp.c_fc", ".mlp.fc1")
+    name = name.replace(".mlp.c_proj", ".mlp.fc2")
+    return name
 
 
 class Step3p7ForConditionalGeneration(nn.Module):
@@ -51,19 +87,8 @@ class Step3p7ForConditionalGeneration(nn.Module):
         super().__init__()
         self.config = config
 
-        self.vision_model = PerceptionEncoder(
-            config.vision_config,
-            ACT2FN[config.vision_config.hidden_act],
-            quant_config=None,  # Vision weights are not quantized
-            prefix=add_prefix("vision_model", prefix),
-        )
-        self.vit_large_projector = ColumnParallelLinear(
-            config.vision_config.width * 4,
-            config.text_config.hidden_size,
-            bias=config.projector_bias,
-            gather_output=True,
-            quant_config=None,  # Projector weights are bf16
-            prefix=add_prefix("vit_large_projector", prefix),
+        self.vision_model, self.vit_large_projector = build_step_vision_modules(
+            config, prefix=prefix
         )
         self.language_model = Step3p5ForCausalLM(
             config=config.text_config,
@@ -131,17 +156,8 @@ class Step3p7ForConditionalGeneration(nn.Module):
             # while FP8 checkpoints use "model." and "vision_model." directly.
             name = name.replace("language_model.", "", 1)
 
-            if "vision_model" in name or "vit_large_projector" in name:
-                # Strip leading "model." for vision weights (NVFP4 format)
-                if name.startswith("model."):
-                    name = name[len("model.") :]
-                name = name.replace(r".attn.in_proj_weight", r".attn.qkv_proj.weight")
-                name = name.replace(r".attn.in_proj_bias", r".attn.qkv_proj.bias")
-                name = name.replace(r".attn.out_proj.bias", r".attn.proj.bias")
-                name = name.replace(r".attn.out_proj.weight", r".attn.proj.weight")
-                name = name.replace(".mlp.c_fc", ".mlp.fc1")
-                name = name.replace(".mlp.c_proj", ".mlp.fc2")
-                vision_weights.append((name, loaded_weight))
+            if is_step3p7_vision_weight(name):
+                vision_weights.append((step3p7_vision_weight_name(name), loaded_weight))
             else:
                 language_weights.append((name, loaded_weight))
 

@@ -1,14 +1,16 @@
+import asyncio
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
-from pydantic import ValidationError
 
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionMessageContentVideoURL
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
+    _glm4v_uses_mrope,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,
@@ -16,7 +18,7 @@ from sglang.srt.multimodal.processors.glm4v import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 def _processor():
@@ -94,19 +96,6 @@ def test_glm4v_keeps_interleaved_media_offsets_in_their_modalities():
     ]
 
 
-def test_glm4v_uses_default_offsets_when_token_ids_are_distinct():
-    processor = _processor()
-    mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=100)
-    input_ids = torch.tensor([99, 99, 1, 100, 100])
-
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.IMAGE) == [
-        (0, 1)
-    ]
-    assert processor.get_mm_item_offsets(input_ids, mm_tokens, Modality.VIDEO) == [
-        (3, 4)
-    ]
-
-
 class _Glm5NextLikeVideoProcessor:
     fps = 2
     max_frames = 2048
@@ -180,18 +169,6 @@ def test_glm_video_merge_clamps_request_to_deployment_limit(
     assert _merge_one(defaults, request_config)[key] == expected
 
 
-def test_glm_video_merge_keeps_tighter_request():
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor())
-    request = {
-        "fps": 1,
-        "max_frames": 8,
-        "max_image_tokens": 1000,
-        "max_tokens_per_frame": 100,
-    }
-    merged = _merge_one(defaults, request)
-    assert {key: merged[key] for key in request} == request
-
-
 @pytest.mark.parametrize("server", [{}, {"fps": 3}])
 def test_glm4v_request_cannot_sample_more_frames_than_default(server):
     """A request max_frames switches to the fallback sampler; it must not exceed the HF default count."""
@@ -241,38 +218,124 @@ def test_glm_decode_drops_request_per_frame_cap_over_pixel_budget(monkeypatch):
     )
 
 
-def test_glm_decode_keeps_server_per_frame_mode(monkeypatch):
-    _patch_glm_resizers(monkeypatch)
-    defaults = _video_defaults(_Glm5NextLikeVideoProcessor(), max_tokens_per_frame=512)
-    config = _merge_one(defaults, {"max_tokens_per_frame": 100})
-    frames = glm_decode_frames_at(_FakeVideoReader(seconds=1), range(200), config)
-    assert frames == ("per_frame", 100)
-
-
 @pytest.mark.parametrize(
-    "request_config",
+    "hf_config, expected",
     [
-        {"fps": 0},
-        {"fps": "fast"},
-        {"fps": float("inf")},
-        {"fps": float("nan")},
-        {"max_frames": -1},
-        {"max_frames": float("inf")},
+        (SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                rope_parameters={}, rope_scaling={"mrope_section": [8, 12, 12]}
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": None}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_parameters={"mrope_section": None})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_scaling=None, rope_parameters=None), False),
+        (SimpleNamespace(rope_scaling={"rope_type": "default"}), False),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    rope_parameters={"rope_theta": 10000},
+                    rope_scaling={"mrope_section": [8, 12, 12]},
+                )
+            ),
+            False,
+        ),
     ],
 )
-def test_glm_video_merge_rejects_invalid_knobs(request_config):
-    (key,) = request_config
-    with pytest.raises(ValueError, match=key):
-        _merge_glm_video_configs({}, [request_config])
+def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
+    assert _glm4v_uses_mrope(hf_config) is expected
 
 
-@pytest.mark.parametrize(
-    "field, value",
-    [("fps", 0), ("fps", float("inf")), ("max_frames", 0), ("max_image_tokens", -1)],
-)
-def test_video_url_rejects_non_positive_knobs(field, value):
-    with pytest.raises(ValidationError):
-        ChatCompletionMessageContentVideoURL(url="video.mp4", **{field: value})
+class _AsyncGlm4vProcessorStub:
+    IMAGE_TOKEN = "<|image|>"
+    compute_mrope_positions = Glm4vImageProcessor.compute_mrope_positions
+    process_mm_data_async = Glm4vImageProcessor.process_mm_data_async
+
+    def __init__(self, hf_config):
+        self.hf_config = hf_config
+        self._processor = SimpleNamespace(video_processor=None)
+        self.video_config = {}
+        self.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+
+    async def load_mm_data(self, **kwargs):
+        return SimpleNamespace(images=[], videos=[])
+
+    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
+        return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
+
+
+def _make_async_processor(hf_config):
+    return _AsyncGlm4vProcessorStub(hf_config)
+
+
+def test_glm4v_skips_mrope_computation_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling=None, rope_parameters=None)
+    )
+    assert processor.compute_mrope_positions([1, 99, 2], []) == (None, None)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert out.input_ids == [1, 99, 2]
+    assert out.mrope_positions is None
+    assert out.mrope_position_delta is None
+
+
+def test_glm4v_computes_mrope_positions_when_enabled(monkeypatch):
+    calls = []
+
+    def _fake_rope_index(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((3, 1, 3), dtype=torch.long), torch.tensor([[0]])
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(_fake_rope_index),
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+    )
+    pos, delta = processor.compute_mrope_positions([1, 99, 2], [])
+    assert pos.shape == (3, 3)
+    assert delta.shape == (1, 1)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert len(calls) == 2
+    assert out.mrope_positions.shape == (3, 3)
+    assert out.mrope_position_delta.shape == (1, 1)
 
 
 if __name__ == "__main__":

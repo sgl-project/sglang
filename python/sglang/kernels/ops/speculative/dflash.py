@@ -130,10 +130,10 @@ def _is_row_major_contiguous_2d(x: torch.Tensor) -> bool:
 def _compute_dflash_accept_bonus_triton_unchecked(
     candidates: torch.Tensor,
     target_top1: torch.Tensor,
-    accept_lens_out: torch.Tensor,
-    commit_lens_out: torch.Tensor,
-    bonus_ids_out: torch.Tensor,
-    out_tokens_out: torch.Tensor,
+    num_correct_drafts_out: torch.Tensor,
+    num_accept_tokens_out: torch.Tensor,
+    bonus_tokens_out: torch.Tensor,
+    out_tokens: torch.Tensor,
     prefix_lens: torch.Tensor,
     new_seq_lens_out: torch.Tensor,
 ) -> None:
@@ -145,21 +145,19 @@ def _compute_dflash_accept_bonus_triton_unchecked(
         raise ValueError("DFLASH Triton accept_bonus requires contiguous candidates.")
     if not _is_row_major_contiguous_2d(target_top1):
         raise ValueError("DFLASH Triton accept_bonus requires contiguous target_top1.")
-    if not _is_row_major_contiguous_2d(out_tokens_out):
+    if not _is_row_major_contiguous_2d(out_tokens):
+        raise ValueError("DFLASH Triton accept_bonus requires contiguous out_tokens.")
+    if not num_correct_drafts_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous out_tokens_out."
+            "DFLASH Triton accept_bonus requires contiguous num_correct_drafts_out."
         )
-    if not accept_lens_out.is_contiguous():
+    if not num_accept_tokens_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous accept_lens_out."
+            "DFLASH Triton accept_bonus requires contiguous num_accept_tokens_out."
         )
-    if not commit_lens_out.is_contiguous():
+    if not bonus_tokens_out.is_contiguous():
         raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous commit_lens_out."
-        )
-    if not bonus_ids_out.is_contiguous():
-        raise ValueError(
-            "DFLASH Triton accept_bonus requires contiguous bonus_ids_out."
+            "DFLASH Triton accept_bonus requires contiguous bonus_tokens_out."
         )
     if prefix_lens.ndim != 1:
         raise ValueError("DFLASH Triton accept_bonus requires 1D prefix_lens.")
@@ -173,18 +171,18 @@ def _compute_dflash_accept_bonus_triton_unchecked(
     _dflash_accept_bonus_contig_kernel[(batch_size,)](
         candidates,
         target_top1,
-        accept_lens_out,
-        commit_lens_out,
-        bonus_ids_out,
-        out_tokens_out,
+        num_correct_drafts_out,
+        num_accept_tokens_out,
+        bonus_tokens_out,
+        out_tokens,
         prefix_lens,
         new_seq_lens_out,
         candidates.stride(0),
         target_top1.stride(0),
-        accept_lens_out.stride(0),
-        commit_lens_out.stride(0),
-        bonus_ids_out.stride(0),
-        out_tokens_out.stride(0),
+        num_correct_drafts_out.stride(0),
+        num_accept_tokens_out.stride(0),
+        bonus_tokens_out.stride(0),
+        out_tokens.stride(0),
         prefix_lens.stride(0),
         new_seq_lens_out.stride(0),
         block_size,
