@@ -503,15 +503,13 @@ class ShmFeatureWriter:
             wrap_shm_features(obj, pending_handles=pending_handles)
             return None
         total_bytes = sum(t.numel() * t.element_size() for t, _ in writes)
-        if preacquired_lease is not None:
-            # A mixed CPU/GPU request can spill more than it reserved.
-            # Reacquiring here would wait for a batch held until UNBLOCK.
-            if total_bytes > preacquired_lease.nbytes:
-                preacquired_lease.release()
-                wrap_shm_features(obj, force_inline=True)
-                return None
+        if preacquired_lease is not None and total_bytes <= preacquired_lease.nbytes:
             lease: Optional[ShmBudgetLease] = preacquired_lease
-        elif not block_on_budget:
+        elif preacquired_lease is not None or not block_on_budget:
+            # A VMM spill can outgrow the reservation. Try the actual size
+            # without waiting for siblings held until UNBLOCK.
+            if preacquired_lease is not None:
+                preacquired_lease.release()
             lease = self.budget.try_acquire(total_bytes)
             if lease is None:
                 wrap_shm_features(obj, force_inline=True)
