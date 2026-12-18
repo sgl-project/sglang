@@ -61,6 +61,7 @@ class TestBufferModeSidecar(unittest.TestCase):
 
                 controller = SimpleNamespace(
                     page_size=2,
+                    dtier_index=None,
                     storage_backend=SimpleNamespace(batch_exists=lambda *_: 2),
                     prefetch_hits_sync_groups=[],
                     _all_reduce=reduce,
@@ -155,6 +156,7 @@ class TestBufferModeSidecar(unittest.TestCase):
                     )
                     controller = SimpleNamespace(
                         storage_backend=backend,
+                        dtier_index=None,
                         page_size=2,
                         prefetch_hits_sync_groups=[],
                         _all_reduce=capture,
@@ -236,6 +238,7 @@ class TestBufferModeSidecar(unittest.TestCase):
         )
         controller = SimpleNamespace(
             storage_backend=None,
+            dtier_index=None,
             page_size=2,
             prefetch_hits_sync_groups=[],
             _all_reduce=lambda values, *_: None,

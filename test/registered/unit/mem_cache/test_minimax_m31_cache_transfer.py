@@ -265,6 +265,9 @@ def test_final_chunk_skips_decode_hit_but_sends_aux_on_full_hit(length, prefix):
         extend_end=length,
         disagg_kv_sender=sender,
     )
+    scheduler._last_chunk_state_indices = lambda r: (
+        SchedulerDisaggregationPrefillMixin._last_chunk_state_indices(scheduler, r)
+    )
     send_chunk = SchedulerDisaggregationPrefillMixin._send_kv_chunk
     if length == 385:
         send_chunk(scheduler, req, last_chunk=False, end_idx=384)

@@ -38,6 +38,8 @@ def _manager(
     manager.enable_deferred_decode_kv_release = enabled
     manager.request_status = {} if status is None else {ROOM: status}
     manager._deferred_ack_targets = {}
+    manager._deferred_success_targets = {}
+    manager.rb3 = False  # no deferred bootstrap in this fixture
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
     manager.check_status = lambda room: manager.request_status[room]

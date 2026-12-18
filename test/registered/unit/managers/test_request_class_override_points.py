@@ -121,6 +121,7 @@ class TestRequestClassOverridePoints(CustomTestCase):
     def test_tokenizer_manager_emits_the_subclass_wire_types(self):
         """Single and batched dispatch hand the subclass types to the scheduler."""
         manager = TokenizerManager.__new__(_TaggedTokenizerManager)
+        manager._elide_prompt_ids = False  # not a cache-less PD decode
         manager.preferred_sampling_params = None
         manager.sampling_params_class = SamplingParams
         manager.tokenizer = None

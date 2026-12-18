@@ -143,6 +143,7 @@ class TestDisaggregationWire(unittest.TestCase):
             for outcome in ("mismatch", "cleared", "transport_failure"):
                 with self.subTest(layer_ids=layer_ids, outcome=outcome):
                     manager = object.__new__(MooncakeKVManager)
+                    manager.rb3 = False
                     manager.kv_args = SimpleNamespace(
                         kv_data_ptrs=[],
                         state_types=[StateType.SWA, StateType.DSA],
@@ -477,6 +478,7 @@ class TestDisaggregationWire(unittest.TestCase):
         """A rejected peer fails every request and stays off the probe-clearable
         transport blacklist."""
         manager = object.__new__(MooncakeKVManager)
+        manager.rb3 = False
         manager.kv_args = SimpleNamespace(kv_data_ptrs=[], state_types=[StateType.SWA])
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False

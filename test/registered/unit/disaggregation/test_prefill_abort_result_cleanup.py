@@ -61,6 +61,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.spec_algorithm = SimpleNamespace(is_eagle=lambda: False)
         self.tree_cache = Mock()
         self.disagg_prefill_inflight_queue = []
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(rb3=False)
         self.disagg_prefill_pending_chunk_rids = {"aborted-prefill"}
         self.send_kv_chunk = Mock()
         self.output_streamer = Mock()

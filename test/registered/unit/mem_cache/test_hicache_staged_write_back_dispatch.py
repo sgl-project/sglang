@@ -219,6 +219,7 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         op.pool_transfers = [transfer]
         controller = mock.Mock(spec=HybridCacheController)
         controller.is_kv_sharded = False
+        controller.victim_fence, controller._epoch_max = False, None
         controller.load_queue = [op, op]
         controller.layer_done_counter = mock.MagicMock()
         controller.layer_done_counter.update_producer.return_value = 0

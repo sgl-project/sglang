@@ -102,6 +102,9 @@ class TestDcpCachedPrefixSend(CustomTestCase):
                     disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=mgr),
                     disagg_prefill_pending_chunk_rids=set(),
                 )
+                scheduler._last_chunk_state_indices = lambda r: (
+                    SchedulerDisaggregationPrefillMixin._last_chunk_state_indices(scheduler, r)
+                )
                 SchedulerDisaggregationPrefillMixin._send_kv_chunk(
                     scheduler, req, last_chunk=True
                 )

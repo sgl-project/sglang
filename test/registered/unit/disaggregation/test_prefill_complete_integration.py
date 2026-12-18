@@ -1,5 +1,6 @@
 """Exercise the allocation policy through production transport and queue methods."""
 
+import os
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -122,6 +123,12 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.addr_to_rooms_tracker = defaultdict(set)
         mgr.defer_decode_allocation = True
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
+        # as CommonKVManager.__init__: rankbind Success targets, RB3 with deferred bootstrap + SGLANG_Q38_RB3
+        mgr._deferred_success_targets = {}
+        mgr.rb3 = mgr.deferred_bootstrap is not None and os.environ.get("SGLANG_Q38_RB3") == "1"
+        mgr._rb3_lock = threading.Lock()
+        mgr._rb3_armed, mgr._rb3_issued = {}, {}
+        mgr.rb3_counts = [0, 0, 0]
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
