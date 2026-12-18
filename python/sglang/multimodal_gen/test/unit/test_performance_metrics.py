@@ -14,6 +14,31 @@ from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
     _deserialize_request_metrics,
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
+from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+    DEFAULT_H2D_BANDWIDTH,
+    GIB_BYTES,
+    DefaultWorkload,
+    H2DBandwidth,
+    WarmupMemoryRecord,
+    current_placement_reserve_shortfall_bytes,
+    estimate_default_workload_timing,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    WarmupPhasePeak,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+    COMPONENT_OFFLOAD,
+    RESIDENT,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+    ComponentResidencyStrategy,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    LayerwiseOffloadableModuleMixin,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
@@ -32,6 +57,7 @@ from sglang.multimodal_gen.runtime.utils.perf_logger import (
     PerformanceLogger,
     RequestMetrics,
     RequestPerfRecord,
+    StageProfiler,
 )
 from sglang.multimodal_gen.test.server.conftest import _write_results_json
 from sglang.multimodal_gen.test.server.test_server_utils import PerformanceValidator
@@ -327,10 +353,12 @@ def test_worker_records_replica_load_and_runtime_peaks():
 def test_server_warmup_preserves_peak_after_managed_stage_timeline():
     worker = GPUWorker.__new__(GPUWorker)
     worker._auto_residency_warmup_records = []
+    worker.pipeline = None
     residency_manager = Mock()
     residency_manager.take_warmup_phase_peaks.return_value = {
-        "0:denoise:use:transformer": 8
+        "0:denoise:use:transformer": WarmupPhasePeak(("transformer",), 8)
     }
+    residency_manager.current_device_components.return_value = ("vae",)
     device_module = Mock()
     device_module.max_memory_allocated.return_value = 9
     device_module.max_memory_reserved.return_value = 12
@@ -343,22 +371,31 @@ def test_server_warmup_preserves_peak_after_managed_stage_timeline():
         ),
     ):
         worker._record_server_warmup_memory(
-            workload=(128, 96, 9),
+            req=SimpleNamespace(metrics=None),
+            workload=(128, 96, 9, 4),
             baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
             succeeded=True,
         )
 
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 9
     assert (record.width, record.height, record.num_frames) == (128, 96, 9)
+    assert record.num_inference_steps == 4
+    assert record.phase_peak_allocated_bytes == {
+        "0:denoise:use:transformer": 8,
+        "request:untracked": 9,
+    }
+    assert record.phase_active_components["request:untracked"] == ("vae",)
 
 
 def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory():
     worker = GPUWorker.__new__(GPUWorker)
     worker._auto_residency_warmup_records = []
+    worker.pipeline = None
     residency_manager = Mock()
     residency_manager.take_warmup_phase_peaks.return_value = {
-        "0:denoise:use:transformer": 8
+        "0:denoise:use:transformer": WarmupPhasePeak(("transformer",), 8)
     }
     device_module = Mock()
     device_module.max_memory_allocated.return_value = 8
@@ -372,13 +409,16 @@ def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory()
         ),
     ):
         worker._record_server_warmup_memory(
-            workload=(64, 64, 1),
+            req=SimpleNamespace(metrics=None),
+            workload=(64, 64, 1, 1),
             baseline_allocated_bytes=3,
+            baseline_reserved_bytes=12,
             succeeded=True,
         )
 
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 8
+    assert "request:untracked" not in record.phase_peak_allocated_bytes
 
 
 def test_baseline_config_loads_per_scenario_peak_vram(tmp_path):
@@ -842,3 +882,655 @@ def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
         return
     assert "custom_denoise" in metrics.stages
     assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
+
+
+def test_server_warmup_record_keys_stage_metrics_by_registered_name():
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    stage = Mock()
+    stage._active_profile_stage_name.return_value = "RefinerStage"
+    stage._component_stage_name.return_value = "refiner"
+    worker.pipeline = SimpleNamespace(stages=[stage])
+    residency_manager = Mock()
+    residency_manager.take_warmup_phase_peaks.return_value = {
+        "0:refiner:use:transformer_2": WarmupPhasePeak(
+            ("transformer_2",), 8, used_components=("transformer_2",)
+        )
+    }
+    device_module = Mock()
+    device_module.max_memory_allocated.return_value = 8
+    device_module.max_memory_reserved.return_value = 8
+    metrics = RequestMetrics("warmup")
+    metrics.total_duration_ms = 12.0
+    metrics.stages = {"RefinerStage": 10.0}
+    metrics.steps_by_stage = {"RefinerStage": [4.0, 4.0]}
+    uses_by_stage = {"RefinerStage": {"transformer_2": {"blocks": (2,)}}}
+
+    with (
+        patch.object(torch, "get_device_module", return_value=device_module),
+        patch.object(
+            gpu_worker_module,
+            "peek_global_component_residency_manager",
+            return_value=residency_manager,
+        ),
+    ):
+        worker._record_server_warmup_memory(
+            req=SimpleNamespace(metrics=metrics),
+            workload=(64, 64, 1, 2),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
+            succeeded=True,
+            layerwise_layer_uses={"transformer_2": {"blocks": (2,)}},
+            layerwise_layer_uses_by_stage=uses_by_stage,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.stage_duration_ms == {"refiner": 10.0}
+    assert record.step_duration_ms_by_stage == {"refiner": (4.0, 4.0)}
+    assert record.layerwise_layer_uses_by_stage == {
+        "refiner": {"transformer_2": {"blocks": (2,)}}
+    }
+    # the estimator joins stage timings with the phase timeline by stage name
+    _, _, component_stages = estimate_default_workload_timing(
+        records=[record], target_units=None, target_num_inference_steps=2
+    )
+    assert component_stages == {"transformer_2": ("refiner",)}
+
+
+class _TinyTransformer(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+
+
+@pytest.mark.parametrize("calibration", [True, False])
+def test_calibration_warmup_measurements_reach_the_record(calibration, monkeypatch):
+    device_module = SimpleNamespace(
+        is_available=lambda: False,
+        max_memory_allocated=lambda: 8,
+        max_memory_reserved=lambda: 9,
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
+    req = Req(sampling_params=SamplingParams(num_inference_steps=8))
+    req.set_as_warmup(2)
+    if calibration:
+        req.metrics.suppress_stage_breakdown = False
+        req.metrics.auto_residency_calibration = True
+    model = _TinyTransformer()
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+
+    def forward(batch, args):
+        for _ in range(2):
+            model.blocks[0](torch.ones(1, 2))
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    worker.pipeline = SimpleNamespace(modules={"transformer": model}, stages=[stage])
+
+    tracker = worker._layerwise_usage_tracker(req)
+    if not calibration:
+        # the global hook stays off for warmups that do not calibrate residency
+        assert tracker is None
+        assert stage(req, stage.server_args) is req
+        assert req.metrics.stages == {}
+        return
+    try:
+        assert stage(req, stage.server_args) is req
+    finally:
+        uses, uses_by_stage = tracker.finish_with_stages()
+    with patch.object(
+        gpu_worker_module, "peek_global_component_residency_manager", return_value=None
+    ):
+        worker._record_server_warmup_memory(
+            req=req,
+            workload=(64, 64, 1, req.num_inference_steps),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=3,
+            succeeded=True,
+            layerwise_layer_uses=uses,
+            layerwise_layer_uses_by_stage=uses_by_stage,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.num_inference_steps == 2
+    # stage timing is on without perf_dump_path or stage logging
+    assert record.stage_duration_ms.keys() == {"denoise"}
+    assert record.step_duration_ms_by_stage == {"denoise": (1.0, 1.0)}
+    assert record.layerwise_layer_uses == {"transformer": {"blocks": (2,)}}
+    assert record.layerwise_layer_uses_by_stage == {
+        "denoise": {"transformer": {"blocks": (2,)}}
+    }
+
+
+@pytest.mark.parametrize("calibration", [True, False])
+def test_stage_profiler_times_and_syncs_calibration_warmups(calibration, monkeypatch):
+    synchronize = Mock()
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda: SimpleNamespace(is_available=lambda: True, synchronize=synchronize),
+    )
+    monkeypatch.setattr(perf_logger_module, "get_metrics", lambda: None)
+    metrics = RequestMetrics("warmup")
+    metrics.auto_residency_calibration = calibration
+
+    with StageProfiler("encode", perf_logger_module.logger, metrics):
+        pass
+
+    assert ("encode" in metrics.stages) is calibration
+    assert synchronize.call_count == (2 if calibration else 0)
+
+
+def _residency_report_worker(
+    *,
+    modules: dict[str, object] | None = None,
+    residency_mode=None,
+    explicit_residency_mode=None,
+    strategies: dict[str, object] | None = None,
+    h2d_bandwidth: H2DBandwidth | None = None,
+) -> GPUWorker:
+    worker = GPUWorker.__new__(GPUWorker)
+    worker.rank = 0
+    worker.is_output_rank = True
+    worker._auto_residency_reference_request_duration_ns = None
+    worker._auto_residency_reference_peak_bytes = None
+    worker._auto_residency_reference_phase_peaks = {}
+    worker._auto_residency_reference_stage_duration_ns = {}
+    worker._auto_residency_reference_component_stages = {}
+    worker._auto_residency_repeated_components = set()
+    worker._auto_residency_h2d_bandwidth = h2d_bandwidth
+    worker._cached_default_workload = None
+    worker._cached_default_workload_failed = False
+    worker.pipeline = SimpleNamespace(
+        modules={} if modules is None else modules,
+        stages=[],
+        _stage_name_mapping={},
+        component_residency_strategies={} if strategies is None else strategies,
+    )
+    mode_fn = (lambda _name: RESIDENT) if residency_mode is None else residency_mode
+    explicit_fn = (
+        (lambda _name: None)
+        if explicit_residency_mode is None
+        else explicit_residency_mode
+    )
+    host_pin_budget = HostPinBudget(available_bytes=0, reserve_bytes=0)
+    worker.server_args = SimpleNamespace(
+        num_gpus=1,
+        nnodes=1,
+        node_rank=0,
+        residency_mode=mode_fn,
+        configured_residency_mode=mode_fn,
+        explicit_residency_mode=explicit_fn,
+        component_residency_requirement=lambda _name: None,
+        auto_residency_mode=lambda _name: None,
+        ltx2_two_stage_device_mode=None,
+        layerwise_tuning_for=lambda _name, *, dit_group: (
+            0.0,
+            0.0,
+            "leading",
+            "forward",
+        ),
+        is_layerwise_residency_policy_explicit=lambda _name, *, dit_group: False,
+        pin_cpu_memory=True,
+        host_pin_budget=lambda: host_pin_budget,
+        component_quantizations=(),
+        quantization=None,
+        direct_gpu_weight_loading=False,
+        nunchaku_config=None,
+    )
+    return worker
+
+
+def _mock_device_module(
+    *, free_bytes: int, total_bytes: int, reserved: int, alloc: int
+):
+    device_module = Mock()
+    device_module.mem_get_info.return_value = (free_bytes, total_bytes)
+    device_module.memory_reserved.return_value = reserved
+    device_module.memory_allocated.return_value = alloc
+    return device_module
+
+
+def test_loaded_prequantized_checkpoint_can_use_auto_residency():
+    quantized_module = torch.nn.Module()
+    quantized_module.register_parameter(
+        "weight",
+        torch.nn.Parameter(torch.ones(1, dtype=torch.int8), requires_grad=False),
+    )
+    worker = _residency_report_worker(modules={"transformer": quantized_module})
+    device_module = _mock_device_module(
+        free_bytes=100, total_bytes=100, reserved=0, alloc=1
+    )
+
+    with patch.object(torch, "get_device_module", return_value=device_module):
+        report = worker._build_auto_residency_report(
+            workload=DefaultWorkload(
+                width=64, height=64, num_frames=1, num_inference_steps=1
+            ),
+            records=[
+                WarmupMemoryRecord(
+                    width=64,
+                    height=64,
+                    num_frames=1,
+                    baseline_allocated_bytes=1,
+                    peak_allocated_bytes=2,
+                    succeeded=True,
+                )
+            ],
+        )
+
+    assert report.skip_reason is None
+    assert any(c.component_name == "transformer" for c in report.candidates)
+
+
+def test_auto_residency_budget_respects_test_device_memory_cap(monkeypatch):
+    worker = _residency_report_worker(modules={"transformer": torch.nn.Linear(1, 1)})
+    device_module = _mock_device_module(
+        free_bytes=100 * GIB_BYTES,
+        total_bytes=140 * GIB_BYTES,
+        reserved=2 * GIB_BYTES,
+        alloc=60 * GIB_BYTES,
+    )
+    monkeypatch.setattr(
+        gpu_worker_module.envs,
+        "SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB",
+        80,
+    )
+    workload = DefaultWorkload(width=64, height=64, num_frames=1, num_inference_steps=1)
+
+    with patch.object(torch, "get_device_module", return_value=device_module):
+        report = worker._build_auto_residency_report(
+            workload=workload,
+            records=[
+                WarmupMemoryRecord(
+                    width=64,
+                    height=64,
+                    num_frames=1,
+                    baseline_allocated_bytes=1,
+                    peak_allocated_bytes=60 * GIB_BYTES,
+                    peak_reserved_bytes=62 * GIB_BYTES,
+                    phase_peak_allocated_bytes={
+                        "encode": 60 * GIB_BYTES,
+                        "denoise": 20 * GIB_BYTES,
+                    },
+                    succeeded=True,
+                )
+            ],
+        )
+
+    assert report.budget_bytes == 80 * GIB_BYTES
+    assert report.planning_headroom_correction_bytes == 2 * GIB_BYTES
+    assert report.device_transition_allocated_bytes == 60 * GIB_BYTES
+    assert report.peak_allocation_limit_bytes == 60 * GIB_BYTES
+    assert report.phase_allocation_limit_bytes == {
+        "encode": 60 * GIB_BYTES,
+        "denoise": 20 * GIB_BYTES,
+    }
+
+    for peak, encode, denoise, shortfall in [(69, 69, 25, 9), (60, 59, 25, 5)]:
+        with patch.object(torch, "get_device_module", return_value=device_module):
+            validation = worker._build_auto_residency_report(
+                workload=workload,
+                records=[
+                    WarmupMemoryRecord(
+                        width=64,
+                        height=64,
+                        num_frames=1,
+                        baseline_allocated_bytes=1,
+                        peak_allocated_bytes=peak * GIB_BYTES,
+                        peak_reserved_bytes=70 * GIB_BYTES,
+                        phase_peak_allocated_bytes={
+                            "encode": encode * GIB_BYTES,
+                            "denoise:layout:0": denoise * GIB_BYTES,
+                        },
+                        succeeded=True,
+                    )
+                ],
+                include_candidates=False,
+            )
+
+        assert validation.candidates == []
+        assert validation.estimated_peak_bytes == peak * GIB_BYTES
+        assert validation.peak_allocation_limit_bytes == 60 * GIB_BYTES
+        assert validation.phase_allocation_limit_bytes == {
+            "encode": 60 * GIB_BYTES,
+            "denoise": 20 * GIB_BYTES,
+        }
+        assert (
+            current_placement_reserve_shortfall_bytes([validation])
+            == shortfall * GIB_BYTES
+        )
+
+
+@pytest.mark.parametrize(
+    "has_pipeline,records,workload,expected_reason",
+    [
+        (
+            False,
+            [WarmupMemoryRecord(64, 64, 1, 1, 2, True)],
+            DefaultWorkload(64, 64, 1, 1),
+            "pipeline not initialized",
+        ),
+        (
+            True,
+            [],
+            DefaultWorkload(64, 64, 1, 1),
+            "no server warmup measurements",
+        ),
+        (
+            True,
+            [WarmupMemoryRecord(64, 64, 1, 1, 2, True)],
+            DefaultWorkload(None, None, 1, 1),
+            "default workload resolution unknown",
+        ),
+    ],
+)
+def test_worker_report_skip_reasons(has_pipeline, records, workload, expected_reason):
+    worker = _residency_report_worker()
+    if not has_pipeline:
+        worker.pipeline = None
+
+    report = worker._build_auto_residency_report(workload=workload, records=records)
+
+    assert report.skip_reason == expected_reason
+    assert report.estimated_peak_bytes is None
+    assert report.candidates == []
+
+
+def test_worker_skips_only_fixed_custom_residency_strategies():
+    class AutoCompatibleStrategy(ComponentResidencyStrategy):
+        def supports_auto_residency(self) -> bool:
+            return True
+
+    worker = _residency_report_worker(
+        modules={"transformer": torch.nn.Linear(1, 1)},
+        strategies={
+            "fixed": ComponentResidencyStrategy(),
+            "dynamic": AutoCompatibleStrategy(),
+        },
+    )
+    assert worker._fixed_custom_residency_strategy_names() == {"fixed"}
+
+    worker.server_args.quantization = "fp8"
+    assert worker._fixed_custom_residency_strategy_names() == {"fixed", "transformer"}
+
+
+def test_worker_report_uses_two_point_fit_and_measured_h2d_bandwidth():
+    refiner = _TinyTransformer()
+    encoder = torch.nn.Linear(128, 128)
+    modes = {"refiner": COMPONENT_OFFLOAD, "text_encoder": COMPONENT_OFFLOAD}
+    slow_bw = H2DBandwidth(
+        pinned_bytes_per_second=DEFAULT_H2D_BANDWIDTH.pinned_bytes_per_second / 2,
+        pageable_bytes_per_second=DEFAULT_H2D_BANDWIDTH.pinned_bytes_per_second / 8,
+    )
+    worker = _residency_report_worker(
+        modules={"refiner": refiner, "text_encoder": encoder},
+        residency_mode=modes.__getitem__,
+        h2d_bandwidth=slow_bw,
+    )
+    records = [
+        WarmupMemoryRecord(
+            width=64,
+            height=64,
+            num_frames=1,
+            baseline_allocated_bytes=100,
+            peak_allocated_bytes=500,
+            succeeded=True,
+            phase_peak_allocated_bytes={
+                "0:encode:use:text_encoder": 300,
+                "1:refine:use:refiner": 500,
+            },
+            phase_active_components={
+                "0:encode:use:text_encoder": ("text_encoder",),
+                "1:refine:use:refiner": ("refiner",),
+            },
+            phase_used_components={
+                "0:encode:use:text_encoder": ("text_encoder",),
+                "1:refine:use:refiner": ("refiner",),
+            },
+            layerwise_layer_uses={
+                "refiner": {"blocks": (steps,)},
+                "text_encoder": {"blocks": (2,)},
+            },
+            num_inference_steps=steps,
+            total_duration_ms=20.0 + 50.0 * steps,
+            stage_duration_ms={"encode": 10.0, "refine": 10.0 + 50.0 * steps},
+        )
+        for steps in (2, 4)
+    ]
+    workload = DefaultWorkload(
+        width=64, height=64, num_frames=1, num_inference_steps=10
+    )
+    device_module = _mock_device_module(
+        free_bytes=10 * GIB_BYTES, total_bytes=10 * GIB_BYTES, reserved=0, alloc=100
+    )
+
+    with patch.object(torch, "get_device_module", return_value=device_module):
+        report_slow = worker._build_auto_residency_report(
+            workload=workload, records=records
+        )
+        report_default = worker._build_auto_residency_report(
+            workload=workload, records=records, h2d_bandwidth=DEFAULT_H2D_BANDWIDTH
+        )
+
+    # Affine fit at N=10: encode=10ms + refine=510ms = 520ms.
+    assert report_slow.estimated_request_duration_ns == 520_000_000
+    assert worker._auto_residency_repeated_components == {"refiner"}
+    key = "text_encoder:resident"
+    assert (
+        report_slow.candidate_latency_savings_ns[key]
+        > (report_default.candidate_latency_savings_ns[key])
+    )
+
+
+def test_worker_report_oom_keeps_failed_peaks_without_freezing_reference():
+    worker = _residency_report_worker(
+        modules={"transformer": torch.nn.Linear(4, 4)},
+        residency_mode=lambda _name: RESIDENT,
+    )
+    device_module = _mock_device_module(
+        free_bytes=8 * GIB_BYTES, total_bytes=8 * GIB_BYTES, reserved=0, alloc=100
+    )
+    oom_record = WarmupMemoryRecord(
+        width=64,
+        height=64,
+        num_frames=1,
+        baseline_allocated_bytes=100,
+        peak_allocated_bytes=9 * GIB_BYTES,
+        succeeded=False,
+        phase_peak_allocated_bytes={"0:denoise:use:transformer": 9 * GIB_BYTES},
+        phase_active_components={"0:denoise:use:transformer": ("transformer",)},
+        phase_used_components={"0:denoise:use:transformer": ("transformer",)},
+    )
+    workload = DefaultWorkload(width=64, height=64, num_frames=1, num_inference_steps=4)
+
+    with patch.object(torch, "get_device_module", return_value=device_module):
+        report = worker._build_auto_residency_report(
+            workload=workload, records=[oom_record]
+        )
+
+    assert report.warmup_oom is True
+    assert report.estimated_peak_bytes == 9 * GIB_BYTES
+    assert report.peak_allocation_limit_bytes is None
+    assert report.phase_allocation_limit_bytes == {}
+    assert worker._auto_residency_reference_peak_bytes is None
+    assert worker._auto_residency_reference_request_duration_ns is None
+
+
+def test_worker_residency_helpers():
+    worker = _residency_report_worker(modules={"transformer": torch.nn.Linear(2, 2)})
+
+    # _auto_residency_all_gather: single-rank shortcut vs multi-rank collective
+    with (
+        patch.object(
+            gpu_worker_module,
+            "get_replica_group",
+            return_value=SimpleNamespace(world_size=1, cpu_group="g"),
+        ),
+        patch.object(
+            gpu_worker_module.torch.distributed, "all_gather_object"
+        ) as gather,
+    ):
+        assert worker._auto_residency_all_gather("local") == ["local"]
+        gather.assert_not_called()
+
+    def _fake_gather(output, obj, group):
+        assert group == "cpu_g"
+        output[0] = obj
+        output[1] = "peer"
+
+    with (
+        patch.object(
+            gpu_worker_module,
+            "get_replica_group",
+            return_value=SimpleNamespace(world_size=2, cpu_group="cpu_g"),
+        ),
+        patch.object(
+            gpu_worker_module.torch.distributed,
+            "all_gather_object",
+            side_effect=_fake_gather,
+        ),
+    ):
+        assert worker._auto_residency_all_gather("local") == ["local", "peer"]
+
+    # _auto_residency_modules and _invalidate_component_strategies
+    manager = Mock()
+    manager.placement_modules.return_value = {"lazy": torch.nn.Linear(1, 1)}
+    with patch.object(
+        gpu_worker_module,
+        "peek_global_component_residency_manager",
+        return_value=manager,
+    ):
+        assert set(worker._auto_residency_modules()) == {"lazy"}
+        worker._invalidate_component_strategies(["transformer"])
+    manager.invalidate_component_strategies.assert_called_once_with(["transformer"])
+
+    with patch.object(
+        gpu_worker_module, "peek_global_component_residency_manager", return_value=None
+    ):
+        assert set(worker._auto_residency_modules()) == {"transformer"}
+        worker._invalidate_component_strategies(["transformer"])
+
+
+@pytest.mark.parametrize(
+    "budget_side_effect,total_bytes,expected_headroom_gb",
+    [
+        (12 * GIB_BYTES, 80 * GIB_BYTES, 1.0),
+        (8 * GIB_BYTES, 80 * GIB_BYTES, 0.0),
+        (RuntimeError("no mem_get_info"), 16 * GIB_BYTES, 5.0),
+    ],
+)
+def test_residency_hint_uses_effective_device_budget(
+    budget_side_effect, total_bytes, expected_headroom_gb
+):
+    worker = _residency_report_worker()
+    if isinstance(budget_side_effect, Exception):
+        worker._auto_residency_budget_bytes = Mock(side_effect=budget_side_effect)
+    else:
+        worker._auto_residency_budget_bytes = Mock(return_value=budget_side_effect)
+    worker.get_can_stay_resident_components = Mock(return_value=[])
+    output = SimpleNamespace(metrics=None)
+    snapshot = SimpleNamespace(
+        peak_reserved_mb=11 * 1024,
+        peak_allocated_mb=10 * 1024,
+    )
+
+    with (
+        patch.object(
+            gpu_worker_module, "capture_memory_snapshot", return_value=snapshot
+        ),
+        patch.object(
+            current_platform, "get_device_total_memory", return_value=total_bytes
+        ),
+    ):
+        worker.do_mem_analysis(output)
+
+    worker.get_can_stay_resident_components.assert_called_once_with(
+        expected_headroom_gb
+    )
+    assert output.peak_memory_mb == 11 * 1024
+
+
+def test_get_can_stay_resident_components_ranks_offloaded_by_h2d_savings():
+    # fp32 Linear(512, 512) = 1 MiB; Linear(1024, 512) = 2 MiB.
+    modules = {
+        "vae": torch.nn.Linear(1024, 512, bias=False),
+        "text_encoder": torch.nn.Linear(512, 512, bias=False),
+        "transformer": torch.nn.Linear(1024, 512, bias=False),
+        "fixed_comp": torch.nn.Linear(1024, 512, bias=False),
+    }
+    modes = {
+        "vae": RESIDENT,
+        "text_encoder": COMPONENT_OFFLOAD,
+        "transformer": COMPONENT_OFFLOAD,
+        "fixed_comp": COMPONENT_OFFLOAD,
+    }
+    worker = _residency_report_worker(
+        modules=modules,
+        residency_mode=modes.__getitem__,
+        explicit_residency_mode=lambda name: (
+            COMPONENT_OFFLOAD if name == "transformer" else None
+        ),
+        strategies={"fixed_comp": ComponentResidencyStrategy()},
+    )
+    workload = DefaultWorkload(
+        width=64, height=64, num_frames=1, num_inference_steps=10
+    )
+    one_mib_gb = (512 * 512 * 4) / GIB_BYTES
+
+    with (
+        patch.object(
+            gpu_worker_module, "resolve_default_workload", return_value=workload
+        ) as resolve_wl,
+        patch.object(
+            gpu_worker_module,
+            "get_global_component_residency_manager",
+            return_value=SimpleNamespace(
+                components_with_mixed_use_dtypes=lambda *_args: set()
+            ),
+        ),
+        patch.object(
+            gpu_worker_module,
+            "peek_global_component_residency_manager",
+            return_value=None,
+        ),
+    ):
+        # Fits 2.5 MiB: higher-H2D transformer (2 MiB, even when explicitly
+        # offloaded) beats text_encoder (1 MiB); already-resident vae does not
+        # consume headroom and fixed_comp is excluded.
+        assert worker.get_can_stay_resident_components(one_mib_gb * 2.5) == [
+            "transformer"
+        ]
+        # Fits both offloaded components, still excluding vae and fixed_comp.
+        assert worker.get_can_stay_resident_components(one_mib_gb * 3.5) == [
+            "transformer",
+            "text_encoder",
+        ]
+        assert resolve_wl.call_count == 1
+
+    # Failed default-workload resolution is cached so repeated hints stay cheap.
+    failing_worker = _residency_report_worker()
+    with patch.object(
+        gpu_worker_module,
+        "resolve_default_workload",
+        side_effect=RuntimeError("unknown"),
+    ) as resolve_fail:
+        assert failing_worker._default_workload_for_hint() is None
+        assert failing_worker._default_workload_for_hint() is None
+        assert resolve_fail.call_count == 1

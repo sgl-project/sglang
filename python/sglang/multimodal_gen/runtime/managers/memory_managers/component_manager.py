@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Mapping, MutableMapping, Protocol, Sequence
 
+import msgspec
 import torch
 import torch.nn as nn
 
@@ -76,6 +77,40 @@ class ResidencyState:
     current_use: ComponentUse | None = None
     future_uses: tuple[ComponentUse, ...] = ()
     batch_is_warmup: bool = False
+
+
+class WarmupPhasePeak(msgspec.Struct, frozen=True):
+    """Peak allocated bytes of one warmup phase and the components it held."""
+
+    # components whose complete weights were on the device during the phase
+    active_components: tuple[str, ...]
+    allocated_bytes: int
+    used_components: tuple[str, ...] = ()
+    prefetched_components: tuple[str, ...] = ()
+    full_weight_transition_components: tuple[str, ...] = ()
+
+    def merged(self, other: "WarmupPhasePeak") -> "WarmupPhasePeak":
+        """The same phase entered twice: its larger peak, with what both held."""
+        return WarmupPhasePeak(
+            active_components=_common(self.active_components, other.active_components),
+            allocated_bytes=max(self.allocated_bytes, other.allocated_bytes),
+            used_components=_common(self.used_components, other.used_components),
+            prefetched_components=_common(
+                self.prefetched_components, other.prefetched_components
+            ),
+            full_weight_transition_components=_common(
+                self.full_weight_transition_components,
+                other.full_weight_transition_components,
+            ),
+        )
+
+
+def _common(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(sorted(set(first) & set(second)))
+
+
+def _sorted_names(names: Iterable[str]) -> tuple[str, ...]:
+    return tuple(sorted(set(names)))
 
 
 class ResidencyBatch(Protocol):
@@ -174,9 +209,11 @@ class ComponentResidencyManager:
         self._modules_seen: dict[str, nn.Module] = {}
         self._track_warmup_memory = False
         self._warmup_phase_key: str | None = None
-        # phase key -> peak allocated bytes
-        self._warmup_phase_peaks: dict[str, int] = {}
-        self._completed_warmup_phase_peaks: dict[str, int] = {}
+        # the current phase's components; its peak is filled in when it ends
+        self._warmup_phase_layout = WarmupPhasePeak((), 0)
+        self._warmup_phase_occurrences: dict[str, int] = {}
+        self._warmup_phase_peaks: dict[str, WarmupPhasePeak] = {}
+        self._completed_warmup_phase_peaks: dict[str, WarmupPhasePeak] = {}
         self._debug_requests_seen = 0
 
     @property
@@ -321,6 +358,7 @@ class ComponentResidencyManager:
             and torch.get_device_module().is_available()
         )
         self._warmup_phase_key = None
+        self._warmup_phase_occurrences = {}
         self._warmup_phase_peaks = {}
         self._completed_warmup_phase_peaks = {}
         if self._track_warmup_memory:
@@ -328,6 +366,9 @@ class ComponentResidencyManager:
             # Start the first interval without another reset so preprocessing
             # before stage 0 remains part of the placement constraints.
             self._warmup_phase_key = "request:before-stage"
+            self._warmup_phase_layout = WarmupPhasePeak(
+                self._warmup_active_components(), 0
+            )
         self._validate_explicit_nonresident_components()
 
     def _validate_explicit_nonresident_components(self) -> None:
@@ -384,6 +425,30 @@ class ComponentResidencyManager:
         self.state.next_stage_name = self._next_stage_name(stage_index)
         if self._track_warmup_memory:
             self._begin_warmup_phase(f"{stage_index}:{self.state.stage_name}:setup")
+
+    @contextmanager
+    def full_weight_transition(self, component_names: Iterable[str]) -> Iterator[None]:
+        """Measure request logic that temporarily materializes complete weights."""
+        names = _sorted_names(component_names)
+        if not self._track_warmup_memory or not names:
+            yield
+            return
+        previous_key = self._warmup_phase_key
+        previous_layout = self._warmup_phase_layout
+        self._begin_warmup_phase(
+            f"{self.state.stage_index}:{self.state.stage_name}:"
+            f"full-weight-transition:{','.join(names)}",
+            full_weight_transition_components=names,
+        )
+        try:
+            yield
+        finally:
+            if previous_key is None:
+                self._record_warmup_phase_peak()
+                self._warmup_phase_key = None
+            else:
+                # the interrupted phase continues under its own key
+                self._enter_warmup_phase(previous_key, previous_layout)
 
     def begin_stage(self) -> None:
         """Prepare a stage that declares one uninterrupted component use."""
@@ -740,7 +805,12 @@ class ComponentResidencyManager:
             )
             strategy = self.strategy_for(component_name, module)
             if self._track_warmup_memory:
-                self._begin_warmup_phase(f"request:cleanup:{component_name}")
+                # a warmup prepares preferred components for the next request
+                will_prepare = self.state.batch_is_warmup and preferred
+                self._begin_warmup_phase(
+                    f"request:cleanup:{component_name}",
+                    used_uses=(use,) if will_prepare else (),
+                )
             was_on_supported_device = self._module_on_supported_device(module)
             strategy.finish_request(module, use, self.state, preferred=preferred)
             self._empty_cache_after_large_release(
@@ -748,8 +818,9 @@ class ComponentResidencyManager:
             )
         if self._track_warmup_memory:
             self._record_warmup_phase_peak()
-            self._warmup_phase_peaks["idle"] = int(
-                torch.get_device_module().memory_allocated()
+            self._warmup_phase_peaks["idle"] = WarmupPhasePeak(
+                self._warmup_active_components(),
+                int(torch.get_device_module().memory_allocated()),
             )
             self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
         self._track_warmup_memory = False
@@ -786,11 +857,52 @@ class ComponentResidencyManager:
                     use.component_name,
                 )
 
-    def _begin_warmup_phase(self, key: str) -> None:
+    def _warmup_active_components(
+        self, active_uses: Sequence[ComponentUse] = ()
+    ) -> tuple[str, ...]:
+        # dormant layerwise modules hold only their resident window
+        components = {use.component_name for use in active_uses}
+        for component_name, module in self.pipeline.modules.items():
+            if not isinstance(module, nn.Module):
+                continue
+            if is_layerwise_offloaded_module(module):
+                continue
+            if self._module_on_supported_device(module):
+                components.add(component_name)
+        return tuple(sorted(components))
+
+    def _begin_warmup_phase(
+        self,
+        key: str,
+        *,
+        used_uses: Sequence[ComponentUse] = (),
+        prefetched_uses: Sequence[ComponentUse] = (),
+        full_weight_transition_components: tuple[str, ...] = (),
+    ) -> None:
         if not self._track_warmup_memory:
             return
+        # a phase entered again keeps its own layout instead of merging
+        occurrence = self._warmup_phase_occurrences.get(key, 0)
+        self._warmup_phase_occurrences[key] = occurrence + 1
+        if occurrence:
+            key = f"{key}:occurrence:{occurrence}"
+        layout = WarmupPhasePeak(
+            active_components=self._warmup_active_components(
+                (*used_uses, *prefetched_uses)
+            ),
+            allocated_bytes=0,
+            used_components=_sorted_names(use.component_name for use in used_uses),
+            prefetched_components=_sorted_names(
+                use.component_name for use in prefetched_uses
+            ),
+            full_weight_transition_components=full_weight_transition_components,
+        )
+        self._enter_warmup_phase(key, layout)
+
+    def _enter_warmup_phase(self, key: str, layout: WarmupPhasePeak) -> None:
         self._record_warmup_phase_peak()
         self._warmup_phase_key = key
+        self._warmup_phase_layout = layout
         torch.get_device_module().reset_peak_memory_stats()
 
     def _begin_warmup_transition(
@@ -802,13 +914,15 @@ class ComponentResidencyManager:
         upcoming_name = upcoming.component_name if upcoming is not None else "idle"
         self._begin_warmup_phase(
             f"{self.state.stage_index}:{self.state.stage_name}:transition:"
-            f"{previous_name}->{upcoming_name}"
+            f"{previous_name}->{upcoming_name}",
+            used_uses=tuple(use for use in (previous, upcoming) if use is not None),
         )
 
     def _begin_warmup_use(self, use: ComponentUse) -> None:
         phase = use.phase or use.component_name
         self._begin_warmup_phase(
-            f"{self.state.stage_index}:{self.state.stage_name}:use:{phase}"
+            f"{self.state.stage_index}:{self.state.stage_name}:use:{phase}",
+            used_uses=(use,),
         )
 
     def _begin_warmup_between_uses(self) -> None:
@@ -819,23 +933,32 @@ class ComponentResidencyManager:
     def _begin_warmup_prefetch(self, use: ComponentUse) -> None:
         phase = use.phase or use.component_name
         self._begin_warmup_phase(
-            f"{self.state.stage_index}:{self.state.stage_name}:prefetch:{phase}"
+            f"{self.state.stage_index}:{self.state.stage_name}:prefetch:{phase}",
+            used_uses=(self._active_use,) if self._active_use is not None else (),
+            prefetched_uses=(use,),
         )
 
     def _record_warmup_phase_peak(self) -> None:
         if not self._track_warmup_memory or self._warmup_phase_key is None:
             return
-        peak = int(torch.get_device_module().max_memory_allocated())
+        peak = msgspec.structs.replace(
+            self._warmup_phase_layout,
+            allocated_bytes=int(torch.get_device_module().max_memory_allocated()),
+        )
         previous = self._warmup_phase_peaks.get(self._warmup_phase_key)
         self._warmup_phase_peaks[self._warmup_phase_key] = (
-            peak if previous is None else max(previous, peak)
+            peak if previous is None else previous.merged(peak)
         )
 
-    def take_warmup_phase_peaks(self) -> dict[str, int]:
+    def take_warmup_phase_peaks(self) -> dict[str, WarmupPhasePeak]:
         """Return and clear the most recently completed warmup phase peaks."""
         peaks = self._completed_warmup_phase_peaks
         self._completed_warmup_phase_peaks = {}
         return peaks
+
+    def current_device_components(self) -> tuple[str, ...]:
+        """Components whose complete module is on the device now."""
+        return self._warmup_active_components()
 
     def stage_name(self, stage: ComponentResidencyStage) -> str:
         return self._stage_names_by_id.get(id(stage), stage.__class__.__name__)
