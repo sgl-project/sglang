@@ -26,16 +26,17 @@ from typing import Dict, List, Optional
 CASE_LIST_TO_SUITE = {
     "ONE_GPU_CASES": "1-gpu",
     "ONE_GPU_MODELOPT_FP8_CASES": "1-gpu",
+    "ONE_GPU_5090_CASES": "1-gpu-5090",
     "ONE_GPU_B200_CASES": "1-gpu-b200",
     "TWO_GPU_CASES": "2-gpu",
 }
 
 # Only these H100 cases can be deferred. Every other case and standalone file
-# runs on the usual cadence, including the Klein Base regression on the 5090.
+# runs on the usual cadence, and the 5090 canary cases run exclusively on the
+# 1-gpu-5090 lane.
 H100_MODEL_CASES = {
     "qwen": {"qwen_image_edit_ti2i"},
     "wan": {"wan2_1_t2v_14b_2gpu", "wan2_1_i2v_14b_480P_2gpu"},
-    "flux": {"flux_2_klein_base_image_t2i"},
 }
 
 # Recognize model-specific modules only. Shared encoders, VAEs, kernels,
@@ -122,6 +123,7 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
 
     def __init__(self):
         self.cases: Dict[str, List[str]] = {}  # list_name -> [case_id, ...]
+        self.case_id_sequences: Dict[str, List[str]] = {}
         self.factory_case_ids: Dict[str, str] = {}
         # case_id -> the DiffusionTestCase(...) calls that build it
         self.case_calls: Dict[str, List[ast.Call]] = {}
@@ -135,6 +137,12 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
                 self.factory_case_ids[stmt.name] = case_id
 
         self.generic_visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
 
     def visit_Expr(self, node: ast.Expr):
         """Handle ``LIST.append(...)`` mutations at any nesting level.
@@ -165,16 +173,32 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
     def _process_assignment(self, targets: List[ast.AST], value: ast.AST):
         """Process an assignment to extract case IDs."""
         for target in targets:
-            if isinstance(target, ast.Name):
-                list_name = target.id
-                case_ids = self._extract_case_ids(value)
-                if case_ids is not None:
-                    self.cases[list_name] = case_ids
+            if not isinstance(target, ast.Name):
+                continue
+            list_name = target.id
+            if list_name.isupper() and list_name not in CASE_LIST_TO_SUITE:
+                string_ids = self._extract_string_ids(value)
+                if string_ids is not None:
+                    self.case_id_sequences[list_name] = string_ids
+                    if string_ids or not isinstance(value, ast.List):
+                        continue
+            case_ids = self._extract_case_ids(value)
+            if case_ids is not None:
+                self.cases[list_name] = case_ids
 
     def _process_aug_assignment(self, target: ast.AST, op: ast.AST, value: ast.AST):
         """Process `+=` style assignment to merge case lists."""
         if not isinstance(target, ast.Name) or not isinstance(op, ast.Add):
             return
+
+        if target.id in self.case_id_sequences:
+            rhs_string_ids = self._extract_string_ids(value)
+            if rhs_string_ids is not None:
+                self.case_id_sequences[target.id] = [
+                    *self.case_id_sequences[target.id],
+                    *rhs_string_ids,
+                ]
+                return
 
         if isinstance(value, ast.Name):
             target_suite = CASE_LIST_TO_SUITE.get(target.id)
@@ -183,11 +207,9 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
                 return
 
         rhs_case_ids = self._extract_case_ids(value)
-        if rhs_case_ids is None:
-            return
-
-        lhs_case_ids = self.cases.get(target.id, [])
-        self.cases[target.id] = [*lhs_case_ids, *rhs_case_ids]
+        if rhs_case_ids is not None:
+            lhs_case_ids = self.cases.get(target.id, [])
+            self.cases[target.id] = [*lhs_case_ids, *rhs_case_ids]
 
     def _process_expr(self, node: ast.AST):
         """Process list mutation calls such as `ONE_GPU_CASES.append(...)`."""
@@ -223,6 +245,53 @@ class DiffusionTestCaseVisitor(ast.NodeVisitor):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left_ids = self._extract_case_ids(node.left)
             right_ids = self._extract_case_ids(node.right)
+            if left_ids is None or right_ids is None:
+                return None
+            return [*left_ids, *right_ids]
+
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_select_5090_canary_cases"
+        ):
+            arg_node = None
+            if len(node.args) == 1 and not node.keywords:
+                arg_node = node.args[0]
+            elif (
+                not node.args
+                and len(node.keywords) == 1
+                and node.keywords[0].arg == "case_ids"
+            ):
+                arg_node = node.keywords[0].value
+            if arg_node is not None:
+                return self._extract_string_ids(arg_node)
+
+        return None
+
+    def _extract_string_ids(self, node: ast.AST) -> Optional[List[str]]:
+        """Extract a sequence of string literal case IDs."""
+        if isinstance(node, (ast.Tuple, ast.List)):
+            string_ids = []
+            for elt in node.elts:
+                if isinstance(elt, ast.Starred):
+                    starred_ids = self._extract_string_ids(elt.value)
+                    if starred_ids is None:
+                        return None
+                    string_ids.extend(starred_ids)
+                elif isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    string_ids.append(elt.value)
+                else:
+                    return None
+            return string_ids
+
+        if isinstance(node, ast.Name):
+            if node.id not in self.case_id_sequences:
+                return None
+            return list(self.case_id_sequences[node.id])
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left_ids = self._extract_string_ids(node.left)
+            right_ids = self._extract_string_ids(node.right)
             if left_ids is None or right_ids is None:
                 return None
             return [*left_ids, *right_ids]
@@ -424,6 +493,16 @@ def get_case_est_time(case_id: str, baselines: Dict[str, float]) -> float:
     return baselines.get(case_id, DEFAULT_EST_TIME_SECONDS)
 
 
+def _parse_case_config(config_path: Path) -> DiffusionTestCaseVisitor:
+    with open(config_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    tree = ast.parse(content, filename=str(config_path))
+    visitor = DiffusionTestCaseVisitor()
+    visitor.visit(tree)
+    return visitor
+
+
 def parse_testcase_configs(config_path: Path) -> Dict[str, List[str]]:
     """
     Parse a diffusion case config file to extract case IDs.
@@ -432,14 +511,7 @@ def parse_testcase_configs(config_path: Path) -> Dict[str, List[str]]:
         Dictionary mapping list name to case IDs.
         e.g., {"ONE_GPU_CASES": ["qwen_image_t2i", ...], ...}
     """
-    with open(config_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    tree = ast.parse(content, filename=str(config_path))
-    visitor = DiffusionTestCaseVisitor()
-    visitor.visit(tree)
-
-    return visitor.cases
+    return _parse_case_config(config_path).cases
 
 
 def parse_standalone_data(
@@ -497,7 +569,13 @@ def collect_diffusion_suites(
         Dictionary mapping suite name to DiffusionSuiteInfo.
     """
     # Parse case IDs from the single source case config.
-    case_lists = parse_testcase_configs(case_config_path)
+    visitor = _parse_case_config(case_config_path)
+    case_lists = visitor.cases
+    # 5090 canary cases run with calibrated baselines on 1-gpu-5090, so exclude
+    # them from the CUDA H100 1-gpu suite while keeping ONE_GPU_CASES intact.
+    excluded_from_1gpu = set(
+        visitor.case_id_sequences.get("ONE_GPU_5090_CANARY_CASE_IDS", ())
+    )
 
     # STANDALONE_FILES is defined next to the cases.
     standalone_files, standalone_est_times = parse_standalone_data(case_config_path)
@@ -525,7 +603,8 @@ def collect_diffusion_suites(
                 est_time=get_case_est_time(cid, baselines),
             )
             for cid in case_ids
-            if suite not in ("1-gpu", "2-gpu") or cid not in deferred
+            if (suite != "1-gpu" or cid not in excluded_from_1gpu)
+            and (suite not in ("1-gpu", "2-gpu") or cid not in deferred)
         ]
 
         if suite not in suites:
