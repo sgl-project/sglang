@@ -6,12 +6,12 @@ use dynamo_renderer::kimi_k3::KimiK3Formatter;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, RenderedPrompt};
 use serde_json::{Map, Value, json};
 
-use super::pydantic_dump::{engine_message, tool_arguments};
+use super::pydantic_dump::{engine_message, tool_arguments, validate_tool_call_names};
 use super::schema_types::normalize_json_schema_types;
 use super::template_context::prints_unlike_python;
-use crate::chat_protocol::pydantic_bool;
+use crate::chat_protocol::{is_media_part_type, pydantic_bool};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
 use crate::render::RenderError;
-use crate::render::reasoning::{requested_effort, requested_thinking};
 
 const IMAGE_PLACEHOLDER: &str = "<|kimi_image_placeholder|>";
 const THINKING_EFFORTS: [&str; 3] = ["low", "high", "max"];
@@ -38,7 +38,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(&message)))
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -81,9 +81,10 @@ pub(crate) fn render(
             .as_str()
             .is_some_and(|effort| THINKING_EFFORTS.contains(&effort))
     };
+    let request_effort = normalized_request_effort(request)?;
     let effort = kwargs_effort
         .as_ref()
-        .or_else(|| requested_effort(request))
+        .or(request_effort.as_ref())
         .or_else(|| defaults.get("reasoning_effort").filter(|e| !e.is_null()));
     // The tokenizer's default is `max`.
     let thinking_effort = match kwargs.get("thinking_effort") {
@@ -105,14 +106,6 @@ pub(crate) fn render(
     };
     // `_effective_tools`: the request's and system turns' declarations.
     let has_tools = tools.is_some() || messages.iter().any(|m| m.get("tools").is_some());
-    // `_validate_request` rejects a required choice without tools.
-    if !has_tools
-        && request["tool_choice"]
-            .as_str()
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("required"))
-    {
-        return Err("tool_choice required needs tools".into());
-    }
     // The encoder renders tool_choice="none" with or without tools, so a
     // client's explicit "none" reaches it either way. The "none" SGLang fills
     // in for a request without tools is never in the body, so it does not.
@@ -180,15 +173,20 @@ pub(crate) fn render(
 /// `_prepare_kimi_k3_messages` on one dumped message, after
 /// `normalize_assistant_tool_call_arguments(strict=False)`.
 fn prepare_message(mut message: Value) -> Result<Value, RenderError> {
+    validate_tool_call_names(&message)?;
     if let Some(parts) = message["content"].as_array_mut() {
         // Media expands into image tokens only on the engine.
-        if parts.iter().any(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("image_url" | "video_url" | "audio_url" | "input_audio")
-            )
-        }) {
+        if parts
+            .iter()
+            .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
+        {
             return Err(RenderError::Declined("Kimi K3 media".into()));
+        }
+        if parts
+            .iter()
+            .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+        {
+            return Err(RenderError::Declined("thinking content parts".into()));
         }
         parts.retain(|part| part["type"] == "text");
     }
@@ -344,5 +342,136 @@ impl OAIChatLikeRequest for KimiRequest {
 
     fn chat_template_args(&self) -> Option<&HashMap<String, Value>> {
         Some(&self.args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use crate::render::{ChatFormatter, TemplateError};
+
+    #[test]
+    fn assistant_reasoning_alias_reaches_kimi_k3_renderer() {
+        let defaults = HashMap::new();
+        let with_alias = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Answer", "reasoning": "Plan"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let with_canonical = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Answer", "reasoning_content": "Plan"},
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let alias_prompt = ChatFormatter::KimiK3
+            .render_request(with_alias, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        let canonical_prompt = ChatFormatter::KimiK3
+            .render_request(with_canonical, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(alias_prompt, canonical_prompt);
+
+        let precedence = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {
+                    "role": "assistant",
+                    "content": "Answer",
+                    "reasoning_content": "Plan",
+                    "reasoning": "Ignored",
+                },
+                {"role": "user", "content": "Follow up"},
+            ]
+        });
+        let precedence_prompt = ChatFormatter::KimiK3
+            .render_request(precedence, &defaults)
+            .unwrap()
+            .0
+            .into_text();
+        assert_eq!(precedence_prompt, canonical_prompt);
+    }
+
+    #[test]
+    fn assistant_tool_call_requires_non_empty_function_name() {
+        let defaults = HashMap::new();
+        for function in [
+            json!({"arguments": "{}"}),
+            json!({"name": "", "arguments": "{}"}),
+        ] {
+            let request = json!({
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                    },
+                    {"role": "user", "content": "Next"},
+                ]
+            });
+            let err = ChatFormatter::KimiK3
+                .render_request(request, &defaults)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Renderer { ref message }
+                        if message.contains("'function.name' is required")
+                ),
+                "expected missing function.name error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn off_effort_matches_none_and_invalid_request_effort_fails() {
+        let formatter = ChatFormatter::KimiK3;
+        let none_req = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "none",
+        });
+        let off_req = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "off",
+        });
+        let (none_prompt, _) = formatter.render_request(none_req, &HashMap::new()).unwrap();
+        let (off_prompt, _) = formatter.render_request(off_req, &HashMap::new()).unwrap();
+        assert_eq!(off_prompt.into_text(), none_prompt.into_text());
+
+        let invalid = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "bogus",
+        });
+        match formatter.render_request(invalid, &HashMap::new()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("invalid reasoning effort"), "{message}");
+            }
+            other => panic!("expected invalid effort error, got {other:?}"),
+        }
+
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tool_choice": "required",
+        });
+        match formatter.render_request(required_without_tools, &HashMap::new()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(
+                    message,
+                    "Tools cannot be empty if tool choice is set to required."
+                );
+            }
+            other => panic!("expected required-without-tools error, got {other:?}"),
+        }
     }
 }

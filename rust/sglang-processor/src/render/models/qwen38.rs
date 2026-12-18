@@ -6,15 +6,15 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     decline_reserved_kwargs, join_text_parts, prepare_model_jinja_args, prints_unlike_python,
     render_model_jinja, template_tools,
 };
+use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
-
-const MEDIA_PARTS: &[&str] = &["image_url", "video_url", "audio_url", "input_audio"];
-
 /// What the template raises on a developer turn, which Dynamo would fold into
 /// the system turn.
 pub(crate) const DEVELOPER_ERROR: &str = "Unexpected message role.";
@@ -50,7 +50,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -89,22 +89,26 @@ pub(crate) fn render(
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
 fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        dump_tool_calls(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
     if parts
         .iter()
-        .any(|part| MEDIA_PARTS.contains(&part["type"].as_str().unwrap_or_default()))
+        .any(|part| part["type"].as_str().is_some_and(is_media_part_type))
     {
         return Err(RenderError::Declined("Qwen3.8 media".into()));
+    }
+    if parts
+        .iter()
+        .any(|part| matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
+    {
+        return Err(RenderError::Declined("thinking content parts".into()));
     }
     // Strings keep only text parts, parts lists also tool references; strings and a
     // tool result's text parts join with spaces.
@@ -129,28 +133,6 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         kept.into()
     };
     Ok(message)
-}
-
-/// `FunctionResponse.model_dump()`, after `normalize_assistant_tool_call_arguments(strict=True)`:
-/// each function as its name and arguments, null when unset, and string arguments
-/// parsed to a JSON object.
-fn dump_tool_calls(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for function in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function"))
-    {
-        let arguments = match &function["arguments"] {
-            Value::String(text) => serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?,
-            arguments => arguments.clone(),
-        };
-        *function = json!({"name": function["name"], "arguments": arguments});
-    }
-    Ok(())
 }
 
 /// Whether the template's `trim` of the message's text differs: Python's also strips

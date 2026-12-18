@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::Value;
 
-use super::pydantic_dump::{continues_final_message, engine_message, parse_tool_arguments};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     CONTEXT_TOKENS, decline_reserved_kwargs, has_negative_zero, prepare_model_jinja_args,
     render_model_jinja, template_tools,
@@ -40,9 +42,9 @@ pub(crate) fn render(
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
-    let prefix = split_beam_continuation(&mut messages, continuing);
+    let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
         return Err("no messages to render".into());
     }
@@ -58,28 +60,11 @@ pub(crate) fn render(
 }
 
 fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
     messages.into_iter().map(template_message).collect()
-}
-
-fn split_beam_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
-    let Some(last) = messages.last_mut().filter(|m| m["role"] == "assistant") else {
-        return String::new();
-    };
-    let Some(content) = last["content"].as_str().map(str::to_owned) else {
-        return String::new();
-    };
-    if continuing {
-        messages.pop();
-        return content;
-    }
-    if last["reasoning_content"].is_null() {
-        *last = serde_json::json!({"role": "user", "content": content});
-    }
-    String::new()
 }
 
 fn template_message(mut message: Value) -> Result<Value, RenderError> {
@@ -107,9 +92,88 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("Beam media".into()));
             }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
+            }
             _ => {}
         }
     }
     message["content"] = texts.join(" ").into();
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use crate::render::{ChatFormatter, TemplateError};
+
+    #[test]
+    fn trailing_assistant_reasoning_and_alias_match_python() {
+        let template = concat!(
+            "{#- <|channel|> <rfl:parameter -#}",
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.reasoning_content is defined %}[think]{{ m.reasoning_content }}[/think]{% endif %}",
+            "{{ m.content }}{% endfor %}",
+            "{% if add_generation_prompt %}<assistant>{% endif %}"
+        );
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+
+        let no_reasoning = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(no_reasoning, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<user>Partial<assistant>"
+        );
+
+        let with_reasoning_explicit_false = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Partial", "reasoning_content": "Thought"},
+            ],
+            "continue_final_message": false,
+        });
+        assert_eq!(
+            formatter
+                .render_request(with_reasoning_explicit_false, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]Thought[/think]Partial<assistant>"
+        );
+
+        let with_alias = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Partial", "reasoning": "R"},
+        ]});
+        assert_eq!(
+            formatter
+                .render_request(with_alias, &HashMap::new())
+                .unwrap()
+                .0
+                .into_text(),
+            "<user>Hi<assistant>[think]R[/think]Partial<assistant>"
+        );
+
+        let missing_fn_name = json!({"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "", "arguments": "{}"}},
+            ]},
+        ]});
+        assert!(matches!(
+            formatter.render_request(missing_fn_name, &HashMap::new()),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("'function.name' is required")
+        ));
+    }
 }
