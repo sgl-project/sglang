@@ -34,15 +34,13 @@ class Prediction(msgspec.Struct, frozen=True, kw_only=True):
 class ExpertPredictor(Protocol):
     """Predicts the experts a following layer will route to."""
 
-    def predict(self, ctx: PredictContext) -> Optional[Prediction]:
-        ...
+    def predict(self, ctx: PredictContext) -> Optional[Prediction]: ...
 
 
 class PredictionHandle(Protocol):
     """A prediction started asynchronously; ``result`` waits only for its own stream."""
 
-    def result(self) -> Optional[Prediction]:
-        ...
+    def result(self) -> Optional[Prediction]: ...
 
 
 class _ReadyPrediction:
@@ -75,9 +73,7 @@ class _AsyncNextLayerPrediction:
         # routed ids), so the event has already completed; avoid a second host stall.
         if not self._event.query():
             self._event.synchronize()
-        experts = _ranked_from_logits(
-            self._logits_cpu, self._width, self._num_experts
-        )
+        experts = _ranked_from_logits(self._logits_cpu, self._width, self._num_experts)
         return Prediction(layer_id=self._target, experts=experts)
 
 
@@ -129,7 +125,11 @@ class NextLayerRouterPredictor:
     def _target_and_weight(self, ctx: PredictContext):
         target = ctx.layer_id + 1
         weight = self._gate_lookup(target)
-        if weight is None or ctx.hidden_states is None or ctx.hidden_states.shape[0] == 0:
+        if (
+            weight is None
+            or ctx.hidden_states is None
+            or ctx.hidden_states.shape[0] == 0
+        ):
             return None, None
         return target, weight
 
@@ -159,9 +159,7 @@ class NextLayerRouterPredictor:
         if self._done_event is None:
             self._done_event = npu.Event()
         done = self._done_event
-        logits_cpu = self._host_buffer(
-            (ctx.hidden_states.shape[0], weight.shape[0])
-        )
+        logits_cpu = self._host_buffer((ctx.hidden_states.shape[0], weight.shape[0]))
         logits = F.linear(ctx.hidden_states, weight)
         logits_cpu.copy_(logits, non_blocking=True)
         done.record(npu.current_stream())
@@ -198,7 +196,9 @@ class _SyncHandle:
         return self._prediction
 
 
-def start_prediction(predictor: ExpertPredictor, ctx: PredictContext) -> PredictionHandle:
+def start_prediction(
+    predictor: ExpertPredictor, ctx: PredictContext
+) -> PredictionHandle:
     if isinstance(predictor, NextLayerRouterPredictor):
         return predictor.start(ctx)
     return _SyncHandle(predictor.predict(ctx))

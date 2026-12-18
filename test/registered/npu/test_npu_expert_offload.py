@@ -153,7 +153,8 @@ class TestNpuExpertOffload(CustomTestCase):
             self.assertEqual(method.num_resident, NUM_RESIDENT)
             self.assertEqual(method.num_slots, NUM_RESIDENT + NUM_STAGING)
             self.assertLessEqual(
-                method.metrics()["device_bytes"], (NUM_RESIDENT + NUM_STAGING) * page_bytes
+                method.metrics()["device_bytes"],
+                (NUM_RESIDENT + NUM_STAGING) * page_bytes,
             )
 
         steps = _make_steps(gate)
@@ -165,31 +166,39 @@ class TestNpuExpertOffload(CustomTestCase):
             torch.npu.synchronize()
             t0 = time.perf_counter()
             h = x.npu()
-            h = methods[0].apply(
-                layers[0],
-                StandardDispatchOutput(
-                    hidden_states=h,
-                    hidden_states_scale=None,
-                    topk_output=StandardTopKOutput(
-                        topk_weights=weights0.npu(),
-                        topk_ids=ids0.npu(),
-                        router_logits=None,
+            h = (
+                methods[0]
+                .apply(
+                    layers[0],
+                    StandardDispatchOutput(
+                        hidden_states=h,
+                        hidden_states_scale=None,
+                        topk_output=StandardTopKOutput(
+                            topk_weights=weights0.npu(),
+                            topk_ids=ids0.npu(),
+                            router_logits=None,
+                        ),
                     ),
-                ),
-            ).hidden_states
+                )
+                .hidden_states
+            )
             layer0_outputs.append(h.cpu().float())
-            out = methods[1].apply(
-                layers[1],
-                StandardDispatchOutput(
-                    hidden_states=h,
-                    hidden_states_scale=None,
-                    topk_output=StandardTopKOutput(
-                        topk_weights=weights1.npu(),
-                        topk_ids=ids1.npu(),
-                        router_logits=None,
+            out = (
+                methods[1]
+                .apply(
+                    layers[1],
+                    StandardDispatchOutput(
+                        hidden_states=h,
+                        hidden_states_scale=None,
+                        topk_output=StandardTopKOutput(
+                            topk_weights=weights1.npu(),
+                            topk_ids=ids1.npu(),
+                            router_logits=None,
+                        ),
                     ),
-                ),
-            ).hidden_states
+                )
+                .hidden_states
+            )
             torch.npu.synchronize()
             elapsed += time.perf_counter() - t0
             outputs.append(out.cpu().float())
@@ -231,9 +240,7 @@ class TestNpuExpertOffload(CustomTestCase):
 
         # 3. Prefetching removes layer-1 demand H2D traffic under equal capacity.
         layer1_on = on_demand_metrics["layers"]["1"]
-        self.assertLess(
-            layer1["demand_h2d_bytes"], layer1_on["demand_h2d_bytes"]
-        )
+        self.assertLess(layer1["demand_h2d_bytes"], layer1_on["demand_h2d_bytes"])
         self.assertEqual(
             prefetch_metrics["layers"]["0"]["device_bytes"],
             (NUM_RESIDENT + NUM_STAGING) * page_bytes,

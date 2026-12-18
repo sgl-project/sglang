@@ -29,8 +29,8 @@ from sglang.srt.layers.moe.expert_offload.predictor import (
     start_prediction,
 )
 from sglang.srt.layers.moe.expert_offload.transfer import TransferEngine
+from sglang.srt.layers.moe.token_dispatcher.base import CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import (
-    CombineInput,
     StandardCombineInput,
     StandardDispatchOutput,
 )
@@ -142,9 +142,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         config = manager.config()
         host = {"w13": layer.w13_weight.data, "w2": layer.w2_weight.data}
         if all(tensor.device.type == "cpu" for tensor in host.values()):
-            self.host_tables = {
-                name: _pin(tensor) for name, tensor in host.items()
-            }
+            self.host_tables = {name: _pin(tensor) for name, tensor in host.items()}
         page_bytes = sum(
             table[0].numel() * table.element_size()
             for table in self.host_tables.values()
@@ -227,9 +225,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         return resident, staging, None
 
     # ------------------------------------------------------------------ forward
-    def apply(
-        self, layer, dispatch_output: StandardDispatchOutput
-    ) -> CombineInput:
+    def apply(self, layer, dispatch_output: StandardDispatchOutput) -> CombineInput:
         x = dispatch_output.hidden_states
         topk_output = dispatch_output.topk_output
         if not TopKOutputChecker.format_is_standard(topk_output):
@@ -327,9 +323,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
         if not masked:
             return slot_ids, topk_weights
         in_wave = torch.zeros(self.num_experts, dtype=torch.bool, device=self.device)
-        in_wave[
-            torch.tensor(wave.experts, dtype=torch.long, device=self.device)
-        ] = True
+        in_wave[torch.tensor(wave.experts, dtype=torch.long, device=self.device)] = True
         weights = topk_weights * in_wave[topk_ids].to(topk_weights.dtype)
         return slot_ids, weights
 
@@ -345,9 +339,7 @@ class NpuExpertOffloadMoEMethod(FusedMoEMethodBase):
     def prefetch(self, experts) -> None:
         config = get_offload_manager().config()
         max_pages = (
-            config.max_prefetch
-            if config.max_prefetch is not None
-            else self.num_staging
+            config.max_prefetch if config.max_prefetch is not None else self.num_staging
         )
         plan = self.cache.plan_prefetch(
             experts=experts, max_pages=min(max_pages, self.num_staging)

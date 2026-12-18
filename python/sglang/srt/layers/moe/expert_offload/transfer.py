@@ -10,7 +10,6 @@ No method synchronizes the device except the sampled wait measurement.
 
 from __future__ import annotations
 
-import contextlib
 from typing import Iterable, Optional, Sequence
 
 import msgspec
@@ -152,11 +151,11 @@ class TransferEngine:
         self.counters.d2d_bytes += pages * self.page_bytes
 
     # ------------------------------------------------------------------ sync
-    def wait_compute(
-        self, slots: Iterable[int], compute_stream=None
-    ) -> None:
+    def wait_compute(self, slots: Iterable[int], compute_stream=None) -> None:
         """Order the compute stream after the pending transfer writes of ``slots``."""
-        compute = compute_stream if compute_stream is not None else self._api.current_stream()
+        compute = (
+            compute_stream if compute_stream is not None else self._api.current_stream()
+        )
         pending = [
             self._active[slot]
             for slot in slots
@@ -199,7 +198,9 @@ class TransferEngine:
 
     def mark_compute_done(self, slots: Iterable[int], compute_stream=None) -> None:
         """Record that compute has read ``slots``; a later write to them waits on this."""
-        compute = compute_stream if compute_stream is not None else self._api.current_stream()
+        compute = (
+            compute_stream if compute_stream is not None else self._api.current_stream()
+        )
         event = self._acquire_compute_event()
         event.record(compute)
         for slot in slots:

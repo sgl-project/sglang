@@ -252,9 +252,7 @@ class TestPagedExpertCache(CustomTestCase):
 
     def test_validation(self):
         with self.assertRaises(ValueError):
-            PagedExpertCache(
-                num_experts=4, num_resident=0, num_staging=1, page_bytes=1
-            )
+            PagedExpertCache(num_experts=4, num_resident=0, num_staging=1, page_bytes=1)
         with self.assertRaises(ValueError):
             PagedExpertCache(
                 num_experts=4,
@@ -313,9 +311,7 @@ class TestPredictors(CustomTestCase):
     def test_history_and_none(self):
         topk_ids = torch.tensor([[3, 1], [1, 0]])
         history = RouteHistoryPredictor()
-        ctx = PredictContext(
-            layer_id=0, hidden_states=None, topk_ids=topk_ids, top_k=2
-        )
+        ctx = PredictContext(layer_id=0, hidden_states=None, topk_ids=topk_ids, top_k=2)
         prediction = history.predict(ctx)
         self.assertEqual(prediction.experts, (0, 1, 3))
         self.assertEqual(prediction.layer_id, 1)
