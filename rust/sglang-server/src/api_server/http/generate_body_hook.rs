@@ -112,5 +112,6 @@ impl std::fmt::Debug for DeferredRefusal {
 /// Set in a [`GenerateBodyHook`]'s `extensions` for the MM processor: a
 /// single (non-batch) request with media carries it as
 /// [`MmIngress::context`](crate::MmIngress::context); any other drops it.
+/// An in-process [`crate::MultimodalProcessing`] takes one too.
 #[derive(Clone, Debug)]
 pub struct MmRequestContext(pub Arc<dyn Any + Send + Sync>);

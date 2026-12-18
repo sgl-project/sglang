@@ -724,6 +724,32 @@ pub enum RequestKind {
     /// through the request's own sink with one `TokenIds` payload. It never
     /// reaches a detok shard, so it is not registered with one.
     Tokenize(TokenizeInput),
+    /// Internal service call: run a generate request's multimodal processing
+    /// and nothing after it. Walks a generate request's FSM (its ids given,
+    /// so `Tokenizing` is a no-op) through the MM pool and the final-id
+    /// checks to `Queued`, where intake answers it through its own sink with
+    /// one `Processed` (the expanded ids and the feature buffers) instead of
+    /// pushing it to the scheduler. It never reaches a detok shard, so it is
+    /// not registered with one.
+    ProcessMultimodal { request: Box<GenerateRequest> },
+}
+
+impl RequestKind {
+    /// The generate request of a `Generate` or a `ProcessMultimodal`.
+    pub fn generate(&self) -> Option<&GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// [`Self::generate`], mutably.
+    pub fn generate_mut(&mut self) -> Option<&mut GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
