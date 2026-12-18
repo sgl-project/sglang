@@ -172,7 +172,7 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                     dispatch.call_args.kwargs.get("threads", 256), expected_threads
                 )
                 expected = stock(q[None, :rows], kv[None], indices_slice[None])
-                # Compare BF16 bits, including masked-row NaNs and signed zeros.
+                # Compare BF16 bits, including fully masked rows and signed zeros.
                 torch.testing.assert_close(
                     result.view(torch.int16), expected.view(torch.int16), atol=0, rtol=0
                 )
@@ -267,7 +267,9 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                 indices = torch.full(
                     (tokens, 1, topk), -1, device="cuda", dtype=torch.int32
                 )
-                indices[..., 64:77] = torch.arange(1, 14, device="cuda")
+                # Row zero is fully masked. Its numerator and denominator
+                # would both be zero without a guarded final normalization.
+                indices[1:, :, 64:77] = torch.arange(1, 14, device="cuda")
                 self.assertFalse(
                     tilelang_kernel._use_cuda_bf16_split(
                         num_tokens=tokens, num_heads=heads
@@ -293,6 +295,8 @@ class TestTileLangDSAZeroRope(CustomTestCase):
                         q, kv, indices, scale, d_v=d_v
                     )
                 for poison in (float("nan"), float("inf")):
+                    # Move the all-masked row without changing the graph bucket.
+                    indices.copy_(indices.roll(1, dims=0))
                     q.normal_()
                     kv[1:-1].normal_()
                     kv[0].fill_(poison)

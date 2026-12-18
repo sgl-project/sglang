@@ -306,7 +306,9 @@ def sparse_attention_fwd_kernel_v1(
                 T.copy(acc_s, S_shared)
                 T.gemm(S_shared, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
 
-            # Rescale
+            # A fully padded query has a zero accumulator and no softmax mass.
+            for h_i in T.Parallel(H_per_block):
+                sumexp[h_i] = T.if_then_else(sumexp[h_i] == 0.0, 1.0, sumexp[h_i])
             for h_i, d_i in T.Parallel(H_per_block, D):
                 acc_o[h_i, d_i] /= sumexp[h_i]
             for h_i in T.Parallel(H_per_block):
@@ -560,8 +562,9 @@ def sparse_attention_fwd_kernel_v2(
                     T.barrier_arrive(bar_sScale_and_sS_ready)
                     T.barrier_arrive(bar_k_1_free[0])
 
-                # Rescale
+                # Both halves must use the same safe divisor for padded queries.
                 for h_i in T.Parallel(H_per_block):
+                    sumexp[h_i] = T.if_then_else(sumexp[h_i] == 0.0, 1.0, sumexp[h_i])
                     sum_exp_shared[h_i] = sumexp[h_i]
                 T.barrier_arrive(bar_final)
                 for h_i, d_i in T.Parallel(H_per_block, D // 2):
