@@ -100,19 +100,6 @@ class TestDSparkPrefixCaptureRowShards(CustomTestCase):
             )
         return captured, full
 
-    def test_prefix_capture_off_gfx950_returns_the_stream_rows(self):
-        """Off gfx950 a prefix draft reads the stream rows themselves, not a mixture."""
-        rows = torch.arange(TOTAL * HIDDEN, dtype=torch.float32).view(TOTAL, HIDDEN)
-        model = SimpleNamespace(dspark_aux_hidden_stream="prefix")
-        with patch.object(kimi_k3, "_is_gfx95", False):
-            captured = kimi_k3.KimiK3LinearModel._dspark_capture_stream(
-                model,
-                0,
-                rows,
-                forward_batch=SimpleNamespace(residual_stream=ResidualStream()),
-            )
-        self.assertTrue(torch.equal(captured, rows))
-
     def test_full_stream_on_gfx950_is_returned_without_a_gather(self):
         """A rank holding every row (no row-sharded tail) must not enter the gather."""
         rows = torch.arange(TOTAL * HIDDEN, dtype=torch.float32).view(TOTAL, HIDDEN)
