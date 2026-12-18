@@ -3,7 +3,7 @@
 import contextlib
 import logging
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -421,6 +421,64 @@ def _usp_input_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
         x = x.reshape(b, s_global, h_local, d)
 
     return x
+
+
+class PendingInputExchange(NamedTuple):
+    """An in-flight ``start_usp_input_exchange``; both tensors stay referenced
+    because the collective reads and writes them until ``wait()`` returns."""
+
+    work: dist.Work
+    send: torch.Tensor
+    recv: torch.Tensor
+    shape: tuple[int, int, int, int]
+
+
+def start_usp_input_exchange(x: torch.Tensor, role: str) -> PendingInputExchange | None:
+    """Begin the Ulysses input exchange of one ``[1, s_local, h, d]`` tensor.
+
+    Destination-major, so received chunks are already sequence-major and the
+    result is a view: unlike ``_usp_input_all_to_all``, whose head-major
+    layout needs a transpose on the way out, and unlike the packed q|k|v
+    exchange, which pays one ``contiguous()`` per tensor to copy out of the
+    shared staging buffer. The collective is async so the caller can cover it
+    with independent work -- on gfx1250 RCCL cannot overlap the attention it
+    feeds, but it does overlap a GEMM.
+
+    Returns None when this call cannot take the path and the caller must use
+    the synchronous exchange.
+    """
+    world_size = get_ulysses_parallel_world_size()
+    if (
+        world_size <= 1
+        or not x.is_cuda
+        or x.ndim != 4
+        or x.shape[0] != 1
+        or x.shape[2] % world_size
+        or x.stride(-1) != 1
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    ulysses_pg = get_sp_group().ulysses_group
+    if ulysses_pg is None:
+        return None
+    _, s_local, h_global, d = x.shape
+    h_local = h_global // world_size
+    send = (
+        x.reshape(s_local, world_size, h_local, d)
+        .permute(1, 0, 2, 3)
+        .contiguous(memory_format=torch.contiguous_format)
+    )
+    recv = _a2a_staging_buffer(role, send.shape, send.dtype, send.device)
+    work = dist.all_to_all_single(recv, send, group=ulysses_pg, async_op=True)
+    return PendingInputExchange(work, send, recv, (1, world_size * s_local, h_local, d))
+
+
+def finish_usp_input_exchange(pending: PendingInputExchange) -> torch.Tensor:
+    """Wait for ``start_usp_input_exchange`` and view the result as
+    ``[1, s_global, h_local, d]``."""
+    pending.work.wait()
+    return pending.recv.view(pending.shape)
 
 
 def _usp_input_all_to_all_packed_qkv(
