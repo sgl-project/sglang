@@ -63,6 +63,15 @@ class DualGemm:
     ) -> Optional["DualGemmQuantMode"]:
         if not is_cuda():
             return None
+        # The fused kernel only runs for small decode batches, so leaving it on
+        # would make numerics depend on the batch size. Batch invariance
+        # overrides aten::mm, which the fused GEMM never calls, and on-policy
+        # RL must match the trainer's unfused bf16 SwiGLU bit for bit.
+        if (
+            get_exec().deterministic.enable_deterministic_inference
+            or get_exec().deterministic.rl_on_policy_target is not None
+        ):
+            return None
 
         from sglang.kernels.ops.gemm.cutedsl_dual_gemm import (
             MAX_DUAL_GEMM_DECODE_TOKENS,
