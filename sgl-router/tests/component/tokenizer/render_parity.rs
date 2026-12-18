@@ -134,6 +134,7 @@ fn registry_with_defaults(
             id: model_id.into(),
             tokenizer_path: Some(tokenizer_path.to_str().unwrap().into()),
             disable_input_ids_forwarding: false,
+            disable_media_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
@@ -311,9 +312,15 @@ fn processor_fixture_parity() {
         };
         // One registry per server `--default-chat-template-kwargs`.
         let mut registries: HashMap<String, TokenizerRegistry> = HashMap::new();
-        for case in fixture["cases"].as_array().unwrap() {
-            // A server-side template override, or a render with images, is the processor's to check.
-            if case.get("chat_template").is_some() || case["with_images"] == true {
+        let cases = fixture["cases"].as_array().unwrap();
+        let has_image_cases = cases.iter().any(|case| {
+            case["with_images"] == true
+                && case["error"].is_null()
+                && case.get("chat_template").is_none()
+        });
+        for case in cases {
+            // Server-side template overrides are checked by the processor.
+            if case.get("chat_template").is_some() {
                 continue;
             }
             let defaults = case["default_chat_template_kwargs"].clone();
@@ -325,10 +332,21 @@ fn processor_fixture_parity() {
                 registry_with_defaults(model, tokenizer_path.clone(), defaults)
             });
             let name = format!("{model} {}", case["name"]);
-            let ids = reg.encode_chat(model, &case["request"]);
+            // Compare the actual forwarding candidate, never the routing-only image tags.
+            let ids = if case["with_images"] == true {
+                reg.encode_image_chat(model, &case["request"], false)
+                    .and_then(|(_, forwarded)| forwarded)
+            } else {
+                reg.encode_chat(model, &case["request"])
+            };
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
-                    check_image_chat(reg, model, &name, &case["request"], ids);
+                    if has_image_cases {
+                        // Image cases below check the exact token ids against Python.
+                        assert!(ids.is_some(), "{name}: image chat not rendered");
+                    } else {
+                        check_image_chat(reg, model, &name, &case["request"], ids);
+                    }
                 } else {
                     assert!(ids.is_none(), "{name}: SGLang rejects this request");
                 }

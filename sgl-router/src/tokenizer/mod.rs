@@ -106,8 +106,8 @@ pub const MEDIA_TAG_MARK: u32 = u32::MAX;
 /// hash differently from their first image on, as they do in the engine, whose
 /// cache keys carry each image's own hash. Nothing before the first image
 /// changes, so the prefix KV events can confirm is hashed as the engine hashes
-/// it. These ids never reach an engine nor a token count: a chat with media is
-/// ineligible for `input_ids` forwarding, and counts use the untagged ids.
+/// it. These ids never reach an engine nor a token count: a chat with images
+/// forwards its untagged ids or none, and counts use the untagged ids.
 pub(crate) fn tag_images(ids: Vec<u32>, placeholders: &[u32], images: &[String]) -> Vec<u32> {
     if placeholders.is_empty() || images.is_empty() {
         return ids;
@@ -251,6 +251,15 @@ impl TokenizerRegistry {
                 let mut formatter = formatter
                     .with_defaults(&m.default_chat_template_kwargs)
                     .with_prompt_affixes(me.prompt_affixes.as_ref());
+                if let Some(tokenizer) = me.get(&m.id) {
+                    formatter = formatter.with_image_token(&tokenizer);
+                }
+                if let Some(id) = formatter
+                    .image_token()
+                    .filter(|id| !me.media_token_ids.contains(id))
+                {
+                    me.media_token_ids.push(id);
+                }
                 // The processor encodes DeepSeek prompts with HF `tokenizers`. The
                 // router's tokenizer beats it only with the L1 cache (a new turn
                 // re-encodes only its new segments) or fastokens; HF without L1
@@ -390,6 +399,31 @@ impl TokenizerRegistry {
         self.encode_chat_for_worker(model_id, request, true, false)
     }
 
+    pub fn encode_image_chat(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        mistral_common: bool,
+    ) -> Option<(Vec<u32>, Option<Vec<u32>>)> {
+        let entry = Arc::clone(&*self.formatters.get(model_id)?);
+        let tokenizer = self.get(model_id)?;
+        match crate::off_worker::run(|| {
+            entry
+                .formatter
+                .encode_image_chat(&tokenizer, request, mistral_common)
+        }) {
+            Ok((ids, forwarded)) if !ids.is_empty() => Some((ids, forwarded)),
+            Ok(_) => {
+                entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
+                None
+            }
+            Err(e) => {
+                entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
+                None
+            }
+        }
+    }
+
     pub(crate) fn encode_chat_for_worker(
         &self,
         model_id: &str,
@@ -451,6 +485,10 @@ impl TokenizerRegistry {
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/minimax_m3.rs"]
+pub(crate) mod minimax_m3;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -470,6 +508,7 @@ mod tests {
                 id: "tiny".into(),
                 tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
                 disable_input_ids_forwarding: false,
+                disable_media_input_ids_forwarding: false,
                 tokenizer: Default::default(),
                 policy: PolicyKind::RoundRobin,
                 decode_policy: Default::default(),
@@ -803,6 +842,69 @@ mod tests {
         ]});
         assert_eq!(media_token_ids(&json), [128_815]);
         assert!(media_token_ids(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn minimax_image_token_loads_with_its_chat_formatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg();
+        config.model.tokenizer_path = Some(minimax_m3::image_tokenizer(dir.path()));
+        let reg = TokenizerRegistry::load_from_config(&config).unwrap();
+        let tokenizer = reg.get("tiny").unwrap();
+        let image = tokenizer.token_to_id("]<]image[>[").unwrap().unwrap();
+        assert_eq!(reg.media_token_ids(), [image]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg();
+        config.model.tokenizer_path = Some(minimax_m3::image_model_dir(
+            dir.path(),
+            &minimax_m3::IMAGE_TOKENS,
+            serde_json::json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }),
+            None,
+        ));
+        let reg = TokenizerRegistry::load_from_config(&config).unwrap();
+        assert!(reg.media_token_ids().is_empty());
+    }
+
+    #[test]
+    fn image_chat_routes_tagged_and_forwards_untagged_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = cfg();
+        cfg.model.tokenizer_path = Some(minimax_m3::image_tokenizer(dir.path()));
+        let reg = TokenizerRegistry::load_from_config(&cfg).unwrap();
+        let image = reg.media_token_ids()[0];
+        let chat = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "a"},
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}}
+        ]}]});
+        let (routing, forwarded) = reg.encode_image_chat("tiny", &chat, false).unwrap();
+        let forwarded = forwarded.unwrap();
+        assert_eq!(forwarded, reg.encode_chat("tiny", &chat).unwrap());
+        assert_eq!(routing, reg.encode_chat_for_routing("tiny", &chat).unwrap());
+        assert_eq!(
+            routing,
+            tag_images(
+                forwarded.clone(),
+                &[image],
+                &[
+                    "https://example.com/a.png".into(),
+                    "data:image/png;base64,AAAA".into()
+                ]
+            )
+        );
+        assert_eq!(forwarded.iter().filter(|&&id| id == image).count(), 2);
+        assert!(!forwarded.contains(&MEDIA_TAG_MARK));
+        assert_eq!(routing.len(), forwarded.len() + 2 * MEDIA_TAG_LEN);
+        assert!(reg.encode_image_chat("other", &chat, false).is_none());
+        let video = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}
+        ]}]});
+        assert!(!matches!(
+            reg.encode_image_chat("tiny", &video, false),
+            Some((_, Some(_)))
+        ));
     }
 
     #[test]

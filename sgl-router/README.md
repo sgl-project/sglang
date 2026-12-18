@@ -432,7 +432,9 @@ unset fields inherit the CLI flags. See
   [fleet-wide sampling contract](REFERENCE.md#fleet-wide-sampling-contract)
   for parameter domains and null handling.
 - **Chat rendering**: use the same model files and chat-template settings on
-  router and workers, or set `--disable-input-ids-forwarding`.
+  router and workers, or set `--disable-input-ids-forwarding`. Chats with media
+  that the router renders (MiniMax-M3 images) carry `input_ids` too;
+  `--disable-media-input-ids-forwarding` turns that off alone.
   `--tokenizer-backend fast` and `--tokenizer-l1-cache-mb N` speed up
   tokenization.
 - **HTTP/2**: no configuration. h2c is used inbound when the client speaks it,

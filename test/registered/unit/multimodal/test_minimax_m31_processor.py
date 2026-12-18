@@ -221,6 +221,8 @@ class TestMiniMaxM31Processor(CustomTestCase):
         self.processor.IM_END_TOKEN_ID = 13
         self.processor.image_config = {}
         self.processor.video_config = {}
+        self.processor.disable_fast_image_processor = True
+        self.processor._move_processor_output_to_cpu = lambda result: None
         self.image = [12, 10, 10, 13]
         self.video = [20, 12, 11, 11, 13, 21, 12, 11, 11, 13]
         tokenizer = Mock()
@@ -255,6 +257,21 @@ class TestMiniMaxM31Processor(CustomTestCase):
         self.assertEqual(
             self.process([101, 10, 103], images=[object()]),
             [101] + self.image + [103],
+        )
+
+    def test_token_id_prompts_preprocess_images_on_the_text_path_device(self):
+        """Token-ID prompts called the image processor without a device, so a CUDA
+        server preprocessed their images on the CPU."""
+        self.processor._image_processor_device = lambda processor: "meta"
+        self.process([10], images=[object()])
+        call = self.processor._processor.image_processor.call_args
+        self.assertEqual(call.kwargs["device"], "meta")
+
+    def test_processor_expands_image_placeholder_ids(self):
+        """The chat path collects a request's images with its input_ids only for
+        the modalities the processor declares."""
+        self.assertEqual(
+            MiniMaxM3VLProcessor.input_ids_modalities, frozenset({Modality.IMAGE})
         )
 
     def test_resized_images_are_not_resized_again(self):

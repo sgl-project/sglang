@@ -87,6 +87,14 @@ pub struct ModelArgs {
     #[arg(long)]
     pub disable_input_ids_forwarding: bool,
 
+    #[arg(
+        long,
+        help = "Disable generated input_ids for chats with media; workers render and tokenize \
+                them, while routing still renders locally. --disable-input-ids-forwarding also \
+                disables it."
+    )]
+    pub disable_media_input_ids_forwarding: bool,
+
     /// Encode backend for router tokenization. fast uses fastokens for encoding and HF for
     /// decoding, falling back to hf when fastokens cannot load the tokenizer.
     #[arg(long, value_enum, default_value = "hf", value_name = "BACKEND")]
@@ -776,6 +784,7 @@ impl Cli {
                 id: self.model.model_id,
                 aliases: self.model.model_alias,
                 disable_input_ids_forwarding: self.model.disable_input_ids_forwarding,
+                disable_media_input_ids_forwarding: self.model.disable_media_input_ids_forwarding,
                 tokenizer: TokenizerConfig {
                     backend: self.model.tokenizer_backend,
                     l1_cache_mb: self.model.tokenizer_l1_cache_mb,
@@ -3655,6 +3664,21 @@ mod tests {
         ]))
         .unwrap();
         assert!(disabled.model.disable_input_ids_forwarding);
+        assert!(!disabled.model.disable_media_input_ids_forwarding);
+    }
+
+    #[test]
+    fn media_input_ids_forwarding_can_be_disabled_for_the_model() {
+        let defaults = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert!(!defaults.model.disable_media_input_ids_forwarding);
+        let disabled = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--disable-media-input-ids-forwarding",
+        ]))
+        .unwrap();
+        assert!(disabled.model.disable_media_input_ids_forwarding);
+        assert!(!disabled.model.disable_input_ids_forwarding);
     }
 
     #[test]

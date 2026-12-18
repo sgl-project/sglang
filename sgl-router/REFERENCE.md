@@ -621,6 +621,21 @@ string content into arrays differently from the worker. The pinned Dynamo render
 its conversion flag, so the router cannot automatically block these templates.
 Detailed content-format parity coverage follows in #39133.
 
+A chat with media forwards `input_ids` as well when `sglang_processor` renders
+its media parts as placeholders (`ChatFormatter::render_request_with_media`;
+today MiniMax-M3 images). The ids hold one placeholder token per image, and
+`messages` reach the workers unchanged, media included; each worker, PD prefill
+and decode alike, loads the media, expands each placeholder and processes the
+media itself. The router does not fetch, decode or size media. A worker whose
+model cannot expand placeholder ids for a modality answers such a request with
+400; workers that predate this answer by ignoring the media, so upgrade the
+workers before the router, or keep this off until they are. A chat the renderer
+declines (video, audio, `input_image`, text that spells the image placeholder,
+for example) goes to the workers as before (`ineligible_multimodal`).
+`--disable-media-input-ids-forwarding` turns this off alone, and
+`--disable-input-ids-forwarding` turns it off too. Routing renders such chats
+either way, each image placeholder followed by its image's identity tag.
+
 The Dynamo crates are pinned exactly and `Cargo.lock` is committed; CI builds
 with `--locked`, so rendered bytes cannot change without a reviewed diff.
 

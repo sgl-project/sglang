@@ -4,6 +4,8 @@
 //! Shared test harness re-exports.
 
 pub mod cache_aware_fixture;
+#[path = "../../fixtures/minimax_m3.rs"]
+pub mod minimax_m3;
 pub mod mock_worker;
 pub mod streaming;
 

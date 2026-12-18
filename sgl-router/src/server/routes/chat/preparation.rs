@@ -16,7 +16,7 @@ use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
-    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+    chat_tokens_for, has_caller_input_ids, request_tokens_for, RequestTokens,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use crate::workers::{MediaUrlPolicy, Worker};
@@ -39,6 +39,7 @@ pub struct Preprocessor {
     sampling_overrides: SamplingOverrides,
     default_chat_template_kwargs: ChatTemplateKwargs,
     disable_input_ids_forwarding: bool,
+    disable_media_input_ids_forwarding: bool,
     metrics: Arc<MetricsRegistry>,
 }
 
@@ -53,6 +54,7 @@ impl Preprocessor {
             sampling_overrides: model.sampling_overrides.clone(),
             default_chat_template_kwargs: model.default_chat_template_kwargs.clone(),
             disable_input_ids_forwarding: model.disable_input_ids_forwarding,
+            disable_media_input_ids_forwarding: model.disable_media_input_ids_forwarding,
             metrics,
         }
     }
@@ -292,11 +294,13 @@ pub(super) struct PreparedRequest {
     /// Media items of chat `messages`, `/generate` or typed `Generate` media
     /// fields, or multimodal embeddings and rerank inputs, for the access log.
     pub(super) media: MediaCounts,
-    /// Whether chat forwards `tokens` as `input_ids`; `None` for `/generate`,
-    /// embeddings, classify and rerank, which prepare their own body.
+    /// Whether chat forwards `tokens` as `input_ids` (`image_input_ids` for a chat
+    /// with images); `None` for `/generate`, embeddings, classify and rerank,
+    /// which prepare their own body.
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
+    image_input_ids: Option<Vec<u32>>,
     parsed_body: Option<Value>,
     engine_body: Option<EngineBody>,
     sampling_defaults: Vec<(SamplingField, Number)>,
@@ -381,13 +385,26 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
-            request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
-        });
+        let (tokens, image_input_ids) = match parsed_body.as_ref() {
+            Some(value) => chat_tokens_for(&self.tokenizers, &model, value, mistral_common),
+            None => (None, None),
+        };
+        // Media tags belong to the routing key only, regardless of the forwarding flags.
+        let input_tokens = match &image_input_ids {
+            Some(ids) => ids.len().max(1),
+            None => input_token_count(tokens.as_ref(), &body),
+        };
+        let image_input_ids = image_input_ids
+            .filter(|_| can_forward_input_ids && !self.disable_media_input_ids_forwarding);
         // Routing tokens can replace engine tokenization only for supported chat templates.
-        let forwarding = forwarding_scope
-            .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
-        let input_tokens = input_token_count(tokens.as_ref(), &body);
+        let forwarding = forwarding_scope.map(|scope| {
+            input_ids_forwarding(
+                scope,
+                parsed_body.as_ref(),
+                tokens.as_ref(),
+                image_input_ids.is_some(),
+            )
+        });
         let output_tokens = fields.requested_max_output_tokens();
         let streaming = fields.stream.unwrap_or(false);
         let fans_out = requests_multiple_samples(&fields, &sampling_defaults)
@@ -417,6 +434,7 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
+            image_input_ids,
             engine_body: None,
             parsed_body,
             sampling_defaults,
@@ -534,6 +552,7 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
             engine_body: None,
             parsed_body: Some(value),
             sampling_defaults: Vec::new(),
@@ -664,6 +683,7 @@ impl Preprocessor {
             media: view.media,
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
             engine_body: None,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -720,6 +740,7 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
+            image_input_ids: None,
             engine_body: None,
             parsed_body: None,
             sampling_defaults: Vec::new(),
@@ -809,10 +830,10 @@ impl PreparedRequest {
             return Ok(self.body.clone());
         }
         let input_ids = self
-            .tokens
-            .as_ref()
-            .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
-            .map(|tokens| tokens.ids.as_slice());
+            .image_input_ids
+            .as_deref()
+            .or_else(|| self.tokens.as_ref().map(|tokens| tokens.ids.as_slice()))
+            .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded));
         // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
             self.engine_body
@@ -1453,11 +1474,12 @@ fn input_ids_forwarding(
     scope: ForwardingScope,
     request_value: Option<&Value>,
     request_tokens: Option<&RequestTokens>,
+    image_ids: bool,
 ) -> InputIdsForwarding {
     if scope == ForwardingScope::Never {
         return InputIdsForwarding::Disabled;
     }
-    if request_value.is_some_and(request_has_multimodal_content) {
+    if !image_ids && request_value.is_some_and(request_has_multimodal_content) {
         return InputIdsForwarding::IneligibleMultimodal;
     }
     let eligible = request_value.is_some_and(|v| {
@@ -1574,8 +1596,9 @@ fn request_has_non_text_content(value: &Value) -> bool {
 }
 
 /// Image, video, and audio content parts need the engine's multimodal
-/// processor, so such chats can never carry `input_ids`. Other non-string
-/// parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
+/// processor, so such chats carry `input_ids` only when the router rendered
+/// their images (`image_input_ids`). Other
+/// non-string parts (`refusal`, `thinking`, untyped) are ordinary guard exclusions.
 fn request_has_multimodal_content(value: &Value) -> bool {
     value
         .get("messages")
@@ -2433,7 +2456,7 @@ mod tests {
         ]});
         assert!(!can_forward_chat_tokens(&value));
         assert_eq!(
-            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+            input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
             InputIdsForwarding::Ineligible
         );
         value["messages"][1]["reasoning_content"] = Value::Null;
@@ -2461,7 +2484,7 @@ mod tests {
             let value = json!({"messages": messages});
             assert!(!can_forward_chat_tokens(&value), "{roles:?}");
             assert_eq!(
-                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None),
+                input_ids_forwarding(ForwardingScope::Guarded, Some(&value), None, false),
                 InputIdsForwarding::Ineligible
             );
         }
@@ -2565,10 +2588,219 @@ mod tests {
                 rendered_from_chat,
             });
             assert_eq!(
-                input_ids_forwarding(scope, value, tokens.as_ref()),
+                input_ids_forwarding(scope, value, tokens.as_ref(), false),
                 expected,
                 "scope={scope:?}, request={value:?}, rendered={rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    fn forwarded_image_ids_follow_the_text_chat_rules() {
+        use InputIdsForwarding::*;
+        let image = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"what is this?"},
+            {"type":"image_url","image_url":{"url":"x"}}
+        ]}]});
+        let mut caller_ids = image.clone();
+        caller_ids["input_ids"] = json!([7]);
+        let mut reasoning_alias = image.clone();
+        reasoning_alias["messages"] = json!([
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":"a","reasoning":"r"},
+            image["messages"][0].clone()
+        ]);
+        let tokens = |rendered_from_chat| RequestTokens {
+            ids: vec![1, 2, 3],
+            rendered_from_chat,
+        };
+        let (never, guarded, all) = (
+            ForwardingScope::Never,
+            ForwardingScope::Guarded,
+            ForwardingScope::AllText,
+        );
+        for (scope, value, rendered, image_ids, expected) in [
+            (all, &image, true, true, Forwarded),
+            (all, &image, true, false, IneligibleMultimodal),
+            (never, &image, true, true, Disabled),
+            (guarded, &image, true, true, Ineligible),
+            (all, &caller_ids, false, true, Ineligible),
+            (all, &reasoning_alias, true, true, Ineligible),
+            (all, &image, false, true, TokenizeFailed),
+        ] {
+            assert_eq!(
+                input_ids_forwarding(scope, Some(value), Some(&tokens(rendered)), image_ids),
+                expected,
+                "scope={scope:?}, request={value}, image_ids={image_ids}"
+            );
+        }
+    }
+
+    fn minimax_image_ctx(
+        dir: &std::path::Path,
+        configure: impl FnOnce(&mut ModelConfig),
+    ) -> Preprocessor {
+        let mut ctx = crate::server::app_context::AppContext::stub();
+        ctx.config.model.tokenizer_path = Some(crate::tokenizer::minimax_m3::image_tokenizer(dir));
+        configure(&mut ctx.config.model);
+        Preprocessor::new(
+            &ctx.config.model,
+            Arc::new(TokenizerRegistry::load_from_config(&ctx.config).unwrap()),
+            ctx.metrics,
+        )
+    }
+
+    fn prepare_chat(preprocessor: &Preprocessor, body: &Value) -> PreparedRequest {
+        let raw = body.to_string();
+        preprocessor
+            .openai(
+                None,
+                false,
+                CHAT_PATH,
+                ModelId("stub-model".into()),
+                fields_of(&raw),
+                &HeaderMap::new(),
+                Bytes::from(raw),
+                true,
+                false,
+            )
+            .unwrap()
+    }
+
+    fn minimax_image_chat(text: &str) -> Value {
+        json!({"model": "stub-model", "temperature": 0.7, "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "high"}}
+            ]},
+            {"role": "assistant", "content": "a cat"},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "text", "text": "and this?"}
+            ]}
+        ]})
+    }
+
+    #[test]
+    fn image_chat_forwards_its_untagged_ids_on_every_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let preprocessor = minimax_image_ctx(dir.path(), |_| {});
+        let tokenizers = preprocessor.tokenizers();
+        let image = tokenizers.media_token_ids()[0];
+        let body = minimax_image_chat("what is this");
+        let ids = tokenizers.encode_chat("stub-model", &body).unwrap();
+        assert_eq!(ids.iter().filter(|&&id| id == image).count(), 2);
+        let mut request = prepare_chat(&preprocessor, &body);
+        assert_eq!(
+            request.input_ids_forwarding,
+            Some(InputIdsForwarding::Forwarded)
+        );
+        let routing = request.tokens.as_ref().unwrap();
+        assert!(routing.rendered_from_chat);
+        assert_eq!(
+            routing.ids,
+            tokenizers
+                .encode_chat_for_routing("stub-model", &body)
+                .unwrap()
+        );
+        assert_eq!(
+            routing.ids.len(),
+            ids.len() + 2 * crate::tokenizer::MEDIA_TAG_LEN
+        );
+        assert_eq!(request.input_token_count, ids.len());
+        assert_eq!(request.sequence_token_count, ids.len());
+        let metrics = MetricsRegistry::new();
+        let bootstrap = BootstrapFields {
+            host: "10.0.0.1".into(),
+            port: Some(8998),
+            room: 7,
+        };
+        for (bootstrap, rid) in [
+            (None, "r1"),
+            (Some(&bootstrap), "r2"),
+            (Some(&bootstrap), "r3"),
+        ] {
+            let sent: Value = serde_json::from_slice(
+                &request
+                    .outgoing_body(&metrics, bootstrap, Some(rid))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(sent["input_ids"], json!(ids), "{rid}");
+            assert_eq!(sent["messages"], body["messages"], "{rid}");
+            assert_eq!(sent["temperature"], body["temperature"], "{rid}");
+            assert_eq!(sent["rid"], rid);
+            assert_eq!(
+                sent["bootstrap_room"].as_u64(),
+                bootstrap.map(|bootstrap| bootstrap.room)
+            );
+        }
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                r#"sgl_router_input_ids_forwarding_total{model_id="stub-model",outcome="forwarded"} 1"#
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn image_chat_keeps_todays_path_unless_every_condition_holds() {
+        use InputIdsForwarding::*;
+        let body = minimax_image_chat("what is this");
+        let typed = minimax_image_chat("what is ]<]image[>[");
+        let mut video = body.clone();
+        video["messages"][1]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}));
+        let mut caller_ids = body.clone();
+        caller_ids["input_ids"] = json!([1, 2, 3]);
+        for (disable_ids, disable_image_ids, request, expected) in [
+            (false, false, &body, Forwarded),
+            (false, true, &body, IneligibleMultimodal),
+            (true, false, &body, Disabled),
+            (true, true, &body, Disabled),
+            (false, false, &typed, IneligibleMultimodal),
+            (false, false, &video, IneligibleMultimodal),
+            (false, false, &caller_ids, IneligibleMultimodal),
+        ] {
+            let case = format!(
+                "disable_ids={disable_ids}, disable_image_ids={disable_image_ids}, \
+                 request={request}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let preprocessor = minimax_image_ctx(dir.path(), |model| {
+                model.disable_input_ids_forwarding = disable_ids;
+                model.disable_media_input_ids_forwarding = disable_image_ids;
+            });
+            let mut prepared = prepare_chat(&preprocessor, request);
+            assert_eq!(prepared.input_ids_forwarding, Some(expected), "{case}");
+            let sent: Value = serde_json::from_slice(
+                &prepared
+                    .outgoing_body(&MetricsRegistry::new(), None, None)
+                    .unwrap(),
+            )
+            .unwrap();
+            if request == &body {
+                let tokenizer = preprocessor.tokenizers();
+                let ids = tokenizer.encode_chat("stub-model", request).unwrap();
+                assert_eq!(prepared.input_token_count, ids.len(), "{case}");
+                assert_eq!(prepared.sequence_token_count, ids.len(), "{case}");
+                assert_eq!(
+                    prepared.tokens.as_ref().unwrap().ids,
+                    tokenizer
+                        .encode_chat_for_routing("stub-model", request)
+                        .unwrap(),
+                    "{case}"
+                );
+                if expected == Forwarded {
+                    assert_eq!(sent["input_ids"], json!(ids), "{case}");
+                    continue;
+                }
+            }
+            assert_eq!(sent, *request, "{case}");
         }
     }
 

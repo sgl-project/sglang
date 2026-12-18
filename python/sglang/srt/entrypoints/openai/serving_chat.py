@@ -129,6 +129,7 @@ from sglang.srt.hf_transformers.mistral_utils import (
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.hunyuan_reasoning import (
     normalize_hunyuan_reasoning_effort,
@@ -634,6 +635,17 @@ class _InlineThinkSplitter:
                 return text[:pos], ""
             pos = text.find(self._end_first, pos + 1)
         return text, ""
+
+
+_MEDIA_PART_TYPES = frozenset({"image_url", "video_url", "audio_url", "input_audio"})
+
+
+def _has_media_parts(request: ChatCompletionRequest) -> bool:
+    return any(
+        isinstance(message.content, list)
+        and any(part.type in _MEDIA_PART_TYPES for part in message.content)
+        for message in request.messages
+    )
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -2337,14 +2349,19 @@ class OpenAIServingChat(OpenAIServingBase):
                     tools = request._template_tools
 
         # When input_ids are provided, skip template tokenization entirely;
-        # only stop tokens and tool_call_constraint are needed.
+        # only stop tokens, tool_call_constraint and the messages' images are needed.
         if request.input_ids is not None:
+            image_data, video_data, audio_data = request._input_image_data, None, None
+            if image_data is None and _has_media_parts(request):
+                image_data, video_data, audio_data = self._input_ids_media(
+                    request, is_multimodal
+                )
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
-                image_data=request._input_image_data,
-                audio_data=None,
-                video_data=None,
+                image_data=image_data,
+                audio_data=audio_data,
+                video_data=video_data,
                 modalities=[],
                 stop=request.stop or [],
             )
@@ -2710,40 +2727,18 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
         else:
-            # These templates pair tool results by position.
-            sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
             template_kwargs = request.chat_template_kwargs or {}
-            mm_processor = (
-                self.tokenizer_manager.mm_processor if is_multimodal else None
+            processed_messages, media = self._template_messages_and_media(
+                messages,
+                template_content_format,
+                is_multimodal=is_multimodal,
+                template_kwargs=template_kwargs,
             )
-            normalized = (
-                mm_processor.normalize_chat_messages(messages, template_kwargs)
-                if mm_processor is not None
-                else None
-            )
-            if normalized is not None:
-                messages = normalized
-            elif (
-                self.template_manager.jinja_template_may_reorder_tool_results
-                or sort_text_runs
+            for collected, items in zip(
+                (image_data, video_data, audio_data, modalities), media
             ):
-                messages = self._canonicalize_tool_message_order(
-                    messages, sort_text_runs=sort_text_runs
-                )
-            for msg_dict in copy.deepcopy(messages):
-                if msg_dict.get("content") is None:
-                    msg_dict["content"] = ""
-
-                # Process content based on detected template format
-                processed_msg = process_content_for_template_format(
-                    msg_dict,
-                    template_content_format,
-                    image_data,
-                    video_data,
-                    audio_data,
-                    modalities,
-                )
-
+                collected.extend(items)
+            for processed_msg in processed_messages:
                 if not self.is_gigachat4:
                     processed_msg["content"] = normalize_tool_content(
                         processed_msg["role"], processed_msg.get("content")
@@ -4265,6 +4260,81 @@ class OpenAIServingChat(OpenAIServingBase):
         if mode in ("explicit_thinking", "explicit_enable_thinking"):
             return mode.replace("explicit_", "")
         return None
+
+    def _input_ids_modalities(self, is_multimodal: bool) -> frozenset[Modality]:
+        mm_processor = self.tokenizer_manager.mm_processor
+        renders_with_jinja = (
+            self.template_manager.chat_template_name is None
+            and self._encoding_adapter is None
+            and self.chat_encoding_spec is None
+        )
+        if not is_multimodal or mm_processor is None or not renders_with_jinja:
+            return frozenset()
+        return mm_processor.input_ids_modalities
+
+    def _input_ids_media(
+        self, request: ChatCompletionRequest, is_multimodal: bool
+    ) -> tuple[list | None, list | None, list | None]:
+        _, media = self._template_messages_and_media(
+            [msg.model_dump() for msg in request.messages],
+            self.template_manager.jinja_template_content_format,
+            is_multimodal=is_multimodal,
+            template_kwargs=request.chat_template_kwargs or {},
+        )
+        modalities = self._input_ids_modalities(is_multimodal)
+        for modality, items in zip(
+            (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO), media[:3]
+        ):
+            if items and modality not in modalities:
+                raise ValueError(
+                    f"input_ids with {modality.name.lower()} content is not "
+                    "supported for this model"
+                )
+        image_data, video_data, audio_data, _ = media
+        return image_data or None, video_data or None, audio_data or None
+
+    def _template_messages_and_media(
+        self,
+        messages: list[dict[str, Any]],
+        template_content_format: str,
+        *,
+        is_multimodal: bool = False,
+        template_kwargs: dict[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[list, list, list, list]]:
+        # These templates pair tool results by position.
+        sort_text_runs = self.is_minimax_m3 or self.is_gigachat4
+        mm_processor = self.tokenizer_manager.mm_processor if is_multimodal else None
+        normalize_chat_messages = getattr(mm_processor, "normalize_chat_messages", None)
+        normalized = (
+            normalize_chat_messages(messages, template_kwargs or {})
+            if normalize_chat_messages is not None
+            else None
+        )
+        if normalized is not None:
+            messages = normalized
+        elif (
+            self.template_manager.jinja_template_may_reorder_tool_results
+            or sort_text_runs
+        ):
+            messages = self._canonicalize_tool_message_order(
+                messages, sort_text_runs=sort_text_runs
+            )
+        image_data, video_data, audio_data, modalities = [], [], [], []
+        processed = []
+        for msg_dict in copy.deepcopy(messages):
+            if msg_dict.get("content") is None:
+                msg_dict["content"] = ""
+            processed.append(
+                process_content_for_template_format(
+                    msg_dict,
+                    template_content_format,
+                    image_data,
+                    video_data,
+                    audio_data,
+                    modalities,
+                )
+            )
+        return processed, (image_data, video_data, audio_data, modalities)
 
     @property
     def supports_mistral_common_thinking(self) -> bool:

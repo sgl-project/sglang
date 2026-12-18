@@ -66,6 +66,7 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
+    input_ids_modalities: frozenset[Modality] = frozenset()
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
 

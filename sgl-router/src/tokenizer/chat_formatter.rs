@@ -57,6 +57,7 @@ pub struct ChatFormatter {
     /// DeepSeek-V4 / V4.1 prompts encode with the router's tokenizer; see
     /// [`Self::with_router_tokenizer`].
     router_encodes_segments: bool,
+    image_token: Option<u32>,
 }
 
 /// Ids of the image placeholders `tokenizer` declares (see [`super::MEDIA_TOKENS`]).
@@ -227,6 +228,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         }))
     }
 
@@ -245,6 +247,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         })
     }
 
@@ -293,6 +296,7 @@ impl ChatFormatter {
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
             router_encodes_segments: false,
+            image_token: None,
         })
     }
 
@@ -342,6 +346,19 @@ impl ChatFormatter {
     pub fn with_defaults(mut self, defaults: &ChatTemplateKwargs) -> Self {
         self.worker_defaults = defaults.clone();
         self
+    }
+
+    pub fn with_image_token(mut self, tokenizer: &Tokenizer) -> Self {
+        self.image_token = self
+            .processor
+            .as_ref()
+            .and_then(|formatter| formatter.media_placeholders().image)
+            .and_then(|token| tokenizer.token_to_id(token).ok().flatten());
+        self
+    }
+
+    pub fn image_token(&self) -> Option<u32> {
+        self.image_token
     }
 
     /// The tokenizer's own special tokens around a text (`adapter::prompt_affixes`).
@@ -558,9 +575,10 @@ impl ChatFormatter {
         Ok((prompt, prefix))
     }
 
-    /// The chat's prompt ids as the engine renders them. A DeepSeek chat with
-    /// images renders with its image placeholders (the engine expands each from
-    /// the image's pixels), so these ids count the prompt without its images.
+    /// The chat's prompt ids as the engine renders them. A DeepSeek, GLM-5.3,
+    /// MiniMax-M3 or Qwen3.8 chat with images renders with its image placeholders
+    /// (the engine expands each from the image's pixels), so these ids count the
+    /// prompt without its images.
     pub fn encode(&self, tokenizer: &Tokenizer, request: &JsonValue) -> Result<Vec<u32>> {
         self.encode_for_worker(tokenizer, request, false, false)
     }
@@ -568,8 +586,9 @@ impl ChatFormatter {
     /// [`Self::encode`] for routing: a chat with images carries, after each
     /// placeholder, a tag of its image's identity (see [`super::tag_images`]),
     /// so the prompt up to the first image is the engine's and past it chats
-    /// with different images differ. Routing-only: a chat with media is never
-    /// eligible for input_ids forwarding, and token counts use [`Self::encode`].
+    /// with different images differ. Routing-only: a chat with images forwards
+    /// the untagged ids of [`Self::encode_image_chat`] or none, and token counts
+    /// use [`Self::encode`].
     pub fn encode_for_routing(
         &self,
         tokenizer: &Tokenizer,
@@ -589,11 +608,35 @@ impl ChatFormatter {
         if !routing || images.is_empty() {
             return Ok(ids);
         }
-        Ok(super::tag_images(
-            ids,
-            &media_placeholders(tokenizer),
-            &images,
-        ))
+        Ok(self.tag_images(tokenizer, ids, &images))
+    }
+
+    pub fn encode_image_chat(
+        &self,
+        tokenizer: &Tokenizer,
+        request: &JsonValue,
+        mistral_common: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<u32>>)> {
+        let (ids, images) = self.encode_rendered(tokenizer, request, mistral_common)?;
+        let placeholders = self
+            .image_token
+            .map(|token| ids.iter().filter(|&&id| id == token).count());
+        let forwarded = (!images.is_empty()
+            && placeholders == Some(images.len())
+            && images.len() == image_url_parts(request))
+        .then(|| ids.clone());
+        Ok((self.tag_images(tokenizer, ids, &images), forwarded))
+    }
+
+    fn tag_images(&self, tokenizer: &Tokenizer, ids: Vec<u32>, images: &[String]) -> Vec<u32> {
+        let mut placeholders = media_placeholders(tokenizer);
+        if let Some(token) = self
+            .image_token
+            .filter(|token| !placeholders.contains(token))
+        {
+            placeholders.push(token);
+        }
+        super::tag_images(ids, &placeholders, images)
     }
 
     /// The chat's ids, with the sources of the images its placeholders stand for.
@@ -626,8 +669,35 @@ impl ChatFormatter {
             if let Some(encoded) = encoded {
                 return encoded.context("render chat");
             }
+            if !text_only_chat(request) {
+                if let Ok(rendered) =
+                    formatter.render_request_with_media(request.clone(), &self.worker_defaults)
+                {
+                    let sources: Vec<String> = rendered
+                        .media
+                        .iter()
+                        .filter(|item| item.kind == sglang_processor::MediaKind::Image)
+                        .map(|item| item.source.clone())
+                        .collect();
+                    if !sources.is_empty() && sources.len() == rendered.media.len() {
+                        return Ok((
+                            self.encode_prompt(tokenizer, &rendered.prompt, &rendered.prefix)?,
+                            sources,
+                        ));
+                    }
+                }
+            }
         }
         let (prompt, prefix) = self.render_parts(request, mistral_common)?;
+        Ok((self.encode_prompt(tokenizer, &prompt, &prefix)?, Vec::new()))
+    }
+
+    fn encode_prompt(
+        &self,
+        tokenizer: &Tokenizer,
+        prompt: &RenderedPrompt,
+        prefix: &str,
+    ) -> Result<Vec<u32>> {
         let mut ids = match prompt.encode_segments() {
             Some(segments) if self.is_kimi_k3() => super::kimi::encode(tokenizer, &segments)?,
             Some(segments) => tokenizer.encode_segments(&segments)?.token_ids().to_vec(),
@@ -637,9 +707,9 @@ impl ChatFormatter {
             // `_append_assistant_prefix_to_prompt_ids`: SGLang encodes the assistant
             // prefix separately, special tokens included, and removes its leading BOS.
             let text = if self.is_kimi_k3() {
-                super::kimi::encode(tokenizer, &[EncodeSegment::control(&prefix)])?
+                super::kimi::encode(tokenizer, &[EncodeSegment::control(prefix)])?
             } else {
-                super::adapter::encode(tokenizer, &prefix)?
+                super::adapter::encode(tokenizer, prefix)?
             };
             let mut suffix = match &self.prompt_affixes {
                 Some(affixes) => [affixes.prefix.as_slice(), &text, &affixes.suffix].concat(),
@@ -653,7 +723,7 @@ impl ChatFormatter {
             }
             ids.extend(suffix);
         }
-        Ok((ids, Vec::new()))
+        Ok(ids)
     }
 
     /// Use `encode` for token ids to preserve continuation boundaries.
@@ -661,6 +731,17 @@ impl ChatFormatter {
         let (prompt, prefix) = self.render_parts(request, false)?;
         Ok(prompt.into_text() + &prefix)
     }
+}
+
+fn image_url_parts(request: &JsonValue) -> usize {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .count()
 }
 
 /// Whether every message's content is a string or `text` parts only.
@@ -920,6 +1001,7 @@ fn request_effort(request: &JsonValue) -> Option<JsonValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::minimax_m3;
     use serde_json::json;
 
     const SIMPLE_TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}<|{{ m['role'] }}|>\n{{ m['content'] }}<|end|>\n{% endfor %}{% if add_generation_prompt %}<|assistant|>\n{% endif %}";
@@ -1543,6 +1625,100 @@ mod tests {
                 {"role": "user", "content": "again"}
             ])
         );
+    }
+
+    fn image_tokenizer(dir: &std::path::Path, tokens: &[&str]) -> Arc<Tokenizer> {
+        let mut cfg: JsonValue =
+            serde_json::from_str(include_str!("../../tests/fixtures/tiny_tokenizer.json")).unwrap();
+        for (id, content) in (257..).zip(tokens) {
+            cfg["added_tokens"].as_array_mut().unwrap().push(json!({
+                "id": id, "content": content, "special": true, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false
+            }));
+        }
+        let path = dir.join("tokenizer.json");
+        std::fs::write(&path, cfg.to_string()).unwrap();
+        super::super::adapter::load(path.to_str().unwrap()).unwrap()
+    }
+
+    fn image_part(url: &str) -> JsonValue {
+        json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    fn minimax_image_formatter(dir: &std::path::Path) -> (ChatFormatter, Arc<Tokenizer>) {
+        let tokenizer = image_tokenizer(dir, &minimax_m3::IMAGE_TOKENS);
+        let formatter = ChatFormatter::from_tokenizer_config_with_type(
+            json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }),
+            None,
+            Some("minimax_m3_vl"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_image_token(&tokenizer);
+        (formatter, tokenizer)
+    }
+
+    #[test]
+    fn minimax_image_chats_forward_their_rendered_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = minimax_image_formatter(dir.path());
+        let urls = ["https://example.com/a.png", "data:image/png;base64,AAAA"];
+        let chat = request(json!([
+            {"role": "user", "content": [image_part(urls[0]), {"type": "text", "text": "x"}]},
+            {"role": "user", "content": [{"type": "text", "text": "z"}, image_part(urls[1])]}
+        ]));
+        let image = formatter.image_token().unwrap();
+        let want = super::super::adapter::encode(&tokenizer, "]<]image[>[x|z]<]image[>[|").unwrap();
+        assert_eq!(want.iter().filter(|&&id| id == image).count(), 2);
+        assert_eq!(formatter.encode(&tokenizer, &chat).unwrap(), want);
+        let (routing, forwarded) = formatter
+            .encode_image_chat(&tokenizer, &chat, false)
+            .unwrap();
+        assert_eq!(forwarded.as_ref(), Some(&want));
+        let images: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
+        assert_eq!(
+            routing,
+            super::super::tag_images(want.clone(), &[image], &images)
+        );
+        assert_eq!(
+            routing,
+            formatter.encode_for_routing(&tokenizer, &chat).unwrap()
+        );
+    }
+
+    #[test]
+    fn image_ids_need_the_minimax_placeholder_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, _) = minimax_image_formatter(dir.path());
+        let empty = tempfile::tempdir().unwrap();
+        let without_token = image_tokenizer(empty.path(), &[]);
+        assert_eq!(
+            formatter.with_image_token(&without_token).image_token(),
+            None
+        );
+        let other = jinja(json!({ "chat_template": minimax_m3::IMAGE_TEMPLATE }));
+        let (_, tokenizer) = minimax_image_formatter(dir.path());
+        assert_eq!(other.with_image_token(&tokenizer).image_token(), None);
+    }
+
+    #[test]
+    fn minimax_image_chats_forward_only_what_renders_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (formatter, tokenizer) = minimax_image_formatter(dir.path());
+        for unrendered in [
+            json!([image_part("https://example.com/a.png"), {"type": "video_url", "video_url": {"url": "v"}}]),
+            json!([{"type": "input_image", "image_url": "https://example.com/a.png"}]),
+            json!([image_part("https://example.com/a.png"), {"type": "text", "text": "]<]image[>["}]),
+        ] {
+            let chat = request(json!([{"role": "user", "content": unrendered}]));
+            assert!(
+                !matches!(
+                    formatter.encode_image_chat(&tokenizer, &chat, false),
+                    Ok((_, Some(_)))
+                ),
+                "{chat}"
+            );
+        }
     }
 
     #[test]
