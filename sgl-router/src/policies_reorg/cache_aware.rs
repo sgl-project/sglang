@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
@@ -101,6 +101,7 @@ impl CacheSource {
 #[derive(Default)]
 pub struct PrefixMemo {
     cells: Mutex<Vec<(Arc<CacheSource>, Lookup)>>,
+    pub(crate) kimi_media_key: OnceLock<Option<i64>>,
 }
 
 impl fmt::Debug for PrefixMemo {
@@ -220,6 +221,7 @@ impl CacheAwarePolicy {
         request: &PickRequest<'_>,
         uncached: &HashMap<&str, u64>,
         media_winners: &[String],
+        placements: &[Arc<str>],
         load: &EngineReportedLoadSnapshot,
     ) -> Vec<Candidate<'e>> {
         let config = &self.config;
@@ -227,7 +229,7 @@ impl CacheAwarePolicy {
         let mut candidates: Vec<_> = engines
             .iter()
             .filter_map(|engine| {
-                let uncached_tokens = *uncached.get(engine.url.as_str())?;
+                let uncached_tokens = uncached.get(engine.url.as_str()).copied().unwrap_or(input);
                 let matched = input - uncached_tokens;
                 let ratio = matched as f64 / input.max(1) as f64;
                 let hit = matched > 0
@@ -238,10 +240,19 @@ impl CacheAwarePolicy {
                     && config
                         .cache_affinity_min_match_ratio
                         .is_none_or(|min| ratio >= min);
-                hit.then_some(Candidate {
-                    engine,
-                    uncached_tokens,
-                })
+                if hit {
+                    Some(Candidate {
+                        engine,
+                        uncached_tokens,
+                    })
+                } else if placements.iter().any(|url| url.as_ref() == engine.url) {
+                    Some(Candidate {
+                        engine,
+                        uncached_tokens: input,
+                    })
+                } else {
+                    None
+                }
             })
             .collect();
         let proportional = (config.cache_candidate_ratio * engines.len() as f64).ceil() as usize;
@@ -329,12 +340,35 @@ impl Policy for CacheAwarePolicy {
             let media_winners = signal
                 .as_ref()
                 .map_or(&[][..], |s| s.media_winners.as_slice());
-            let candidates = self.candidates(engines, request, &uncached, media_winners, &load);
+            let placements = match (
+                request.stage,
+                &*self.source,
+                request.prefix.and_then(|memo| memo.kimi_media_key.get()),
+            ) {
+                (Stage::Prefill, CacheSource::Local(provider), Some(Some(key)))
+                    if self.config.allows_placement_only() =>
+                {
+                    provider.kimi_placement_owners(*key)
+                }
+                _ => Vec::new(),
+            };
+            let candidates = self.candidates(
+                engines,
+                request,
+                &uncached,
+                media_winners,
+                &placements,
+                &load,
+            );
             let mut rejections = Vec::new();
             let admitted = self.admit(&candidates, &load, &mut rejections)?;
             let affinity = admitted.first().map(|c| Pick {
                 engine: Arc::clone(c.engine),
-                reason: "cache_candidate",
+                reason: if c.uncached_tokens == request.input_tokens {
+                    "media_placement"
+                } else {
+                    "cache_candidate"
+                },
             });
             if self.config.mode != AffinityMode::Balanced {
                 if let Some(pick) = affinity {

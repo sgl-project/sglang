@@ -509,6 +509,7 @@ async fn select_workers(
     Ok(SelectedWorkers {
         prefill,
         decode,
+        kimi_media_key: None,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
     })
 }

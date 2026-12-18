@@ -703,13 +703,14 @@ impl KvEventIndex {
     }
 
     /// Tear down a worker's subscribers and clear it from the tree.
-    /// Idempotent: a remove for a worker that was never added is a no-op.
+    /// Media placement can exist even for a worker that did not publish events.
     ///
     /// The live-worker entries are dropped **before** the subscriber join,
     /// so any event still buffered in the mpsc by the time the pump
     /// reaches it is dropped instead of re-inserted into the tree.
     pub async fn remove_worker(&self, worker_url: &str) {
         let Some(entry) = self.workers.lock().remove(worker_url) else {
+            self.tree.media().forget_worker(worker_url);
             return;
         };
         let ids: Vec<KvWorkerId> = entry
