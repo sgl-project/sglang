@@ -7,6 +7,7 @@ import pickle
 import resource
 import sys
 import threading
+import weakref
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -2045,6 +2046,57 @@ async def test_streaming_parallel_sampling_yields_first_chunk_while_sibling_wait
         assert (await step(dispatched[2].rid, "s2", True))["text"] == "s2"
         await gen.aclose()
         assert writer.budget.held_bytes == 0
+
+
+@_async_test
+async def test_first_worker_start_failure_releases_queued_tensor():
+    with _writer_ctx(fake_shm=True) as (manager, writer, created):
+        pool = writer._executor
+        tensor = torch.ones(16)
+        ref = weakref.ref(tensor)
+        req = _request([tensor, torch.ones(16)])
+        with (
+            patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("no thread")
+            ),
+            pytest.raises(RuntimeError, match="no thread"),
+        ):
+            await writer.write(req, pending_handles=[])
+        del req, tensor
+        gc.collect()
+        assert ref() is None
+        assert writer.budget.held_bytes == 0 and not created
+        assert writer._executor is not pool
+        manager._dispatch_to_scheduler = Mock(return_value=None)
+        await manager._send_one_request(_request([torch.ones(16), torch.ones(16)]))
+        manager._dispatch_to_scheduler.assert_called_once()
+        manager.rid_to_state["request"].shm_feature_lease.release()
+
+
+@pytest.mark.parametrize("reuse_rid", [False, True])
+@_async_test
+async def test_stream_closed_during_shm_write_skips_dispatch(reuse_rid):
+    with _writer_ctx(fake_shm=True) as (manager, writer, created):
+        manager._dispatch_to_scheduler = Mock()
+        req = _request([torch.ones(16) for _ in range(5)])
+        write = writer._write_on_threads
+
+        async def close_during_write(*args):
+            written = await write(*args)
+            del manager.rid_to_state[req.rid]
+            if reuse_rid:
+                manager.rid_to_state[req.rid] = SimpleNamespace(
+                    dispatched=False, abort_sent=False
+                )
+            return written
+
+        with patch.object(writer, "_write_on_threads", close_during_write):
+            await manager._send_one_request(req)
+        manager._dispatch_to_scheduler.assert_not_called()
+        assert len(created) == 5 and all(ptr.unlinked for ptr in created)
+        assert writer.budget.held_bytes == 0
+        if reuse_rid:
+            assert not manager.rid_to_state[req.rid].dispatched
 
 
 @pytest.mark.parametrize("num_segments", [2, 5])

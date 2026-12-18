@@ -488,12 +488,19 @@ class ShmFeatureWriter:
 
     def __init__(self, *, budget_bytes: int) -> None:
         self.budget = ShmByteBudget(budget_bytes)
-        self._executor = ThreadPoolExecutor(
+        self._executor = self._new_executor()
+        self._has_worker = False
+        self._closed = False
+
+    @staticmethod
+    def _new_executor() -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(
             max_workers=max(1, min(_MAX_WRITE_THREADS, available_cpu_count() // 2)),
             thread_name_prefix="sglang-mm-shm",
         )
 
     def shutdown(self) -> None:
+        self._closed = True
         self._executor.shutdown(wait=False)
 
     async def acquire_batch(
@@ -642,7 +649,15 @@ class ShmFeatureWriter:
                         gate=gate,
                     )
                 )
+                self._has_worker = True
         except BaseException as exc:
+            # submit enqueues before starting the first worker. Without one,
+            # the queued item would retain its tensor after we return the
+            # budget. Once a worker exists it can drain late items via the
+            # gate, and cancelling the whole queue would affect other requests.
+            if not self._has_worker and not self._closed:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                self._executor = self._new_executor()
             submit_error = exc
             for job in jobs:
                 job.cancel()

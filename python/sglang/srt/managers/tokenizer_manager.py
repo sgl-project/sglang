@@ -3241,6 +3241,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         status_code=exc.status_code,
                     )
                     return
+            # A streaming sibling can finish while the writer yields. The
+            # caller may have closed the stream and even reused this RID.
+            if self.rid_to_state.get(tokenized_obj.rid) is not state:
+                return
             if self._skip_dispatch_if_aborted(tokenized_obj.rid):
                 return
             prepared_embeds = self.positional_embeds_transport.prepare_for_dispatch(
