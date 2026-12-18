@@ -1867,6 +1867,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        """Pad dim zero, borrowing the input when no padding is needed."""
+        if tensor.shape[0] == size:
+            return tensor
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],
