@@ -1927,6 +1927,38 @@ def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outc
         assert peaks["idle"] == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
 
 
+@pytest.mark.parametrize("left_on_device", [True, False])
+def test_warmup_cleanup_layout_reads_an_unreported_preload(monkeypatch, left_on_device):
+    _patch_cuda_warmup_platform(monkeypatch)
+    text_encoder = torch.nn.Linear(2, 2)
+    use = ComponentUse("encode", "text_encoder", preferred_ready_after_request=True)
+    stage = _Stage(use)
+    pipeline = SimpleNamespace(
+        modules={"text_encoder": text_encoder},
+        _stage_name_mapping={"encode": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    # LTX-2's two-stage strategy is one of these: it reports no outcome
+    strategy = Mock()
+    strategy.finish_request = Mock(return_value=None)
+    manager.strategy_for = Mock(return_value=strategy)
+    monkeypatch.setattr(
+        manager, "_module_device", lambda module: "cuda" if left_on_device else "cpu"
+    )
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager._uses_seen["text_encoder"] = use
+    manager._modules_seen["text_encoder"] = text_encoder
+    manager.finish_request()
+
+    cleanup = manager.take_warmup_phase_peaks()["request:cleanup:text_encoder"]
+    assert cleanup.used_components == (("text_encoder",) if left_on_device else ())
+
+
 def test_warmup_includes_shared_components_in_stage_use_timeline(monkeypatch):
     _patch_cuda_warmup_platform(monkeypatch)
     audio_use = ComponentUse("denoise", "audio_dit")
