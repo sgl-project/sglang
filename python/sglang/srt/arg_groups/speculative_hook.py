@@ -244,6 +244,9 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             f"(--speculative-algorithm {cfg.speculative_algorithm})"
         )
 
+    if cfg.speculative_gaad:
+        _validate_combined_gaad(cfg)
+
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
             raise ValueError(
@@ -354,6 +357,66 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+
+# Each handler opts in only after its worker can consume grammar drafts.
+# Use resolved names here so NEXTN follows EAGLE but EAGLE3 opts in separately.
+_GAAD_DEVICES: dict[str, tuple[str, ...]] = {}
+
+
+def _supports_combined_gaad(algorithm: str, *devices: str):
+    def register(handler):
+        _GAAD_DEVICES[algorithm] = devices
+        return handler
+
+    return register
+
+
+def _validate_combined_gaad(cfg) -> None:
+    """Validate the resolved model algorithm independently of standalone GAAD."""
+    devices = _GAAD_DEVICES.get(cfg.speculative_algorithm, ())
+    if cfg.device not in devices:
+        raise ValueError(
+            f"--speculative-gaad is unsupported for {cfg.speculative_algorithm} "
+            f"on {cfg.device}."
+        )
+    if cfg.device != "cuda" or get_platform().is_hip:
+        raise ValueError("--speculative-gaad requires CUDA.")
+    if cfg.grammar_backend not in (None, "xgrammar"):
+        raise ValueError("--speculative-gaad requires XGrammar.")
+    if (
+        cfg.tp_size != 1
+        or cfg.nnodes != 1
+        or cfg.pp_size != 1
+        or cfg.dp_size != 1
+        or attn_dp_enabled_of(cfg)
+        or cfg.disaggregation_mode != "null"
+    ):
+        raise ValueError(
+            "--speculative-gaad requires single-node CUDA TP1 "
+            "with PP=DP=1, no DP attention or disaggregation."
+        )
+    if (
+        cfg.speculative_adaptive
+        or cfg.speculative_use_rejection_sampling
+        or cfg.speculative_use_block_verification
+        or float(envs.SGLANG_SIMULATE_ACC_LEN.get()) > 0
+    ):
+        raise ValueError(
+            "--speculative-gaad requires fixed steps and greedy verification "
+            "without simulated acceptance."
+        )
+
+    if cfg.speculative_algorithm in ("DFLASH", "DSPARK"):
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            raise ValueError(
+                "--speculative-gaad requires SGLANG_RAGGED_VERIFY_MODE=static."
+            )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:

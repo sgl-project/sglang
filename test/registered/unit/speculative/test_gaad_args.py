@@ -1,9 +1,13 @@
-"""Standalone GaaD uses the host verify tree without a corpus or draft model."""
+"""Argument resolution for standalone and model-assisted GaaD."""
 
+import argparse
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups import speculative_hook
 from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.server_args import ServerArgs
@@ -100,6 +104,85 @@ class TestGaaDArgs(CustomTestCase):
         for options, error in cases:
             with self.subTest(**options), self.assertRaisesRegex(ValueError, error):
                 self.resolve(**options)
+
+
+class TestCombinedGaaDArgs(CustomTestCase):
+    def test_opt_in(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        argv = ["--model-path=dummy", "--speculative-algorithm=NEXTN"]
+        self.assertFalse(parser.parse_args(argv).speculative_gaad)
+        args = ServerArgs.from_cli_args(
+            parser.parse_args([*argv, "--speculative-gaad"])
+        )
+        self.assertTrue(args.speculative_gaad)
+
+    def test_worker_must_opt_in(self):
+        for algorithm in (None, "GAAD", "NGRAM", "EAGLE3"):
+            with (
+                self.subTest(algorithm=algorithm),
+                patch.dict(speculative_hook._GAAD_DEVICES, clear=True),
+                self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+            ):
+                handle_speculative_decoding(
+                    ServerArgs(
+                        model_path="dummy",
+                        device="cuda",
+                        speculative_algorithm=algorithm,
+                        speculative_gaad=True,
+                    )
+                )
+
+    def test_combined_constraints(self):
+        settings = dict(
+            speculative_algorithm="EAGLE",
+            device="cuda",
+            grammar_backend="xgrammar",
+            tp_size=1,
+            nnodes=1,
+            pp_size=1,
+            dp_size=1,
+            disaggregation_mode="null",
+            speculative_adaptive=False,
+            speculative_use_rejection_sampling=False,
+            speculative_use_block_verification=False,
+        )
+        with (
+            patch.dict(speculative_hook._GAAD_DEVICES, clear=True),
+            patch.object(speculative_hook, "attn_dp_enabled_of", return_value=False),
+            patch.object(
+                speculative_hook,
+                "get_platform",
+                return_value=SimpleNamespace(is_hip=False),
+            ),
+        ):
+
+            @speculative_hook._supports_combined_gaad("EAGLE", "cuda")
+            def handler():
+                return True
+
+            self.assertTrue(handler())
+            speculative_hook._validate_combined_gaad(SimpleNamespace(**settings))
+            for option in (
+                dict(device="npu"),
+                dict(device="cpu"),
+                dict(tp_size=2),
+                dict(nnodes=2),
+                dict(pp_size=2),
+                dict(dp_size=2),
+                dict(disaggregation_mode="decode"),
+                dict(grammar_backend="outlines"),
+                dict(speculative_adaptive=True),
+                dict(speculative_use_rejection_sampling=True),
+                dict(speculative_use_block_verification=True),
+            ):
+                with (
+                    self.subTest(**option),
+                    self.assertRaisesRegex(ValueError, "--speculative-gaad"),
+                ):
+                    speculative_hook._validate_combined_gaad(
+                        SimpleNamespace(**(settings | option))
+                    )
 
 
 if __name__ == "__main__":
