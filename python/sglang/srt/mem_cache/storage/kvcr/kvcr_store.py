@@ -634,6 +634,11 @@ class KVCRStore(HiCacheStorage):
         return pages_by_pool
 
     def _start(self):
+        # Checked on every entry, not only the first launch: close() sets
+        # _closed and releases self._lock between its two locked sections, so
+        # an IO path whose _wait released the condition's lock (the condition
+        # is bound to self._lock) can re-enter here, or reach _runner calls,
+        # after the runner is being torn down.
         if self._closed:
             raise RuntimeError("KVCR storage backend is closed")
         if self._runner is not None:
@@ -902,6 +907,12 @@ class KVCRStore(HiCacheStorage):
         # drain another caller's completion; keep it until the owner consumes it.
         with self._completion:
             while handle not in self._completed:
+                # close() sets _closed and tears down the runner between the two
+                # locked sections of close(); this condition's wait() releases
+                # self._lock, so we can wake up after the runner was closed.
+                # poll_completed on a closed runner is use-after-close.
+                if self._closed:
+                    raise RuntimeError("KVCR storage backend is closed")
                 self._drain_completed()
                 if handle not in self._completed:
                     self._completion.wait(timeout=_POLL_INTERVAL_SECONDS)
