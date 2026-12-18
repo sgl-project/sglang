@@ -11,6 +11,10 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.common import (
+    drop_inflight_sampled_tail,
+    trims_inflight_sampled_tail,
+)
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance, tracking_up_to
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -223,7 +227,11 @@ class StreamingSession:
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
         target = len(req.origin_input_ids) + finished_len
-        self._trim_overshoot(req, finished_len)
+        kv_end = None
+        if trims_inflight_sampled_tail(self.cache):
+            # As release_kv_cache: the next turn prefills the stop token.
+            kv_end = drop_inflight_sampled_tail(req, req.kv.kv_committed_len)
+        self._trim_overshoot(req, finished_len, kv_end=kv_end)
         if self._resumes_from_checkpoint(req.kv):
             self._end_at_checkpoint(req)
 
@@ -368,10 +376,15 @@ class StreamingSession:
         self._free_kv_aligned(kv, prefix_len, kv.kv_allocated_len)
         kv.truncate(prefix_len)
 
-    def _trim_overshoot(self, req: Req, finished_len: int) -> None:
+    def _trim_overshoot(
+        self, req: Req, finished_len: int, kv_end: Optional[int] = None
+    ) -> None:
         """Spec v2 can commit past max_new_tokens; the next turn's input is
-        output_ids[:finished_len], so release the KV past it."""
+        output_ids[:finished_len], so release the KV past it, or past
+        ``kv_end`` if that is earlier."""
         target = len(req.origin_input_ids) + finished_len
+        if kv_end is not None:
+            target = min(target, kv_end)
         if self.cache.page_size > 1 and req.kv.max_evicted_seqlen > target:
             # Same hazard as the match-path rewind: the cursor must stay
             # page-aligned; the partial page is re-prefilled next turn.
