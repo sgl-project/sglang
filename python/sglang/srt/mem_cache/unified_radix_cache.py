@@ -5582,51 +5582,6 @@ class UnifiedRadixCache(BasePrefixCache):
     def release_session(self, session_id: str) -> None:
         self.session.release_session(session_id)
 
-    def enable_session_partial_page_append(self) -> None:
-        """Enable Ascend partial-page reuse for downstream streaming runners.
-
-        Call this before opening any sessions. The runner must process every
-        partial-page hit as a single Decode step. The default scheduler cannot
-        guarantee this, so partial-page reuse is disabled by default.
-        """
-        self.session.validate_partial_page_append()
-        self._validate_npu_session_layout()
-        self.session.partial_page_append = True
-
-    def _validate_npu_session_layout(self) -> None:
-        # Only load Ascend classes on explicit opt-in, after the device check.
-        from sglang.srt.hardware_backend.npu import allocator_npu, memory_pool_npu
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-
-        if not self.disable or self.page_size != 128:
-            raise ValueError("Expected a private Ascend cache with 128-token pages")
-        if (
-            self.enable_mamba_extra_buffer
-            or self.req_to_token_pool._aux_cache is not None
-        ):
-            raise ValueError("Partial-page append requires private, unbuffered state")
-
-        allocator = self.token_to_kv_pool_allocator
-        if (
-            type(allocator) is not allocator_npu.NPUPagedTokenToKVPoolAllocator
-            or allocator.page_size != self.page_size
-        ):
-            raise ValueError("Expected Ascend allocator with matching page size")
-
-        # Exactly one physical pool must own the tail, also for hybrid models.
-        pool = allocator.get_kvcache()
-        if self.tree_components == (ComponentType.FULL, ComponentType.MAMBA):
-            if type(pool) is not HybridLinearKVPool:
-                raise ValueError("Expected a hybrid cache with one full KV pool")
-            pool = pool.full_kv_pool
-        elif self.tree_components != (ComponentType.FULL,):
-            raise ValueError("Unsupported session cache components")
-        if (
-            type(pool) is not memory_pool_npu.NPUMHATokenToKVPool
-            or pool.page_size != self.page_size
-        ):
-            raise ValueError("Expected an Ascend MHA pool with matching page size")
-
     def session_records(self) -> dict[str, ReqKvInfo]:
         return {sid: slot.kv for sid, slot in self.session.slots.items()}
 

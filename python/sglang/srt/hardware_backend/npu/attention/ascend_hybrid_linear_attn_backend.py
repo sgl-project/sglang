@@ -20,7 +20,7 @@ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
-from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import SpecInput
 
 logger = logging.getLogger(__name__)
 
@@ -249,19 +249,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
 
 
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase, Mamba2AttnBackend):
-    def __init__(self, model_runner: ModelRunner):
-        # Mamba2 verification saves per-step Triton conv windows. Ascend's
-        # in-place rollback cannot restore the accepted window after rejection.
-        algorithm = model_runner.spec_algorithm
-        if not model_runner.is_draft_worker and algorithm in (
-            SpeculativeAlgorithm.STANDALONE,
-            SpeculativeAlgorithm.EAGLE,
-        ):
-            raise NotImplementedError(
-                f"Ascend Mamba2 targets do not support {algorithm.name} speculative "
-                "decoding. Remove --speculative-algorithm to disable it."
-            )
-        super().__init__(model_runner)
+    pass
 
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):

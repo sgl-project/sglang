@@ -13,7 +13,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=300, suite="full-test-1-npu-a3", nightly=True)
 
 
-def _engine(tmp_path, **options):
+def _engine(tmp_path, *, disable_radix_cache=True, **options):
     config = NemotronHConfig(
         architectures=["NemotronHForCausalLM"],
         layers_block_type=["mamba", "attention", "mlp"],
@@ -23,6 +23,7 @@ def _engine(tmp_path, **options):
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=64,
+        mamba_chunk_size=128,
         mamba_num_heads=8,
         mamba_n_groups=1,
         n_groups=1,
@@ -37,7 +38,7 @@ def _engine(tmp_path, **options):
         attention_backend="ascend",
         context_length=512,
         mem_fraction_static=0.25,
-        disable_radix_cache=True,
+        disable_radix_cache=disable_radix_cache,
         disable_overlap_schedule=True,
         chunked_prefill_size=-1,
         random_seed=419,
@@ -76,15 +77,23 @@ def test_native_mamba2_prefill_and_decode(tmp_path, disable_cuda_graph):
         engine.shutdown()
 
 
-def test_streaming_mamba_matches_full_prefill(tmp_path):
-    """Reuse the private tail only when KV and recurrent state can advance together."""
+@pytest.mark.parametrize("checkpoints", [False, True], ids=["private", "checkpoints"])
+def test_streaming_mamba_matches_full_prefill(tmp_path, checkpoints):
+    """A page rewind must restore a matching Mamba state or rematch the prefix."""
+    options = (
+        dict(mamba_radix_cache_strategy="extra_buffer", mamba_track_interval=128)
+        if checkpoints
+        else {}
+    )
     engine = _engine(
         tmp_path,
         page_size=128,
         max_running_requests=2,
-        max_total_tokens=1024,
+        max_total_tokens=4096,
         disable_cuda_graph=True,
         enable_streaming_session=True,
+        disable_radix_cache=not checkpoints,
+        **options,
     )
     try:
         # Performance dummy weights suppress the recurrent contribution. Use
@@ -116,52 +125,78 @@ def test_streaming_mamba_matches_full_prefill(tmp_path):
         finally:
             assert engine.end_weight_update()[0]
 
-        # A standalone engine has no single-step runner. Even a one-token
-        # continuation must rematch when rounding would rewind Mamba.
-        for start, generated, suffix, cached in (
-            (128, 1, [18], 128),
-            (129, 1, [], 0),
-            (128, 2, [], 0),
-            (129, 1, [18, 21], 0),
-        ):
-            prompt = [(i * 37 + 11) % 1024 for i in range(start)]
+        # With tracking disabled an unaligned turn must rematch from scratch.
+        cases = (
+            (127, 1, [[]]),
+            (128, 1, [[18]]),
+            (129, 1, [[], [18, 21]]),
+            (128, 2, [[]]),
+            (127, 2, [[]]),
+            (383, 2, [[]]),
+            # Restore S128 repeatedly, replace it with S256, then reuse S256.
+            (200, 1, [[], [], list(range(52)), [], [], [], []]),
+            (257, 1, [[]]),
+        )
+        for n, (start, generated, suffixes) in enumerate(cases):
+            prompt = [(i * 37 + 11 + n * 13) % 1024 for i in range(start)]
+            salt = f"turn-{n}"
             sid = engine.open_session(capacity_of_str_len=512, streaming=True)
             sampling = dict(temperature=0.0, max_new_tokens=generated, ignore_eos=True)
             first = engine.generate(
-                input_ids=prompt, sampling_params=sampling, session_params={"id": sid}
-            )
-            sampling = dict(temperature=0.0, max_new_tokens=1, ignore_eos=True)
-            actual = engine.generate(
-                input_ids=suffix,
+                input_ids=prompt,
                 sampling_params=sampling,
                 session_params={"id": sid},
-                return_logprob=True,
-                top_logprobs_num=1024,
+                cache_salt=salt,
             )
-            engine.close_session(sid)
-            reference = engine.generate(
-                input_ids=prompt + first["output_ids"] + suffix,
-                sampling_params=sampling,
-                return_logprob=True,
-                top_logprobs_num=1024,
-            )
-            assert actual["meta_info"]["cached_tokens"] == cached
-            assert actual["output_ids"] == reference["output_ids"]
-            actual_scores, reference_scores = [
-                torch.tensor(
-                    [
-                        row[0]
-                        for row in sorted(
-                            response["meta_info"]["output_top_logprobs"][0],
-                            key=lambda row: row[1],
-                        )
-                    ]
+            sampling = dict(temperature=0.0, max_new_tokens=1, ignore_eos=True)
+            history = prompt + first["output_ids"]
+            for step, suffix in enumerate(suffixes):
+                consumed = len(history) - 1  # The final sample is still pending.
+                expected = (
+                    consumed - consumed % 128
+                    if checkpoints
+                    else (consumed if consumed % 128 == 0 else 0)
                 )
-                for response in (actual, reference)
-            ]
-            torch.testing.assert_close(
-                actual_scores, reference_scores, atol=0.02, rtol=0.002
-            )
+                actual = engine.generate(
+                    input_ids=suffix,
+                    sampling_params=sampling,
+                    session_params={"id": sid},
+                    cache_salt=salt,
+                    return_logprob=True,
+                    top_logprobs_num=1024,
+                )
+                history.extend(suffix)
+                reference = engine.generate(
+                    input_ids=history,
+                    cache_salt=f"reference-{n}-{step}",
+                    sampling_params=sampling,
+                    return_logprob=True,
+                    top_logprobs_num=1024,
+                )
+                assert reference["meta_info"]["cached_tokens"] == 0
+                assert actual["meta_info"]["cached_tokens"] == expected, (
+                    start,
+                    generated,
+                    consumed,
+                )
+                history.extend(actual["output_ids"])
+                assert actual["output_ids"] == reference["output_ids"]
+                actual_scores, reference_scores = [
+                    torch.tensor(
+                        [
+                            row[0]
+                            for row in sorted(
+                                response["meta_info"]["output_top_logprobs"][0],
+                                key=lambda row: row[1],
+                            )
+                        ]
+                    )
+                    for response in (actual, reference)
+                ]
+                torch.testing.assert_close(
+                    actual_scores, reference_scores, atol=0.02, rtol=0.002
+                )
+            engine.close_session(sid)
     finally:
         engine.shutdown()
 
