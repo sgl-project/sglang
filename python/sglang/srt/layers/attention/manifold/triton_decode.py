@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -56,6 +57,24 @@ _CB_FP16_CACHE: dict[tuple[int, str], torch.Tensor] = {}
 _CB_FP8_CACHE: dict[tuple[int, str], torch.Tensor] = {}
 _SM_COUNT_CACHE: dict[int, int] = {}
 _FP8_MMA_CAP_CACHE: dict[int, bool] = {}
+_R_T_CACHE: dict[
+    tuple[int, str, torch.dtype],
+    tuple[weakref.ReferenceType[torch.Tensor], torch.Tensor],
+] = {}
+
+
+def _cast_r_t(
+    R: torch.Tensor, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    key = (id(R), str(device), dtype)
+    entry = _R_T_CACHE.get(key)
+    if entry is not None and entry[0]() is R:
+        return entry[1]
+    out = R.to(device=device, dtype=dtype).T.contiguous()
+    if len(_R_T_CACHE) >= 128:
+        _R_T_CACHE.clear()
+    _R_T_CACHE[key] = (weakref.ref(R), out)
+    return out
 
 
 def _get_cb_fp16(bits: int, device: torch.device) -> torch.Tensor:
@@ -2201,8 +2220,16 @@ def _launch_splitk(
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     layout = subblock_layout(D, preset, sub_blk=sub_blk)
 
-    bt = block_table.to(torch.int32).contiguous()
-    sl = seq_lens.to(torch.int32).contiguous()
+    bt = (
+        block_table
+        if block_table.dtype == torch.int32 and block_table.is_contiguous()
+        else block_table.to(torch.int32).contiguous()
+    )
+    sl = (
+        seq_lens
+        if seq_lens.dtype == torch.int32 and seq_lens.is_contiguous()
+        else seq_lens.to(torch.int32).contiguous()
+    )
 
     # Register-pressure-safe TILE_T: 32 for D>=512 on FP8-MMA (K>=32), 16 on FP16-LUT,
     # 32 for D>=256 or Intel XPU, else 64.
@@ -2310,7 +2337,11 @@ def _launch_splitk(
     )
     if has_bp_tail and tail_blk_table is not None:
         tk_ptr = kv_cache.view(torch.bfloat16)
-        tv_ptr = tail_blk_table.to(torch.int32).contiguous()
+        tv_ptr = (
+            tail_blk_table
+            if tail_blk_table.dtype == torch.int32 and tail_blk_table.is_contiguous()
+            else tail_blk_table.to(torch.int32).contiguous()
+        )
         tob_ptr = sl
         tvs_ptr = sl
         has_slot_ids = False
@@ -2334,9 +2365,15 @@ def _launch_splitk(
         tvs_ptr = tail_valid_sub
         has_slot_ids = tail_slot_ids is not None
         ts_ptr = (
-            tail_slot_ids.to(torch.int32).contiguous()
+            tail_slot_ids
             if tail_slot_ids is not None
-            else sl
+            and tail_slot_ids.dtype == torch.int32
+            and tail_slot_ids.is_contiguous()
+            else (
+                tail_slot_ids.to(torch.int32).contiguous()
+                if tail_slot_ids is not None
+                else sl
+            )
         )
         tail_slots = (
             tail_owner_blk.shape[0] if has_paged_tail else exact_tail_k.shape[0]
@@ -2481,7 +2518,8 @@ def _launch_splitk(
             probs = torch.softmax(mid_lse, dim=-1)
         probs = torch.nan_to_num(probs, nan=0.0)
         out_rot = torch.sum(mid_o * probs.unsqueeze(-1), dim=3)
-    return torch.matmul(out_rot, R_v.T).to(out_dtype)
+    R_vT = _cast_r_t(R_v, q_rot.device, torch.float32)
+    return torch.matmul(out_rot, R_vT).to(out_dtype)
 
 
 def manifold_paged_verify_attention(
