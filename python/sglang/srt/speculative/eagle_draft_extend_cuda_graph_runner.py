@@ -718,7 +718,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def _g4_capture(self, shape_key, run_once, top1, hook) -> None:
         """Greedy draft fast path: this bs-1 draft extend and the next round's draft as one graph, with the draft's
-        QSA metadata in line between them. Width and passes are the runners' own (extend rows k + 1, k draft passes)."""
+        QSA metadata on a branch beside the extend. Width and passes are the runners' own (extend rows k + 1, k draft
+        passes)."""
         from dataclasses import replace
 
         from sglang.srt.speculative.eagle_draft_cuda_graph_runner import G4Refused
@@ -747,10 +748,17 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             logger.warning("Merged draft extend + draft graph refused at capture: %s", refusal)
             return
         meta, run, draft_hook = draft.g4_parts()
+        # The draft QSA metadata reads only the post-verify-staged length / slot and req_to_token: a branch forked at
+        # the graph start runs it beside the extend, off the extend -> first draft pass chain.
+        side = torch.cuda.Stream()
 
         def merged():
+            cur = torch.cuda.current_stream()
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                meta()
             ret = run_once()
-            meta()
+            cur.wait_stream(side)
             return ret, run(top1 if top1 is not None else _g4_rs_top1(ret), ret.hidden_states[:1])
 
         def hooks():
