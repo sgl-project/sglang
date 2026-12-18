@@ -137,6 +137,24 @@ def configure_transfer(kv_args, pool, draft_pool):
     }
 
 
+def validate_kv_layout(local, peer):
+    """Match every prefill-owned KV layer to its decode page before transfer."""
+    from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
+
+    if len(local.kv_layer_ids) != len(local.kv_item_lens) or len(
+        peer.dst_kv_layer_ids
+    ) != len(peer.dst_kv_item_lens):
+        raise ValueError("GLM native MTP requires complete KV layer IDs")
+    kv_pairs = build_transfer_entry_pairs(
+        local.kv_layer_ids,
+        peer.dst_kv_layer_ids,
+        len(local.kv_item_lens),
+        len(peer.dst_kv_item_lens),
+    )
+    if any(local.kv_item_lens[i] != peer.dst_kv_item_lens[j] for i, j in kv_pairs):
+        raise ValueError("GLM native MTP KV page layout mismatch")
+
+
 def validate_peer_state(local, peer, src_tp):
     """Reject incomplete/ambiguous state envelopes before any RDMA write."""
     from sglang.srt.disaggregation.base.conn import StateType
@@ -145,7 +163,7 @@ def validate_peer_state(local, peer, src_tp):
     schema = peer.dst_glm_mtp_schema
     types = [st.value for st in local.state_types]
     if (
-        not schema
+        not isinstance(schema, dict)
         or schema.get("version") != 2
         or schema.get("mode") != "symmetric-mtp"
         or schema.get("types") != types
@@ -156,18 +174,7 @@ def validate_peer_state(local, peer, src_tp):
         raise ValueError("Native MTP peer state schema/dtype mismatch")
     if schema.get("spec") != local.glm_mtp_schema["spec"]:
         raise ValueError("GLM native MTP settings differ between P and D")
-    kv_pairs = build_transfer_entry_pairs(
-        local.kv_layer_ids,
-        peer.dst_kv_layer_ids,
-        len(local.kv_item_lens),
-        len(peer.dst_kv_item_lens),
-    )
-    if len(local.kv_layer_ids) != len(local.kv_item_lens) or len(
-        peer.dst_kv_layer_ids
-    ) != len(peer.dst_kv_item_lens):
-        raise ValueError("GLM native MTP requires complete KV layer IDs")
-    if any(local.kv_item_lens[i] != peer.dst_kv_item_lens[j] for i, j in kv_pairs):
-        raise ValueError("GLM native MTP KV page layout mismatch")
+    validate_kv_layout(local, peer)
     arrays = (
         peer.dst_state_data_ptrs,
         peer.dst_state_data_lens,

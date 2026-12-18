@@ -237,10 +237,24 @@ def test_sharded_hidden_allocation_capture_and_page_transfer(cp_size, page_size)
 
 
 @pytest.mark.parametrize(
-    "broken", ["version", "missing", "page", "row", "shards", "entry"]
+    "broken",
+    [
+        "version",
+        "missing",
+        "page",
+        "row",
+        "shards",
+        "entry",
+        "kv_ids",
+        "kv_stride",
+        "schema",
+    ],
 )
 def test_sharded_hidden_peer_rejects_incompatible_layout(broken):
+    """A CP owner must match the page stride of its own global layer on decode."""
     local = SimpleNamespace(
+        kv_layer_ids=[2],
+        kv_item_lens=[16],
         state_types=[StateType.PD_MTP_HIDDEN, StateType.MAMBA, StateType.DSA],
         state_data_ptrs=[[100], [200], [300]],
         state_item_lens=[[16], [64], [16]],
@@ -256,6 +270,8 @@ def test_sharded_hidden_peer_rejects_incompatible_layout(broken):
         engine_rank=3,
     )
     peer = SimpleNamespace(
+        dst_kv_layer_ids=[0, 2],
+        dst_kv_item_lens=[16, 16],
         dst_native_mtp_schema={
             **native_mtp.state_schema(local),
             "hidden": {"row_bytes": 32, "shard_size": 1, "page_size": 4},
@@ -275,6 +291,12 @@ def test_sharded_hidden_peer_rejects_incompatible_layout(broken):
         schema.pop("hidden")
     elif broken == "entry":
         peer.dst_state_item_lens[0] = [64]
+    elif broken == "kv_ids":
+        peer.dst_kv_layer_ids = []
+    elif broken == "kv_stride":
+        peer.dst_kv_item_lens[1] = 8
+    elif broken == "schema":
+        peer.dst_native_mtp_schema = ["invalid"]
     else:
         schema["hidden"][
             {"page": "page_size", "row": "row_bytes", "shards": "shard_size"}[broken]
@@ -1240,6 +1262,8 @@ def test_bootstrap_draft_method_builds_shifted_forward_at_existing_slots(multimo
 def test_peer_schema_rejects_missing_state_and_same_width_wrong_dtype():
     """Byte counts alone cannot distinguish fp16 from bf16 hidden states."""
     local = SimpleNamespace(
+        kv_layer_ids=[2],
+        kv_item_lens=[16],
         state_types=[StateType.PD_MTP_HIDDEN, StateType.MAMBA, StateType.DSA],
         state_data_ptrs=[[100], [200], [300]],
         state_item_lens=[[32], [64], [16]],
@@ -1253,6 +1277,8 @@ def test_peer_schema_rejects_missing_state_and_same_width_wrong_dtype():
         page_size=1,
     )
     peer = SimpleNamespace(
+        dst_kv_layer_ids=[2],
+        dst_kv_item_lens=[16],
         dst_native_mtp_schema=dict(
             version=native_mtp.STATE_VERSION,
             mode="target-only-mtp",

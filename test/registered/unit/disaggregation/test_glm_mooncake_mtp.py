@@ -98,7 +98,9 @@ class TestGLMMooncakeMTP(CustomTestCase):
 
     def test_target_only_sender_cannot_seed_eagle(self):
         self.spec.speculative_algorithm = None
-        with self.assertRaisesRegex(ValueError, "no-prefill-mtp"):
+        with self.assertRaisesRegex(
+            ValueError, "requires --disaggregation-native-mtp-bootstrap on both peers"
+        ):
             mtp.validate_peer_metadata(self.local, self.peer, 8)
 
     def test_rejects_missing_metadata_or_draft_layer(self):

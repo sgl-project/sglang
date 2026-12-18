@@ -845,7 +845,7 @@ def test_empty_layer_owner_can_still_send_recurrent_state():
 
 
 @pytest.mark.parametrize(
-    "broken", [None, "mode", "spec", "dtype", "geometry", "ids", "kv"]
+    "broken", [None, "mode", "spec", "dtype", "geometry", "ids", "kv", "schema"]
 )
 def test_split_handshake_rejects_incompatible_peer_before_transfer(broken):
     local, peer = split_schema_pair()
@@ -857,6 +857,8 @@ def test_split_handshake_rejects_incompatible_peer_before_transfer(broken):
         peer.dst_state_layer_ids[1] = [7]
     elif broken == "kv":
         peer.dst_kv_item_lens[-1] = 64
+    elif broken == "schema":
+        peer.dst_glm_mtp_schema = ["invalid"]
     if broken:
         with pytest.raises((ValueError, RuntimeError)):
             glm_mtp_pd.validate_peer_state(local, peer, 8)

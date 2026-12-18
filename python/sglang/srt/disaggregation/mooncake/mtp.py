@@ -56,13 +56,13 @@ def validate_peer_metadata(local, peer, src_tp):
         raise ValueError("Malformed GLM Mooncake MTP schema")
     if bool(remote.get("schema")) != bool(metadata["schema"]):
         raise ValueError(
-            "This branch does not support the peer's MTP bootstrap/split protocol"
+            "GLM Mooncake requires matching MTP bootstrap/split protocols on P/D"
         )
     if metadata["schema"] is None and remote.get("algorithm") != metadata["algorithm"]:
         raise ValueError(
             "GLM Mooncake requires the same speculative algorithm on P/D; "
-            "target-only P with EAGLE D requires the no-prefill-mtp branch "
-            "and --disaggregation-native-mtp-bootstrap on both peers"
+            "target-only P with EAGLE D requires "
+            "--disaggregation-native-mtp-bootstrap on both peers"
         )
     if metadata["schema"] is None and remote.get("spec") != metadata["spec"]:
         raise ValueError("GLM Mooncake native MTP steps/top-k/draft tokens differ")
@@ -75,7 +75,6 @@ def validate_peer_metadata(local, peer, src_tp):
         from types import SimpleNamespace
 
         from sglang.srt.disaggregation import glm_mtp_pd, native_mtp
-        from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
 
         mode = metadata["schema"]["mode"]
         if remote["schema"].get("mode") != mode:
@@ -106,18 +105,6 @@ def validate_peer_metadata(local, peer, src_tp):
             dst_state_layer_ids=peer.dst_state_layer_ids,
         )
         validate_peer_state(local, adapted, src_tp)
-        if len(local.kv_layer_ids) != len(local.kv_item_lens) or len(
-            peer.dst_kv_layer_ids
-        ) != len(peer.dst_kv_item_lens):
-            raise ValueError("GLM Mooncake requires complete KV layer IDs")
-        for si, di in build_transfer_entry_pairs(
-            local.kv_layer_ids,
-            peer.dst_kv_layer_ids,
-            len(local.kv_item_lens),
-            len(peer.dst_kv_item_lens),
-        ):
-            if local.kv_item_lens[si] != peer.dst_kv_item_lens[di]:
-                raise ValueError("GLM Mooncake KV page layout mismatch")
         return
     # Legacy symmetric envelopes without a bootstrap schema require equal TP.
     if src_tp != peer.dst_attn_tp_size:

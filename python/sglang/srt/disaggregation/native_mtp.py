@@ -204,12 +204,13 @@ def validate_native_mtp_bootstrap(cfg, model) -> None:
 def validate_peer_state(local, peer, src_tp):
     """Reject incomplete/ambiguous state envelopes before any RDMA write."""
     from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.disaggregation.glm_mtp_pd import validate_kv_layout
     from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
 
     schema = peer.dst_native_mtp_schema
     types = [st.value for st in local.state_types]
     if (
-        not schema
+        not isinstance(schema, dict)
         or schema.get("version") != STATE_VERSION
         or schema.get("mode") != "target-only-mtp"
         or schema.get("types") != types
@@ -220,6 +221,7 @@ def validate_peer_state(local, peer, src_tp):
         )
     ):
         raise ValueError("Native MTP peer state schema/dtype mismatch")
+    validate_kv_layout(local, peer)
     arrays = (
         peer.dst_state_data_ptrs,
         peer.dst_state_data_lens,
