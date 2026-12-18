@@ -769,6 +769,9 @@ def fill_front_out_cache_loc_func(
 ):
     """Pack the first ``num_front[i]`` slots of request i's window in ``out_cache_loc``."""
     bs = num_front.numel()
+    if bs == 0:
+        return
+
     window = out_cache_loc.view(bs, -1)
     rows = torch.arange(bs, device=window.device)
     starts = torch.zeros_like(num_front)
