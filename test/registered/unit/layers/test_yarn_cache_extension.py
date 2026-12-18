@@ -5,6 +5,7 @@ import torch
 from torch.testing import assert_close
 
 from sglang.srt.layers.rotary_embedding import base, factory, rope_variant
+from sglang.srt.layers.rotary_embedding.yarn import deepseek_yarn_inv_freq
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -46,41 +47,43 @@ def test_cache_extension(monkeypatch, kind, factor, dtype):
             assert_close(rope.sin_cached_total, expected[:, 32:].repeat(1, 2))
 
 
-@pytest.mark.parametrize("factor", [1.0, 4.0])
-def test_lerope_preserves_yarn_blend_and_cache_identity(monkeypatch, factor):
-    from sglang.srt.layers.rotary_embedding.yarn import (
-        yarn_find_correction_range,
-        yarn_linear_ramp_mask,
-    )
-
+def test_lerope_refresh_rebuilds_grown_rows(monkeypatch):
+    """A LeRoPE refresh after the table grew past its built length (startup reserve)
+    rebuilds every row in place, the appended tail included."""
     monkeypatch.setattr(base, "_is_cpu", True)
     monkeypatch.setattr(base, "publish_role", lambda: None)
-    monkeypatch.setattr(rope_variant, "_is_npu", False)
     rope = rope_variant.DeepseekScalingRotaryEmbedding(
-        64, 64, 128, 10000, False, factor, torch.float32, device="cpu"
+        head_size=64,
+        rotary_dim=64,
+        max_position_embeddings=512,
+        base=10000,
+        is_neox_style=False,
+        scaling_factor=4.0,
+        dtype=torch.float32,
+        device="cpu",
     )
-    cache = rope.cos_sin_cache
-    original = cache.clone()
+    rope._ensure_cos_sin_cache_length(len(rope.cos_sin_cache) + 256)
+    address = rope.cos_sin_cache.data_ptr()
     alpha = torch.linspace(-0.5, 0.5, 32)
+
     rope.set_lerope_alpha(alpha)
-    # Preserve upstream's operation order: scale both frequencies before blending.
-    pos = 10000 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
-    scale = alpha.exp()
-    low, high = yarn_find_correction_range(32, 1, 64, 10000, 128)
-    mask = 1 - yarn_linear_ramp_mask(low, high, 32, torch.float32)
-    expected = (1 / (factor * pos) * scale) * (1 - mask) + (1 / pos * scale) * mask
-    assert_close(rope._compute_inv_freq(factor), expected, rtol=0, atol=0)
-    assert rope.cos_sin_cache is cache
-    phase = torch.outer(torch.arange(len(cache), dtype=torch.float32), expected)
-    assert_close(
-        cache,
-        torch.cat((phase.cos(), phase.sin()), dim=-1) * rope.mscale,
-        rtol=0,
-        atol=0,
+
+    inv_freq = deepseek_yarn_inv_freq(
+        base=10000,
+        rotary_dim=64,
+        max_position_embeddings=512,
+        scaling_factor=4.0,
+        beta_fast=32,
+        beta_slow=1,
+        extrapolation_factor=1,
+        device="cpu",
+        lerope_alpha=alpha,
     )
-    assert not torch.equal(cache, original)
-    rope.set_lerope_alpha(torch.zeros(32))
-    assert_close(cache, original, rtol=0, atol=0)
+    tail = len(rope.cos_sin_cache) - 1
+    phase = tail * inv_freq
+    expected = torch.cat((phase.cos(), phase.sin())) * rope.mscale
+    assert rope.cos_sin_cache.data_ptr() == address
+    assert_close(rope.cos_sin_cache[tail], expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

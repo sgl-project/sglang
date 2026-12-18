@@ -217,6 +217,10 @@ alternatives can be inventoried and compared:
   (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
   `torch` or kernel backend is imported, and no JIT compilation is triggered,
   until a kernel is actually called.
+- Within an operator group, `_register_op("group.name", backend)`
+  constructs the target `sglang.kernels.ops.group.name:name`. Pass
+  `module="submodule"` when the file and function names differ. Use an
+  explicit `KernelSpec` for aliases, bound methods and external targets.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved
@@ -249,7 +253,7 @@ with interchangeable implementations along **two independent dimensions**:
     `torch.compile(forward_native)`.
   - `forward_triton` / `forward_jit` / `forward_aot` / `forward_cute_dsl` /
     `forward_helion` / `forward_tlx` / `forward_kda` / `forward_cake` / `forward_plugin` /
-    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` /
+    `forward_flashinfer` / `forward_deepgemm` / `forward_aiter` / `forward_halops` /
     `forward_torch_npu` — opt-in overrides. A backend is *available* iff its
     method is overridden; it joins **auto-selection** only when also declared
     in `capabilities` (device support is metadata, not guesswork).
