@@ -7,8 +7,8 @@ as two jobs, so that each fits the harness's time budget:
   64-128 on TP4 with DP4 attention (``1k1k-tp4-dp4``), 256-1024 on TP8 with
   DP8 attention (``1k1k-tp8-dp8``); ``8k1k-*`` likewise.
   --max-running-requests is the cell's highest concurrency.
-  --mem-fraction-static is 0.90, except 0.85 for ``8k1k-tp4-dp4`` (see
-  ``SHORT_CONTEXT_CELLS``).
+  --mem-fraction-static is 0.90,
+  except 0.85 for ``8k1k-tp4-dp4`` (see ``SHORT_CONTEXT_CELLS``).
 * ``dsv4-pro-70k300``, 70K/300: conc 2-4 on TP8 (``70k300-tp8``), 8-32 on TP8
   with DP8 attention (``70k300-tp8-dp8``); both with --max-running-requests
   64.
@@ -123,7 +123,12 @@ def _cell(
 
 
 def _short_context_cell(
-    workload: Workload, tp: int, attn_dp: int, concs: tuple, mem_fraction: str = "0.90"
+    workload: Workload,
+    tp: int,
+    attn_dp: int,
+    concs: tuple,
+    *,
+    mem_fraction: str = "0.90",
 ) -> Cell:
     """A 1K/1K or 8K/1K cell."""
     dp_args = ["--enable-prefill-delayer", "--enable-two-batch-overlap"]
@@ -178,8 +183,8 @@ SHORT_CONTEXT_CELLS = {
     "1k1k-tp4-dp4": _short_context_cell(WORKLOAD_1K1K, 4, 4, (64, 128)),
     "1k1k-tp8-dp8": _short_context_cell(WORKLOAD_1K1K, 8, 8, (256, 512, 1024)),
     "8k1k-tp4": _short_context_cell(WORKLOAD_8K1K, 4, 1, (2, 4, 8, 16, 32)),
-    # At 0.90 the PyTorch cache fills the GPUs to within 1 GB under this load,
-    # and the next kernel scratch allocation fails (HSA OUT_OF_RESOURCES).
+    # Measured: at 0.90 device memory fills to within 1 GB under this load,
+    # so a scratch allocation fails (HSA OUT_OF_RESOURCES); 0.85 leaves 7 GB.
     "8k1k-tp4-dp4": _short_context_cell(
         WORKLOAD_8K1K, 4, 4, (64, 128), mem_fraction="0.85"
     ),
