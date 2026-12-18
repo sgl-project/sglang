@@ -10,8 +10,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 5 (NemoChonk): the Nemotron Shortcut text stack and MTP head,
-loaded from Mistral-native checkpoints (``consolidated-*.safetensors``).
+"""Mistral 5 (NemoChonk): the Nemotron Shortcut text stack and MTP head with
+the Mistral-native Pixtral vision encoder, loaded from Mistral-native
+checkpoints (``consolidated-*.safetensors``).
 
 The checkpoint's names are mapped onto the Nemotron Shortcut module tree. Its
 GDP projections are head-major ([heads, householder, dim]) and are reordered
@@ -23,8 +24,10 @@ quantized to E4M3 here.
 from __future__ import annotations
 
 import logging
+from array import array
 from collections.abc import Iterable
-from typing import Optional
+from dataclasses import fields
+from typing import List, Optional
 
 import torch
 from torch import nn
@@ -37,6 +40,7 @@ from sglang.srt.configs.mistral_large_5 import (
 )
 from sglang.srt.configs.nemotron_shortcut import gdp_key_dim, gdp_value_dim
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -44,7 +48,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
     _check_parallel_layout,
@@ -54,6 +61,13 @@ from sglang.srt.models.nemotron_shortcut import (
     warn_unloaded_params,
 )
 from sglang.srt.models.nemotron_shortcut_mtp import NemotronShortcutMTPLayer
+from sglang.srt.models.pixtral import (
+    PATCH_MERGE,
+    PatchMerger,
+    VisionEncoderArgs,
+    VisionLanguageAdapter,
+    VisionTransformer,
+)
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -249,6 +263,59 @@ class MistralLarge5WeightMapper:
 
 
 # ---------------------------------------------------------------------------
+# Vision
+# ---------------------------------------------------------------------------
+
+
+def _vision_encoder_args(vision_config: PretrainedConfig) -> VisionEncoderArgs:
+    config = vision_config.to_dict()
+    if config.get("rope_parameters"):
+        config["rope_theta"] = config["rope_parameters"]["rope_theta"]
+    names = {field.name for field in fields(VisionEncoderArgs)}
+    return VisionEncoderArgs(**{k: v for k, v in config.items() if k in names})
+
+
+class MistralLarge5Vision(nn.Module):
+    """Pixtral encoder, pre-projector RMSNorm, 2x2 patch merger and the
+    two-layer GELU adapter, under the checkpoint's top-level names."""
+
+    def __init__(self, vision_config: PretrainedConfig, text_hidden: int):
+        super().__init__()
+        self.args = _vision_encoder_args(vision_config)
+        if (
+            self.args.mm_projector_id != PATCH_MERGE
+            or not self.args.add_pre_mm_projector_layer_norm
+        ):
+            raise NotImplementedError(
+                f"Unsupported Mistral 5 vision projector: {self.args}"
+            )
+        self.vision_encoder = VisionTransformer(self.args)
+        self.pre_mm_projector_norm = RMSNorm(self.args.hidden_size, eps=1e-5)
+        self.patch_merger = PatchMerger(
+            vision_encoder_dim=self.args.hidden_size,
+            spatial_merge_size=self.args.spatial_merge_size,
+            use_mlp_bias=False,
+        )
+        tanh = vision_config.projector_gelu_tanh_approximate
+        self.vision_language_adapter = VisionLanguageAdapter(
+            self.args, dim=text_hidden, gelu_approximate="tanh" if tanh else "none"
+        )
+
+    def forward(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        images = [item.feature for item in items]
+        features = self.vision_encoder(images)
+        features = self.pre_mm_projector_norm(features.view(-1, features.shape[-1]))
+        patch = self.args.patch_size
+        grids = [
+            (image.shape[-2] // patch, image.shape[-1] // patch)
+            for image in images
+            for _ in range(image.shape[0])
+        ]
+        features = self.patch_merger(features, image_sizes=grids)
+        return self.vision_language_adapter(features)
+
+
+# ---------------------------------------------------------------------------
 # Target model
 # ---------------------------------------------------------------------------
 
@@ -272,6 +339,12 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
         self.model = NemotronShortcutModel(
             text_config, quant_config, prefix=add_prefix("model", prefix)
         )
+        self.has_vision = config.vision_config is not None
+        if self.has_vision:
+            # The vision tower runs unsharded, outside the quantized trunk.
+            self.vision = MistralLarge5Vision(
+                config.vision_config, text_config.hidden_size
+            )
         self.lm_head = ParallelLMHead(
             text_config.vocab_size,
             text_config.hidden_size,
@@ -287,6 +360,12 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
     def get_embed_and_head(self):
         return self.model.language_model.embed_tokens.weight, self.lm_head.weight
 
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
+
+    def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        return self.vision(items)
+
     @torch.no_grad()
     def forward(
         self,
@@ -296,21 +375,35 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        hidden_states = self.model.language_model(
-            input_ids, forward_batch, input_embeds
-        )
+        if self.has_vision and input_embeds is None:
+            hidden_states = general_mm_embed_routine(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=self.model.language_model,
+                multimodal_model=self,
+            )
+        else:
+            hidden_states = self.model.language_model(
+                input_ids, forward_batch, input_embeds
+            )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        params_dict = dict(self.named_parameters())
         _load_mistral_large_5_weights(
             self,
             weights,
-            params_dict=dict(self.named_parameters()),
+            params_dict=params_dict,
             mapper=MistralLarge5WeightMapper(
                 self.text_config, self.quant_config, mtp=False
             ),
+            vision_params={
+                name.removeprefix("vision."): param
+                for name, param in params_dict.items()
+                if name.startswith("vision.")
+            },
         )
 
 
@@ -320,6 +413,7 @@ def _load_mistral_large_5_weights(
     *,
     params_dict: dict[str, nn.Parameter],
     mapper: MistralLarge5WeightMapper,
+    vision_params: dict[str, nn.Parameter],
 ) -> None:
     text_config = mapper.config
     expert_params_mapping = nemotron_shortcut_expert_params_mapping(
@@ -329,6 +423,9 @@ def _load_mistral_large_5_weights(
     loaded: set[str] = set()
     for name, tensor in weights:
         if name.startswith(_VISION_PREFIXES):
+            if vision_params and "fake_quantizer" not in name:
+                default_weight_loader(vision_params[name], tensor)
+                loaded.add("vision." + name)
             continue
         for mapped, mapped_tensor in mapper.map(name, tensor):
             load_nemotron_shortcut_weight(
@@ -435,6 +532,7 @@ class MistralLarge5MTP(nn.Module):
             mapper=MistralLarge5WeightMapper(
                 self.text_config, self.quant_config, mtp=True
             ),
+            vision_params={},
         )
 
 
