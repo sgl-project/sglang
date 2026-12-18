@@ -595,6 +595,18 @@ register_op(
     target="sglang.kernels.ops.attention.inkling2_rel_verify_mxfp8_sm120:rel_verify_mxfp8_partials_sm120",
 )
 
+# Inkling2 prefill on gfx950: local and global layers on a fork of AITER's Gluon unified
+# attention, the relative bias computed in the kernel.
+for _fn in ("ua_local_extend", "ua_global_extend"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.inkling2_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.inkling2_ua_hip:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn
 
 for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     register_op(
