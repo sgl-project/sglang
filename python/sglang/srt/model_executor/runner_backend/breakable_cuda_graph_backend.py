@@ -126,6 +126,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseCudaGraphBackend):
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        # The graph pool cannot reuse the warmups' cached eager blocks; return them to the driver before the capture
+        # grows the pool, or every shape's warmup peak stays reserved (64K PD prefill: ~1 GB free after capture).
+        self._device_module.synchronize()
+        self._device_module.empty_cache()
         graph = BreakableCUDAGraph(self.deduped_cuda_graph)
         size = shape_key.size
         if self._shared_output_buffer is None:
