@@ -165,11 +165,11 @@ _MODELOPT_CHECKPOINTS = [
 ]
 
 
-def _engine_load_config(weight_cache_mode: str) -> LoadConfig:
+def _engine_load_config(weight_cache_mode: str, load_format="auto") -> LoadConfig:
     """The engine's LoadConfig once ModelRunner has switched it onto the weight
     cache."""
     load_config = LoadConfig(
-        load_format="auto",
+        load_format=load_format,
         weight_cache_mode=weight_cache_mode,
         weight_cache_socket="/nonexistent/sglang_weight_cache.sock",
     )
@@ -180,6 +180,33 @@ def _engine_load_config(weight_cache_mode: str) -> LoadConfig:
     ):
         load_model_utils.maybe_enable_ipc_weight_cache(load_config=load_config)
     return load_config
+
+
+class TestShardFallback(_CheckpointCase):
+    def test_client_miss_uses_shard_loader(self):
+        """An absent daemon must not send sharded weights to the default loader."""
+        model_config = ModelConfig(model_path=self.checkpoint("bf16", dict(_LLAMA)))
+        for fmt, expected in (
+            (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
+            (LoadFormat.PRESHARDED, loader_mod.PreshardedModelLoader),
+        ):
+            with self.subTest(fmt=fmt):
+                config = _engine_load_config("client", fmt)
+                client = loader_mod.get_model_loader(config, model_config)
+                with (
+                    mock.patch.object(expected, "load_model", return_value="shard"),
+                    mock.patch.object(
+                        loader_mod.DefaultModelLoader,
+                        "load_model",
+                        side_effect=AssertionError("unexpected default loader"),
+                    ),
+                ):
+                    result = client.load_model(
+                        model_config=model_config, device_config=DeviceConfig("cpu")
+                    )
+                self.assertEqual(result, "shard")
+                self.assertEqual(config.load_format, LoadFormat.IPC_CACHE)
+                self.assertEqual(config.fallback_load_format, fmt)
 
 
 class TestModelOptCheckpointLoader(_CheckpointCase):
