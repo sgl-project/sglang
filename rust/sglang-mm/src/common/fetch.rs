@@ -291,8 +291,13 @@ fn no_proxy_matches(no_proxy: &str, host: &str, port: Option<u16>) -> bool {
                 .parse::<std::net::Ipv4Addr>()
                 .is_ok_and(|ip| in_ipv4_network(ip, net, bits));
         }
+        // Split a trailing `:port` only when the host part has no colon of its
+        // own; an IPv6 literal such as `::1` or `fe80::1` keeps all its colons
+        // and is matched whole, the way `requests` treats it.
         let (entry_host, entry_port) = match entry.rsplit_once(':') {
-            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()),
+            Some((h, p)) if !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) => {
+                (h, p.parse::<u16>().ok())
+            }
             _ => (entry.as_str(), None),
         };
         if entry_port.is_some() && entry_port != port {
@@ -525,6 +530,17 @@ mod tests {
         ));
         // A port-free entry matches any port.
         assert!(no_proxy_matches("internal", "internal", Some(8443)));
+    }
+
+    /// IPv6 literals in `NO_PROXY` carry colons that are not a `:port`, so they
+    /// must match the (bracket-stripped) host rather than be misread as
+    /// `host:port`, the way `requests` matches them.
+    #[test]
+    fn no_proxy_matches_ipv6_literal() {
+        assert!(no_proxy_matches("::1", "::1", None));
+        assert!(no_proxy_matches("::1", "::1", Some(80)));
+        assert!(no_proxy_matches("fe80::1, ::1", "fe80::1", None));
+        assert!(!no_proxy_matches("::1", "::2", None));
     }
 
     /// End-to-end HTTP download against a local one-shot server, and the
