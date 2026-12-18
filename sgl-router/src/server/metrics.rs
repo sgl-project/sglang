@@ -305,6 +305,8 @@ pub enum StreamOutcome {
     StreamErrorEvent,
     /// The upstream byte stream failed.
     UpstreamError,
+    /// The router's stream idle timeout aborted the stream.
+    IdleTimeout,
     /// The client disconnected before the stream finished.
     ClientDisconnect,
     /// The router's stale-request deadline aborted the stream.
@@ -317,9 +319,10 @@ pub(crate) fn classify_stream_end(end: StreamEnd) -> StreamOutcome {
     match end.reason {
         StreamEndReason::Expired => StreamOutcome::Expired,
         StreamEndReason::Aborted => StreamOutcome::Aborted,
-        StreamEndReason::UpstreamError
-        | StreamEndReason::IdleTimeout
-        | StreamEndReason::PumpPanicked => StreamOutcome::UpstreamError,
+        StreamEndReason::IdleTimeout => StreamOutcome::IdleTimeout,
+        StreamEndReason::UpstreamError | StreamEndReason::PumpPanicked => {
+            StreamOutcome::UpstreamError
+        }
         _ if end.saw_error_event => StreamOutcome::StreamErrorEvent,
         StreamEndReason::ClientDisconnect => StreamOutcome::ClientDisconnect,
         StreamEndReason::Completed => StreamOutcome::Ok,
@@ -332,6 +335,7 @@ impl StreamOutcome {
             Self::Ok => "ok",
             Self::StreamErrorEvent => "stream_error_event",
             Self::UpstreamError => "upstream_error",
+            Self::IdleTimeout => "idle_timeout",
             Self::ClientDisconnect => "client_disconnect",
             Self::Expired => "expired",
             Self::Aborted => "aborted",
@@ -1876,7 +1880,7 @@ mod tests {
             (StreamEndReason::Completed, Ok),
             (StreamEndReason::ClientDisconnect, ClientDisconnect),
             (StreamEndReason::UpstreamError, UpstreamError),
-            (StreamEndReason::IdleTimeout, UpstreamError),
+            (StreamEndReason::IdleTimeout, IdleTimeout),
             (StreamEndReason::PumpPanicked, UpstreamError),
             (StreamEndReason::Expired, Expired),
             (StreamEndReason::Aborted, Aborted),
@@ -1903,6 +1907,7 @@ mod tests {
         reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::Ok);
         reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::StreamErrorEvent);
         reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::UpstreamError);
+        reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::IdleTimeout);
         reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::ClientDisconnect);
         reg.record_stream_outcome("http://w:30000", "tiny", StreamOutcome::Expired);
         let out = reg.render();
@@ -1910,6 +1915,7 @@ mod tests {
             r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="ok"} 2"#,
             r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="stream_error_event"} 1"#,
             r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="upstream_error"} 1"#,
+            r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="idle_timeout"} 1"#,
             r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="client_disconnect"} 1"#,
             r#"sgl_router_stream_outcome_total{worker_url="http://w:30000",model_id="tiny",outcome="expired"} 1"#,
         ] {
