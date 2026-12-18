@@ -6,6 +6,10 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.dequant_k_cache import (
+    dequantize_k_cache_paged_dsa,
+)
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import quantize_k_cache_separate
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa_backend import (
     DeepseekSparseAttnBackend,
@@ -120,6 +124,42 @@ class TestHiSparseHiCacheBuffer(CustomTestCase):
             )
             actual = self.pool.kv_buffer[layer].view(torch.uint8)[locs.long()]
             torch.testing.assert_close(actual, expected[selected.long()])
+
+    def test_mxfp8_scales_follow_selected_tokens_through_eviction(self):
+        self._build(torch.float8_e4m3fn)
+        generator = torch.Generator(device="cuda").manual_seed(91)
+        blocks = torch.randn(256, 16, 32, device="cuda", generator=generator).bfloat16()
+        blocks *= torch.exp2(torch.arange(-8, 8, device="cuda"))[None, :, None]
+        blocks[0, 0] = 0
+        rope = torch.randn(256, 64, device="cuda", generator=generator).bfloat16()
+        packed, tail = quantize_k_cache_separate(blocks.flatten(1), rope, mxfp8=True)
+        rows = torch.cat((packed, tail), dim=-1)
+        self.pool.kv_buffer[0].view(torch.uint8)[self.device_tokens] = rows
+        self.host.data_refs[0][self.host_tokens.cpu()] = rows.cpu().flatten(1)
+        self._demote(torch.arange(64, 192, device="cuda"))
+        selected = torch.arange(0, 256, 4, device="cuda", dtype=torch.int32).repeat(
+            2, 1
+        )
+        selected[1] = selected[1].flip(0)
+        selected[1, -3:] = -1
+        locs = self.cache.swap_in_selected_pages(
+            self.req_ids, self.seq_lens, selected, self.pool.start_layer
+        )
+        cache = self.pool.kv_buffer[0].view(torch.float8_e4m3fn)
+        restored = dequantize_k_cache_paged_dsa(cache, locs.flatten(), mxfp8=True)
+        scales = torch.exp2(
+            torch.ceil(
+                torch.log2(
+                    blocks.float().abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448
+                )
+            )
+        )
+        quantized = (blocks.float() / scales).to(torch.float8_e4m3fn)
+        expected = (quantized.float() * scales).bfloat16().flatten(1)
+        expected = torch.cat((expected, rope), dim=1)
+        expected = expected[selected.flatten().long()]
+        expected[selected.flatten() < 0] = 0
+        torch.testing.assert_close(restored[:, 0], expected, rtol=0, atol=0)
 
     def test_shared_indexes_and_kv_survive_device_reuse(self):
         """Two requests share host-addressed indexes after device pages are reused."""
