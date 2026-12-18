@@ -44,6 +44,13 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with PD disaggregation: "
+            "prefill and decode truncate to their own KV capacity and never "
+            "cross-check the prompt length, so the decode KV would be wrong."
+        )
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (
@@ -60,6 +67,12 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             server_args,
             "handle_pd_disaggregation",
             disaggregation_decode_first_token_stream="first_decode",
+        )
+
+    if cfg.disaggregation_mode == "prefill" and cfg.dcp_size > 1:
+        logger.warning(
+            "DCP on a PD prefill server usually adds communication "
+            "overhead without improving prefill performance."
         )
 
     if not 0 <= cfg.disaggregation_decode_host_receive_threshold <= 1:
@@ -154,11 +167,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
 
     elif cfg.disaggregation_mode == "prefill":
-        assert cfg.disaggregation_transfer_backend != "fake", (
-            "Prefill server does not support 'fake' as the transfer backend"
-        )
-
-        if envs.SGLANG_RUST_SERVER.get():
+        if cfg.disaggregation_transfer_backend == "fake":
+            if cfg.enable_pd_role_switch:
+                raise ValueError("Fake prefill does not support PD role switching.")
+        elif envs.SGLANG_RUST_SERVER.get():
             _alias_bootstrap_port_to_api_port(server_args)
 
     if cfg.disaggregation_mode in ("prefill", "decode"):

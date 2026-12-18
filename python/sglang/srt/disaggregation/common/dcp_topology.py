@@ -2,36 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Dict, Optional, Tuple
 
 import msgspec
 
 
-def tp_head_owners(src_attn_tp: int, dst_attn_tp: int, dst_tp: int) -> Tuple[int, ...]:
-    """Prefill attention-TP ranks owning contiguous head slices for ``dst_tp``."""
-    if dst_attn_tp >= src_attn_tp:
-        return (dst_tp // (dst_attn_tp // src_attn_tp),)
-    ratio = src_attn_tp // dst_attn_tp
-    return tuple(range(dst_tp * ratio, (dst_tp + 1) * ratio))
-
-
-def is_tp_head_owner(
-    *,
-    src_attn_tp_size: int,
-    dst_attn_tp_size: int,
-    local_tp_rank_in_group: int,
-    dst_tp_rank_in_group: int,
-) -> bool:
-    """Whether ``local_tp_rank_in_group`` owns any contiguous TP head slice for
-    ``dst_tp_rank_in_group`` (Mamba/KDA state or head-sliced draft KV)."""
-    if src_attn_tp_size == dst_attn_tp_size:
-        return local_tp_rank_in_group == dst_tp_rank_in_group
-    if src_attn_tp_size < dst_attn_tp_size:
-        return local_tp_rank_in_group == dst_tp_rank_in_group // (
-            dst_attn_tp_size // src_attn_tp_size
-        )
-    writers_per_decode = src_attn_tp_size // dst_attn_tp_size
-    return local_tp_rank_in_group // writers_per_decode == dst_tp_rank_in_group
+def tp_head_owners(src_attn_tp: int, dst_attn_tp: int, dst_tp: int) -> range:
+    """Contiguous prefill head shards intersecting a decode rank's heads."""
+    first = dst_tp * src_attn_tp // dst_attn_tp
+    return range(first, first + max(1, src_attn_tp // dst_attn_tp))
 
 
 class PeerRoles(msgspec.Struct, frozen=True):
@@ -80,9 +60,7 @@ class DcpTopology(msgspec.Struct, frozen=True):
                 f"src=({self.src_attn_tp}, {self.src_dcp}), "
                 f"dst=({self.dst_attn_tp}, {self.dst_dcp})"
             )
-        if self.src_dcp != self.dst_dcp and (
-            max(self.src_dcp, self.dst_dcp) % min(self.src_dcp, self.dst_dcp) != 0
-        ):
+        if max(self.src_dcp, self.dst_dcp) % min(self.src_dcp, self.dst_dcp) != 0:
             raise RuntimeError(
                 f"Unsupported PD DCP topology: {self.src_dcp} -> {self.dst_dcp}"
             )
@@ -102,10 +80,7 @@ class DcpTopology(msgspec.Struct, frozen=True):
                 f"decode={self.dst_dcp}/{self.dst_attn_tp}"
             )
 
-    def decode_prefix_align(self, page_size: int) -> int:
-        return page_size * self.src_dcp if self.src_dcp > self.dst_dcp else 1
-
-    def state_owners(self, dst_tp: int) -> Tuple[int, ...]:
+    def state_owners(self, dst_tp: int) -> range:
         return tp_head_owners(self.src_attn_tp, self.dst_attn_tp, dst_tp)
 
     def kv_owners(self, dst_tp: int) -> Tuple[int, ...]:
@@ -133,29 +108,22 @@ class DcpTopology(msgspec.Struct, frozen=True):
         )
 
     def decode_mapping(self, dst_tp: int) -> DcpRankMapping:
-        self.validate()
-        real_by_dst = {d: self.real_owners(d) for d in range(self.dst_attn_tp)}
-        used_src = {p for ranks in real_by_dst.values() for p in ranks}
-
-        dummy_by_dst: Dict[int, list[int]] = {d: [] for d in range(self.dst_attn_tp)}
-        for p in range(self.src_attn_tp):
-            if p not in used_src:
-                owner_d = (p * self.dst_attn_tp) // self.src_attn_tp
-                dummy_by_dst[owner_d].append(p)
-
-        required_dst_by_tp = {p: 0 for p in range(self.src_attn_tp)}
-        for d in range(self.dst_attn_tp):
-            for p in real_by_dst[d]:
-                required_dst_by_tp[p] += 1
-            for p in dummy_by_dst[d]:
-                required_dst_by_tp[p] += 1
-
-        real_ranks = real_by_dst[dst_tp]
-        target_ranks = tuple(sorted(set(real_ranks) | set(dummy_by_dst[dst_tp])))
+        # Every prefill rank waits for its own number of decode registrations.
+        counts = Counter(
+            p for d in range(self.dst_attn_tp) for p in self.real_owners(d)
+        )
+        real = self.real_owners(dst_tp)
+        # Unused MLA replicas still need one dummy registration for progress.
+        # Match DCP ranks even for dummies because they register before the
+        # receiver marks the transfer as a dummy.
+        dummy = [
+            p
+            for p in range(dst_tp, self.src_attn_tp, self.dst_attn_tp)
+            if p not in counts
+        ]
+        targets = tuple(sorted((*real, *dummy)))
         return DcpRankMapping(
-            target_tp_ranks=target_ranks,
-            real_tp_ranks=real_ranks,
-            required_dst_info_num_by_tp={
-                p: required_dst_by_tp[p] for p in target_ranks
-            },
+            target_tp_ranks=targets,
+            real_tp_ranks=real,
+            required_dst_info_num_by_tp={p: counts.get(p, 1) for p in targets},
         )

@@ -11,10 +11,13 @@ import unittest
 from unittest.mock import patch
 
 import sglang.srt.observability.trace as mod
+from sglang.srt.environ import envs
 from sglang.srt.observability.trace import (
+    TraceCustomIdGenerator,
     TraceReqContext,
     TraceSliceContext,
     get_global_trace_level,
+    get_request_trace_level,
     set_global_trace_level,
     trace_set_thread_info,
 )
@@ -45,6 +48,54 @@ class TestTraceFunctions(unittest.TestCase):
             get_resources().trace_level = orig
 
         # Should not register anything
+
+
+class TestTraceCustomIdGenerator(unittest.TestCase):
+    def test_trace_ids_use_all_128_bits(self):
+        """W3C trace IDs are 128-bit; the upper half must not be left zero."""
+        generator = TraceCustomIdGenerator()
+        ids = [generator.generate_trace_id() for _ in range(64)]
+        self.assertTrue(all(0 < i < 2**128 for i in ids))
+        self.assertTrue(any(i >= 2**64 for i in ids))
+
+    def test_generators_created_at_the_same_instant_draw_different_ids(self):
+        """Processes that start together must not share an ID sequence."""
+        with patch("time.time", return_value=1792000000.123456):
+            first, second = TraceCustomIdGenerator(), TraceCustomIdGenerator()
+        self.assertNotEqual(
+            [first.generate_trace_id() for _ in range(4)],
+            [second.generate_trace_id() for _ in range(4)],
+        )
+
+
+@unittest.skipUnless(_has_otel, "opentelemetry not installed")
+class TestRequestTraceLevel(unittest.TestCase):
+    @envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.override(True)
+    def test_caller_tracestate_sets_the_level_else_the_global(self):
+        from sglang.srt.runtime_context import get_resources
+
+        traceparent = f"00-{'1' * 32}-{'1' * 16}-01"
+        self.addCleanup(
+            setattr, get_resources(), "trace_level", get_resources().trace_level
+        )
+        set_global_trace_level(1)
+        self.assertEqual(
+            get_request_trace_level(
+                {"traceparent": traceparent, "tracestate": "sglang-trace-level=3"}
+            ),
+            3,
+        )
+        self.assertEqual(get_request_trace_level({"traceparent": traceparent}), 1)
+        self.assertEqual(get_request_trace_level(None), 1)
+        for value in ("abc", "1.5", "-1"):
+            tracestate = f"sglang-trace-level={value}"
+            header = {"traceparent": traceparent, "tracestate": tracestate}
+            self.assertEqual(get_request_trace_level(header), 1)
+        wants_3 = {"traceparent": traceparent, "tracestate": "sglang-trace-level=3"}
+        with envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.override(False):
+            self.assertEqual(get_request_trace_level(wants_3), 1)
+        set_global_trace_level(0)
+        self.assertEqual(get_request_trace_level(wants_3), 0)
 
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")

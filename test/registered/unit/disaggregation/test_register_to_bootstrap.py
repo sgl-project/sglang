@@ -64,7 +64,7 @@ class TestRegisterToBootstrap(CustomTestCase):
                 manager = self._make_manager()
                 manager.attn_dp_size = 2
                 manager.attn_dp_rank = dp_rank
-                manager.attn_tp_size = 2
+                manager.attn_tp_size = manager.dcp_size = 2
                 manager.attn_tp_rank = tp_rank
                 manager.local_ip = local_ip
                 manager.bootstrap_host = local_ip
@@ -74,6 +74,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         topology_by_registry = {}
         for put_call in mock_put.call_args_list:
             payload = put_call.kwargs["json"]
+            self.assertEqual(payload["dcp_size"], 2)
             topology_by_registry.setdefault(put_call.args[0], {})[
                 (payload["attn_dp_rank"], payload["attn_tp_rank"])
             ] = (payload["rank_ip"], payload["rank_port"])
@@ -156,6 +157,9 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr._registered_attn_tp_cp = CommonKVManager._registered_attn_tp_cp.__get__(
             mgr, CommonKVManager
         )
+        mgr._required_aux_item_lens = CommonKVManager._required_aux_item_lens.__get__(
+            mgr, CommonKVManager
+        )
 
         # Set attributes that register_to_bootstrap reads
         mgr.dist_init_addr = dist_init_addr
@@ -183,6 +187,7 @@ class TestRegisterToBootstrap(CustomTestCase):
         mgr.kv_args = MagicMock()
         mgr.kv_args.page_size = 16
         mgr.kv_args.rust_http_port = None
+        mgr.kv_args.aux_item_lens = [8, 64]
         # Resolved per-runner value threaded through KVArgs (the payload field).
         mgr.kv_cache_dtype_str = "auto"
 

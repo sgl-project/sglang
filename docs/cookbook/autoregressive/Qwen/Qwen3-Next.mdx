@@ -3,9 +3,13 @@ title: Qwen3-Next
 metatags:
     description: "Deploy Qwen3-Next with SGLang - hybrid attention architecture supporting 262K context, 80B MoE with 3B active parameters, and multi-token prediction."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
-import { Qwen3NextDeployment } from '/src/snippets/autoregressive/qwen3-next-deployment.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen3-next.jsx";
 
 ## 1. Model Introduction
 
@@ -43,7 +47,7 @@ The Qwen3-Next series comes in only one size but offers different thinking modes
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-<Qwen3NextDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -613,7 +617,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --num-prompt 100 \
   --max-concurrency 1
@@ -673,7 +677,7 @@ python -m sglang.launch_server \
 - Test Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --num-prompt 1000 \
   --max-concurrency 100

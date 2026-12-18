@@ -26,6 +26,11 @@ dashboard = _load_script(
     "diffusion_nightly_dashboard",
     "scripts/ci/utils/diffusion/generate_diffusion_dashboard.py",
 )
+bench_helper = _load_script(
+    "bench_diffusion_denoise",
+    "python/sglang/multimodal_gen/.agents/skills/"
+    "sglang-diffusion-benchmark-profile/scripts/bench_diffusion_denoise.py",
+)
 
 
 def test_sglang_launch_is_exactly_the_recipe():
@@ -211,6 +216,33 @@ def test_sglang_archives_perf_dumps_from_server_output_root(
         assert json.loads(dump.read_text())["total_duration_ms"] == 250
 
 
+def test_video_status_polls_are_summarized_only_in_console(
+    monkeypatch, tmp_path, capsys
+):
+    poll = 'INFO: 127.0.0.1:1 - "GET /v1/videos/test HTTP/1.1" 200 OK\n'
+    colored = poll.replace("GET", "\x1b[1mGET").replace('1.1"', '1.1\x1b[0m"')
+    download = poll.replace("/test ", "/test/content ")
+    failed = poll.replace("200 OK", "404 Not Found")
+    raw = poll + colored + download + failed
+    monkeypatch.setattr(
+        runner.subprocess,
+        "Popen",
+        lambda *a, **kw: SimpleNamespace(stdout=io.StringIO(raw)),
+    )
+    monkeypatch.setattr(runner, "wait_for_health", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "kill_server", lambda proc: None)
+    monkeypatch.setattr(runner, "send_request", lambda *a, **kw: 0.5)
+    case = {"id": "sample", "model": "test", "task": "text-to-video", "prompt": "test"}
+    result = runner.run_single(case, "vllm-omni", {}, 30000, tmp_path)
+
+    assert result["error"] is None
+    assert (tmp_path / "sample_vllm-omni.log").read_text() == raw
+    console = capsys.readouterr().out
+    assert poll not in console and colored not in console
+    assert download in console and failed in console
+    assert "2 successful video status polls" in console
+
+
 def test_perf_dump_summary_uses_medians():
     perf_dumps = [
         {
@@ -301,7 +333,7 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     assert alerts == []
     assert "Incomplete Server Telemetry" in markdown
     assert "**model**: 2/3 server samples available" in markdown
-    assert "| 3 | 2/3 | 25.00 | **10.40** |" in markdown
+    assert "| model | ✅ | 3 | 2/3 | 25.00 | **10.40** |" in markdown
     assert "Methodology `client-e2e-v1`" in markdown
     assert "## SGLang Server-Side Breakdown" in markdown
     assert "| model | 10.00 | 0.10 | 9.80 | 0.10 | 196.00 |" in markdown
@@ -362,6 +394,8 @@ def test_dashboard_compares_only_matching_measurements(
     )
 
     assert bool(alerts) == comparable
+    risk = "⚠️" if comparable else "Not assessed (no baseline)"
+    assert f"| model | {risk} |" in markdown
     assert ("Performance Regression Detected" in markdown) == comparable
     assert ("Excluded 1 historical run(s)" in markdown) != comparable
     assert not charts_dir.exists()
@@ -394,3 +428,187 @@ def test_dashboard_filters_before_limiting_baseline_window():
     assert len(alerts) == 1
     assert "+20.0% vs 1-run median" in alerts[0]
     assert "1-run median 10.00s" in markdown
+
+
+def test_dashboard_risk_uses_only_comparisons_for_the_same_case():
+    def result(case, framework, latency):
+        return dict(case_id=case, model=case, framework=framework, latency_s=latency)
+
+    current = {
+        "results": [
+            result("missing", "sglang", 10),
+            result("missing", "vllm-omni", None),
+            result("new", "sglang", 10),
+            result("regressed", "sglang", 12),
+            result("regressed", "vllm-omni", 8),
+            result("broken", "sglang", None),
+            result("broken", "vllm-omni", 8),
+            result("slower", "sglang", 10),
+            result("slower", "vllm-omni", 8),
+            result("advantage", "sglang", 8),
+            result("advantage", "vllm-omni", 10),
+            result("strong", "sglang", 7),
+            result("strong", "vllm-omni", 10),
+        ],
+    }
+    history = [
+        {
+            "results": [
+                result("missing", "sglang", None),
+                result("regressed", "sglang", 10),
+            ]
+        }
+    ]
+
+    markdown, alerts = dashboard.generate_dashboard(current, history)
+
+    for case, risk in {
+        "missing": "Not assessed (no baseline)",
+        "new": "Not assessed (no baseline)",
+        "regressed": "⚠️",
+        "broken": "❌",
+        "slower": "🔴",
+        "advantage": "🟡",
+        "strong": "🟢",
+    }.items():
+        assert f"| {case} | {risk} |" in markdown
+    assert [reason.split(":")[0] for reason in alerts] == [
+        "regressed",
+        "broken",
+        "slower",
+    ]
+
+
+@pytest.mark.parametrize("model_key", ["flux3-base", "flux3-distilled"])
+def test_bench_helper_counts_flux3_image_denoise_stage_without_step_timings(
+    model_key, monkeypatch, tmp_path, capsys
+):
+    """Flux3ImagePipeline logs Flux3ImageDenoiseStage with empty denoise_steps_ms;
+    the benchmark helper must report its stage duration rather than n/a."""
+    monkeypatch.setenv("HF_TOKEN", "test-token")
+    perf_dump = {
+        "total_duration_ms": 310.79,
+        "steps": [
+            {"name": "Flux3ImageTextEncodeStage", "duration_ms": 22.72},
+            {"name": "Flux3ImageConditionEncodeStage", "duration_ms": 0.02},
+            {"name": "Flux3ImageDenoiseStage", "duration_ms": 244.19},
+            {"name": "Flux3ImageDecodeStage", "duration_ms": 45.51},
+        ],
+        "denoise_steps_ms": [],
+        "memory_checkpoints": {
+            "after_Flux3ImageDenoiseStage": {"peak_reserved_mb": 17654.0},
+        },
+    }
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            perf_path = Path(cmd[cmd.index("--perf-dump-path") + 1])
+            output_dir = Path(cmd[cmd.index("--output-path") + 1])
+            output_name = cmd[cmd.index("--output-file-name") + 1]
+            perf_path.write_text(json.dumps(perf_dump), encoding="utf-8")
+            (output_dir / f"{output_name}.png").write_bytes(b"png")
+            self.stdout = io.StringIO("")
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(bench_helper.subprocess, "Popen", FakePopen)
+
+    result = bench_helper._run_benchmark_once_impl(
+        model_key,
+        "baseline",
+        tmp_path,
+        cuda_visible_devices="0",
+    )
+
+    assert result["error"] is False
+    assert result["denoise_latency_s"] == pytest.approx(0.24419)
+    assert result["e2e_latency_s"] == pytest.approx(0.31079)
+    assert result["peak_memory_gb"] == pytest.approx(17654.0 / 1024.0)
+
+    capsys.readouterr()
+    bench_helper.print_results_table([result])
+    table_lines = [
+        line for line in capsys.readouterr().out.splitlines() if model_key in line
+    ]
+    assert len(table_lines) == 1
+    assert "0.24" in table_lines[0]
+    assert "n/a" not in table_lines[0]
+
+
+def test_bench_helper_denoise_stage_aggregation_excludes_setup_stages(tmp_path):
+    """Setup stages ending in BeforeDenoisingStage/BeforeDenoiseStage must stay
+    excluded while genuine denoise/refinement stages sum and step fallback works."""
+    multi_stage_dump = tmp_path / "multi_stage.json"
+    multi_stage_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 2000.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "CustomBeforeDenoiseStage", "duration_ms": 80.0},
+                    {"name": "LTX2AVDenoisingStage", "duration_ms": 1100.0},
+                    {"name": "LTX2RefinementStage", "duration_ms": 400.0},
+                    {"name": "DecodingStage", "duration_ms": 300.0},
+                ],
+                "denoise_steps_ms": [],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(multi_stage_dump)[
+        "denoise_latency_s"
+    ] == pytest.approx(1.5)
+
+    fallback_dump = tmp_path / "fallback.json"
+    fallback_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 500.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "Flux3BeforeDenoiseStage", "duration_ms": 80.0},
+                    {"name": "DecodingStage", "duration_ms": 50.0},
+                ],
+                "denoise_steps_ms": [
+                    {"step": 0, "duration_ms": 100.0},
+                    {"step": 1, "duration_ms": 150.0},
+                ],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(fallback_dump)[
+        "denoise_latency_s"
+    ] == pytest.approx(0.25)
+
+    setup_only_dump = tmp_path / "setup_only.json"
+    setup_only_dump.write_text(
+        json.dumps(
+            {
+                "total_duration_ms": 250.0,
+                "steps": [
+                    {
+                        "name": "QwenImageLayeredBeforeDenoisingStage",
+                        "duration_ms": 120.0,
+                    },
+                    {"name": "Flux3BeforeDenoiseStage", "duration_ms": 80.0},
+                ],
+                "denoise_steps_ms": [],
+                "memory_checkpoints": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert bench_helper._parse_perf_dump(setup_only_dump)["denoise_latency_s"] is None

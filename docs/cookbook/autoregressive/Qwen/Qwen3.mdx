@@ -4,8 +4,10 @@ description: "Deploy Qwen3 with SGLang, including measured Ascend A3 and A2 reci
 metatags:
     description: "Deploy Qwen3 series models with SGLang - featuring advanced reasoning, 256K context, and flexible Dense/MoE architectures for edge to cloud."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -38,9 +40,9 @@ The Qwen3 series offers models in various sizes and architectures, optimized for
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { Qwen3Deployment } from "/src/snippets/autoregressive/qwen3-deployment.jsx";
+import { config as qwen3Config } from "/src/snippets/configs/Qwen/qwen3.jsx";
 
-<Qwen3Deployment />
+<Deployment config={qwen3Config} />
 
 ### 3.2 Configuration Tips
 
@@ -96,8 +98,7 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
 </AscendTable>
 
 The 32B W8A8 recipe follows the command in the
-[A2 best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series).
-That source labels the scenario as two cards but launches with `--tp-size 4`.
+[A2 best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-4cards-in3k5-out1k5-55ms-a2-series).
 This selector explicitly requires four A2 devices to match the command.
 
 The measured 32B BF16 recipe uses TP4, up to eight concurrent requests, chunked prefill,
@@ -162,7 +163,7 @@ Before using the 235B selector command, confirm the active environment:
 python -c "from importlib.metadata import version; v = version('sglang'); assert v == '0.5.18', f'Expected SGLang 0.5.18, got {v}'; print(v)"
 ```
 
-The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
+The launch flags, `sglang serve`, `sglang.benchmark.server_traffic`, and
 `sglang.test.run_eval` were checked against this tag's source. The 235B recipe's
 verification rests on the `b44e248` run; the historical results below were measured
 at `b44e248` and are not v0.5.18 numbers.
@@ -455,28 +456,26 @@ workload is measured; the historical 235B workload at `b44e248` timed out after
 per request.
 
 <AscendTable headers={["Hardware", "Model / quantization", "Workload", "ISL", "OSL", "Concurrency", "Requests", "Reference TPOT"]} minWidth={1000}>
-  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1p-in3k5-out1k5-5ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>4</td><td>5 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1p-in3k5-out1k5-37ms">High throughput</a></td><td>3500</td><td>1500</td><td>64</td><td>256</td><td>37 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-10ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>1</td><td>10 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50 ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1card-in3k5-out1k5-5ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>4</td><td>5ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1card-in3k5-out1k5-37ms">High throughput</a></td><td>3500</td><td>1500</td><td>64</td><td>256</td><td>37ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-10ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>1</td><td>10ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50ms</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / BF16</td><td>Low latency</td><td>18000</td><td>4000</td><td>1</td><td>4</td><td>No reference target</td></tr>
-  <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55 ms (source)</td></tr>
+  <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-4cards-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55ms (source)</td></tr>
   <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>Verified (b44e248)</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>No published performance number</td></tr>
 </AscendTable>
 
-The A2 32B reference's card-count inconsistency prevents treating its published
-55 ms as a matched-hardware baseline until the source topology is clarified.
 Record A2 results separately from A3, and compare performance only when the
 hardware, checkpoint pair, runtime, and workload match.
 
 For example, run the 8B low-latency workload on current main as follows. Set
 `MODEL_PATH` to the checkpoint used by the running service. For another row,
 replace the four workload arguments with that row's values. For 235B, use the
-pinned v0.5.18 environment; that release also provides `sglang.benchmark.serving`.
+pinned v0.5.18 environment; that release also provides `sglang.benchmark.server_traffic`.
 
 ```bash
 MODEL_PATH=/models/main-checkpoint
-python -m sglang.benchmark.serving \
+python -m sglang.benchmark.server_traffic \
   --backend sglang \
   --host 127.0.0.1 --port 6688 \
   --model "$MODEL_PATH" \
@@ -496,7 +495,7 @@ The `random` dataset uses ShareGPT prompts that are repeated or truncated to the
 requested length. It can download the corpus on the first run; pass
 `--dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json` to use a local
 copy. A different corpus can change EAGLE3 acceptance and latency. Current main
-uses `sglang.benchmark.serving` and does not accept the older reference's
+uses `sglang.benchmark.server_traffic` and does not accept the older reference's
 `--max-attempts` option. Keep every run's output when repeating a measurement.
 
 ## 4. Model Invocation
@@ -799,7 +798,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -855,7 +854,7 @@ Max ITL (ms):                            13.45
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -911,7 +910,7 @@ Max ITL (ms):                            457.52
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -977,7 +976,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1033,7 +1032,7 @@ Max ITL (ms):                            15.79
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1089,7 +1088,7 @@ Max ITL (ms):                            104.94
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1147,7 +1146,7 @@ Max ITL (ms):                            408.30
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1203,7 +1202,7 @@ Max ITL (ms):                            14.48
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \
@@ -1259,7 +1258,7 @@ Max ITL (ms):                            574.64
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --dataset-name random \

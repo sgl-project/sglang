@@ -51,9 +51,11 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_npu, is_xpu
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -145,6 +147,29 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        foundry = get_foundry_adapter()
+        if foundry.enabled:
+            # SAVE captures without warm-up forwards; LOAD restores and runs no forward.
+            # Debug-eager, dedup and HiCache events never get here: persistence is off.
+            had_output_buffer = self._shared_output_buffer is not None
+            persisted = foundry.capture_one_breakable(
+                shape_key=shape_key,
+                capture=partial(
+                    self._capture_body,
+                    shape_key=shape_key,
+                    forward_fn=forward_fn,
+                    warmup_out=None,
+                ),
+            )
+            if persisted is not None:
+                self._graphs[shape_key], self._outputs[shape_key] = persisted
+                self._capture_inputs[shape_key] = capture_inputs
+                return
+            # Foundry fell back, possibly after capturing;
+            # drop the buffer that capture allocated, the warm-up allocates its own.
+            if not had_output_buffer:
+                self._shared_output_buffer = None
+
         warmup_out = None
         for _ in range(2):
             self._device_module.synchronize()
@@ -154,20 +179,29 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             if post_warmup_hook is not None:
                 post_warmup_hook()
 
+        graph, stored = self._capture_body(
+            shape_key=shape_key, forward_fn=forward_fn, warmup_out=warmup_out
+        )
+        self._graphs[shape_key] = graph
+        self._outputs[shape_key] = stored
+        # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
+        self._capture_inputs[shape_key] = capture_inputs
+
+    def _capture_body(
+        self,
+        shape_key: ShapeKey,
+        forward_fn: Callable[[], Any],
+        warmup_out: Any,
+        segment_graph_factory: Optional[Callable[[], Any]] = None,
+    ) -> tuple[BreakableCUDAGraph, Any]:
         graph = BreakableCUDAGraph(
             self.deduped_cuda_graph, hicache_graph_events=self._hicache_graph_events
         )
         size = shape_key.size
-        if self._shared_output_buffer is None:
-            capacity_rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(
-                warmup_out
-            )
-            if capacity_rows is None:
-                capacity_rows = size
+        if self._shared_output_buffer is None and warmup_out is not None:
             self._shared_output_buffer = self._alloc_full_buffer(
-                warmup_out, capacity_rows
+                warmup_out, self._capacity_rows(warmup_out, size)
             )
-        buffer = self._shared_output_buffer
         with (
             self._hicache_graph_events.capture_scope()
             if self._hicache_graph_events is not None
@@ -178,6 +212,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 pool=self._pool,
                 stream=self._capture_stream,
                 segment_capture=self._segment_capture,
+                segment_graph_factory=segment_graph_factory,
             ),
         ):
             self._precarve.mint()
@@ -186,6 +221,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # output buffer.
                 # The warmup ran the same forward, so its output gives the
                 # captured rows.
+                buffer = self._shared_output_buffer
                 out_rows = self._output_rows(warmup_out, size)
 
                 @eager_on_graph
@@ -196,30 +232,31 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             else:
                 out = forward_fn()
                 out_rows = self._output_rows(out, size)
+                # Without a warm-up output (Foundry SAVE), allocate inside the capture.
+                if self._shared_output_buffer is None:
+                    self._shared_output_buffer = self._alloc_full_buffer(
+                        out, self._capacity_rows(out, size)
+                    )
+                buffer = self._shared_output_buffer
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
-        stored = self._slice_output(buffer, out_rows)
-        self._graphs[shape_key] = graph
-        self._outputs[shape_key] = stored
-        # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
-        self._capture_inputs[shape_key] = capture_inputs
+        return graph, self._slice_output(buffer, out_rows)
 
-    def _output_rows(self, output: Any, cap: int) -> int:
-        """Leading-dim row count actually produced by the body, clamped to ``cap``.
+    def _capacity_rows(self, output: Any, size: int) -> int:
+        rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(output)
+        return size if rows is None else rows
 
-        A body that shards or prunes its output along dim 0 returns fewer than
-        ``cap`` rows; everything else returns exactly ``cap``.
-        """
+    def _output_rows(self, output: Any, cap: int) -> Any:
+        """Rows per output leaf, clamped to ``cap``; leaves can differ under SP."""
         runner_rows = self._cuda_graph_runner.cuda_graph_output_rows(output)
         if runner_rows is not None:
             return runner_rows
         if torch.is_tensor(output):
             return min(cap, output.shape[0])
         if isinstance(output, PPProxyTensors):
-            rows = [t.shape[0] for t in output.tensors.values()]
-            return min([cap, *rows])
-        if isinstance(output, (list, tuple)) and output:
-            return min(self._output_rows(o, cap) for o in output if o is not None)
+            return {key: min(cap, t.shape[0]) for key, t in output.tensors.items()}
+        if isinstance(output, (list, tuple)):
+            return type(output)(self._output_rows(o, cap) for o in output)
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -241,21 +278,27 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: int) -> Any:
+    def _slice_output(self, output: Any, num_tokens: Any) -> Any:
         if output is None:
             return None
         if torch.is_tensor(output):
             return output[:num_tokens]
         if isinstance(output, PPProxyTensors):
-            return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
-        if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
+            return PPProxyTensors(
+                {key: t[: num_tokens[key]] for key, t in output.tensors.items()}
+            )
+        if isinstance(output, (list, tuple)):
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
+            return type(output)(
+                self._slice_output(item, rows) for item, rows in zip(output, num_tokens)
+            )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
-        self, output: Any, output_buffer: Any, num_tokens: int
+        self, output: Any, output_buffer: Any, num_tokens: Any
     ) -> None:
         if output is None or output_buffer is None:
             if output is None and output_buffer is None:
@@ -275,9 +318,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output proxy structure changed between capture sizes: "
                     f"{output.tensors.keys()} != {output_buffer.tensors.keys()}"
                 )
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
             for key, tensor in output.tensors.items():
                 self._copy_output_to_buffer(
-                    tensor, output_buffer.tensors[key], num_tokens
+                    tensor, output_buffer.tensors[key], num_tokens[key]
                 )
             return
         if (isinstance(output, list) and isinstance(output_buffer, list)) or (
@@ -288,8 +333,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output sequence structure changed between capture sizes: "
                     f"{len(output)} != {len(output_buffer)}"
                 )
-            for item, buffer in zip(output, output_buffer):
-                self._copy_output_to_buffer(item, buffer, num_tokens)
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
+            for item, buffer, rows in zip(output, output_buffer, num_tokens):
+                self._copy_output_to_buffer(item, buffer, rows)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "
@@ -317,6 +364,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         self.close()
         self._graphs.clear()
         self._outputs.clear()

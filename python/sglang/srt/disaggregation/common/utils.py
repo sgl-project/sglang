@@ -124,8 +124,20 @@ class AuxDataCodec:
     @staticmethod
     def deserialize_data_to_buffer(kv_args, buffer_index, aux_index, data):
         """Deserialize bytes into target memory buffer."""
+        if not (0 <= buffer_index < len(kv_args.aux_data_ptrs)):
+            raise ValueError(
+                f"Metadata buffer index {buffer_index} out of range for "
+                f"{len(kv_args.aux_data_ptrs)} local buffers: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        if len(data) > item_len:
+            raise ValueError(
+                f"Metadata item of {len(data)} bytes does not fit buffer "
+                f"{buffer_index}, whose items are {item_len} bytes: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_addr = dst_aux_ptr + item_len * aux_index
         buffer = (ctypes.c_byte * len(data)).from_address(dst_addr)
         # One memcpy through the buffer protocol. Assigning a ctypes slice converts every
@@ -182,6 +194,18 @@ def contiguous_runs(
     return src[starts], dst[starts], lengths
 
 
+def contiguous_units(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> npt.NDArray[np.uint64]:
+    """Rows of (src start, dst start, length), without one Python list per run."""
+    src_starts, dst_starts, lengths = contiguous_runs(src_indices, dst_indices)
+    units = np.empty((lengths.size, 3), dtype=np.uint64)
+    units[:, 0] = src_starts
+    units[:, 1] = dst_starts
+    units[:, 2] = lengths
+    return units
+
+
 @dataclasses.dataclass(frozen=True)
 class DCPTokenTransferPlan:
     target_src_token_indices: npt.NDArray[np.int64]
@@ -227,8 +251,6 @@ def build_dcp_token_transfer_plan(
             f"PD DCP sizes must divide each other, got src={src_dcp_size}, dst={dcp_size}"
         )
 
-    src_pages = np.asarray(src_page_indices, dtype=np.int64)
-    dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
     src_virtual_page_size = physical_page_size * src_dcp_size
     dst_virtual_page_size = physical_page_size * dcp_size
     prefix_align = max(src_virtual_page_size, dst_virtual_page_size)
@@ -237,17 +259,17 @@ def build_dcp_token_transfer_plan(
             "PD DCP transfer requires decode_prefix_len to align to the virtual "
             f"DCP page size ({prefix_align}), got {decode_prefix_len}"
         )
+    empty = np.empty(0, dtype=np.int64)
+    if num_kv_tokens == 0 or (not send_target_kv and not send_replicated_draft):
+        return DCPTokenTransferPlan(empty, empty, empty, empty)
+    src_pages = np.asarray(src_page_indices, dtype=np.int64)
+    dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
     if num_kv_tokens is None:
         num_kv_tokens = src_pages.size * src_virtual_page_size
-    empty = np.empty((0,), dtype=np.int64)
-    if num_kv_tokens == 0:
-        return DCPTokenTransferPlan(empty, empty.copy(), empty.copy(), empty.copy())
 
     def rows(
         pages: npt.NDArray[np.int64], page_size: int, local: npt.NDArray[np.int64]
     ):
-        if local.size == 0:
-            return empty.copy()
         return pages[local // page_size] * page_size + local % page_size
 
     chunk_token_offset = src_page_offset * src_virtual_page_size
@@ -270,24 +292,24 @@ def build_dcp_token_transfer_plan(
         dst_pages, physical_page_size, (chunk_token_offset + target_offsets) // dcp_size
     )
 
-    if src_draft_rows_collapsed and draft_rows_collapsed:
-        return DCPTokenTransferPlan(
-            target_src, target_dst, target_src.copy(), target_dst.copy()
+    # Collapsed draft rows follow the target shard on that side. Otherwise
+    # the draft contains every token, so only the elected writer needs rows.
+    if src_draft_rows_collapsed or draft_rows_collapsed:
+        draft_src = (
+            target_src
+            if src_draft_rows_collapsed
+            else rows(src_pages, src_virtual_page_size, target_offsets)
         )
-    if draft_rows_collapsed:
-        draft_src = rows(src_pages, src_virtual_page_size, target_offsets)
-        return DCPTokenTransferPlan(
-            target_src, target_dst, draft_src, target_dst.copy()
+        draft_dst = (
+            target_dst
+            if draft_rows_collapsed
+            else rows(
+                dst_pages, dst_virtual_page_size, chunk_token_offset + target_offsets
+            )
         )
-    if src_draft_rows_collapsed:
-        draft_dst = rows(
-            dst_pages, dst_virtual_page_size, chunk_token_offset + target_offsets
-        )
-        return DCPTokenTransferPlan(
-            target_src, target_dst, target_src.copy(), draft_dst
-        )
+        return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
     if not send_replicated_draft:
-        return DCPTokenTransferPlan(target_src, target_dst, empty.copy(), empty.copy())
+        return DCPTokenTransferPlan(target_src, target_dst, empty, empty)
     draft_offsets = np.arange(num_kv_tokens, dtype=np.int64)
     draft_src = rows(src_pages, src_virtual_page_size, draft_offsets)
     draft_dst = rows(
