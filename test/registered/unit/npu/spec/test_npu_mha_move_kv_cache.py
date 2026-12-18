@@ -19,16 +19,19 @@ def _make_mha_pool(*, dtype: torch.dtype, with_mxfp8_scales: bool = False):
     pool.head_dim = 64
     pool.v_head_dim = 64
     pool.is_modelslim_mxfp8 = with_mxfp8_scales
-    pool._hicache_k_buffer = (
-        torch.arange(2 * 2 * 4 * 2 * 64, dtype=torch.int64)
-        .to(dtype)
-        .view(2, 2, 4, 2, 64)
+    num_slots = 2 * 4
+    layer_ids = torch.arange(2, dtype=torch.int64).view(2, 1, 1, 1)
+    slot_ids = torch.arange(num_slots, dtype=torch.int64).view(1, num_slots, 1, 1)
+    head_ids = torch.arange(2, dtype=torch.int64).view(1, 1, 2, 1)
+    # Keep values within signed int8 range (-128..127) while keeping every
+    # (layer, slot, head) and K/V pair distinct across slots.
+    base = (
+        (layer_ids * 16 + slot_ids + head_ids * 32)
+        .expand(2, num_slots, 2, 64)
+        .reshape(2, 2, 4, 2, 64)
     )
-    pool._hicache_v_buffer = (
-        (torch.arange(2 * 2 * 4 * 2 * 64, dtype=torch.int64) + 1)
-        .to(dtype)
-        .view(2, 2, 4, 2, 64)
-    )
+    pool._hicache_k_buffer = base.to(dtype)
+    pool._hicache_v_buffer = (base + 64).to(dtype)
     if with_mxfp8_scales:
         pool._hicache_k_scale_buffer = torch.arange(
             2 * 2 * 4 * 2 * 1 * 2, dtype=torch.uint8
