@@ -33,7 +33,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -58,10 +58,10 @@ export const config = {
 -H 'Content-Type: application/json' \\
 -d '{ "model": "{{MODEL_NAME}}", "messages": [{"role":"user","content":"Hello"}] }'`,
 
-  // Reproduce commands for the Benchmark card's "⚡ Reproduce" modal.
+  // Reproduce commands for the Benchmark card's "Reproduce" modal.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -249,7 +249,7 @@ sgl-eval run aime25 \\
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL", hide: { hw: ["a3", "a5"] } },
+        { id: "nixl",     label: "NIXL", hide: { hw: ["a3", "a5"] } },
       ],
       // No IB-device knob: mooncake auto-detects the HCA. Pass
       // --disaggregation-ib-device only if discovery picks the wrong NIC
@@ -289,7 +289,7 @@ sgl-eval run aime25 \\
     if (!((s.hw === "a3" && s.nodes === "single") || (s.hw === "a5" && s.nodes === "multi-2")) || !["prefill", "decode", "router"].includes(s.pdMode)) return cell;
     const router = { port: 30000, command: config.npuRouterCommand(s.hw === "a5" ? "glm52" : "glm-5") };
     if (s.pdMode === "router") return { ...cell, pd: true, pdMode: "router",
-      nnodes: 1, verified: false, env: [], flags: [], warn: undefined,
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
       commands: { python: router.command, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${router.command}` }, router };
     const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === s.pdMode);
     if (!recipe) return cell;
@@ -298,7 +298,7 @@ sgl-eval run aime25 \\
     if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
       "--node-rank {{NODE_RANK}}", "--dist-init-addr {{NODE0_IP}}:20000");
     const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
-    return { ...cell, ...recipe, pd: true, verified: false, warn: undefined, router,
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
       commands: { python: command } };
   },
 
@@ -811,7 +811,7 @@ sgl-eval run aime25 \\
     // ====================================================================
     // BF16 multi-node (inferred) — the 1.51 TB checkpoint spread over 2 nodes.
     // 2x 8xH200 / 2x 8xB200 at TP16, 2x 4xGB300 at TP8. The engine injects
-    // --nnodes / --node-rank / --dist-init-addr from the Multi-Nodes selector.
+    // --nnodes / --node-rank / --dist-init-addr from the Multi-Node selector.
     // Recipes inferred from the single-node B300 path; not benchmarked → verified:false.
     // ====================================================================
     {
@@ -1527,7 +1527,7 @@ sgl-eval run aime25 \\
       ],
     },
 
-    // Ascend NPU: final verification of the tutorial recipes is in progress.
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
     {
       match: {
         hw: "a3",
@@ -1536,8 +1536,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "single"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1584,8 +1584,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1632,8 +1632,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "DEEPEP_HCCL_BUFFSIZE=1024",
         "HCCL_CONNECT_TIMEOUT=300",

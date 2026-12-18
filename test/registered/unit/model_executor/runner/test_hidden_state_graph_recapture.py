@@ -62,6 +62,7 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             return_logprob=False,
             extend_prefix_lens_cpu=None,
             input_ids=list(range(4)),
+            bidir_blocks=None,
         )
 
     def test_stronger_graph_is_reused_for_weaker_modes(self):

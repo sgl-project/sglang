@@ -61,6 +61,7 @@ def _make_unit_server_args():
         comfyui_mode=False,
         disable_autocast=False,
         enable_cfg_parallel=False,
+        enable_attention_backend_autotune=False,
         enable_breakable_cuda_graph=False,
         enable_layerwise_nvtx_marker=False,
         enable_torch_compile=False,
@@ -121,6 +122,10 @@ def mock_cuda_platform(
         ),
         patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
+            side_effect=get_available_gpu_memory,
+        ),
+        patch(
+            "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
             side_effect=get_available_gpu_memory,
         ),
         patch(

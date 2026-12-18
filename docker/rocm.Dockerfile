@@ -73,7 +73,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 942 with rocm720 and args
@@ -97,7 +97,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -121,7 +121,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 950 with rocm720 and args
@@ -145,7 +145,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -335,7 +335,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Same reasoning as the rocm724 stages: keep pip from resolving the image's
 # ROCm torch away to a PyPI CUDA build. Populated after the stack is in place.
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
@@ -354,7 +354,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="09497204a230a265b419f27965563ed5325c9562"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.txt
 
@@ -371,12 +371,14 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 is promoted to its own AITER pin here, ahead of the gfx942/gfx950
+# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
 # shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
-# Scout) against the previous pin 07ff5f318: gpt-oss-120B TP1, Kimi-K2 TP8,
-# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin additionally carries the
-# a16w16 FlyDSL kernel update (aiter ROCm/aiter#7851) that Flux.2 depends on.
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+# Scout) against the previous pin 58b435276: gpt-oss-120B TP1, Kimi-K2 TP8,
+# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin closes the remaining
+# sglang#47562 requests: ROCm/aiter#6337 (unified attention restructure) and
+# ROCm/aiter#9200 (FlyDSL gfx1250 SwiGLU epilogue fused into the BF16/FP16 TDM
+# GEMM, which Flux.2 exercises).
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 # The upstream Triton the gfx1250 bring-up was validated against, carried over
 # from the ROCm 7.14 flavor this image replaced. Built from source below.
 ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
@@ -394,7 +396,7 @@ ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 ENV BUILD_RCCL="1"
 # rocm-systems develop. The fix for the hang in the first all-reduce on gfx1250
 # (ROCm/rocm-systems#14254) has landed on the mainline, so pin develop instead
@@ -493,9 +495,10 @@ ARG LLVM_COMMIT="6520ace8227ffe2728148d5f3b9872a870b0a560"
 ARG MOONCAKE_REPO="https://github.com/kvcache-ai/Mooncake.git"
 ARG MOONCAKE_COMMIT="748af1a53dba2d57c110de0e7feb5613ddb8835b"
 
-# v0.1.12 (aligned with python/pyproject.toml and natively compatible with apache-tvm-ffi==0.1.11)
+# v0.1.14, the first release with tile-ai/tilelang#2919: v0.1.12's HIP stub gave extensions loaded
+# after `import tilelang` device properties in the pre-ROCm-6 layout (wrong warp size in AITER launches).
 ARG TILELANG_REPO="https://github.com/tile-ai/tilelang.git"
-ARG TILELANG_COMMIT="2d63708c8ad57196051c4636a1167c5453c73a48"
+ARG TILELANG_COMMIT="7e3bbf3703e769479757eb7ecec2f2626f3cd0a8"
 
 ARG FHT_REPO="https://github.com/jeffdaily/fast-hadamard-transform.git"
 ARG FHT_BRANCH="rocm"
@@ -788,7 +791,7 @@ ARG BUILD_TYPE=all
 ARG SETUPTOOLS_SCM_PRETEND_VERSION
 
 RUN pip install IPython \
-    && pip install orjson \
+    && pip install "meteorjson>=3.13.0,<4" \
     && pip install python-multipart \
     && pip install pybind11
 
@@ -932,7 +935,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   "$VENV_PIP" cache purge || true; \
   \
   # TVM/TileLang build needs Cython>=3.1, patchelf, and z3 before configure.
-  # Pin apache-tvm-ffi==0.1.11: matches TileLang v0.1.12 (>=0.1.10,<=0.1.11),
+  # Pin apache-tvm-ffi==0.1.11: within TileLang v0.1.14's range (>=0.1.11,<0.1.13),
   # preserves the ROCm DLPack fix, and provides extra_lib_paths for xgrammar>=0.2.8.
   # Pin z3-solver==4.15.4.0: 4.15.4.0 has a manylinux wheel; 4.15.5.0 has no wheel and builds from source (fails: C++20 <format> needs GCC 14+, image has GCC 11).
   "$VENV_PIP" install --no-cache-dir "cython>=3.1.0" "patchelf>=0.17.2" "apache-tvm-ffi==0.1.11" "z3-solver==4.15.4.0"; \

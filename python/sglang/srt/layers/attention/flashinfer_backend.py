@@ -660,6 +660,7 @@ class FlashInferAttnBackend(AttentionBackend):
         self.full_cg_prefill_wrappers: Optional[
             List[BatchPrefillWithPagedKVCacheWrapper]
         ] = None
+        self.full_cg_prefill_swa_out_cache_loc: Optional[torch.Tensor] = None
 
     def prefill_cp_unsupported_reason(self) -> Optional[str]:
         """Why zigzag prefill CP cannot run on this backend, or None if it can.
@@ -862,9 +863,18 @@ class FlashInferAttnBackend(AttentionBackend):
 
             token_pos_in_items_ptr.append(pos_within_item.to(torch.uint16))
 
-            forward_batch.positions[seq_start + first_delim : seq_end] = (
+            token_slice = slice(seq_start + first_delim, seq_end)
+            forward_batch.positions[token_slice] = (
                 prefix_len + pos_within_item - 1
             ).to(device, non_blocking=True)
+            if forward_batch.mrope_positions is not None and (
+                forward_batch.mm_inputs is None or forward_batch.mm_inputs[i] is None
+            ):
+                # MRoPE text consumes these axes instead of scalar positions.
+                # Preserve spatial axes and clamp only rotary-cache indices.
+                forward_batch.mrope_positions[:, token_slice] = forward_batch.positions[
+                    token_slice
+                ].clamp_min(0)
 
             seq_start = seq_end
 
@@ -1068,18 +1078,24 @@ class FlashInferAttnBackend(AttentionBackend):
         # Refill the SWA write-target buffer from the live out_cache_loc before
         # replay (bound onto the metadata at capture below).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
+            swa_out_cache_loc = (
+                self.full_cg_prefill_swa_out_cache_loc
+                if forward_mode.is_extend_or_draft_extend_or_mixed()
+                else self.cuda_graph_swa_out_cache_loc
+            )
             n = forward_batch.out_cache_loc.shape[0]
-            self.cuda_graph_swa_out_cache_loc[n:].zero_()
+            assert_buffer_fits(
+                n, swa_out_cache_loc.shape[0], "CUDA graph SWA write-location buffer"
+            )
+            swa_out_cache_loc[n:].zero_()
             if in_capture:
-                self.cuda_graph_swa_out_cache_loc[:n].zero_()
+                swa_out_cache_loc[:n].zero_()
             else:
-                self.cuda_graph_swa_out_cache_loc[:n].copy_(
+                swa_out_cache_loc[:n].copy_(
                     self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
                 )
             if in_capture:
-                self.forward_metadata.swa_out_cache_loc = (
-                    self.cuda_graph_swa_out_cache_loc[:n]
-                )
+                self.forward_metadata.swa_out_cache_loc = swa_out_cache_loc[:n]
 
     def _prepare_dequant_workspace_metadata_for_extend(
         self, forward_batch: ForwardBatch, use_ragged: bool = False
@@ -1458,6 +1474,11 @@ class FlashInferAttnBackend(AttentionBackend):
         )
         self.full_cg_prefill_workspace_buffer = torch.empty(
             workspace_bytes, dtype=torch.uint8, device=device
+        )
+        self.full_cg_prefill_swa_out_cache_loc = (
+            torch.zeros(max_num_tokens, dtype=torch.int64, device=device)
+            if self.use_sliding_window_kv_pool
+            else None
         )
         self.full_cg_prefill_qo_indptr = [
             torch.zeros((num_slots + 1,), dtype=torch.int32, device=device)
@@ -2269,7 +2290,14 @@ class FlashInferIndicesUpdaterPrefill:
             raise RuntimeError(
                 "NVFP4 custom KV indices are only supported by the single-wrapper FlashInfer path."
             )
-        if prefix_lens is None:
+        if (
+            prefix_lens is None
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND
+        ):
+            prefix_lens = seq_lens - spec_info.num_tokens_per_req
+            prefix_is_full_seq = False
+        elif prefix_lens is None:
             num_accept_tokens = getattr(spec_info, "num_accept_tokens", None)
             # Spec verify keeps its query block outside seq_lens, so an unset
             # prefix means the whole sequence is already-cached prefix.
