@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # Largest gathered output per world size, keyed by the PushAllGather<kWorldSize>
 # instantiations; picked for decode-sized gathers, larger ones go to NCCL.
-MAX_GATHERED_BYTES: Final = {4: 32 << 20, 8: 32 << 20, 16: 32 << 20}
+MAX_GATHERED_BYTES: Final = {4: 32 << 20, 8: 24 << 20, 16: 32 << 20}
 # Launch cap carried over from GB300 tuning; not re-tuned on other SM100 parts.
 MAX_BLOCKS: Final = 132
 # kPushAllGatherMaxBlocks in push_all_gather.cuh: flag slots per source rank.
