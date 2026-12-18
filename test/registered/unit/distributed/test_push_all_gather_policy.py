@@ -20,19 +20,20 @@ CUDA = torch.device("cuda", 0)
 
 
 class _Arch:
-    def __init__(self, major: int) -> None:
+    def __init__(self, major: int, minor: int) -> None:
         self.major = major
-        self.name = f"SM{major}0"
+        self.minor = minor
+        self.name = f"SM{major}{minor}"
 
     def is_sm(self, major: int, minor=None) -> bool:
-        return major == self.major
+        return major == self.major and minor in (None, self.minor)
 
 
 def _reason(
-    *, world_size=8, device=CUDA, backend="nccl", symm_mem_enabled=False, major=10
+    *, world_size=8, device=CUDA, backend="nccl", symm_mem_enabled=False, sm=(10, 0)
 ):
     with (
-        patch.object(pag, "current_arch", return_value=_Arch(major)),
+        patch.object(pag, "current_arch", return_value=_Arch(*sm)),
         patch.object(pag, "is_hip", return_value=False),
     ):
         return (
@@ -47,34 +48,41 @@ def _reason(
 
 
 class TestWhenItIsBuilt(CustomTestCase):
-    def test_sm100_tp_with_an_instantiated_world_size_qualifies(self):
-        for world_size in (4, 8, 16):
-            self.assertIsNone(_reason(world_size=world_size))
+    def test_sm100_and_sm103_tp_with_an_instantiated_world_size_qualifies(self):
+        for sm in ((10, 0), (10, 3)):
+            for world_size in (4, 8, 16):
+                self.assertIsNone(_reason(world_size=world_size, sm=sm))
 
     def test_every_other_condition_falls_back_to_nccl(self):
         self.assertIn("world size 2", _reason(world_size=2))
         self.assertIn("world size 32", _reason(world_size=32))
         self.assertIn("not a CUDA GPU", _reason(device=torch.device("cpu")))
-        for major in (9, 12):
-            self.assertIn("SM100-family", _reason(major=major))
+        # SM107 is SM10x too, but the cap and grid were tuned on SM100 / SM103 only
+        for sm in ((9, 0), (10, 7), (12, 0)):
+            self.assertIn("not an SM100 or SM103", _reason(sm=sm))
         self.assertIn("dynamic membership", _reason(backend="mooncake"))
         self.assertIn("--enable-symm-mem", _reason(symm_mem_enabled=True))
         with envs.SGLANG_DISABLE_PUSH_ALL_GATHER.override(True):
             self.assertEqual(_reason(), "SGLANG_DISABLE_PUSH_ALL_GATHER=1")
 
     def test_other_gpus_neither_build_nor_allocate(self):
-        """Off SM100 (or on ROCm) the group must keep its old path: no JIT build,
-        no symmetric memory, and on ROCm not even a vote."""
+        """Off SM100 / SM103 (or on ROCm) the group must keep its old path: no JIT
+        build, no symmetric memory, and on ROCm not even a vote."""
         votes = []
 
         def all_gather_object(out, mine, group):
             votes.append(mine)
             out[:] = [mine] * len(out)
 
-        for hip, major in ((False, 9), (False, 12), (True, 9)):
+        for hip, sm in (
+            (False, (9, 0)),
+            (False, (10, 7)),
+            (False, (12, 0)),
+            (True, (9, 0)),
+        ):
             votes.clear()
             with (
-                patch.object(pag, "current_arch", return_value=_Arch(major)),
+                patch.object(pag, "current_arch", return_value=_Arch(*sm)),
                 patch.object(pag, "is_hip", return_value=hip),
                 patch.object(pag.dist, "get_world_size", return_value=8),
                 patch.object(pag.dist, "all_gather_object", all_gather_object),

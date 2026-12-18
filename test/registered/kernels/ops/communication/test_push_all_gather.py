@@ -1,6 +1,6 @@
 """The TP group's push all-gather must give NCCL's bytes, eager and in a CUDA graph.
 
-Run with ``python test_push_all_gather.py --num-gpu 4`` (or ``8``) on SM100-family
+Run with ``python test_push_all_gather.py --num-gpu 4`` (or ``8``) on SM100 or SM103
 GPUs; elsewhere the kernel is not built and the tests skip.
 """
 
@@ -30,8 +30,8 @@ SHARD_BYTES = [16, 1008, 7168 * 2, 7168 * 2 * 37, 1 << 20]
 
 @pytest.fixture(scope="module")
 def group():
-    if not current_arch().is_sm(10):
-        pytest.skip("the push all-gather serves SM100-family GPUs only")
+    if not (current_arch().is_sm(10, 0) or current_arch().is_sm(10, 3)):
+        pytest.skip("the push all-gather serves SM100 and SM103 GPUs only")
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     local_rank = int(os.environ["LOCAL_RANK"])

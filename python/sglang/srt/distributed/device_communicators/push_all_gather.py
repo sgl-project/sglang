@@ -1,4 +1,4 @@
-"""Push all-gather for the TP group on SM100-family GPUs.
+"""Push all-gather for the TP group on SM100 and SM103 GPUs.
 
 It keeps a symmetric buffer of its own rather than a lease on the group's shared
 workspace: the shared push slots must stay armed with the Lamport empty marker,
@@ -62,8 +62,10 @@ def _group_reason(
 def _rank_reason() -> Optional[str]:
     if envs.SGLANG_DISABLE_PUSH_ALL_GATHER.get():
         return "SGLANG_DISABLE_PUSH_ALL_GATHER=1"
-    if not current_arch().is_sm(10):
-        return f"{current_arch().name} is not an SM100-family GPU"
+    arch = current_arch()
+    # SM107 has more SMs and a newer NVLink; its cap and grid are not tuned
+    if not (arch.is_sm(10, 0) or arch.is_sm(10, 3)):
+        return f"{arch.name} is not an SM100 or SM103 GPU"
     return None
 
 

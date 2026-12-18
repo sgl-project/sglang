@@ -1,6 +1,6 @@
 """One-shot push all-gather along dim 0 over symmetric memory (raw 16-byte copies).
 
-Coverage: SM100 family, 4 / 8 / 16 ranks, any dtype, contiguous 16-byte aligned
+Coverage: SM100 and SM103, 4 / 8 / 16 ranks, any dtype, contiguous 16-byte aligned
 tensors whose per-rank bytes are a multiple of 16; bitwise the same as NCCL.
 Unlike ``nvlink_comm.all_gather_push`` (Lamport markers: float payloads only,
 -0.0 canonicalized), it carries integer ids and keeps every bit. The buffers,

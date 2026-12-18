@@ -79,8 +79,8 @@ def _init_push() -> PushAllGather:
 @marker.parametrize("gathered_KB", GATHERED_KB, [64, 1024, 16384])
 @marker.benchmark("provider", ["nccl", "push"], gate=["push"])
 def benchmark(gathered_KB: int, provider: str):
-    if not current_arch().is_sm(10):
-        marker.skip("the push all-gather serves SM100-family GPUs only")
+    if not (current_arch().is_sm(10, 0) or current_arch().is_sm(10, 3)):
+        marker.skip("the push all-gather serves SM100 and SM103 GPUs only")
     coord = _init_world()
     world_size = coord.world_size
     gathered_bytes = gathered_KB * 1024
