@@ -553,6 +553,10 @@ class _NixlEPDispatcherImpl(_NixlEPDispatcherImplBase):
         """
         self.return_recv_hook = return_recv_hook
         self.device_module = torch.get_device_module()
+        if get_exec().moe.elastic_ep_live_scale:
+            state = NixlEPBuffer._state()
+            if state.initializer is None:
+                state.initializer = self._get_buffer
 
     def dispatch_a(
         self,
@@ -738,10 +742,6 @@ class NixlEPDispatcher(StagedDispatcher):
                 return_recv_hook=return_recv_hook,
                 **common_kwargs,
             )
-            if get_exec().moe.elastic_ep_live_scale:
-                state = NixlEPBuffer._state()
-                if state.initializer is None:
-                    state.initializer = self._low_latency_dispatcher._get_buffer
         if self.deepep_mode.enable_normal():
             raise NotImplementedError("Normal mode is not supported for Nixl EP yet.")
 
