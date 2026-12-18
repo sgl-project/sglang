@@ -81,6 +81,7 @@ from sglang.srt.utils.field_validators import (
 )
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.srt.utils.msgpack_utils import (
+    _MSGPACK_EXT_MM_INPUTS_ERROR,
     dec_hook,
     decode_object_values,
     enc_hook,
@@ -1283,7 +1284,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # The input embeds
     input_embeds: Optional[List[List[float]]]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     token_type_ids: Optional[List[int]]
     # The sampling parameters
     sampling_params: SamplingParams
@@ -1786,7 +1787,7 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     # The input token ids
     input_ids: Optional[array]  # array[int]
     # The multimodal inputs
-    mm_inputs: Optional[MultimodalProcessorOutput]
+    mm_inputs: Optional[Union[MultimodalProcessorOutput, msgspec.msgpack.Ext]]
     # The token type ids
     token_type_ids: Optional[List[int]]
     # Dummy sampling params for compatibility
@@ -3178,19 +3179,45 @@ def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
 
 
 def encode_object_fields(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
     """Encode the object-typed values in obj that msgpack would not round-trip."""
     if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return obj
+    if isinstance(obj, MMInputsProcessError):
+        return msgspec.msgpack.Ext(
+            _MSGPACK_EXT_MM_INPUTS_ERROR, msgspec.msgpack.encode(obj.message)
+        )
+    if isinstance(obj, msgspec.msgpack.Ext):
         return obj
     return obj.map_object_fields(encode_object_values)
 
 
 def decode_object_fields(
-    obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
+    obj: Optional[
+        Union[
+            MultimodalProcessorOutput,
+            PositionalEmbeds,
+            MMInputsProcessError,
+            msgspec.msgpack.Ext,
+        ]
+    ],
 ):
     """Inverse of encode_object_fields."""
     if obj is None or (_USE_PICKLE_IPC and not uses_multimodal_ipc()):
+        return obj
+    if isinstance(obj, msgspec.msgpack.Ext):
+        if obj.code != _MSGPACK_EXT_MM_INPUTS_ERROR:
+            raise ValueError("Unknown multimodal input extension")
+        return MMInputsProcessError(msgspec.msgpack.decode(obj.data, type=str))
+    if isinstance(obj, MMInputsProcessError):
         return obj
     return obj.map_object_fields(decode_object_values)
 
@@ -3300,18 +3327,31 @@ class RequestBatchWire:
         if isinstance(
             req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
         ):
-            return msgspec.structs.replace(
-                req, batch=[RequestBatchWire._wire_copy(x) for x in req.batch]
-            )
+            batch = [RequestBatchWire._wire_copy(x) for x in req.batch]
+            if all(new is old for new, old in zip(batch, req.batch)):
+                return req
+            return msgspec.structs.replace(req, batch=batch)
         if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
             # Rust may supply native fields. PP relays may already have unpacked them.
-            req = msgspec.structs.replace(req)
-            req.mm_inputs = encode_object_fields(req.mm_inputs)
-            req.positional_embed_overrides = encode_object_fields(
-                req.positional_embed_overrides
+            mm_inputs = encode_object_fields(req.mm_inputs)
+            pos_overrides = encode_object_fields(req.positional_embed_overrides)
+            time_stats = (
+                req.time_stats
+                if req.time_stats is None or isinstance(req.time_stats, PickleWrapper)
+                else wrap_as_pickle(req.time_stats)
             )
-            if not isinstance(req.time_stats, PickleWrapper):
-                req.time_stats = wrap_as_pickle(req.time_stats)
+            if (
+                mm_inputs is req.mm_inputs
+                and pos_overrides is req.positional_embed_overrides
+                and time_stats is req.time_stats
+            ):
+                return req
+            return msgspec.structs.replace(
+                req,
+                mm_inputs=mm_inputs,
+                positional_embed_overrides=pos_overrides,
+                time_stats=time_stats,
+            )
         return req
 
     @staticmethod
@@ -3327,5 +3367,17 @@ class RequestBatchWire:
         ]
 
 
-def request_batch_wire():
-    return RequestBatchWire if uses_multimodal_ipc() else pickle
+class PreparedRequestBatchWire:
+    """Fast path for requests already wrapped by TokenizerManager or a prior wire hop."""
+
+    @staticmethod
+    def dumps(reqs):
+        return _msgpack_encoder.encode([_maybe_wrap_pickle(req) for req in reqs])
+
+    loads = staticmethod(RequestBatchWire.loads)
+
+
+def request_batch_wire(*, prepared: bool = False):
+    if not uses_multimodal_ipc():
+        return pickle
+    return PreparedRequestBatchWire if prepared else RequestBatchWire

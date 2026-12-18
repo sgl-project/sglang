@@ -15,6 +15,7 @@ _MSGPACK_EXT_NP_ARRAY = 3
 _MSGPACK_EXT_SHM_POINTER_MM_DATA = 4
 # Code 6 was a pickle escape. Never reuse or decode that representation.
 _MSGPACK_EXT_MEDIA_VALUE = 7
+_MSGPACK_EXT_MM_INPUTS_ERROR = 8
 _MSGPACK_BUFFER_METADATA_SIZE = struct.Struct(">I")
 # Values that decode from msgpack IPC with the same type and contents.
 _MSGPACK_FAITHFUL_TYPES = frozenset(
@@ -74,13 +75,25 @@ def _torch_dtype_from_name(name: str) -> torch.dtype:
     return getattr(torch, name)
 
 
+def _is_zero_stride_view(tensor: torch.Tensor) -> bool:
+    return tensor.numel() > 1 and all(s == 0 for s in tensor.stride())
+
+
 def _restore_torch_tensor(
     shape: Sequence[int],
     dtype: str,
     data: Union[bytes, memoryview],
     device: str = "cpu",
+    zero_stride: bool = False,
 ) -> torch.Tensor:
     tensor_dtype = _torch_dtype_from_name(dtype)
+    if zero_stride:
+        if len(data) != tensor_dtype.itemsize:
+            raise ValueError("Invalid zero-stride tensor payload")
+        elem = torch.frombuffer(bytearray(data), dtype=tensor_dtype)
+        if device != "cpu":
+            elem = elem.to(device)
+        return elem.expand(shape)
     if len(data) == 0:
         tensor = torch.empty(shape, dtype=tensor_dtype, device="cpu")
     else:
@@ -200,6 +213,19 @@ def enc_hook(obj: object) -> object:
         )
     if isinstance(obj, torch.Tensor):
         tensor_dtype = _torch_dtype_name(obj.dtype)
+        if _is_zero_stride_view(obj):
+            # Keep constant broadcast views (e.g. crop-free placeholders) compact.
+            elem = (
+                torch.as_strided(obj.detach(), (1,), (1,), obj.storage_offset())
+                .cpu()
+                .contiguous()
+            )
+            raw_data = elem.view(torch.uint8).numpy().data
+            return _pack_buffer_ext(
+                _MSGPACK_EXT_TORCH_TENSOR,
+                (tuple(obj.shape), tensor_dtype, str(obj.device), True),
+                raw_data,
+            )
         tensor = obj.cpu().contiguous()
         raw_data = tensor.reshape(-1).view(torch.uint8).numpy().data
         return _pack_buffer_ext(
@@ -272,8 +298,10 @@ def ext_hook(code: int, data: memoryview) -> object:
         return res
     if code == _MSGPACK_EXT_TORCH_TENSOR:
         metadata, raw_data = _unpack_buffer_ext(data)
-        shape, dtype, device = metadata
-        return _restore_torch_tensor(shape, dtype, raw_data, device)
+        shape, dtype, device, *rest = metadata
+        return _restore_torch_tensor(
+            shape, dtype, raw_data, device, bool(rest[0]) if rest else False
+        )
     if code == _MSGPACK_EXT_NP_ARRAY:
         metadata, raw_data = _unpack_buffer_ext(data)
         shape, dtype = metadata

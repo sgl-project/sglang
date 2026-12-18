@@ -310,6 +310,150 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         finally:
             ctx.term()
 
+    def test_prepared_batch_wire_skips_reencoding_and_preserves_immutability(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_context
+
+        req = TokenizedEmbeddingReqInput(
+            input_text="",
+            input_ids=array("q", [1, 2]),
+            mm_inputs=self._make_mm_inputs(),
+            token_type_ids=[0, 0],
+            sampling_params=SamplingParams(),
+            time_stats=APIServerReqTimeStats(),
+        )
+        req.mm_inputs.mm_items[0].model_specific_data["grid"] = [(2, 3, 4)]
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(io_struct, "_USE_PICKLE_IPC", True),
+        ):
+            # Native / unpacked inputs use RequestBatchWire without mutating caller.
+            native_raw = io_struct.request_batch_wire().dumps([req])
+            self.assertIsInstance(req.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                req.mm_inputs.mm_items[0].model_specific_data["grid"], [(2, 3, 4)]
+            )
+            (native_out,) = io_struct.request_batch_wire().loads(native_raw)
+            native_out.unwrap_pickle_fields()
+            self.assertIsInstance(native_out.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                native_out.mm_inputs.mm_items[0].model_specific_data["grid"],
+                [(2, 3, 4)],
+            )
+
+            # Already-wrapped Python ingress uses PreparedRequestBatchWire with zero
+            # redundant struct copies or media-field walks.
+            req.wrap_pickle_fields()
+            wire = io_struct.request_batch_wire(prepared=True)
+            self.assertIs(wire, io_struct.PreparedRequestBatchWire)
+            with (
+                patch.object(
+                    io_struct, "encode_object_fields", side_effect=AssertionError
+                ),
+                patch.object(msgspec.structs, "replace", side_effect=AssertionError),
+            ):
+                prepared_raw = wire.dumps([req])
+            (prepared_out,) = wire.loads(prepared_raw)
+            prepared_out.unwrap_pickle_fields()
+            self.assertIsInstance(prepared_out.time_stats, APIServerReqTimeStats)
+            self.assertEqual(
+                prepared_out.mm_inputs.mm_items[0].model_specific_data["grid"],
+                [(2, 3, 4)],
+            )
+
+    def test_request_receiver_resolves_wire_codec_once_at_init(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.managers.scheduler_components import request_receiver as rr
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            get_context().override_server_args(
+                _model_config=SimpleNamespace(is_multimodal=True)
+            ),
+            patch.object(
+                rr, "uses_multimodal_ipc", wraps=rr.uses_multimodal_ipc
+            ) as mock_uses,
+            patch.object(rr, "request_batch_wire", side_effect=AssertionError),
+        ):
+            py_receiver = rr.SchedulerRequestReceiver(
+                recv_from_tokenizer=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=None,
+                model_config=SimpleNamespace(is_multimodal=True),
+                max_recv_per_poll=-1,
+                request_retirer=None,
+                get_last_batch=lambda: None,
+                rust_server_mode=False,
+            )
+            rust_receiver = rr.SchedulerRequestReceiver(
+                recv_from_tokenizer=None,
+                recv_skipper=None,
+                input_blocker=None,
+                mm_receiver=None,
+                model_config=SimpleNamespace(is_multimodal=True),
+                max_recv_per_poll=-1,
+                request_retirer=None,
+                get_last_batch=lambda: None,
+                rust_server_mode=True,
+            )
+            self.assertEqual(mock_uses.call_count, 2)
+            self.assertIs(py_receiver.batch_wire, io_struct.PreparedRequestBatchWire)
+            self.assertIs(rust_receiver.batch_wire, io_struct.RequestBatchWire)
+
+            # TP=1 poll must not re-query uses_multimodal_ipc or broadcast.
+            tp1 = SimpleNamespace(attn_dp_enabled=False, tp_size=1, pp_rank=0)
+            with patch.object(rr, "get_parallel", return_value=tp1):
+                self.assertEqual(py_receiver._broadcast_reqs_across_ranks([]), [])
+            self.assertEqual(mock_uses.call_count, 2)
+
+            # TP=2 broadcast and SHM exchange reuse the pre-resolved codec.
+            tp2 = SimpleNamespace(
+                attn_dp_enabled=False,
+                tp_size=2,
+                pp_rank=0,
+                tp_group=SimpleNamespace(rank=0, ranks=[0, 1], cpu_group=object()),
+            )
+            seen_codecs = []
+            with (
+                patch.object(rr, "get_parallel", return_value=tp2),
+                patch.object(rr, "get_shm_exchange", return_value=None),
+                patch.object(
+                    rr,
+                    "broadcast_pyobj",
+                    side_effect=lambda reqs, *a, codec=None, **kw: (
+                        seen_codecs.append(codec) or reqs
+                    ),
+                ),
+            ):
+                py_receiver._broadcast_reqs_across_ranks([])
+                rust_receiver._broadcast_reqs_across_ranks([])
+            self.assertEqual(
+                seen_codecs,
+                [io_struct.PreparedRequestBatchWire, io_struct.RequestBatchWire],
+            )
+            seen_codecs.clear()
+            with (
+                patch.object(rr, "get_parallel", return_value=tp2),
+                patch.object(rr, "get_shm_exchange", return_value=object()),
+                patch.object(
+                    rr,
+                    "_broadcast_via_exchange",
+                    side_effect=lambda reqs, *, exchange, tp_group, codec=None: (
+                        seen_codecs.append(codec) or reqs
+                    ),
+                ),
+            ):
+                py_receiver._broadcast_reqs_across_ranks([])
+            self.assertEqual(seen_codecs, [io_struct.PreparedRequestBatchWire])
+            self.assertEqual(mock_uses.call_count, 2)
+
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
         decoded = self._round_trip(
             TokenizedGenerateReqInput(
