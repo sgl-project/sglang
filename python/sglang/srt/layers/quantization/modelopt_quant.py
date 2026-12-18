@@ -870,9 +870,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         mxfp8_config: Fp8Config,
         fp8_block_config: Fp8Config,
         mxfp8_linear_config: Optional[Fp8Config] = None,
+        default_quant_algo: Optional[str] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.quantized_layers = quantized_layers
+        self.default_quant_algo = default_quant_algo
         self.fp8_config = fp8_config
         self.mxfp8_config = mxfp8_config
         self.mxfp8_linear_config = mxfp8_linear_config or mxfp8_config
@@ -1057,6 +1059,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             mxfp8_linear_config=mxfp8_linear_config,
             nvfp4_config=nvfp4_config,
             nvfp4a16_config=nvfp4a16_config,
+            default_quant_algo=config.get("default_quant_algo"),
         )
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
@@ -1096,7 +1099,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 if key.startswith(prefix_dot):
                     return info["quant_algo"].upper()
 
-        return None
+        return self.default_quant_algo.upper() if self.default_quant_algo else None
 
     @staticmethod
     def _quantized_layer_prefix_candidates(prefix: str) -> Tuple[str, ...]:
@@ -1237,6 +1240,33 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptFp8MoEMethod(self.fp8_config)
             if quant_algo == "MXFP8":
                 return Fp8MoEMethod(self.mxfp8_config)
+            if quant_algo == "MXFP4":
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                if capability[0] in (9, 12) or not is_cuda():
+                    from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                        Mxfp4FlashinferCutlassMoEMethod,
+                    )
+                    from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                        Mxfp4MarlinMoEMethod,
+                    )
+
+                    width = layer.intermediate_size_per_partition
+                    if layer.use_flashinfer_trtllm_moe:
+                        width = round_up(width, 128)
+                    if width % 128 != 0 or get_moe_runner_backend().is_marlin():
+                        return Mxfp4MarlinMoEMethod(
+                            Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                        )
+                    return Mxfp4FlashinferCutlassMoEMethod(
+                        Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                    )
+                from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                    Mxfp4FlashinferTrtllmMoEMethod,
+                )
+
+                return Mxfp4FlashinferTrtllmMoEMethod(
+                    Fp8MoEMethod(self.mxfp8_config), prefix=prefix
+                )
             if quant_algo in _BLOCK_FP8_ALGOS:
                 if self.block_fp8_moe_online_config is not None:
                     return self.block_fp8_moe_online_config.get_quant_method(

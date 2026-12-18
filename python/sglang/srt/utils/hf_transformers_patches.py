@@ -187,6 +187,8 @@ def _patch_layer_types_validation():
             continue
 
         def validate_layer_type(self, _orig=validator):
+            if getattr(self, "model_type", None) == "nemotron4_text":
+                return
             try:
                 return _orig(self)
             except ValueError as e:
