@@ -33,7 +33,7 @@ def _act_quant_kernel(
     fp8_max_inv = 1.0 / fp8_max
 
     # Calculate row and column offsets
-    row_start = pid_m * BLOCK_M
+    row_start = pid_m.to(tl.int64) * BLOCK_M
     col_start = pid_n * group_size
 
     # Create offset arrays
