@@ -66,6 +66,18 @@ class _SimulatedAttnTpGroup:
         return tensor
 
 
+def _as_rank(group, size, rank):
+    return get_parallel().override(
+        tp_size=size,
+        tp_rank=rank,
+        tp_group=group,
+        attn_tp_size=size,
+        attn_tp_rank=rank,
+        attn_tp_group=group,
+        moe_tp_size=size,
+    )
+
+
 def run_on_every_rank(group, run):
     """``run()`` once per rank of ``group``, twice over; the replay's results."""
     for replay in (False, True):
@@ -73,11 +85,7 @@ def run_on_every_rank(group, run):
         results = []
         for rank in range(group.world_size):
             group.rank_in_group = rank
-            with get_parallel().override(
-                attn_tp_size=group.world_size,
-                attn_tp_rank=rank,
-                attn_tp_group=group,
-            ):
+            with _as_rank(group, group.world_size, rank):
                 results.append(run())
     return results
 
@@ -111,11 +119,7 @@ class TestMropeVisionEncoderPadding(CustomTestCase):
         gather = _RecordingGather()
         pixel_values = torch.tensor([[1], [2], [3], [4], [7]], dtype=torch.float32)
 
-        with get_parallel().override(
-            attn_tp_size=2,
-            attn_tp_rank=1,
-            attn_tp_group=gather,
-        ):
+        with _as_rank(gather, 2, 1):
             embeddings = run_dp_sharded_mrope_vision_model(
                 _Rope2dVisionTower(),
                 pixel_values,
