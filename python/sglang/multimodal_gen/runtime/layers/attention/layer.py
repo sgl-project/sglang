@@ -157,15 +157,18 @@ def _fp8_exchange_key(
     )
 
 
-def _can_pipeline_ulysses(layer: "USPAttention", q: torch.Tensor, groups: int) -> bool:
-    return (
-        groups not in (0, 1)
-        and q.is_cuda
-        and not envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
-        and supports_pipelined_attention(layer.backend, layer.attn_impl, q.device)
-        and not torch.compiler.is_compiling()
-        and not torch.cuda.is_current_stream_capturing()
-    )
+def _ulysses_pipeline_groups(layer: "USPAttention", q: torch.Tensor) -> int | None:
+    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+    if (
+        groups in (0, 1)
+        or not q.is_cuda
+        or envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or not supports_pipelined_attention(layer.backend, layer.attn_impl, q.device)
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    return groups
 
 
 def _resolve_sp_attention_mode(
@@ -1804,6 +1807,7 @@ class USPAttention(nn.Module):
         replicated_first: bool = True,
         attend_into=None,
         fill_all=None,
+        checked_groups: int | None = None,
     ) -> torch.Tensor | None:
         """Ulysses attention with the exchange pipelined over head groups.
 
@@ -1817,8 +1821,13 @@ class USPAttention(nn.Module):
         None, so the caller runs ``sequential()`` itself, when this call
         cannot pipeline.
         """
-        groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-        if not _can_pipeline_ulysses(self, q, groups):
+        # checked_groups must come from _ulysses_pipeline_groups(), not a raw count.
+        groups = (
+            checked_groups
+            if checked_groups is not None
+            else _ulysses_pipeline_groups(self, q)
+        )
+        if groups is None:
             return None
         # shapes the transport already turned down stay down (too short to
         # split, buffers that do not fit, a backend that failed the first-sight
@@ -1920,17 +1929,18 @@ class USPAttention(nn.Module):
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        # Exit before probing FP8 when pipelining cannot run;
+        # forward() checks backend offers and FP8 once.
+        groups = _ulysses_pipeline_groups(self, q)
+        if groups is None:
+            return None
         fp8_world: int | None = None
+        # The filled pipeline is 16-bit only, and FP8 applies only to Ulysses;
+        # probe before yielding so unsupported GPUs or shapes keep this pipeline.
         if (
             self.sp_attention_mode == "ulysses"
             and ulysses_fp8_exchange.request_wants_fp8_exchange()
         ):
-            # Skip FP8 probing when the 16-bit pipeline cannot run;
-            # forward() checks backend offers and FP8 once.
-            if not _can_pipeline_ulysses(
-                self, q, envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
-            ):
-                return None
             fp8_world = get_ulysses_parallel_world_size()
             if ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, fp8_world):
                 self._fp8_exchange_decision = (
@@ -1956,6 +1966,7 @@ class USPAttention(nn.Module):
                 )
             ),
             fill_all=fill_all,
+            checked_groups=groups,
         )
         # Record False only on fallthrough; a successful pipeline skips forward().
         if out is None and fp8_world is not None:

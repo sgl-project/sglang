@@ -96,6 +96,7 @@ def _wan_fp8_env(
     group_ok=True,
     high_comm=False,
     pipelined="pipelined",
+    capturing=False,
 ):
     batch = SimpleNamespace(
         sampling_params=SimpleNamespace(ulysses_comm_quantization=quant),
@@ -124,7 +125,7 @@ def _wan_fp8_env(
             patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", groups),
             patch.object(envs, "SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT", True),
             set_forward_context(0, None, forward_batch=batch),
-            _cuda_vote_env(cap, group_ok) as votes,
+            _cuda_vote_env(cap, group_ok, capturing=capturing) as votes,
             patch.object(
                 Fp8ExchangeFormat, "supports", wraps=Fp8ExchangeFormat.supports
             ) as supports_spy,
@@ -226,12 +227,17 @@ class TestUlyssesCommQuantization(unittest.TestCase):
             ("high_precision_step", {}, {"high_comm": True}, (0, 0), "pipelined", None),
             ("bf16_default", {}, {"quant": None}, (0, 0), "pipelined", None),
             ("kv_gather_mode", {"mode": "kv_gather"}, {}, (0, 0), "pipelined", None),
+            ("graph_capture_falls_back", {}, {"capturing": True}, (0, 1), "bf16", None),
         )
         for name, attn_kw, env_kw, want_calls, want_out, want_vote in cases:
             with self.subTest(case=name), _wan_fp8_env(**env_kw) as (spy, votes):
                 attn = _make_usp_attention(**attn_kw)
                 out = attn.forward_qk_filled(q1, k1, v1, None)
                 qk_calls = spy.call_count
+                # At most one pipeline capture check and one per FP8 probe.
+                self.assertLessEqual(
+                    torch.cuda.is_current_stream_capturing.call_count, 1 + qk_calls
+                )
                 if want_out == "pipelined":
                     self.assertEqual(out, "pipelined")
                     self.assertIsNone(attn._fp8_exchange_decision)
