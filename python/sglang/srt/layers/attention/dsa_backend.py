@@ -28,6 +28,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
     get_buffer,
+    get_disagg,
     get_exec,
     get_parallel,
     get_platform,
@@ -644,6 +645,13 @@ def _prims_ts_decode_max_rows(max_running_requests: int) -> int:
     return requests * (max_speculative_num_draft_tokens() or 1)
 
 
+def _worker_runs_plain_extend() -> bool:
+    """False on a PD decode worker that cannot switch roles: it runs only
+    prebuilt, decode, target-verify and draft-extend batches."""
+    disagg = get_disagg()
+    return disagg.disaggregation_mode != "decode" or disagg.enable_pd_role_switch
+
+
 def _validate_prims_ts_dcp(*, dcp_size: int, shards_index_k: bool) -> None:
     # Prims-TS partials carry a natural-log LSE, but the DCP combine merges DSA
     # partials base e only under sharded index-K (is_mla_dcp_lse_base_on_e).
@@ -1082,7 +1090,8 @@ class DeepseekSparseAttnBackend(
             and not is_dsa_enable_prefill_cp()
         )
         self._shard_q_even_bounds: dict[int, torch.Tensor] = {}
-        if self._prims_ts_prefill_shard_q:
+        # A first ShardQ launch plans anyway, so skipping it here is safe.
+        if self._prims_ts_prefill_shard_q and _worker_runs_plain_extend():
             self._prims_ts.prepare(
                 heads=self.local_num_q_heads * self._shard_q_world,
                 max_rows=_prims_ts_prefill_max_rows(
