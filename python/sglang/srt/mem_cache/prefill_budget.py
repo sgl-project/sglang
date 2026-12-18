@@ -396,6 +396,7 @@ class PrefillBudget:
         cached_tokens: int = 0,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
         req=None,
+        is_chunked: bool = False,
     ) -> bool:
         """Whether the selected shape fits. ``admitted_chunk_limit`` (the
         chunk limit admission chose) and ``cached_tokens`` are for budgets
@@ -667,6 +668,7 @@ class SWAPrefillBudget(PrefillBudget):
         cached_tokens: int = 0,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
         req=None,
+        is_chunked: bool = False,
     ) -> bool:
         # The window estimate reads the limit only through min(extend, limit),
         # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
@@ -843,7 +845,7 @@ class ChainPrefillBudget(PrefillBudget):
         distinct demand is built once per budget, which lives for one pass.
         A demand depends only on these arguments and the pool parameters fixed
         at construction, and its window map is read-only, so it is shared."""
-        if decode is not None and max_new_tokens:
+        if decode is not None:
             purpose = DemandPurpose.ADMIT_EXACT
             max_new_tokens = decode[0].tokens_left
         key = (
@@ -1075,7 +1077,7 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
     def _candidate(
-        self, req, *, decoding: bool, max_new_tokens=None, held_rows=None, charge=None
+        self, req, *, decoding: bool, partial=False, held_rows=None, charge=None
     ) -> Optional[Tuple[DecodingRequest, float]]:
         """Pair a projected decode with the rows already in its demand."""
         if req is None or not (self._projects and decodes_exact_length(req)):
@@ -1094,7 +1096,7 @@ class ChainPrefillBudget(PrefillBudget):
         if charge is None:
             # Prefill's rounding page covers both the allocation lead and
             # the padding. A partial chunk's shape excludes future decode.
-            charge = (tokens_left if max_new_tokens else 0) + self.page_size
+            charge = (0 if partial else tokens_left) + self.page_size
         return request, charge
 
     def _hold_decode(self, req, *, decoding: bool, **pricing) -> None:
@@ -1148,7 +1150,10 @@ class ChainPrefillBudget(PrefillBudget):
             rows = min(rows, charge)
             saving = min(self._pd_slack, charge - self._decode_headroom * rows)
             return self.total_offset - saving
-        return self.total_offset - charge + self._decode_headroom * rows
+        # Headroom protects concurrent work. A lone prefill must be able
+        # to run up to the physical limit returned by the memory ceiling.
+        headroom = self._decode_headroom if self._decodes or self.total_offset else 1.0
+        return self.total_offset - charge + headroom * rows
 
     @property
     def remaining_window_tokens(self):
@@ -1279,7 +1284,6 @@ class ChainPrefillBudget(PrefillBudget):
                 and (
                     limit is None or self.ceil_paged_tokens(extend_input_len) <= limit
                 ),
-                max_new_tokens=max_new_tokens,
             )
 
         def admits_at(limit):
@@ -1455,21 +1459,23 @@ class ChainPrefillBudget(PrefillBudget):
         cached_tokens: int = 0,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
         req=None,
+        is_chunked: bool = False,
     ) -> bool:
         """Whether the selected shape fits, priced at ``admitted_chunk_limit`` as
         admission priced it, with ``paged_input`` as the token sub-pool's charge;
         an exact-length ``req`` on the projection, as `check_prefill` admitted it.
-        A shape with no decode is a chunk: its request starts decoding later."""
+        Only a partial chunk excludes decode from its shape. A whole
+        prefill can have a zero estimate and still decode to a fixed length."""
         decode = self._candidate(
             req,
-            decoding=not self._mixes_decodes and max_new_tokens > 0,
-            max_new_tokens=max_new_tokens,
+            decoding=not self._mixes_decodes and not is_chunked,
+            partial=is_chunked,
         )
         return self._admits(
             self.request_demand(
                 extend_input_len,
                 max_new_tokens,
-                decode=decode,
+                decode=None if is_chunked else decode,
                 chunk_limit=(
                     chunk_limit
                     if admitted_chunk_limit is None
@@ -1521,7 +1527,6 @@ class ChainPrefillBudget(PrefillBudget):
         decode = self._candidate(
             req,
             decoding=not self._mixes_decodes and not unfinished_input_len,
-            max_new_tokens=max_new_tokens + deferred_max_new_tokens,
         )
         committed = self.request_demand(
             prompt_tokens,

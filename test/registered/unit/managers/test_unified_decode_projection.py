@@ -15,7 +15,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
-from test_prefill_demand_agreement import _AdderCase, _req, _storage, _tree_cache
+from test_prefill_demand_agreement import (
+    _AdderCase,
+    _req,
+    _storage,
+    _tree_cache,
+    _window_pool,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.prefill_admission import (
@@ -98,8 +104,9 @@ class _Decoding:
     and freed on the allocator. A take that fails is a budget that admitted
     more than the pool holds."""
 
-    def __init__(self, allocator):
+    def __init__(self, allocator, window_size=WINDOW):
         self.allocator = allocator
+        self.window_size = window_size
         (self.window,) = allocator.window_pool_names()
         self.pool = SimpleNamespace(
             req_to_token=torch.zeros(64, 2048, dtype=torch.int64)
@@ -138,7 +145,7 @@ class _Decoding:
                 req,
                 req.kv.kv_allocated_len - 1,
                 window_sub_pool=self.window,
-                sliding_window_size=WINDOW,
+                sliding_window_size=self.window_size,
                 page_size=PAGE,
                 req_to_token_pool=self.pool,
                 token_to_kv_pool_allocator=self.allocator,
@@ -278,6 +285,7 @@ class TestFullOnlyProjection(_AdderCase):
                     exact.append((left, req.kv.kv_allocated_len))
             expected = []
             for req in candidates:
+                competing = bool(exact or upfront)
                 prompt = len(req.origin_input_ids)
                 upfront += -(-prompt // page) * page
                 exact.append((req.sampling_params.max_new_tokens, prompt))
@@ -285,7 +293,10 @@ class TestFullOnlyProjection(_AdderCase):
                     sum(step + page if step <= left else -held for left, held in exact)
                     for step in range(max(left for left, _ in exact) + 1)
                 )
-                if upfront + envs.SGLANG_DECODE_PROJECTION_HEADROOM.get() * peak > free:
+                headroom = (
+                    envs.SGLANG_DECODE_PROJECTION_HEADROOM.get() if competing else 1.0
+                )
+                if upfront + headroom * peak > free:
                     break
                 expected.append(req.rid)
             adder = _adder(_tree(page), allocator, running, ratio=0.5, page=page)
@@ -302,6 +313,23 @@ class TestFullOnlyProjection(_AdderCase):
             patch(f"{_ADMISSION}.CLIP_MAX_NEW_TOKENS", 64),
         ):
             self._random_trials(0, 300)
+
+    def test_headroom_preserves_lone_request_progress(self):
+        with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(1.2):
+            allocator = _window_pool(4096)
+            limit = allocator.max_new_tokens_for_memory(
+                20,
+                64,
+                token_capacity=allocator.size_full,
+                sliding_window_size=WINDOW,
+                chunk_size=16,
+                prefill_retire_lag=0,
+                eviction_interval=INTERVAL,
+                decode_retire_lag=1,
+                shares_prefixes=False,
+            )
+            self.assertEqual(limit, 64)
+            self.assertTrue(self._runs_alone(allocator, 20, limit, ignore_eos=True))
 
     def test_headroom_scales_the_projection(self):
         with envs.SGLANG_DECODE_PROJECTION_HEADROOM.override(1.2):
@@ -478,6 +506,22 @@ class TestWindowProjectionRunsToTheEnd(_AdderCase):
             _admit_all(adder, [_exact("new", 8, 48)])
             self.assertEqual(len(adder.can_run_list), 1)
             self.assertGreaterEqual(budget.window_offsets[window] - before, 56)
+
+    def test_zero_estimate_keeps_exact_window_growth(self):
+        with (
+            envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.override(0),
+            patch(f"{_ADMISSION}.CLIP_MAX_NEW_TOKENS", 0),
+        ):
+            storage = _storage(windows=(128,), full_tokens=88, window_tokens=88)
+            tree = _tree_cache(128)
+            tree.logical_page_size = PAGE
+            adder = _adder(tree, storage.allocator, [])
+            _admit_all(adder, [_exact(str(i), 8, 48) for i in range(2)])
+            self.assertEqual(len(adder.can_run_list), 1)
+            sim = _Decoding(storage.allocator, window_size=128)
+            self.assertGreaterEqual(adder.memory_budget.window_offsets[sim.window], 56)
+            self.assertTrue(sim.prefill(adder.can_run_list[0]))
+            self.assertTrue(sim.run())
 
     def test_decode_admission(self):
         """PD assigns the prompt now. Only the running batch frees rows."""
