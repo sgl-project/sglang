@@ -924,6 +924,49 @@ class TestBuildDecodeRegistry(unittest.TestCase):
             )
         self.assertEqual(int(src.num_token_non_padded.item()), 7)
 
+    def test_fb_only_post_fills_do_not_flush_eager2_region(self):
+        # The num_token_non_padded and global_num_tokens_* hooks read only FB / ctx values, so inside an eager2
+        # region (Rubin TEP verify R3) they must not split the region's launch with a flush.
+        from unittest import mock
+
+        from sglang.srt.model_executor import cuda_graph_buffer_registry as cgbr
+        from sglang.srt.runtime_context import get_parallel
+
+        src = SimpleNamespace(
+            input_ids=torch.zeros(8, dtype=torch.int64),
+            positions=torch.zeros(8, dtype=torch.int64),
+            out_cache_loc=torch.zeros(8, dtype=torch.int64),
+            req_pool_indices=torch.zeros(4, dtype=torch.int64),
+            seq_lens=torch.full((4,), 5, dtype=torch.int64),
+            seq_lens_cpu=torch.full((4,), 5, dtype=torch.int64),
+            mrope_positions=torch.zeros((3, 8), dtype=torch.int64),
+            num_token_non_padded=torch.full((1,), 99, dtype=torch.int32),
+            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
+            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
+        )
+        with get_parallel().override(attn_tp_size=1, attn_tp_rank=0):
+            reg = cgbr.build_decode_registry(
+                device=torch.device("cpu"),
+                max_bs=4,
+                max_num_token=8,
+                seq_len_fill_value=5,
+                cache_loc_dtype=torch.int64,
+                enable_num_token_non_padded=True,
+                require_gathered_buffer=False,
+                attn_tp_sharded_fn=lambda num_tokens: False,
+                source=src,
+            )
+            fb = _MiniForwardBatch(
+                num_token_non_padded=torch.tensor([7], dtype=torch.int32),
+                global_num_token_non_padded=None,
+            )
+            with mock.patch.object(cgbr._eager2, "active", return_value=True), mock.patch.object(
+                cgbr._eager2, "defer_copy", return_value=False
+            ), mock.patch.object(cgbr._eager2, "flush") as flush:
+                reg.fill_from(fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8)
+        flush.assert_not_called()
+        self.assertEqual(int(src.num_token_non_padded.item()), 7)
+
     def test_register_global_num_tokens_false_carries_fb_values(self):
         # register_global_num_tokens=False (eager) excludes the computed
         # global_num_tokens_* slots so the batch's DP values are carried, not
