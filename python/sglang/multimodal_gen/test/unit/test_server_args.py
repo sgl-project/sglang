@@ -5003,6 +5003,37 @@ class TestNcclNvlsArgs(unittest.TestCase):
         self.assertFalse(disabled_args.enable_nccl_nvls)
 
 
+class TestAutoResidencyOverlay(_CudaPlatformTestCase):
+    def _args(self) -> ServerArgs:
+        return _from_dict_without_model_resolution(
+            {"model_path": "test/model", "vae_cpu_offload": True}
+        )
+
+    def test_overlay_overrides_and_clears_without_touching_configured_mode(self):
+        args = self._args()
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.set_auto_residency_mode("vae", RESIDENT)
+        self.assertEqual(args.residency_mode("vae"), RESIDENT)
+        self.assertEqual(args.configured_residency_mode("vae"), COMPONENT_OFFLOAD)
+
+        args.clear_auto_residency_mode("vae")
+        self.assertEqual(args.residency_mode("vae"), COMPONENT_OFFLOAD)
+        with self.assertRaises(ValueError):
+            args.set_auto_residency_mode("vae", SNAPSHOT_OFFLOAD)
+
+    def test_loader_requirement_outranks_overlay_and_keeps_first_owner(self):
+        args = self._args()
+        args.set_auto_residency_mode("transformer", LAYERWISE_OFFLOAD)
+        args.require_component_resident("transformer", feature_name="fp8")
+        args.require_component_resident("transformer", feature_name="lora")
+
+        self.assertEqual(args.residency_mode("transformer"), RESIDENT)
+        self.assertEqual(args.component_residency_requirement("transformer"), "fp8")
+        with self.assertRaisesRegex(ValueError, "fp8 requires it resident"):
+            args.set_auto_residency_mode("transformer", COMPONENT_OFFLOAD)
+
+
 class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
     def _args(self) -> ServerArgs:
         args = ServerArgs.__new__(ServerArgs)
@@ -5019,7 +5050,7 @@ class TestDirectGpuWeightLoading(_CudaPlatformTestCase):
         args.use_fsdp_inference = False
         args.tp_size = 1
         args._explicit_arg_names = set()
-        args._required_resident_components = set()
+        args._required_resident_components = {}
         args._component_layerwise_capabilities = {}
         return args
 

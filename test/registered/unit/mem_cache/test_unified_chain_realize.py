@@ -678,8 +678,9 @@ class TestEndsPackOnTheDevice(CustomTestCase):
     urgent host flush lays it out, whatever its holes, the pages pending
     under an unfinished forward and those a move vacated under it: the same
     tables and frontier, every live page's bytes under its virtual id, and
-    byte accounting kept. A relief takes that route only when no page is
-    fixed and no transfer was recorded, and its takes match a host relief's.
+    byte accounting kept. These histories record no transfer, and a relief
+    takes that route only when no page is fixed; its takes match a host
+    relief's.
     Every rank must lay its bands out alike, and a device pack is chosen from
     logical state alone, so any difference from the host route would split
     them. A nightly sweep runs the same checks over many more histories."""
@@ -821,9 +822,9 @@ class TestEndsPackOnTheDevice(CustomTestCase):
             packs = []
             real = band_module.Band.pack_on_device
 
-            def counting(band):
+            def counting(band, *args):
                 packs.append(band.sub_pool_name)
-                real(band)
+                real(band, *args)
 
             with patch.object(band_module.Band, "pack_on_device", counting):
                 taken = device_route._plan_and_take(demands)
