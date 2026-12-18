@@ -336,6 +336,10 @@ class SRTPlatform(DeviceMixin):
     # Distributed
     # ------------------------------------------------------------------
 
+    def supports_decode_context_parallel(self) -> bool:
+        """Whether this platform can use SGLang's decode context-parallel groups."""
+        return False
+
     def get_group_coordinator_device(self, local_rank: int) -> torch.device:
         """Return the device a ``GroupCoordinator`` binds to on this rank.
 
