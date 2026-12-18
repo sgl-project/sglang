@@ -117,6 +117,28 @@ if not _is_cpu:
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}
 
 
+def _qk_norm_rope_emb(head_dim: int, is_neox: bool) -> RotaryEmbedding:
+    rotary_emb = _QK_NORM_ROPE_DICT.get((head_dim, is_neox))
+    if rotary_emb is None:
+        rotary_emb = RotaryEmbedding(
+            head_size=head_dim,
+            rotary_dim=head_dim,
+            use_precomputed_cache=False,
+            is_neox_style=is_neox,
+        )
+        _QK_NORM_ROPE_DICT[(head_dim, is_neox)] = rotary_emb
+    return rotary_emb
+
+
+# Built here rather than on first use: a compiled DiT reaches the fallback
+# from its first call, and Dynamo cannot trace the CustomOp constructor, so a
+# lazy build broke the graph in every attention block (and, inside a block
+# loop, made Dynamo skip the whole forward).
+for _head_dim, _is_neox in ((64, False), (64, True), (128, False), (128, True)):
+    _qk_norm_rope_emb(_head_dim, _is_neox)
+del _head_dim, _is_neox
+
+
 @functools.lru_cache(maxsize=None)
 def _has_sgl_kernel_op(name: str) -> bool:
     try:
@@ -1396,16 +1418,7 @@ def apply_qk_norm_rope(
         allow_inplace=allow_inplace,
     )
 
-    rope_key = (head_dim, is_neox)
-    rotary_emb = _QK_NORM_ROPE_DICT.get(rope_key)
-    if rotary_emb is None:
-        rotary_emb = RotaryEmbedding(
-            head_size=head_dim,
-            rotary_dim=head_dim,
-            use_precomputed_cache=False,
-            is_neox_style=is_neox,
-        )
-        _QK_NORM_ROPE_DICT[rope_key] = rotary_emb
+    rotary_emb = _qk_norm_rope_emb(head_dim, is_neox)
     return rotary_emb(
         query=q,
         key=k,

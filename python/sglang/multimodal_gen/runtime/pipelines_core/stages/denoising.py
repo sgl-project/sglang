@@ -283,6 +283,23 @@ def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -
         logger.debug("Mounted %s for quality=%s", name, quality)
 
 
+def _with_standard_strides(x):
+    """``x`` with the standard contiguous strides, copied only if they differ.
+
+    A compiled DiT guards on its input strides. The warmup request can pass a
+    rank's sequence shard as a view into the full latent while real requests
+    pass a standard tensor; the batch dim has size 1, so is_contiguous() is
+    True for both, but the stride guard still fails and the whole DiT graph
+    compiles again inside the first real request.
+    """
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.stride() == torch.empty(x.shape, device="meta").stride()
+    ):
+        return x
+    return torch.empty_like(x, memory_format=torch.contiguous_format).copy_(x)
+
+
 def _ensure_tensor_model_output(model_output):
     sample = getattr(model_output, "sample", None)
     if isinstance(sample, torch.Tensor):
@@ -2853,7 +2870,7 @@ class DenoisingStage(PipelineStage):
             {"guidance": guidance},
         )
         call_kwargs = dict(
-            hidden_states=latent_model_input,
+            hidden_states=_with_standard_strides(latent_model_input),
             timestep=timestep,
             **guidance_kwargs,
             **kwargs,
