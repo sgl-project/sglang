@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -331,6 +332,38 @@ class TestDpListenerSplit(CustomTestCase):
             )
 
         self.assertEqual(made[-1]["seed"], 7)
+
+    def test_longbench_skips_short_prompts_before_filling_batch(self):
+        """A short first document must not hide later prompts that fill the batch."""
+
+        class Tokenizer:
+            def encode(self, prompt):
+                return [int(c) for c in prompt.splitlines()[0]]
+
+            def __call__(self, prompt):
+                return SimpleNamespace(input_ids=self.encode(prompt))
+
+        base = self._listener(serves_metrics=True)
+        base.server_info = _server_info([])
+        with (
+            tempfile.NamedTemporaryFile("w") as data,
+            patch("random.shuffle", lambda rows: None),
+        ):
+            choices = dict(
+                question="?", choice_A="a", choice_B="b", choice_C="c", choice_D="d"
+            )
+            for context in ("123", "1234", "15678"):
+                print(json.dumps(dict(context=context, **choices)), file=data)
+            data.flush()
+            args = server_batch.ServerBatchArgs(
+                dataset_name="longbench_v2", dataset_path=data.name
+            )
+            server_batch.run_one_case(base.url, args, 2, 4, 1, Tokenizer())
+            (sent,) = base.generate_bodies(stream=True)
+            self.assertEqual(sent["input_ids"], [[1, 2, 3, 4], [1, 5, 6, 7]])
+
+            with self.assertRaisesRegex(ValueError, "longbench_v2 yielded only 1"):
+                server_batch.run_one_case(base.url, args, 2, 5, 1, Tokenizer())
 
     def test_failed_sub_batch_fails_the_batch(self):
         # Rank 0 alone would stream for about 30 s.
