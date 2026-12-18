@@ -1,7 +1,9 @@
+import argparse
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from sglang.srt.arg_groups.arg_utils import add_cli_args_from_dataclass
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.server_args import ServerArgs
@@ -30,7 +32,7 @@ class TestBlockVerificationArgs(unittest.TestCase):
 
     def test_supported_algorithms(self):
         for algorithm in ("EAGLE", "EAGLE3", "NEXTN"):
-            for use_rejection_sampling in (False, True):
+            for use_rejection_sampling in (None, True):
                 with self.subTest(
                     algorithm=algorithm, use_rejection_sampling=use_rejection_sampling
                 ):
@@ -48,6 +50,36 @@ class TestBlockVerificationArgs(unittest.TestCase):
                     self.assertEqual(
                         args.speculative_use_rejection_sampling, use_rejection_sampling
                     )
+
+    def test_rejection_sampling_cli_and_hip_default(self):
+        parser = argparse.ArgumentParser()
+        field = "speculative_use_rejection_sampling"
+        add_cli_args_from_dataclass(parser, ServerArgs, fields=[field])
+        cases = (
+            ([], None, True, True),
+            (["--no-speculative-use-rejection-sampling"], False, True, False),
+            (["--speculative-use-rejection-sampling"], True, True, True),
+            ([], None, False, False),
+        )
+        for cli, requested, is_hip, expected in cases:
+            with self.subTest(cli=cli, is_hip=is_hip):
+                parsed = vars(parser.parse_args(cli))
+                self.assertIs(parsed[field], requested)
+                args = self._args(speculative_use_block_verification=False, **parsed)
+                with mock.patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_platform"
+                ) as get_platform:
+                    get_platform.return_value.is_hip = is_hip
+                    handle_speculative_decoding(args)
+                self.assertIs(resolution_result(args, field), expected)
+
+    def test_block_verification_rejects_explicit_rejection_sampling_opt_out(self):
+        with self.assertRaisesRegex(
+            ValueError, "--no-speculative-use-rejection-sampling"
+        ):
+            handle_speculative_decoding(
+                self._args(speculative_use_rejection_sampling=False)
+            )
 
     def test_dflash_family(self):
         """DFLASH/DSPARK sampled drafts publish their own proposal distribution,
