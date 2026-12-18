@@ -50,20 +50,77 @@ def read_lenders(registry: str) -> list[LenderInfo]:
     return out
 
 
+def _claim_path(registry: str, slot: int) -> str:
+    return os.path.join(registry, f"claim-{slot:04d}")
+
+
+def _create_claim(path: str, ident: str) -> bool:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write(ident)
+    return True
+
+
+def _read_claim(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _dead_local_holder_pid(ident: str) -> int:
+    # A claim reads "<host> pid=<pid> ..." (VictimL3Storage._rank_ident).
+    words = ident.split()
+    if len(words) < 2 or words[0] != socket.gethostname():
+        return 0
+    pid = words[1].removeprefix("pid=")
+    if not words[1].startswith("pid=") or not pid.isdigit() or int(pid) <= 0:
+        return 0
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return int(pid)
+    except PermissionError:
+        return 0
+    return 0
+
+
+def _take_over_claim(path: str, ident: str) -> bool:
+    dead = _dead_local_holder_pid(_read_claim(path))
+    # The exclusive marker lets only one restarted rank take over each exited holder.
+    if not dead or not _create_claim(path=f"{path}.takeover-{dead}", ident=ident):
+        return False
+    with open(path, "w") as f:
+        f.write(ident)
+    return True
+
+
 def claim_slot(registry: str, sharers: int, ident: str) -> int:
-    """Claim the lowest free slot with an exclusive file create. Every rank
-    that shares the lenders (prefill workers x PP stages x TP ranks) holds
-    one slot, and slot i owns the i-th 1/sharers of each lender."""
+    """Claim the lowest free slot with an exclusive file create; with none free,
+    take over one held by an exited process on this host. Every rank that
+    shares the lenders (prefill workers x PP stages x TP ranks) holds one slot,
+    and slot i owns the i-th 1/sharers of each lender."""
     for slot in range(sharers):
-        path = os.path.join(registry, f"claim-{slot:04d}")
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            continue
-        with os.fdopen(fd, "w") as f:
-            f.write(ident)
-        return slot
+        if _create_claim(path=_claim_path(registry=registry, slot=slot), ident=ident):
+            return slot
+    for slot in range(sharers):
+        if _take_over_claim(
+            path=_claim_path(registry=registry, slot=slot), ident=ident
+        ):
+            return slot
     raise RuntimeError(f"all {sharers} slots in {registry} are claimed")
+
+
+def release_slot(registry: str, slot: int, ident: str) -> None:
+    """Drop this rank's claim so a restarted server on the same registry can
+    take the slot; a claim now held by another rank is left alone."""
+    path = _claim_path(registry=registry, slot=slot)
+    if _read_claim(path) == ident:
+        os.unlink(path)
 
 
 def route_ip(peer: str) -> str:

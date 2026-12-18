@@ -35,8 +35,9 @@ shared directory.
 
    The registry directory must be visible to every lender and every rank (a shared filesystem when they sit on
    different nodes). Each rank waits up to `wait_s` seconds for `lenders` lender files, claims a slot by creating
-   `claim-NNNN` in the registry, and uses its slot's share (1 / `sharers`) of every lender. Claims are not released when
-   a server exits, so give each server launch a fresh registry directory, or remove the old `claim-*` files first.
+   `claim-NNNN` in the registry, and uses its slot's share (1 / `sharers`) of every lender. A rank removes its claim on a
+   clean shutdown. With no slot free, a rank takes over a claim whose holder process on the same host has exited, so a
+   server killed and restarted on the same nodes and registry gets its slots back.
 
 If the tier cannot start (no lender, a failed connection, or the path check below), the server logs
 `victim_l3 disabled (...)` and serves without L3.

@@ -19,6 +19,9 @@ import argparse
 import ctypes
 import os
 import random
+import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -38,7 +41,11 @@ from sglang.srt.mem_cache.storage.victim_l3.index import (
     BlockArena,
     Segment,
 )
-from sglang.srt.mem_cache.storage.victim_l3.registry import LenderInfo, claim_slot
+from sglang.srt.mem_cache.storage.victim_l3.registry import (
+    LenderInfo,
+    claim_slot,
+    release_slot,
+)
 from sglang.srt.mem_cache.storage.victim_l3.store import VictimL3Storage
 from sglang.srt.mem_cache.storage.victim_l3.transport import VictimTransport
 from sglang.srt.server_args import ServerArgs
@@ -146,7 +153,7 @@ class _HostPool:
         return idx, data
 
 
-def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, **conf):
+def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, slot=0, **conf):
     transport = LocalTransport()
     lender, lend = make_lender(n_blocks, transport)
     section = {
@@ -172,7 +179,7 @@ def _make_backend(n_blocks=8, hybrid=True, expect_enabled=True, **conf):
         extra_config={"victim_l3": section},
         logical_page_size=PAGE,
     )
-    backend = VictimL3Storage(cfg, transport=transport, lenders=[lender], slot=0)
+    backend = VictimL3Storage(cfg, transport=transport, lenders=[lender], slot=slot)
     if not expect_enabled:
         return backend
     assert backend.enabled, backend._disabled_reason
@@ -358,6 +365,48 @@ class TestVictimL3Storage(unittest.TestCase):
             self.assertEqual(claim_slot(d, 2, "rank-b"), 1)
             with self.assertRaises(RuntimeError):
                 claim_slot(d, 2, "rank-c")
+
+    def test_close_frees_the_slot_for_a_restarted_server(self):
+        """A closed backend must not leave its slot claimed: the next server on the
+        same registry gets the slot and an enabled tier, and a rank never drops a
+        claim it does not hold."""
+        with tempfile.TemporaryDirectory() as d:
+            first = _make_backend(slot=None, registry=d, sharers=1)[0]
+            first.close()
+            second = _make_backend(slot=None, registry=d, sharers=1)[0]
+            self.assertEqual(second.slot, 0)
+            release_slot(registry=d, slot=0, ident="another-rank")
+            with self.assertRaises(RuntimeError):
+                claim_slot(d, 1, "rank-c")
+
+    def test_an_exited_holder_slot_is_taken_over_once(self):
+        """A killed server leaves its claims behind. On restart, exactly one rank
+        takes over a claim whose holder on this host has exited; a live holder or a
+        holder on another host keeps its slot."""
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        host = socket.gethostname()
+        dead = f"{host} pid={child.pid} tp=0/1"
+        me = f"{host} pid={os.getpid()} tp=0/1"
+        cases = (
+            ("exited", dead, False, True),
+            ("being taken over", dead, True, False),
+            ("live", me, False, False),
+            ("other host", f"x{host} pid={child.pid} tp=0/1", False, False),
+        )
+        for name, holder, marker, taken in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                path = os.path.join(d, "claim-0000")
+                with open(path, "w") as f:
+                    f.write(holder)
+                if marker:
+                    open(f"{path}.takeover-{child.pid}", "w").close()
+                if taken:
+                    self.assertEqual(claim_slot(d, 1, me), 0)
+                    with open(path) as f:
+                        self.assertEqual(f.read(), me)
+                with self.assertRaises(RuntimeError):
+                    claim_slot(d, 1, me)
 
     def test_arena_never_hands_out_a_block_twice(self):
         """Random alloc / release with one segment down: live blocks never

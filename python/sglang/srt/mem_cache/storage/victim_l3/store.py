@@ -55,6 +55,7 @@ from sglang.srt.mem_cache.storage.victim_l3.registry import (
     LenderInfo,
     claim_slot,
     read_lenders,
+    release_slot,
     route_ip,
 )
 from sglang.srt.mem_cache.storage.victim_l3.transport import (
@@ -191,6 +192,8 @@ class VictimL3Storage(HiCacheStorage):
         self.path_split = "off"
         self.slot: Optional[int] = None
         self.sharers = 0
+        # Set only when this rank claimed its slot in the registry itself.
+        self._claim_ident: Optional[str] = None
 
         try:
             self._connect(lenders, slot)
@@ -292,7 +295,10 @@ class VictimL3Storage(HiCacheStorage):
                 raise RuntimeError("victim_l3.registry is not set")
             lenders = self._wait_for_lenders()
         if slot is None:
-            slot = claim_slot(c.registry, sharers, self._rank_ident())
+            self._claim_ident = self._rank_ident()
+            slot = claim_slot(
+                registry=c.registry, sharers=sharers, ident=self._claim_ident
+            )
         self.slot, self.sharers = slot, sharers
         if self.transport is None:
             gpu = torch.cuda.current_device() if torch.cuda.is_available() else 0
@@ -879,6 +885,11 @@ class VictimL3Storage(HiCacheStorage):
     def close(self) -> None:
         if self._get_executor is not None:
             self._get_executor.shutdown(wait=False)
+        if self._claim_ident is not None and self.slot is not None:
+            release_slot(
+                registry=self.conf.registry, slot=self.slot, ident=self._claim_ident
+            )
+            self._claim_ident = None
 
     def _note_error(self, where: str) -> None:
         self._stats[f"err_{where}"] += 1
