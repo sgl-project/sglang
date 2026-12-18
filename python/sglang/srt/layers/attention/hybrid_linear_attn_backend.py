@@ -1688,6 +1688,9 @@ def _recon_kernel(
         # A single algebraic expression contracts a different multiply into
         # FMA on CUDA and creates 1-2 ULP drift. Mirror target verify exactly.
         updated = _decay_rank1_update(h, tl.exp(g), k[None, :], u[:, None], USE_PTX)
+        # Replay the same per-token state writeback as GDN verification.
+        if ssm_ptr.dtype.element_ty == tl.bfloat16:
+            updated = updated.to(tl.bfloat16).to(tl.float32)
         h = tl.where(active, updated, h)
     tl.store(ssm_ptr + d_off, h.to(ssm_ptr.dtype.element_ty), mask=m)
 

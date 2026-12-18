@@ -303,6 +303,39 @@ class TestGdnLosslessVerify(CustomTestCase):
                 )
                 self._assert_identical(stock, lossless, outs_s, outs_l)
 
+    def test_bf16_verify_matches_serial_decode(self):
+        # Snapshot and tuple verification can agree with each other while both
+        # miss the BF16 writeback between consecutive decode calls.
+        d, h, hv = 4, 4, 16
+        inputs = _inputs(d, h, hv, seed=7, n=1)
+        pool = _pool(True, d, h, hv, torch.bfloat16)
+        _fill([pool], seed=11)
+        state = pool.mamba_cache.temporal[0].clone()
+        slots = torch.tensor([SLOTS[0]], dtype=torch.int32, device=DEVICE)
+        rows = torch.zeros_like(slots)
+        actual = _verify(pool, inputs, d, rows, sel=[0])[0]
+        x = inputs[0]
+        for t in range(d):
+            expected = fused_sigmoid_gating_delta_rule_update(
+                q=x["q"][:, t : t + 1],
+                k=x["k"][:, t : t + 1],
+                v=x["v"][:, t : t + 1],
+                a=x["a"][t : t + 1],
+                b=x["b"][t : t + 1],
+                A_log=x["A_log"],
+                dt_bias=x["dt_bias"],
+                initial_state_source=state,
+                initial_state_indices=slots,
+                use_qk_l2norm_in_kernel=True,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+            )
+            self.assertTrue(torch.equal(actual[:, t : t + 1], expected))
+
+        last = torch.full_like(slots, d - 1, dtype=torch.int64)
+        _commit(pool, last, None, None, sel=[0])
+        self.assertTrue(torch.equal(pool.mamba_cache.temporal[0], state))
+
     def test_pp_stable_request_rows(self):
         # SGLANG_ENABLE_PP_SPEC keys verify rows by req_pool_indices; the
         # commit then replays the tuples from those rows.

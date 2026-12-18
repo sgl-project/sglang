@@ -845,6 +845,17 @@ def fused_sigmoid_gating_delta_rule_update(
     round_state_to_bf16 = match_cutedsl_decode and (
         initial_state_source is None or initial_state_source.dtype == torch.bfloat16
     )
+    # Linear GDN verification must see the same persisted state as one-token
+    # decode. Keep this independent of the sigmoid(beta) precision policy.
+    if not is_kda and (
+        intermediate_states_buffer is not None or u_states_buffer is not None
+    ):
+        round_state_to_bf16 = (
+            initial_state_source is not None
+            and initial_state_source.dtype == torch.bfloat16
+            and retrieve_parent_token is None
+            and not cache_ring
+        )
 
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
