@@ -16,6 +16,7 @@ no logit cap, no speculative decoding.
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -39,6 +40,20 @@ if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+logger = logging.getLogger(__name__)
+
+
+def _has_key_bias(model) -> bool:
+    """Whether the first attention layer's key projection (k_proj or fused qkv_proj) has a bias."""
+    if model is None:
+        return False
+    for name, module in model.named_modules():
+        if name.endswith((".qkv_proj", ".k_proj")):
+            return getattr(module, "bias", None) is not None
+    return False
+
 
 PAGE_SIZE = 64
 HEAD_DIM = 128
@@ -106,8 +121,42 @@ class SM90NVFP4AttnBackend(AttentionBackend):
             model_runner.req_to_token_pool.row_width + PAGE_SIZE - 1
         ) // PAGE_SIZE
         self.token_to_kv_pool = model_runner.token_to_kv_pool
+        k_mean_path = model_runner.server_args.kv_cache_k_mean_path
+        if k_mean_path is not None:
+            self.token_to_kv_pool.set_k_mean(
+                self._local_k_mean(k_mean_path, cfg, get_parallel())
+            )
+        elif _has_key_bias(getattr(model_runner, "model", None)):
+            logger.warning(
+                "NVFP4 KV cache on SM90 without --kv-cache-k-mean-path, on a model whose "
+                "key projection has a bias (e.g. the Qwen2 / Qwen2.5 family). Such keys "
+                "carry a large per-channel offset, and 4-bit keys can lose most of the "
+                "accuracy (GSM8K 83.6%% -> 2.4%% on Qwen2-7B-Instruct). Compute a mean with "
+                "python -m sglang.srt.layers.quantization.kv_cache_k_mean."
+            )
         self.graph_metadata: dict = {}
         self.forward_metadata: Optional[_Metadata] = None
+
+    def _local_k_mean(self, path: str, cfg, parallel) -> list:
+        """This rank's KV heads of the static K mean for the pool's layers (``--kv-cache-k-mean-path``)."""
+        from sglang.srt.layers.quantization.kv_cache_k_mean import (
+            load_k_mean,
+            local_heads,
+        )
+
+        means = load_k_mean(
+            path, cfg.num_hidden_layers, cfg.get_total_num_kv_heads(), HEAD_DIM
+        )
+        pool = self.token_to_kv_pool
+        return [
+            local_heads(
+                means[pool.start_layer + i],
+                parallel.attn_tp_rank,
+                parallel.attn_tp_size,
+                self.num_kv_heads,
+            ).to(self.device)
+            for i in range(pool.layer_num)
+        ]
 
     # ---- metadata
 
@@ -151,7 +200,9 @@ class SM90NVFP4AttnBackend(AttentionBackend):
         pos_p = torch.arange(num_prefix) - _cumsum0(pre)[req_p]
         req_e = torch.repeat_interleave(req, ext, output_size=m.num_extend)
         pos_e = torch.arange(m.num_extend) - _cumsum0(ext)[req_e]
-        host = torch.stack([req_p, pos_p, cu_ctx[req_p] + pos_p]).to(dev, non_blocking=True)
+        host = torch.stack([req_p, pos_p, cu_ctx[req_p] + pos_p]).to(
+            dev, non_blocking=True
+        )
         m.extend_rows = (cu_ctx[req_e] + pre[req_e] + pos_e).to(dev, non_blocking=True)
         rows = forward_batch.req_pool_indices[host[0]]
         m.prefix_slots = self.req_to_token[rows, host[1]]
@@ -285,7 +336,9 @@ class SM90NVFP4AttnBackend(AttentionBackend):
         out_dtype = q.dtype
         qn, kn, vn = (x[:n].to(torch.bfloat16) for x in (q, k, v))
         kw = dict(softmax_scale=layer.scaling, causal=True)
-        if m.prefix_slots is None:  # no cached prefix: the new K / V are the whole context
+        if (
+            m.prefix_slots is None
+        ):  # no cached prefix: the new K / V are the whole context
             out = flash_attn_varlen_func(
                 q=qn,
                 k=kn,
@@ -311,6 +364,11 @@ class SM90NVFP4AttnBackend(AttentionBackend):
                 out=(kc, vc),
                 out_rows=m.prefix_rows,
             )
+            mu = pool.get_k_mean(layer.layer_id)
+            if (
+                mu is not None
+            ):  # the cached prefix holds K - mean; shift the new rows to match (exact for softmax)
+                kn = (kn.float() - mu).to(torch.bfloat16)
             kc.index_copy_(0, m.extend_rows, kn)
             vc.index_copy_(0, m.extend_rows, vn)
             out = flash_attn_varlen_func(

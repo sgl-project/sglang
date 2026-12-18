@@ -1893,6 +1893,38 @@ class TestKV4Compatibility(unittest.TestCase):
             handle_nvfp4_prefill_kv_dequant_dtype(args)
             handle_kv4_compatibility(args)
 
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_k_mean_path_on_sm90_nvfp4(self):
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
+            args = self._make_unrouted_nvfp4_args(kv_cache_k_mean_path=f.name)
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+            self.assertEqual(
+                resolution_result(args, "decode_attention_backend"), "sm90_nvfp4"
+            )
+        args = self._make_unrouted_nvfp4_args(
+            kv_cache_k_mean_path="/nonexistent/k_mean.safetensors"
+        )
+        with self.assertRaisesRegex(ValueError, "no such file"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    def test_k_mean_path_requires_sm90_nvfp4(self):
+        cases = (
+            (dict(is_sm90=True, is_sm100=False), "fp8_e4m3"),
+            (dict(is_sm90=False, is_sm100=True), "nvfp4"),
+        )
+        for platform, dtype in cases:
+            with (
+                self.subTest(platform=platform, dtype=dtype),
+                override_platform(is_cuda=True, is_sm120=False, **platform),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype=dtype,
+                    kv_cache_k_mean_path="k_mean.safetensors",
+                )
+                with self.assertRaisesRegex(ValueError, "kv-cache-k-mean-path"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args)
+
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_prefill_kv_dequant_dtype_rejects_native_prefill_off_sm100(self):
         args = self._make_unrouted_nvfp4_args(prefill_kv_cache_dequant_dtype="nvfp4")

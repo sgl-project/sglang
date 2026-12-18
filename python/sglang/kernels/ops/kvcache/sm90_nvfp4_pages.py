@@ -15,7 +15,7 @@ with token-major NVFP4.
 from __future__ import annotations
 
 import functools
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -408,9 +408,12 @@ def store_pages(
     kv_cache: torch.Tensor,
     k_scale: float = 1.0,
     v_scale: float = 1.0,
+    k_mean: Optional[torch.Tensor] = None,
 ) -> None:
     """Quantize K / V ``[tokens, num_kv_heads, 128]`` bf16 (any token / head strides) into their slots
-    (``page * 64 + offset``, int32 or int64; negative slots are skipped) of ``kv_cache`` in place."""
+    (``page * 64 + offset``, int32 or int64; negative slots are skipped) of ``kv_cache`` in place. ``k_mean``
+    (``[num_kv_heads, 128]`` fp32, optional) is subtracted from K in fp32 before quantization: a static per-channel
+    shift that leaves softmax attention unchanged (every score of a query moves by the same ``q . mean``)."""
     if slots.dtype not in (torch.int32, torch.int64):
         raise ValueError(
             f"sm90_nvfp4 store: slots must be int32 or int64, got {slots.dtype}"
@@ -421,6 +424,7 @@ def store_pages(
         slots,
         kv_cache,
         _tables(kv_cache.device),
+        k_mean,
         float(k_scale),
         float(v_scale),
     )

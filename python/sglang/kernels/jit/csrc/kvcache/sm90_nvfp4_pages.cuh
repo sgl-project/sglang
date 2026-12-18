@@ -146,6 +146,7 @@ __global__ void __launch_bounds__(kStoreWarps * 32) store_kernel(
     const IdxT* __restrict__ slots,
     uint8_t* __restrict__ pages,
     const int32_t* __restrict__ tables,
+    const float* __restrict__ k_mean,
     int32_t num_tokens,
     int32_t num_kv_heads,
     float k_scale,
@@ -170,6 +171,12 @@ __global__ void __launch_bounds__(kStoreWarps * 32) store_kernel(
 #pragma unroll
   for (int j = 0; j < 4; ++j)
     x[j] = __bfloat162float(ks[j]);
+  if (k_mean != nullptr) {  // static K mean: x - mean in fp32 (round to nearest), as the reference
+    const float* mu = k_mean + h * kHeadDim + lane * 4;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      x[j] = __fsub_rn(x[j], mu[j]);
+  }
   int code[4];
   uint8_t s8;
   quant4(x, k_scale, code, s8);
@@ -282,6 +289,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(
 /// \param kv_cache `[num_pages, num_kv_heads, 9216]` uint8 pages of one layer.
 /// \param tables `[17664]` int32 position tables (sm90_nvfp4_pages.page_tables).
 /// \param k_scale, v_scale The layer's fp32 global scales.
+/// \param k_mean Optional `[num_kv_heads, 128]` fp32 static K mean, subtracted from K before quantization.
 template <typename IdxT>
 void sm90_nvfp4_store_pages(
     tvm::ffi::TensorView k,
@@ -289,6 +297,7 @@ void sm90_nvfp4_store_pages(
     tvm::ffi::TensorView slots,
     tvm::ffi::TensorView kv_cache,
     tvm::ffi::TensorView tables,
+    const tvm::ffi::Optional<tvm::ffi::TensorView> k_mean,
     double k_scale,
     double v_scale) {
   using namespace host;
@@ -323,6 +332,14 @@ void sm90_nvfp4_store_pages(
       .with_dtype<int32_t>()
       .with_device(dev_sym)
       .verify(tables);
+  const float* k_mean_ptr = nullptr;
+  if (k_mean.has_value()) {
+    TensorMatcher({H, int64_t{kHeadDim}})  //
+        .with_dtype<float>()
+        .with_device(dev_sym)
+        .verify(k_mean.value());
+    k_mean_ptr = static_cast<const float*>(k_mean.value().data_ptr());
+  }
   // The lanes read 4 consecutive bf16 values: 8-byte aligned rows.
   for (const auto& x : {k, v}) {
     CHECK_HOST(reinterpret_cast<uintptr_t>(x.data_ptr()) % 8 == 0 && x.stride(0) % 4 == 0 && x.stride(1) % 4 == 0)
@@ -347,6 +364,7 @@ void sm90_nvfp4_store_pages(
       static_cast<const IdxT*>(slots.data_ptr()),
       static_cast<uint8_t*>(kv_cache.data_ptr()),
       static_cast<const int32_t*>(tables.data_ptr()),
+      k_mean_ptr,
       static_cast<int32_t>(num_tokens),
       static_cast<int32_t>(num_kv_heads),
       ks,

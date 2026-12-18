@@ -6,7 +6,9 @@ write-time order the sm90_nvfp4 decode kernel reads (``sglang.kernels.ops.kvcach
 ``s`` is page ``s // 64``, row ``s % 64``, as the paged allocator hands them out; page 0 holds the padding slots.
 
 Numbers are standard NVFP4 with the layer's global K / V scales from the NVFP4 quantization method
-(``NVFP4KVCacheMethod.load_scales_from_model``; 1.0 without checkpoint scales). ``k_buffer`` / ``v_buffer`` are the
+(``NVFP4KVCacheMethod.load_scales_from_model``; 1.0 without checkpoint scales). With ``--kv-cache-k-mean-path`` the pages
+hold K minus a static per-layer, per-KV-head channel mean (``set_k_mean``); attention reads the shifted keys, which
+leaves softmax unchanged. ``k_buffer`` / ``v_buffer`` are the
 two halves of each page tensor, so byte accounting and data pointers see the real allocation; slot moves and host
 copies assume token rows and are refused (the server arguments reject the features that need them).
 """
@@ -82,6 +84,24 @@ class SM90NVFP4TokenToKVPool(MHATokenToKVPool):
         """``[num_pages, num_kv_heads, 9216]`` uint8 pages of one layer (global layer id)."""
         return self.kv_pages[layer_id - self.start_layer]
 
+    def set_k_mean(self, means: list) -> None:
+        """Static K mean per pool layer (``[num_kv_heads, 128]`` fp32 on the device), subtracted before quantization
+        (``--kv-cache-k-mean-path``)."""
+        if len(means) != self.layer_num or any(
+            tuple(m.shape) != (self.head_num, self.head_dim) or m.dtype != torch.float32
+            for m in means
+        ):
+            raise ValueError(
+                f"nvfp4 on SM90: K mean must be {self.layer_num} fp32 tensors of shape "
+                f"({self.head_num}, {self.head_dim})"
+            )
+        self.k_mean = means
+
+    def get_k_mean(self, layer_id: int):
+        """The layer's static K mean, or None (global layer id)."""
+        means = getattr(self, "k_mean", None)
+        return None if means is None else means[layer_id - self.start_layer]
+
     def get_global_scales(self, layer_id: int) -> tuple[float, float]:
         """The layer's fp32 global K / V scales (dequantized value = code * block scale * global scale)."""
         qm = self.quant_method
@@ -118,7 +138,15 @@ class SM90NVFP4TokenToKVPool(MHATokenToKVPool):
         v = cache_v.view(-1, self.head_num, self.head_dim)
         if k.dtype != torch.bfloat16:
             k, v = k.to(torch.bfloat16), v.to(torch.bfloat16)
-        sm90_nvfp4_pages.store_pages(k, v, loc, self.get_pages(layer_id), ks, vs)
+        sm90_nvfp4_pages.store_pages(
+            k,
+            v,
+            loc,
+            self.get_pages(layer_id),
+            ks,
+            vs,
+            k_mean=self.get_k_mean(layer_id),
+        )
 
     def move_kv_cache(self, tgt_loc, src_loc):
         raise NotImplementedError(

@@ -124,6 +124,40 @@ def test_store_k_and_v_with_different_strides():
 
 
 @requires_cuda
+@pytest.mark.parametrize("idx_dtype", [torch.int32, torch.int64])
+def test_store_subtracts_k_mean(idx_dtype):
+    """With a static K mean the writer stores e2m1(K - mean) in fp32 (V unchanged): a large per-channel bias, as in
+    the first layer of Qwen2-family models, plus the edge-value rows of _values."""
+    dev, h = "cuda", 4
+    num_pages, slots = _slots([100, 3, 257], device=dev)
+    n = slots.numel()
+    qkv = torch.cat(
+        [_values(n, h, dev, 12), _values(n, h, dev, 13), _values(n, h, dev, 14)], 1
+    )
+    key, value = qkv[:, h : 2 * h], qkv[:, 2 * h :]
+    g = torch.Generator(device="cpu").manual_seed(15)
+    mean = torch.randn(h, D, generator=g)
+    mean[:, ::17] *= 300.0
+    mean = mean.to(dev)
+    key = key + mean.to(torch.bfloat16)  # K carries the bias
+    slots = slots.to(idx_dtype)
+    slots[7] = -1
+    ks, vs = 0.003, 0.02
+    pages = torch.full(
+        (num_pages, h, layout.PAGE_BYTES), 0xFF, dtype=torch.uint8, device=dev
+    )
+    layout.store_pages(key, value, slots, pages, ks, vs, k_mean=mean)
+    ref = _reference_pages(
+        num_pages, h, slots.long(), key.float() - mean, value, ks, vs
+    )
+    assert torch.equal(pages, ref)
+    with pytest.raises(Exception):  # mean per KV head and channel
+        layout.store_pages(key, value, slots, pages, ks, vs, k_mean=mean[:1])
+    with pytest.raises(Exception):  # fp32 mean
+        layout.store_pages(key, value, slots, pages, ks, vs, k_mean=mean.half())
+
+
+@requires_cuda
 def test_decode_appends_one_token_at_a_time():
     """Each decode step writes one token per request into partly filled pages (V words shared with earlier tokens)."""
     dev, h, ks, vs = "cuda", 2, 0.01, 0.02
@@ -185,10 +219,14 @@ def test_gather_into_given_rows():
     dev, h, ks, vs = "cuda", 2, 0.01, 0.05
     num_pages, slots = _slots([90, 30], device=dev)
     key, value = _values(slots.numel(), h, dev, 12), _values(slots.numel(), h, dev, 13)
-    pages = torch.full((num_pages, h, layout.PAGE_BYTES), 0xFF, dtype=torch.uint8, device=dev)
+    pages = torch.full(
+        (num_pages, h, layout.PAGE_BYTES), 0xFF, dtype=torch.uint8, device=dev
+    )
     layout.store_pages(key, value, slots, pages, ks, vs)
     want_k, want_v = layout.gather_pages(pages, slots, ks, vs)
-    rows = torch.randperm(200, generator=torch.Generator().manual_seed(1))[: slots.numel()].to(dev)
+    rows = torch.randperm(200, generator=torch.Generator().manual_seed(1))[
+        : slots.numel()
+    ].to(dev)
     kc = torch.full((200, h, D), 7.0, dtype=torch.bfloat16, device=dev)
     vc = torch.full_like(kc, 7.0)
     layout.gather_pages(pages, slots, ks, vs, out=(kc, vc), out_rows=rows)

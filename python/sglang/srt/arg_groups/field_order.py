@@ -616,5 +616,6 @@ POSITIONAL_FIELD_ORDER = (
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
     "mm_decode_slots",
+    "kv_cache_k_mean_path",
 )
 # fmt: on
