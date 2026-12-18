@@ -111,6 +111,30 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _rotate_mm_input_embeds(
+    mm_input_embeds: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_cpu: Optional[list[int]] = None,
+) -> torch.Tensor:
+    rotated = torch.empty_like(mm_input_embeds)
+    if extend_seq_lens_cpu is not None:
+        start = 0
+        for length in extend_seq_lens_cpu:
+            if length > 1:
+                rotated[start : start + length - 1] = mm_input_embeds[
+                    start + 1 : start + length
+                ]
+            start += length
+        return rotated
+    for start, length in zip(extend_start_loc.tolist(), extend_seq_lens.tolist()):
+        if length > 1:
+            rotated[start : start + length - 1] = mm_input_embeds[
+                start + 1 : start + length
+            ]
+    return rotated
+
+
 def draft_step_capture_mode(
     *,
     chain_mtp_hidden_states: bool,
@@ -202,6 +226,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             "InklingForConditionalGenerationMTP",
             "GigaChat35ForCausalLMNextN",
         ]
+        self.draft_consumes_mm_input_embeds = bool(
+            getattr(self.draft_runner.model, "consumes_mm_input_embeds", False)
+        )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
@@ -638,6 +665,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         target_hidden_states: torch.Tensor,
         next_token_ids: torch.Tensor,
         iteration_ids: Optional[IterationIds] = None,
+        mm_input_embeds: Optional[torch.Tensor] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -699,6 +727,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 forward_batch.extend_seq_lens,
                 next_token_ids,
             )
+            if self.draft_consumes_mm_input_embeds and mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                    mm_input_embeds,
+                    forward_batch.extend_start_loc,
+                    forward_batch.extend_seq_lens,
+                    forward_batch.extend_seq_lens_cpu,
+                )
+                forward_batch.replace_embeds = None
+                forward_batch.replace_positions = None
 
         self._seed_boundary_kv_stash(forward_batch, target_hidden_states)
 
@@ -767,6 +804,21 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.extend_seq_lens,
                     topk_index,
                 )
+                if (
+                    forward_batch.mm_input_embeds is not None
+                    and step < self.speculative_num_steps - 1
+                ):
+                    source_mm_embeds = (
+                        step_forward_batch.mm_input_embeds
+                        if step_forward_batch.mm_input_embeds is not None
+                        else forward_batch.mm_input_embeds
+                    )
+                    forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                        source_mm_embeds[: forward_batch.mm_input_embeds.shape[0]],
+                        forward_batch.extend_start_loc,
+                        forward_batch.extend_seq_lens,
+                        forward_batch.extend_seq_lens_cpu,
+                    )
 
         next_draft_input = EagleDraftInput(
             topk_p=torch.cat(topk_p_list, dim=1),
@@ -1218,6 +1270,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                         batch_output.logits_output.hidden_states,
                         batch_output.next_token_ids,
                         iteration_ids=iteration_ids,
+                        mm_input_embeds=batch_output.logits_output.mm_input_embeds,
                     )
                 )
             return batch_output
