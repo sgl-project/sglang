@@ -482,12 +482,14 @@ class PrefillAdder:
         chunk_limit: Optional[int],
         chunk_align: Optional[int] = None,
         host_hit_tokens: int = 0,
+        chunk_fit_tokens: int,
     ) -> tuple[bool, Optional[int]]:
         """Whether ``req`` is admitted, and the chunk limit it is priced at; a
         whole-request budget may admit at a smaller limit than ``chunk_limit``.
         A request of an exact length (`_exact_length`) on a budget that
         `projects_decodes` runs the exact decodes to their ends, fewest left
-        first, instead of charging them all at once."""
+        first, instead of charging them all at once. ``chunk_fit_tokens`` is the
+        prompt length that decides chunking at the admitted limit."""
 
         def check(decode_projection):
             return self.memory_budget.check_prefill(
@@ -517,7 +519,20 @@ class PrefillAdder:
         # Charging every decode at once bounds the projection's peak from above:
         # what the bound admits, the projection admits at the same limit.
         admitted, limit = check(self._decode_bound(req))
-        return (admitted, limit) if admitted else check(self._decode_projection(req))
+        if admitted:
+            return admitted, limit
+        admitted, limit = check(self._decode_projection(req))
+        if (
+            admitted
+            and self.dllm_config is None
+            and limit is not None
+            and chunk_fit_tokens > limit
+        ):
+            # The projection prices the request as one piece; a chunked
+            # request is priced again per continuation and can park behind the
+            # decode it was admitted beside.
+            return check(None)
+        return admitted, limit
 
     def _refused(self) -> AddReqResult:
         """A request the memory budget refused: it waits for memory, or is
@@ -1566,6 +1581,7 @@ class PrefillAdder:
             # below it, so a request is never cut to an empty chunk.
             chunk_align=truncation_align_size,
             host_hit_tokens=host_hit_length,
+            chunk_fit_tokens=chunk_fit_tokens,
         )
         if not can_admit:
             return self._refused()
