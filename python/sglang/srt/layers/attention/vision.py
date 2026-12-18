@@ -276,7 +276,11 @@ def _get_cu_seqlens_for_shape(batch_size: int, seqlen: int, device) -> torch.Ten
 
 
 def _padded_batch_layout(
-    cu_seqlens: torch.Tensor, bsz: int, seq_len: int, device: torch.device
+    cu_seqlens: torch.Tensor,
+    bsz: int,
+    seq_len: int,
+    device: torch.device,
+    seq_lens: Optional[torch.Tensor] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Describe a padded batch to a varlen kernel.
 
@@ -289,6 +293,7 @@ def _padded_batch_layout(
 
     Returns ``(padded_cu_seqlens, seq_lens)``: each image's offset in the padded
     rows and its real length, both int32 on the device and without a host sync.
+    Pass prepared ``seq_lens`` to reuse them instead of recomputing them.
     Returns None for packed batches (``bsz == 1``) and for the uniform offsets
     from ``_get_cu_seqlens_for_shape`` (e.g. InternVL's equal-length tiles),
     which already match the padded layout.
@@ -301,7 +306,10 @@ def _padded_batch_layout(
     # costs the zeroed output below, the result is the same.
     if cu_seqlens is padded_cu_seqlens:
         return None
-    seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(device=device, dtype=torch.int32)
+    if seq_lens is None:
+        seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
+            device=device, dtype=torch.int32
+        )
     return padded_cu_seqlens, seq_lens
 
 
@@ -862,7 +870,9 @@ class VisionFlash4Attention(nn.Module):
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
             # a runner keep passing tensors even when the graph env var is set.
