@@ -249,5 +249,34 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
         self.assertEqual(waited, ["prefetch stream"])
 
 
+class TestQwen4PLEWeightScale(CustomTestCase):
+    def test_stale_scale_is_reset_only_for_unquantized_tables(self):
+        def ple_module(dtype, scale):
+            return SimpleNamespace(
+                ngram_embedding=SimpleNamespace(
+                    weight=torch.empty(1, dtype=dtype),
+                    weight_scale=torch.tensor([scale], dtype=torch.bfloat16),
+                )
+            )
+
+        modules = {
+            "bf16": ple_module(torch.bfloat16, 0.005126953125),
+            "fp16": ple_module(torch.float16, 0.5),
+            "fp8": ple_module(torch.float8_e4m3fn, 0.005126953125),
+            "unit": ple_module(torch.bfloat16, 1.0),
+        }
+
+        with self.assertLogs(qwen4_exp.logger, level="WARNING") as logs:
+            qwen4_exp.Qwen4ExpForConditionalGeneration._reset_stale_ple_weight_scales(
+                modules
+            )
+
+        self.assertEqual(modules["bf16"].ngram_embedding.weight_scale.item(), 1.0)
+        self.assertEqual(modules["fp16"].ngram_embedding.weight_scale.item(), 1.0)
+        self.assertNotEqual(modules["fp8"].ngram_embedding.weight_scale.item(), 1.0)
+        self.assertEqual(modules["unit"].ngram_embedding.weight_scale.item(), 1.0)
+        self.assertEqual(len(logs.output), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

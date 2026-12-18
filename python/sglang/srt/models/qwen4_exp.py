@@ -2756,6 +2756,28 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_buffers.add(name)
         return True
 
+    @staticmethod
+    def _reset_stale_ple_weight_scales(ple_modules: dict) -> None:
+        """Ignore FP8 scales left beside an unquantized PLE table.
+
+        This must run after shard loading because an FP8 shard can switch the
+        table storage after the scale itself has been read.
+        """
+        for module_name, ple_module in ple_modules.items():
+            embedding = ple_module.ngram_embedding
+            if embedding.weight.dtype not in (torch.bfloat16, torch.float16):
+                continue
+            if torch.all(embedding.weight_scale == 1):
+                continue
+            logger.warning(
+                "Ignoring stale PLE weight_scale %s for %s: the PLE table is "
+                "%s, so the scale is reset to 1.0",
+                embedding.weight_scale.detach().float().cpu().tolist(),
+                module_name,
+                embedding.weight.dtype,
+            )
+            embedding.weight_scale.fill_(1.0)
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             ("qkv_proj", "q_proj", "q"),
@@ -3107,6 +3129,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
         loaded_params.update(loaded_buffers)
         loaded_params.update(loaded_shard_params)
+        self._reset_stale_ple_weight_scales(ple_modules)
 
         if skipped_visual_count > 0:
             logger.info(
