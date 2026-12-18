@@ -85,6 +85,26 @@ sglang:hicache_host_total_tokens{rank="0"} 200
 
 
 class RecordingTests(unittest.TestCase):
+    def test_last_completion_sets_the_end_of_an_interrupted_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "manifest.json").write_text(json.dumps({"started_at": 10}))
+            (path / "requests.jsonl").write_text(
+                json.dumps({"submitted_at": 10.25, "completed_at": 12, "ttft_s": 0.5})
+            )
+            data = explore.load_run(path)
+        panels = next(iter(data["exporters"].values()))
+        points = {p["title"]: p["series"][0]["points"] for p in panels}
+        self.assertEqual(points["QPS"], [[1, 0.5]])
+        self.assertEqual(points["TTFT"], [[1, 500]])
+
+    def test_only_the_last_window_includes_its_right_boundary(self):
+        rows = [{"completed_at": t, "ttft_s": t} for t in (2, 3, 3.5)]
+        panels = explore.panels_for(rows, [], 0, 3)
+        points = {p["title"]: p["series"][0]["points"] for p in panels}
+        self.assertEqual(points["QPS"], [[1, 0], [2.5, 2]])
+        self.assertEqual(points["TTFT"], [[1, None], [2.5, 2500]])
+
     def test_old_failed_recording_and_offline_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
