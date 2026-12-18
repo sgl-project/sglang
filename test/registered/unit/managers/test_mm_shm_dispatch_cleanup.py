@@ -1686,13 +1686,38 @@ async def test_small_multi_segment_writes_sync_and_large_writes_async():
             release_write.set()
 
 
+@pytest.mark.parametrize("reserved_bytes", [42, 0, 8])
 @_async_test
-async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock():
+async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock(
+    reserved_bytes,
+):
     """Colocated batch > SHM budget reserves before BLOCK so UNBLOCK cannot deadlock."""
     with (
-        _writer_ctx(64, full=True, feature_bytes=42) as (manager, writer, _),
+        _writer_ctx(64, full=True, feature_bytes=42) as (manager, writer, created),
         envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.override(True),
     ):
+        if reserved_bytes < 42:
+            # Model a GPU feature without CUDA, then spill it after BLOCK.
+            tokenize = manager._tokenize_one_request
+
+            async def with_gpu_feature(sub):
+                tok = await tokenize(sub)
+                item = tok.mm_inputs.mm_items[0]
+                item.feature = torch.empty(42, dtype=torch.uint8, device="meta")
+                if reserved_bytes:
+                    item.precomputed_embeddings = torch.zeros(
+                        reserved_bytes, dtype=torch.uint8
+                    )
+                return tok
+
+            async def spill(inputs):
+                item = inputs[0].mm_items[0]
+                item.feature = torch.zeros_like(item.feature, device="cpu")
+                return []
+
+            manager._tokenize_one_request = with_gpu_feature
+            manager.cuda_vmm_feature_transport.prepare_for_dispatch_async = spill
+
         blocker = SchedulerInputBlocker(noop=False)
         barrier = blocker._global_unblock_barrier
         sent, released, finish_tasks = [], [], []
@@ -1723,6 +1748,9 @@ async def test_colocated_batch_gen_larger_than_shm_budget_does_not_deadlock():
         await asyncio.gather(*finish_tasks)
         assert [o["meta_info"]["id"] for o in outputs] == ["b0", "b1"]
         assert [r.rid for r in released] == ["b0", "b1"]
+        assert len(created) == (2 if reserved_bytes == 42 else 0)
+        if reserved_bytes < 42:
+            assert all(r.mm_inputs.mm_items[0].feature.is_cpu for r in released)
         assert [p.req_type for p in sent if isinstance(p, BlockReqInput)] == [
             BlockReqType.BLOCK,
             BlockReqType.UNBLOCK,
@@ -1838,6 +1866,10 @@ async def test_pd_disaggregation_decode_falls_back_inline_to_avoid_cross_leg_dea
             dispatched_d["B"].mm_inputs.mm_items[0].feature, SimpleNamespace
         )
         assert isinstance(dispatched_d["A"].mm_inputs.mm_items[0].feature, torch.Tensor)
+        assert isinstance(
+            dispatched_p["A"].mm_inputs.mm_items[0].feature, SimpleNamespace
+        )
+        assert isinstance(dispatched_p["B"].mm_inputs.mm_items[0].feature, torch.Tensor)
         assert p_writer.budget.held_bytes == d_writer.budget.held_bytes == 0
 
 
@@ -1883,6 +1915,19 @@ async def test_shm_budget_enforces_max_queued_requests_and_waiting_timeout():
             "ok1",
         )
         assert writer.budget.held_bytes == 0
+
+    # Two workers cannot each treat the same last queue slot as theirs.
+    with _writer_ctx(64, full=True, max_queued_requests=1, tokenizer_worker_num=2) as (
+        mgr,
+        writer,
+        _,
+    ):
+        mgr._dispatch_to_scheduler = Mock(return_value=None)
+        hold = _spawn_gen(mgr, "hold")
+        await asyncio.sleep(0)
+        await assert_503(_spawn_gen(mgr, "extra"), "queue is full")
+        assert writer.budget.live_waiter_count() == 0
+        await finish(mgr, "hold", "done", hold)
 
     # 2. SGLANG_REQ_WAITING_TIMEOUT expires a queued SHM waiter.
     with (
@@ -1968,6 +2013,23 @@ async def test_multi_tokenizer_cross_worker_abort_wakes_waiter_past_pending_abor
             await asyncio.sleep(0)
             await drain()
             return held, task
+
+        # The broadcast can arrive after dispatch. The router must still
+        # replay the early abort immediately behind the forwarded request.
+        worker_b.abort_request(rid="early")
+        await drain()
+        to_router.append(
+            io_struct.ShmWaiterTrackReq(rid="early", http_worker_ipc="ipc_a")
+        )
+        await drain()
+        assert "early" in router.pending_aborts
+        to_router.append(_request(torch.zeros(1), rid="early"))
+        await drain()
+        assert isinstance(sched_sent[-2], TokenizedEmbeddingReqInput)
+        assert isinstance(sched_sent[-1], io_struct.AbortReq)
+        assert sched_sent[-1].rid == "early"
+        assert not router.pending_aborts
+        sched_sent.clear()
 
         # 1. Single-rid cross-worker abort wakes waiter past PendingAbortTable.TTL.
         held, t_r1 = await queue_on_a("r1")
