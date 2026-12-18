@@ -21,7 +21,8 @@ non-CUDA tensors and host lengths that disagree with the pass.
 
 ``SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_SHAPES=1`` (default off; only with the switch above):
 the fused conv also takes those cuDNN-shape passes when they hold at most 128 sequences and
-the longest is at most 32768 tokens. Stock there materializes the padded input three times
+the longest is at most 32768 tokens (the same key with ``_MAX_SEQS`` / ``_MAX_ROW``
+appended overrides either limit). Stock there materializes the padded input three times
 (``new_zeros`` [B, W, C], the ``cat`` [B, C, S + W] and the conv output [B, C, W]: 22.8 GiB
 for 15 sequences with a 26,606-token longest at C 10240), which is the prefill OOM this
 removes; the fused path needs the [T, C] rows. Over that envelope, cuDNN's conv
@@ -64,8 +65,10 @@ CUDNN_SHAPES_ENABLED = _flag(CUDNN_SHAPES_ENV)
 _INT32_MAX = 2**31 - 1
 _MAX_STATE_LEN = 16
 # The cuDNN-shape envelope whose stock bytes were measured equal to the forward tap order.
-_CUDNN_SHAPES_MAX_SEQS = 128
-_CUDNN_SHAPES_MAX_ROW = 32768
+# _MAX_ROW 65536 covers 64K prefill chunks (measured byte-equal up to 16 x 65,521 rows);
+# outside the envelope, stock's padded temporaries can OOM prefill.
+_CUDNN_SHAPES_MAX_SEQS = int(os.environ.get(CUDNN_SHAPES_ENV + "_MAX_SEQS") or 128)
+_CUDNN_SHAPES_MAX_ROW = int(os.environ.get(CUDNN_SHAPES_ENV + "_MAX_ROW") or 32768)
 
 STATS = {
     "conv_fused": 0,
