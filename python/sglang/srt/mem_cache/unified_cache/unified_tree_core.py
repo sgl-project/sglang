@@ -84,6 +84,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     InsertStepResult,
     NodeId,
     RadixCacheWalkResult,
+    ReleaseWindowResult,
     TreePathNodeInfo,
     UnifiedTreeCoreInterface,
     uses_joint_lru,
@@ -681,6 +682,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     supports_rotation_base = True
     supports_joint_eviction = True
+    supports_window_release = True
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         """Logical-page KV sharding: the node's chain rotation base, or None
@@ -1000,6 +1002,46 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 continue
             if comp.eviction_priority(is_leaf=False) < swa_priority:
                 comp.release_component_lock(node, params)
+        return result
+
+    def release_window_behind(
+        self, node_id: NodeId, max_tokens: int
+    ) -> ReleaseWindowResult:
+        result = ReleaseWindowResult()
+        component = self.component_of(TREE_WINDOW)
+        node = self.node_by_id(node_id)
+        if component is None or node is self.root_node:
+            return result
+        ct = component.component_type
+        chain: list[UnifiedTreeNode] = []
+        covered = 0
+        cur = node
+        while cur is not self.root_node and covered < max_tokens:
+            cd = cur.component_data[ct]
+            if cd.value is None:
+                break
+            if (
+                len(cur.children) != 1
+                or cd.lock_ref > 0
+                or cd.host_lock_ref > 0
+                or cd.session_ref > 0
+                or cd.host_value is not None
+                or cur.write_through_pending_id is not None
+            ):
+                return result
+            chain.append(cur)
+            covered += len(cur.key)
+            cur = cur.parent
+        for victim in chain:
+            self._evict_component_and_detach_lru(
+                victim,
+                component,
+                device_frees=result.device_frees,
+                host_frees=result.host_frees,
+                cache_actions=result.cache_actions,
+                target=EvictLayer.DEVICE,
+                tracker=result.tracker,
+            )
         return result
 
     def inc_host_lock_ref(self, node_id: NodeId) -> IncLockRefResult:

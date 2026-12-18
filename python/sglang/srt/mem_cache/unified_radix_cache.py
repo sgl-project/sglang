@@ -1877,9 +1877,43 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         is_finished = req.finished()
+        superseded = self._superseded_window_anchor(req)
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        if superseded is not None and req.last_node != superseded:
+            span = self.component_of(TREE_WINDOW).checkpoint_window_span()
+            self._apply_eviction_result(
+                self.tree_core.release_window_behind(superseded, span)
+            )
         if is_finished:
             self._release_request_mamba(req)
+
+    def _superseded_window_anchor(self, req: Req) -> Optional[NodeId]:
+        """The node whose window the next insert of ``req`` supersedes, or None.
+
+        That is where the request's tree lock sits before the insert: the end of
+        its previous checkpoint or, before its first insert, the prefix it
+        matched. A multi-turn conversation's next turn matches at the new prompt
+        end, so neither window is a match point again once the lock moves past
+        it. ``release_window_behind`` frees nothing at a fork or under another
+        request's lock, so a matched prefix that another request branched from
+        or still reads keeps its window. The window must also end at least one
+        window span below the page-aligned prompt end, so the window the next
+        turn matches at the prompt end keeps all of its KV even when the output
+        is cached past it.
+        """
+        if not (
+            envs.SGLANG_OPT_UNIFIED_CACHE_RELEASE_SUPERSEDED_SWA_WINDOW.get()
+            and self.supports_swa()
+            and len(self.window_slots()) == 1
+            and self.tree_core.supports_window_release
+        ):
+            return None
+        span = self.component_of(TREE_WINDOW).checkpoint_window_span()
+        prompt_key_len = len(req.origin_input_ids) - int(self.tree_core.is_eagle)
+        prompt_end = prompt_key_len // self.page_size * self.page_size
+        if req.kv.cache_protected_len + span > prompt_end:
+            return None
+        return req.last_node
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree

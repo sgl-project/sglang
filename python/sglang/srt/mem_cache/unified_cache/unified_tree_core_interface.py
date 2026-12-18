@@ -85,6 +85,10 @@ class DecSwaLockOnlyResult(BaseEvictionResult):
     pass
 
 
+class ReleaseWindowResult(BaseEvictionResult):
+    """The window KV a superseded window's release freed."""
+
+
 class RadixCacheWalkResult(msgspec.Struct, frozen=True, kw_only=True):
     """Flat (slot, position, prev-slot) rows emitted by the KV-canary walk."""
 
@@ -403,6 +407,20 @@ class UnifiedTreeCoreInterface(ABC):
     ) -> DecSwaLockOnlyResult:
         """Release one window's receipt without releasing peer components."""
         raise NotImplementedError("This tree core does not support independent windows")
+
+    # Whether this core can free a superseded window (release_window_behind).
+    supports_window_release: bool = False
+
+    def release_window_behind(
+        self, node_id: NodeId, max_tokens: int
+    ) -> ReleaseWindowResult:
+        """Free the device window KV of the chain that ends at ``node_id``, up to
+        ``max_tokens`` tokens of it. All or nothing: the chain must be plain
+        (every node has one child) and its window KV device-only, unlocked and
+        unreferenced, or the call frees nothing."""
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot release a superseded window"
+        )
 
     # ==== Device eviction (driven step-wise by the Controller's evict()) ====
 

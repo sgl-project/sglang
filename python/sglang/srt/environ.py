@@ -882,6 +882,9 @@ class Envs:
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Free the SWA window a chunked prefill's checkpoint leaves at its previous
+    # anchor once a later insert of the same request moves its lock past it.
+    SGLANG_OPT_UNIFIED_CACHE_RELEASE_SUPERSEDED_SWA_WINDOW = EnvBool(False)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
     # The tree-core registry falls back to Python for:
