@@ -1841,6 +1841,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             if (
                 swa_ids is not None
                 and buf is not None
+                and forward_batch.forward_mode.is_extend()
                 and swa_ids.shape[0] <= buf.shape[0]
             ):
                 n = swa_ids.shape[0]
