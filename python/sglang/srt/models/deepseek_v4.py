@@ -5431,8 +5431,8 @@ class DeepseekV4ForCausalLM(
             if self.capture_aux_hidden_states:
                 hidden_states, aux_hidden_states = hidden_states
             stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
+            hidden_states = DeepseekV4ForCausalLM._gather_cp_body_output(
+                hidden_states, aux_hidden_states, forward_batch, stream
             )
             if aux_hidden_states is not None:
                 aux_hidden_states = cp_gather_after_forward(
@@ -5445,6 +5445,20 @@ class DeepseekV4ForCausalLM(
         return self._postprocess_output(
             hidden_states, forward_batch.input_ids, forward_batch
         )
+
+    @staticmethod
+    def _gather_cp_body_output(hidden_states, aux_hidden_states, forward_batch, stream):
+        """Gather the body's rank-local (hidden, pre-norm) pair.
+
+        `hidden_states_before_norm` is discarded whenever `aux_hidden_states`
+        is captured (e.g. DSpark), so skip its full-sequence CP all-gather.
+        """
+        if aux_hidden_states is not None and isinstance(hidden_states, tuple):
+            return (
+                cp_gather_after_forward(hidden_states[0], forward_batch, stream),
+                None,
+            )
+        return cp_gather_after_forward(hidden_states, forward_batch, stream)
 
     def _postprocess_output(self, hidden_states, input_ids, forward_batch):
         aux_hidden_states = None
@@ -5471,7 +5485,8 @@ class DeepseekV4ForCausalLM(
                 n = tail.real_rows_count
                 input_ids = input_ids[:n]
                 hidden_states = hidden_states[:n]
-                pre_hc_head = pre_hc_head[:n]
+                if pre_hc_head is not None:
+                    pre_hc_head = pre_hc_head[:n]
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]

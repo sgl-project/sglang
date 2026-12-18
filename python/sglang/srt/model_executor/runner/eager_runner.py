@@ -419,7 +419,15 @@ class EagerRunner(BaseRunner):
             hidden_states, aux_hidden_states = hidden_states
 
         stream = torch.cuda.current_stream()
-        hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)
+        if aux_hidden_states is not None and isinstance(hidden_states, tuple):
+            hidden_states = (
+                cp_gather_after_forward(hidden_states[0], forward_batch, stream),
+                None,
+            )
+        else:
+            hidden_states = cp_gather_after_forward(
+                hidden_states, forward_batch, stream
+            )
         # DSpark aux tensors ride the same CP token split; gather them the same way.
         if aux_hidden_states is not None:
             if isinstance(aux_hidden_states, torch.Tensor):

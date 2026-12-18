@@ -140,15 +140,17 @@ class TestCpBoundedReplayOutput(CustomTestCase):
         original_metadata = batch.attn_cp_metadata
         local = (torch.zeros(2, 3), torch.zeros(2, 6))
         aux = torch.zeros(2, 9)
-        hidden, pre, global_aux = (torch.arange(4 * n).view(4, n) for n in (3, 6, 9))
+        hidden, global_aux = (torch.arange(4 * n).view(4, n) for n in (3, 9))
         backend = SimpleNamespace(
             tail_forward_metadata=SimpleNamespace(late_layer_tail=tail)
         )
         seen_metadata = []
+        seen_values = []
 
         def gather(value, fb, stream):
             seen_metadata.append(fb.attn_cp_metadata)
-            return (hidden, pre) if isinstance(value, tuple) else global_aux
+            seen_values.append(value)
+            return hidden if value is local[0] else global_aux
 
         with (
             mock.patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
@@ -175,6 +177,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
             output.hidden_states_token_indices, tail.global_token_indices
         )
         self.assertEqual(seen_metadata, [tail.cp_metadata] * 2)
+        self.assertEqual(seen_values, [local[0], aux])
         self.assertIs(batch.attn_cp_metadata, original_metadata)
 
     def test_collective_failure_restores_full_metadata(self):
@@ -328,6 +331,56 @@ class TestEagerCpOutputHook(CustomTestCase):
                 torch.testing.assert_close(output.pre_hc_head, pre)
                 self.assertIs(output.forward_batch, batch)
                 self.assertIs(batch.attn_cp_metadata, metadata)
+
+    def test_eager_runner_cp_skips_pre_norm_gather_when_aux_present(self):
+        hidden = torch.arange(16 * 3, dtype=torch.float32).view(16, 3)
+        pre = torch.arange(16 * 6, dtype=torch.float32).view(16, 6)
+        aux = torch.arange(16 * 4, dtype=torch.float32).view(16, 4)
+        local = ((hidden[::4], pre[::4]), aux[::4])
+
+        @contextlib.contextmanager
+        def shard(*_args):
+            yield None, None, None
+
+        seen = []
+
+        def gather(val, _fb, _stream):
+            seen.append(val)
+            return hidden if val is local[0][0] else aux
+
+        model = SimpleNamespace(
+            capture_aux_hidden_states=True,
+            pp_group=SimpleNamespace(is_last_rank=True),
+            model=mock.Mock(spec=[], return_value=local),
+            get_input_embeddings=lambda: lambda ids: torch.zeros((ids.numel(), 3)),
+            lm_head=object(),
+            logits_processor=mock.Mock(return_value=SimpleNamespace()),
+        )
+        runner = SimpleNamespace(model_runner=SimpleNamespace(model=model))
+        batch = make_batch()
+        batch.input_ids = torch.arange(16)
+        batch.positions = torch.arange(16)
+        with (
+            mock.patch.object(eager_runner, "cp_shard_model_inputs", shard),
+            mock.patch.object(
+                eager_runner,
+                "prepare_language_model_inputs",
+                side_effect=lambda _m, ids, _fb, emb: (ids, emb),
+            ),
+            mock.patch.object(
+                eager_runner, "cp_gather_after_forward", side_effect=gather
+            ),
+            mock.patch.object(torch.cuda, "current_stream", return_value=None),
+        ):
+            eager_runner.EagerRunner._execute_extend_cp(runner, batch, {})
+
+        self.assertEqual(len(seen), 2)
+        self.assertIs(seen[0], local[0][0])
+        self.assertIs(seen[1], local[1])
+        args, kwargs = model.logits_processor.call_args
+        self.assertIs(args[1], hidden)
+        self.assertIs(args[4], aux)
+        self.assertNotIn("hidden_states_before_norm", kwargs)
 
 
 if __name__ == "__main__":
