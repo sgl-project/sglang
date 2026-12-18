@@ -488,6 +488,27 @@ class TestSharedHybridPages(CustomTestCase):
         self.pool.free(second)
         self.assertEqual(len(self.pool.free_physical), 4)
 
+    def test_flat_write_preserves_shared_readers_and_resident_page(self):
+        """An indexed overwrite of a hit must not mutate other readers or the key."""
+        self.seed()
+        writer, reader = self.pool.alloc(2), self.pool.alloc(2)
+        for ids in (writer, reader):
+            self.assertEqual(self.store.batch_get_v1(["a"], ids), [True])
+        replacement = torch.full_like(self.pool.get_data_page(writer[0]), 77)
+        self.pool.set_from_flat_data_page(writer[0], replacement)
+        torch.testing.assert_close(self.pool.get_data_page(writer[0]), replacement)
+        self.assertTrue(torch.all(self.pool.get_data_page(reader[0]) == 11))
+        self.pool.free(writer)
+        self.pool.free(reader)
+
+        self.remote.clear()
+        hit = self.pool.alloc(2)
+        self.assertEqual(self.store.batch_get_v1(["a"], hit), [True])
+        self.assertTrue(torch.all(self.pool.get_data_page(hit[0]) == 11))
+        self.pool.free(hit)
+        self.store.clear_local()
+        self.assertEqual(len(self.pool.free_physical), 4)
+
     def test_buffer_quota_and_logical_ids_do_not_depend_on_cache_hits(self):
         other = HybridHostPool(_Pages(), buffer_tokens=6)
         cached = self.pool.alloc(2)

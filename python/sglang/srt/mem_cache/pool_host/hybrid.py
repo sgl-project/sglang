@@ -165,14 +165,18 @@ class HybridHostPool:
                 pages = self.mapping[logical]
             return pages * self.page_size + indices % self.page_size
 
-    def _physical_offset(self, index):
-        return int(self.physical_indices(torch.tensor([int(index)]))[0])
+    def _physical_offset(self, index, *, writable=False):
+        return int(
+            self.physical_indices(torch.tensor([int(index)]), writable=writable)[0]
+        )
 
     def get_data_page(self, index, flat=True):
         return self.backing_pool.get_data_page(self._physical_offset(index), flat)
 
     def set_from_flat_data_page(self, index, value):
-        self.backing_pool.set_from_flat_data_page(self._physical_offset(index), value)
+        self.backing_pool.set_from_flat_data_page(
+            self._physical_offset(index, writable=True), value
+        )
 
 
 class SharedResidentPageCache:
