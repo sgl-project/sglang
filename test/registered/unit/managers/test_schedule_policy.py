@@ -304,6 +304,24 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_queue_log_exposes_wait_behind_short_continuations(self):
+        """A short queue head can hide a long prompt waiting across many prefills."""
+        cold = self.make_req("cold", 62000)
+        turn = self.make_req("turn", 1300, cached=62000, arrived=1)
+        queue = [cold, turn]
+        with self.assertLogs(
+            type(self.planner.ranker).__module__, level="INFO"
+        ) as logs:
+            for step in range(129):
+                turn.arrival_processed_tokens = step * 1300
+                self.planner.ranker.sort(queue, set(), processed_tokens=step * 1300)
+                self.assertIs(queue[0], turn)
+
+        self.assertEqual(len(logs.records), 2)
+        self.assertIn("max_waited_prefill_tokens=0 ", logs.output[0])
+        self.assertIn("queue=2 shortest_uncached=1300 ", logs.output[1])
+        self.assertIn("max_waited_prefill_tokens=166400 ", logs.output[1])
+
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5
