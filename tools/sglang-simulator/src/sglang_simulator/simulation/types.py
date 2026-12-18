@@ -99,11 +99,11 @@ class RequestStats:
     # Device hit length before `get_new_batch_prefill`.
     # It may decrease if queued requests trigger KV eviction.
     before_adder_device_hit_len: int = 0
-    final_device_hit_len: int = 0
+    final_device_hit_len: int = 0  # Total reused prefix, including host and storage
     recv_host_hit_len: int = 0  # Host hit length before prefetch
-    final_host_hit_len: int = 0  # Host hit length after prefetch
+    final_host_hit_len: int = 0  # Reused host and storage tokens
     recv_storage_hit_len: int = 0  # Storage hit length at prefetch enqueue
-    final_storage_hit_len: int = 0  # Storage hit length at prefetch end
+    final_storage_hit_len: int = 0  # Storage tokens reused at first admission
 
     queue_start: float = -1
     queue_end: float = -1
