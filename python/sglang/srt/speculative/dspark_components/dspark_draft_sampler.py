@@ -61,7 +61,7 @@ class DsparkDraftSampler:
         sampling_params_table: SamplingParamsTable,
         sharded_accept: bool = False,
         out=None,
-        buffers: Optional["DraftSamplerBuffers"] = None,
+        buffers: Optional[DraftSamplerBuffers] = None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
         base_logits_layout: Optional[DraftParallelLayout] = None,

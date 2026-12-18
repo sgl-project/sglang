@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -115,22 +114,13 @@ def _make_backend():
         capture_forward_mode=SimpleNamespace(name="DECODE"),
         enable_profile_cuda_graph=False,
     )
-    backend = FullCudaGraphBackend.__new__(FullCudaGraphBackend)
-    backend._graphs = {}
-    backend._outputs = {}
-    backend._capture_inputs = {}
-    backend._pool = None
-    backend._capture_stream = None
-    backend._precarve = SimpleNamespace(
-        measure=contextlib.nullcontext, mint=mock.Mock()
-    )
-    backend._reuse_output_buffer = False
-    backend._output_buffer = None
-    backend._memory_saver_adapter = None
-    backend._cuda_graph_runner = runner
-    backend._device_module = device_module
-    backend._tp_group = SimpleNamespace(barrier=mock.Mock())
-    return backend
+    tp_group = SimpleNamespace(barrier=mock.Mock())
+    with mock.patch.object(
+        full_backend_module,
+        "get_parallel",
+        return_value=SimpleNamespace(tp_group=tp_group),
+    ):
+        return FullCudaGraphBackend(runner)
 
 
 class TestSkippableGraphNodes(CustomTestCase):
@@ -175,9 +165,7 @@ class TestSkippableGraphNodes(CustomTestCase):
             mgr.enabled["sampled"] = False
             mgr.apply(graph)
             mgr.apply(graph)
-            self.assertEqual(
-                fake_rt.set_enabled_calls, [(200, 11, 0), (200, 13, 0)]
-            )
+            self.assertEqual(fake_rt.set_enabled_calls, [(200, 11, 0), (200, 13, 0)])
 
             mgr.enabled["sampled"] = True
             mgr.apply(graph)
@@ -207,7 +195,9 @@ class TestSkippableGraphNodes(CustomTestCase):
             mock.patch.object(full_backend_module, "SKIPPABLE", fake_skippable),
             mock.patch("torch.cuda.CUDAGraph", return_value=fake_graph) as graph_cls,
             mock.patch.object(full_backend_module, "_upload_cuda_graph"),
-            mock.patch.object(full_backend_module, "has_replay_hooks", return_value=False),
+            mock.patch.object(
+                full_backend_module, "has_replay_hooks", return_value=False
+            ),
             mock.patch.object(full_backend_module, "sync_graph_pool_reader_events"),
         ):
             backend.capture_one(shape, lambda: "ok")
