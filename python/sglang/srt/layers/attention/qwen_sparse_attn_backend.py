@@ -83,6 +83,18 @@ _QSA_UNION_PREFILL_OUT_ALIAS = os.environ.get(
     "SGLANG_QSA_UNION_PREFILL_OUT_ALIAS", "0"
 ).strip().lower() in ("1", "true", "yes", "on")
 _QSA_UNION_OUT_ALIAS_LOGGED = [False]
+# PKERN8 (SGLANG_Q38_UNION_DEFER_EXPAND, default off): a prefill select may leave its top-k output unwritten for the
+# K57 union build (qsa/prefill_select.py); every other reader of the top-k here writes it first (_flush_expand).
+_DEFER_EXPAND = os.environ.get("SGLANG_Q38_UNION_DEFER_EXPAND", "0").strip() == "1"
+
+
+def _flush_expand() -> None:
+    if _DEFER_EXPAND:
+        from sglang.srt.layers.attention.qsa import prefill_select
+
+        prefill_select.flush_expand()
+
+
 # Opt-in, read once. MTP draft decode: the native deferred lookup (SGLANG_Q38C_LOOKUP_NATIVE)
 # at any batch, not only one request; _qsa_fused_kv_prepare already resolves it per row.
 _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED", "0") == "1"
@@ -1566,6 +1578,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         """Store each request's final accepted row as the iteration seed."""
         if topk_indices.shape[0] == 0:
             return
+        _flush_expand()
         if metadata is None:
             metadata = self.get_indexer_metadata(layer_id, forward_batch)
         if metadata.is_cuda_graph or forward_batch.forward_mode.is_draft_extend_v2():
@@ -2584,9 +2597,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         qkf = kwargs.get("q38_qkf")  # QSA12 QKF: q / k / gate still to be produced (fold or materialize)
-        if getattr(
-            forward_batch, "attn_cp_metadata", None
-        ) is not None and is_cp_active(forward_batch):
+        cp = getattr(forward_batch, "attn_cp_metadata", None) is not None and is_cp_active(forward_batch)
+        if _DEFER_EXPAND and (
+            cp
+            or not save_kv_cache
+            or not q.is_cuda
+            or self._is_speculative_paged_mode(forward_batch.forward_mode)
+            or topk_indices.dtype != torch.int32
+            or not topk_indices.is_contiguous()
+        ):
+            _flush_expand()  # only the prefill union path below reads the block ids instead
+        if cp:
             if qkf is not None:
                 _qkf_materialize(qkf)
             return self._forward_extend_cp(
@@ -2688,6 +2709,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 )
                 if output is not None:
                     return self._pad_extend_output(output, num_output_rows)
+            _flush_expand()
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -2752,6 +2774,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             if output is not None:
                 return self._pad_extend_output(output, num_output_rows)
+        _flush_expand()
         if qsa_tma_prefill.ENABLED:
             output = self._qsa_tma_chunk_prefill(
                 q=q.contiguous(),
@@ -3122,6 +3145,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             path = "tma"  # or stock where the TMA kernel does not apply (decided on the first pack)
         else:
             path = "stock"
+        if path != "union":
+            _flush_expand()
         groups = _k31_request_groups(sequence_lens, cap)
         if path not in _K31_LOGGED:
             _K31_LOGGED.add(path)
@@ -3335,8 +3360,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             layer.scaling,
         )
         if not qsa_union_prefill.kv_ok(packed_k, packed_v):
+            _flush_expand()
             return sparse_gqa_fwd_interface_triton_ck(*kernel_args, max_q=max_q)
         up = _qsa_union_prefill_for(q.device)
+        if up is not qsa_union_prefill:
+            _flush_expand()  # only qsa_union_prefill takes the block ids
         up.log_once(q, packed_k, topk_indices)
 
         def run_ref():
@@ -3388,6 +3416,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         if k.ndim != 3 or v.dtype != k.dtype or not qsa_union_prefill.kv_ok(k, v):
             return None
         up = _qsa_union_prefill_for(q.device)
+        if up is not qsa_union_prefill:
+            _flush_expand()  # only qsa_union_prefill takes the block ids
         up.log_once(q, k, topk_indices)
         kv_lens = forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32)
         return qsa_union_prefill.checked(

@@ -550,6 +550,8 @@ def union_prefill(q, packed_k, packed_v, indices, cu_q, cu_k, kv_lens, scale, *,
         from sglang.srt.layers.attention.qsa import prefill_select
 
         blocks = prefill_select.take_blocks(indices)
+        if blocks is None:
+            prefill_select.flush_expand()  # the K53 build reads indices (PKERN8 deferred expand)
     tok, mask, meta, nt = build_unions(
         indices, cu_q, kv_lens, cu_k, groups=groups, rows=rows, kv_max=kv_max, oob=packed_k.shape[0], blocks=blocks
     )
@@ -614,6 +616,10 @@ def checked(run_new, run_ref, rows: int, kv_max: int, ref_name: str):
     if _state["checked"] >= CHECK_CALLS:
         return run_new()
     _state["checked"] += 1
+    if _UNION_BLOCKS:
+        from sglang.srt.layers.attention.qsa import prefill_select
+
+        prefill_select.flush_expand()  # run_ref reads the indices after run_new consumed the record
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     new = run_new()

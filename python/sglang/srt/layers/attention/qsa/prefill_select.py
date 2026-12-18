@@ -123,6 +123,36 @@ def union_blocks_on() -> bool:
     return _UNION_BLOCKS
 
 
+# SGLANG_Q38_UNION_DEFER_EXPAND=1 (PKERN8, default off; needs SGLANG_Q38_UNION_BLOCKS=1): a select whose output goes
+# straight to the attention (defer_ok, never under stream capture) records its expand instead of running it. The K57
+# union build reads the block ids, so the expand never runs; every other reader calls flush_expand() first.
+_DEFER = os.environ.get("SGLANG_Q38_UNION_DEFER_EXPAND", "0").strip() == "1"
+_PENDING: list = [None]  # _expand_into's arguments of the deferred expand
+
+
+def defer_expand_on() -> bool:
+    return _DEFER
+
+
+def flush_expand() -> None:
+    """Write the deferred expand, if any (idempotent; the block record stays for K57)."""
+    p = _PENDING[0]
+    if p is not None:
+        _PENDING[0] = None
+        _expand_into(*p)
+
+
+def _expand_or_defer(qsa_kernel, block_indices, query_positions, sequence_lengths, output, compress_ratio,
+                     token_topk, defer_ok):
+    rec = _BLOCKS[0]
+    if (defer_ok and rec is not None and rec[0] is output and defer_expand_on()
+            and not torch.cuda.is_current_stream_capturing()):
+        _PENDING[0] = (qsa_kernel, block_indices, query_positions, sequence_lengths, output, compress_ratio,
+                       token_topk)
+        return
+    _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, output, compress_ratio, token_topk)
+
+
 _I32: list = [None, None]  # (source, int32 copy) of the last two cast inputs: a forward's layers pass the same tensors
 
 
@@ -160,6 +190,7 @@ def take_blocks(indices):
     r0 = off // row_bytes
     if r0 + n == out.shape[0]:
         _BLOCKS[0] = None
+        _PENDING[0] = None  # every row went to K57 (any other reader flushed first): the expand is not needed
     _, blocks, qpos, seqlen = rec
     if qpos.device != blocks.device or seqlen.device != blocks.device:
         return None
@@ -438,10 +469,13 @@ def select_prefill_fast(
     topk_slots: Optional[int] = None,
     budget_bytes: Optional[int] = None,
     topk_impl: Optional[str] = None,
+    defer_ok: bool = False,
 ) -> bool:
     """Fill ``output`` [rows, token_topk + ratio - 1] exactly as the stock
     request-relative path of ``select_prefill_tokens`` does. Returns False,
-    touching nothing, when the path does not apply."""
+    touching nothing, when the path does not apply. ``defer_ok``: the caller hands ``output`` to the attention
+    unread (see SGLANG_Q38_UNION_DEFER_EXPAND)."""
+    flush_expand()
     _BLOCKS[0] = None
     reason = _skip_reason(indexer, q, compressed_keys, max_row_keys)
     if reason is not None:
@@ -457,7 +491,7 @@ def select_prefill_fast(
         _stream_warmup_once(device_index, q.dtype)
         if _select_stream(
             indexer, q, compressed_keys, row_starts, row_ends, query_positions,
-            sequence_lengths_for_rows, width, output,
+            sequence_lengths_for_rows, width, output, defer_ok,
         ):
             return True
     chunk = plan_chunk_rows(
@@ -498,7 +532,9 @@ def select_prefill_fast(
         r1 = min(rows, r0 + chunk)
         work.score(logits, r0, r1)
         work.select(logits, r0, r1)
-    _expand_into(
+    _keep_blocks(output, work.block_indices, query_positions, sequence_lengths_for_rows,
+                 indexer.compress_ratio, indexer.token_topk)
+    _expand_or_defer(
         qsa_kernel,
         work.block_indices,
         query_positions,
@@ -506,14 +542,13 @@ def select_prefill_fast(
         output,
         indexer.compress_ratio,
         indexer.token_topk,
+        defer_ok,
     )
-    _keep_blocks(output, work.block_indices, query_positions, sequence_lengths_for_rows,
-                 indexer.compress_ratio, indexer.token_topk)
     return True
 
 
 def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_positions,
-                   sequence_lengths, width, output) -> bool:
+                   sequence_lengths, width, output, defer_ok=False) -> bool:
     """prefill_stream_topk's top-512 block sets, expanded as stock. False (nothing
     touched) when the call is outside its range."""
     from sglang.srt.layers.attention.qsa import kernel as qsa_kernel
@@ -532,7 +567,9 @@ def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_posi
     starts = row_starts.to(dtype=torch.int32).contiguous()
     complete = (row_ends.to(dtype=torch.int32) - starts).contiguous()
     block_indices = stream.select_blocks(q, compressed_keys, starts, complete, capacity)
-    _expand_into(
+    _keep_blocks(output, block_indices, query_positions, sequence_lengths, indexer.compress_ratio,
+                 indexer.token_topk)
+    _expand_or_defer(
         qsa_kernel,
         block_indices,
         query_positions,
@@ -540,9 +577,8 @@ def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_posi
         output,
         indexer.compress_ratio,
         indexer.token_topk,
+        defer_ok,
     )
-    _keep_blocks(output, block_indices, query_positions, sequence_lengths, indexer.compress_ratio,
-                 indexer.token_topk)
     return True
 
 
