@@ -3,7 +3,7 @@ import unittest
 import torch
 from transformers import Gemma4VisionConfig
 
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
