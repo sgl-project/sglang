@@ -1,5 +1,7 @@
 """Unit tests for sglang.srt.layers.moe.moe_runner.ascend."""
 
+import sys
+import types
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +21,7 @@ maybe_stub_npu()
 
 import sglang.srt.layers.quantization  # noqa: F401,E402  (circular import guard)
 from sglang.srt.layers.moe.moe_runner import ascend as ma  # noqa: E402
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig  # noqa: E402
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (  # noqa: E402
     _AllGatherState,
     _AllToAllVState,
@@ -44,6 +47,61 @@ class TestReshapeReceivedScale(CustomTestCase):
     def test_invalid_raises(self):
         with self.assertRaises(RuntimeError):
             ma._reshape_received_scale(torch.zeros(2, 3))
+
+
+class TestMXFP8OAISelection(CustomTestCase):
+    @staticmethod
+    def _config(**overrides):
+        values = dict(
+            activation="silu",
+            is_gated=True,
+            gate_up_interleaved=False,
+            gemm1_alpha=1.702,
+            gemm1_beta=1.0,
+            gemm1_clamp_limit=7.0,
+            swiglu_limit=None,
+        )
+        values.update(overrides)
+        return MoeRunnerConfig(**values)
+
+    def test_non_interleaved_oai_disables_plain_fused_gmm1(self):
+        kernel = ma.NPUMXFP8MoEMethod("w13")
+        config = self._config()
+        self.assertTrue(ma._uses_non_interleaved_oai(config))
+        self.assertFalse(ma._uses_fused_gmm1(kernel, config))
+
+    def test_other_mxfp8_silu_keeps_existing_fusion(self):
+        kernel = ma.NPUMXFP8MoEMethod("w13")
+        for override in (
+            {"gate_up_interleaved": True},
+            {"gemm1_alpha": None},
+            {"gemm1_beta": None},
+            {"gemm1_clamp_limit": None},
+        ):
+            with self.subTest(override=override):
+                config = self._config(**override)
+                self.assertFalse(ma._uses_non_interleaved_oai(config))
+                self.assertTrue(ma._uses_fused_gmm1(kernel, config))
+
+    def test_runner_selects_grouped_oai_mxfp8_activation(self):
+        w13_kernel = ma.NPUMXFP8MoEMethod("w13")
+        w2_kernel = ma.NPUMXFP8MoEMethod("w2")
+        config = self._config(
+            layer=SimpleNamespace(w13_kernel=w13_kernel, w2_kernel=w2_kernel)
+        )
+        torch_npu = types.ModuleType("torch_npu")
+        torch_npu.npu_swiglu_mx_quant = MagicMock()
+        with (
+            patch.dict(sys.modules, {"torch_npu": torch_npu}),
+            patch.object(
+                ma.envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT,
+                "get",
+                return_value=False,
+            ),
+            patch.object(ma, "is_npu_arch35", return_value=True),
+        ):
+            runner = ma.AscendRunnerCore(config)
+        self.assertIsInstance(runner.activation, ma.NPUSwigluOAIMxfp8Quant)
 
 
 class TestRunnerIO(CustomTestCase):
@@ -291,9 +349,7 @@ class TestPrePermuteDeepep(CustomTestCase):
         self.assertEqual(state["topk_ids"], "topk_ids")
 
     def test_ll(self):
-        from sglang.srt.layers.moe.token_dispatcher.deepep import (
-            DeepEPLLDispatchOutput,
-        )
+        from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPLLDispatchOutput
 
         dispatch: Any = DeepEPLLDispatchOutput(
             "hs",
