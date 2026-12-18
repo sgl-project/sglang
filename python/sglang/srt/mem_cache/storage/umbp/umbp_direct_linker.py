@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     TransferReady,
@@ -338,7 +339,10 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             self.storage.close()
             raise
 
-        self.layer_done_counter = LayerWiseLoadCounter(self.num_layers)
+        self.layer_done_counter = LayerWiseLoadCounter(
+            self.num_layers,
+            part_names=(STATE_PART,) if PoolName.MAMBA in self.pools else (),
+        )
         self._pending: dict[str, list[PoolTransfer]] = {}
         self._gc_frozen = False
         self._load_queue: Queue[tuple[int, list[_PoolRangePlan], object] | None] = (
@@ -760,45 +764,84 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         ranges_per_object = max((len(entry) for entry in sizes), default=1)
         return max(1, RANGES_PER_CALL // max(1, ranges_per_object))
 
+    def _fetch_plan_layers(self, plan: _PoolRangePlan, layers: list[int]) -> None:
+        if not layers:
+            return
+        meta = self._layer_group_ranges(plan, layers)
+        if meta is None:
+            return
+        ptrs, sizes, offsets = meta
+        if not plan.keys:
+            return
+        budget = max(1, RANGES_PER_CALL)
+        ranges_per_object = max((len(entry) for entry in sizes), default=0)
+        if ranges_per_object == 0:
+            return
+        where = (
+            f"layer={layers[0]}"
+            if len(layers) == 1
+            else f"layers={layers[0]}..{layers[-1]}"
+        )
+        if ranges_per_object > budget:
+            chunks = (
+                (
+                    plan.keys[i : i + 1],
+                    [ptrs[i][r : r + budget]],
+                    [sizes[i][r : r + budget]],
+                    [offsets[i][r : r + budget]],
+                )
+                for i in range(len(plan.keys))
+                for r in range(0, len(sizes[i]), budget)
+            )
+        else:
+            step = self._entries_per_call(sizes)
+            chunks = (
+                (
+                    plan.keys[start : start + step],
+                    ptrs[start : start + step],
+                    sizes[start : start + step],
+                    offsets[start : start + step],
+                )
+                for start in range(0, len(plan.keys), step)
+            )
+        for chunk_keys, chunk_ptrs, chunk_sizes, chunk_offsets in chunks:
+            results = list(
+                self.storage.client.batch_get_ranges_into_ptr(
+                    chunk_keys, chunk_ptrs, chunk_sizes, chunk_offsets
+                )
+            )
+            if len(results) != len(chunk_keys) or not all(results):
+                raise RuntimeError(
+                    f"UMBP get failed for pool={plan.name}, {where}: "
+                    f"success={sum(bool(value) for value in results)}/"
+                    f"{len(chunk_keys)}."
+                )
+
     def _run_layer_wise_batch(
         self, counter_index: int, plans: list[_PoolRangePlan], ready: TransferReady
     ) -> None:
         try:
             ready.synchronize()
+            state_part_enabled = STATE_PART in getattr(
+                self.layer_done_counter, "part_names", ()
+            )
+            if state_part_enabled:
+                state_plans = [plan for plan in plans if plan.name == PoolName.MAMBA]
+                layer_plans = [plan for plan in plans if plan.name != PoolName.MAMBA]
+                for plan in state_plans:
+                    self._fetch_plan_layers(plan, list(self.pool_layers[plan.name]))
+                self.layer_done_counter.complete_part(counter_index, STATE_PART)
+            else:
+                layer_plans = plans
+
             by_layer: dict[int, list[_PoolRangePlan]] = defaultdict(list)
-            for plan in plans:
+            for plan in layer_plans:
                 for logical_layer in self.pool_layers[plan.name]:
                     by_layer[logical_layer].append(plan)
 
             for group in self._layer_groups():
                 for plan in self._plans_covering(by_layer, group):
-                    meta = self._layer_group_ranges(plan, group)
-                    if meta is None:
-                        continue
-                    ptrs, sizes, offsets = meta
-                    step = self._entries_per_call(sizes)
-                    for start in range(0, len(plan.keys), step):
-                        end = start + step
-                        chunk_keys = plan.keys[start:end]
-                        results = list(
-                            self.storage.client.batch_get_ranges_into_ptr(
-                                chunk_keys,
-                                ptrs[start:end],
-                                sizes[start:end],
-                                offsets[start:end],
-                            )
-                        )
-                        if len(results) != len(chunk_keys) or not all(results):
-                            where = (
-                                f"layer={group[0]}"
-                                if len(group) == 1
-                                else f"layers={group[0]}..{group[-1]}"
-                            )
-                            raise RuntimeError(
-                                f"UMBP get failed for pool={plan.name}, {where}: "
-                                f"success={sum(bool(value) for value in results)}/"
-                                f"{len(chunk_keys)}."
-                            )
+                    self._fetch_plan_layers(plan, group)
                 # Only now is every layer in the group readable, so they are
                 # released together. A group wider than 1 trades overlap
                 # granularity for fewer times each object is named on the wire.

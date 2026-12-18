@@ -54,6 +54,9 @@ class L2Transfer(NamedTuple):
     # Controller ids -> the rows the device pool indexes (a unified sub-pool's
     # id space); None when they index it as they are.
     device_translate: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
+    # Optional logical part name (e.g. STATE_PART) scheduled ahead of token KV
+    # layers when the caller supplies ``on_part_done``.
+    part_name: Optional[str] = None
 
 
 class TransferCompletion(NamedTuple):
@@ -232,6 +235,29 @@ class L2TransferEngine:
                 )
         return completion
 
+    def _enqueue_h2d_layer(
+        self, transfer: L2Transfer, layer_id: int, primary: Optional[L2Transfer]
+    ) -> None:
+        local_layer_id = (
+            transfer.layer_mapper(layer_id)
+            if transfer.layer_mapper is not None
+            else layer_id
+        )
+        if local_layer_id is None or (
+            transfer is not primary
+            and transfer.layer_mapper is None
+            and layer_id >= transfer.host_pool.layer_num
+        ):
+            return
+        transfer.host_pool.load_to_device_per_layer_physical(
+            transfer.device_pool,
+            transfer.host_indices,
+            transfer.device_indices,
+            local_layer_id,
+            self.io_backend,
+            is_draft=transfer.is_draft,
+        )
+
     def submit_host_to_device(
         self,
         transfers: list[L2Transfer],
@@ -239,6 +265,9 @@ class L2TransferEngine:
         transfer_layer_id_max: int,
         start_event=None,
         on_layer_done=None,
+        on_part_done=None,
+        part_names: tuple[str, ...] = (),
+        on_finish=None,
     ) -> TransferCompletion:
         stream = (
             device_module.current_stream()
@@ -251,31 +280,38 @@ class L2TransferEngine:
         ):
             primary = transfers[0] if transfers else None
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
+            if on_part_done is not None:
+                ordered_parts = list(
+                    dict.fromkeys(
+                        (
+                            *part_names,
+                            *(
+                                t.part_name
+                                for t in transfers
+                                if t.part_name is not None
+                            ),
+                        )
+                    )
+                )
+                priority_parts = set(ordered_parts)
+                for part in ordered_parts:
+                    part_transfers = [t for t in transfers if t.part_name == part]
+                    for layer_id in range(transfer_layer_id_max):
+                        for transfer in part_transfers:
+                            self._enqueue_h2d_layer(transfer, layer_id, primary)
+                    on_part_done(part)
+                remaining = [t for t in transfers if t.part_name not in priority_parts]
+            else:
+                remaining = transfers
             for layer_id in range(transfer_layer_id_max):
                 if delay_cycles:
                     torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
-                    )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
+                for transfer in remaining:
+                    self._enqueue_h2d_layer(transfer, layer_id, primary)
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
+            if on_finish is not None:
+                on_finish()
         return completion
 
     @staticmethod
