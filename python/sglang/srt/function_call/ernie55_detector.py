@@ -86,14 +86,13 @@ STRING_TYPES = {"string", "str", "text"}
 def convert_param_value_with_types(value: str, param_types: list[str]) -> Any:
     normalized_types = [t.lower() for t in param_types]
 
-    # A non-nullable string keeps its value verbatim: "null"/"none"/"nil"
-    # are ordinary string content, not JSON null. Coercing them would also
-    # diverge this path from the streamed one (cf. minimax_m3).
-    if "null" not in normalized_types and any(
-        t in STRING_TYPES for t in normalized_types
+    # A non-nullable string keeps "null"/"none"/"nil" as ordinary text rather
+    # than JSON null, matching the streamed path (cf. minimax_m3). Still fall
+    # through to type_priority so non-string union branches can coerce.
+    if value.lower() in NULL_WORDS and (
+        "null" in normalized_types
+        or not any(t in STRING_TYPES for t in normalized_types)
     ):
-        return value
-    if value.lower() in NULL_WORDS:
         return None
 
     type_priority = [
@@ -136,10 +135,14 @@ def convert_param_value_with_types(value: str, param_types: list[str]) -> Any:
                 return False
             continue
         elif param_type in ["object", "array"]:
+            expected_type = dict if param_type == "object" else list
             try:
-                return json.loads(value)
+                parsed = json.loads(value)
             except json.JSONDecodeError:
                 continue
+            if isinstance(parsed, expected_type):
+                return parsed
+            continue
 
     # Fallback: try JSON parse, then return as string
     try:

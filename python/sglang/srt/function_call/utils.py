@@ -590,10 +590,9 @@ def _enum_value_types(values: list) -> Iterable[str]:
             yield "object"
 
 
-def extract_types_from_schema(schema: Any) -> list[str]:
-    """Collect candidate types for tool argument coercion, defaulting to string."""
+def _collect_schema_types(schema: Any) -> set[str]:
     if not isinstance(schema, dict):
-        return ["string"]
+        return set()
 
     types: set[str] = set()
     declared = schema.get("type")
@@ -610,7 +609,13 @@ def extract_types_from_schema(schema: Any) -> list[str]:
         branches = schema.get(keyword)
         if isinstance(branches, list):
             for branch in branches:
-                types.update(extract_types_from_schema(branch))
+                types.update(_collect_schema_types(branch))
+    return types
+
+
+def extract_types_from_schema(schema: Any) -> list[str]:
+    """Collect candidate types for tool argument coercion, defaulting to string."""
+    types = _collect_schema_types(schema)
     return list(types) if types else ["string"]
 
 
