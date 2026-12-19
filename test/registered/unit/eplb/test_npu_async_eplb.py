@@ -1105,6 +1105,13 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
                 with self.assertRaises(coordinator.UnsafeRebalanceFailure):
                     c.observe_dp_votes([local, peer])
 
+    def test_unwritten_gather_row_is_invalid_at_epoch_zero(self):
+        c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
+        self.addCleanup(c._executor.shutdown)
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                c.observe_dp_votes([list(c.dp_vote()), [0] * 5])
+
     def test_reset_idle_vote_tracks_epoch_and_requires_every_rank(self):
         c = self._staging()
         c.reset()

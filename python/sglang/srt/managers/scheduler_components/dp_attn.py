@@ -280,16 +280,22 @@ class MLPSyncBatchInfo:
 
         sync_start = time.perf_counter()
         local_info_tensor = self._get_local_tensor(device=device)
-        fallback_tensor = self._get_fallback_tensor(device=device)
         info_width = local_info_tensor.numel()
-        # Inactive max_world_size slots must decode as IDLE. repeat() (not
-        # expand().contiguous()) so the buffer never aliases fallback_tensor:
-        # at world size 1 the expanded view is already contiguous, contiguous()
-        # is a no-op, and the masked fallback writes below would then read and
-        # write the same storage.
-        global_info_tensor = fallback_tensor.repeat(
-            self.num_dp_ranks, self.tp_size * self.cp_size, 1
-        )
+        ranks_per_dp = self.tp_size * self.cp_size
+        if self.eplb_vote and not use_all_reduce:
+            # Async EPLB has fixed membership. A zero vote cannot agree even
+            # at epoch zero (idle layer = -1), so a missing row fails closed.
+            global_info_tensor = local_info_tensor.new_zeros(
+                (self.num_dp_ranks, ranks_per_dp, info_width)
+            )
+            fallback_tensor = None
+        else:
+            fallback_tensor = self._get_fallback_tensor(device=device)
+            # Inactive elastic slots decode as IDLE. repeat() keeps the output
+            # separate from the fallback even at world size one.
+            global_info_tensor = fallback_tensor.repeat(
+                self.num_dp_ranks, ranks_per_dp, 1
+            )
 
         if use_all_reduce:
             # Admission can expose different WORLD sizes; use fixed global slots.
@@ -314,21 +320,20 @@ class MLPSyncBatchInfo:
                 group=group,
             )
 
-        tp_info = global_info_tensor.view(
-            self.num_dp_ranks * self.tp_size * self.cp_size, info_width
-        )
-        num_ranks_in_tp_info = tp_info.shape[0]
         if device == "cpu":
             tp_active_ranks = get_parallel().tp_group.active_ranks_cpu
         else:
             tp_active_ranks = get_parallel().tp_group.active_ranks
-        if tp_active_ranks.shape[0] < num_ranks_in_tp_info:
-            tp_active_ranks = torch.ones(
-                num_ranks_in_tp_info,
-                dtype=tp_active_ranks.dtype,
-                device=tp_active_ranks.device,
-            )
-        tp_info[tp_active_ranks[:num_ranks_in_tp_info] == 0] = fallback_tensor
+        num_ranks = self.num_dp_ranks * ranks_per_dp
+        # Avoid an empty masked write on the CPU. Never read a device mask
+        # back here: the metadata copy below is the only stream sync.
+        if tp_active_ranks.shape[0] >= num_ranks and (
+            device != "cpu" or not tp_active_ranks.numpy().all()
+        ):
+            if fallback_tensor is None:
+                fallback_tensor = self._get_fallback_tensor(device=device)
+            tp_info = global_info_tensor.view(num_ranks, info_width)
+            tp_info[tp_active_ranks[:num_ranks] == 0] = fallback_tensor
 
         # One D2H for every field: each `.item()` / `.tolist()` on a device
         # tensor is its own stream sync. Copy the whole tensor, not the

@@ -87,10 +87,10 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             )
         )
 
-    def test_eplb_votes_include_nonleading_tp_ranks_and_keep_departure_last(self):
-        info = dp_attn.MLPSyncBatchInfo(
+    def _eplb_info(self, tp_size):
+        return dp_attn.MLPSyncBatchInfo(
             num_dp_ranks=2,
-            tp_size=2,
+            tp_size=tp_size,
             cp_size=1,
             num_tokens=0,
             num_tokens_for_logprob=0,
@@ -101,6 +101,9 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
             local_can_run_tbo=True,
             local_forward_mode=ForwardMode.IDLE.value,
         )
+
+    def test_eplb_votes_include_nonleading_tp_ranks_and_keep_departure_last(self):
+        info = self._eplb_info(tp_size=2)
         original = info._get_local_tensor("cpu")
         info.eplb_vote = (3, 2, 7, 1, 0)
         local = info._get_local_tensor("cpu")
@@ -135,6 +138,31 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         self.assertEqual(info.prefill_cuda_graph_max_prefix_len, 64)
         self.assertFalse(info.any_health_check)
         self.assertTrue(torch.equal(info.tp0_info_cpu, rows[::2]))
+
+    def test_missing_or_masked_rank_cannot_cast_an_idle_eplb_vote(self):
+        info = self._eplb_info(tp_size=1)
+        info.num_tokens = 5
+        info.eplb_vote = (0, 0, -1, 0, 0)
+        for masked in (False, True):
+            active = torch.tensor([1, int(not masked)])
+
+            def exchange(output, local, group):
+                # Either leave the second slot unwritten or mask a real vote.
+                rows = output.view(2, -1)
+                rows[0].copy_(local)
+                if masked:
+                    rows[1].copy_(local)
+
+            with (
+                self.subTest(masked=masked),
+                dp_attn.get_parallel().override(
+                    tp_group=SimpleNamespace(active_ranks_cpu=active)
+                ),
+                patch.object(dp_attn, "exchange_sync_rows", side_effect=exchange),
+            ):
+                info.all_gather(device="cpu", group=object())
+                self.assertEqual(info.eplb_votes, [list(info.eplb_vote), [0] * 5])
+                self.assertEqual(info.global_num_tokens, [5, 0])
 
     def test_skip_all_gather_policy(self):
         with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
