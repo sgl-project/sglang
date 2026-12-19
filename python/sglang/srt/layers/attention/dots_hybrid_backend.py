@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.utils.device import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -116,7 +117,7 @@ def _maybe_rebuild_dots_metadata(backend, forward_batch) -> None:
         return
     if backend._dp_rebuilt_batch_id == id(forward_batch):
         return
-    stale = _metadata_mismatches_dp_padded_batch(
+    stale = backend._is_metadata_stale(
         backend.forward_metadata, forward_batch
     ) or _dp_padding_changed_batch_size(forward_batch)
     if not stale:
@@ -132,13 +133,16 @@ class DotsSWAMLAPrefillMetadata:
     cu_seqlens_k: torch.Tensor
     max_seq_len_q: int
     max_seq_len_k: int
+    actual_seq_lengths_q: list[int] | None = None
+    actual_seq_lengths_kv: list[int] | None = None
 
 
 class DotsSWAMLAAttnBackend(AttentionBackend):
-    """Add Dots latent-cache SWA support around a FlashAttention backend."""
+    """Add Dots latent-cache SWA support around a FlashAttention or Ascend backend."""
 
     def __init__(self, backend: AttentionBackend):
         self.backend = backend
+        self.full_attn_backend = backend
         self._active_backend = backend
         self.token_to_kv_pool = backend.token_to_kv_pool
         self.req_to_token_pool = backend.req_to_token_pool
@@ -146,6 +150,14 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
         self.needs_cpu_seq_lens = True
         self._prefill_metadata: DotsSWAMLAPrefillMetadata | None = None
         self._dp_rebuilt_batch_id: int | None = None
+
+    def __getattr__(self, name: str):
+        backend = self.__dict__.get("backend")
+        if backend is not None:
+            return getattr(backend, name)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     @property
     def forward_metadata(self):
@@ -176,12 +188,25 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
             else self.backend
         )
 
+    def _is_metadata_stale(self, metadata, forward_batch: ForwardBatch) -> bool:
+        return _metadata_mismatches_dp_padded_batch(metadata, forward_batch)
+
     def uses_flash_attention(self, forward_batch: ForwardBatch) -> bool:
         from sglang.srt.layers.attention.flashattention_backend import (
             FlashAttentionBackend,
         )
 
         return isinstance(self.selected_backend(forward_batch), FlashAttentionBackend)
+
+    def uses_ascend_attention(self, forward_batch: ForwardBatch) -> bool:
+        return False
+
+    def _supports_draft_step_out_cache_loc(self, backend: AttentionBackend) -> bool:
+        from sglang.srt.layers.attention.flashattention_backend import (
+            FlashAttentionBackend,
+        )
+
+        return isinstance(backend, FlashAttentionBackend)
 
     def maybe_rebuild_metadata_after_dp_padding(
         self, forward_batch: ForwardBatch
@@ -192,26 +217,25 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
 
     def select_draft_step_out_cache_loc(self, forward_batch: ForwardBatch):
         """Return this draft step's write locations from a combined SWA buffer."""
-        from sglang.srt.layers.attention.flashattention_backend import (
-            FlashAttentionBackend,
-        )
-
         out_cache_loc = forward_batch.out_cache_loc
         backend = self._active_backend
-        if not isinstance(backend, FlashAttentionBackend):
+        if not self._supports_draft_step_out_cache_loc(backend):
             return out_cache_loc
+        spec_num_steps = getattr(backend, "speculative_num_steps", 0) or 0
+        topk = getattr(backend, "topk", 0) or 0
         if (
             out_cache_loc is not None
             and forward_batch.forward_mode.is_decode_or_idle()
             and forward_batch.spec_info is not None
-            and backend.speculative_num_steps > 0
+            and spec_num_steps > 0
+            and topk > 0
             and out_cache_loc.numel()
-            == forward_batch.batch_size * backend.topk * backend.speculative_num_steps
+            == forward_batch.batch_size * topk * spec_num_steps
         ):
             return out_cache_loc.view(
                 forward_batch.batch_size,
-                backend.topk,
-                backend.speculative_num_steps,
+                topk,
+                spec_num_steps,
             )[:, :, backend.speculative_step_id].reshape(-1)
         return out_cache_loc
 
@@ -285,40 +309,53 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
     def init_mha_chunk_metadata(self, forward_batch: ForwardBatch):
         self.backend.init_mha_chunk_metadata(forward_batch)
 
-    def _init_prefill_metadata(self, forward_batch: ForwardBatch):
-        if not forward_batch.forward_mode.is_extend_without_speculative():
-            self._prefill_metadata = None
-            return
-
-        metadata = self._active_backend.forward_metadata
+    def _collect_swa_prefill_indices(
+        self, forward_batch: ForwardBatch
+    ) -> tuple[torch.Tensor, list[int], list[int]]:
         assert forward_batch.seq_lens_cpu is not None
         batch_kv_indices = self._active_backend.req_to_token[
             forward_batch.req_pool_indices, :
         ]
         sliced_indices = []
+        q_lens = []
         kv_lens = []
         for i in range(forward_batch.batch_size):
             q_len = int(forward_batch.extend_seq_lens_cpu[i])
             kv_len = int(forward_batch.seq_lens_cpu[i])
             tail_len = min(q_len + self._active_backend.sliding_window_size, kv_len)
             sliced_indices.append(batch_kv_indices[i, kv_len - tail_len : kv_len])
+            q_lens.append(q_len)
             kv_lens.append(tail_len)
 
-        full_kv_indices = torch.cat(sliced_indices)
-        kv_indices = self.runner_ids.ids_in(
-            IdSpaceKind.SLIDING_WINDOW, full_kv_indices
-        ).to(torch.int32)
+        device = forward_batch.seq_lens.device
+        if sliced_indices:
+            full_kv_indices = torch.cat(sliced_indices)
+            kv_indices = self.runner_ids.ids_in(
+                IdSpaceKind.SLIDING_WINDOW, full_kv_indices
+            ).to(torch.int32)
+        else:
+            kv_indices = torch.empty((0,), dtype=torch.int32, device=device)
+        return kv_indices, q_lens, kv_lens
+
+    def _init_prefill_metadata(self, forward_batch: ForwardBatch):
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            self._prefill_metadata = None
+            return
+
+        metadata = self._active_backend.forward_metadata
+        kv_indices, _, kv_lens = self._collect_swa_prefill_indices(forward_batch)
+        device = forward_batch.seq_lens.device
         lens_cpu = torch.tensor([0, *kv_lens], dtype=torch.int32, pin_memory=True)
         self._prefill_metadata = DotsSWAMLAPrefillMetadata(
             kv_indices=kv_indices,
             cu_seqlens_q=metadata.cu_seqlens_q,
             cu_seqlens_k=torch.cumsum(
-                lens_cpu.to(device=forward_batch.seq_lens.device, non_blocking=True),
+                lens_cpu.to(device=device, non_blocking=True),
                 dim=0,
                 dtype=torch.int32,
             ),
             max_seq_len_q=metadata.max_seq_len_q,
-            max_seq_len_k=max(kv_lens),
+            max_seq_len_k=max(kv_lens, default=0),
         )
 
     def get_swa_mla_prefill_latent_cache(
@@ -331,6 +368,8 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
         """Run dense SWA after Dots expands its compact MLA cache."""
         metadata = self._prefill_metadata
         assert metadata is not None
+        if q.shape[0] == 0:
+            return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
         q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
         k = k.view(-1, layer.tp_k_head_num, layer.head_dim).to(q.dtype)
         v = v.view(-1, layer.tp_k_head_num, layer.v_head_dim).to(q.dtype)
@@ -358,7 +397,7 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
         return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def forward_swa_mla_absorbed(self, q, layer, forward_batch):
-        """Run decode directly against the page64 latent SWA cache."""
+        """Run decode directly against the latent SWA cache."""
         from sglang.srt.layers.attention.swa_mla_fallback.forward import (
             forward_dense_kvlora_swa_torch_fallback,
         )
@@ -393,6 +432,192 @@ class DotsSWAMLAAttnBackend(AttentionBackend):
             kv_cache_dim=layer.head_dim,
             head_dim_v=layer.v_head_dim,
             window_size=layer.sliding_window_size + 1,
+        )
+        return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+
+class AscendDotsSWAMLAAttnBackend(DotsSWAMLAAttnBackend):
+    """Ascend NPU latent-cache SWA wrapper selected once when wrapping Ascend."""
+
+    _npu_swa_mask: torch.Tensor | None = None
+
+    def _is_metadata_stale(self, metadata, forward_batch: ForwardBatch) -> bool:
+        if metadata is None:
+            return False
+        bs = forward_batch.batch_size
+        bt_swa = getattr(metadata, "block_tables_swa", None)
+        if bt_swa is not None and bt_swa.shape[0] != bs:
+            return True
+        bt = getattr(metadata, "block_tables", None)
+        if bt is not None and bt.shape[0] != bs:
+            return True
+        swa_loc = getattr(metadata, "swa_out_cache_loc", None)
+        out_loc = forward_batch.out_cache_loc
+        return (
+            swa_loc is not None
+            and out_loc is not None
+            and swa_loc.shape[0] != out_loc.shape[0]
+        )
+
+    def uses_flash_attention(self, forward_batch: ForwardBatch) -> bool:
+        return False
+
+    def uses_ascend_attention(self, forward_batch: ForwardBatch) -> bool:
+        return True
+
+    def _supports_draft_step_out_cache_loc(self, backend: AttentionBackend) -> bool:
+        return True
+
+    def _init_prefill_metadata(self, forward_batch: ForwardBatch):
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            self._prefill_metadata = None
+            return
+
+        metadata = self._active_backend.forward_metadata
+        kv_indices, q_lens, kv_lens = self._collect_swa_prefill_indices(forward_batch)
+        device = forward_batch.seq_lens.device
+        lens_cpu = torch.tensor([0, *kv_lens], dtype=torch.int32)
+        cu_seqlens_q = getattr(metadata, "cu_seqlens_q", None)
+        if cu_seqlens_q is None:
+            q_lens_cpu = torch.tensor([0, *q_lens], dtype=torch.int32)
+            cu_seqlens_q = torch.cumsum(
+                q_lens_cpu.to(device=device, non_blocking=True),
+                dim=0,
+                dtype=torch.int32,
+            )
+        max_seq_len_q = getattr(metadata, "max_seq_len_q", None)
+        if max_seq_len_q is None:
+            max_seq_len_q = max(q_lens, default=0)
+
+        acc_q = 0
+        actual_seq_lengths_q = []
+        for ql in q_lens:
+            acc_q += ql
+            actual_seq_lengths_q.append(acc_q)
+        acc_k = 0
+        actual_seq_lengths_kv = []
+        for kl in kv_lens:
+            acc_k += kl
+            actual_seq_lengths_kv.append(acc_k)
+
+        self._prefill_metadata = DotsSWAMLAPrefillMetadata(
+            kv_indices=kv_indices,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=torch.cumsum(
+                lens_cpu.to(device=device, non_blocking=True),
+                dim=0,
+                dtype=torch.int32,
+            ),
+            max_seq_len_q=max_seq_len_q,
+            max_seq_len_k=max(kv_lens, default=0),
+            actual_seq_lengths_q=actual_seq_lengths_q,
+            actual_seq_lengths_kv=actual_seq_lengths_kv,
+        )
+
+    def get_swa_mla_prefill_latent_cache(
+        self, forward_batch: ForwardBatch, layer_id: int
+    ):
+        assert self._prefill_metadata is not None
+        buf = self.token_to_kv_pool.get_combined_kv_buffer(layer_id)
+        return buf.view(-1, 1, buf.shape[-1])[self._prefill_metadata.kv_indices]
+
+    def _get_npu_swa_mask(self, device: torch.device) -> torch.Tensor:
+        if self._npu_swa_mask is None or self._npu_swa_mask.device != device:
+            self._npu_swa_mask = torch.triu(
+                torch.ones((2048, 2048), dtype=torch.bool, device=device), diagonal=1
+            )
+        return self._npu_swa_mask
+
+    def forward_swa_mla_expanded(self, q, k, v, layer, forward_batch=None):
+        """Run dense SWA on Ascend NPU after Dots expands its compact MLA cache."""
+        import torch_npu
+
+        metadata = self._prefill_metadata
+        assert metadata is not None
+        if q.shape[0] == 0:
+            return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+        q = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        k = k.view(-1, layer.tp_k_head_num, layer.head_dim).to(q.dtype)
+        v = v.view(-1, layer.tp_k_head_num, layer.v_head_dim).to(q.dtype)
+
+        pad_v_to_qk = layer.v_head_dim != layer.head_dim
+        if pad_v_to_qk:
+            v = torch.nn.functional.pad(v, (0, layer.head_dim - layer.v_head_dim))
+        atten_mask = self._get_npu_swa_mask(q.device)
+        output, _ = torch_npu.npu_fused_infer_attention_score(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            num_heads=layer.tp_q_head_num,
+            num_key_value_heads=layer.tp_k_head_num,
+            input_layout="TND",
+            scale=layer.scaling,
+            sparse_mode=4,
+            pre_tokens=layer.sliding_window_size,
+            next_tokens=0,
+            atten_mask=atten_mask,
+            actual_seq_lengths=metadata.actual_seq_lengths_q,
+            actual_seq_lengths_kv=metadata.actual_seq_lengths_kv,
+        )
+        if pad_v_to_qk:
+            output = output[..., : layer.v_head_dim]
+        return output.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def forward_swa_mla_absorbed(self, q, layer, forward_batch):
+        """Run decode directly against the latent SWA cache on Ascend NPU."""
+        from sglang.srt.layers.attention.swa_mla_fallback.forward import (
+            forward_dense_kvlora_swa_torch_fallback,
+        )
+
+        if q.shape[0] == 0:
+            return q.new_empty((0, layer.tp_q_head_num * layer.v_head_dim))
+        backend = self.selected_backend(forward_batch)
+        self.maybe_rebuild_metadata_after_dp_padding(forward_batch)
+        metadata = backend.forward_metadata
+        bs = forward_batch.batch_size
+        reshape_q = q.view(bs, -1, layer.tp_q_head_num, layer.head_dim)
+        s_q = reshape_q.shape[1]
+
+        base_seq_lens = forward_batch.seq_lens[:bs].to(torch.int32)
+        if forward_batch.forward_mode.is_target_verify():
+            cache_seqlens = base_seq_lens + s_q
+        elif (
+            forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is not None
+        ):
+            cache_seqlens = base_seq_lens + (
+                getattr(backend, "speculative_step_id", 0) + 1
+            )
+        else:
+            cache_seqlens = base_seq_lens
+
+        block_table = getattr(metadata, "block_tables_swa", None)
+        if block_table is None:
+            max_len = (
+                int(cache_seqlens.max().item()) if cache_seqlens.numel() > 0 else 0
+            )
+            if max_len > 0:
+                full_locs = backend.req_to_token_pool.req_to_token[
+                    forward_batch.req_pool_indices[:bs], :max_len
+                ][:, :: backend.page_size]
+                block_table = (
+                    backend.full_to_swa_index_mapping[full_locs] // backend.page_size
+                ).to(torch.int32)
+            else:
+                block_table = cache_seqlens.new_zeros((bs, 1), dtype=torch.int32)
+        block_table = _normalize_page_table_rows(block_table, bs)
+
+        k_cache = self.token_to_kv_pool.get_combined_kv_buffer(layer.layer_id)
+        output = forward_dense_kvlora_swa_torch_fallback(
+            reshape_q=reshape_q,
+            k_cache=k_cache,
+            block_table=block_table,
+            cache_seqlens=cache_seqlens,
+            layer=layer,
+            kv_cache_dim=layer.head_dim,
+            head_dim_v=layer.v_head_dim,
+            window_size=layer.sliding_window_size + 1,
+            page_size=backend.page_size,
         )
         return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
@@ -532,7 +757,22 @@ class DotsHybridAttnBackend(AttentionBackend):
 
 
 def _wrap_dots_swa_backend(backend: AttentionBackend) -> AttentionBackend:
-    """Add latent-cache SWA behavior when a backend uses FlashAttention."""
+    """Add latent-cache SWA behavior when a backend uses FlashAttention or Ascend."""
+    if is_npu():
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
+
+        if isinstance(backend, AscendAttnBackend) or (
+            isinstance(backend, HybridAttnBackend)
+            and (
+                isinstance(backend.prefill_backend, AscendAttnBackend)
+                or isinstance(backend.decode_backend, AscendAttnBackend)
+            )
+        ):
+            return AscendDotsSWAMLAAttnBackend(backend)
+        return backend
+
     from sglang.srt.layers.attention.flashattention_backend import (
         FlashAttentionBackend,
     )
@@ -550,15 +790,24 @@ def _wrap_dots_swa_backend(backend: AttentionBackend) -> AttentionBackend:
 
 def wrap_dots_draft_decode_backend(backend: AttentionBackend) -> AttentionBackend:
     """Wrap each per-step backend used by the Dots NextN draft container."""
-    backend.attn_backends = [
-        _wrap_dots_swa_backend(child) for child in backend.attn_backends
-    ]
+    spec_steps = getattr(backend, "speculative_num_steps", None)
+    topk = getattr(backend, "topk", None)
+    wrapped = []
+    for child in backend.attn_backends:
+        wrapped_child = _wrap_dots_swa_backend(child)
+        if isinstance(wrapped_child, AscendDotsSWAMLAAttnBackend):
+            if spec_steps is not None and not hasattr(child, "speculative_num_steps"):
+                child.speculative_num_steps = spec_steps
+            if topk is not None and not hasattr(child, "topk"):
+                child.topk = topk
+        wrapped.append(wrapped_child)
+    backend.attn_backends = wrapped
     return backend
 
 
 def wrap_dots_attention_backend(runner, full_attn_backend: AttentionBackend):
     """Construct the Dots target or draft attention backend."""
-    if runner.model_config.is_draft_model:
+    if runner.model_config.is_draft_model or is_npu():
         return _wrap_dots_swa_backend(full_attn_backend)
 
     if runner.model_config.hf_text_config.index_topk is None:

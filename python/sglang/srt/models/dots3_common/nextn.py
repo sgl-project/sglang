@@ -28,6 +28,7 @@ from sglang.srt.models.dots3_common.modeling import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils.device import get_device_module
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +195,12 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
         )
         super().load_weights(weights, is_nextn=True)
 
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        # `is_nextn` is pinned to True for the NextN subclass; the parameter is kept
+        # because `Dots3LanguageModelForCausalLM.load_weights` calls
+        # `self.post_load_weights` with `is_nextn=...` as a kwarg.
+        super().post_load_weights(is_nextn=True, weight_names=weight_names)
+
     def set_embed_and_head(self, embed, head):
         # Preserve a checkpoint-provided MTP embedding; share the output head.
         if not self._mtp_loaded_embed:
@@ -203,5 +210,6 @@ class Dots3NoteForCausalLMNextN(Dots3LanguageModelForCausalLM):
             logger.info("Keeping the checkpoint's MTP-specific input embedding.")
         del self.lm_head.weight
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        device_module = get_device_module()
+        device_module.empty_cache()
+        device_module.synchronize()

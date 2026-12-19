@@ -2165,7 +2165,13 @@ class KVCacheConfigurator:
             get_exec().kernel.attention_backend == "ascend" and not self.mambaish_config
         ):
             self._reject_registered_kv_cache_dtype(pool="the Ascend KV pool")
-            if self.is_hybrid_swa:
+            if self.is_hybrid_swa and self.use_mla_backend:
+                token_to_kv_pool = self._build_ascend_hybrid_mla_swa_kv_pool(
+                    full_max_total_num_tokens=sizes.full_max_total_num_tokens,
+                    swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
+                    is_dsa_model=is_dsa_model,
+                )
+            elif self.is_hybrid_swa:
                 token_to_kv_pool = self._build_ascend_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
@@ -2579,6 +2585,84 @@ class KVCacheConfigurator:
                 "no in-tree pool stores a platform-registered KV cache dtype. "
                 "Choose another --kv-cache-dtype."
             )
+
+    def _build_ascend_hybrid_mla_swa_kv_pool(
+        self,
+        *,
+        full_max_total_num_tokens: Optional[int],
+        swa_max_total_num_tokens: Optional[int],
+        is_dsa_model: bool,
+    ) -> KVCache:
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
+            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+            raise ValueError(
+                f"--kv-cache-dtype {requested} is not supported for Ascend hybrid "
+                "MLA-SWA KV pools: the SWA latent cache requires bfloat16 or float16. "
+                "Use --kv-cache-dtype auto or bf16."
+            )
+
+        from sglang.srt.hardware_backend.npu.kv_capability import (
+            resolve_npu_kv_capability,
+        )
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+            NPUMLATokenToKVPool,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
+
+        has_full_layers = len(self.layer_info.full_attention_layer_ids) > 0
+        use_full_dsa = is_dsa_model and has_full_layers
+        dcp_size = get_parallel().attn_dcp_size
+        full_size = full_max_total_num_tokens or 0
+        index_size = full_size if self.is_draft_worker else full_size * dcp_size
+        kv_capability = (
+            resolve_npu_kv_capability(self.kv_cache_dtype) if use_full_dsa else None
+        )
+
+        common = {
+            "page_size": get_schedule().page_size,
+            "device": self.device,
+            "enable_memory_saver": get_exec().features.enable_memory_saver,
+            "is_draft_worker": self.is_draft_worker,
+        }
+        full_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
+            "index_head_dim": (
+                get_dsa_index_head_dim(self.model_config.hf_config)
+                if use_full_dsa
+                else None
+            ),
+            "index_size": index_size,
+            "kv_cache_dim": None,
+            "kv_capability": kv_capability,
+            "indexer_quant_mode": resolve_indexer_quant_mode(
+                self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+            ),
+            "use_combined_kv_buffer": False,
+        }
+        swa_pool_kwargs = {
+            **common,
+            "kv_lora_rank": self.model_config.swa_kv_lora_rank,
+            "qk_rope_head_dim": self.model_config.swa_qk_rope_head_dim,
+            "index_head_dim": None,
+            "use_combined_kv_buffer": True,
+        }
+        return SWAKVPool(
+            size=full_size,
+            size_swa=swa_max_total_num_tokens,
+            page_size=get_schedule().page_size,
+            dtype=self.kv_cache_dtype,
+            head_num=0,
+            head_dim=0,
+            swa_attention_layer_ids=self.layer_info.swa_attention_layer_ids,
+            full_attention_layer_ids=self.layer_info.full_attention_layer_ids,
+            device=self.device,
+            full_kv_pool_class=NPUMLATokenToKVPool,
+            swa_kv_pool_class=NPUMLATokenToKVPool,
+            full_kv_pool_kwargs=full_pool_kwargs,
+            swa_kv_pool_kwargs=swa_pool_kwargs,
+        )
 
     def _build_ascend_swa_kv_pool(
         self,
