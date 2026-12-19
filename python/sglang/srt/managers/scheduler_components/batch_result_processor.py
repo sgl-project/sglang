@@ -155,6 +155,7 @@ def _record_spec_verify(
     block_accept_len: Optional[int],
     cap_len: Optional[int],
     *,
+    num_proposed_drafts: int,
     has_draft_proposals: bool = True,
 ) -> None:
     """Record a completed decode round in its own proposal population."""
@@ -162,6 +163,7 @@ def _record_spec_verify(
     if not has_draft_proposals:
         req.spec_target_only_ct += 1
         return
+    req.spec_num_proposed_drafts += num_proposed_drafts
     req.spec_num_correct_drafts += num_correct_drafts
     req.update_spec_correct_drafts_histogram(num_correct_drafts)
     if block_accept_len is not None:
@@ -1068,6 +1070,7 @@ class SchedulerBatchResultProcessor:
                     result.num_correct_drafts_per_req_cpu[i],
                     None if block_accept_lens is None else block_accept_lens[i],
                     None if cap_lens is None else cap_lens[i],
+                    num_proposed_drafts=result.proposals_per_request,
                     has_draft_proposals=result.has_draft_proposals,
                 )
 
@@ -1259,6 +1262,7 @@ class SchedulerBatchResultProcessor:
                 accept_lens[i] - num_non_draft,
                 None if block_accept_lens is None else block_accept_lens[i],
                 None if cap_lens is None else cap_lens[i],
+                num_proposed_drafts=result.proposals_per_request,
                 has_draft_proposals=result.has_draft_proposals,
             )
             req.time_stats.set_last_decode_finish_time()
@@ -1376,6 +1380,7 @@ class SchedulerBatchResultProcessor:
             self.metrics_reporter.update_spec_metrics(
                 batch_size,
                 result.num_correct_drafts,
+                num_proposed_drafts=batch_size * result.proposals_per_request,
                 num_accept_tokens=num_generated_tokens,
                 num_block_accept_tokens=result.num_block_accept_tokens,
                 num_cap_tokens=result.num_cap_tokens,

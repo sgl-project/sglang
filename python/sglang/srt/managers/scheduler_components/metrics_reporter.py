@@ -295,6 +295,7 @@ class SchedulerMetricsReporter:
         self.spec_num_accept_tokens = 0  # per-log-interval
         self.spec_num_correct_drafts = 0
         self.spec_num_forward_ct = 0
+        self.spec_num_proposed_drafts = 0
         self.spec_total_num_accept_tokens = 0  # lifetime
         self.spec_total_num_forward_ct = 0
         self.spec_num_block_accept_tokens = 0
@@ -553,11 +554,13 @@ class SchedulerMetricsReporter:
         bs: int,
         num_correct_drafts: int,
         num_accept_tokens: int,
+        num_proposed_drafts: int,
         num_block_accept_tokens: int = 0,
         num_cap_tokens: int = 0,
     ):
         self.spec_num_accept_tokens += num_accept_tokens
         self.spec_num_correct_drafts += num_correct_drafts
+        self.spec_num_proposed_drafts += num_proposed_drafts
         self.spec_num_forward_ct += bs
         self.spec_num_block_accept_tokens += num_block_accept_tokens
         self.spec_num_cap_tokens += num_cap_tokens
@@ -719,6 +722,7 @@ class SchedulerMetricsReporter:
         self.spec_num_accept_tokens = 0
         self.spec_num_correct_drafts = 0
         self.spec_num_forward_ct = 0
+        self.spec_num_proposed_drafts = 0
         self.spec_total_num_accept_tokens = 0
         self.spec_total_num_forward_ct = 0
         self.spec_num_block_accept_tokens = 0
@@ -978,11 +982,7 @@ class SchedulerMetricsReporter:
                 else 0
             )
             num_correct_drafts = self.spec_num_correct_drafts
-            if get_spec().speculative_num_draft_tokens:
-                draft_per_round = get_spec().speculative_num_draft_tokens - 1
-            else:
-                draft_per_round = get_spec().speculative_num_steps or 0
-            total_draft_tokens = self.spec_num_forward_ct * draft_per_round
+            total_draft_tokens = self.spec_num_proposed_drafts
             spec_accept_rate = (
                 num_correct_drafts / total_draft_tokens if total_draft_tokens > 0 else 0
             )
@@ -1004,6 +1004,7 @@ class SchedulerMetricsReporter:
             )
             self.spec_total_num_accept_tokens += self.spec_num_accept_tokens
             self.spec_total_num_forward_ct += self.spec_num_forward_ct
+            self.spec_num_proposed_drafts = 0
             self.spec_num_accept_tokens = self.spec_num_correct_drafts = 0
             self.spec_num_forward_ct = 0
             self.spec_num_block_accept_tokens = 0

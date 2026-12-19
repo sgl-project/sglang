@@ -4719,6 +4719,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],
             num_correct_drafts=recv_obj.spec_num_correct_drafts[i],
+            num_proposed_drafts=row("spec_num_proposed_drafts"),
             num_cap_tokens=row("spec_num_cap_tokens"),
             num_block_accept_tokens=row("spec_num_block_accept_tokens"),
             correct_drafts_histogram=row("spec_correct_drafts_histogram"),

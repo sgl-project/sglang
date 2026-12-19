@@ -260,6 +260,7 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                         grammar=None,
                         spec_verify_ct=0,
                         spec_num_correct_drafts=0,
+                        spec_num_proposed_drafts=0,
                         update_spec_correct_drafts_histogram=Mock(),
                         kv=ReqKvInfo(),
                     )
@@ -275,6 +276,7 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                     next_token_ids=torch.arange(24),
                     accept_lens=torch.tensor([1, 8, 3]),
                     speculative_output_stride=8,
+                    speculative_num_draft_tokens=8,
                     accept_lens_cpu=[1, 8, 3],
                 )
 
@@ -293,6 +295,9 @@ class TestSpecDecodeLengthSnapshot(CustomTestCase):
                 for req in batch.reqs:
                     req.seqlen += 20
                 self.assertEqual([req.kv.kv_committed_len for req in reqs], [1, 0, 0])
+                self.assertEqual(
+                    [req.spec_num_proposed_drafts for req in reqs], [7, 0, 0]
+                )
                 metrics = reporter._build_scheduled_request_metrics(batch, result)
                 self.assertEqual(metrics.num_decode_requests, 3)
                 self.assertEqual(metrics.sum_decode_kv_tokens, 600)

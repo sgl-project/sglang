@@ -774,6 +774,7 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             )
             req.spec_verify_ct = 3
             req.spec_num_correct_drafts = 4
+            req.spec_num_proposed_drafts = 10
             req.spec_num_cap_tokens = 5
             req.spec_num_block_accept_tokens = 6
             req.spec_correct_drafts_histogram = [1, 1, 1]
@@ -800,10 +801,10 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             "forward_entry_time": 1_760_000_100.25,
             "prefill_finished_time": 1_760_000_100.75,
             "queue_time": 0.125,
-            "spec_accept_rate": 4 / 9,
+            "spec_accept_rate": 4 / 10,
             "spec_accept_length": 7 / 3,
             "spec_num_correct_drafts": 4,
-            "spec_num_proposed_drafts": 9,
+            "spec_num_proposed_drafts": 10,
             "spec_verify_ct": 3,
             "spec_cap_length": 5 / 3,
             "spec_correct_drafts_histogram": [1, 1, 1],
