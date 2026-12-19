@@ -178,8 +178,13 @@ class C_ModelRunnerHook(BaseHook):
 
             model = resolve_model_info(self.model_config)
             ConfigManager.set_model_info(model)
+            raw = ConfigManager._get_raw_config()
             scheduler_config = resolve_scheduler_config(
-                self.server_args, self.model_config
+                self.server_args,
+                self.model_config,
+                ais_overrides=raw.get("scheduler", {})
+                if raw.get("predictor", {}).get("name") == "aisimulate"
+                else None,
             )
             ConfigManager.set_scheduler_config(scheduler_config)
             self.simulation_num_proposed_drafts = scheduler_config.num_proposed_drafts

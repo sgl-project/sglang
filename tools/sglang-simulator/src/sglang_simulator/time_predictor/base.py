@@ -110,6 +110,17 @@ class ScheduleBatch:
     def is_empty(self) -> bool:
         return len(self.reqs) == 0
 
+    @property
+    def forward_mode(self) -> str:
+        """Phase of the prepared predictor inputs recorded for this step."""
+        if not self.reqs:
+            return "idle"
+        if self.num_ctx_requests == 0:
+            return "decode"
+        if self.num_ctx_requests == self.batch_size:
+            return "extend"
+        return "mixed"
+
     def is_prefill(self) -> bool:
         return not self.is_decode()
 

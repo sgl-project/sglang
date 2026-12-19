@@ -23,13 +23,59 @@ def _resolve_model_config(server_args: "ServerArgs", model_config=None):
 def resolve_scheduler_config(
     server_args: "ServerArgs",
     model_config: typing.Optional["ModelConfig"] = None,
+    *,
+    ais_overrides: dict | None = None,
 ) -> SchedulerConfig:
     from sglang.version import __version__
+
+    if ais_overrides is not None:
+        model_config = _resolve_model_config(server_args, model_config)
+        if getattr(model_config, "is_multimodal", False):
+            raise ValueError("AISimulate currently estimates text-only batches")
+
+        def get_arg(name, default=None):
+            return resolved_server_arg(server_args, name, default)
+
+        quantized = (
+            get_arg("quantization")
+            or getattr(model_config, "quantization", None)
+            or getattr(model_config, "hf_quant_config", None)
+            or getattr(
+                getattr(model_config, "hf_config", None), "quantization_config", None
+            )
+            or getattr(
+                getattr(model_config, "hf_config", None), "compression_config", None
+            )
+            or get_arg("modelopt_quant")
+            or get_arg("quantize_and_serve", False)
+        )
+        if quantized:
+            fields = (
+                "data_type",
+                "kv_cache_data_type",
+                "moe_quant_mode_override",
+                "fmha_quant_mode_override",
+                "comm_quant_mode_override",
+            )
+            missing = [k for k in fields if not ais_overrides.get(k)]
+            if missing:
+                raise ValueError(
+                    f"Declare the quantized deployment's scheduler fields: {missing}. "
+                    "For dense models, use bfloat16 for the unused moe_quant_mode_override."
+                )
+        kv_dtype = get_arg("kv_cache_dtype", "auto")
+        if kv_dtype not in {"auto", "bf16", "bfloat16", "half", "float16"}:
+            if not ais_overrides.get("kv_cache_data_type") or not ais_overrides.get(
+                "fmha_quant_mode_override"
+            ):
+                raise ValueError(
+                    "Quantized KV requires kv_cache_data_type and fmha_quant_mode_override"
+                )
 
     dtype = resolved_server_arg(server_args, "dtype", "auto")
     if dtype == "auto":
         model_config = _resolve_model_config(server_args, model_config)
-        dtype = str(model_config.dtype).strip("torch.")
+        dtype = str(model_config.dtype).removeprefix("torch.")
     data_type = DataType.from_torch_dtype(dtype)
     kv_cache_dtype = resolved_server_arg(server_args, "kv_cache_dtype", "auto")
     return SchedulerConfig(
@@ -43,7 +89,7 @@ def resolve_scheduler_config(
 def resolve_model_info(model_config: "ModelConfig") -> ModelInfo:
     from sglang.srt.configs.model_config import AttentionArch
 
-    torch_dtype = str(model_config.dtype).strip("torch.")
+    torch_dtype = str(model_config.dtype).removeprefix("torch.")
     if model_config.attention_arch == AttentionArch.MHA:
         return ModelInfo(
             hf_config=model_config.hf_text_config,
