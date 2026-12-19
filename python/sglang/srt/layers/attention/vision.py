@@ -1418,13 +1418,21 @@ class VisionIntelXPUAttention(nn.Module):
         cu_seqlens_source = cu_seqlens
         cu_seqlens = resolve_seqlens(cu_seqlens_source, bsz, seq_len, device=q.device)
         cu_seqlens = cu_seqlens.to(dtype=torch.int32).to(q.device)
-        max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
+        seqused = None
+        padded = _padded_batch_layout(cu_seqlens, bsz, seq_len, q.device)
+        if padded is not None:
+            cu_seqlens, seqused = padded
+            max_seqlen = seq_len
+        else:
+            max_seqlen = resolve_max_seqlen(cu_seqlens_source, cu_seqlens)
 
         fa_kwargs = dict(
             cu_seqlens_q=cu_seqlens,
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            seqused_q=seqused,
+            seqused_k=seqused,
             softmax_scale=softmax_scale,
             window_size=window_size,
         )
