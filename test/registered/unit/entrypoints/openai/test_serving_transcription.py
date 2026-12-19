@@ -19,7 +19,9 @@ maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 import asyncio
 import io
 import json
+import re
 import unittest
+from types import MethodType, SimpleNamespace
 from typing import List
 from unittest.mock import AsyncMock, Mock
 
@@ -39,6 +41,9 @@ from sglang.srt.entrypoints.openai.transcription_adapters.qwen3_asr import (
     Qwen3ASRAdapter,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import get_or_create_event_loop
@@ -324,6 +329,29 @@ class TestLongAudioChunkedNonStreaming(CustomTestCase):
         self.assertIn(tm.requests[-1].rid, tm.aborted)
         self.assertEqual(tm.max_active_dispatches, 1)
 
+    def test_speech_lm_chunks_get_a_seam_and_a_clip_budget(self):
+        # Gemma answers each 30 s clip in a fresh turn with no leading space, and
+        # every clip reuses the upload's sampling params.
+        texts = ["Good morning", "everyone", "and goodbye."]
+        tm = _MockChunkTokenizerManager(
+            [
+                [{"text": t, "meta_info": {"finish_reason": {"type": "stop"}}}]
+                for t in texts
+            ]
+        )
+        tm.model_config.hf_config.architectures = ["Gemma4ForConditionalGeneration"]
+        tm.mm_processor = Mock()
+        tm.mm_processor.render_transcription_prompt.return_value = "<prompt>"
+        result = self._create_transcription(tm, _long_wav_bytes(65.0))
+
+        self.assertIsInstance(result, TranscriptionResponse, result)
+        self.assertEqual(result.text, "Good morning everyone and goodbye.")
+        self.assertEqual(result.usage.seconds, 65)
+        self.assertEqual(len(tm.requests), 3)
+        for req in tm.requests:
+            self.assertEqual(req.text, "<prompt>")
+            self.assertEqual(req.sampling_params["max_new_tokens"], 450)
+
     def test_chunked_fused_spaceless_script_not_space_joined(self):
         # zh/ja/th chunk texts carry no boundary whitespace; stitching must
         # not inject an ASCII space the model never emitted.
@@ -349,6 +377,54 @@ class TestLongAudioChunkedNonStreaming(CustomTestCase):
         self.assertEqual(len(tm.requests), 2)
 
 
+class TestTranscriptionPromptThroughTokenSpaceProcessor(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy", asr_max_concurrent_sessions=32),
+            role="tokenizer",
+        )
+
+    def test_qwen3_omni_prompt_renders_with_token_space_processor(self):
+        # --enable-token-space-processor serves Qwen3-Omni with a processor that
+        # is not a BaseMultimodalProcessor; it must render the same ASR turn.
+        hf_processor = Mock()
+        hf_processor.apply_chat_template.side_effect = lambda messages, **_: "".join(
+            "<|audio_pad|>" if part["type"] == "audio" else part["text"]
+            for part in messages[-1]["content"]
+        )
+        # The method only reads these fields, so a namespace stands in for the
+        # processor and its constructor's model and server setup.
+        mm_processor = SimpleNamespace(
+            _core=SimpleNamespace(
+                _processor=hf_processor, _tokenizer=hf_processor.tokenizer
+            ),
+            mm_tokens=SimpleNamespace(
+                audio_token="<|audio_pad|>",
+                audio_token_regex=re.compile(re.escape("<|audio_pad|>")),
+            ),
+        )
+        mm_processor.render_transcription_prompt = MethodType(
+            TokenSpaceSGLangProcessor.render_transcription_prompt, mm_processor
+        )
+        tm = _MockChunkTokenizerManager([])
+        tm.model_config.hf_config.architectures = [
+            "Qwen3OmniMoeForConditionalGeneration"
+        ]
+        tm.mm_processor = mm_processor
+        serving = OpenAIServingTranscription(tm)
+
+        adapted, _ = serving._convert_to_internal_request(
+            TranscriptionRequest(
+                model="m", language="en", audio_data=b"x", audio_duration_s=5.0
+            )
+        )
+        self.assertEqual(
+            adapted.text, "<|audio_pad|>Transcribe the English audio into text."
+        )
+
+
 class TestLongAudioChunkedStreaming(CustomTestCase):
     """_generate_long_audio_stream: chunks transcribed sequentially, deltas
     emitted in audio order, exactly one finish frame."""
@@ -363,8 +439,15 @@ class TestLongAudioChunkedStreaming(CustomTestCase):
             role="tokenizer",
         )
 
-    def _run_stream(self, results_per_request, fused=False, n_chunks=2):
+    def _run_stream(
+        self,
+        results_per_request,
+        fused=False,
+        n_chunks=2,
+        architecture="WhisperForConditionalGeneration",
+    ):
         tm = _MockChunkTokenizerManager(results_per_request)
+        tm.model_config.hf_config.architectures = [architecture]
         serving = OpenAIServingTranscription(tm)
         request = TranscriptionRequest(model="whisper", stream=True)
         if fused:
@@ -417,6 +500,16 @@ class TestLongAudioChunkedStreaming(CustomTestCase):
         # Both chunk requests were dispatched and streamed.
         self.assertEqual(len(tm.requests), 2)
         self.assertTrue(all(req.stream for req in tm.requests))
+
+    def test_speech_lm_stream_separates_chunks(self):
+        _, _, frames = self._run_stream(
+            [
+                [_chunk("Good"), _chunk("Good morning", finish="stop")],
+                [_chunk("everyone", finish="stop")],
+            ],
+            architecture="Gemma4ForConditionalGeneration",
+        )
+        self.assertEqual(_deltas_from_sse(frames), ["Good", " morning", " everyone"])
 
     def test_disconnect_between_chunks_stops_and_aborts(self):
         # Client disconnects after the first chunk: the second chunk is

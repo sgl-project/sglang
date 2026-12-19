@@ -29,6 +29,7 @@ from sglang.srt.multimodal.token_space_mm_process.processor import (
 from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
     TokenSpaceServingSpec,
 )
+from sglang.srt.multimodal.transcription_prompt import render_transcription_prompt
 from sglang.srt.multimodal.transport.feature_transport import MultimodalFeatureTransport
 from sglang.srt.runtime_context import get_exec, get_mm
 from sglang.srt.utils import is_cuda, is_cuda_alike
@@ -174,6 +175,18 @@ class TokenSpaceSGLangProcessor:
     def get_cuda_ipc_pool(self):
         # Shared with PositionalEmbedsTransport; the first call allocates the pool.
         return self._feature_transport.get_cuda_ipc_pool()
+
+    def render_transcription_prompt(self, prompt) -> str:
+        """The transcription server's ASR turn, rendered as the legacy processors do."""
+        cache = self.__dict__.setdefault("_transcription_prompt_cache", {})
+        if prompt not in cache:
+            cache[prompt] = render_transcription_prompt(
+                prompt,
+                processor=self._core._processor,
+                tokenizer=self._core._tokenizer,
+                mm_tokens=self.mm_tokens,
+            )
+        return cache[prompt]
 
     # Adapted from the device choice in sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data.
     def _serving_image_processor_device(self) -> Optional[str]:

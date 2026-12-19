@@ -58,6 +58,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
     resolve_hf_image_token_counts,
     retry_on_cpu_after_gpu_oom,
 )
+from sglang.srt.multimodal.transcription_prompt import render_transcription_prompt
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
     move_feature_to_cpu,
@@ -748,6 +749,23 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         if processor is None:
             return self._processor, self._tokenizer
         return processor, _tokenizer_of(processor)
+
+    def render_transcription_prompt(self, prompt) -> str:
+        """Render a transcription adapter's ASR turn with this model's chat template.
+
+        ``prompt`` is a ``TranscriptionPrompt``. The result is sent as the request
+        text, so the processor then handles it like any chat prompt carrying
+        audio. Rendered once per distinct prompt.
+        """
+        cache = self.__dict__.setdefault("_transcription_prompt_cache", {})
+        if prompt not in cache:
+            cache[prompt] = render_transcription_prompt(
+                prompt,
+                processor=self._processor,
+                tokenizer=self._tokenizer,
+                mm_tokens=self.mm_tokens,
+            )
+        return cache[prompt]
 
     def _preprocessing_competes_with_the_scheduler(self) -> bool:
         return preprocessing_competes_with_the_scheduler(
