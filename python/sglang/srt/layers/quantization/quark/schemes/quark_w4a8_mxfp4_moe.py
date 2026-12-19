@@ -54,6 +54,8 @@ if _use_aiter and not _use_gfx1250_w4a8:
 
 OCP_MX_BLOCK_SIZE = 32
 
+_warned_mori_full_recv = False
+
 
 class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
     """Quark MoE scheme for MXFP4 weights with static FP8 activations."""
@@ -369,6 +371,50 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             layer.w2_input_scale.max().to(torch.float32), requires_grad=False
         )
 
+        from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+
+        if hasattr(layer, "dispatcher") and get_moe_a2a_backend().is_mori():
+            self._check_mori_config(layer)
+            # Settle MORI's wire dtypes now: no MoE numerics reported = BF16
+            # dispatch; the combine dtype is BF16 too (checked above).
+            layer.dispatcher.set_quant_config({})
+
+    def _check_mori_config(self, layer: torch.nn.Module) -> None:
+        """Refuse, at load time, the MORI configurations _apply_gfx1250_mori was
+        not validated for (validated: EPv1, normal mode, IntraNode, BF16 both
+        ways, expert parallelism)."""
+        from sglang.srt.layers.moe.utils import get_deepep_mode, get_moe_a2a_backend
+        from sglang.srt.utils import get_bool_env_var
+
+        what = "gfx1250 W4A8 MoE with MORI"
+        if self.ep_expert_map is None:
+            raise NotImplementedError(f"{what} needs expert parallelism (--ep-size > 1)")
+        for name in ("SGLANG_MORI_DISPATCH_DTYPE", "SGLANG_MORI_COMBINE_DTYPE"):
+            value = getattr(envs, name).get().strip().lower()
+            if value not in ("", "auto", "bf16"):
+                # Dispatch: the experts quantize the received rows with the
+                # static FP8 input scale themselves. Combine: not validated.
+                raise NotImplementedError(f"{what} takes BF16 only; got {name}={value}")
+        # MORI EPv1 takes its IntraNode kernels up to 8 EP ranks and the
+        # inter-node kernels above that (moriep.py); only IntraNode is validated.
+        ep_size = getattr(layer, "moe_ep_size", 1)
+        if ep_size > 8:
+            raise NotImplementedError(
+                f"{what} is validated with MORI's IntraNode kernels only "
+                f"(EP size <= 8); got EP size {ep_size}"
+            )
+        if get_moe_a2a_backend().is_mori_epv2():
+            raise NotImplementedError(
+                f"{what} is validated on MORI EPv1 only; unset SGLANG_MORI_EP_V2"
+            )
+        if get_deepep_mode().enable_low_latency() or get_bool_env_var(
+            "MORI_ENABLE_SDMA", "false"
+        ):
+            raise NotImplementedError(
+                f"{what} is validated with --deepep-mode normal and without "
+                "MORI_ENABLE_SDMA only"
+            )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _use_gfx1250_w4a8:
             self._process_weights_gfx1250(layer)
@@ -493,6 +539,104 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
                 "QuarkW4A8MXFp4MoE is currently only supported with AITER."
             )
 
+    def _apply_gfx1250_mori(self, layer: torch.nn.Module, dispatch_output) -> CombineInput:
+        """gfx1250 experts on rows MORI EP dispatched to this rank.
+
+        MORI delivers each token once per destination rank with its full top-k
+        routing (GLOBAL expert ids, fp32 weights); rows from the received count
+        on are stale. The experts compute the router-weighted sum over this
+        rank's experts per received row, and MORI's combine (no weights) adds
+        the ranks' partial sums back onto the source tokens.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.aiter_mxfp4_w4a8_moe import (
+            aiter_w4a8_gfx1250_forward,
+        )
+        from sglang.srt.layers.moe.token_dispatcher import DispatchOutputChecker
+        from sglang.srt.layers.moe.token_dispatcher.moriep import (
+            MoriEPLLCombineInput,
+            MoriEPNormalCombineInput,
+        )
+
+        if dispatch_output.hidden_states_scale is not None or (
+            dispatch_output.hidden_states.dtype != torch.bfloat16
+        ):
+            raise NotImplementedError(
+                "gfx1250 W4A8 MoE takes BF16 MORI dispatch only (it quantizes with "
+                "the static FP8 input scale); got "
+                f"{dispatch_output.hidden_states.dtype} with "
+                f"{'a' if dispatch_output.hidden_states_scale is not None else 'no'} "
+                "scale. Unset SGLANG_MORI_DISPATCH_DTYPE."
+            )
+        cfg = self.moe_runner_config
+        if cfg.apply_router_weight_on_input:
+            raise NotImplementedError(
+                "gfx1250 W4A8 MoE with MORI: apply_router_weight_on_input"
+            )
+
+        x = dispatch_output.hidden_states
+        topk_ids = dispatch_output.topk_ids
+        topk_weights = dispatch_output.topk_weights
+        # The dispatcher's logical receive cap (SGLANG_MORI_RECV_BOUND or
+        # SGLANG_MORI_MOE_MAX_INPUT_TOKENS): combine reads only the received
+        # rows, so the rows past the cap need no output. A manual cap must cover
+        # every received row (the dispatcher's contract): combine reads that many.
+        recv_cap = dispatch_output.recv_cap
+        global _warned_mori_full_recv
+        if recv_cap == 0 and not _warned_mori_full_recv:
+            _warned_mori_full_recv = True
+            logger.warning(
+                "gfx1250 W4A8 MoE with MORI runs on MORI's whole receive buffer "
+                f"({x.shape[0]} rows): no receive cap for this batch. "
+                + (
+                    "SGLANG_MORI_RECV_BOUND is set but gave no cap (TBO, tp != ep, "
+                    "attention CP, unknown DP rows, or the batch fills the buffer)."
+                    if envs.SGLANG_MORI_RECV_BOUND.get()
+                    else "Set SGLANG_MORI_RECV_BOUND=1 or "
+                    "SGLANG_MORI_MOE_MAX_INPUT_TOKENS."
+                )
+            )
+        if 0 < recv_cap < x.shape[0]:
+            x = x[:recv_cap]
+            topk_ids = topk_ids[:recv_cap]
+            topk_weights = topk_weights[:recv_cap]
+        if x.shape[-1] != self.hidden_size:
+            x = x[..., : self.hidden_size]
+
+        alpha = cfg.gemm1_alpha if cfg.gemm1_alpha is not None else 1.702
+        limit = cfg.gemm1_clamp_limit or cfg.swiglu_limit or 7.0
+        output = aiter_w4a8_gfx1250_forward(
+            hidden_states=x,
+            router_logits=None,
+            topk=topk_ids.shape[-1],
+            w13_weight=layer.w13_weight,
+            w13_weight_scale=layer.w13_weight_scale,
+            w13_weight_bias=layer.w13_weight_bias,
+            a13_scale=layer.w13_input_scale,
+            w2_weight=layer.w2_weight,
+            w2_weight_scale=layer.w2_weight_scale,
+            w2_weight_bias=layer.w2_weight_bias,
+            a2_scale=layer.w2_input_scale,
+            gemm1_alpha=alpha,
+            gemm1_limit=limit,
+            expert_map=self.ep_expert_map,
+            num_local_experts=self.num_local_experts,
+            dispatched=(
+                topk_ids,
+                topk_weights,
+                dispatch_output.num_recv_tokens_per_expert,
+            ),
+        )
+        combine_cls = (
+            MoriEPLLCombineInput
+            if DispatchOutputChecker.format_is_deepep_ll(dispatch_output)
+            else MoriEPNormalCombineInput
+        )
+        return combine_cls(
+            hidden_states=output,
+            topk_ids=dispatch_output.origin_topk_ids,
+            topk_weights=dispatch_output.origin_topk_weights,
+        )
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -506,6 +650,11 @@ class QuarkW4A8MXFp4MoE(QuarkMoEScheme):
             )
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
             from sglang.srt.layers.moe.topk import TopKOutputChecker
+
+            # MORI's dispatch outputs (normal and low latency) carry the source
+            # routing for combine: moe_runner/aiter.py _is_mori_dispatch_output.
+            if hasattr(dispatch_output, "origin_topk_ids"):
+                return self._apply_gfx1250_mori(layer, dispatch_output)
 
             topk_output = dispatch_output.topk_output
             if TopKOutputChecker.format_is_bypassed(topk_output):
