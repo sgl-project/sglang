@@ -1557,6 +1557,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        # Retractions are reported per batch. Discard the last batch's snapshot.
+        self.stats.num_retracted_reqs = 0
         # The cap can change while idle, through /set_internal_state.
         self._calculate_utilization()
         self._update_queue_stats(priority_enabled)

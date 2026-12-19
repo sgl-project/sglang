@@ -1000,6 +1000,24 @@ class TestIdleMetrics(CustomTestCase):
             ),
         )
 
+    def test_idle_does_not_republish_previous_retractions(self):
+        self.reporter.current_scheduler_metrics_enabled = True
+        self.reporter.stats.num_retracted_reqs = 3
+        self.reporter.num_retracted_reqs = 2
+        published = []
+        self.reporter.metrics_collector.log_stats = lambda stats: published.append(
+            stats.num_retracted_reqs
+        )
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.metrics_reporter.time.perf_counter",
+            return_value=131.0,
+        ):
+            self.reporter._maybe_log_idle_metrics()
+
+        self.assertEqual(published, [0])
+        self.assertEqual(self.reporter.num_retracted_reqs, 2)
+
     def test_idle_publishes_refreshed_kv_metrics(self):
         self.reporter.current_scheduler_metrics_enabled = True
         self.scheduler.disagg_decode_prealloc_queue = types.SimpleNamespace(
