@@ -38,11 +38,22 @@ class MooncakeTestServices:
         self.device = device if device is not None else self._default_device(protocol)
         self.local_hostname = local_hostname or "127.0.0.1"
 
-        self.master_port = find_available_port(50051)
-        self.master_metrics_port = find_available_port(9003)
-        self.metadata_port = find_available_port(8080)
-        self.store_port = find_available_port(50052)
-        self.store_http_port = find_available_port(8081)
+        # The bases overlap (50051/50052, 8080/8081) and nothing binds until
+        # start(), so draws must exclude each other or two services can share one.
+        taken: set[int] = set()
+
+        def pick_port(base_port: int) -> int:
+            port = find_available_port(base_port)
+            while port in taken:
+                port = find_available_port(base_port)
+            taken.add(port)
+            return port
+
+        self.master_port = pick_port(50051)
+        self.master_metrics_port = pick_port(9003)
+        self.metadata_port = pick_port(8080)
+        self.store_port = pick_port(50052)
+        self.store_http_port = pick_port(8081)
 
         self.metadata_process = None
         self.master_process = None
