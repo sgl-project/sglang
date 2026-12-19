@@ -2362,6 +2362,13 @@ class Envs:
     # a deepseek-recipe tier name or an integer budget in [1, 100]; unset ->
     # deepseek-recipe's default.
     SGLANG_DSV41_REASONING_EFFORT = EnvStr(None)
+    # DeepSeek-V4.1-Flash-1214 non-BOS MoE router guard: masks the 22 BOS-spine
+    # massive-activation experts (19 layers in L15..L37, 0.143% of routed experts)
+    # for non-BOS tokens while leaving BOS (token_id == bos_token_id) untouched.
+    # "auto" enables only for DeepSeek-V4.1-Flash-1214 checkpoints (40 layers,
+    # 384 experts, "1214" in checkpoint basename or served_model_name);
+    # "0"/"false"/"off" disables; "1"/"true"/"on" force-enables (for renamed paths).
+    SGLANG_DSV41_NON_BOS_EXPERT_GUARD = EnvStr("auto")
     # Quantize the SWA fp8 KV cache from bf16-rounded values (matches
     # trainer-side QAT and the DSA-CP path) instead of fp32 registers.
     SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE = EnvBool(False)
