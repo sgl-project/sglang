@@ -3029,12 +3029,15 @@ class Envs:
     # that depth up, the queue takes only requests whose media it admitted in
     # the last minute (a video's sibling prompts), so its top slots go to media
     # already in progress. New media turned away there gets a 429, counted as
-    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
-    # answers 503. 0 keeps per-request admission.
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue
+    # answers 503 by default. 0 keeps per-request admission.
     SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
     # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
     # stage queue shares (8192 by default).
     SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
+    # Rust frontend: report a full MM queue (including exhausted MM offload
+    # permits) as load shedding, without changing admission or other stages.
+    SGLANG_MM_QUEUE_FULL_SHED = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon
