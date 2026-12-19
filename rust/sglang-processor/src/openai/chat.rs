@@ -18,6 +18,7 @@ use super::request::{
     lora_path, one, usage_flags, yes,
 };
 use super::tag::kimi_k3::auto_tool_call_tag;
+use super::tag::strip_excludes;
 use super::wire::{
     Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
     logprobs_length, now, unary_reply,
@@ -588,20 +589,19 @@ pub fn lower_chat(
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
     // tests the constraints by truthiness, so empty strings are unset.
+    // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
+    let think_tokens = parser
+        .map(|config| config.think_tokens())
+        .unwrap_or_default();
+    let strip: Vec<&str> = think_tokens.into_iter().filter(|t| !t.is_empty()).collect();
     if let (Some((tool_parser, _)), Some(definitions)) = (&tool_parsing, &tool_definitions)
         && tool_parser == "kimi_k3"
         && [&sampling.regex, &sampling.ebnf, &sampling.json_schema]
             .iter()
             .all(|value| value.as_deref().is_none_or(str::is_empty))
+        && let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)?
     {
-        // `strip_structural_tag_excludes`: the reasoning parser owns the think tokens.
-        let strip = parser
-            .map(|config| config.think_tokens())
-            .unwrap_or_default();
-        let strip: Vec<&str> = strip.into_iter().filter(|t| !t.is_empty()).collect();
-        if let Some(tag) = auto_tool_call_tag(definitions, parallel_tool_calls, &strip)? {
-            sampling.structural_tag = Some(python_json(&tag, true));
-        }
+        sampling.structural_tag = Some(python_json(&tag, true));
     }
     if let Some(tools) = &tools {
         let constrained = [
@@ -616,7 +616,8 @@ pub fn lower_chat(
             Some(ToolConstraint::JsonSchema(schema)) => {
                 sampling.json_schema = Some(python_json(&schema, true));
             }
-            Some(ToolConstraint::StructuralTag(tag)) => {
+            Some(ToolConstraint::StructuralTag(mut tag)) => {
+                strip_excludes(&mut tag, &strip);
                 sampling.structural_tag = Some(python_json(&tag, true));
             }
             None => {}

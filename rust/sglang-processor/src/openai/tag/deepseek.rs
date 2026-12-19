@@ -6,7 +6,8 @@
 use serde_json::Value;
 
 use super::{
-    const_string, json_schema, sequence, structural_tag, tag, tags_with_separator, triggered_tags,
+    Calls, Function, const_string, function_parameters, json_schema, sequence, structural_tag, tag,
+    tags_with_separator, triggered_tags,
 };
 use crate::openai::Unsupported;
 
@@ -49,22 +50,11 @@ pub(in crate::openai) fn deepseek_dsml(
     }
 }
 
-/// The calls a tag allows.
-pub(in crate::openai) enum Calls<'a> {
-    Required,
-    Named(&'a str),
-    Auto,
-}
-
-/// `(name, parameters, strict)` of a declared tool.
-pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, Option<bool>);
-
 /// `None` when the tag adds no constraint: `auto` without strict tools.
 ///
 /// # Errors
-/// Strict tools next to non-strict ones, which recipe rejects, and what this
-/// port does not reproduce: `parameters: true`, which Python fails on, and
-/// `$ref`s into the root structure, which `localize_root_refs` rewrites.
+/// Strict tools next to non-strict ones, which recipe rejects, and the
+/// parameters [`function_parameters`] does not reproduce.
 pub(in crate::openai) fn deepseek_tool_tag(
     dsml: &Dsml,
     calls: Calls<'_>,
@@ -116,45 +106,18 @@ fn calls_block(dsml: &Dsml, calls: Value) -> Value {
     ])
 }
 
-/// `_get_function_parameters`: a tool that is explicitly not strict, or has
-/// no parameters, takes any arguments.
 fn invoke(
     dsml: &Dsml,
     name: &str,
     parameters: &Value,
     strict: Option<bool>,
 ) -> Result<Value, Unsupported> {
-    let schema = match parameters {
-        _ if strict == Some(false) => Value::Bool(true),
-        Value::Null => Value::Bool(true),
-        Value::Object(_) if !has_root_structure_ref(parameters) => parameters.clone(),
-        _ => return Err(Unsupported("tool_definition")),
-    };
     let begin = format!("{}\"{name}\">\n", dsml.invoke_open);
     Ok(tag(
         &begin,
-        json_schema(schema, dsml.style),
+        json_schema(function_parameters(parameters, strict)?, dsml.style),
         dsml.invoke_close,
     ))
-}
-
-/// `is_root_structure_ref` anywhere in `schema`.
-fn has_root_structure_ref(schema: &Value) -> bool {
-    match schema {
-        Value::Object(map) => {
-            let root_ref = map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .is_some_and(|reference| {
-                    (reference == "#" || reference.starts_with("#/"))
-                        && !reference.starts_with("#/$defs/")
-                        && !reference.starts_with("#/definitions/")
-                });
-            root_ref || map.values().any(has_root_structure_ref)
-        }
-        Value::Array(items) => items.iter().any(has_root_structure_ref),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
