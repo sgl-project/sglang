@@ -57,6 +57,11 @@ from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_utils import dequant_mxfp4
+from sglang.srt.layers.quantization.gfx1250_dense_fp8 import (
+    dense_fp8_enabled,
+    dense_fp8_o_proj_enabled,
+    use_dense_fp8,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -366,6 +371,12 @@ def moe_impl(layer_id: int, hidden_states: torch.Tensor) -> torch.Tensor:
     return final_hidden_states
 
 
+def _num_tokens(hidden_states) -> int:
+    return (
+        hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+    ).shape[0]
+
+
 class GptOssAttention(nn.Module):
     def __init__(
         self,
@@ -441,6 +452,10 @@ class GptOssAttention(nn.Module):
             params_dtype=params_dtype,
             prefix=add_prefix("o_proj", prefix),
         )
+        if dense_fp8_enabled():
+            use_dense_fp8(self.qkv_proj)
+        if dense_fp8_o_proj_enabled():
+            use_dense_fp8(self.o_proj)
 
         self.rotary_emb = get_rope(
             self.head_dim,
@@ -470,7 +485,8 @@ class GptOssAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ):
-        if hidden_states.shape[0] == 0:
+        # (x_fp8, x_scale) when the input norm quantized it (SGLANG_GFX1250_GPT_OSS_DENSE_FP8).
+        if _num_tokens(hidden_states) == 0:
             return hidden_states, forward_batch, None
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
@@ -580,6 +596,7 @@ class GptOssDecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
+        self.dense_fp8 = dense_fp8_enabled()
 
     @staticmethod
     def stage_facts(config: GptOssConfig, layer_id: int):
@@ -603,11 +620,21 @@ class GptOssDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
         capture_output=None,
     ) -> torch.Tensor:
+        # The FP8 qkv_proj takes the quantized read or a BF16 input (a fusion that
+        # completes the sum with the read returns BF16).
+        attn_quant = (
+            "fp8_per_token"
+            if self.dense_fp8 and self.attn_boundary.reads_quantized(forward_batch)
+            else ""
+        )
         hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture=capture_output
+            hidden_states,
+            forward_batch,
+            capture=capture_output,
+            **({"quant_format": attn_quant} if attn_quant else {}),
         )
 
-        if hidden_states.shape[0] != 0:
+        if _num_tokens(hidden_states) != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,
