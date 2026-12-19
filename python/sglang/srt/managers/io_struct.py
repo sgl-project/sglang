@@ -2194,6 +2194,16 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class KVControlReqInput(BaseReq, kw_only=True):
+    request_id: str
+    command: Any  # Validated in kv_control.service before scheduler IPC
+
+
+class KVControlReqOutput(BaseReq, kw_only=True):
+    request_id: str
+    result: Dict[str, Any]
+
+
 class CheckpointReqType(Enum):
     # Also reports whether PREPARE would be refused, changing nothing.
     STATE = 1

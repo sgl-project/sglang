@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+import time
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
@@ -63,6 +64,7 @@ from sglang.srt.utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.managers.kv_control.service import KVControlService
     from sglang.srt.managers.scheduler_components.request_retirer import (
         RequestRetirer,
     )
@@ -108,6 +110,7 @@ class SchedulerRequestReceiver:
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    kv_control: Optional[KVControlService] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -162,7 +165,17 @@ class SchedulerRequestReceiver:
         if recv_reqs and self.mm_receiver is None:
             _drop_tokenized_input_text(recv_reqs)
 
+        # Only the ingress rank samples time. Deadlines and TTLs must take
+        # effect at the same request boundary on every owner of the TP cache.
+        if (
+            self.kv_control is not None
+            and get_parallel().tp_rank == 0
+            and (recv_reqs or local_reqs or self.kv_control.has_background_work)
+        ):
+            recv_reqs = [time.monotonic(), *(recv_reqs or ())]
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+        if self.kv_control is not None and recv_reqs:
+            self.kv_control.tp_time = recv_reqs.pop(0)
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
