@@ -428,6 +428,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.captured_req_width,
             gathered_buffer_required=self.require_gathered_buffer,
         )
+        if (
+            not self.disable_padding
+            and self.capture_forward_mode
+            in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+            and hasattr(model_runner.model, "extra_decode_cuda_graph_bs")
+        ):
+            extra_bs = model_runner.model.extra_decode_cuda_graph_bs(
+                self.capture_bs, self.captured_req_width
+            )
+            if extra_bs:
+                self.capture_bs = sorted(set(self.capture_bs) | set(extra_bs))
+                if self.compile_bs:
+                    max_compile_bs = max(self.compile_bs)
+                    self.compile_bs = sorted(
+                        set(self.compile_bs)
+                        | {bs for bs in extra_bs if bs <= max_compile_bs}
+                    )
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)

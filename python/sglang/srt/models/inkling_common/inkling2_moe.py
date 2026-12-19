@@ -376,8 +376,14 @@ class Inkling2Experts(nn.Module):
         assert order == getattr(scale, "mfma_order", False), name
         return order
 
-    def _mega_covers(self, low, high):
-        return self.mega is not None and (low > high or self.mega.min_tokens <= low)
+    def _mega_covers(self, low, high, *, decode: bool = False):
+        if self.mega is None:
+            return False
+        if low > high:
+            return True
+        if decode and self.mega.min_batch_size > 1:
+            return False
+        return self.mega.min_tokens <= low
 
     def prepare_routed_exchange(self):
         if self.ep_size == 1 or self.use_marlin or self.hip:
@@ -387,7 +393,7 @@ class Inkling2Experts(nn.Module):
         min_routed_tokens = -(-ROUTED_EXCHANGE_MIN_ROWS // self.top_k)
         if not (
             envs.SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE.get()
-            or self._mega_covers(min_routed_tokens, routed_tokens)
+            or self._mega_covers(min_routed_tokens, routed_tokens, decode=True)
         ):
             prepare_routed_exchange(group, self.max_routed_ids, hidden)
         prefill_tokens = min(cutedsl_moe_max_num_tokens(), PREFILL_EXCHANGE_MAX_TOKENS)
@@ -469,6 +475,7 @@ class Inkling2Experts(nn.Module):
             l2=l2,
             kwargs=kwargs,
             min_tokens=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get(),
+            min_batch_size=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE.get(),
             max_tokens=max_tokens,
             local_input=envs.SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT.get(),
             buffer=_mega_moe_buffer(
@@ -488,14 +495,31 @@ class Inkling2Experts(nn.Module):
         start = min(self.ep_rank * per_rank, tokens)
         return start, min(tokens - start, per_rank)
 
-    def mega_local_input_rows(self, tokens):
+    def _should_use_mega_moe(self, num_tokens: int, forward_batch=None) -> bool:
+        """Pure-Python dispatch gate on capture-time token count, forward mode,
+        and batch size so CUDA graph capture records the right MoE path per bs."""
+        if self.mega is None or num_tokens < self.mega.min_tokens:
+            return False
+        if (
+            self.mega.min_batch_size > 1
+            and forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and forward_batch.batch_size < self.mega.min_batch_size
+        ):
+            return False
+        return True
+
+    def mega_local_input_rows(self, tokens, forward_batch=None):
         """mega_token_slice(tokens) if the MoE input is needed for those rows only."""
         if (
             self._marlin
             or self._lacks_routed_kernels
-            or self.mega is None
+            or not self._should_use_mega_moe(tokens, forward_batch)
             or not self.mega.local_input
-            or not self.mega.min_tokens <= tokens <= self.mega.max_tokens * self.ep_size
+            or tokens > self.mega.max_tokens * self.ep_size
         ):
             return None
         start, count = self.mega_token_slice(tokens)
@@ -659,7 +683,7 @@ class Inkling2Experts(nn.Module):
                 self.w2_scale, out=self.w2_cute_scale
             )
 
-    def forward(self, x, weights, ids, combine=True):
+    def forward(self, x, weights, ids, combine=True, forward_batch=None):
         if x.shape[0] == 0:
             return x
         if self.uses_hip_path():
@@ -683,7 +707,7 @@ class Inkling2Experts(nn.Module):
                 f"w13 {tuple(self.w13_weight.shape)} {self.w13_weight.dtype}, "
                 f"w2 {tuple(self.w2_weight.shape)} {self.w2_weight.dtype}"
             )
-        if self.mega is not None and self.mega.min_tokens <= x.shape[0]:
+        if self._should_use_mega_moe(x.shape[0], forward_batch):
             return self._forward_mega(x, weights, ids, combine)
         # ROCm: BF16 experts take the grouped Triton path below (no routed or
         # prefill exchange, which are CUDA-only).
@@ -1593,11 +1617,11 @@ class Inkling2MoE(nn.Module):
             config, config.n_routed_experts, checkpoint_prefix, quant_config
         )
 
-    def local_input_rows(self, tokens, combine):
+    def local_input_rows(self, tokens, combine, forward_batch=None):
         """(start, count) of the MoE-input rows this rank needs, or None for all."""
         if not combine or get_parallel().moe_tp_size > 1:
             return None
-        return self.experts.mega_local_input_rows(tokens)
+        return self.experts.mega_local_input_rows(tokens, forward_batch=forward_batch)
 
     def forward(self, x, forward_batch=None, combine=True, total_tokens=None):
         """combine=False may return a RoutedOutput instead of the combined output.
@@ -1641,8 +1665,10 @@ class Inkling2MoE(nn.Module):
                 x, weights, ids, combine, tokens=total_tokens
             )
         if not combine and get_parallel().moe_tp_size == 1:
-            return self.experts(x, weights, ids, combine=False)
-        out = self.experts(x, weights, ids)
+            return self.experts(
+                x, weights, ids, combine=False, forward_batch=forward_batch
+            )
+        out = self.experts(x, weights, ids, forward_batch=forward_batch)
         if get_parallel().moe_tp_size > 1:
             out = all_reduce(out, get_parallel().moe_tp_group)
         return out

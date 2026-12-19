@@ -347,6 +347,164 @@ def test_mega_nvfp4_padding_matches_padded_checkpoint():
     assert not again[2].any()
 
 
+def _make_mega_dispatch_experts(*, min_tokens=16, min_batch_size=2, max_tokens=4096):
+    experts = moe.Inkling2Experts.__new__(moe.Inkling2Experts)
+    nn.Module.__init__(experts)
+    experts.hip = False
+    experts.quantize_w13 = True
+    experts.quantize_w2 = True
+    experts.native_sm120 = False
+    experts._marlin = {}
+    experts._lacks_routed_kernels = False
+    experts._routed_kernels = torch.uint8
+    experts.ep_size = 4
+    experts.ep_rank = 0
+    experts.top_k = 8
+    experts.max_routed_ids = 4096
+    experts.mega = SimpleNamespace(
+        min_tokens=min_tokens,
+        min_batch_size=min_batch_size,
+        max_tokens=max_tokens,
+        local_input=True,
+    )
+    return experts
+
+
+@pytest.mark.parametrize(
+    "mode,batch_size,tokens,min_batch_size,expected",
+    [
+        # Decode & MTP verify: bs == 1 stays on routed kernels even when tokens >= min_tokens.
+        (ForwardMode.DECODE, 1, 16, 2, "routed"),
+        (ForwardMode.TARGET_VERIFY, 1, 16, 2, "routed"),
+        (ForwardMode.TARGET_VERIFY, 1, 32, 2, "routed"),
+        # Decode & MTP verify: bs >= 2 uses MegaMoE once tokens >= min_tokens.
+        (ForwardMode.DECODE, 2, 16, 2, "mega"),
+        (ForwardMode.TARGET_VERIFY, 2, 16, 2, "mega"),
+        (ForwardMode.TARGET_VERIFY, 4, 32, 2, "mega"),
+        # Below min_tokens stays on routed kernels regardless of batch_size.
+        (ForwardMode.DECODE, 4, 8, 2, "routed"),
+        (ForwardMode.TARGET_VERIFY, 2, 8, 2, "routed"),
+        # Prefill / extend is never blocked by min_batch_size (bs == 1 uses MegaMoE).
+        (ForwardMode.EXTEND, 1, 16, 2, "mega"),
+        (ForwardMode.EXTEND, 1, 256, 2, "mega"),
+        (ForwardMode.MIXED, 1, 64, 2, "mega"),
+        # Setting min_batch_size=1 disables the batch-size gate for bs == 1.
+        (ForwardMode.DECODE, 1, 16, 1, "mega"),
+        (ForwardMode.TARGET_VERIFY, 1, 16, 1, "mega"),
+        # Without forward_batch, falls back to token-only gating.
+        (None, None, 16, 2, "mega"),
+        (None, None, 8, 2, "routed"),
+    ],
+)
+def test_mega_moe_batch_size_gated_dispatch(
+    mode, batch_size, tokens, min_batch_size, expected
+):
+    experts = _make_mega_dispatch_experts(min_tokens=16, min_batch_size=min_batch_size)
+    called = []
+    experts._forward_mega = lambda x, w, ids, combine: (
+        called.append(("mega", x.shape[0], combine)) or x
+    )
+    experts._forward_routed = lambda x, w, ids, combine: (
+        called.append(("routed", x.shape[0], combine)) or x
+    )
+    x = torch.zeros(tokens, 16, dtype=torch.bfloat16)
+    weights = torch.ones(tokens, 8, dtype=torch.float32)
+    ids = torch.zeros(tokens, 8, dtype=torch.int32)
+    forward_batch = (
+        None
+        if mode is None
+        else SimpleNamespace(forward_mode=mode, batch_size=batch_size)
+    )
+
+    out = experts(x, weights, ids, combine=False, forward_batch=forward_batch)
+    assert out is x
+    assert called == [(expected, tokens, False)]
+
+
+def test_inkling2_moe_threads_forward_batch_and_local_input_rows(monkeypatch):
+    from sglang.srt.environ import envs
+
+    assert envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE.get() == 2
+    with envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE.override(4):
+        assert envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE.get() == 4
+
+    monkeypatch.setattr(
+        moe, "get_parallel", lambda: SimpleNamespace(moe_tp_size=1, moe_ep_size=4)
+    )
+    experts = _make_mega_dispatch_experts(min_tokens=16, min_batch_size=2)
+    dispatched = []
+    experts._forward_mega = lambda x, w, ids, combine: (
+        dispatched.append(("mega", combine)) or x
+    )
+    experts._forward_routed = lambda x, w, ids, combine: (
+        dispatched.append(("routed", combine)) or x
+    )
+
+    layer_moe = moe.Inkling2MoE.__new__(moe.Inkling2MoE)
+    nn.Module.__init__(layer_moe)
+    layer_moe.experts = experts
+    layer_moe.gate = lambda x: (
+        torch.ones(x.shape[0], 8, dtype=torch.float32),
+        torch.zeros(x.shape[0], 8, dtype=torch.int32),
+    )
+
+    x = torch.zeros(16, 16, dtype=torch.bfloat16)
+    bs1_verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=1)
+    bs2_verify = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=2)
+    layer_moe(x, forward_batch=bs1_verify, combine=False)
+    layer_moe(x, forward_batch=bs2_verify, combine=True)
+    assert dispatched == [("routed", False), ("mega", True)]
+
+    # local_input_rows respects min_batch_size for decode, keeps prefill enabled.
+    large_tokens = moe.MEGA_MOE_LOCAL_INPUT_MIN_ROWS * 4
+    bs1_decode = SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=1)
+    bs2_decode = SimpleNamespace(forward_mode=ForwardMode.DECODE, batch_size=2)
+    bs1_extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND, batch_size=1)
+    assert layer_moe.local_input_rows(large_tokens, True, bs1_decode) is None
+    assert layer_moe.local_input_rows(large_tokens, True, bs2_decode) == (
+        0,
+        moe.MEGA_MOE_LOCAL_INPUT_MIN_ROWS,
+    )
+    assert layer_moe.local_input_rows(large_tokens, True, bs1_extend) == (
+        0,
+        moe.MEGA_MOE_LOCAL_INPUT_MIN_ROWS,
+    )
+
+    # _mega_covers keeps routed exchange prepared when decode is batch-size gated.
+    assert not experts._mega_covers(16, 512, decode=True)
+    assert experts._mega_covers(16, 512, decode=False)
+    experts.mega.min_batch_size = 1
+    assert experts._mega_covers(16, 512, decode=True)
+
+
+def test_extra_decode_cuda_graph_bs_preserves_routed_bucket_below_min_batch_size():
+    from sglang.srt.models.inkling2 import Inkling2ForConditionalGeneration
+
+    model = Inkling2ForConditionalGeneration.__new__(Inkling2ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.experts = _make_mega_dispatch_experts(min_tokens=16, min_batch_size=2)
+
+    # Smallest configured bucket (bs=2, 2*8=16 >= min_tokens) would capture MegaMoE:
+    # keep bs=1 so a single live request replays a routed CUDA graph.
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=8) == [1]
+    # Already has a bucket below min_batch_size: no extra bucket needed.
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=8) == []
+    # Smallest bucket is below min_tokens (2*4=8 < 16), so bs=2 is already routed.
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=4) == []
+    # Higher min_batch_size adds min_batch_size - 1 to cover all sub-threshold batches,
+    # even when smaller buckets already exist below min_batch_size - 1.
+    model.experts.mega.min_batch_size = 3
+    assert model.extra_decode_cuda_graph_bs([4, 8], req_width=8) == [2]
+    model.experts.mega.min_batch_size = 4
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=8) == [3]
+    assert model.extra_decode_cuda_graph_bs([1, 2, 3, 4, 8], req_width=8) == []
+    assert model.extra_decode_cuda_graph_bs([1, 2], req_width=8) == []
+    assert model.extra_decode_cuda_graph_bs([1, 2, 4, 8], req_width=2) == []
+    # Gate disabled (min_batch_size=1): no extra bucket.
+    model.experts.mega.min_batch_size = 1
+    assert model.extra_decode_cuda_graph_bs([2, 4, 8], req_width=8) == []
+
+
 @pytest.fixture
 def logits_runtime(monkeypatch):
     monkeypatch.setattr(logits_module, "lm_head_vp_group", lambda: None)
