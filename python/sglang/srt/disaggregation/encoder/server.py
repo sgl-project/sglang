@@ -10,6 +10,7 @@ import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from itertools import accumulate
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import msgspec
@@ -1071,14 +1072,18 @@ class MMEncoder:
             else:
                 sub_feature = mm_feature[list(indices)]
         else:
-            feature_slices = []
-            offsets = [0]
-            curr = 0
-            for grid in grid_thw:
-                curr += self.preprocessor.get_num_patches(grid, modality)
-                offsets.append(curr)
-            for idx in indices:
-                feature_slices.append(mm_feature[offsets[idx] : offsets[idx + 1]])
+            # Hashing and encoding cache misses slice the same packed batch.
+            offsets = preprocess_result.patch_offsets
+            if offsets is None:
+                counts = (
+                    self.preprocessor.get_num_patches(grid, modality)
+                    for grid in grid_thw
+                )
+                offsets = tuple(accumulate(counts, initial=0))
+                preprocess_result.patch_offsets = offsets
+            feature_slices = [
+                mm_feature[offsets[idx] : offsets[idx + 1]] for idx in indices
+            ]
             if not split_kimi_k3_images:
                 sub_feature = (
                     feature_slices[0]

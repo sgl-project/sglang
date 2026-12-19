@@ -10,7 +10,7 @@ import asyncio
 import concurrent.futures
 import functools
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Callable, List, Optional, Tuple, Union
 
@@ -100,6 +100,9 @@ class EncoderPreprocessResult:
     mm_inputs: dict
     grid_thw: Union[torch.Tensor, List]
     token_counts: List[int]
+    patch_offsets: Optional[Tuple[int, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 class EncoderPreprocessor:
