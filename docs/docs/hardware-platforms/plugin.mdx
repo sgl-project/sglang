@@ -116,6 +116,8 @@ Anything your hardware needs in order to be correct belongs on the `Platform` su
 
 A plugin shipped in the selected platform's own distribution is treated as part of that platform's contract: a failure to load it, to run its callback, or to apply any hook it registered aborts startup rather than leaving the platform half-initialized. Plugins from any other installed package stay best-effort, so a broken third party cannot take the server down. An explicit `SGLANG_PLUGINS` allowlist can disable any general plugin, including one from the selected platform package; required hardware setup therefore belongs in `init_backend()`.
 
+SRT general plugins (`sglang.srt.plugins`) are best-effort for discovery, import, and callback execution by default, while registered hooks are required by default (`required=True`): if a required hook is never applied—because its target fails to apply, or because it is registered after an earlier `apply_hooks()` call already patched that target—`load_plugins()` aborts startup with an error naming the plugin and the cause. Pass `required=False` to opt an individual hook out (see "Required hooks and hook status" under Registration API). To make entire plugins required, list their entry-point names in `SGLANG_REQUIRED_PLUGINS`; startup then also aborts when a listed plugin has no entry point, is excluded by `SGLANG_PLUGINS` or `SGLANG_PLATFORM`, fails to import, raises in its callback, or has any unapplied hook (including `required=False`).
+
 ### Plugin Loading Flow
 
 Each runtime has a process-local hook registry. SRT retains its single
@@ -475,7 +477,7 @@ python -c "from sglang.srt.platforms import current_platform; print(current_plat
     </tr>
     <tr>
       <td><code>get_torch_distributed_backend_str()</code></td>
-      <td>Lookup by device type, <code>"gloo"</code> otherwise</td>
+      <td>Lookup by device type, <code>{"\"gloo\""}</code> otherwise</td>
       <td><strong>Active</strong></td>
       <td>Distributed backend string (e.g. "nccl", "hccl")</td>
     </tr>
@@ -589,7 +591,7 @@ field defaults to the conservative answer.
     <tr>
       <td><code>prefill_only_noop_kv_pool</code></td>
       <td><code>False</code></td>
-      <td><code>--prefill-only-disable-kv-cache</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
+      <td><code>{"--prefill-only-disable-kv-cache"}</code> accepts the platform and swaps in <code>NoOpMHATokenToKVPool</code>. Set it to True only if the platform builds its plain MHA KV pool through core's <code>_build_mha_kv_pool</code> (its pool class comes from <code>get_mha_kv_pool_cls()</code>); otherwise the server refuses to start.</td>
     </tr>
   </tbody>
 </table>
@@ -623,17 +625,17 @@ field defaults to the conservative answer.
     <tr>
       <td><code>get_speculative_graph_runner_cls(algorithm, phase)</code></td>
       <td><code>return None</code></td>
-      <td>EAGLE draft graph runner for <code>"draft_decode"</code> or <code>"draft_extend"</code> on the built-in worker, constructed like the built-in runner for that phase. <code>None</code> runs the phase eagerly; not consulted when <code>capabilities.graph_capture</code> is False.</td>
+      <td>EAGLE draft graph runner for <code>{"\"draft_decode\""}</code> or <code>{"\"draft_extend\""}</code> on the built-in worker, constructed like the built-in runner for that phase. <code>None</code> runs the phase eagerly; not consulted when <code>capabilities.graph_capture</code> is False.</td>
     </tr>
     <tr>
       <td><code>get_speculative_worker_cls(algorithm)</code></td>
       <td><code>return None</code></td>
-      <td>Worker class that replaces the built-in speculative worker, for any algorithm. It is constructed with the built-in worker&#39;s keyword arguments, must expose the same scheduler-facing interface, and must reject flags it cannot serve (such as multi-layer EAGLE). <code>--speculative-adaptive</code> falls back to static parameters with a platform worker, since only the built-in worker implements it. EAGLE, EAGLE3, NEXTN (asked as <code>"EAGLE"</code>) and STANDALONE also require <code>supports_speculative_algorithm(algorithm)</code> to return True.</td>
+      <td>Worker class that replaces the built-in speculative worker, for any algorithm. It is constructed with the built-in worker&#39;s keyword arguments, must expose the same scheduler-facing interface, and must reject flags it cannot serve (such as multi-layer EAGLE). <code>{"--speculative-adaptive"}</code> falls back to static parameters with a platform worker, since only the built-in worker implements it. EAGLE, EAGLE3, NEXTN (asked as <code>{"\"EAGLE\""}</code>) and STANDALONE also require <code>supports_speculative_algorithm(algorithm)</code> to return True.</td>
     </tr>
     <tr>
-      <td><code>get_kv_pool_cls(kind=...)</code></td>
+      <td><code>{"get_kv_pool_cls(kind=...)"}</code></td>
       <td><code>return None</code></td>
-      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>"mha"</code> / <code>"mla"</code> / <code>"dsa"</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
+      <td>Return this platform&#39;s KV pool class for <code>kind</code> in <code>{"\"mha\""}</code> / <code>{"\"mla\""}</code> / <code>{"\"dsa\""}</code>, or <code>None</code> for the in-tree class. The class must subclass <code>MHATokenToKVPool</code> / <code>MLATokenToKVPool</code> / <code>DSATokenToKVPool</code>; core constructs it with exactly the keyword arguments the in-tree class receives, at every site the in-tree class is built (standalone, inside the SWA composite, as the hybrid-linear full-attention leaf). Override <code>_create_buffers</code> to change how the backing storage is carved -- addressing, index translation and PD registration stay core&#39;s. If you override <code>_create_buffers</code> entirely you also own <code>_kv_buffer_descs</code> (PD transfer and post-capture backing read it); override <code>_create_buffers_normal</code> or <code>_kv_buffer_shapes</code> instead to keep the base descriptors, which require the leading buffer axis to be tokens or pages. The in-tree pool allocates on <code>device</code> and is correct on any torch device, so most platforms return <code>None</code>.</td>
     </tr>
     <tr>
       <td><code>supports_kv_cache_dtype(kv_cache_dtype)</code></td>
@@ -652,18 +654,18 @@ field defaults to the conservative answer.
     </tr>
     <tr>
       <td><code>get_compile_backend(mode)</code></td>
-      <td><code>"inductor"</code></td>
+      <td><code>{"\"inductor\""}</code></td>
       <td>Compilation backend string</td>
     </tr>
     <tr>
       <td><code>get_dispatch_key_name()</code></td>
-      <td><code>"native"</code></td>
+      <td><code>{"\"native\""}</code></td>
       <td>BaseFusedOp (fused-op) dispatch key name</td>
     </tr>
     <tr>
       <td><code>get_group_coordinator_device(local_rank)</code></td>
-      <td><code>torch.device("cpu")</code></td>
-      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>torch.device(f"mydev:{local_rank}")</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
+      <td><code>{"torch.device(\"cpu\")"}</code></td>
+      <td>Device each <code>GroupCoordinator</code> binds to on this rank (e.g. <code>{`torch.device(f"mydev:{local_rank}")`}</code>). Without it, device collectives on an out-of-tree platform run against a CPU device.</td>
     </tr>
   </tbody>
 </table>
@@ -764,6 +766,10 @@ Reject any other combination your platform cannot serve, such as pool kinds, hea
     <tr>
       <td><code>SGLANG_PLUGINS</code></td>
       <td>Comma-separated whitelist of general plugin names to load from either hook group. It also filters automatic SRT platform discovery when <code>SGLANG_PLATFORM</code> is unset; explicit platform selection ignores it.</td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_REQUIRED_PLUGINS</code></td>
+      <td>Comma-separated SRT general plugin names (<code>sglang.srt.plugins</code>) that must load. Startup aborts if a listed plugin is not installed, is filtered out by <code>SGLANG_PLUGINS</code> or <code>SGLANG_PLATFORM</code>, fails to import or run, or has any hook (including <code>required=False</code>) that cannot be applied. Empty by default (registered hooks still default to <code>required=True</code>).</td>
     </tr>
   </tbody>
 </table>
@@ -1143,6 +1149,38 @@ class MyScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         print("Enhanced scheduler initialized!")
 ```
+
+#### Required hooks and hook status
+
+In SRT, hooks registered with `HookRegistry.register()` or `@plugin_hook` are required by default (`required=True`), whether or not their plugin is listed in `SGLANG_REQUIRED_PLUGINS`. Pass `required=False` to make a hook optional (logged instead of aborting startup, unless its plugin is listed in `SGLANG_REQUIRED_PLUGINS`):
+
+```python
+# --- Imperative API ---
+HookRegistry.register(
+    "sglang.srt.managers.scheduler.Scheduler.get_next_batch_to_run",
+    my_timer,
+    HookType.AROUND,
+    required=False,
+)
+
+# --- Decorator API ---
+@plugin_hook(
+    "sglang.srt.managers.scheduler.Scheduler.get_next_batch_to_run",
+    type=HookType.AROUND,
+    required=False,
+)
+def my_timer(original_fn, *args, **kwargs):
+    ...
+```
+
+For any required hook (the default, or any hook of a plugin listed in `SGLANG_REQUIRED_PLUGINS`), `load_plugins()` aborts startup if the hook is never applied: its target fails to apply, or the hook is registered after an earlier `apply_hooks()` call already patched that target. The error names each plugin and target, and chains the original exceptions.
+
+To check which hooks took effect, read the hook status after `load_plugins()` has run, for example from one of your own hooks:
+
+- `HookRegistry.applied_targets()` returns the targets that were patched.
+- `HookRegistry.failed_targets()` returns a copy of `{target: exception}` for targets that failed to apply, or that received hooks after they were patched. A target in the second case also appears in `applied_targets()`, because its earlier hooks were applied.
+
+Read these instead of the private `HookRegistry` attributes, which can change between releases.
 
 ### Hook Target Resolution
 
