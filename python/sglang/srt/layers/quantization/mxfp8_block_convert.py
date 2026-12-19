@@ -23,8 +23,16 @@ MXFP8_BLOCK_SIZE = 32
 
 
 def _ue8m0_to_fp32(scale_u8: torch.Tensor) -> torch.Tensor:
-    """UE8M0 uint8 (biased exponent, bias 127) -> fp32 multiplier 2^(v-127)."""
-    return (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    """UE8M0 uint8 -> fp32 multiplier per OCP MX v1.0.
+
+    Codes 1..254 decode as 2^(v-127) via the FP32 exponent field, but the
+    endpoints need special cases: 0 is 2^-127 (not 0.0) and 255 is NaN
+    (not +inf). Mirrors the Triton decoder in
+    sglang.kernels.ops.quantization.fp8_utils.ue8m0_to_fp32.
+    """
+    decoded = (scale_u8.to(torch.int32) << 23).view(torch.float32)
+    decoded = torch.where(scale_u8 == 0, 2.0**-127, decoded)
+    return torch.where(scale_u8 == 255, float("nan"), decoded)
 
 
 def dequant_mxfp8_2d_to_bf16(
