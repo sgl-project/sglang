@@ -747,6 +747,9 @@ class DSparkAttention(MqaAttentionBase):
     def accepts_deepgemm_mxfp8_input():
         return False
 
+    def needs_bf16_input_with_mxfp8(self) -> bool:
+        return False
+
 
 def _resolve_dspark_pool() -> DeepSeekV4TokenToKVPool:
     pool = get_token_to_kv_pool()
@@ -879,6 +882,12 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         latent = self.get_prev_embeddings(prev_tokens)
         shard = self._tp_shard
         if shard is None:
+            if (
+                self._opt_markov_w2_bf16
+                and envs.SGLANG_OPT_DSPARK_BF16_STEP_BIAS.get()
+            ):
+                # Keep the bias in BF16; the step add upcasts it to FP32.
+                return F.linear(latent.to(self.markov_w2.weight.dtype), self.markov_w2.weight), state
             return self.project_bias(latent), state
         weight_local = self.markov_w2.weight[
             shard.org_vocab_start : shard.org_vocab_end

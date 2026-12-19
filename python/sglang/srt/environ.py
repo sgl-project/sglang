@@ -714,6 +714,13 @@ class Envs:
     SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE = EnvBool(True)
     # SM103 selective cuDNN dispatch for dense MXFP8 GEMMs where cuDNN beats CuTe-DSL.
     SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH = EnvBool(True)
+    # SM103a CUDA fast path for DSpark Markov draft step sampling.
+    SGLANG_OPT_DSPARK_BF16_STEP_BIAS = EnvBool(True)
+    # Skip dead BF16 normalized output write in mhc_post_combine_norm_sm103 when quant=True
+    # and the downstream attention layer consumes only the MXFP8 swizzled pair.
+    SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16 = EnvBool(True)
+    # SM103a fused Engram gate + mHC combine + RMSNorm (+ MXFP8 quant) kernel.
+    SGLANG_OPT_SM103_ENGRAM_GATE_FUSED = EnvBool(True)
 
     # ===================================================================
     # Memory pools and KV-cache sizing

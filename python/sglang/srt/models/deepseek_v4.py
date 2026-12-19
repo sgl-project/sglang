@@ -1239,6 +1239,10 @@ class MqaAttentionBase(nn.Module):
         if _is_hip:
             _hip.init_mqa_layer(self, quant_config)
 
+    def needs_bf16_input_with_mxfp8(self) -> bool:
+        """Whether attention still reads the BF16 input alongside an MXFP8 pair."""
+        return True
+
     # Cached per instance, as `accepts_mxfp8_swizzled_input` caches: the mode
     # and its opt-out are read at the first forward and frozen after.
     @functools.cached_property
@@ -1877,6 +1881,10 @@ class MQALayer(MqaAttentionBase):
             ok = False
         self._accepts_mxfp8_swizzled_input = ok
         return ok
+
+    def needs_bf16_input_with_mxfp8(self) -> bool:
+        """Whether decode/verify reads the BF16 normalized input alongside MXFP8."""
+        return self.indexer is not None or self.compressor is not None
 
     def _compute_q_a(
         self,
@@ -4599,25 +4607,125 @@ class DeepseekV4Model(nn.Module):
                 # No local name holds the pre-Engram residual: it would stay alive
                 # until the next Engram layer.
                 gate_basis = getattr(self, "engram_gate_basis", None)
+                fused_engram_done = False
+                kv = None
+                has_kv = False
                 if hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
                     torch.cuda.current_stream().wait_event(kv_ready)
-                    hidden_states = engram.gate(
-                        state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
-                    )
-                    del kv
-                else:
-                    hidden_states = engram(
+                    has_kv = True
+                elif isinstance(engram, Engram):
+                    kv = engram.lookup_kv(
                         state.residual,
                         hash_ids[:, engram.layer_hash_index],
                         forward_batch,
-                        input_ids=input_ids,
                         cp_all_tokens=cp_extend,
-                        gate_basis=gate_basis,
                     )
-                state = state.with_residual(hidden_states)
-                if _is_cuda:
-                    hidden_states = residual_batch.set_written(state, forward_batch)
+                    has_kv = True
+                if (
+                    has_kv
+                    and kv is not None
+                    and isinstance(engram, Engram)
+                    and gate_basis is None
+                    and envs.SGLANG_OPT_SM103_ENGRAM_GATE_FUSED.get()
+                    and self.layers[i].boundary_pre_from_prev
+                    and self.layers[i].boundary_mhc_fusions
+                    and state.pre is not None
+                    and state.input is None
+                    and state.stats is None
+                ):
+                    norm = self.layers[i].input_layernorm
+                    if (
+                        not norm.cast_x_before_out_mul
+                        and norm.variance_size_override is None
+                        and norm.weight.dtype == torch.bfloat16
+                        and norm.weight.shape == (5120,)
+                        and norm.weight.is_contiguous()
+                    ):
+                        from sglang.kernels.ops.embeddings.engram_gate_combine_norm_sm103 import (
+                            can_use_engram_gate_combine_norm_sm103,
+                            engram_gate_combine_norm_sm103,
+                        )
+                        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                            is_in_prefill_graph_scope,
+                        )
+
+                        image_ids = (
+                            input_ids if engram.image_token_id is not None else None
+                        )
+                        if state.residual.shape[0] >= 64 and can_use_engram_gate_combine_norm_sm103(
+                            state.residual,
+                            kv,
+                            engram.q_weight,
+                            engram.k_weight,
+                            state.pre,
+                            norm.weight,
+                            gate_basis,
+                            input_ids=image_ids,
+                        ):
+                            accepts_mxfp8 = (
+                                self.layers[i].self_attn.accepts_mxfp8_swizzled_input()
+                            )
+                            skip_bf16 = (
+                                accepts_mxfp8
+                                and not self.layers[i].self_attn.needs_bf16_input_with_mxfp8()
+                                and not mhc.is_local_extend(forward_batch)
+                                and not is_in_prefill_graph_scope()
+                                and envs.SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16.get()
+                            )
+                            residual_out, normalized, q, sf = (
+                                engram_gate_combine_norm_sm103(
+                                    state.residual,
+                                    kv,
+                                    engram.q_weight,
+                                    engram.k_weight,
+                                    state.pre,
+                                    norm.weight,
+                                    gate_eps=engram.eps,
+                                    clamp_value=engram.clamp_value,
+                                    norm_eps=norm.variance_epsilon,
+                                    input_ids=image_ids,
+                                    image_token_id=engram.image_token_id,
+                                    quant=accepts_mxfp8,
+                                    skip_output=skip_bf16,
+                                )
+                            )
+                            del kv
+                            pre_out = (
+                                mhc.HcQuantized(normalized, Mxfp8SwizzledInput(q, sf))
+                                if accepts_mxfp8
+                                else mhc.HcNormed(normalized)
+                            )
+                            state = mhc.HcState(residual_out, state.pre, pre_out)
+                            if _is_cuda:
+                                hidden_states = residual_batch.set_written(
+                                    state, forward_batch
+                                )
+                            fused_engram_done = True
+                if not fused_engram_done:
+                    if has_kv:
+                        if kv is None:
+                            hidden_states = state.residual
+                        else:
+                            hidden_states = engram.gate(
+                                state.residual,
+                                kv,
+                                input_ids=input_ids,
+                                gate_basis=gate_basis,
+                            )
+                            del kv
+                    else:
+                        hidden_states = engram(
+                            state.residual,
+                            hash_ids[:, engram.layer_hash_index],
+                            forward_batch,
+                            input_ids=input_ids,
+                            cp_all_tokens=cp_extend,
+                            gate_basis=gate_basis,
+                        )
+                    state = state.with_residual(hidden_states)
+                    if _is_cuda:
+                        hidden_states = residual_batch.set_written(state, forward_batch)
             if capture_dspark and i in self.dspark_layers_to_capture:
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 

@@ -139,7 +139,14 @@ struct DecodeParams {
   uint32_t moe_shared_block_m;
 };
 
-template <int32_t kThreads, int32_t kSplit, bool kQuant, bool kMoeQuant, int32_t kStMode, int32_t kMinBlocks>
+template <
+    int32_t kThreads,
+    int32_t kSplit,
+    bool kQuant,
+    bool kMoeQuant,
+    int32_t kStMode,
+    int32_t kMinBlocks,
+    bool kWriteOutput = true>
 __global__ void __launch_bounds__(kThreads, kMinBlocks)
     mhc_post_combine_norm_sm103_kernel(DecodeParams const __grid_constant__ p) {
   using device::math::fma_f32x2;
@@ -311,7 +318,9 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
       float2 const vf = __bfloat1622float2(val_bf16[j][k]);
       out_bf16_2[k] = __float22bfloat162_rn(mul_f32x2(mul_f32x2(vf, inv2), wf));
     }
-    st_g128<kStMode>(p.output + row * kHidden + vid * 8, out_bf16);
+    if constexpr (kWriteOutput) {
+      st_g128<kStMode>(p.output + row * kHidden + vid * 8, out_bf16);
+    }
 
     if constexpr (kQuant) {
       float2 y_fp[4];
@@ -388,7 +397,14 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
   }
 }
 
-template <int32_t kThreads, int32_t kSplit, bool kQuant, bool kMoeQuant, int32_t kStMode, int32_t kMinBlocks>
+template <
+    int32_t kThreads,
+    int32_t kSplit,
+    bool kQuant,
+    bool kMoeQuant,
+    int32_t kStMode,
+    int32_t kMinBlocks,
+    bool kWriteOutput = true>
 void launch_decode(DecodeParams const& p, DLDevice const device) {
   dim3 const grid = (kSplit > 1) ? dim3(static_cast<uint32_t>(kSplit), static_cast<uint32_t>(p.rows))
                                  : dim3(static_cast<uint32_t>(p.rows));
@@ -397,29 +413,30 @@ void launch_decode(DecodeParams const& p, DLDevice const device) {
     launch.enable_cluster(dim3(static_cast<uint32_t>(kSplit), 1u, 1u));
   }
   launch.enable_pdl(true);
-  launch(mhc_post_combine_norm_sm103_kernel<kThreads, kSplit, kQuant, kMoeQuant, kStMode, kMinBlocks>, p);
+  launch(
+      mhc_post_combine_norm_sm103_kernel<kThreads, kSplit, kQuant, kMoeQuant, kStMode, kMinBlocks, kWriteOutput>, p);
 }
 
-template <bool kQuant, bool kMoeQuant>
+template <bool kQuant, bool kMoeQuant, bool kWriteOutput = true>
 void dispatch_decode_rows(DecodeParams const& p, DLDevice const device, int64_t const num_sms) {
   if (p.rows <= 32) {
-    launch_decode<128, 5, kQuant, kMoeQuant, 0, 2>(p, device);
+    launch_decode<128, 5, kQuant, kMoeQuant, 0, 2, kWriteOutput>(p, device);
   } else if (p.rows <= 128) {
-    launch_decode<128, 5, kQuant, kMoeQuant, 1, 2>(p, device);
+    launch_decode<128, 5, kQuant, kMoeQuant, 1, 2, kWriteOutput>(p, device);
   } else if (p.rows <= num_sms) {
     // Launch 1 CTA/row to stay within a single wave without clusters.
-    launch_decode<640, 1, kQuant, kMoeQuant, 1, 1>(p, device);
+    launch_decode<640, 1, kQuant, kMoeQuant, 1, 1, kWriteOutput>(p, device);
   } else if (p.rows <= 2 * num_sms) {
-    launch_decode<320, 1, kQuant, kMoeQuant, 1, 1>(p, device);
+    launch_decode<320, 1, kQuant, kMoeQuant, 1, 1, kWriteOutput>(p, device);
   } else if (p.rows <= 640) {
-    launch_decode<160, 2, kQuant, kMoeQuant, 1, 1>(p, device);
+    launch_decode<160, 2, kQuant, kMoeQuant, 1, 1, kWriteOutput>(p, device);
   } else {
     int64_t const waves6 = (p.rows + 6 * num_sms - 1) / (6 * num_sms);
     int64_t const waves7 = (p.rows + 7 * num_sms - 1) / (7 * num_sms);
     if (waves7 < waves6) {
-      launch_decode<160, 1, kQuant, kMoeQuant, 1, 7>(p, device);
+      launch_decode<160, 1, kQuant, kMoeQuant, 1, 7, kWriteOutput>(p, device);
     } else {
-      launch_decode<160, 1, kQuant, kMoeQuant, 1, 6>(p, device);
+      launch_decode<160, 1, kQuant, kMoeQuant, 1, 6, kWriteOutput>(p, device);
     }
   }
 }
@@ -435,7 +452,7 @@ struct MhcPostCombineNormSm103 {
       tvm::ffi::TensorView pre,
       tvm::ffi::TensorView weight,
       tvm::ffi::TensorView residual_out,
-      tvm::ffi::TensorView output,
+      tvm::ffi::Optional<tvm::ffi::TensorView> output,
       tvm::ffi::Optional<tvm::ffi::TensorView> q,
       tvm::ffi::Optional<tvm::ffi::TensorView> sf,
       tvm::ffi::Optional<tvm::ffi::TensorView> moe_x,
@@ -450,7 +467,7 @@ struct MhcPostCombineNormSm103 {
     auto m_sym = SymbolicSize{"num_tokens"};
     auto dev = SymbolicDevice{};
     dev.set_options<kDLCUDA>();
-    TensorMatcher({m_sym, 5120}).with_dtype<bf16_t>().with_device(dev).verify(x).verify(output);
+    TensorMatcher({m_sym, 5120}).with_dtype<bf16_t>().with_device(dev).verify(x);
     TensorMatcher({m_sym, 4, 5120}).with_dtype<bf16_t>().with_device(dev).verify(residual).verify(residual_out);
     TensorMatcher({m_sym, 4}).with_dtype<float>().with_device(dev).verify(post).verify(pre);
     TensorMatcher({m_sym, 4, 4}).with_dtype<float>().with_device(dev).verify(comb);
@@ -460,12 +477,20 @@ struct MhcPostCombineNormSm103 {
     if (rows == 0) {
       return;
     }
+    bool const write_output = output.has_value();
+    RuntimeCheck(write_output || (quant && !moe_x.has_value()), "output can only be omitted for quantized non-MoE decode");
+    __nv_bfloat16* output_ptr = nullptr;
+    if (write_output) {
+      auto const outv = output.value();
+      TensorMatcher({rows, 5120}).with_dtype<bf16_t>().with_device(dev).verify(outv);
+      CHECK_HOST(reinterpret_cast<uintptr_t>(outv.data_ptr()) % 16 == 0) << "output must be 16-byte aligned";
+      output_ptr = static_cast<__nv_bfloat16*>(outv.data_ptr());
+    }
     for (void const* const ptr : {
              x.data_ptr(),
              residual.data_ptr(),
              weight.data_ptr(),
              residual_out.data_ptr(),
-             output.data_ptr(),
              post.data_ptr(),
              pre.data_ptr(),
              comb.data_ptr(),
@@ -480,7 +505,7 @@ struct MhcPostCombineNormSm103 {
         static_cast<__nv_bfloat16 const*>(residual.data_ptr()),
         static_cast<__nv_bfloat16 const*>(weight.data_ptr()),
         static_cast<__nv_bfloat16*>(residual_out.data_ptr()),
-        static_cast<__nv_bfloat16*>(output.data_ptr()),
+        output_ptr,
         static_cast<float const*>(post.data_ptr()),
         static_cast<float const*>(comb.data_ptr()),
         static_cast<float const*>(pre.data_ptr()),
@@ -527,7 +552,7 @@ struct MhcPostCombineNormSm103 {
       p.moe_shared_sf = static_cast<uint8_t*>(ss.data_ptr());
       p.moe_shared_col_stride = static_cast<uint64_t>(ss.stride(1));
       p.moe_shared_block_m = static_cast<uint32_t>(moe_shared_block_m);
-      mhc_post_sm103::dispatch_decode_rows<false, true>(p, device, num_sms);
+      mhc_post_sm103::dispatch_decode_rows<false, true, true>(p, device, num_sms);
       return;
     }
 
@@ -542,11 +567,15 @@ struct MhcPostCombineNormSm103 {
       CHECK_HOST(reinterpret_cast<uintptr_t>(sfv.data_ptr()) % 4 == 0) << "sf must be 4-byte aligned";
       p.q = static_cast<uint8_t*>(qv.data_ptr());
       p.sf = static_cast<uint8_t*>(sfv.data_ptr());
-      mhc_post_sm103::dispatch_decode_rows<true, false>(p, device, num_sms);
+      if (write_output) {
+        mhc_post_sm103::dispatch_decode_rows<true, false, true>(p, device, num_sms);
+      } else {
+        mhc_post_sm103::dispatch_decode_rows<true, false, false>(p, device, num_sms);
+      }
       return;
     }
 
-    mhc_post_sm103::dispatch_decode_rows<false, false>(p, device, num_sms);
+    mhc_post_sm103::dispatch_decode_rows<false, false, true>(p, device, num_sms);
   }
 };
 

@@ -252,6 +252,43 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
     assert torch.equal(g_sf, ref_sf)
 
 
+@pytest.mark.parametrize("m", [0, 16, 48, 128, 304, 768, 960, 1344])
+def test_post_combine_sm103_skip_output_matches_full_quant(m: int):
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
+    )
+
+    x, residual, post, comb, pre, weight = _post_inputs(m, seed=41)
+    ref_upd, _, ref_q, ref_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=False,
+    )
+    skip_upd, skip_y, skip_q, skip_sf = mhc_post_combine_norm_decode_sm103(
+        x,
+        residual,
+        post,
+        comb,
+        pre,
+        weight,
+        EPS,
+        quant=True,
+        residual_ready_before_pdl=True,
+        skip_output=True,
+    )
+    assert skip_y.shape == (m, HIDDEN) and skip_y.dtype == torch.bfloat16
+    assert torch.equal(skip_upd, ref_upd)
+    assert torch.equal(skip_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(skip_sf, ref_sf)
+
+
 if __name__ == "__main__":
     args = ["-x" if arg == "-f" else arg for arg in sys.argv[1:]]
     sys.exit(pytest.main([__file__, *args]))
