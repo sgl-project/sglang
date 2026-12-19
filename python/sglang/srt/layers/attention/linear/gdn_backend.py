@@ -659,6 +659,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_request_scratch: bool = True
     # TritonGDNKernel binds the XPU kernels on XPU.
     request_scratch_refused_on_xpu: bool = True
+    # Set once this process has compiled both block-table conv specializations.
+    conv_block_table_compiled: bool = False
 
     def _arena_verify_indices(
         self,
@@ -1420,6 +1422,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
+        if (
+            not self.conv_block_table_compiled
+            and is_cuda()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Triton specializes total_tokens on divisibility by 16, and the first
+            # ragged prefill can arrive long after startup, where its compile stalls
+            # every rank. Compile both block-table variants here, at the first eager
+            # prefill, since the real mixed_qkv strides are part of the compile key.
+            self.conv_block_table_compiled = True
+            device = mixed_qkv.device
+            # One state row for every scratch sequence: num_cache_lines is not
+            # specialized, and a pool slot's stride can span every layer's state.
+            scratch_states = torch.empty_strided(
+                (1, *conv_states.shape[1:]),
+                conv_states.stride(),
+                dtype=conv_states.dtype,
+                device=device,
+            ).zero_()
+            query_start_dtype = self.forward_metadata.query_start_loc.dtype
+            # Totals 16 and 15: one long sequence beside four one-token sequences.
+            for long_sequence_length in (12, 11):
+                sequence_lengths = [long_sequence_length, 1, 1, 1, 1]
+                scratch_qkv = torch.empty_strided(
+                    (sum(sequence_lengths), mixed_qkv.shape[1]),
+                    mixed_qkv.stride(),
+                    dtype=mixed_qkv.dtype,
+                    device=device,
+                ).zero_()
+                scratch_block_table = torch.tensor(
+                    [
+                        (sequence, block)
+                        for sequence, length in enumerate(sequence_lengths)
+                        for block in range(
+                            (length + CAUSAL_CONV1D_FWD_BLOCK_M - 1)
+                            // CAUSAL_CONV1D_FWD_BLOCK_M
+                        )
+                    ],
+                    dtype=torch.int32,
+                    device=device,
+                )
+                scratch_query_start_loc = torch.tensor(
+                    [0, *sequence_lengths], dtype=query_start_dtype, device=device
+                ).cumsum(0, dtype=query_start_dtype)
+                conv_fn(
+                    scratch_qkv.transpose(0, 1),
+                    layer.conv_weights,
+                    layer.bias,
+                    activation=layer.activation,
+                    conv_states=scratch_states,
+                    has_initial_state=torch.zeros(
+                        len(sequence_lengths), dtype=torch.bool, device=device
+                    ),
+                    cache_indices=torch.zeros(
+                        len(sequence_lengths), dtype=cache_indices.dtype, device=device
+                    ),
+                    query_start_loc=scratch_query_start_loc,
+                    seq_lens_cpu=sequence_lengths,
+                    block_table=scratch_block_table,
+                )
+        else:
+            pass
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
