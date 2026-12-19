@@ -15,7 +15,7 @@ from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
 from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_gfx942_supported, is_gfx95_supported
+from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported
 
 
 def init_sparse_backend(backend, spec) -> None:
@@ -24,7 +24,7 @@ def init_sparse_backend(backend, spec) -> None:
 
     backend.kv_is_nvfp4 = isinstance(backend.kv_pool, MiniMaxM3Nvfp4KVPool)
     # ROCm verify scores each draft row as a decode row; the grouped kernel scores max
-    # only, and was measured on gfx950 and gfx942.
+    # only.
     backend._use_grouped_verify_indexer = (
         (is_gfx95_supported() or is_gfx942_supported())
         and spec.speculative_algorithm is not None
@@ -66,7 +66,7 @@ def verify_num_draft(backend, forward_batch: ForwardBatch) -> Optional[int]:
 
 def dense_metadata_unused(sparse_backend) -> bool:
     # With every layer sparse (M3.1) the dense backend serves no layer, so its
-    # per-forward metadata is dead work; validated on gfx950 and gfx942.
+    # per-forward metadata is dead work.
     return (
         is_gfx95_supported() or is_gfx942_supported()
     ) and not sparse_backend.dense_layer_ids
