@@ -712,6 +712,14 @@ def create_intel_xpu_backend(runner):
 @register_attention_backend("mlu")
 def create_mlu_backend(runner):
     if runner.use_mla_backend:
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(runner.model_config.hf_config):
+            from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+                MLUDSABackend,
+            )
+
+            return MLUDSABackend(runner)
         from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
             MLUMLABackend,
         )

@@ -236,6 +236,12 @@ def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     return True
 
 
+def _get_dsa_pool_cls() -> type[DSATokenToKVPool]:
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.get_kv_pool_cls(kind="dsa") or DSATokenToKVPool
+
+
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
     """Global layer ids represented by the local DSA pool's dense layer slots."""
     if kvc.mambaish_config and not kvc.is_draft_worker:
@@ -843,8 +849,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
+        pool_cls = _get_dsa_pool_cls()
         indexer_size_per_token = ceil_div(
-            DSATokenToKVPool.index_bytes_per_token_for(
+            pool_cls.index_bytes_per_token_for(
                 index_head_dim,
                 get_exec().kernel.enable_fp4_indexer
                 or get_exec().kernel.enable_dsa_fp4_indexer,
@@ -852,7 +859,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
         element_size = torch._utils._element_size(
-            DSATokenToKVPool.index_k_with_scale_buffer_dtype
+            pool_cls.index_k_with_scale_buffer_dtype
         )
         dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
@@ -1076,14 +1083,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._full_per_token = full_kv_elements * kv_size
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
+                pool_cls = _get_dsa_pool_cls()
                 index_elements = ceil_div(
-                    DSATokenToKVPool.index_bytes_per_token_for(
+                    pool_cls.index_bytes_per_token_for(
                         index_head_dim, get_exec().kernel.enable_fp4_indexer
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
                 self._full_per_token += index_elements * torch._utils._element_size(
-                    DSATokenToKVPool.index_k_with_scale_buffer_dtype
+                    pool_cls.index_k_with_scale_buffer_dtype
                 )
             self._swa_per_token = swa_kv_elements * kv_size
         else:
