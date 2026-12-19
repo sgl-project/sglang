@@ -5932,5 +5932,25 @@ class TestRemovedToolCallParser(unittest.TestCase):
             FunctionCallParser([], "qwen25")
 
 
+class TestBaseFormatDetectorPartialToken(unittest.TestCase):
+    def test_ends_with_partial_token_returns_longest_prefix(self):
+        detector = MistralDetector()
+        bot_token = "<|action_start|> <|plugin|>"
+        self.assertEqual(
+            detector._ends_with_partial_token("hi <|action_start|> <|", bot_token),
+            len("<|action_start|> <|"),
+        )
+        self.assertEqual(
+            detector._ends_with_partial_token(
+                "text <|start|>assistant<|",
+                "<|start|>assistant<|channel|>commentary",
+            ),
+            len("<|start|>assistant<|"),
+        )
+        self.assertEqual(detector._ends_with_partial_token("", bot_token), 0)
+        self.assertEqual(detector._ends_with_partial_token("hello", ""), 0)
+        self.assertEqual(detector._ends_with_partial_token(bot_token, bot_token), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
