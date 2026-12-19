@@ -306,6 +306,8 @@ pub struct InspectionMatchResultInput {
     mamba_branching_seqlen: Option<usize>,
     #[pyo3(attribute)]
     full_kv_hit_length: usize,
+    #[pyo3(attribute)]
+    tree_match_len: usize,
 }
 
 #[cfg(feature = "inspection")]
@@ -325,6 +327,7 @@ impl InspectionMatchResultInput {
             mamba_host_hit_length: self.mamba_host_hit_length,
             mamba_branching_seqlen: self.mamba_branching_seqlen,
             full_kv_hit_length: self.full_kv_hit_length,
+            tree_match_len: self.tree_match_len,
             cache_actions: Vec::new(),
         }
     }
@@ -740,6 +743,7 @@ pub struct MatchResultBinding {
     mamba_host_hit_length: usize,
     mamba_branching_seqlen: Option<usize>,
     full_kv_hit_length: usize,
+    tree_match_len: usize,
     cache_actions: Py<PyList>,
 }
 
@@ -759,6 +763,7 @@ impl MatchResultBinding {
             mamba_host_hit_length: result.mamba_host_hit_length,
             mamba_branching_seqlen: result.mamba_branching_seqlen,
             full_kv_hit_length: result.full_kv_hit_length,
+            tree_match_len: result.tree_match_len,
             cache_actions: cache_actions_to_py(py, result.cache_actions)?,
         })
     }

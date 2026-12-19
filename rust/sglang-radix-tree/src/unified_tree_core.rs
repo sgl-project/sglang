@@ -164,6 +164,9 @@ pub struct MatchResult {
     /// Longest Full-KV prefix available on either device or host, independent
     /// of other components.
     pub full_kv_hit_length: usize,
+    /// Depth of the deepest node accepted by all components, including
+    /// device-only FULL pages beyond the joint device prefix.
+    pub tree_match_len: usize,
     /// Actions for the controller to apply.
     pub cache_actions: CacheActions,
 }
@@ -1833,6 +1836,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             swa_host_hit_length: 0,
             swa_branching_seqlen: None,
             full_kv_hit_length,
+            tree_match_len: device_prefix_len,
             cache_actions: Vec::new(),
         };
         for i in 0..self.components.len() {
@@ -1868,6 +1872,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             swa_host_hit_length: 0,
             swa_branching_seqlen: None,
             full_kv_hit_length: 0,
+            tree_match_len: 0,
             mamba_host_hit_length: 0,
             mamba_branching_seqlen: None,
             cache_actions: Vec::new(),

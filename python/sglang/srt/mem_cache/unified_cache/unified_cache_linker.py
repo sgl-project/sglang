@@ -761,9 +761,7 @@ class UnifiedCacheLinkerWrapper:
         req.matched_window_host_hit_lengths = dict(result.window_host_hit_lengths)
         req.mamba_host_hit_length = result.mamba_host_hit_length
         max_len = req._compute_max_prefix_len(len(req.full_untruncated_fill_ids))
-        req.num_matched_prefix_tokens = min(
-            req.prefix_len + req.host_hit_length, max_len
-        )
+        req.num_matched_prefix_tokens = min(result.matched_prefix_len, max_len)
 
     def _is_attn_leader(self) -> bool:
         return all(

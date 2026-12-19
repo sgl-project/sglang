@@ -6869,6 +6869,7 @@ fn finalize_branching(
                 device_prefix_len: device_len,
                 host_hit_length,
                 full_kv_hit_length,
+                tree_match_len: device_len + host_hit_length,
                 ..tc.empty_match_result()
             },
             /* last_device_node_idx = */ tc.arena.root(),
@@ -6881,6 +6882,31 @@ fn finalize_branching(
             0,
         )
         .swa_branching_seqlen
+}
+
+#[test]
+fn mixed_swa_hit_branches_only_past_the_validated_prefix() {
+    let mut tc = swa_hicache_core(4, 1);
+    let [a, b, c] = chain(&mut tc);
+    for node in [a, b, c] {
+        tc.arena
+            .set_device_value(node, FULL, Tensor::from_slice(&[1i64]));
+        tc.device_lru_list_mut(FULL).insert_mru(node);
+    }
+    set_swa_host(&mut tc, a);
+    tc.host_lru_list_mut(SWA).insert_mru(a);
+    store_swa_device(&mut tc, b);
+
+    // A requires a host SWA copy. Neither A nor B needs a FULL copy.
+    let hit = tc.match_prefix(&match_params(&vec![1, 2]));
+    assert_eq!(hit.device_prefix_len, 0);
+    assert_eq!(hit.host_hit_length, 0);
+    assert_eq!(hit.swa_host_hit_length, 1);
+    assert_eq!(hit.swa_branching_seqlen, None);
+
+    // C has FULL but no SWA, so this is a genuine branch.
+    let tail = tc.match_prefix(&match_params(&vec![1, 2, 3]));
+    assert_eq!(tail.swa_branching_seqlen, Some(3));
 }
 
 #[test]

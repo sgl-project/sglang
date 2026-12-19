@@ -1237,6 +1237,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             last_visited_node_id=last_visited_node_id,
             host_hit_length=0,
             full_kv_hit_length=full_kv_hit_length,
+            tree_match_len=device_prefix_len,
         )
 
         for component in self.components:

@@ -2810,6 +2810,24 @@ fn swa_evict_on_a_full_locked_leaf_sweeps_mamba_and_spares_full() {
 }
 
 #[test]
+fn host_checkpoint_covers_a_device_only_full_ancestor() {
+    let mut tc = mamba_core_with_chunk(1, 2);
+    tc.set_hicache_enabled();
+    let [a, b] = chain(&mut tc);
+    tc.arena
+        .set_device_value(a, FULL, Tensor::from_slice(&[10i64]));
+    tc.device_lru_list_mut(FULL).insert_mru(a);
+    set_full_host(&mut tc, b, 11);
+    set_mamba_host(&mut tc, b, 8);
+    tc.host_lru_list_mut(MAMBA).insert_mru(b);
+
+    let hit = tc.match_prefix(&match_params(&vec![1, 2]));
+    assert_eq!(hit.device_prefix_len, 0);
+    assert_eq!(hit.host_hit_length, 1);
+    assert_eq!(hit.mamba_branching_seqlen, None);
+}
+
+#[test]
 fn host_only_mamba_anchor_disables_branching_under_hicache() {
     // Without hicache, the mamba-less walk reports the chunk-aligned branch point.
     let mut plain = mamba_core_with_chunk(/* page_size = */ 1, /* chunk = */ 3);

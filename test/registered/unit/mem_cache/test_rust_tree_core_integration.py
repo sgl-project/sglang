@@ -47,7 +47,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import _StagedPrefetch
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.common import match_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.events import LoRANameTable
 from sglang.srt.mem_cache.evict_policy import TLRUStrategy
 from sglang.srt.mem_cache.hicache_storage import (
@@ -3449,6 +3449,32 @@ def test_swa_match_ignores_tombstones_with_a_request_window(backend, hicache):
         cache.path_device_indices(matched.last_device_node)[:8].tolist()
         == indices[:8].tolist()
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_swa_host_hit_counts_device_only_full_pages(backend):
+    cache, allocator = _swa_cache(window=8, backend=backend)
+    assert cache._tree_core_backend == backend
+    core = cache.tree_core
+    values = allocator.alloc(4)
+    parent = cache.insert(
+        InsertParams(key=_key([1, 2]), value=values[:2])
+    ).last_device_node
+    cache.insert(InsertParams(key=_key([1, 2, 3, 4]), value=values, prev_prefix_len=2))
+    core.set_hicache_enabled()
+    core.has_swa_host_pool = True
+    _complete_backup(core, parent)
+    window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+    cache.evict(EvictParams(num_tokens=0, window_num_tokens={window: 2}))
+    assert core.component_has_host_value_only(parent, ComponentType.SWA)
+
+    # The child contributes two FULL tokens without a host copy.
+    req = Req("mixed", None, array("q", [1, 2, 3, 4, 5]), SamplingParams())
+    result = match_kv_cache(req, cache)
+    assert result.device_prefix_len == 0
+    assert result.host_hit_length == 2
+    assert req.num_matched_prefix_tokens == 4
+    assert result.swa_branching_seqlen is None
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
