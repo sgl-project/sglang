@@ -187,10 +187,9 @@ def kda_fused_decode(
     H = ssm_states.shape[-3]
     seg = H * 128
     out = torch.empty((B, seg), dtype=torch.bfloat16, device=mixed_qkv.device)
+    # Positional, as in the prebuild: cache_once keys keyword and positional calls apart.
     module = precompile_kda_fused_decode(
-        num_heads=H,
-        use_lower_bound=lower_bound is not None,
-        state_bf16=ssm_states.dtype == torch.bfloat16,
+        H, lower_bound is not None, ssm_states.dtype == torch.bfloat16
     )
     module.run(
         mixed_qkv,
