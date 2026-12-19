@@ -229,6 +229,9 @@ async fn dispatch(
 
     let mut rng = StdRng::seed_from_u64(args.seed ^ 0x5eed);
     let mut handles = Vec::with_capacity(rows.len());
+    // Each arrival is due at the sum of the gaps before it, measured from
+    // here, so a late wake-up delays one request instead of every later one.
+    let mut next_arrival = tokio::time::Instant::now();
     for row in rows {
         let (http, template, row) = (http.clone(), template.clone(), row.clone());
         let permits = permits.clone();
@@ -251,7 +254,8 @@ async fn dispatch(
             // only random draw this loop makes.
             let uniform: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
             let interval = -uniform.ln() / request_rate;
-            tokio::time::sleep(Duration::from_secs_f64(interval)).await;
+            next_arrival += Duration::from_secs_f64(interval);
+            tokio::time::sleep_until(next_arrival).await;
         }
     }
 
@@ -725,5 +729,72 @@ mod tests {
         // SGLANG_IS_IN_CI is not set in this test process.
         assert!(!should_flush_cache(&plain));
         assert!(!should_flush_cache(&vllm));
+    }
+
+    /// Arrivals keep to the seeded schedule even though every timer wake-up
+    /// is late: Tokio rounds each sleep up to a whole millisecond. The paused
+    /// clock reproduces that rounding exactly, and a rejected URL completes
+    /// each request without network I/O.
+    #[tokio::test(start_paused = true)]
+    async fn dispatch_does_not_accumulate_late_wake_ups() {
+        use crate::args::Api;
+        use crate::dataset::Prompt;
+
+        let args = Args::parse_from(["sglang-bench", "--disable-tqdm"]);
+        // Mean gap 0.5 ms, so a per-gap millisecond of rounding would about
+        // triple the run's length.
+        let rate = 2000.0;
+        let count = 200;
+        let mut rng = StdRng::seed_from_u64(args.seed ^ 0x5eed);
+        let scheduled: Duration = (0..count)
+            .map(|_| {
+                let uniform: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
+                Duration::from_secs_f64(-uniform.ln() / rate)
+            })
+            .sum();
+
+        let template = RequestTemplate {
+            api: Api::SglangGenerate,
+            api_url: "invalid://localhost/generate".into(),
+            model: "test".into(),
+            stream: true,
+            temperature: 0.0,
+            top_p: 1.0,
+            ignore_eos: true,
+            return_logprob: false,
+            top_logprobs_num: 0,
+            logprob_start_len: -1,
+            extra_body: Default::default(),
+            headers: HeaderMap::new(),
+            grpc: None,
+        };
+        let rows = vec![
+            DatasetRow {
+                prompt: Prompt::Text("test".into()),
+                prompt_len: 1,
+                output_len: 1,
+                text_prompt_len: 1,
+                vision_prompt_len: 0,
+            };
+            count
+        ];
+        let started = tokio::time::Instant::now();
+        let outputs = dispatch(
+            &reqwest::Client::new(),
+            &template,
+            &rows,
+            &args,
+            rate,
+            Instant::now(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(outputs.len(), count);
+        // Only the last wake-up's rounding may remain.
+        assert!(
+            elapsed <= scheduled + Duration::from_millis(1),
+            "dispatch took {elapsed:?} for a {scheduled:?} schedule"
+        );
     }
 }
