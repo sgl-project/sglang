@@ -103,5 +103,77 @@ def test_kpe_2d_accepted():
     torch.testing.assert_close(v_fp8.float(), v_ref.float(), rtol=1e-2, atol=0.5)
 
 
+@pytest.mark.parametrize("s", [4, 64])
+def test_fp8_e4m3fn_saturation_no_nan(s):
+    h, qk_nope, qk_rope, v_head = 8, 128, 64, 128
+    k_nope = torch.full((s, h, qk_nope), 600.0, dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.full((s, 1, qk_rope), -600.0, dtype=torch.bfloat16, device=DEVICE)
+    v = torch.full((s, h, v_head), 1000.0, dtype=torch.bfloat16, device=DEVICE)
+
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(
+        k_nope, k_pe, v, fp8_dtype=torch.float8_e4m3fn, enable_pdl=False
+    )
+    assert not k_fp8.float().isnan().any().item()
+    assert not v_fp8.float().isnan().any().item()
+    fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+    assert torch.all(k_fp8[..., :qk_nope].float() == fp8_max)
+    assert torch.all(k_fp8[..., qk_nope:].float() == -fp8_max)
+    assert torch.all(v_fp8.float() == fp8_max)
+
+
+def test_fp8_e5m2_saturation_no_inf():
+    s, h, qk_nope, qk_rope, v_head = 4, 4, 128, 64, 128
+    k_nope = torch.full((s, h, qk_nope), 65000.0, dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.full((s, qk_rope), -65000.0, dtype=torch.bfloat16, device=DEVICE)
+    v = torch.full((s, h, v_head), 65000.0, dtype=torch.bfloat16, device=DEVICE)
+
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(
+        k_nope,
+        k_pe,
+        v,
+        k_scale_inv=2.0,
+        v_scale_inv=2.0,
+        fp8_dtype=torch.float8_e5m2,
+        enable_pdl=False,
+    )
+    assert not k_fp8.float().isinf().any().item()
+    assert not v_fp8.float().isinf().any().item()
+
+
+@pytest.mark.parametrize("s", [4, 64])
+def test_non_power_of_two_head_dims(s):
+    h, qk_nope, qk_rope, v_head = 4, 192, 48, 96
+    k_nope = torch.randn((s, h, qk_nope), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.randn((s, 1, qk_rope), dtype=torch.bfloat16, device=DEVICE)
+    v = torch.randn((s, h, v_head), dtype=torch.bfloat16, device=DEVICE)
+
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(
+        k_nope, k_pe, v, k_scale_inv=0.5, v_scale_inv=0.25, enable_pdl=False
+    )
+    k_ref, v_ref = _ref(k_nope, k_pe, v, 0.5, 0.25, torch.float8_e4m3fn)
+    torch.testing.assert_close(k_fp8.float(), k_ref.float(), rtol=1e-2, atol=0.5)
+    torch.testing.assert_close(v_fp8.float(), v_ref.float(), rtol=1e-2, atol=0.5)
+
+
+def test_empty_inputs_no_launch():
+    k_nope = torch.empty((0, 8, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.empty((0, 1, 64), dtype=torch.bfloat16, device=DEVICE)
+    v = torch.empty((0, 8, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(k_nope, k_pe, v, enable_pdl=False)
+    assert k_fp8.shape == (0, 8, 192)
+    assert v_fp8.shape == (0, 8, 128)
+
+
+def test_non_contiguous_output_rejected():
+    k_nope = torch.randn((4, 4, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.randn((4, 1, 64), dtype=torch.bfloat16, device=DEVICE)
+    v = torch.randn((4, 4, 128), dtype=torch.bfloat16, device=DEVICE)
+    bad_k_out = torch.empty(
+        (4, 192, 4), dtype=torch.float8_e4m3fn, device=DEVICE
+    ).transpose(1, 2)
+    with pytest.raises(AssertionError):
+        mla_kv_pack_quantize_fp8(k_nope, k_pe, v, k_out=bad_k_out, enable_pdl=False)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
