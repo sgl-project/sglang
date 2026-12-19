@@ -1,0 +1,330 @@
+---
+title: "Qwen3.5-397B-A17B"
+metatags:
+  description: "Deploy Qwen3.5-397B-A17B with the FlyTiger SGLang recipe for T-Head PPUs."
+---
+
+<Note>
+**Model support:** FlyTiger documents this recipe with its SGLang-for-SAIL v0.5.17 image. Use the image, weights, and prerequisites from the [original recipe](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=188).
+</Note>
+
+## Supported configurations
+
+| Platform | Quantization |
+| --- | --- |
+| ZhenWu M890 | FP8 channel-wise / MXFP4-FP8 |
+| ZhenWu 810E | W8A8-INT8 |
+
+For environment and weight preparation, see the [Qwen3.5-397B-A17B tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_5_397b_a17b).
+
+The original recipe includes the platform measurements and the image used to obtain them.
+
+## ZhenWu M890
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=188). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (1.2.2.1.1)
+
+```bash
+#!/bin/bash
+export SGLANG_LOG_FORWARD_ITERS=true
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+  --trust-remote-code --model-path ${model_path} --tp-size 4 --mem-fraction-static 0.9 \
+  --dist-timeout 3600 --watchdog-timeout 3600 --page-size 64 --attention-backend fa3 \
+  --disable-shared-experts-fusion \
+  2>&1 | tee server.log
+```
+
+### Benchmark (1.2.2.1.2)
+
+```bash
+# client (in4k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in16k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 16000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in64k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+
+# client (in100k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 30000
+```
+
+### Server (1.2.2.2.1)
+
+```bash
+#!/bin/bash
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+  --trust-remote-code --model-path ${model_path} --tp-size 4 --dp-size 4 --ep-size 4 \
+  --enable-dp-attention --mem-fraction-static 0.8 --max-running-requests 160 \
+  --max-mamba-cache-size 164 --page-size 64 --disable-shared-experts-fusion \
+  --disable-custom-all-reduce --disable-piecewise-cuda-graph --stream-interval 128 \
+  --attention-backend fa3 --moe-a2a-backend deepep --deepep-mode auto --moe-runner-backend deep_gemm \
+  --moe-dense-tp-size 1 --reasoning-parser qwen3 --speculative-algorithm NEXTN \
+  --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 64}' \
+  2>&1 | tee server.log
+```
+
+### Benchmark (1.2.2.2.2)
+
+```bash
+# client (in16 out1000)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 56 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 1680 --host 127.0.0.1 --port 30000
+
+# client (in4096 out1500)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 64 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 1920 --host 127.0.0.1 --port 30000
+```
+
+### Server (1.2.3.2.1)
+
+```bash
+#!/bin/bash
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --disable-radix-cache \
+  --trust-remote-code --model-path ${model_path} --tp-size 8 --dp-size 8 --ep-size 8 \
+  --enable-dp-attention --mem-fraction-static 0.8 --max-running-requests 160 \
+  --max-mamba-cache-size 164 --page-size 64 --disable-shared-experts-fusion \
+  --disable-custom-all-reduce --disable-piecewise-cuda-graph --stream-interval 128 \
+  --attention-backend fa3 --moe-a2a-backend deepep --deepep-mode auto --moe-runner-backend deep_gemm \
+  --moe-dense-tp-size 1 --reasoning-parser qwen3 --speculative-algorithm NEXTN \
+  --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 64}' \
+  2>&1 | tee server.log
+```
+
+### Benchmark (1.2.3.2.2)
+
+```bash
+# client (in16 out1000)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 72 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 720 --host 127.0.0.1 --port 30000
+
+# client (in4096 out1500)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 68 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 680 --host 127.0.0.1 --port 30000
+```
+
+
+## ZhenWu 810E
+
+Source: [FlyTiger PPU best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=188). Follow the hardware, software, and topology listed for the matching source section.
+Replace any angle-bracket placeholders in your local copy before running these source examples.
+
+### Server (2.2.2.1.1)
+
+```bash
+# server
+export SGLANG_LOG_FORWARD_ITERS=true
+
+export SGLANG_WARMUP_TIMEOUT=6000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <Your_Qwen3.5-397B-A17B-W8A8-INT8> --tp-size 8 --attention-backend fa3 \
+    --mem-fraction-static 0.85 --dist-timeout 6000 --watchdog-timeout 6000 \
+    --soft-watchdog-timeout 6000 --quantization w8a8_int8
+```
+
+### Benchmark (2.2.2.1.2)
+
+```bash
+# client (in4k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 8999
+```
+
+### Benchmark (2.2.2.2.2)
+
+```bash
+# client (in64k out1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 --host 127.0.0.1 --port 8999
+```
+
+### Server (2.2.3.1.1)
+
+```bash
+# server
+export SGLANG_LOG_FORWARD_ITERS=true
+export MC_TE_METRIC=1
+export MC_LOG_LEVEL=TRACE
+
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --mamba-radix-cache-strategy extra_buffer --enable-linear-replayssm-spec"
+DP_EP_ARGS="--tp-size 16 --dp-size 16 --enable-dp-attention --ep-size 16 --deepep-mode auto --moe-a2a-backend deepep --moe-runner-backend deep_gemm"
+MAX_SIZE=320
+export SGLANG_WARMUP_TIMEOUT=6000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+    --model-path <Your_Qwen3.5-397B-A17B-W8A8-INT8> --tp-size 16 --attention-backend fa3 \
+    --mem-fraction-static 0.8 --dist-timeout 6000 --watchdog-timeout 6000 \
+    --soft-watchdog-timeout 6000 --moe-dense-tp-size 1 --enable-dp-lm-head --enable-dp-attention \
+    --dp-size 8 --quantization w8a8_int8 --reasoning-parser qwen3 --max-running-requests 256 \
+    --speculative-algorithm NEXTN --mamba-scheduler-strategy no_buffer --speculative-num-steps 2 \
+    --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --moe-a2a-backend deepep \
+    --deepep-mode auto
+```
+
+### Benchmark (2.2.3.1.2)
+
+```bash
+# client (in4096 out1500)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 80 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 2400 --host 127.0.0.1 --port 8999
+```
+
+### Server (2.2.4.1.1)
+
+```bash
+#P（prefill 节点，单机 8 卡）
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export SGLANG_LOG_FORWARD_ITERS=true
+
+DISAGGREGATION_ARGS="--disaggregation-mode prefill --host 0.0.0.0 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4"
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --mamba-radix-cache-strategy extra_buffer"
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8100 --disable-radix-cache --trust-remote-code \
+    --model-path <Your_Qwen3.5-397B-A17B-W8A8-INT8> --attention-backend fa3 --log-level info \
+    --enable-cache-report --enable-metrics --quantization w8a8_int8 --disable-shared-experts-fusion \
+    --page-size 64 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --dist-timeout 3600 --watchdog-timeout 3600 --max-running-requests 128 \
+    --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 --mamba-scheduler-strategy no_buffer \
+    --speculative-draft-attention-backend triton --disaggregation-mode prefill --tp-size 8 \
+    --mem-fraction-static 0.85
+```
+
+### Server (2.2.4.1.1)
+
+```bash
+#D（decode 节点，单机 16 卡）
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+export SGLANG_LOG_FORWARD_ITERS=true
+
+DISAGGREGATION_ARGS="--disaggregation-mode decode --host 0.0.0.0 --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4"
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3 --mamba-radix-cache-strategy extra_buffer"
+DP_EP_ARGS="--tp-size 16 --dp-size 16 --enable-dp-attention --ep-size 16 --deepep-mode auto --moe-a2a-backend deepep --moe-runner-backend deep_gemm"
+MAX_SIZE=320
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export PYTHONUNBUFFERED=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3000
+export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3000
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12100 --disable-radix-cache \
+    --trust-remote-code --model-path <Your_Qwen3.5-397B-A17B-W8A8-INT8> --attention-backend fa3 \
+    --log-level info --enable-cache-report --enable-metrics --quantization w8a8_int8 \
+    --disable-shared-experts-fusion --page-size 64 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3,mlx5_bond_4 \
+    --dist-timeout 3600 --watchdog-timeout 3600 --max-running-requests 128 \
+    --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 --mamba-scheduler-strategy no_buffer \
+    --speculative-draft-attention-backend triton --disaggregation-mode decode \
+    --cuda-graph-max-bs 128 --tp-size 16 --mem-fraction-static 0.7 --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 8 --prefill-round-robin-balance \
+    --moe-a2a-backend deepep --deepep-mode low_latency --reasoning-parser qwen3 \
+    --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 64}'
+```
+
+### Router (2.2.4.1.1)
+
+```bash
+#main server（router，任意可与 P/D 互通的节点）
+python -m sglang_router.launch_router --pd-disaggregation \
+    --host 0.0.0.0 --mini-lb --port 8999 \
+    --prefill http://<prefill_server_ip>:8100 \
+    --decode http://<decode_server_ip>:12100
+```
+
+### Benchmark (2.2.4.1.2)
+
+```bash
+# client (in4096 out1500 并发8)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 8 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 0.5 \
+    --num-prompts 80 --host 127.0.0.1 --port 8999
+
+# client (in4096 out1500 并发140)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 140 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 0.5 \
+    --num-prompts 1400 --host 127.0.0.1 --port 8999
+
+# client (in100000 out1000 并发1)
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json \
+    --random-input-len 100000 --random-output-len 1000 \
+    --random-range-ratio 0.5 \
+    --num-prompts 10 --host 127.0.0.1 --port 8999
+```

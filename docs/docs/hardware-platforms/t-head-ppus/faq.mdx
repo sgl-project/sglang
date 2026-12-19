@@ -1,0 +1,160 @@
+---
+title: "Troubleshooting and FAQ"
+metatags:
+  description: "Troubleshooting and frequently asked questions for T-Head PPU"
+---
+
+Contributions are welcome. Feel free to add more.
+
+## 1. Context corruption with GLOO op.preamble.length &lt;= op.nbytes in PD disaggregation
+
+### Error message
+
+```text highlight=2,5-7
+[2026-04-07 13:24:13 TP0] Decode batch, #running-req: 10, #token: 485248, token usage: 0.94, pre-allocated usage: 0.51, #prealloc-req: 1, #transfer-req: 12, #retracted-req: 0, ppu graph: True, gen throughput (token/s): 259.82, #queue-req: 0
+[2026-04-07 13:24:13 TP0] Context corruption detected: Request 3b5dcfe1575d4e1f9b18c953de878a93 (bootstrap_room=7451500070298748792) received metadata from bootstrap_room=4125156593077881415. Metadata buffer index: 1. This indicates metadata buffer index collision.
+[2026-04-07 13:24:13] INFO:      127.0.0.1:59272 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-04-07 13:24:13] INFO:      127.0.0.1:34000 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+terminate called after throwing an instance of 'gloo::EnforceNotMet'
+ what():  [enforce fail at /pytorch/third_party/gloo/gloo/transport/tcp/pair.cc:456] op.preamble.length <= op.nbytes. 4 vs 3
+Fatal Python error: Aborted
+
+Thread 0x0000fff873f6f120 (most recent call first):
+ File "sglang/srt/disaggregation/mooncake/conn.py", line 1499 in heartbeat_checker
+```
+
+### Cause
+
+(Possibly, not precisely located) High-concurrency long sequences fill up the transfer buffer, causing buffer index collision and data corruption.
+
+### Solution
+
+1. Disable overlap on the Prefill node with `--disable-overlap-schedule`. The Prefill node in PD disaggregation must not enable overlap, otherwise it causes timing issues that lead to out-of-order reception on the Decode node.
+2. Even with overlap disabled, multi-Prefill node high-concurrency long-sequence scenarios may still encounter this issue with low probability. This is a known issue pending resolution.
+
+## 2. Out of PPU memory
+
+```text highlight=7
+  File "sglang/srt/model_executor/pool_configurator.py", line 175, in calculate_pool_sizes
+    return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<string>", line 8, in __init__
+  File "sglang/srt/model_executor/pool_configurator.py", line 44, in __post_init__
+    raise RuntimeError(msg)
+RuntimeError: Not enough memory. Please try to increase --mem-fraction-static.
+```
+
+### Solution
+
+First, use the `ppu-smi` command to check the PPU memory usage.
+
+If the PPUs are occupied by other processes, use `--base-gpu-id` to specify the starting device index.
+
+If the PPUs are not occupied, you can use `--tp` to deploy across multiple devices, or reduce the KV cache memory usage by increasing the `--mem-fraction-static` value. For detailed tuning guidance, see [Hyperparameter Tuning](/docs/advanced_features/hyperparameter_tuning).
+
+## 3. How to update PPU kernel packages
+
+### Solution
+
+The PPU kernel packages are part of the [sglang-for-sail](https://github.com/t-head/sglang-for-sail) repository and published on the SAIL PyPI index. Use the PyPI package versions and installation commands for your target release in the [PyPI installation instructions](/docs/hardware-platforms/t-head-ppus/getting-started/installation#installing-sglang-from-pypi-index).
+
+To build the kernels from source, compile them inside the sglang-for-sail repository with the PPU SDK environment sourced, following the PPU Dockerfile flow in the release branch (for example `release/v0.5.23`).
+
+## 4. `[Errno 101] Network is unreachable` when downloading HuggingFace datasets
+
+### Error message
+
+```text highlight=1-2
+'[Errno 101] Network is unreachable' thrown while requesting HEAD https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json
+Retrying in 1s [Retry 1/5].
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "sglang/bench_serving.py", line 2353, in <module>
+    run_benchmark(args)
+  File "sglang/bench_serving.py", line 1848, in run_benchmark
+    input_requests = get_dataset(args, tokenizer, model_id)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "sglang/benchmark/datasets/__init__.py", line 44, in get_dataset
+    return dataset.load(tokenizer=tokenizer, model_id=model_id)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "sglang/benchmark/datasets/random.py", line 45, in load
+    return sample_random_requests(
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "sglang/benchmark/datasets/random.py", line 89, in sample_random_requests
+    dataset_path = download_and_cache_hf_file(
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "sglang/benchmark/utils.py", line 98, in download_and_cache_hf_file
+    return hf_hub_download(repo_id=repo_id, filename=filename, repo_type=repo_type)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  ...
+RuntimeError: Cannot send a request, as the client has been closed.
+[ERROR] 2025-01-01-00:00:00 (PID:12345, Device:-1, RankID:-1) ERR99999 UNKNOWN application exception
+```
+
+### Cause
+
+The machine cannot directly access the HuggingFace server due to network restrictions (firewall, proxy, or regional access limitations).
+
+### Solution
+
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
+
+- **Use an HF mirror site** — set the `HF_ENDPOINT` environment variable to a mirror (for example, hf-mirror.com).
+
+- **Use a proxy** — if you have an HTTP proxy available:
+
+  ```bash
+  export http_proxy=http://your-proxy:port
+  export https_proxy=http://your-proxy:port
+  ```
+
+- **Download the dataset manually** — use a machine with network access to download the file, then transfer it to the target machine. Use `--dataset-path` to specify the local file path.
+
+## 5. Unexpected type fp8
+
+### Cause
+
+FP8 model is not supported
+
+### Solution
+
+Replace model weights, e.g., switch Qwen/Qwen3.8-27B-FP8 to T-HEAD/Qwen3.8-27B-Quant-W-INT8-PerChannel-A-INT8-PerToken from the [T-HEAD ModelScope organization](https://modelscope.cn/organization/T-HEAD).
+
+## 6. Docker image versions: stable release vs. daily build
+
+Docker images for T-Head PPU are available in two types:
+
+- **Stable release** — validated version with a specific tag, e.g., `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`. Recommended for production deployments.
+- **Daily build** — includes the latest development changes. Use this if you need the latest features or bug fixes that have not yet been included in a stable release.
+
+If you encounter issues with a stable release, try switching to a daily build to see if the issue has been resolved in the latest development version.
+
+## 7. Known issues in SGLang-for-SAIL v0.5.23
+
+See [section 4 of the FlyTiger v0.5.23 user guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&documentId=11685) for the release limitations.
+
+- **Hardware limits of fused paths:** PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890 or newer; they are not available on ZhenWu 810E.
+- **MegaMoE overlap limits:** MegaMoE cannot be combined with two-batch overlap or single-batch overlap. Per-rank token capacity must cover the largest valid prefill, decode, and speculative-verification forward; some model paths have no oversized-batch fallback.
+- **Kimi-K3.1 configuration scope:** the v0.5.23 adaptation does not include prefill BCG and CP16; do not infer these combinations from CP8 / PP2 / PD support.
+- **MiniMax-M3.1-Flash prefill:** SAIL MSA with FP8 index-K cache runs prefill in eager mode (no prefill CUDA Graph capture).
+- **Operator interface requirements:** DeepGEMM, FlashMLA, DeepSelect, PLA, and MSA must match the v0.5.23 build. Same-name packages with the same upstream version number do not necessarily contain the required PPU interfaces.
+- **Configuration combinations.** Support depends on the device, checkpoint, quantization, attention backend, speculative decoding, and parallel configuration. Use the matching model recipe.
+- **Fused-path performance.** Measure throughput, latency, memory use, and accuracy for your workload.
+
+For DeepGEMM cache setup and tuning, see [DeepGEMM Autotune](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#deepgemm-autotune).
+
+## 8. How to install `evalscope` in an isolated venv
+
+Accuracy evaluation uses the `evalscope` package. To avoid dependency conflicts with the serving environment, install
+it in a separate virtual environment. Follow the [EvalScope installation guide](https://evalscope.readthedocs.io/en/latest/get_started/installation.html).
+
+Run the evaluation from inside the venv while the SGLang server keeps running in the main environment.
+
+## 9. How to determine `<network-interface>` for `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+
+In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
+inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — check the network configuration on each host; on a homogeneous cluster it is usually the same on every node. For single-node deployments, these
+variables can be left unset.
+
+Identify which interface owns the node address used by the other workers. Set both variables to that interface name.
