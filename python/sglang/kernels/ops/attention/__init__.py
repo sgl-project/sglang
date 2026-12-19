@@ -611,3 +611,14 @@ register_op(
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
+
+# Inkling2 prefill on gfx950: local and global layers on a fork of AITER's Gluon unified
+# attention, the relative bias computed in the kernel.
+for _fn in ("ua_local_extend", "ua_global_extend"):
+    register_op(
+        f"attention.inkling2_{_fn}",
+        KernelBackend.TRITON,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.inkling2_ua_hip:{_fn}",
+    )
+del _fn
