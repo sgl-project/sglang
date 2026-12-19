@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.constrained.outlines_backend import OutlinesGrammar
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -51,7 +53,6 @@ from sglang.srt.managers.scheduler_components.request_retirer import (
 )
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
-    CacheRequestHandle,
     CacheRequestOutcome,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -413,25 +414,22 @@ class TestAllocationIntegration(CustomTestCase):
         )
         override.install()
         self.addCleanup(override.restore)
-        req = FakeReq(
-            rid="retry",
-            cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
-            prefill_attempt_count=1,
-            output_ids=[42],
-            grammar=None,
-            return_logprob=False,
-            return_sampling_mask=False,
-            skip_radix_cache_insert=False,
-            kv=SimpleNamespace(cache_protected_len=16),
-            full_untruncated_fill_ids=list(range(32)),
-            _compute_max_prefix_len=Mock(return_value=31),
-            storage_prefetch_retry_attempts=3,
-            storage_prefetch_last_match_len=8,
-            metadata_buffer_index=0,
-            reset_for_retract=Mock(),
-            advance_cache_request_handle=Mock(),
-            time_stats=MagicMock(),
+        req = Req(
+            "retry", "", array("q", range(32)), SamplingParams(), return_logprob=True
         )
+        req.prefill_attempt_count = 1
+        req.pending_bootstrap = True
+        # Outlines can start a fresh matcher but cannot roll back a token.
+        req.grammar = OutlinesGrammar(Mock(get_next_state=Mock(return_value=1)))
+        req.init_next_round_input()
+        req.grammar.accept_token(42)
+        req.output_ids.append(42)
+        req.logprob.output_token_logprobs_idx.append(42)
+        req.kv.cache_protected_len = 16
+        req.logprob_start_len = -1
+        req.storage_prefetch_retry_attempts = 3
+        req.storage_prefetch_last_match_len = 8
+        req.metadata_buffer_index = 0
         scheduler = SimpleNamespace(
             tree_cache=Mock(supports_mamba=Mock(return_value=False)),
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
@@ -457,6 +455,9 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(list(scheduler.disagg_prefill_bootstrap_queue.queue), [])
             self.assertEqual(req.prefill_attempt_count, 2)
             self.assertEqual(list(req.output_ids), [])
+            self.assertEqual(req.logprob.output_token_logprobs_idx, [])
+            self.assertEqual(req.cache_request_handle.attempt_id, 1)
+            self.assertEqual(req.grammar.state, 0)
             self.assertTrue(req.pending_bootstrap)
             self.assertEqual(req.storage_prefetch_retry_attempts, 0)
             self.assertEqual(req.storage_prefetch_last_match_len, 16)
@@ -491,30 +492,12 @@ class TestAllocationIntegration(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-        class _Req:
-            owner_list = None
-            release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
-            kv_sent_on_transfer_info = False
-
-        req = _Req()
-        req.rid = "retry-mm"
-        req.cache_request_handle = CacheRequestHandle(rid="retry-mm", attempt_id=0)
-        req.session = None
+        req = Req("retry-mm", "", list(range(32)), SamplingParams())
         req.multimodal_inputs = Mock()
-        req.prefill_attempt_count = 0
-        req.output_ids = [42]
-        req.grammar = None
-        req.return_logprob = False
-        req.return_sampling_mask = False
-        req.skip_radix_cache_insert = False
-        req.kv = SimpleNamespace(cache_protected_len=16)
+        req.output_ids.append(42)
+        req.kv.cache_protected_len = 16
         req.full_untruncated_fill_ids = list(range(32))
-        req._compute_max_prefix_len = Mock(return_value=31)
-        req.storage_prefetch_retry_attempts = 0
-        req.storage_prefetch_last_match_len = None
-        req.reset_for_retract = Mock()
-        req.advance_cache_request_handle = Mock()
-        req.time_stats = MagicMock()
+        old_handle = req.cache_request_handle
         scheduler = SimpleNamespace(
             tree_cache=Mock(supports_mamba=Mock(return_value=False)),
             prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
@@ -536,7 +519,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertIsNotNone(req.multimodal_inputs)
         req.multimodal_inputs.release_features.assert_not_called()
         scheduler.tree_cache.finish.assert_called_once_with(
-            req.cache_request_handle, CacheRequestOutcome.ABORT
+            old_handle, CacheRequestOutcome.ABORT
         )
 
     def test_chunked_prefill_does_not_yield_for_decode_admission(self):
