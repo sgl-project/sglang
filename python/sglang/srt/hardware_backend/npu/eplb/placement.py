@@ -350,7 +350,19 @@ def _align_placement(
                 if slot_score[offsets, rows].sum() > slot_score.trace():
                     aligned[dest] = aligned[dest, rows]
 
-    return _reindex_placement(physical, logical, order, static_dispatch=static_dispatch)
+    if static_dispatch is None:
+        return _reindex_placement(physical, logical, order)
+
+    # Static swaps already leave resident experts in place. Remap only
+    # layers whose local slots were actually permuted.
+    changed = np.flatnonzero((order != slots).any(axis=(1, 2)))
+    if len(changed):
+        picks = static_dispatch[changed]
+        physical[changed], logical[changed] = _reindex_placement(
+            physical[changed], logical[changed], order[changed], static_dispatch=picks
+        )
+        static_dispatch[changed] = picks
+    return physical, logical
 
 
 def _receive_cost(live, planned, num_experts):

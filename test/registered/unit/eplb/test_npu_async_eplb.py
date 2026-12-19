@@ -317,6 +317,9 @@ class TestAsyncEplbPlanning(unittest.TestCase):
             patch.object(
                 placement, "_align_placement", wraps=placement._align_placement
             ) as align,
+            patch.object(
+                placement, "_reindex_placement", wraps=placement._reindex_placement
+            ) as reindex,
         ):
             plan = plan_migration(
                 RecordedWindow(counts, sources),
@@ -328,6 +331,7 @@ class TestAsyncEplbPlanning(unittest.TestCase):
             )
             # The first layer is rejected and the last only permutes local rows.
             self.assertEqual(align.call_args.kwargs["layer_ids"], (1, 2))
+            self.assertEqual(reindex.call_args.args[0].size(0), 2)
             self.assertEqual(plan.layers, (1,))
             self.assertEqual(plan.physical_to_logical[0, :2].tolist(), [0, 4])
             expected = inverse.clone()
@@ -460,7 +464,10 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         ]
         # The pairs increase the sum of peaks from 41 to 43. The rotation
         # saves one assignment in the first half and four in the second.
-        plan = self._plan_static_exchange(steps)
+        # A singleton rotation leaves every resident slot in place.
+        with patch.object(placement, "_reindex_placement") as reindex:
+            plan = self._plan_static_exchange(steps)
+            reindex.assert_not_called()
         self.assertEqual(plan.physical_to_logical.tolist(), [[0, 1, 6, 3, 2, 5, 4, 0]])
 
         # The same totals and P95 hide a regression from 19 to 20 in the first half.
