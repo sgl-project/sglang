@@ -108,5 +108,134 @@ def test_append_window_to_topk_ragged():
     assert lengths[3] == 0
 
 
+def test_append_window_to_topk_negative_page_rows_and_strided_inputs():
+    torch.manual_seed(7)
+    # Place canary rows immediately before page_table in shared backing storage
+    # so negative page_rows would silently read canary data without a >= 0 check.
+    pt_backing = torch.full((8, 4), 7777, dtype=torch.int32, device="cuda")
+    page_table = pt_backing[2:6]
+    page_table[:] = torch.arange(16, dtype=torch.int32, device="cuda").view(4, 4)
+
+    topk_backing = torch.randint(0, 1 << 16, (4, 12), dtype=torch.int32, device="cuda")
+    topk_slots = topk_backing[:, :4]  # padded row stride
+    seq_lens = torch.tensor([10, 10, 8, 12], dtype=torch.int32, device="cuda")
+    page_rows = torch.tensor([0, -1, -5, 4], dtype=torch.int32, device="cuda")
+
+    out, lengths = append_window_to_topk(
+        topk_slots,
+        seq_lens,
+        page_table,
+        window=4,
+        page_size=PAGE_SIZE,
+        alignment=4,
+        page_rows=page_rows,
+    )
+    # Row 0 is valid (page_row=0, page 0, positions 6..9).
+    assert torch.equal(out[0, :4], topk_slots[0])
+    assert out[0, 4:8].tolist() == [6, 7, 8, 9]
+    # Rows 1, 2 (negative page_rows) and row 3 (page_row >= page_table_rows)
+    # must emit -1 for all window slots rather than reading OOB canary memory.
+    for r in (1, 2, 3):
+        assert out[r, 4:8].tolist() == [-1, -1, -1, -1]
+    assert lengths.tolist() == [8, 8, 8, 8]
+
+    # Strided 1D seq_lens, page_rows, and ragged_offsets must match contiguous.
+    seq_backing = torch.tensor(
+        [10, 999, 20, 888, 3, 777], dtype=torch.int32, device="cuda"
+    )
+    seq_strided = seq_backing[::2]
+    pr_backing = torch.tensor([0, 3, 1, 2, 2, 0], dtype=torch.int32, device="cuda")
+    pr_strided = pr_backing[::2]
+    topk_3 = topk_slots[:3]
+    out_s, len_s = append_window_to_topk(
+        topk_3,
+        seq_strided,
+        page_table,
+        window=4,
+        page_size=PAGE_SIZE,
+        alignment=4,
+        page_rows=pr_strided,
+    )
+    out_c, len_c = append_window_to_topk(
+        topk_3.contiguous(),
+        seq_strided.contiguous(),
+        page_table,
+        window=4,
+        page_size=PAGE_SIZE,
+        alignment=4,
+        page_rows=pr_strided.contiguous(),
+    )
+    assert torch.equal(out_s, out_c)
+    assert torch.equal(len_s, len_c)
+
+    rag_backing = torch.tensor(
+        [0, 999, 100, 888, 250, 777], dtype=torch.int32, device="cuda"
+    )
+    rag_strided = rag_backing[::2]
+    out_rs, len_rs = append_window_to_topk(
+        topk_3,
+        seq_strided,
+        torch.empty((0, 0), dtype=torch.int32, device="cuda"),
+        window=4,
+        page_size=PAGE_SIZE,
+        alignment=4,
+        ragged_offsets=rag_strided,
+    )
+    out_rc, len_rc = append_window_to_topk(
+        topk_3.contiguous(),
+        seq_strided.contiguous(),
+        torch.zeros((1, 1), dtype=torch.int32, device="cuda"),
+        window=4,
+        page_size=PAGE_SIZE,
+        alignment=4,
+        ragged_offsets=rag_strided.contiguous(),
+    )
+    assert torch.equal(out_rs, out_rc)
+    assert torch.equal(len_rs, len_rc)
+
+
+def test_append_window_to_topk_edge_shapes():
+    page_table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    seq_lens = torch.tensor([10, 3], dtype=torch.int32, device="cuda")
+
+    # window == 0 (no window slots, page_size unused)
+    topk_4 = torch.randint(0, 100, (2, 4), dtype=torch.int32, device="cuda")
+    out0, len0 = append_window_to_topk(
+        topk_4, seq_lens, page_table, window=0, page_size=0, alignment=4
+    )
+    assert out0.shape == (2, 4)
+    assert len0.tolist() == [4, 3]
+    assert torch.equal(out0[0], topk_4[0])
+    assert torch.equal(out0[1, :3], topk_4[1, :3])
+    assert out0[1, 3].item() == -1
+
+    # topk == 0 and window == 0 -> out_width == 0
+    empty_topk = torch.empty((2, 0), dtype=torch.int32, device="cuda")
+    out_z, len_z = append_window_to_topk(
+        empty_topk, seq_lens, page_table, window=0, page_size=PAGE_SIZE, alignment=4
+    )
+    assert out_z.shape == (2, 0)
+    assert len_z.tolist() == [0, 0]
+
+    # Singleton inner width with non-unit stride(1) accepted
+    topk_1 = torch.tensor([[11, 99], [22, 88]], dtype=torch.int32, device="cuda")[
+        :, ::2
+    ]
+    pt_1 = torch.tensor([[0, 99], [1, 88]], dtype=torch.int32, device="cuda")[:, ::2]
+    out_1, len_1 = append_window_to_topk(
+        topk_1, seq_lens, pt_1, window=2, page_size=PAGE_SIZE, alignment=4
+    )
+    out_1c, len_1c = append_window_to_topk(
+        topk_1.contiguous(),
+        seq_lens,
+        pt_1.contiguous(),
+        window=2,
+        page_size=PAGE_SIZE,
+        alignment=4,
+    )
+    assert torch.equal(out_1, out_1c)
+    assert torch.equal(len_1, len_1c)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
