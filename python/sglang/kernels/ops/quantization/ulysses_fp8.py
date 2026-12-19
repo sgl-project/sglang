@@ -2,14 +2,14 @@
 """FP8 records for a Ulysses all-to-all: E4M3 rows with one FP32 scale each.
 
 Each (token, head) row of up to three [B, S, H, D] tensors is quantized with
-scale = amax / 448 (1 for an all-zero row) into a record of N * D E4M3 bytes
+scale = max(amax / 448, 1e-12) into a record of N * D E4M3 bytes
 followed by N FP32 scales. quantize_records() writes the records grouped by the
 rank they go to, split by head (the input exchange, records
 [world, B, S, H / world]) or by token (the output exchange, records
 [world, B, S / world, H]). dequantize_records() reads records back into BF16 or
 FP16 tensors, gathering the heads or tokens the same split scattered.
 
-Coverage: CUDA (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
+Coverage: CUDA SM89+ (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
 dimension contiguous. Ulysses exchange layouts only, not a general quantizer.
 """
 
@@ -21,6 +21,8 @@ SPLIT_NONE = 0
 SPLIT_HEADS = 1
 SPLIT_TOKENS = 2
 FP8_MAX = tl.constexpr(448.0)
+# Floor scale well above FP32 FLT_MIN (~1.18e-38) so FTZ cannot flush amax / 448 to 0.
+MIN_SCALE = tl.constexpr(1e-12)
 
 
 @triton.jit
@@ -55,7 +57,7 @@ def _quantize_one(
     tile = tl.load(x + source[:, None] + columns[None, :], mask=mask, other=0.0)
     tile = tile.to(tl.float32)
     amax = tl.max(tl.abs(tile), axis=1)
-    scale = tl.where(amax > 0.0, amax / FP8_MAX, 1.0)
+    scale = tl.maximum(amax / FP8_MAX, MIN_SCALE)
     quantized = tl.clamp(tile / scale[:, None], -FP8_MAX, FP8_MAX)
     record_bytes: tl.constexpr = N * (D + 4)
     tl.store(
@@ -81,9 +83,9 @@ def _quantize_records(
     tokens,
     heads,
     world,
-    stride_b,
-    stride_t,
-    stride_h,
+    stride_b: tl.int64,
+    stride_t: tl.int64,
+    stride_h: tl.int64,
     N: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
