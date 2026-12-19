@@ -614,6 +614,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "kv_cache_dtype_skip_layers",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
 )
