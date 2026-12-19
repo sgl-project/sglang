@@ -407,11 +407,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     ):
         parts, bf16_parts = hc.tf32_parts, hc.bf16_parts
 
+    use_sm103_mhc_mix = (
+        hc.sm103_packed is not None
+        and get_platform().device_sm == 103
+        and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
+    )
+    bf16_decode_max_m = 2048 if use_sm103_mhc_mix else 256
     bf16_decode_grid = (
         bf16_parts is not None
         and get_platform().is_sm100
         and get_platform().device_sm != 107
-        and x_flat.shape[0] <= 256
+        and x_flat.shape[0] <= bf16_decode_max_m
     )
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
