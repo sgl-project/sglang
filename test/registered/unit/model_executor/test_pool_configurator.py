@@ -1381,6 +1381,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         *,
         npu=False,
         draft_stages=0,
+        enable_deepseek_v4_fp4_indexer=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1406,6 +1407,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             disaggregation_decode_extra_slots=0,
             chunked_prefill_size=None,
             enable_hisparse=False,
+            enable_deepseek_v4_fp4_indexer=enable_deepseek_v4_fp4_indexer,
         )
         mr.server_args = get_server_args()
         mr.kv_cache_dtype_str = "fp8_e4m3"
@@ -1518,6 +1520,33 @@ class TestDSV4LowRatioBudget(CustomTestCase):
                 self.assertEqual(config.max_total_num_tokens, tokens)
                 smaller = planner.calculate_pool_sizes(budget - 1, page)
                 self.assertEqual(smaller.max_total_num_tokens, tokens - page)
+
+    def test_c4_fp4_indexer_flag_prices_the_fp4_index_rows(self):
+        """The c4 budget must follow --enable-deepseek-v4-fp4-indexer on every
+        platform: the pool allocates 68 B/token pages whenever the flag is on,
+        and pricing them at the FP8 estimate strands the freed HBM."""
+        # Two c4 source layers; everything else constant across the two arms.
+        ratios, sources = [4, 4, 1], [0, 1, 2]
+        for flag in (False, True):
+            with (
+                self.subTest(fp4_indexer=flag),
+                self._planner(
+                    "v4",
+                    None,
+                    128,
+                    128,
+                    ratios,
+                    sources,
+                    enable_deepseek_v4_fp4_indexer=flag,
+                ) as planner,
+            ):
+                self.assertEqual(planner.indexer_bytes_per_token, 68 if flag else 132)
+                # A c4 layer charges the indexer at 1/4 token per full token.
+                self.assertEqual(
+                    planner._compressed_bytes_per_full_token(4),
+                    1 / 4 * planner.indexer_bytes_per_token
+                    + 1 / 4 * planner._get_paged_kv_bytes_per_token(4),
+                )
 
     def test_a3_dspark_prices_draft_swa_without_inflating_compressed_pools(self):
         with (

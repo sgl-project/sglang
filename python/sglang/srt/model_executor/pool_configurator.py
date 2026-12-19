@@ -1596,11 +1596,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         else:
             # One FlashMLA-layout latent slot, in bytes.
             self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
-        # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
-        # keeps the FP8 estimate.
+        # The c4 index-K layout follows the flag on every platform: the pool
+        # allocates the FP4 pages whenever the FP4 indexer is on, so the budget
+        # must price 68 B/token, not the FP8 estimate, or the freed HBM strands.
         self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            get_exec().kernel.enable_deepseek_v4_fp4_indexer,
         )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.

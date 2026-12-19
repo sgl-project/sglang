@@ -632,6 +632,11 @@ class TestDisaggregationWire(unittest.TestCase):
             # Pools that publish KV layer ids (K then V) would otherwise be
             # compared entry by entry, so only the TP guard keeps this peer.
             ([4096] * 4, 0, [2048] * 4, False, (2, 4), [0, 1, 0, 1], False),
+            # DeepSeek-V4 c4 indexer page rows ride the same flat list: fp8
+            # rows are 8448 B (132 B/token), MXFP4 rows 4352 B (68 B/token),
+            # so a mixed --enable-deepseek-v4-fp4-indexer pair is rejected.
+            ([8448] * 3, 0, [4352] * 3, True, (1, 1), [], True),
+            ([4352] * 3, 0, [4352] * 3, True, (1, 1), [], False),
         ]
         for src_lens, start, dst_lens, mla, tp, layer_ids, rejected in cases:
             src_tp, dst_tp = tp
