@@ -1,9 +1,10 @@
 """Regression tests for Pixtral multimodal item processing."""
 
+import asyncio
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import torch
@@ -14,7 +15,11 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PixtralImageProcessor
 from transformers import PixtralProcessor as HFPixtralProcessor
 from transformers import PreTrainedTokenizerFast
+from transformers.models.pixtral.image_processing_pil_pixtral import (
+    PixtralImageProcessorPil,
+)
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, pad_mm_tokens
 from sglang.srt.managers.req_types import (
@@ -23,7 +28,12 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.models import pixtral as pixtral_model
+from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultiModalProcessorOutput,
+)
 from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
 )
@@ -48,6 +58,83 @@ class TestPixtralProcessor(CustomTestCase):
         processor._effective_patch_size = 28
         processor._precompute_hashes_before_cpu_transfer = MagicMock()
         return processor
+
+    def test_encoder_matches_individual_pixtral_images(self):
+        processor = PixtralImageProcessor(patch_size=14)
+        images = [
+            Image.new("RGB", (224, 224), "red"),
+            Image.new("RGB", (173, 399), "blue"),
+        ]
+        tower = SimpleNamespace(
+            vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2)
+        )
+        batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
+            tower,
+            images,
+            Modality.IMAGE,
+            {},
+            image_processor=processor,
+        )
+        self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16], [1, 30, 14]])
+        for item, image in zip(batch.mm_items, images, strict=True):
+            expected = processor(images=[image], patch_size=28, return_tensors="pt")
+            torch.testing.assert_close(item.feature, expected["pixel_values"])
+
+    def test_encoder_preprocess_falls_back_to_requested_backend(self):
+        images = [Image.new("RGB", (224, 224), "red")]
+        for backend, processor_cls in (
+            ("auto", PixtralImageProcessor),
+            ("torchvision", PixtralImageProcessor),
+            ("pil", PixtralImageProcessorPil),
+        ):
+            tower = SimpleNamespace(
+                _fallback_image_processor=None,
+                config=SimpleNamespace(
+                    vision_config=SimpleNamespace(
+                        patch_size=14, image_size=1024, spatial_merge_size=2
+                    )
+                ),
+                vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2),
+            )
+            mm_args = SimpleNamespace(image_processor_backend=backend)
+            with (
+                self.subTest(backend=backend),
+                patch.object(pixtral_model, "get_mm", return_value=mm_args),
+            ):
+                batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
+                    tower,
+                    images,
+                    Modality.IMAGE,
+                    {},
+                    image_processor=None,
+                )
+                self.assertIs(type(tower._fallback_image_processor), processor_cls)
+                self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16]])
+                self.assertEqual(len(batch.mm_items), 1)
+
+    def test_remote_encoder_mixed_image_rows(self):
+        processor = self._make_processor()
+        processor.IM_TOKEN_ID = 2
+        processor._img_break_id = 3
+        processor._img_end_id = 4
+        processor._spatial_merge_size = 2
+        grids = torch.tensor([[1, 4, 6], [1, 2, 2]])
+        features = torch.arange(14).reshape(7, 2)
+        expanded = [9, 2, 2, 2, 3, 2, 2, 2, 4, 8, 2, 4, 7]
+        for prompt in ([9, 2, 8, 2, 7], expanded):
+            out = processor.get_validated_mm_data(
+                prompt, {Modality.IMAGE: features}, img_grid_thw=grids
+            )
+            self.assertEqual(out.input_ids, expanded)
+            first, second = out.mm_items
+            self.assertEqual(first.offsets, [(1, 3), (5, 7)])
+            self.assertEqual(second.offsets, [(10, 10)])
+            torch.testing.assert_close(first.precomputed_embeddings, features[:6])
+            torch.testing.assert_close(second.precomputed_embeddings, features[6:])
+        with self.assertRaisesRegex(ValueError, "grid differs"):
+            processor.get_validated_mm_data(
+                expanded, {Modality.IMAGE: features}, img_grid_thw=grids.flip(0)
+            )
 
     def test_reranker_removes_padding_without_changing_other_pixtral_models(self):
         """Masked tokens must not enter reranker attention or mean pooling."""
@@ -221,6 +308,74 @@ class TestPixtralProcessor(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "patch rows"):
             processor._finalize_mm_items([item], images=images)
+
+    def test_pretokenized_hf_placeholder_prompt_avoids_retokenize(self):
+        """ML4 with the HF tokenizer expands pre-tokenized [IMG] placeholders in place."""
+        processor = self._make_processor()
+        processor.IM_TOKEN_ID = 10
+        processor._img_break_id = 12
+        processor._img_end_id = 13
+        processor._grid_token_ids = {10, 12, 13}
+        processor.image_token = "[IMG]"
+        processor.mm_tokens = MagicMock()
+        processor._mistral_common_image_encoder = None
+        processor._is_mistral_large_4 = True
+        prompt_ids = [1, 100, 101, 10, 200, 201, 10, 300]
+        images = [Image.new("RGB", (28, 56)), Image.new("RGB", (56, 28))]
+        processor.load_mm_data = AsyncMock(
+            return_value=BaseMultiModalProcessorOutput(
+                input_text="[IMG][IMG]",
+                input_ids=None,
+                images=images,
+            )
+        )
+        grid_ids = torch.tensor([1, 10, 12, 10, 13, 10, 10, 13], dtype=torch.long)
+        item0 = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(1, 3, 56, 28),
+            offsets=[(1, 1), (3, 3)],
+        )
+        item1 = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros(1, 3, 28, 56),
+            offsets=[(5, 6)],
+        )
+        processor.process_and_combine_mm_data_async = AsyncMock(
+            return_value=([item0, item1], grid_ids, {})
+        )
+
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            self.assertTrue(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+            # Already expanded: the counts match, the grid tokens reject it.
+            self.assertFalse(
+                processor._is_placeholder_prompt([1, 10, 12, 10, 13], ["img0", "img1"])
+            )
+            out = asyncio.run(
+                processor.process_mm_data_async(["img0", "img1"], prompt_ids, None)
+            )
+
+        self.assertEqual(
+            processor.load_mm_data.await_args.kwargs["prompt"], "[IMG][IMG]"
+        )
+        self.assertEqual(
+            out.input_ids,
+            [1, 100, 101, 10, 12, 10, 13, 200, 201, 10, 10, 13, 300],
+        )
+        self.assertEqual(item0.offsets, [(3, 3), (5, 5)])
+        self.assertEqual(item1.offsets, [(9, 10)])
+
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(False):
+            self.assertFalse(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
+        # Other HF Pixtral models keep the retokenizing path.
+        processor._is_mistral_large_4 = False
+        with envs.SGLANG_MM_AVOID_RETOKENIZE.override(True):
+            self.assertFalse(
+                processor._is_placeholder_prompt(prompt_ids, ["img0", "img1"])
+            )
 
     def test_short_rows_bind_each_image_from_its_first_patch(self):
         processor = self._make_processor()

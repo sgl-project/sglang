@@ -16,7 +16,7 @@ kernels."""
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 
@@ -31,7 +31,7 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     get_attn_tp_context,
 )
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
-from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.quantization.fp8_utils import (
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
@@ -158,6 +158,18 @@ def flashinfer_ar_fusion_applies(batch_size: int):
         and batch_size > 0
         and batch_size <= FUSE_ALLREDUCE_MAX_BATCH_SIZE
     )
+
+
+def attn_tp_allreduce_add_rmsnorm(
+    norm: RMSNorm,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    use_ar_fusion: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if use_ar_fusion:
+        return norm.forward_with_allreduce_fusion(x, residual, use_attn_tp_group=True)
+    return norm(get_parallel().attn_tp_group.all_reduce(x), residual)
 
 
 def aiter_ar_fusion_enabled_for(forward_mode: ForwardMode) -> bool:

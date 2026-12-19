@@ -531,6 +531,7 @@ def _get_processor(
             ),
             config,
             spatial_merge_size=config.spatial_merge_size,
+            backend=image_processor_backend,
         )
 
     processor = _apply_image_processor_backend(
@@ -546,7 +547,7 @@ def _get_processor(
         isinstance(processor, PreTrainedTokenizerBase)
         and getattr(config, "model_type", None) == "pixtral"
     ):
-        processor = wrap_as_pixtral(processor, config)
+        processor = wrap_as_pixtral(processor, config, backend=image_processor_backend)
 
     tokenizer = get_tokenizer_from_processor(processor)
 
