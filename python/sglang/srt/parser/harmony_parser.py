@@ -10,6 +10,7 @@ class Event:
     event_type: str
     content: str
     raw_text: str = None  # Original text including structural markers
+    is_final: bool = False
 
 
 @dataclass
@@ -329,7 +330,7 @@ class CanonicalStrategy:
             if channel_type == "final":
                 # Final blocks can end at end of input without requiring <|return|>
                 content = text[content_start:]
-                return Event("normal", content), end_pos
+                return Event("normal", content, is_final=True), end_pos
             return None  # Analysis and commentary need proper end tokens
 
         end_token = tokens[end_pos]
@@ -356,8 +357,8 @@ class CanonicalStrategy:
                 next_token = tokens[end_pos + 1]
                 if next_token.type == "TEXT":
                     final_content += text[next_token.start : next_token.end]
-                    return Event("normal", final_content), end_pos + 2
-            return Event("normal", final_content), end_pos + 1
+                    end_pos += 1
+            return Event("normal", final_content, is_final=True), end_pos + 1
 
         return None, end_pos + 1
 
