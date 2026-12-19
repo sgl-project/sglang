@@ -66,9 +66,8 @@ class PageRun:
 class RangePageAllocator:
     """Range-aware page allocator that prefers contiguous physical page runs.
 
-    ``free_ranges`` is kept sorted by start and fully merged, and the free page
-    total is tracked incrementally, so ``free_pages`` is O(1) and ``free`` only
-    touches the neighbors of each returned run.
+    ``free_ranges`` stays sorted and fully merged. Its cached page count makes
+    ``free_pages`` constant-time, including during eviction.
     """
 
     def __init__(self, num_pages: int):
@@ -117,9 +116,51 @@ class RangePageAllocator:
         return runs
 
     def free(self, runs: List[PageRun]):
-        for run in runs:
+        if not runs:
+            return
+        if len(runs) == 1:
+            run = runs[0]
             if run.length > 0:
                 self._insert(run.start, run.length)
+            return
+
+        # Merge a batch in one slice so each returned run doesn't shift
+        # the same suffix of the free list.
+        returned = []
+        added = 0
+        end = 0
+        for run in runs:
+            if run.length > 0:
+                returned.append((run.start, run.length))
+                added += run.length
+                run_end = run.start + run.length
+                if run_end > end:
+                    end = run_end
+        if not returned:
+            return
+
+        # The preceding range may overlap the first run. A range starting
+        # at the exclusive end is adjacent and must also be merged.
+        start = min(returned)[0]
+        lo = max(0, bisect.bisect_left(self.free_ranges, (start,)) - 1)
+        hi = bisect.bisect_left(self.free_ranges, (end + 1,))
+        returned.extend(self.free_ranges[lo:hi])
+        returned.sort()
+
+        merged: List[Tuple[int, int]] = []
+        prev_end = 0
+        for span in returned:
+            start, length = span
+            if merged and start <= prev_end:
+                added -= min(length, prev_end - start)
+                prev_start = merged[-1][0]
+                prev_end = max(prev_end, start + length)
+                merged[-1] = (prev_start, prev_end - prev_start)
+            else:
+                merged.append(span)
+                prev_end = start + length
+        self.free_ranges[lo:hi] = merged
+        self._free_pages += added
 
     def _insert(self, start: int, length: int):
         ranges = self.free_ranges
