@@ -10,6 +10,7 @@ import torch
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
+from sglang.srt.state_capturer.routed_experts_forcing import _forced_routing_weights
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -597,6 +598,33 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
         rtol=0,
         atol=0,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_forced_routing_weights_match_sqrtsoftplus_log1p_gate(
+    dtype: torch.dtype,
+) -> None:
+    """Routed-experts forcing weighs a forced row in eager torch. For the experts
+    the DeepSeek-V4.1 gate (sqrtsoftplus through log1p) picks itself, those must
+    be the gate's own weights."""
+    M, num_experts, topk = 4096, 384, 6
+    g = torch.Generator(device=DEVICE).manual_seed(0)
+    # Logits on both sides of the softplus threshold of 20.
+    gating = (torch.randn(M, num_experts, device=DEVICE, generator=g) * 12).to(dtype)
+    bias = torch.randn(num_experts, device=DEVICE, generator=g) * 0.1
+    kwargs = dict(
+        scoring_func="sqrtsoftplus",
+        renormalize=True,
+        routed_scaling_factor=1.5,
+        apply_routed_scaling_factor_on_output=True,
+    )
+
+    weights, ids = moe_fused_gate(
+        gating, bias, topk=topk, sqrtsoftplus_log1p=True, **kwargs
+    )
+    forced = _forced_routing_weights(gating, ids, **kwargs)
+
+    torch.testing.assert_close(forced, weights.float())
 
 
 if __name__ == "__main__":
