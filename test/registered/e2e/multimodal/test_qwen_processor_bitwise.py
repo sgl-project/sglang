@@ -49,9 +49,19 @@ import numpy as np
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import declare_models, register_cuda_ci
 
-register_cuda_ci(est_time=1097, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=1097, stage="base-b", runner_config="1-gpu-small")
+# Only config/tokenizer files are downloaded via snapshot_download(allow_patterns=...);
+# no model weights are loaded.
+declare_models(
+    skip_models=[
+        "Qwen/Qwen3.5-27B",
+        "Qwen/Qwen2.5-VL-7B-Instruct",
+        "Qwen/Qwen3-VL-8B-Instruct",
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+    ]
+)
 
 
 def _snapshot(value):
