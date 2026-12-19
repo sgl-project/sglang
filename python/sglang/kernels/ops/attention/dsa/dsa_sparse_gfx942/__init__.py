@@ -18,9 +18,9 @@ TABLES = {
         (64, "ds_part_v4q", 16640, "ds_comb_v", 1),
     ),
     16: (
-        (9, "ds_part_v1q_h16_pbd", 41216, "ds_comb_v_h16_c2f", 4),
-        (27, "ds_part_v4q_h16_pbd_pfq", 9216, "ds_comb_v_h16_c2f", 4),
-        (64, "ds_part_v4q_h16_pbd_pfq", 9216, "ds_comb_v_h16", 1),
+        (9, "ds_part_v1q_h16_pbd_eh", 41216, "ds_comb_v_h16_c2f", 4),
+        (27, "ds_part_v4q_h16_pbd_pfq_eh", 9216, "ds_comb_v_h16_c2f", 4),
+        (64, "ds_part_v4q_h16_pbd_pfq_eh", 9216, "ds_comb_v_h16", 1),
     ),
 }
 _fns = {}
