@@ -69,6 +69,8 @@ The following table shows feature compatibility for deterministic inference on t
   </tbody>
 </table>
 
+The FlashInfer backend uses FlashInfer's batch-invariant attention where the installed FlashInfer, the GPU, and the model support it (compute capability 10.x, a bf16 model and KV cache, head dim 64/128/256, and plain causal attention), and then keeps the radix cache and unaligned prefill chunks. Otherwise it keeps the fixed-split path. With `--page-size` above 1 (a power of two up to 128), FlashInfer reads the KV pool in pages of that many tokens, which is faster than one index per token.
+
 ## Usage
 
 ### Basic Usage

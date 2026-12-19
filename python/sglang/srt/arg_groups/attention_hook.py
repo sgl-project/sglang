@@ -706,6 +706,14 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+def _use_flashinfer_batch_invariant_attention(server_args: Any) -> bool:
+    from sglang.srt.layers.attention.flashinfer_batch_invariant import (
+        flashinfer_batch_invariant_attention_of,
+    )
+
+    return flashinfer_batch_invariant_attention_of(resolved_view(server_args), log=True)
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
@@ -795,7 +803,10 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if (
+            attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+            and not _use_flashinfer_batch_invariant_attention(server_args)
+        ):
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,
