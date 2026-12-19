@@ -86,6 +86,7 @@ def _dtypes():
     return patch.multiple(
         lm,
         _get_float8_e8m0fnu_dtype=MagicMock(return_value=torch.uint8),
+        _require_e8m0_dtype=MagicMock(return_value=torch.uint8),
         _get_float4_e2m1fn_x2_dtype=MagicMock(return_value=torch.uint8),
     )
 

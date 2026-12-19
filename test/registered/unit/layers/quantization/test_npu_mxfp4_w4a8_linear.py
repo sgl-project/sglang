@@ -96,7 +96,7 @@ class TestNPUMXFP4W4A8LinearExecution(CustomTestCase):
                                 ),
                                 patch.object(
                                     linear_method_npu,
-                                    "_get_float8_e8m0fnu_dtype",
+                                    "_require_e8m0_dtype",
                                     return_value=e8m0_dtype,
                                 ),
                                 patch.object(
