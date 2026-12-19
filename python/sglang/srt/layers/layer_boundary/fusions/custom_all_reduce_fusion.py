@@ -47,15 +47,18 @@ def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
     return gamma if gamma is not None and gamma.dtype == torch.bfloat16 else None
 
 
-def uses_push_plane_fusion() -> bool:
+def uses_push_plane_fusion(hidden_size: Optional[int] = None) -> bool:
     """Whether this process can fuse TP layer boundaries on the push plane (SM90+)."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled
     from sglang.srt.layers.layer_boundary import is_dense_ffn_fully_dp
     from sglang.srt.layers.moe.utils import get_moe_a2a_backend
     from sglang.srt.utils import is_cuda
 
     parallel = get_parallel()
-    comm = get_exec().comm
+    exec_ctx = get_exec()
+    comm = exec_ctx.comm
+    deterministic = getattr(exec_ctx, "deterministic", None)
     return bool(
         is_cuda()
         and get_platform().device_sm >= 90
@@ -69,6 +72,11 @@ def uses_push_plane_fusion() -> bool:
         and not comm.disable_custom_all_reduce
         and comm.flashinfer_allreduce_fusion_backend is None
         and get_moe_a2a_backend().is_none()
+        and not is_batch_invariant_mode_enabled()
+        and not (
+            deterministic is not None and deterministic.enable_deterministic_inference
+        )
+        and (hidden_size is None or ar_fusion.supports_hidden_size(hidden_size))
     )
 
 

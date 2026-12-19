@@ -823,7 +823,7 @@ class Glm4MoeDecoderLayer(nn.Module):
                 uses_push_plane_fusion,
             )
 
-            if uses_push_plane_fusion():
+            if uses_push_plane_fusion(config.hidden_size):
                 options["fusions"] = CustomAllReduceFusion(
                     hidden_size=config.hidden_size,
                     defers_finalize=(
@@ -990,7 +990,7 @@ class Glm4MoeModel(nn.Module):
                 uses_push_plane_fusion,
             )
 
-            if uses_push_plane_fusion():
+            if uses_push_plane_fusion(self.config.hidden_size):
                 self.finalize_norm = install_terminal_finalize(
                     self.layers[self.start_layer : self.end_layer], self.norm
                 )
@@ -1129,7 +1129,7 @@ class Glm4MoeForCausalLM(nn.Module):
             uses_push_plane_fusion,
         )
 
-        if uses_push_plane_fusion():
+        if uses_push_plane_fusion(self.config.hidden_size):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )

@@ -3300,7 +3300,7 @@ class DeepseekV2DecoderLayer(nn.Module):
                 uses_push_plane_fusion,
             )
 
-            if uses_push_plane_fusion():
+            if uses_push_plane_fusion(self.config.hidden_size):
                 defers_finalize = isinstance(self.mlp, DeepseekV2MoE) and (
                     self.mlp.supports_topk_sum_deferred_finalize
                     or (
@@ -3713,7 +3713,7 @@ class DeepseekV2Model(nn.Module):
                 uses_push_plane_fusion,
             )
 
-            if uses_push_plane_fusion():
+            if uses_push_plane_fusion(self.config.hidden_size):
                 self.finalize_norm = install_terminal_finalize(
                     self.layers[self.start_layer : self.end_layer], self.norm
                 )
@@ -4060,7 +4060,9 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             uses_push_plane_fusion,
         )
 
-        if not _use_mnnvl_cutedsl_fusion() and uses_push_plane_fusion():
+        if not _use_mnnvl_cutedsl_fusion() and uses_push_plane_fusion(
+            self.config.hidden_size
+        ):
             from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                 register_fused_all_reduce_comm,
             )

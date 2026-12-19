@@ -430,6 +430,9 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
             disable_car=False,
             fi_backend=None,
             a2a_is_none=True,
+            batch_invariant=False,
+            deterministic=False,
+            hidden_size=None,
         )
 
         def _eval(**overrides):
@@ -445,7 +448,10 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
                 comm=SimpleNamespace(
                     disable_custom_all_reduce=cfg["disable_car"],
                     flashinfer_allreduce_fusion_backend=cfg["fi_backend"],
-                )
+                ),
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=cfg["deterministic"],
+                ),
             )
             platform = SimpleNamespace(device_sm=cfg["device_sm"])
             a2a = SimpleNamespace(is_none=lambda: cfg["a2a_is_none"])
@@ -466,11 +472,17 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
                     "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
                     lambda: a2a,
                 ),
+                patch(
+                    "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                    lambda: cfg["batch_invariant"],
+                ),
             ):
-                return custom.uses_push_plane_fusion()
+                return custom.uses_push_plane_fusion(hidden_size=cfg["hidden_size"])
 
         self.assertTrue(_eval())
         self.assertTrue(_eval(device_sm=100))
+        self.assertTrue(_eval(hidden_size=4096))
+        self.assertTrue(_eval(hidden_size=7168))
         for bad in (
             dict(is_cuda=False),
             dict(device_sm=80),
@@ -485,6 +497,12 @@ class TestCustomAllReduceFusionTopKSumAndRMSNorm(CustomTestCase):
             dict(fi_backend="cutedsl"),
             dict(fi_backend="auto"),
             dict(a2a_is_none=False),
+            dict(batch_invariant=True),
+            dict(deterministic=True),
+            dict(hidden_size=0),
+            dict(hidden_size=128),
+            dict(hidden_size=300),
+            dict(hidden_size=65536 + 256),
         ):
             with self.subTest(bad=bad):
                 self.assertFalse(_eval(**bad))
