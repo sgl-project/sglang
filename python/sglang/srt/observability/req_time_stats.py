@@ -703,6 +703,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     # common, get by time.perf_counter()
     wait_queue_entry_time: float = 0.0
+    first_wait_queue_entry_time: float = 0.0
     forward_entry_time: float = 0.0
     prefill_finished_time: float = 0.0
     completion_time: float = 0.0
@@ -811,6 +812,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def reset_prefill_retry_time(self):
         self.wait_queue_entry_time = 0.0
+        self.first_wait_queue_entry_time = 0.0
         self.forward_entry_time = 0.0
         self.prefill_finished_time = 0.0
         self.completion_time = 0.0
@@ -837,6 +839,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     def set_wait_queue_entry_time(self, ts=None):
         ts = ts or time.perf_counter()
         if self.wait_queue_entry_time == 0.0:
+            self.first_wait_queue_entry_time = ts
             if self.enable_metrics and self.disagg_mode != DisaggregationMode.DECODE:
                 self.storage_prefetch_wait_s = 0.0
                 self.storage_staging_wait_s = 0.0
@@ -1358,6 +1361,19 @@ def set_time_batch(
             method(ts)
         else:
             method(ts, attrs)
+
+
+def initial_wait_queue_entry_time(time_stats: SchedulerReqTimeStats) -> float:
+    """First waiting-queue entry time, preserved across retractions.
+
+    Falls back to ``wait_queue_entry_time`` for test stubs or callers that
+    assign ``wait_queue_entry_time`` directly without calling
+    ``set_wait_queue_entry_time()``.
+    """
+    return (
+        getattr(time_stats, "first_wait_queue_entry_time", 0.0)
+        or time_stats.wait_queue_entry_time
+    )
 
 
 def flush_trace_batch(reqs: List[Any]):

@@ -10,6 +10,7 @@ from sglang.srt.managers.schedule_policies.rankers.base import (
     QueueMatch,
     prefill_work,
 )
+from sglang.srt.observability.req_time_stats import initial_wait_queue_entry_time
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -64,7 +65,7 @@ class ShortestPrefillFirstRanker(BaseRanker):
                 tier,
                 r.rid in temporary_deprioritized,
                 rank,
-                r.time_stats.wait_queue_entry_time,
+                initial_wait_queue_entry_time(r.time_stats),
             )
 
         waiting_queue.sort(key=key)
