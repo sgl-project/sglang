@@ -1734,6 +1734,32 @@ def test_runtime_pinning_respects_disabled_pin_cpu_memory(monkeypatch):
     assert budget.committed_bytes == 0
 
 
+def _one_layer_component(monkeypatch, budget, *, pinned):
+    module = _ResidentComponent(1)
+    module.layerwise_offload_managers = [
+        _pin_tier_manager(monkeypatch, module, budget=budget, pin_during_init=pinned)
+    ]
+    return module
+
+
+@pytest.mark.parametrize("to_cpu", [False, True])
+def test_removing_layerwise_offload_gives_the_pin_allowance_back(monkeypatch, to_cpu):
+    """Teardown returns the HostPin allowance, not just the host stores.
+
+    A placement configured during apply owns pins that the cross-component
+    release pass never saw, so rolling it back is the only thing that can
+    return them. Dropping the host stores without crediting the ledger leaves
+    the bytes spent for the life of the worker.
+    """
+    budget = host_memory_budget.HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
+    module = _one_layer_component(monkeypatch, budget, pinned=True)
+    assert budget.committed_bytes > 0
+
+    module.remove_layerwise_offload(to_cpu=to_cpu)
+
+    assert budget.committed_bytes == 0
+
+
 def test_pin_during_initialization_false_leaves_every_layer_pageable(monkeypatch):
     budget = host_memory_budget.HostPinBudget(available_bytes=1 << 20, reserve_bytes=0)
     manager = _pin_tier_manager(
@@ -2523,6 +2549,16 @@ def test_enable_offload_rearms_after_disable(monkeypatch):
     assert tuple(model.blocks[2].weight.shape) == (1,)
     manager.prefetch_layer(2, non_blocking=False)
     assert torch.equal(model.blocks[2].weight.data, original)
+
+
+def test_enable_offload_on_an_armed_model_keeps_one_set_of_hooks(monkeypatch):
+    model = _configure_mixin_model(monkeypatch)
+    (manager,) = model.layerwise_offload_managers
+    hooks = list(manager._forward_hooks)
+
+    model.enable_offload()
+
+    assert manager._forward_hooks == hooks
 
 
 # ---------------------------------------------------------------------------
