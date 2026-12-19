@@ -893,6 +893,103 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
             6, "unservable_prefix"
         )
 
+    def test_wait_complete_coalesces_duplicate_prefix_and_commits_leader(self):
+        cache, op_a = _timeout_fixture(mode="cache", policy="wait_complete")
+        cache.tree_core.insert_host = Mock(
+            return_value=SimpleNamespace(
+                cache_actions=[], host_insert_dropped=False, prefix_len=0
+            )
+        )
+        cache.tree_core.commit_hicache_transfers = Mock()
+        cache._apply_cache_actions = Mock()
+        cache._finish_storage_prefetch = Mock()
+        cache._resolve_storage_prefetch_tokens = Mock()
+
+        op_a.is_terminated = lambda: False
+        op_a.host_indices = torch.arange(8)
+        op_a.completed_tokens = 8
+        op_a.hash_value = ["h0", "h1", "h2", "h3"]
+        cache.ongoing_prefetch[_REQ] = cache.ongoing_prefetch[_REQ]._replace(
+            host_indices=op_a.host_indices
+        )
+
+        req_b = CacheRequestHandle("b", 0)
+        tokens_b = [0, 1, 2, 3, 99, 100, 101, 102]
+        orig_submit = cache.cache_controller.submit_prefetch
+        cache.cache_controller.submit_prefetch = Mock(wraps=orig_submit)
+        occupied_before = cache.cache_controller.prefetch_tokens_occupied
+
+        self.assertIsNone(cache.prefetch_from_storage(req_b, 0, tokens_b))
+        cache.cache_controller.submit_prefetch.assert_not_called()
+        self.assertEqual(
+            cache.cache_controller.prefetch_tokens_occupied, occupied_before
+        )
+        self.assertFalse(cache.check_prefetch_progress(req_b))
+
+        op_a.is_terminated = lambda: True
+        self.assertTrue(cache.check_prefetch_progress(req_b))
+        self.assertNotIn(_REQ, cache.ongoing_prefetch)
+        self.assertNotIn(req_b, cache._coalesced_prefetch_leader)
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 0)
+        cache.tree_core.insert_host.assert_called_once()
+
+    def test_wait_complete_coalescing_leader_revoke_and_follower_abandon(self):
+        cache, op_a = _timeout_fixture(mode="cache", policy="wait_complete")
+        cache.discard_storage_prefetch_accounting = Mock()
+        op_a.is_terminated = lambda: False
+
+        req_b = CacheRequestHandle("b", 0)
+        req_c = CacheRequestHandle("c", 0)
+        cache.prefetch_from_storage(req_b, 0, [0, 1, 2, 3, 50, 51])
+        cache.prefetch_from_storage(req_c, 0, [0, 1, 2, 3, 60, 61])
+
+        cache._abandon_attempt(req_c)
+        self.assertNotIn(req_c, cache._coalesced_prefetch_leader)
+        self.assertIn(req_b, cache._coalesced_prefetch_followers[_REQ])
+
+        cache.revoke_pending_prefetch(_REQ)
+        self.assertEqual(cache.ongoing_prefetch, {})
+        self.assertEqual(cache._coalesced_prefetch_leader, {})
+        self.assertEqual(cache._coalesced_prefetch_followers, {})
+
+        head_req = SimpleNamespace(rid="b", storage_prefetch_retry_attempts=0)
+        self.assertEqual(
+            cache.storage_prefetch_retries.pop_ready([head_req], 4, 8),
+            [(head_req, None)],
+        )
+
+    def test_wait_complete_rate_limit_waits_and_unblocks_when_idle(self):
+        cache, op_a = _timeout_fixture(mode="cache", policy="wait_complete")
+        op_a.is_terminated = lambda: False
+        cache.cache_controller.prefetch_rate_limited = lambda: True
+
+        req_c = CacheRequestHandle("c", 0)
+        # Distinct prefix (first page differs) so it hits rate limit instead of coalescing.
+        tokens_c = [10, 11, 12, 13, 14, 15, 16, 17]
+        cache.prefetch_from_storage(req_c, 0, tokens_c, storage_hit_end=8)
+        self.assertIn(req_c, cache._rate_limited_prefetch_reqs)
+        self.assertIn("c", cache.rate_limited_prefetch_rids())
+        self.assertFalse(cache.check_prefetch_progress(req_c))
+
+        wait_req = SimpleNamespace(rid="c", storage_prefetch_retry_attempts=0)
+        retries = cache.storage_prefetch_retries
+        self.assertEqual(
+            retries.pop_ready(
+                [wait_req],
+                2,
+                8,
+                skip_rids=cache.rate_limited_prefetch_rids(),
+            ),
+            [],
+        )
+        # Still rate-limited wait, attempt count unchanged; clears once limit drops.
+        self.assertEqual(retries.pop_ready([wait_req], 2, 8), [(wait_req, 8)])
+
+        # Deadlock guard: if ongoing_prefetch drains empty, waiter unblocks.
+        cache.ongoing_prefetch.clear()
+        self.assertTrue(cache.check_prefetch_progress(req_c))
+        self.assertNotIn(req_c, cache._rate_limited_prefetch_reqs)
+
 
 if __name__ == "__main__":
     unittest.main()

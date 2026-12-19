@@ -4508,10 +4508,20 @@ class Scheduler(
         if retries is None:
             return
         memory = get_memory()
+        skip_rids = ()
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        if (
+            cc is not None
+            and getattr(self.tree_cache, "host_memory_mode", "cache") != "buffer_only"
+            and cc.prefetch_rate_limited()
+            and hasattr(self.tree_cache, "rate_limited_prefetch_rids")
+        ):
+            skip_rids = self.tree_cache.rate_limited_prefetch_rids()
         for req, storage_hit_end in retries.pop_ready(
             self.waiting_queue,
             memory.hicache_storage_prefetch_retry_poll_interval,
             memory.hicache_storage_prefetch_retry_max_attempts,
+            skip_rids=skip_rids,
         ):
             self._retry_storage_prefetch(req, storage_hit_end)
 
