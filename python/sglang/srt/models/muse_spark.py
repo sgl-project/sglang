@@ -121,7 +121,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
-from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
+from sglang.srt.model_executor.runner_utils.forward_batch import (
+    get_forward_batch,
+    set_forward_batch,
+)
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import (
     get_exec,
@@ -332,14 +335,13 @@ def _last_layer(
     positions,
     stream,
     attn_input,
-    forward_batch,
     out,
     sp_active: bool,
     sp_tokens: int,
 ) -> None:
     """Last layer and final norm into ``out``, or only the logits rows into model.rows_out."""
-    with contextlib.suppress(RuntimeError):
-        forward_batch = get_forward_batch()
+    # The batch is not an argument: a graph replay runs this with the live batch.
+    forward_batch = get_forward_batch()
     get_forward().set("sp_active", sp_active)
     if sp_active:
         layernorm_sp.set_sp_num_tokens(sp_tokens)
@@ -862,6 +864,19 @@ class MuseSpark1xMoE(nn.Module):
     ) -> None:
         """Bind the FFN boundary that can absorb the unpooler all-gather."""
         self.unpool_gather_boundary = boundary
+
+    def prebuild_split_router(self) -> bool:
+        """Under CUDA graph persistence, before capture: build the bf16 split of the FP32
+        router that the first forward of more than 8 tokens would otherwise build inside
+        a captured graph. Returns whether this layer routes through the split."""
+        if not (
+            self.router_in_fp32
+            and self.gate.weight.dtype == torch.float32
+            and _split_bf16_router_supported()
+        ):
+            return False
+        self.gate._build_split2()
+        return True
 
     def _side_stream(self) -> torch.cuda.Stream:
         if self.side_stream is None:
@@ -1690,16 +1705,17 @@ class MuseSpark1xModel(nn.Module):
                 )
         if tail:
             hidden_states = stream.new_empty(stream.shape, dtype=self.operator_dtype)
-            _last_layer(
-                self,
-                positions,
-                stream,
-                attn_input,
-                forward_batch,
-                hidden_states,
-                sp_active,
-                layernorm_sp.sp_num_tokens(),
-            )
+            # An eager forward has no prefill graph runner publishing its batch.
+            with set_forward_batch(forward_batch):
+                _last_layer(
+                    model=self,
+                    positions=positions,
+                    stream=stream,
+                    attn_input=attn_input,
+                    out=hidden_states,
+                    sp_active=sp_active,
+                    sp_tokens=layernorm_sp.sp_num_tokens(),
+                )
         elif hopper:
             hidden_states = attn_input  # final norm applied by the last layer
         else:
@@ -2211,6 +2227,39 @@ def bind_hopper_post_load_hook(model: nn.Module) -> None:
     experts. Without the hook, other GPUs load as on main."""
     if _hopper_kernels_enabled():
         model.precompile_kernels_after_loading = init_fused_w4a16_runtime
+
+
+def prebuild_sp_workspace(
+    *, layers: nn.Module, hopper_kernels: bool, max_tokens: int
+) -> int:
+    """Under CUDA graph persistence, before capture: the torch symmetric-memory
+    workspace the Hopper SP matmuls of a ``max_tokens`` prefill (the largest
+    captured shape) request; a plain start grows it in its first eager forward of
+    that shape. Returns the bytes requested (0 when SP or that path is off)."""
+    if not (
+        hopper_kernels
+        and layernorm_sp.layernorm_sp_enabled()
+        and layernorm_sp.runs_sp(ForwardMode.EXTEND, max_tokens)
+    ):
+        return 0
+    linears = [
+        module for module in layers.modules() if hasattr(module, "_sp_fused_min_tokens")
+    ]
+    return layernorm_sp.prebuild_torch_symm_mem_workspace(linears, max_tokens)
+
+
+def prebuild_verify_attention(layers) -> int:
+    """Under CUDA graph persistence, before capture: the Hopper DFlash verify
+    attention state its first call builds (module, frequency rows), when DFlash
+    verifies on this target. Returns the number of fused attention layers."""
+    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not SpeculativeAlgorithm.from_string(
+        get_spec().speculative_algorithm
+    ).is_dflash():
+        return 0
+    return glue.prebuild_verify_attention(layer.self_attn for layer in layers)
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.
