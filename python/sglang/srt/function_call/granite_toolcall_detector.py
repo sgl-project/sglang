@@ -30,10 +30,22 @@ from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
+    resolve_local_ref,
     safe_literal_eval,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_ref_schema(schema: Any, root_schema: Optional[dict]) -> Any:
+    """Resolve a top-level local ``$ref`` so type inference sees the real schema."""
+    if not (isinstance(schema, dict) and "$ref" in schema and root_schema):
+        return schema
+    resolved = resolve_local_ref(schema["$ref"], root_schema)
+    if not isinstance(resolved, dict):
+        return schema
+    return {**resolved, **{k: v for k, v in schema.items() if k != "$ref"}}
+
 
 _STRING_TYPES = ("string", "str", "text", "varchar", "char", "enum")
 _INT_PREFIXES = ("int", "uint", "long", "short", "unsigned")
@@ -109,7 +121,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
         return {}, {}
 
     @staticmethod
-    def _declared_type(schema: Any) -> str:
+    def _declared_type(schema: Any, root_schema: Optional[dict] = None) -> str:
+        schema = _resolve_ref_schema(schema, root_schema)
         inferred = infer_type_from_json_schema(schema)
         if inferred is None:
             return "string"
@@ -135,7 +148,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 )
             return raw
 
-        kind = self._declared_type(schema_map[name])
+        kind = self._declared_type(schema_map[name], root_schema)
 
         if kind in _STRING_TYPES:
             return convert_string_union_value(
