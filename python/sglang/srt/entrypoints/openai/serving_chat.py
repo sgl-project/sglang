@@ -764,24 +764,44 @@ class OpenAIServingChat(OpenAIServingBase):
             return await self._doc_splitter.handle_request(request, raw_request)
         return await super().handle_request(request, raw_request)
 
-    def _reject_web_search_request(
-        self, request: ChatCompletionRequest, raw_request: Request | None
+    def _reject_unservable_web_tools(
+        self, subject: str, *, plural: bool, param: str | None = None
     ) -> ORJSONResponse | None:
-        """The error response for a request web search cannot serve, else None."""
+        """The error response for a server that cannot run the built-in web
+        tools at all, else None. ``subject`` names the option that asked for
+        them, so /v1/chat/completions and /v1/responses each report their own."""
         for unservable, message in (
             (self.web_search_backend is None, MISSING_BACKEND_ERROR),
             (not self.tool_call_parser, MISSING_TOOL_PARSER_ERROR),
             (
                 get_disagg().disaggregation_mode != "null",
-                "web_search_options is not supported with prefill-decode disaggregation",
+                f"{subject} {'are' if plural else 'is'} not supported with "
+                "prefill-decode disaggregation",
             ),
             (
-                bool(request.n and request.n > 1),
-                "web_search_options is only supported with n=1",
+                self.template_manager.chat_template_name is not None,
+                f"{subject} {'need' if plural else 'needs'} a chat template that "
+                "renders tool results; the server's --chat-template conversation "
+                'template cannot render a role="tool" message.',
             ),
         ):
             if unservable:
-                return self.create_error_response(message)
+                return self.create_error_response(message, param=param)
+        return None
+
+    def _reject_web_search_request(
+        self, request: ChatCompletionRequest, raw_request: Request | None
+    ) -> ORJSONResponse | None:
+        """The error response for a request web search cannot serve, else None."""
+        unservable = self._reject_unservable_web_tools(
+            "web_search_options", plural=False
+        )
+        if unservable is not None:
+            return unservable
+        if request.n and request.n > 1:
+            return self.create_error_response(
+                "web_search_options is only supported with n=1"
+            )
         if request.input_ids is not None:
             return self.create_error_response(
                 "web_search_options cannot be combined with input_ids: the "
@@ -789,12 +809,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 "the prompt on each turn.",
                 err_type="invalid_request_error",
                 param="input_ids",
-            )
-        if self.template_manager.chat_template_name is not None:
-            return self.create_error_response(
-                "web_search_options needs a chat template that renders tool "
-                "results; the server's --chat-template conversation template "
-                'cannot render a role="tool" message.'
             )
         per_generation_field = self._web_search_per_generation_field(
             request, raw_request
@@ -1819,7 +1833,7 @@ class OpenAIServingChat(OpenAIServingBase):
             ] or None
         if not request.tools:
             return None
-        if request._web_tools is not None and request._template_tools is not None:
+        if request._drops_unlisted_tool_calls and request._template_tools is not None:
             return request._template_tools or None
         if self.tool_call_parser == "muse" and request._template_tools:
             return request._template_tools
