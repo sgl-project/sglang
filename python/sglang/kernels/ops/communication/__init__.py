@@ -114,3 +114,17 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         module="sp_collective_gemm",
     )
 del _fn
+
+# ERNIE 5.5 low-latency attention: combine the local heads, push them to every rank.
+register_op(
+    "communication.swapab_combine_push",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_PLUS,
+    target="sglang.kernels.ops.communication.ernie55_combine_push:swapab_combine_push",
+)
+register_op(
+    "communication.swapab_combine_push_postmix",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_PLUS,
+    target="sglang.kernels.ops.communication.ernie55_combine_push:swapab_combine_push_postmix",
+)
