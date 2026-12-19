@@ -1165,9 +1165,11 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                     match field {
                         RoutingKey::Stream => fields.stream = map.next_value()?,
                         RoutingKey::Model => fields.model = map.next_value()?,
-                        RoutingKey::MaxTokens => fields.max_tokens = map.next_value()?,
+                        RoutingKey::MaxTokens => {
+                            fields.max_tokens = output_limit(map.next_value()?)
+                        }
                         RoutingKey::MaxCompletionTokens => {
-                            fields.max_completion_tokens = map.next_value()?
+                            fields.max_completion_tokens = output_limit(map.next_value()?)
                         }
                     }
                 }
@@ -1217,6 +1219,15 @@ impl<'de> Deserialize<'de> for RoutingFields {
         d.deserialize_map(RoutingFieldsVisitor {
             read_sampling: true,
         })
+    }
+}
+
+/// An output limit as the engine's lax `int` reads it (`128.0`, `"128"`);
+/// any other value is left for the engine to reject.
+fn output_limit(value: SamplingValue) -> Option<u64> {
+    match value {
+        SamplingValue::Number(limit) if limit >= 0.0 && limit.fract() == 0.0 => Some(limit as u64),
+        _ => None,
     }
 }
 
@@ -2664,6 +2675,21 @@ mod tests {
             r#"{"model":"tiny","max_tokens":128,"max_completion_tokens":256}"#,
         ] {
             assert_eq!(fields_of(body).requested_max_output_tokens(), Some(256));
+        }
+    }
+
+    #[test]
+    fn routing_fields_read_output_limits_as_the_engine_coerces_them() {
+        for (body, expected) in [
+            (r#"{"max_tokens":0}"#, Some(0)),
+            (r#"{"max_tokens":128.0}"#, Some(128)),
+            (r#"{"max_tokens":"1_024"}"#, Some(1024)),
+            (r#"{"max_completion_tokens":1e3}"#, Some(1000)),
+            (r#"{"max_tokens":12.5}"#, None),
+            (r#"{"max_tokens":-1}"#, None),
+        ] {
+            let fields = fields_of(body);
+            assert_eq!(fields.requested_max_output_tokens(), expected, "{body}");
         }
     }
 
