@@ -44,7 +44,6 @@ from sglang.srt.speculative.sharded_verify import (
     spec_allows_vocab_shards,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
-from sglang.srt.speculative.verify_policy import verify_uses_greedy
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -650,6 +649,33 @@ def _verify_coins(
     return coins, coins_for_final_sampling
 
 
+def _verify_uses_greedy(
+    *,
+    is_all_greedy: bool,
+    is_cpu: bool,
+    is_hip: bool,
+    is_xpu: bool,
+    use_rejection_sampling: bool,
+    speculative_algorithm: str | None = None,
+    has_target_only_sampler: bool = False,
+) -> bool:
+    """Whether verification must use argmax.
+
+    On HIP, verification can use chain rejection sampling or, for Frozen-KV MTP,
+    target-only sampling when a verifier is registered. Other HIP configurations
+    fall back to greedy verification.
+    """
+    use_frozen_kv_sampling = (
+        speculative_algorithm == "FROZEN_KV_MTP" and has_target_only_sampler
+    )
+    return (
+        is_all_greedy
+        or is_cpu
+        or is_xpu
+        or (is_hip and not use_rejection_sampling and not use_frozen_kv_sampling)
+    )
+
+
 def _can_use_sparse_uno_tree_target_sampling(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
@@ -880,7 +906,7 @@ def _tree_accept(
     predict_shape = list(next_token_logits.shape)[:-1]
     spec = get_spec()
     use_rejection_sampling = spec.speculative_use_rejection_sampling
-    greedy = verify_uses_greedy(
+    greedy = _verify_uses_greedy(
         is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
