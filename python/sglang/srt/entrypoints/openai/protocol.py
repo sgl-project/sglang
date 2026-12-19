@@ -1019,6 +1019,8 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
+    # Only set when the renderer ends the prompt inside a tool call.
+    _tool_call_prefill_ids: Optional[List[int]] = PrivateAttr(default=None)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     # Set once per request when web_search_options enables the built-in web
     # tools; the chat handlers run the server-side tool loop off it.
