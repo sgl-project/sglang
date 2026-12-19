@@ -780,6 +780,7 @@ def _fused_moe_kernel_sequence(
             topk_ids,
         )
 
+    down_block_shape = w2_block_shape or block_shape
     use_native_fused_fp8_tail = (
         not is_batch_invariant_mode_enabled()
         and not fuse_swiglu_interleaved
@@ -789,9 +790,9 @@ def _fused_moe_kernel_sequence(
         and _is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and use_fp8_w8a8
-        and block_shape is not None
-        and len(block_shape) == 2
-        and block_shape[1] == 128
+        and down_block_shape is not None
+        and len(down_block_shape) == 2
+        and down_block_shape[1] == 128
         and a2_scale is None
         and swiglu_limit is None
         and hooks is None
@@ -852,7 +853,7 @@ def _fused_moe_kernel_sequence(
         elif use_native_fused_fp8_tail:
             intermediate_cache2, a2_scale = silu_and_mul_block_quant_two_group(
                 intermediate_cache1.view(-1, N),
-                block_shape[1],
+                down_block_shape[1],
                 expert_ids=(
                     (expert_ids if down_moe_use_tma else topk_ids.view(-1))
                     if filter_expert
@@ -1001,7 +1002,6 @@ def _fused_moe_kernel_sequence(
         out_slice = out_hidden_states
         out_slice.zero_()
 
-    down_block_shape = w2_block_shape or block_shape
     if (
         _is_cuda
         and down_moe_use_tma
