@@ -184,10 +184,11 @@ class Xing4_0Detector(BaseFormatDetector):
         return self.bot_token in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
+
+        text_parts = []
+        last_end = 0
 
         if self._tool_indices is None:
             self._tool_indices = self._get_tool_indices(tools)
@@ -196,6 +197,8 @@ class Xing4_0Detector(BaseFormatDetector):
 
         try:
             for match in TOOL_CALL_REGEX.finditer(text):
+                text_parts.append(text[last_end : match.start()])
+                last_end = match.end()
                 tool_name, arguments = _parse_payload(match.group(1), tools)
                 if not tool_name:
                     continue
@@ -216,7 +219,11 @@ class Xing4_0Detector(BaseFormatDetector):
             logger.exception("Xing4_0Detector: failed to parse tool calls")
             return StreamingParseResult(normal_text=text)
 
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        # Keep unfinished tool markup out of assistant content.
+        text_parts.append(text[last_end:].partition(self.bot_token)[0])
+        return StreamingParseResult(
+            normal_text="".join(text_parts).strip(), calls=calls
+        )
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]

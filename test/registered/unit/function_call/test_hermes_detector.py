@@ -53,6 +53,18 @@ class TestHermesDetector(CustomTestCase):
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(result.normal_text, "I will check the weather for you.")
 
+    def test_text_between_and_after_calls(self):
+        weather = (
+            '<tool_call>{"name":"get_weather","arguments":{"city":"Tokyo"}}</tool_call>'
+        )
+        search = '<tool_call>{"name":"search","arguments":{"query":"news"}}</tool_call>'
+        text = f"Start {weather} then {search} done."
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Start  then  done.")
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "search"]
+        )
+
     def test_no_tool_call(self):
         text = "The weather is nice today."
         result = self.detector.detect_and_parse(text, self.tools)
