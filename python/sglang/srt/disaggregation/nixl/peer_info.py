@@ -5,15 +5,53 @@ produce and consume these; handlers never see frames."""
 from __future__ import annotations
 
 import dataclasses
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional, TypedDict
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.common.messages import WireError
 from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 KV_MEM_KINDS = {"VRAM", "DRAM"}
+
+
+class ShmDescriptor(TypedDict):
+    version: Literal[1]
+    host: Annotated[list[str], msgspec.Meta(min_length=2, max_length=2)]
+    endpoint: Annotated[str, msgspec.Meta(min_length=1)]
+    token: Annotated[str, msgspec.Meta(pattern="^[0-9a-f]{64}$")]
+    size: Annotated[int, msgspec.Meta(gt=0)]
+    offsets: list[int]
+    lengths: list[int]
+    items: Annotated[list[int], msgspec.Meta(min_length=1)]
+
+
+def validate_shm_regions(
+    descriptor: ShmDescriptor, item_lens: Optional[List[int]] = None
+) -> None:
+    offsets, lengths, items = (
+        descriptor["offsets"],
+        descriptor["lengths"],
+        descriptor["items"],
+    )
+    if (
+        not items
+        or (item_lens is not None and items != item_lens)
+        or not (len(offsets) == len(lengths) == len(items))
+    ):
+        raise WireError("Invalid SHM region geometry")
+    # Check intervals in address order without changing the layer order.
+    end = 0
+    for offset, length, item in sorted(zip(offsets, lengths, items)):
+        if (
+            offset < end
+            or not 0 < item <= length
+            or offset + length > descriptor["size"]
+        ):
+            raise WireError("Invalid SHM region geometry")
+        end = offset + length
 
 
 def normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> List[str]:
@@ -95,4 +133,5 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     layout_error: Optional[str] = None
+    shm_descriptor: Optional[ShmDescriptor] = None
     dst_dsa_kv_format: Optional[str] = None

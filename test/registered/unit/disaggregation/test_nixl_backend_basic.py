@@ -43,6 +43,17 @@ from sglang.test.test_utils import CustomTestCase
 
 DONE = Result(Status.DONE)
 
+SHM_DESCRIPTOR = dict(
+    version=1,
+    host=["boot", "net"],
+    endpoint="test-peer",
+    token="ab" * 32,
+    size=4096,
+    offsets=[0],
+    lengths=[4096],
+    items=[256],
+)
+
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
@@ -1639,11 +1650,24 @@ class TestNixlUnifiedMemory(CustomTestCase):
         self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
         mgr.kv_args.dsa_kv_format = "raw_fp8:240:16"
         plain = mgr.build_receiver_registration_message()[1:]
+        self.assertIsNone(nixl_legacy.parse_register(plain).shm_descriptor)
         self.assertEqual(
             nixl_legacy.parse_register(plain).dst_dsa_kv_format,
             mgr.kv_args.dsa_kv_format,
         )
         self.assertIsNone(legacy.dst_dsa_kv_format)
+        mgr.shm_descriptor = SHM_DESCRIPTOR
+        shm_peer = nixl_legacy.parse_register(
+            mgr.build_receiver_registration_message()[1:]
+        )
+        self.assertEqual(shm_peer.shm_descriptor, mgr.shm_descriptor)
+        self.assertEqual(shm_peer.dst_dsa_kv_format, mgr.kv_args.dsa_kv_format)
+        self.assertIsNone(shm_peer.dst_unified_layout)
+        frames = mgr.build_receiver_registration_message()[1:]
+        for invalid in ({}, {**SHM_DESCRIPTOR, "offsets": [4096]}):
+            frames[27] = msgspec.json.encode(invalid)
+            with self.assertRaisesRegex(ValueError, "Invalid SHM"):
+                nixl_legacy.parse_register(frames)
         mgr._validate_unified_peer(legacy)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(peer)
@@ -1752,6 +1776,26 @@ class TestNixlLegacyControlMessages(CustomTestCase):
         )
         misaligned = list(transfer)
         misaligned[8] = b"\x01"
+        register = KVArgsRegisterInfo(
+            room="None",
+            endpoint="127.0.0.1",
+            dst_port=1234,
+            agent_name="shm-peer",
+            agent_metadata=b"",
+            dst_kv_ptrs=[0x40000],
+            dst_kv_mem_kinds=["DRAM"],
+            dst_aux_ptrs=[],
+            dst_state_data_ptrs=[],
+            gpu_id=0,
+            decode_tp_size=1,
+            decode_tp_rank=0,
+            dst_kv_item_len=256,
+            dst_kv_item_lens=[256],
+            dst_num_slots=16,
+            shm_descriptor=SHM_DESCRIPTOR,
+        )
+        shm_register = nixl_legacy.encode_register(register, has_staging=False)
+        malformed_shm = [*shm_register[:-1], b"[]"]
         inbox = iter(
             [
                 [],
@@ -1760,6 +1804,7 @@ class TestNixlLegacyControlMessages(CustomTestCase):
                 [GUARD, b"None", b"127.0.0.1", b"1234", b"healthy\xff"],
                 transfer[:4],
                 misaligned,
+                malformed_shm,
                 [WATERMARK_TAG],
                 [ABORT_TAG, b"7"],
             ]
@@ -1775,9 +1820,11 @@ class TestNixlLegacyControlMessages(CustomTestCase):
         mgr.enable_staging = True
         stale = SimpleNamespace(layout_error=None)
         healthy = SimpleNamespace(layout_error=None)
+        shm_peer = SimpleNamespace(layout_error=None)
         mgr.decode_kv_args_table = {
             "decode": stale,
             "healthy": healthy,
+            "shm-peer": shm_peer,
         }
         mgr._on_abort_notification = MagicMock()
         with self.assertRaises(_StopServing):
@@ -1786,6 +1833,9 @@ class TestNixlLegacyControlMessages(CustomTestCase):
             )
         mgr._on_abort_notification.assert_called_once_with(AbortNotification(room=7))
         self.assertIsNone(healthy.layout_error)
+        self.assertIn("Invalid SHM descriptor", shm_peer.layout_error)
+        with self.assertRaisesRegex(ValueError, "NIXL peer registration failed"):
+            mgr._prepare_payload_xfer(shm_peer)
         self.assertIsNotNone(stale.layout_error)
         with self.assertRaisesRegex(ValueError, "NIXL peer registration failed"):
             mgr._prepare_payload_xfer(stale)

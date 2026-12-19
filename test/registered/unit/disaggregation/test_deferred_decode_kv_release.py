@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, call, patch
 
 import torch.distributed as dist
 import torch.multiprocessing as mp
+import zmq
 
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation.base.conn import KVPoll
@@ -378,6 +379,17 @@ class _BareReceiver(CommonKVReceiver):
         raise NotImplementedError
 
 
+def _make_abort_receiver(mgr, room, init_time):
+    recv = _BareReceiver.__new__(_BareReceiver)
+    recv.kv_mgr = mgr
+    recv.bootstrap_room = room
+    recv.init_time = init_time
+    recv.abort_notified = False
+    recv._abort_generation = None
+    recv.bootstrap_infos = [{"rank_ip": "10.0.0.9", "rank_port": 7000}]
+    return recv
+
+
 class TestAbortArmsTrackerBeforeSend(CustomTestCase):
     """Prefill can ack the moment the ABORT lands (already-drained room), and a
     peer rank's earlier abort of the same room can fan an ack out even sooner;
@@ -385,13 +397,7 @@ class TestAbortArmsTrackerBeforeSend(CustomTestCase):
     out the full release timeout. So the receiver must arm BEFORE sending."""
 
     def _abort_receiver(self, mgr, init_time):
-        recv = _BareReceiver.__new__(_BareReceiver)
-        recv.kv_mgr = mgr
-        recv.bootstrap_room = 500
-        recv.init_time = init_time
-        recv.abort_notified = False
-        recv._abort_generation = None
-        recv.bootstrap_infos = [{"rank_ip": "10.0.0.9", "rank_port": 7000}]
+        recv = _make_abort_receiver(mgr, 500, init_time)
         armed_at_send = []
         sock = SimpleNamespace(
             send_multipart=lambda parts: armed_at_send.append(
@@ -595,6 +601,50 @@ class TestResolveDeferredReleases(CustomTestCase):
             duration_seconds=3.0,
             outcome="drained",
         )
+
+    def test_shm_waits_for_drain_even_after_timeout(self):
+        """A timed-out SHM ABORT must retry without losing another rank's ACK."""
+        mgr = _make_manager()
+        mgr.shm_enabled = True
+        mgr.local_ip, mgr.rank_port = "10.0.0.1", 6000
+        q = _make_queue(timeout=-1)
+        dreq = _make_decode_req(301, 3, mgr)
+        receiver = _make_abort_receiver(mgr, 301, init_time=1.0)
+        receiver.bootstrap_infos.append({"rank_ip": "10.0.0.9", "rank_port": 7001})
+        receiver.clear = lambda: None
+        dreq.kv_receiver = receiver
+        move([dreq], q.queue)
+        first, second = MagicMock(), MagicMock()
+        sockets = {7000: first, 7001: second}
+        second.send_multipart.side_effect = [zmq.Again(), None]
+        with (
+            patch.object(
+                CommonKVReceiver,
+                "_connect_to_bootstrap_server",
+                side_effect=lambda info: (sockets[info["rank_port"]], threading.Lock()),
+            ),
+            patch.object(time, "monotonic", return_value=10.0) as clock,
+        ):
+            self.assertFalse(q._failed_receive_quiescent(dreq))
+            q._defer_release(dreq)
+            frames = first.send_multipart.call_args.args[0]
+            generation = legacy.parse_abort(frames).generation
+            mgr.note_abort_ack(301, 0, generation)
+            q.resolve_deferred_releases()
+            second.send_multipart.assert_called_once_with(frames)
+            clock.return_value = 20.0
+            q.resolve_deferred_releases()
+            clock.return_value = 30.0
+            q.resolve_deferred_releases()
+            first.send_multipart.assert_called_once_with(frames)
+            self.assertEqual(
+                second.send_multipart.call_args_list,
+                [call(frames), call(frames, flags=zmq.DONTWAIT)],
+            )
+            q.request_retirer.release.assert_not_called()
+            mgr.note_abort_ack(301, 1, generation)
+            q.resolve_deferred_releases()
+        q.request_retirer.release.assert_called_once_with(dreq.req, checkpoint=False)
 
     def test_releases_on_timeout_without_ack(self):
         mgr = _make_manager()
