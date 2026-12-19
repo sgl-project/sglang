@@ -51,6 +51,13 @@ def _prepare_extend(
     dcp_enabled: bool = False,
     next_idx: int = 0,
     share_history: bool = False,
+    prompt_len: int | None = None,
+    output_len: int = 0,
+    branching_seqlen: int | None = None,
+    bidir_prefix_len: int = -1,
+    enable_storage: bool = False,
+    host_memory_mode: str = "cache",
+    supports_swa: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -60,17 +67,21 @@ def _prepare_extend(
 
     sampling_params = SamplingParams(max_new_tokens=1)
     sampling_params.normalize(None)
+    total_prompt_len = prefix_len + extend_len if prompt_len is None else prompt_len
     req = Req(
         rid="req",
         origin_input_text="",
-        origin_input_ids=array("q", [1] * (prefix_len + extend_len)),
+        origin_input_ids=array("q", [1] * total_prompt_len),
         sampling_params=sampling_params,
         vocab_size=128,
     )
+    req.output_ids = [1] * output_len
+    req.full_untruncated_fill_ids = array("q", [1] * (total_prompt_len + output_len))
     req.prefix_len = prefix_len
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
-    req.mamba_branching_seqlen = None
+    req.mamba_branching_seqlen = branching_seqlen
+    req.bidir_prefix_len = bidir_prefix_len
     req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
@@ -78,7 +89,12 @@ def _prepare_extend(
     batch.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK)
     )
-    batch.tree_cache = SimpleNamespace(page_size=tree_page)
+    batch.tree_cache = SimpleNamespace(
+        page_size=tree_page,
+        enable_storage=enable_storage,
+        host_memory_mode=host_memory_mode,
+        supports_swa=lambda: supports_swa,
+    )
     batch.req_to_token_pool = MagicMock()
     batch.req_to_token_pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
 
@@ -373,6 +389,122 @@ class TestMambaTrackPosition(unittest.TestCase):
                 self.assertTrue(entry.track_mask)
                 self.assertEqual(entry.track_position, next_idx)
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
+
+
+class TestHiCacheBufferOnlyNearTailCheckpoint(unittest.TestCase):
+    """Under HiCache buffer_only external storage, a grid-aligned final extend
+    steps back one checkpoint grid so identical-prompt cold reloads stay within
+    the input_len - 1 reuse cap."""
+
+    def test_final_grid_aligned_extend_steps_back_one_grid(self):
+        entry, req = _prepare_extend(
+            tree_page=1,
+            prefix_len=28672,
+            extend_len=4096,
+            enable_storage=True,
+            host_memory_mode="buffer_only",
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 32704)
+        # _force_track_h adds 1 so SSM reads intermediate h while conv floors
+        # back to the exact same 32704 boundary (4032 tokens into the extend).
+        self.assertEqual(entry.track_seqlen, 32705)
+        ends = track_window_ends(
+            track_seqlens=torch.tensor([entry.track_seqlen]),
+            prefix_lens=torch.tensor([28672]),
+            chunk_size=CHUNK,
+        )
+        self.assertEqual(ends.tolist(), [4032])
+
+    def test_second_wave_single_grid_final_extend_preserves_prompt_end(self):
+        # Resuming from 32704 to 32768 leaves no strictly interior grid point,
+        # so the second wave naturally preserves the prompt-end 32768 state.
+        entry, req = _prepare_extend(
+            tree_page=1,
+            prefix_len=32704,
+            extend_len=64,
+            enable_storage=True,
+            host_memory_mode="buffer_only",
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 32768)
+        self.assertEqual(entry.track_seqlen, 32768)
+
+    def test_coarser_tree_page_steps_back_by_checkpoint_grid(self):
+        entry, req = _prepare_extend(
+            tree_page=128,
+            prefix_len=28672,
+            extend_len=4096,
+            enable_storage=True,
+            host_memory_mode="buffer_only",
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 32640)
+        self.assertEqual(entry.track_seqlen, 32641)
+
+    def test_unchanged_for_intermediate_chunk_and_unaligned_prompt(self):
+        # Intermediate chunk of a longer prompt stays on its chunk boundary.
+        self.assertEqual(
+            _track_seqlen(
+                tree_page=1,
+                prefix_len=0,
+                extend_len=4096,
+                prompt_len=32768,
+                enable_storage=True,
+                host_memory_mode="buffer_only",
+            ),
+            4096,
+        )
+        # Non-grid-aligned prompt already has 32768 <= input_len - 1.
+        self.assertEqual(
+            _track_seqlen(
+                tree_page=1,
+                prefix_len=28672,
+                extend_len=4098,
+                enable_storage=True,
+                host_memory_mode="buffer_only",
+            ),
+            32768,
+        )
+
+    def test_unchanged_outside_buffer_only_storage_or_with_guards(self):
+        cases = [
+            dict(enable_storage=False, host_memory_mode="buffer_only"),
+            dict(enable_storage=True, host_memory_mode="cache"),
+            dict(
+                enable_storage=True,
+                host_memory_mode="buffer_only",
+                bidir_prefix_len=32768,
+            ),
+            dict(
+                enable_storage=True,
+                host_memory_mode="buffer_only",
+                supports_swa=True,
+            ),
+        ]
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                self.assertEqual(
+                    _track_seqlen(
+                        tree_page=1, prefix_len=28672, extend_len=4096, **kwargs
+                    ),
+                    32768,
+                )
+
+    def test_branch_checkpoint_takes_precedence(self):
+        entry, req = _prepare_extend(
+            tree_page=1,
+            prefix_len=28672,
+            extend_len=4096,
+            prompt_len=32768,
+            output_len=64,
+            branching_seqlen=30016,
+            enable_storage=True,
+            host_memory_mode="buffer_only",
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 30016)
+        self.assertEqual(entry.track_seqlen, 30017)
 
 
 if __name__ == "__main__":
