@@ -32,6 +32,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S` | How often the file-backed PLE mapping's resident set is compared against `SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB` | `30.0` |
 | `SGLANG_CUTE_AOT_CACHE_DIR` | Trusted directory for persistent CuTe DSL AOT objects shared across process restarts. Artifacts are namespaced by source, runtime ABI, host platform, and target GPU architecture. Set to an empty string to keep compilation process-local. Only use a directory writable by trusted users because SGLang loads cached object files into the process. | `{SGLANG_CACHE_DIR}/cute_aot` |
 | `SGLANG_PREFETCH_BLOCK_SIZE_MB` | Block size (in MB) for sequential checkpoint prefetch reads that warm the OS page cache before workers load weights via mmap | `16` |
+| `SGLANG_SHM_PORTS_PER_RANK` | Candidate loopback XPUB ports per global distributed rank. A positive width requires `SGLANG_PORT` and selects from `[base + rank * width, base + (rank + 1) * width)`. Standalone queues use rank 0 before distributed initialization. All writer ranges must fit in ports 1–65535. For example, base 43000 and width 128 separate local writer groups. Ports are selected when binding, not reserved in advance. Zero retains the shared 8-port window. | `0` |
 
 ## Performance Tuning
 
