@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import torch
@@ -90,6 +91,56 @@ def deepgemm_paged_mqa_logits_split(
         clean_logits=False,
     )
     return _restore_row_stride(logits)
+
+
+@functools.cache
+def _gluon_paged_mqa_logits():
+    """The in-tree gfx950 module, or None where Triton has no gluon AMD backend."""
+    try:
+        from sglang.kernels.ops.attention.dsa import gluon_paged_mqa_logits
+    except Exception:  # noqa: BLE001 - no gluon AMD backend / no ROCm device
+        return None
+    return gluon_paged_mqa_logits
+
+
+def gfx950_paged_mqa_logits_serves(
+    q_fp8: torch.Tensor, kv_cache_fp8: torch.Tensor, *, kv_block_size: int
+) -> bool:
+    """Whether gfx950_paged_mqa_logits takes these inputs: gfx950, preshuffled
+    64-token pages, 32 heads x 128, 1 to 128 rows."""
+    gluon = _gluon_paged_mqa_logits()
+    return gluon is not None and gluon.supported(
+        q_fp8, kv_cache_fp8, preshuffle=True, kv_block_size=kv_block_size
+    )
+
+
+def gfx950_paged_mqa_logits(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_seq_len: int,
+    *,
+    kv_block_size: int,
+) -> torch.Tensor:
+    """aiter_paged_mqa_logits with one query per row and a preshuffled cache, on the
+    in-tree gfx950 kernel (gluon_paged_mqa_logits.py)."""
+    logits = torch.empty(
+        (q_fp8.shape[0], max_seq_len), device=q_fp8.device, dtype=torch.float32
+    )
+    _gluon_paged_mqa_logits().gluon_fp8_paged_mqa_logits(
+        q_fp8.unsqueeze(1),
+        kv_cache_fp8,
+        weights,
+        logits,
+        seq_lens,
+        block_tables,
+        max_seq_len,
+        Preshuffle=True,
+        KVBlockSize=kv_block_size,
+    )
+    return logits
 
 
 def aiter_paged_mqa_logits(
