@@ -7,7 +7,10 @@ import logging
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
-from sglang.srt.arg_groups.overrides import supports_mamba_cache_extra_buffer
+from sglang.srt.arg_groups.overrides import (
+    declare_resolution,
+    supports_mamba_cache_extra_buffer,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
@@ -72,34 +75,71 @@ def handle_mamba_backend(server_args: Any):
 
 
 def handle_int8_mamba_checkpoint(server_args: Any):
-    # The host-offload path (enabled by --enable-hierarchical-cache) and
-    # custom radix-cache backends are NOT int8-aware: they would read int8
-    # checkpoint slots as bf16 active slots (wrong pool / out-of-range).
-    # Reject the combination up front rather than silently corrupting state.
+    """Resolve and validate Mamba L1 checkpoint flags (both new
+    --mamba-checkpoint-format/--mamba-checkpoint-size and legacy
+    --enable-int8-mamba-checkpoint/--int8-mamba-ckpt-size aliases)."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_int8_mamba_checkpoint:
+    fmt = cfg.mamba_checkpoint_format
+    if cfg.enable_int8_mamba_checkpoint:
+        if fmt not in (None, "int8"):
+            raise ValueError(
+                f"--mamba-checkpoint-format={fmt} conflicts with "
+                "--enable-int8-mamba-checkpoint. Remove the legacy flag."
+            )
+        fmt = "int8"
+    if fmt == "none":
+        fmt = None
+
+    if (
+        cfg.mamba_checkpoint_size is not None
+        and cfg.int8_mamba_ckpt_size is not None
+        and cfg.mamba_checkpoint_size != cfg.int8_mamba_ckpt_size
+    ):
+        raise ValueError(
+            f"Conflicting checkpoint sizes: --mamba-checkpoint-size={cfg.mamba_checkpoint_size} "
+            f"vs legacy --int8-mamba-ckpt-size={cfg.int8_mamba_ckpt_size}."
+        )
+    resolved_size = (
+        cfg.mamba_checkpoint_size
+        if cfg.mamba_checkpoint_size is not None
+        else cfg.int8_mamba_ckpt_size
+    )
+
+    declare_resolution(
+        server_args,
+        "handle_int8_mamba_checkpoint",
+        mamba_checkpoint_format=fmt,
+        enable_int8_mamba_checkpoint=fmt == "int8",
+        mamba_checkpoint_size=resolved_size,
+        int8_mamba_ckpt_size=resolved_size,
+    )
+    if fmt is None:
         return
+
+    # The host-offload path (enabled by --enable-hierarchical-cache) and
+    # custom radix-cache backends are NOT checkpoint-aware yet: reject up front
+    # rather than silently corrupting state.
     if cfg.enable_hierarchical_cache:
         raise ValueError(
-            "--enable-int8-mamba-checkpoint is not supported together with "
+            f"--mamba-checkpoint-format={fmt} is not supported together with "
             "--enable-hierarchical-cache: the host-offload path "
-            "is not int8-aware. Disable one of them."
+            "is not checkpoint-aware. Disable one of them."
         )
     if cfg.radix_cache_backend is not None:
         raise ValueError(
-            "--enable-int8-mamba-checkpoint only supports the built-in mamba "
+            f"--mamba-checkpoint-format={fmt} only supports the built-in mamba "
             f"radix cache; --radix-cache-backend={cfg.radix_cache_backend!r} "
-            "is not int8-aware. Omit --radix-cache-backend."
+            "is not checkpoint-aware. Omit --radix-cache-backend."
         )
     if cfg.enable_lmcache:
         raise ValueError(
-            "--enable-int8-mamba-checkpoint is not supported together with "
-            "--enable-lmcache: LMCache is not int8-aware. Disable one of them."
+            f"--mamba-checkpoint-format={fmt} is not supported together with "
+            "--enable-lmcache: LMCache is not checkpoint-aware. Disable one of them."
         )
     if cfg.enable_unified_memory:
         raise ValueError(
-            "--enable-int8-mamba-checkpoint is not supported together with "
-            "--enable-unified-memory: the unified pool keeps no int8 checkpoint "
+            f"--mamba-checkpoint-format={fmt} is not supported together with "
+            "--enable-unified-memory: the unified pool keeps no mamba checkpoint "
             "pool, so the flag would have no effect. Disable one of them."
         )
 

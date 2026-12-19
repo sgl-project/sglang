@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
+    EvictParams,
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
@@ -333,6 +334,13 @@ class PrefillAdder:
             )
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
+        req_pool = getattr(self.tree_cache, "req_to_token_pool", None)
+        self._checkpoint_tracking_pool = (
+            req_pool.mamba_ckpt_pool
+            if getattr(req_pool, "tracks_in_ckpt_pool", False)
+            else None
+        )
+        self._pending_checkpoint_track_slots = 0
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1469,7 +1477,25 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            new_ckpt_track_slots = 0
+            if self._checkpoint_tracking_pool is not None:
+                req_pool = self.tree_cache.req_to_token_pool
+                new_ckpt_track_slots = req_pool.state.pending_checkpoint_tracking_slots(
+                    req_pool, req
+                )
+                ckpt_needed = (
+                    self._pending_checkpoint_track_slots + new_ckpt_track_slots
+                )
+                if ckpt_needed > 0:
+                    shortfall = (
+                        ckpt_needed - self._checkpoint_tracking_pool.available_size()
+                    )
+                    if shortfall > 0:
+                        self.tree_cache.evict(EvictParams(mamba_num=shortfall))
+                    if self._checkpoint_tracking_pool.available_size() < ckpt_needed:
+                        return AddReqResult.NO_TOKEN
             self._commit_prefill_admission(req, admission, state_slots)
+            self._pending_checkpoint_track_slots += new_ckpt_track_slots
 
         # This verdict controls the next candidate, not the committed request.
         return self.budget_state()

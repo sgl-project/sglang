@@ -1704,6 +1704,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         ngram_context_len: int = 0,
         ngram_eos_token_id: int = 0,
         replayssm_request_ring: bool = False,
+        enable_nvfp4_direct_tracking: bool = False,
     ):
         super().__init__(
             size=size,
@@ -1746,6 +1747,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
             ngram_eos_token_id=ngram_eos_token_id,
             replayssm_request_ring=replayssm_request_ring,
         )
+        if self.state is not None:
+            self.state.enable_nvfp4_direct_tracking = enable_nvfp4_direct_tracking
 
     def _init_mamba_pool(
         self,
@@ -1944,6 +1947,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
     @mamba_ckpt_pool.setter
     def mamba_ckpt_pool(self, value) -> None:
         self.state.ckpt_pool = value
+
+    @property
+    def tracks_in_ckpt_pool(self) -> bool:
+        return self.state is not None and self.state.tracks_in_ckpt_pool
 
     def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
         return self.req_index_to_mamba_index_mapping[req_indices]

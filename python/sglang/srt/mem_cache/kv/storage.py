@@ -706,6 +706,12 @@ class KVStorage:
         their own rather than in state slots."""
         return self._allocator.state.ckpt_pool is not None
 
+    def tracks_checkpoints(self, sub_pool: str) -> bool:
+        """Whether ping-pong tracking slots live directly in the quantized
+        checkpoint pool (zero-copy donation to the radix tree)."""
+        state = getattr(self._allocator, "state", None)
+        return bool(state is not None and state.tracks_in_ckpt_pool)
+
     def take_checkpoint_slot(self, sub_pool: str) -> Optional[torch.Tensor]:
         return self._allocator.state.ckpt_pool.alloc(1)
 

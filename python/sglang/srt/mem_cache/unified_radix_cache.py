@@ -334,6 +334,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.req_to_token_pool = params.req_to_token_pool
         self._enable_media_prefix = params.enable_media_prefix
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
+        if getattr(self.req_to_token_pool, "tracks_in_ckpt_pool", False):
+            self.req_to_token_pool.state._ckpt_evict_fn = lambda n: self.evict(
+                EvictParams(num_tokens=0, mamba_num=n)
+            )
         self.logical_page_size = params.page_size
         if self.token_to_kv_pool_allocator is not None:
             self.logical_page_size = self.token_to_kv_pool_allocator.page_size

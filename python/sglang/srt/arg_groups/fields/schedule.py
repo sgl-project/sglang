@@ -263,7 +263,9 @@ class Schedule(msgspec.Struct):
     # -------------------------------------------------------------------------
     max_mamba_cache_size: A[
         Optional[int],
-        "The maximum size of the mamba cache.",
+        "Maximum Mamba cache slots. With NVFP4 direct tracking, automatic sizing "
+        "is capped by --max-running-requests when set. An explicit size "
+        "overrides this cap.",
     ] = None
     mamba_full_memory_ratio: A[
         Optional[float],

@@ -669,13 +669,34 @@ class ExecMamba(msgspec.Struct):
         int,
         "The interval to track the mamba state during decode.",
     ] = 256
+    mamba_checkpoint_format: A[
+        Optional[str],
+        Arg(
+            help="Format for the separate L1 Mamba checkpoint pool ('nvfp4', 'int8', or 'none' to disable). Replaces legacy --enable-int8-mamba-checkpoint.",
+            choices=("none", "int8", "nvfp4"),
+            resolvable=True,
+        ),
+    ] = None
+    mamba_checkpoint_size: A[
+        Optional[int],
+        Arg(
+            help="Number of L1 Mamba checkpoint slots (default: 2x the active mamba pool size). Replaces legacy --int8-mamba-ckpt-size.",
+            resolvable=True,
+        ),
+    ] = None
     enable_int8_mamba_checkpoint: A[
         bool,
-        "Store radix-cached linear-attn (mamba) states in int8 (separate checkpoint pool) for ~2x cached-prefix capacity at fixed memory.",
+        Arg(
+            help="[Deprecated] Legacy alias for --mamba-checkpoint-format int8.",
+            resolvable=True,
+        ),
     ] = False
     int8_mamba_ckpt_size: A[
         Optional[int],
-        "Number of int8 mamba checkpoint slots (default: 2x the active mamba pool size).",
+        Arg(
+            help="[Deprecated] Legacy alias for --mamba-checkpoint-size.",
+            resolvable=True,
+        ),
     ] = None
     linear_attn_backend: A[
         str,

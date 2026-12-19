@@ -934,15 +934,22 @@ class MambaComponent(TreeComponent):
         storage, sub_pool = self._state()
         return storage.quantizes_checkpoints(sub_pool)
 
-    def _alloc_int8_ckpt_slot(self) -> torch.Tensor:
+    @property
+    def tracks_checkpoints(self) -> bool:
+        storage, sub_pool = self._state()
+        return storage.tracks_checkpoints(sub_pool)
+
+    def _try_alloc_int8_ckpt_slot(self) -> Optional[torch.Tensor]:
         storage, sub_pool = self._state()
         slot = storage.take_checkpoint_slot(sub_pool)
         if slot is None:
-            # The tree's states live in the checkpoint pool, which no
-            # allocation demand reads: free one cached state outright.
             self.cache.evict(EvictParams(mamba_num=1))
             slot = storage.take_checkpoint_slot(sub_pool)
-            assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
+        return slot
+
+    def _alloc_int8_ckpt_slot(self) -> torch.Tensor:
+        slot = self._try_alloc_int8_ckpt_slot()
+        assert slot is not None, "Can not alloc int8 mamba checkpoint slot"
         return slot
 
     def _commit_int8_checkpoint(self, active_slots: torch.Tensor) -> torch.Tensor:
@@ -1036,11 +1043,12 @@ class MambaComponent(TreeComponent):
             return
         keep_idx = self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
         storage, sub_pool = self._state()
-        storage.copy_state(
-            sub_pool=sub_pool,
-            src=req.kv.mamba_pool_idx.unsqueeze(0),
-            dst=req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(0),
-        )
+        src = req.kv.mamba_pool_idx.unsqueeze(0)
+        dst = req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(0)
+        if self.tracks_checkpoints:
+            storage.store_checkpoint(sub_pool=sub_pool, active=src, checkpoint=dst)
+        else:
+            storage.copy_state(sub_pool=sub_pool, src=src, dst=dst)
         req.kv.mamba_prev_track_seqlen = tracked
         req.kv.mamba_last_track_seqlen = token_ids_len
 
@@ -1100,7 +1108,13 @@ class MambaComponent(TreeComponent):
                 self._stash_host_checkpoint_source(insert_params, active_value)
                 return cache_len
             if self.quantizes_checkpoints:
-                insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
+                if self.cache.enable_mamba_extra_buffer and self.tracks_checkpoints:
+                    # Tracked slot already holds the NVFP4 checkpoint; hand over zero-copy.
+                    insert_params.mamba_value = active_value
+                else:
+                    insert_params.mamba_value = self._commit_int8_checkpoint(
+                        active_value
+                    )
             else:
                 insert_params.mamba_value = active_value
             return cache_len
@@ -1130,7 +1144,16 @@ class MambaComponent(TreeComponent):
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
-                if self.cache.enable_mamba_extra_buffer:
+                if self.cache.enable_mamba_extra_buffer and self.tracks_checkpoints:
+                    new_slot = self._try_alloc_int8_ckpt_slot()
+                    if new_slot is None:
+                        insert_params.mamba_checkpoint_dropped = True
+                        return 0
+                    storage, sub_pool = self._state()
+                    mamba_value_donated = storage.donate_tracking_slot(
+                        sub_pool, req, new_slot
+                    )
+                elif self.cache.enable_mamba_extra_buffer:
                     new_slot = self._try_alloc_mamba_slot(req)
                     if new_slot is None:
                         insert_params.mamba_checkpoint_dropped = True
@@ -1191,6 +1214,16 @@ class MambaComponent(TreeComponent):
                 )
 
             if self.quantizes_checkpoints:
+                if self.cache.enable_mamba_extra_buffer and self.tracks_checkpoints:
+                    prepared_keep_idx = (
+                        insert_params.mamba_keep_idx
+                        if insert_params is not None
+                        else None
+                    )
+                    keep_idx = prepared_keep_idx if mamba_value_inserted else None
+                    storage, sub_pool = self._state()
+                    storage.release_state(sub_pool, req, keep=keep_idx)
+                    return
                 insert_value_unused = (
                     not mamba_value_inserted
                     and insert_params is not None

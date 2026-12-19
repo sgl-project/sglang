@@ -1352,6 +1352,21 @@ class MambaAttnBackendBase(AttentionBackend):
         then, so the result is identical."""
         if forward_batch.mamba_track_mask is None:
             return
+        if getattr(self.req_to_token_pool, "tracks_in_ckpt_pool", False):
+            # Collapse per-layer decode tracking into one all-layers pass at the last layer.
+            if layer_id is not None:
+                last_pool_idx = len(self.state_layer_indices) - 1
+                if self.state_layer_indices.get(layer_id) != last_pool_idx:
+                    return
+            bs = forward_batch.batch_size
+            mask = forward_batch.mamba_track_mask[:bs]
+            src_slots = cache_indices[:bs]
+            dst_slots = self.forward_metadata.mamba_track_indices[:bs]
+            ckpt_pool = self.req_to_token_pool.mamba_ckpt_pool
+            ckpt_pool.store_from_active_masked(
+                self.state_pool, mask, src_slots, dst_slots
+            )
+            return
         if layer_id is not None:
             pools = self._track_pools()
             if pools is not None:
@@ -1387,42 +1402,58 @@ class MambaAttnBackendBase(AttentionBackend):
         track_states: Optional[torch.Tensor] = None,
         *,
         h_track_buf: Optional[torch.Tensor] = None,
+        layer_id: Optional[int] = None,
     ):
         """Copy extend SSM state at the last chunk boundary to track slots (source
-        depends on chunk alignment; see `_init_track_ssm_indices`).
-
-        Unaligned rows read the ``h_track_buf`` snapshot written in-kernel
-        when given (in the kernel's native state dtype; its rows follow the batch,
-        selected by the integer index
-        ``track_ssm_h_batch_src`` — a boolean mask would nonzero() and sync the
-        stream once per layer); otherwise they fall back to the per-chunk
-        states ``h`` (already rounded to the activation dtype)."""
+        depends on chunk alignment; see `_init_track_ssm_indices`)."""
         if forward_metadata.has_mamba_track_mask:
-            # Triton always returns h; FlashInfer returns it only when checkpoints
-            # were requested. Aligned-only tracking reads the final state below.
+            direct_ckpt = getattr(self.req_to_token_pool, "tracks_in_ckpt_pool", False)
+            ckpt_pool = self.req_to_token_pool.mamba_ckpt_pool if direct_ckpt else None
+            local_layer = (
+                self.state_layer_indices[layer_id]
+                if direct_ckpt and layer_id is not None
+                else None
+            )
             if forward_metadata.track_ssm_h_src.numel() > 0:
                 if h_track_buf is not None:
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
-                        forward_metadata.track_ssm_h_batch_src
-                    ].to(ssm_states.dtype, copy=False)
+                    src = h_track_buf[forward_metadata.track_ssm_h_batch_src]
                 else:
                     assert h is not None
                     h = h.squeeze(0)
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h[
-                        forward_metadata.track_ssm_h_src
-                    ].to(ssm_states.dtype, copy=False)
+                    src = h[forward_metadata.track_ssm_h_src]
+                if direct_ckpt:
+                    assert local_layer is not None
+                    ckpt_pool.store_layer_states(
+                        local_layer, src, forward_metadata.track_ssm_h_dst
+                    )
+                else:
+                    ssm_states[forward_metadata.track_ssm_h_dst] = src.to(
+                        ssm_states.dtype, copy=False
+                    )
             if (
                 forward_metadata.track_ssm_recompute_dst is not None
                 and forward_metadata.track_ssm_recompute_dst.numel() > 0
             ):
                 assert track_states is not None
-                ssm_states[forward_metadata.track_ssm_recompute_dst] = (
-                    track_states.squeeze(0).to(ssm_states.dtype, copy=False)
-                )
+                src = track_states.squeeze(0)
+                if direct_ckpt:
+                    assert local_layer is not None
+                    ckpt_pool.store_layer_states(
+                        local_layer, src, forward_metadata.track_ssm_recompute_dst
+                    )
+                else:
+                    ssm_states[forward_metadata.track_ssm_recompute_dst] = src.to(
+                        ssm_states.dtype, copy=False
+                    )
             if forward_metadata.track_ssm_final_src.numel() > 0:
-                ssm_states[forward_metadata.track_ssm_final_dst] = ssm_states[
-                    forward_metadata.track_ssm_final_src
-                ]
+                src = ssm_states[forward_metadata.track_ssm_final_src]
+                if direct_ckpt:
+                    assert local_layer is not None
+                    ckpt_pool.store_layer_states(
+                        local_layer, src, forward_metadata.track_ssm_final_dst
+                    )
+                else:
+                    ssm_states[forward_metadata.track_ssm_final_dst] = src
 
 
 class Mamba2AttnBackend(MambaAttnBackendBase):
