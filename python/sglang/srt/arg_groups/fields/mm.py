@@ -249,6 +249,12 @@ class Mm(msgspec.Struct):
         "video placement still takes precedence. Custom processors and GPU "
         "feature transports may still use CUDA; this is not a VRAM limit.",
     ] = "auto"
+    video_decoder_backend: A[
+        str,
+        "Library that decodes video inputs. 'auto' takes torchcodec when it is "
+        "importable and decord otherwise; 'torchcodec' or 'decord' force one; "
+        "any other value names a backend registered by a plugin.",
+    ] = "auto"
     mm_global_cache_backend: A[
         str,
         Arg(
