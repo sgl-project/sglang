@@ -51,7 +51,7 @@ def _make_tensors(N, T, H, HV, K, V, device="cuda", seed=2025):
     indices = torch.arange(N, dtype=torch.int32, device=device)
     initial_state = torch.randn(N, HV, K, V, dtype=torch.float, device=device)
     cu_seqlens = torch.arange(0, N * T + 1, T, dtype=torch.int32, device=device)
-    return A_log, dt_bias, a, b, q, k, v, initial_state, indices, cu_seqlens
+    return (A_log, dt_bias, q, k, v, a, b), initial_state, indices, cu_seqlens
 
 
 def run_reference(
@@ -151,38 +151,16 @@ def test_fused_gdn_mtp_precision(N: int, T: int):
     """Compare fused MTP output against reference."""
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     state_ref = state.clone()
     state_fused = state.clone()
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_ref,
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state_ref, indices, cu_seqlens, disable_state_update=True
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_fused,
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state_fused, indices, cu_seqlens, disable_state_update=True
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -193,35 +171,13 @@ def test_fused_gdn_mtp_precision(N: int, T: int):
 def test_qwen35_tp4_fused_gdn_mtp_precision(N: int):
     """Exercise the gfx950 TP4 launch shape against the reference path."""
     T, H, HV, K, V = 4, 4, 16, 128, 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state.clone(),
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state.clone(), indices, cu_seqlens, disable_state_update=True
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state.clone(),
-        indices,
-        cu_seqlens,
-        disable_state_update=True,
+        *inputs, state.clone(), indices, cu_seqlens, disable_state_update=True
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -265,9 +221,7 @@ def test_sm90_verify_launch_is_bit_exact(
 ):
     """The tuned SM90 verify launch matches the BV=32 launch bit for bit."""
     K = V = 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     retrieve_parent_token = None
     if tree:
         # Random draft tree: token i > 0 reads the cached state of an earlier token.
@@ -281,13 +235,7 @@ def test_sm90_verify_launch_is_bit_exact(
         )
         buffer = torch.zeros(N, T, HV, V, K, dtype=torch.float32, device="cuda")
         out = run_fused_mtp(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
+            *inputs,
             state.clone(),
             indices,
             cu_seqlens,
@@ -314,38 +262,16 @@ def test_mtp_single_step_decode(N: int):
     T = 1
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
 
     state_ref = state.clone()
     state_fused = state.clone()
 
     out_ref = run_reference(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_ref,
-        indices,
-        cu_seqlens,
-        disable_state_update=False,
+        *inputs, state_ref, indices, cu_seqlens, disable_state_update=False
     )
     out_fused = run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
-        state_fused,
-        indices,
-        cu_seqlens,
-        disable_state_update=False,
+        *inputs, state_fused, indices, cu_seqlens, disable_state_update=False
     )
 
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
@@ -367,21 +293,13 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     N, T, ALLOCATED = 2, 4, 8
     H, HV, K, V = 16, 32, 128, 128
 
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     buffer = torch.full(
         (N + 1, ALLOCATED, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
     )
 
     run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
+        *inputs,
         state,
         indices,
         cu_seqlens,
@@ -403,9 +321,7 @@ def test_pp_spec_padded_entry_writes_no_request_row():
 
     pool_size, T = 3, 4
     H, HV, K, V = 16, 32, 128, 128
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        2, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(2, T, H, HV, K, V)
     indices[1] = -1  # the second entry pads the batch
     req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
     # one scratch row per request row (1..pool_size) plus row 0
@@ -418,13 +334,7 @@ def test_pp_spec_padded_entry_writes_no_request_row():
         )
 
     run_fused_mtp(
-        A_log,
-        dt_bias,
-        q,
-        k,
-        v,
-        a,
-        b,
+        *inputs,
         state,
         indices,
         cu_seqlens,
@@ -449,9 +359,7 @@ def test_verify_scratch_in_padded_request_entry():
     N, T, ALLOCATED, units, layer = 3, 4, 5, 6, 1
     H, HV, K, V = 4, 8, 128, 128
     state_bytes = HV * V * K * 4
-    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
-        N, T, H, HV, K, V
-    )
+    inputs, state, indices, cu_seqlens = _make_tensors(N, T, H, HV, K, V)
     indices[1] = -1  # a padded entry, whose scratch row is the row-0 sink
     rows = torch.tensor([4, 0, 2], dtype=torch.int32, device="cuda")
 
@@ -476,13 +384,7 @@ def test_verify_scratch_in_padded_request_entry():
 
     def verify(buffer):
         run_fused_mtp(
-            A_log,
-            dt_bias,
-            q,
-            k,
-            v,
-            a,
-            b,
+            *inputs,
             state,
             indices,
             cu_seqlens,

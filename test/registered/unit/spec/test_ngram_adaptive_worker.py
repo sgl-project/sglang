@@ -323,7 +323,7 @@ class TestNgramZeroStepBypass(CustomTestCase):
 
         with (
             patch.object(nw, "_is_cpu", False),
-            patch.object(nw, "USE_FULL_MASK", True),
+            patch.object(nw, "_is_npu", False),
             patch.object(
                 nw, "assign_extend_cache_locs_func", return_value=_t([100, 200])
             ) as mock_assign,
