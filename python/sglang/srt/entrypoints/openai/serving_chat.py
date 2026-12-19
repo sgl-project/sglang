@@ -3106,11 +3106,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
                 if parser.uses_full_assistant_constraint():
+                    # GLM-5.3 opens <think> even when the client disables thinking.
+                    # The grammar must still allow the model to emit </think>.
                     enable_thinking = (request.chat_template_kwargs or {}).get(
                         "enable_thinking"
                     )
                     constraint_thinking_mode = (
-                        True if enable_thinking is None else bool(enable_thinking)
+                        self.template_manager.force_reasoning
+                        or enable_thinking is None
+                        or bool(enable_thinking)
                     )
                 else:
                     constraint_thinking_mode = xgrammar_reasoning

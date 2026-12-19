@@ -2290,6 +2290,54 @@ class ServingChatTestCase(CustomTestCase):
                     else:
                         self.assertIsNone(constraint)
 
+    def test_glm47_tool_grammar_respects_always_thinking_template(self):
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        self.chat.tool_call_parser = "glm47"
+        toggle = ReasoningToggleConfig(
+            toggle_param="enable_thinking", default_enabled=True
+        )
+        call = (
+            "<tool_call>get_weather<arg_key>city</arg_key>"
+            "<arg_value>Paris</arg_value></tool_call>"
+        )
+
+        for config, parser, expects_think_end in (
+            (GLM53.reasoning_config, "glm45", True),
+            (GLM53.reasoning_config, None, True),
+            (toggle, "glm45", False),
+            (toggle, None, False),
+        ):
+            with (
+                self.subTest(config=config, parser=parser),
+                envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True),
+            ):
+                self.template_manager.reasoning_config = config
+                self.template_manager.force_reasoning = config.always_on
+                self.chat.reasoning_parser = parser
+                request = _user_request(
+                    "Weather in Paris?",
+                    tools=[_WEATHER_TOOL],
+                    tool_choice="auto",
+                    chat_template_kwargs={"enable_thinking": False},
+                )
+                result = self.chat._process_messages(request, is_multimodal=False)
+                kind, ebnf = result.tool_call_constraint
+                self.assertEqual(kind, "full_assistant_ebnf")
+                grammar = Grammar.from_ebnf(ebnf)
+                for answer in ("Sunny", call):
+                    self.assertEqual(
+                        _is_grammar_accept_string(
+                            grammar, "Checking.</think>" + answer
+                        ),
+                        expects_think_end,
+                    )
+                    self.assertEqual(
+                        _is_grammar_accept_string(grammar, answer),
+                        not expects_think_end,
+                    )
+
     def test_jinja_tool_schema_fallback_to_flat_function(self):
         """Fallback to function-only schema when template rejects OpenAI wrapper."""
         self.template_manager.chat_template_name = None
