@@ -143,9 +143,9 @@ The following table summarizes quantization method support across NVIDIA and AMD
     <tr>
       <td><code>gguf</code></td>
       <td>Yes</td>
-      <td>No</td>
       <td>Yes</td>
-      <td>CUDA kernels in sgl-kernel; Ascend uses CPU pre-dequantization at load time</td>
+      <td>Yes</td>
+      <td>CUDA kernels in sgl-kernel, also built for ROCm; Ascend uses CPU pre-dequantization at load time</td>
     </tr>
     <tr>
       <td><code>modelopt</code> / <code>modelopt_fp8</code></td>
