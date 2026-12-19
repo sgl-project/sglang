@@ -2564,6 +2564,8 @@ def mxfp8_group_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 # prefill sizes (wo_b, Engram KV); the two backends are bitwise equal.
 _SM107_CUDNN_MXFP8_NK = ((5120, 8192), (25600, 6144))
 _SM107_CUDNN_MXFP8_MIN_M = 8192
+_SM103_CUDNN_MXFP8_NK = ((32768, 1280), (25600, 6144))
+_SM103_CUDNN_MXFP8_MIN_M = 960
 
 
 @lru_cache(maxsize=None)
@@ -2656,15 +2658,26 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
 
-    if (
-        backend == "cute-dsl"
-        and not batch_invariant
-        and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
-        and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
-        and get_platform().device_sm == 107
-        and _cudnn_mxfp8_reuses_graphs()
-    ):
-        backend = "cudnn"
+    if backend == "cute-dsl" and not batch_invariant:
+        device_sm = get_platform().device_sm
+        nk = (weight.shape[0], k)
+        if (
+            (
+                device_sm == 107
+                and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
+                and nk in _SM107_CUDNN_MXFP8_NK
+            )
+            or (
+                device_sm == 103
+                and envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.get()
+                and input_2d.shape[0] >= _SM103_CUDNN_MXFP8_MIN_M
+                and nk in _SM103_CUDNN_MXFP8_NK
+            )
+        ) and _cudnn_mxfp8_reuses_graphs():
+            backend = "cudnn"
+            # Bypass AutoTuner so cuDNN is never shadowed by a cute-dsl entry in
+            # the same M bucket (e.g. M=768 and M=960 both map to bucket 1024).
+            pin_tactic = True
 
     if backend == "trtllm":
         weight_scale_t = weight_scale.view(-1)

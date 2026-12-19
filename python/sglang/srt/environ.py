@@ -708,6 +708,12 @@ class Envs:
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # DSpark V4.1 draft MXFP8 dense GEMM optimization: unlock FlashInfer autotuning
+    # for draft projections (incl. main_proj and CommitKvProj), fuse draft wq_a+wkv,
+    # and consume pre-quantized Mxfp8SwizzledInput from fused mHC+RMSNorm.
+    SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE = EnvBool(True)
+    # SM103 selective cuDNN dispatch for dense MXFP8 GEMMs where cuDNN beats CuTe-DSL.
+    SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH = EnvBool(True)
 
     # ===================================================================
     # Memory pools and KV-cache sizing

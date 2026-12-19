@@ -513,6 +513,21 @@ class DSparkWorkerV2(BaseSpecWorker):
             dp_moe_sync=self._draft_requires_dp_sync,
             acceptance_estimator=self._acceptance_estimator,
         )
+        # Unlock draft MXFP8 FlashInfer tactic lookup before target graph capture
+        # so verify-epilogue calls (main_proj, CommitKvProj) tune and replay cleanly.
+        if envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.get():
+            from sglang.srt.model_executor.runner.flashinfer_autotune import (
+                should_run_flashinfer_autotune,
+            )
+            from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+            if isinstance(
+                self.draft_model, DeepseekV4ForCausalLMDSpark
+            ) and should_run_flashinfer_autotune(
+                self.draft_model_runner, for_speculative_draft=True
+            ):
+                self.draft_model.enable_draft_mxfp8_autotune()
+
         self._verify_epilogue = None
         # Counter-based draws from the server seed: every TP rank draws the same coins,
         # so no accept broadcast is needed.
