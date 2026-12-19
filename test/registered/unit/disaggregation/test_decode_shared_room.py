@@ -2,6 +2,7 @@ import threading
 import unittest
 from collections import defaultdict
 from http import HTTPStatus
+from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.base import KVPoll
@@ -36,30 +37,36 @@ def _waiter(rid, room, poll):
 
 
 def _prealloc_queue(decode_reqs):
-    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-    queue.pp_size = 1
-    queue.tp_rank = 0
-    queue.gloo_group = None
-    queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
-    queue.scheduler = MagicMock()
+    """The state _update_handshake_waiters reads, with that method bound."""
+    queue = SimpleNamespace(
+        pp_size=1,
+        tp_rank=0,
+        gloo_group=None,
+        queue=decode_queue(ListKind.PD_PREALLOC, decode_reqs),
+        scheduler=MagicMock(),
+    )
     queue.scheduler.metrics_reporter.enable_metrics = True
+    queue._update_handshake_waiters = MethodType(
+        DecodePreallocQueue._update_handshake_waiters, queue
+    )
     return queue
 
 
-def _decode_manager(policy):
-    mgr = CommonKVManager.__new__(CommonKVManager)
-    mgr.request_status = {}
-    mgr.failure_lock = threading.Lock()
-    mgr.failure_records = {}
-    mgr._deferred_ack_targets = {}
-    mgr._deferred_ack_poisoned_rooms = set()
-    mgr._staging_outstanding = {}
-    mgr.addr_to_rooms_tracker = defaultdict(set)
-    mgr.prefill_response_tracker = {}
-    mgr.required_prefill_response_num_table = {}
-    mgr.defer_decode_allocation = policy == "prefill_complete"
-    mgr.deferred_bootstrap = None
-    return mgr
+class _DecodeManager(CommonKVManager):
+    """A decode connection's room status, without its sockets."""
+
+    def __init__(self, policy):
+        self.request_status = {}
+        self.failure_lock = threading.Lock()
+        self.failure_records = {}
+        self._deferred_ack_targets = {}
+        self._deferred_ack_poisoned_rooms = set()
+        self._staging_outstanding = {}
+        self.addr_to_rooms_tracker = defaultdict(set)
+        self.prefill_response_tracker = {}
+        self.required_prefill_response_num_table = {}
+        self.defer_decode_allocation = policy == "prefill_complete"
+        self.deferred_bootstrap = None
 
 
 class TestHandshakeWaiterPastHandshake(CustomTestCase):
@@ -98,7 +105,7 @@ class TestSecondReceiverForRoom(CustomTestCase):
     def test_second_receiver_fails_alone_under_each_policy(self):
         for policy in ("early", "prefill_complete"):
             with self.subTest(policy=policy):
-                mgr = _decode_manager(policy)
+                mgr = _DecodeManager(policy)
                 first = CommonKVReceiver(mgr, BOOTSTRAP_ADDR, ROOM)
                 mgr.update_status(ROOM, KVPoll.Transferring)
 

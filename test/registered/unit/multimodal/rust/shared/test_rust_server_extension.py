@@ -457,7 +457,9 @@ def build_rust_frame_metadata_fixture() -> dict:
             )
             meta = {"num_retractions": recv_obj.request_stats[0].retraction_count}
             meta.update(recv_obj.request_stats[0].time_stats.to_meta_info())
-            TokenizerManager._calculate_spec_decoding_metrics(None, meta, recv_obj, 0)
+            TokenizerManager._calculate_spec_decoding_metrics(
+                None, meta, recv_obj, 0, recv_obj.request_stats[0]
+            )
         return {
             "header": header.hex(),
             "data": b"".join(data).hex(),
@@ -754,7 +756,11 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
             server_module,
             "get_serving",
             return_value=SimpleNamespace(
-                host="::", port=30000, warmups=None, api_key=None
+                host="::",
+                port=30000,
+                warmups=None,
+                api_key=None,
+                tokenizer_backend="auto",
             ),
         ),
         patch.object(
@@ -1289,9 +1295,9 @@ class TestRustServerExtension(CustomTestCase):
     def test_customized_info_goes_out_as_python_responses_render_it(self):
         """The egress sends customized_info as the JSON Python's responses
         render: numpy values as lists (float32 at its own precision), NaN as
-        null, non-string keys as strings; a value orjson has no form for (bytes,
-        which fail a Python response) as its `str`. Even a batch orjson cannot
-        encode goes out, without its customized_info."""
+        null, non-string keys as strings; a value meteorjson has no form for
+        (bytes, which fail a Python response) as its `str`. Even a batch
+        meteorjson cannot encode goes out, without its customized_info."""
         import msgspec
         import numpy as np
 

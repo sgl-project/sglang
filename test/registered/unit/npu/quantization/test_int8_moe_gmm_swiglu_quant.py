@@ -326,7 +326,8 @@ class TestInt8MoEFusion(unittest.TestCase):
         self.config.layer.w13_kernel.apply = self.w13.apply
         self.config.layer.w2_kernel.apply = self.w2.apply
         runner = ascend.AscendRunnerCore(self.config)
-        self.assertIsInstance(runner.activation, ascend.NPUSwiglu)
+        self.assertIsInstance(runner.activation, ascend.NPUSwigluWithLimit)
+        self.assertEqual(runner.activation.limit, 10.0)
         runner_input = ascend.AscendRunnerInput(
             self.x.bfloat16(), None, torch.tensor([2, 0, 1]), 1
         )

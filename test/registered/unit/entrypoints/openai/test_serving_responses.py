@@ -1,26 +1,28 @@
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-import orjson
+import meteorjson
 import pytest
-from fastapi.responses import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from openai_harmony import Author, Conversation, Message, Role
+from openai_harmony import Author, Conversation, Message, Role, ToolNamespaceConfig
 from pydantic import ValidationError
 from transformers.utils.chat_template_utils import _compile_jinja_template
 from utils import (
     MockTemplateManager,
     MockTokenizerManager,
     StreamFixture,
+    collect_stream_events,
     engine_chunk,
     event_payloads,
+    event_types,
     make_serving,
 )
 from xgrammar import Grammar
@@ -45,6 +47,12 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _MediaInputValidationError,
 )
+from sglang.srt.entrypoints.search.web_tools import (
+    WebToolConfig,
+    extract_responses_web_tool_config,
+)
+from sglang.srt.entrypoints.tool import Tool
+from sglang.srt.environ import envs
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -57,10 +65,28 @@ from sglang.srt.runtime_context import (
     reset_context,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+class RequestChatTemplateTrustTestCase(CustomTestCase):
+    def test_request_chat_template_needs_trust(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        request = ResponsesRequest(
+            model="x",
+            input="hi",
+            store=False,
+            chat_template_kwargs={"chat_template": "{{ messages }}"},
+        )
+        response = asyncio.run(make_serving().create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("--trust-request-chat-template", error["message"])
+        self.assertEqual(error["param"], "chat_template_kwargs")
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
@@ -107,7 +133,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     response = asyncio.run(serving.create_responses(request))
                     self.assertIsInstance(response, ORJSONResponse)
                     self.assertEqual(response.status_code, 400)
-                    error = orjson.loads(response.body)["error"]
+                    error = meteorjson.loads(response.body)["error"]
                     self.assertEqual(error["type"], "invalid_request_error")
                     self.assertEqual(error["param"], "input")
                     self.assertEqual(
@@ -183,6 +209,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                 context = Mock(
                     messages=[message],
                     num_init_messages=0,
+                    unexecuted_tool_calls=set(),
                     parser=Mock(current_content=""),
                 )
                 (item,) = make_serving()._make_response_output_items_with_harmony(
@@ -835,7 +862,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
                     ["reasoning", "function_call"],
                 )
                 call = response["output"][1]
-                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
+                self.assertEqual(meteorjson.loads(call["arguments"]), {"city": "Paris"})
 
     def test_automatic_call_needs_a_grammar_from_the_message_start(self):
         """A single automatic call must not go unenforced when output may skip the
@@ -936,7 +963,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
         call instead of the answer stays a call."""
         reasoning = "<think>Check the forecast.</think>"
         markup = self._CALL.removeprefix(reasoning)
-        payload = orjson.dumps({"note": markup}).decode()
+        payload = meteorjson.dumps({"note": markup}).decode()
         call = self._output(self._CALL, matched=7)
         text_answer = "A call looks like " + markup.removesuffix("</call>") + "."
         for answer, response_format, reasoning_parsers in (
@@ -1316,6 +1343,42 @@ class OutputItemsTestCase(CustomTestCase):
                         "low",
                     )
 
+    def test_qwen4_thinking_and_error_store(self):
+        srv, act = self.serving, Mock(return_value="p")
+        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
+        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
+        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        tok = Mock(chat_template="t", apply_chat_template=act)
+        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
+        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
+        asyncio.run(srv._make_request(r, None, tok))
+        eff = act.call_args.kwargs["reasoning_effort"]
+        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
+        asyncio.run(srv._make_request(r, None, tok))
+        req, ls = self._function_tool_request(), srv.response_store
+        req.stream, req.store, rid = True, True, req.request_id
+        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
+        evs = event_payloads(StreamFixture(srv, req).run([c]))
+        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
+        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
+        ls[rid] = lv
+        StreamFixture(srv, req).run([c])
+        for inp, out in (("first", "A"), ("second", "B")):
+            rr = ResponsesRequest(request_id="rep", model="m", input=inp, stream=True)
+            srv._store_history(rr, [])
+            StreamFixture(srv, rr).run([engine_chunk(out, finish=True)])
+        fup = ResponsesRequest(model="m", previous_response_id="rep", input="next")
+        h = [m["content"] for m in srv._construct_input_messages(fup)]
+        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
+        req._inline_reasoning_open = True
+        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
+        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
+        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
+        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
+        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
+        self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
+
 
 STORE_DISABLED_MESSAGE = (
     "Response store is disabled. Stateful Responses require "
@@ -1391,7 +1454,7 @@ async def create_response_result(serving, request):
 
 def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
     assert response.status_code == status
-    assert orjson.loads(response.body) == {
+    assert meteorjson.loads(response.body) == {
         "error": {
             "message": message,
             "type": "invalid_request_error",
@@ -1643,6 +1706,303 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+
+class _FakeBrowserTool(Tool):
+    """Records the browser calls a response actually dispatched."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def get_result(self, context):
+        recipient = context.messages[-1].recipient
+        self.calls.append(recipient)
+        return [
+            Message.from_author_and_content(
+                Author.new(Role.TOOL, recipient), "search results"
+            ).with_recipient("assistant")
+        ]
+
+
+class _FakeToolServer:
+    def __init__(self, browser):
+        self.browser = browser
+
+    def has_tool(self, tool_name):
+        return tool_name == "browser"
+
+    def get_tool_description(self, tool_name):
+        return ToolNamespaceConfig.browser()
+
+    @asynccontextmanager
+    async def get_tool_session(self, tool_name):
+        yield self.browser
+
+
+def _browsing_serving(browser, *turns, stream=False):
+    """A gpt-oss stack that renders one Harmony turn per generation request."""
+    serving = make_serving(model_type="gpt_oss")
+    serving.use_harmony = True
+    serving.supports_browsing = True
+    serving.tool_server = _FakeToolServer(browser)
+    remaining = list(turns)
+
+    async def generate_request(adapted_request, raw_request=None):
+        for chunk in _harmony_turn_chunks(remaining.pop(0), stream=stream):
+            yield chunk
+
+    serving.tokenizer_manager.generate_request = generate_request
+    return serving
+
+
+def _browser_call_ids(recipient, arguments):
+    return _harmony_turn_ids(
+        Message.from_role_and_content(
+            Role.ASSISTANT, meteorjson.dumps(arguments).decode()
+        )
+        .with_channel("analysis")
+        .with_recipient(recipient)
+    )
+
+
+def _browse_request(**fields):
+    fields.setdefault("tools", [{"type": "web_search"}])
+    return ResponsesRequest(model="x", input="what is sglang?", store=False, **fields)
+
+
+def test_a_tool_call_replayed_from_history_is_not_dispatched():
+    """A follow-up replays a previous response that can itself end in a refused
+    browser.search; only a call this request generated may be dispatched, and a
+    replayed one is not charged to this request's max_tool_calls either."""
+    history = [
+        Message.from_role_and_content(Role.USER, "what is sglang?"),
+        Message.from_role_and_content(Role.ASSISTANT, '{"query": "sglang"}')
+        .with_channel("analysis")
+        .with_recipient("browser.search"),
+    ]
+    context = HarmonyContext(history, {"browser": Mock()}, max_tool_calls=0)
+    assert not context.need_builtin_tool_call()
+
+    # A turn that hits its token cap before completing a message changes nothing.
+    context.append_output(
+        {"output_ids": [], "meta_info": {"finish_reason": {"type": "length"}}}
+    )
+    assert not context.need_builtin_tool_call()
+    assert context.unexecuted_tool_calls == set()
+    assert not context.ends_with_unexecuted_tool_call()
+
+
+def test_harmony_browser_result_continues_a_non_streaming_response():
+    """The parser cannot resume past the <|call|> that ended a tool-call turn,
+    so the turn after a tool result has to start on a fresh one."""
+    browser = _FakeBrowserTool()
+    serving = _browsing_serving(
+        browser,
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _harmony_turn_ids(
+            Message.from_role_and_content(
+                Role.ASSISTANT, "Here is the answer."
+            ).with_channel("final")
+        ),
+    )
+
+    response = asyncio.run(serving.create_responses(_browse_request()))
+
+    assert not isinstance(response, ORJSONResponse)
+    assert response.status == "completed"
+    assert [(item.type, item.status) for item in response.output] == [
+        ("web_search_call", "completed"),
+        ("message", "completed"),
+    ]
+    assert browser.calls == ["browser.search"]
+
+
+def test_an_undispatched_tool_call_is_not_reported_as_completed():
+    """A call the server refuses - the request never declared the tool, or it
+    spent its max_tool_calls budget - must not come back as a completed call
+    with no answer behind it."""
+    for fields in ({"tools": []}, {"max_tool_calls": 0}):
+        browser = _FakeBrowserTool()
+        serving = _browsing_serving(
+            browser, _browser_call_ids("browser.search", {"query": "sglang"})
+        )
+
+        response = asyncio.run(serving.create_responses(_browse_request(**fields)))
+
+        assert not isinstance(response, ORJSONResponse), fields
+        assert response.status == "incomplete", fields
+        # Nothing was truncated, so there is no output-cap reason to report.
+        assert response.incomplete_details is None, fields
+        assert [(item.type, item.status) for item in response.output] == [
+            ("web_search_call", "failed")
+        ], fields
+        assert browser.calls == [], fields
+
+
+def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
+    """max_tool_calls=1 against a model that searches and then opens a page:
+    the second call never runs, so the stream must not report it completed."""
+    browser = _FakeBrowserTool()
+    serving = _browsing_serving(
+        browser,
+        _browser_call_ids("browser.search", {"query": "sglang"}),
+        _browser_call_ids("browser.open", {"cursor": 1}),
+        stream=True,
+    )
+    request = _browse_request(stream=True, max_tool_calls=1)
+
+    async def collect():
+        return await collect_stream_events(await serving.create_responses(request))
+
+    events = asyncio.run(collect())
+    types = event_types(events)
+    final_response = event_payloads(events)[-1]["response"]
+
+    assert types.count("response.web_search_call.completed") == 1
+    assert types[-1] == "response.incomplete"
+    assert final_response["status"] == "incomplete"
+    assert final_response["incomplete_details"] is None
+    assert [(item["type"], item["status"]) for item in final_response["output"]] == [
+        ("web_search_call", "completed"),
+        ("web_search_call", "failed"),
+    ]
+    assert browser.calls == ["browser.search"]
+
+
+def test_web_search_filters_are_rejected_instead_of_dropped():
+    """The built-in browser cannot honor filters.allowed_domains, so a request
+    carrying one must fail instead of searching the whole web."""
+    serving = _browsing_serving(_FakeBrowserTool())
+    request = _browse_request(
+        tools=[{"type": "web_search", "filters": {"allowed_domains": ["sglang.io"]}}]
+    )
+
+    response = asyncio.run(serving.create_responses(request))
+
+    assert isinstance(response, ORJSONResponse)
+    assert response.status_code == 400
+    error = meteorjson.loads(response.body)["error"]
+    assert error["param"] == "tools"
+    assert "filters" in error["message"]
+
+
+def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
+    """A beam stack whose turns each make the next of ``calls``."""
+    serving = make_serving(model_type="beam")
+    serving.web_search_backend = backend
+    serving.reasoning_parser, serving.tool_call_parser = "beam", tool_call_parser
+    # The turns replay tool results, which only the model's own template renders.
+    serving.template_manager.chat_template_name = None
+    rendered, remaining = [], list(calls)
+
+    def process_messages(chat_request, is_multimodal, output_constrained=False):
+        rendered.append(str(chat_request.messages[-1]))
+        return MessageProcessingResult("", [1, 2, 3], None, None, None, [], [])
+
+    async def generate(adapted_request, raw_request=None):
+        to, name, value = remaining.pop(0)
+        yield engine_chunk(
+            f"<|start|>assistant to={to}<|channel|>analysis <|constrain|>xml<|message|>"
+            f'<rfl:parameter name="{name}">\n{value}\n</rfl:parameter><|call|>',
+            finish=True,
+        )
+
+    serving._process_messages = process_messages
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
+    return serving, rendered
+
+
+def test_web_tool_config_keeps_per_tool_policy_under_the_operator_cap():
+    """Each declared web tool keeps its own filters, and a request's
+    max_tool_calls can only lower SGLANG_WEB_SEARCH_MAX_CALLS, never raise it."""
+    filters = {"allowed_domains": ["a.com"], "blocked_domains": ["x.com"]}
+    search = {"type": "web_search", "filters": filters}
+    fetch = {
+        "type": "web_fetch",
+        "filters": {"allowed_domains": ["b.com"], "blocked_domains": ["y.com"]},
+    }
+    tools = _browse_request(tools=[search, fetch]).tools
+    config = extract_responses_web_tool_config(tools, set())
+    # A page only web_fetch is barred from must not empty web_search's results.
+    assert config.domains_for("search") == (["a.com"], ["x.com"])
+    assert config.domains_for("fetch") == (["b.com"], ["y.com"])
+    assert extract_responses_web_tool_config(tools[1:], set()).search_tool_name is None
+    with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
+        caps = [WebToolConfig(max_tool_calls=n).max_calls for n in (2, 0, None)]
+    assert caps == [1, 0, 1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_web_tools_run_on_the_server_but_namespaced_calls_go_to_the_client(stream):
+    """search -> fetch runs server-side and surfaces only as web_search_call items;
+    a namespace member sharing the bare name web_search goes back to the caller."""
+    backend = Mock()
+    found = {"results": [{"url": "https://a.io", "summary": "Hit", "text": "Body"}]}
+    backend.search = backend.contents = AsyncMock(return_value=found)
+    serving, rendered = _web_tool_serving(
+        ("web_search", "query", "sglang"),
+        ("web_fetch", "url", "https://a.io"),
+        ("local__web_search", "query", "mine"),
+        backend=backend,
+    )
+    local = {"type": "function", "name": "web_search", "parameters": {"type": "object"}}
+    namespace = {"type": "namespace", "name": "local", "tools": [local]}
+    # ``model`` is omitted: a stream must not die building a body that needs one.
+    request = ResponsesRequest(
+        input="q", stream=stream, tools=[namespace, {"type": "web_search"}]
+    )
+
+    response = asyncio.run(create_response_result(serving, request))
+
+    assert [(item.type, item.status) for item in response.output] == [
+        ("web_search_call", "completed"),
+        ("web_search_call", "completed"),
+        ("function_call", "completed"),
+    ]
+    search, fetch, call = response.output
+    assert (search.action.query, fetch.action.url) == ("sglang", "https://a.io")
+    assert (call.name, call.model_extra["namespace"]) == ("web_search", "local")
+    # Each tool result reaches the turn after it.
+    assert "Hit" in rendered[1] and "Body" in rendered[2]
+
+
+def test_unservable_web_tool_requests_fail_before_any_turn():
+    """A request the web loop cannot serve, from the server it runs on to the
+    options it declares, is a 400 before the provider or the engine is asked."""
+    web_search = {"type": "web_search"}
+    for request, template, hint in (
+        (_browse_request(), None, "SGLANG_WEB_SEARCH_PROVIDER"),
+        (_browse_request(), None, "--tool-call-parser"),
+        (_browse_request(), "chatml", "--chat-template"),
+        (_browse_request(include=["message.output_text.logprobs"]), None, "logprobs"),
+        (_browse_request(tool_choice="required", max_tool_calls=0), None, "required"),
+        (_browse_request(max_output_tokens=-1), None, "max_output_tokens"),
+        (
+            _browse_request(tools=[{**web_search, "external_web_access": False}]),
+            None,
+            "external_web_access",
+        ),
+        (
+            _browse_request(tools=[{**web_search, "search_context_size": ["medium"]}]),
+            None,
+            "search_context_size",
+        ),
+        (
+            _browse_request(
+                tools=[{**web_search, "filters": {"blocked_domains": [None]}}]
+            ),
+            None,
+            "blocked_domains",
+        ),
+    ):
+        backend = None if "PROVIDER" in hint else Mock()
+        parser = None if "parser" in hint else "beam"
+        serving, _ = _web_tool_serving(backend=backend, tool_call_parser=parser)
+        serving.template_manager.chat_template_name = template
+        response = asyncio.run(serving.create_responses(request))
+        assert response.status_code == 400, hint
+        assert hint in meteorjson.loads(response.body)["error"]["message"], hint
+        serving.tokenizer_manager.generate_request.assert_not_called()
 
 
 if __name__ == "__main__":

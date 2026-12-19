@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.lang.global_config import global_config
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -357,6 +358,15 @@ def _get_default_models():
 def try_cached_model(model_repo: str):
     model_dir = _use_cached_default_models(model_repo)
     return model_dir if model_dir else model_repo
+
+
+def resolve_test_model_snapshot(model: str) -> str:
+    if not envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get() or os.path.isdir(model):
+        return model
+
+    from sglang.srt.utils import find_local_repo_dir
+
+    return find_local_repo_dir(model) or model
 
 
 def popen_with_error_check(command: list[str]):
@@ -788,7 +798,7 @@ def popen_launch_server(
     try:
         from sglang.utils import is_in_ci
 
-        if is_in_ci():
+        if is_in_ci() or envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get():
             per_run_marker_path = _try_enable_offline_mode_if_cache_complete(
                 model, env, other_args
             )
@@ -1049,38 +1059,24 @@ def get_benchmark_args(
     max_concurrency=None,
     admin_api_key=None,
 ):
-    return SimpleNamespace(
+    return TrafficArgs(
         backend=backend,
         base_url=base_url,
-        host=None,
-        port=None,
         dataset_name=dataset_name,
         dataset_path=dataset_path,
-        model=None,
         tokenizer=tokenizer,
         num_prompts=num_prompts,
         sharegpt_output_len=sharegpt_output_len,
         sharegpt_context_len=sharegpt_context_len,
         random_input_len=random_input_len,
         random_output_len=random_output_len,
-        random_range_ratio=0.0,
         request_rate=request_rate,
-        multi=None,
-        output_file=None,
-        disable_tqdm=False,
         disable_stream=disable_stream,
-        return_logprob=False,
-        return_routed_experts=False,
         seed=seed,
         disable_ignore_eos=disable_ignore_eos,
-        extra_request_body=None,
-        apply_chat_template=False,
-        profile=None,
         lora_name=lora_name,
         lora_request_distribution=lora_request_distribution,
         lora_zipf_alpha=lora_zipf_alpha,
-        prompt_suffix="",
-        device=device,
         pd_separated=pd_separated,
         gsp_num_groups=gsp_num_groups,
         gsp_prompts_per_group=gsp_prompts_per_group,
@@ -1555,35 +1551,57 @@ def run_bench_model_batch(model, other_args, env=None):
     ]
     if model is not None:
         command += ["--model-path", model]
-    process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
-    )
+
+    marker = None
+    if model and envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get():
+        env = dict(os.environ if env is None else env)
+        try:
+            marker = _try_enable_offline_mode_if_cache_complete(model, env, other_args)
+        except Exception as exc:
+            print(f"CI cache validation failed (non-fatal): {exc}")
+
+    def run_once():
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        )
+        try:
+            stdout, stderr = process.communicate()
+            output = stdout.decode(errors="backslashreplace")
+            print(f"Output: {output}", flush=True)
+            print(f"Error: {stderr.decode(errors='backslashreplace')}", flush=True)
+            return process.returncode, output
+        finally:
+            kill_process_tree(process.pid)
+
+    returncode, output = run_once()
+    if returncode and marker is not None:
+        print("CI_OFFLINE: Offline benchmark failed, retrying online...")
+        try:
+            os.remove(marker)
+        except FileNotFoundError:
+            pass
+        env.pop("HF_HUB_OFFLINE", None)
+        returncode, output = run_once()
+    if returncode:
+        raise RuntimeError(f"Model batch benchmark failed with exit code {returncode}")
 
     prefill_latency = None
     decode_throughput = None
     decode_latency = None
 
-    try:
-        stdout, stderr = process.communicate()
-        output = stdout.decode(errors="backslashreplace")
-        error = stderr.decode(errors="backslashreplace")
-        print(f"Output: {output}", flush=True)
-        print(f"Error: {error}", flush=True)
-
-        # Return prefill_latency, decode_throughput, decode_latency
-        pattern = r"Benchmark[\s\S]*Total"
-        match = re.search(pattern, output)
-        bench_output = match[0] if match else ""
-        pattern = r".*?latency: (?P<latency>\d+\.\d+).*?throughput:\s*(?P<throughput>\d+\.\d+)"
-        match = re.search(r"Prefill." + pattern, bench_output)
-        if match:
-            prefill_latency = float(match.group("latency"))
-        match = re.search(r"Decode." + pattern, bench_output)
-        if match:
-            decode_latency = float(match.group("latency"))
-            decode_throughput = float(match.group("throughput"))
-    finally:
-        kill_process_tree(process.pid)
+    pattern = r"Benchmark[\s\S]*Total"
+    match = re.search(pattern, output)
+    bench_output = match[0] if match else ""
+    pattern = (
+        r".*?latency: (?P<latency>\d+\.\d+).*?throughput:\s*(?P<throughput>\d+\.\d+)"
+    )
+    match = re.search(r"Prefill." + pattern, bench_output)
+    if match:
+        prefill_latency = float(match.group("latency"))
+    match = re.search(r"Decode." + pattern, bench_output)
+    if match:
+        decode_latency = float(match.group("latency"))
+        decode_throughput = float(match.group("throughput"))
 
     if prefill_latency is None or decode_throughput is None or decode_latency is None:
         raise RuntimeError(
