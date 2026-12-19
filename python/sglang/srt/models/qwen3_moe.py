@@ -1112,6 +1112,27 @@ class Qwen3MoeForCausalLM(nn.Module):
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         return self._is_unused_checkpoint_weight(name, is_mtp=False)
 
+    def begin_full_weight_load(self) -> None:
+        # Derived models have their own router and checkpoint conventions.
+        if type(self) is Qwen3MoeForCausalLM:
+            self._router_checkpoint_keys = set()
+
+    def validate_loaded_weights(self) -> None:
+        keys = getattr(self, "_router_checkpoint_keys", None)
+        if keys is None:
+            return
+        self._router_checkpoint_keys = None
+        # An additional shard can supply the dense router in either load order.
+        for name in sorted(keys):
+            if name.endswith(".qweight"):
+                dense = name.removesuffix(".qweight") + ".weight"
+                if dense not in keys:
+                    raise ValueError(
+                        f"Qwen3 MoE router requires dense weight {dense}, but the "
+                        f"checkpoint only provided packed weight {name}. "
+                        "Use a checkpoint with unquantized router weights."
+                    )
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1133,6 +1154,7 @@ class Qwen3MoeForCausalLM(nn.Module):
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
+        router_keys = getattr(self, "_router_checkpoint_keys", None)
 
         for name, loaded_weight in weights:
             if self._is_unused_checkpoint_weight(name, is_mtp):
@@ -1221,6 +1243,12 @@ class Qwen3MoeForCausalLM(nn.Module):
                     if name.endswith(".bias") and name not in params_dict:
                         continue
                     if name not in params_dict:
+                        if (
+                            router_keys is not None
+                            and name.endswith(".mlp.gate.qweight")
+                            and name.removesuffix(".qweight") + ".weight" in params_dict
+                        ):
+                            router_keys.add(name)
                         continue
 
                     if name in params_dict.keys():
@@ -1229,6 +1257,10 @@ class Qwen3MoeForCausalLM(nn.Module):
                             param, "weight_loader", default_weight_loader
                         )
                         weight_loader(param, loaded_weight)
+                        if router_keys is not None and name.endswith(
+                            ".mlp.gate.weight"
+                        ):
+                            router_keys.add(name)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
 
