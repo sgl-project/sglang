@@ -416,6 +416,8 @@ Pending update...
 
 ### 3.2 Tool Calling
 
+For multi-turn chats, SGLang reuses token IDs for unchanged segments from the native Qwen4 tokenizer. The cache distinguishes literal text from control tokens and skips requests with `cache_salt`. Set `SGLANG_PARALLEL_PROMPT_ENCODE=0` before starting the server to disable segment reuse.
+
 Launch with `--tool-call-parser auto` alongside `--reasoning-parser auto` and `--trust-remote-code` (toggle **Tool Call Parser** in the **Parsers** card of the [Playground above](#playground)) to surface structured tool calls via `message.tool_calls`; explicit `--tool-call-parser qwen4` resolves to the same dedicated Qwen4 parser.
 
 The dedicated `qwen4` tool-call parser reads Qwen4's native XML call format:

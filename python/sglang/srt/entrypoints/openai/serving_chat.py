@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai import (
     encoding_dsv32,
 )
 from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
+    Qwen4SegmentCache,
     encode_prompt_segments,
     parallel_prompt_encode,
 )
@@ -1485,6 +1486,9 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
+        )
+        self._qwen4_segments = Qwen4SegmentCache.for_tokenizer(
+            self.tokenizer_manager.tokenizer
         )
         self._tool_call_constraint_cache = ToolCallConstraintCache(
             max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
@@ -3537,6 +3541,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 if self._tokenizer_auto_adds_specials or add_special_tokens
                 else {}
             )
+            segment_cache = self._qwen4_segments if request.cache_salt is None else None
             try:
                 prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
                     openai_compatible_messages,
@@ -3544,6 +3549,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     template_kwargs=extra_template_kwargs,
                     encode_kwargs=encode_kwargs,
                     use_cache=is_multimodal and not uses_image_placeholders,
+                    segment_cache=segment_cache,
                     add_generation_prompt=add_generation_prompt is not False,
                 )
             except Exception:
@@ -3561,6 +3567,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         template_kwargs=extra_template_kwargs,
                         encode_kwargs=encode_kwargs,
                         use_cache=is_multimodal and not uses_image_placeholders,
+                        segment_cache=segment_cache,
                         add_generation_prompt=add_generation_prompt is not False,
                     )
                 except _CHAT_TEMPLATE_CLIENT_ERRORS as template_error:
@@ -3607,6 +3614,7 @@ class OpenAIServingChat(OpenAIServingBase):
         template_kwargs: Dict[str, Any],
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
+        segment_cache: Qwen4SegmentCache | None = None,
         add_generation_prompt: bool = True,
     ) -> tuple[List[int], Optional[str]]:
         cache_key = None
@@ -3639,7 +3647,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
-            prompt_ids = self.tokenizer_manager.tokenizer.apply_chat_template(
+            tokenizer = self.tokenizer_manager.tokenizer
+            if segment_cache is not None:
+                tokenizer = segment_cache.for_request(tokenizer)
+            prompt_ids = tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=add_generation_prompt,
