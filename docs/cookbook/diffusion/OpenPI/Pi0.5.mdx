@@ -17,7 +17,9 @@ import { config } from "/src/snippets/configs/lerobot/pi05.jsx";
 
 <a id="2-installation" />
 
-Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). Both checkpoints need the [PaliGemma tokenizer](https://huggingface.co/google/paligemma-3b-pt-224). Accept its terms and run `hf auth login` on the server before startup to avoid an HTTP 401.
+Install [SGLang Diffusion from source](/docs/sglang-diffusion/installation). Pi0.5 loads the tokenizer on first use. Text prompts and token IDs without masks require it, including during warmup. Requests that supply both `tokens` and `token_masks` skip tokenizer loading.
+
+If you use the default [PaliGemma tokenizer](https://huggingface.co/google/paligemma-3b-pt-224), accept its terms and run `hf auth login` on the server before the first download to avoid an HTTP 401.
 
 ```bash Command
 pip install 'sglang[diffusion] @ git+https://github.com/sgl-project/sglang.git#subdirectory=python'
