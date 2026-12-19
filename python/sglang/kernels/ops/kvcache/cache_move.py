@@ -40,9 +40,11 @@ def set_kv_buffer_prefix_valid_tiled(
     mask_byte = byte_off < ROW_BYTES
     tl.multiple_of(byte_off, 16)
 
-    src_row = bid * block_size + row
+    src_row = bid.to(tl.int64) * block_size + row
     # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
+    if loc < 0:
+        return
 
     src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
     src_v_ptr = tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
@@ -50,12 +52,15 @@ def set_kv_buffer_prefix_valid_tiled(
     dst_v_ptr = tl.cast(dst_v_ptr, tl.pointer_type(tl.uint8))
 
     # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
-    dst_off = (
-        (byte_off // HEAD_BYTES) * (PAGE * HEAD_BYTES)
-        + byte_off % HEAD_BYTES
-        + (loc % PAGE) * HEAD_BYTES
-    )
-    loc = loc // PAGE
+    if PAGE == 1:
+        dst_off = byte_off.to(tl.int64)
+    else:
+        dst_off = (
+            (byte_off // HEAD_BYTES).to(tl.int64) * (PAGE * HEAD_BYTES)
+            + (byte_off % HEAD_BYTES).to(tl.int64)
+            + (loc % PAGE) * HEAD_BYTES
+        )
+        loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + byte_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + byte_off
@@ -121,17 +126,22 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     elem_off = tid * ELEMS_PER_TILE + tl.arange(0, ELEMS_PER_TILE)
     mask_elem = elem_off < ROW_ELEMS
 
-    src_row = bid * block_size + row
+    src_row = bid.to(tl.int64) * block_size + row
     # int64 slot offsets: an int32 loc overflows past 2 GiB of the per-layer pool.
     loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
+    if loc < 0:
+        return
 
     # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
-    dst_off = (
-        (elem_off // HEAD_ELEMS) * (PAGE * HEAD_ELEMS)
-        + elem_off % HEAD_ELEMS
-        + (loc % PAGE) * HEAD_ELEMS
-    )
-    loc = loc // PAGE
+    if PAGE == 1:
+        dst_off = elem_off.to(tl.int64)
+    else:
+        dst_off = (
+            (elem_off // HEAD_ELEMS).to(tl.int64) * (PAGE * HEAD_ELEMS)
+            + (elem_off % HEAD_ELEMS).to(tl.int64)
+            + (loc % PAGE) * HEAD_ELEMS
+        )
+        loc = loc // PAGE
 
     src_k_row_ptr = src_k_ptr + src_row * src_k_row_stride + elem_off
     src_v_row_ptr = src_v_ptr + src_row * src_v_row_stride + elem_off
@@ -210,7 +220,7 @@ def copy_all_layer_kv_cache_func(
     num_locs_upper: int,
     kv_copy_config: dict,
 ):
-    if num_locs == 0:
+    if num_locs <= 0 or data_ptrs.numel() == 0:
         return
     if _is_cpu:
         copy_all_layer_kv_cache_cpu(
