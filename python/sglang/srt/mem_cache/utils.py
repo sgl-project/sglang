@@ -251,6 +251,11 @@ def get_num_new_pages(
     if prefix_lens is None or decode:
         # NOTE: Special case for handling decode, which prefix lens is `seq_lens - 1`.
         assert decode
+        if page_size == 1:
+            # Every token is its own page, so a decode step opens a new page for every
+            # sequence. The modulo test below can never fire at page_size 1 and would
+            # report no new pages for the whole batch.
+            return seq_lens.numel()
         return (seq_lens % page_size == 1).int().sum().item()
 
     assert prefix_lens.device == cpu_device

@@ -107,6 +107,11 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
     ):
+        assert self.page_size > 1, (
+            "decode page accounting assumes more than one token per page: at "
+            f"page_size {self.page_size} no new page is allocated and last_loc + 1 "
+            "points outside the request's page"
+        )
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size

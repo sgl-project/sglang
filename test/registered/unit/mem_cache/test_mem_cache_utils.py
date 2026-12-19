@@ -6,10 +6,13 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import torch
+
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
     get_hash_str,
+    get_num_new_pages,
     hash_str_to_int64,
     split_node_hash_value,
 )
@@ -340,3 +343,40 @@ class TestSplitNodeHashValue(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGetNumNewPages(unittest.TestCase):
+    """Decode accounting has to agree with the extend form it stands for."""
+
+    SEQ_LENS = torch.tensor([5, 6, 9])
+
+    def test_decode_matches_extend_for_every_page_size(self):
+        for page_size in (1, 2, 4):
+            with self.subTest(page_size=page_size):
+                decode = get_num_new_pages(
+                    seq_lens=self.SEQ_LENS, page_size=page_size, decode=True
+                )
+                extend = get_num_new_pages(
+                    seq_lens=self.SEQ_LENS,
+                    page_size=page_size,
+                    prefix_lens=self.SEQ_LENS - 1,
+                )
+                self.assertEqual(decode, extend)
+
+    def test_page_size_one_opens_a_page_per_sequence(self):
+        # Every token is its own page, so a decode step needs one new page per sequence.
+        self.assertEqual(
+            get_num_new_pages(seq_lens=self.SEQ_LENS, page_size=1, decode=True),
+            self.SEQ_LENS.numel(),
+        )
+
+    def test_larger_page_sizes_only_count_page_boundaries(self):
+        # At page_size 2 and 4 only 5 and 9 fall on a new page; 6 does not.
+        for page_size in (2, 4):
+            with self.subTest(page_size=page_size):
+                self.assertEqual(
+                    get_num_new_pages(
+                        seq_lens=self.SEQ_LENS, page_size=page_size, decode=True
+                    ),
+                    2,
+                )

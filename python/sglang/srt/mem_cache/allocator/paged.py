@@ -301,6 +301,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
         swa=(swa_allocator, full_to_swa): also allocate and map the SWA slot."""
+        assert self.page_size > 1, (
+            "decode page accounting assumes more than one token per page: at "
+            f"page_size {self.page_size} get_num_new_pages reports no new pages "
+            "and the free list would not advance"
+        )
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size
