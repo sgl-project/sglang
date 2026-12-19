@@ -577,6 +577,12 @@ def _patch_text_config(parent_config: PretrainedConfig, text_config):
     parent directly to the language model, others pass the text sub-config),
     so we propagate in both directions when an attribute is missing.
     (See https://github.com/huggingface/transformers/pull/41541)
+
+    Additionally, under transformers v5, sub-configs such as
+    Qwen3VLMoeTextConfig, Gemma3TextConfig, and Qwen2_5OmniTextConfig default
+    tie_word_embeddings=True even when the parent config sets False. When both
+    configs define tie_word_embeddings, propagate parent False down to text
+    True without clobbering an explicit text_config.tie_word_embeddings=False.
     """
     _ATTRS_TO_PROPAGATE = [
         "pad_token_id",
@@ -591,6 +597,14 @@ def _patch_text_config(parent_config: PretrainedConfig, text_config):
             setattr(text_config, attr, getattr(parent_config, attr))
         elif text_has and not parent_has:
             setattr(parent_config, attr, getattr(text_config, attr))
+        elif (
+            attr == "tie_word_embeddings"
+            and parent_has
+            and text_has
+            and getattr(parent_config, attr) is False
+            and getattr(text_config, attr) is True
+        ):
+            setattr(text_config, attr, False)
     return text_config
 
 
@@ -639,6 +653,7 @@ def get_hf_text_config(config: PretrainedConfig):
                 "dtype",
                 getattr(thinker_config, "dtype", None),
             )
+            _patch_text_config(thinker_config, thinker_config.text_config)
             text_config = thinker_config.text_config
         else:
             text_config = thinker_config
