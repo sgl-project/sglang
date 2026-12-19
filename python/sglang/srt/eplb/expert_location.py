@@ -263,12 +263,25 @@ class ExpertLocationMetadata:
                 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 
                 state = ElasticEPStateManager.instance()
-                ranks_tensor = (
-                    state.active_ranks
-                    if state is not None
-                    else ElasticEPStateManager.healthy_rank_state()
-                )
-                active_ranks = [bool(x) for x in ranks_tensor.tolist()]
+                ranks_tensor = None
+                if state is not None:
+                    # Prefer CPU mirror to avoid an unnecessary GPU->CPU sync.
+                    ranks_tensor = getattr(state, "active_ranks_cpu", None)
+                    if ranks_tensor is None:
+                        ranks_tensor = state.active_ranks
+                if ranks_tensor is None:
+                    ranks_tensor = ElasticEPStateManager.healthy_rank_state()
+                num_gpus = common["ep_size"]
+                if len(ranks_tensor) >= num_gpus:
+                    ranks_tensor = ranks_tensor[:num_gpus]
+                active_ranks = [
+                    bool(x)
+                    for x in (
+                        ranks_tensor.tolist()
+                        if hasattr(ranks_tensor, "tolist")
+                        else ranks_tensor
+                    )
+                ]
 
             physical_to_logical_map = match_expert_placement_min_movement(
                 previous_physical_to_logical_map,

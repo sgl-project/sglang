@@ -187,6 +187,7 @@ class EPLBManager:
             logical_count=effective_logical_count,
             candidate_layer_ids=all_candidate_layer_ids,
             enable_locality_matching=enable_locality_matching,
+            is_post_scale_rebalance=is_post_scale_rebalance,
         )
         if not selected_layer_ids:
             logger.info(
@@ -416,12 +417,16 @@ class EPLBManager:
                 p2l,
                 num_gpus=metadata.ep_size,
                 num_nodes=1,
-                active_ranks=self._active_ranks_for_algorithm(algorithm),
+                active_ranks=self._active_ranks_for_algorithm(
+                    algorithm, num_gpus=metadata.ep_size
+                ),
             )
         return p2l.contiguous()
 
     @staticmethod
-    def _active_ranks_for_algorithm(algorithm) -> Optional[List[bool]]:
+    def _active_ranks_for_algorithm(
+        algorithm, *, num_gpus: Optional[int] = None
+    ) -> Optional[List[bool]]:
         from sglang.srt.eplb import eplb_algorithms
 
         if algorithm not in (
@@ -430,12 +435,24 @@ class EPLBManager:
         ):
             return None
         state = ElasticEPStateManager.instance()
-        ranks_tensor = (
-            state.active_ranks
-            if state is not None
-            else ElasticEPStateManager.healthy_rank_state()
-        )
-        return [bool(x) for x in ranks_tensor.tolist()]
+        ranks_tensor = None
+        if state is not None:
+            # Prefer CPU mirror to avoid an unnecessary GPU->CPU sync.
+            ranks_tensor = getattr(state, "active_ranks_cpu", None)
+            if ranks_tensor is None:
+                ranks_tensor = state.active_ranks
+        if ranks_tensor is None:
+            ranks_tensor = ElasticEPStateManager.healthy_rank_state()
+        if num_gpus is not None and len(ranks_tensor) >= num_gpus:
+            ranks_tensor = ranks_tensor[:num_gpus]
+        return [
+            bool(x)
+            for x in (
+                ranks_tensor.tolist()
+                if hasattr(ranks_tensor, "tolist")
+                else ranks_tensor
+            )
+        ]
 
     def _compute_expert_location_metadata(
         self,
@@ -508,7 +525,10 @@ class EPLBManager:
         logical_count: torch.Tensor,
         candidate_layer_ids: List[int],
         enable_locality_matching: bool,
+        is_post_scale_rebalance: bool = False,
     ) -> List[int]:
+        if is_post_scale_rebalance:
+            return candidate_layer_ids
         min_gain = envs.SGLANG_EPLB_LAYER_MIN_GAIN.get()
         target_balancedness = envs.SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS.get()
         if (
@@ -527,7 +547,10 @@ class EPLBManager:
 
         raw_algo = get_exec().moe.eplb_algorithm
         active_ranks = (
-            self._active_ranks_for_algorithm(eplb_algorithms.EplbAlgorithm[raw_algo])
+            self._active_ranks_for_algorithm(
+                eplb_algorithms.EplbAlgorithm[raw_algo],
+                num_gpus=new_metadata.ep_size,
+            )
             if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical")
             else None
         )

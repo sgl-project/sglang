@@ -1,10 +1,18 @@
 import itertools
 import unittest
 from collections import Counter
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
-from sglang.srt.eplb.eplb_algorithms import deepseek, elasticity_aware
+from sglang.srt.eplb import eplb_algorithms
+from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm, deepseek, elasticity_aware
+from sglang.srt.eplb.eplb_manager import EPLBManager
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
+)
 from sglang.srt.eplb.locality_matcher import (
     compute_layer_balancedness,
     compute_movement_stats,
@@ -333,6 +341,305 @@ class TestEPLBLocalityMatcherAndHysteresis(CustomTestCase):
             update_ewma_logical_count(None, c1, decay=-0.1)
         with self.assertRaises(ValueError):
             update_ewma_logical_count(None, c1, decay=1.0)
+
+    def test_elastic_ep_shrink_slices_active_ranks_cpu_without_gpu_sync(self):
+        # Elastic EP shrink from max_ep_size=8 -> effective_ep_size=4, with
+        # rank 2 faulted inside [:4] and mixed bits in retired slots [4:8].
+        active_ranks_cpu = torch.tensor([1, 1, 0, 1, 1, 0, 1, 0], dtype=torch.int32)
+
+        class _NoGpuSyncState:
+            def __init__(self, cpu_ranks: torch.Tensor):
+                self.active_ranks_cpu = cpu_ranks
+
+            @property
+            def active_ranks(self):
+                raise AssertionError(
+                    "must prefer state.active_ranks_cpu without GPU->CPU sync"
+                )
+
+        fake_state = _NoGpuSyncState(active_ranks_cpu)
+        rng = torch.Generator().manual_seed(202604)
+        w1 = torch.rand(2, 8, generator=rng) + 0.2
+        w2 = w1 * (1.0 + 0.2 * torch.randn(2, 8, generator=rng)).clamp(min=0.1)
+
+        old_p2l, _, _ = elasticity_aware.rebalance_experts(
+            weight=w1,
+            num_replicas=16,
+            num_groups=1,
+            num_nodes=1,
+            num_gpus=4,
+            enable_hierarchical=False,
+            active_ranks=active_ranks_cpu[:4].bool(),
+        )
+
+        fake_exec = SimpleNamespace(
+            moe=SimpleNamespace(
+                ep_num_redundant_experts=24,
+                is_ep_offset_joiner=False,
+                eplb_algorithm="elasticity_aware",
+                ep_dispatch_algorithm="dynamic",
+            )
+        )
+        fake_parallel = SimpleNamespace(
+            ep_size=4,
+            elastic_ep_initial_size=8,
+            max_ep_size=8,
+            nnodes=1,
+            ep_join_rank_offset=0,
+            tp_size=4,
+        )
+        fake_device = SimpleNamespace(device=torch.device("cpu"))
+        fake_mc_loc = ModelConfigForExpertLocation(
+            num_layers=2, num_logical_experts=8, num_groups=1
+        )
+
+        def _fake_rebalance(
+            *,
+            tokens_per_expert,
+            num_physical_experts,
+            num_local_physical_experts,
+            num_groups,
+            num_nodes,
+            algorithm,
+        ):
+            return elasticity_aware.rebalance_experts(
+                weight=tokens_per_expert.sum(dim=0),
+                num_replicas=num_physical_experts,
+                num_groups=num_groups,
+                num_nodes=num_nodes,
+                num_gpus=num_physical_experts // num_local_physical_experts,
+                enable_hierarchical=False,
+                active_ranks=active_ranks_cpu[:4].bool(),
+            )
+
+        with (
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+                return_value=fake_state,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.get_device",
+                return_value=fake_device,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.get_exec",
+                return_value=fake_exec,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.get_parallel",
+                return_value=fake_parallel,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.expert_location.ModelConfigForExpertLocation.from_model_config",
+                return_value=fake_mc_loc,
+            ),
+            mock.patch.object(
+                eplb_algorithms, "rebalance_experts", side_effect=_fake_rebalance
+            ),
+        ):
+            metadata = ExpertLocationMetadata.init_by_eplb(
+                model_config=SimpleNamespace(),
+                logical_count=w2,
+                use_flat_topology=True,
+                previous_physical_to_logical_map=old_p2l,
+                enable_locality_matching=True,
+            )
+
+            # EPLBManager helper also slices [:num_gpus] from active_ranks_cpu.
+            sliced = EPLBManager._active_ranks_for_algorithm(
+                EplbAlgorithm.elasticity_aware, num_gpus=4
+            )
+
+        self.assertIsNotNone(metadata)
+        self.assertEqual(metadata.ep_size, 4)
+        self.assertEqual(metadata.physical_to_logical_map.shape, (2, 16))
+        self.assertEqual(metadata.logical_to_all_physical_map.shape, (2, 8, 32))
+        # Inactive rank 2 (physical slots 8..11) remains untouched zeros and
+        # never appears in logical_to_all_physical_map.
+        self.assertEqual(
+            metadata.physical_to_logical_map[:, 8:12].tolist(),
+            [[0, 0, 0, 0], [0, 0, 0, 0]],
+        )
+        valid_ids = [
+            x
+            for x in metadata.logical_to_all_physical_map.flatten().tolist()
+            if x != -1
+        ]
+        self.assertTrue(all(not (8 <= pid < 12) for pid in valid_ids))
+        self.assertEqual(sliced, [True, True, False, True])
+
+        # Fallback to state.active_ranks when active_ranks_cpu is None still slices.
+        fallback_state = SimpleNamespace(
+            active_ranks_cpu=None,
+            active_ranks=active_ranks_cpu,
+        )
+        with mock.patch(
+            "sglang.srt.elastic_ep.elastic_ep.ElasticEPStateManager.instance",
+            return_value=fallback_state,
+        ):
+            fallback_sliced = EPLBManager._active_ranks_for_algorithm(
+                EplbAlgorithm.elasticity_aware, num_gpus=4
+            )
+        self.assertEqual(fallback_sliced, [True, True, False, True])
+
+    def test_post_scale_rebalance_bypasses_hysteresis_gate(self):
+        fake_recorder = SimpleNamespace(
+            recording=True,
+            start_record=mock.MagicMock(),
+            dump_record=mock.MagicMock(
+                return_value={
+                    "logical_count": torch.tensor(
+                        [
+                            [
+                                [5.0, 5.0, 5.0, 5.0],
+                                [10.0, 10.0, 0.0, 0.0],
+                            ]
+                        ],
+                        dtype=torch.float32,
+                    ),
+                    "average_utilization_rate_over_window": 0.5,
+                }
+            ),
+        )
+        fake_exec = SimpleNamespace(
+            moe=SimpleNamespace(
+                eplb_rebalance_layers_per_chunk=None,
+                eplb_rebalance_num_iterations=10,
+                expert_distribution_recorder_buffer_size=5,
+                eplb_algorithm="deepseek",
+                eplb_min_rebalancing_utilization_threshold=1.0,
+            )
+        )
+        fake_model = SimpleNamespace(
+            routed_experts_weights_of_layer={0: [], 1: []},
+        )
+
+        with (
+            mock.patch("sglang.srt.eplb.eplb_manager.get_exec", return_value=fake_exec),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_global_expert_distribution_recorder",
+                return_value=fake_recorder,
+            ),
+        ):
+            mgr = EPLBManager(
+                model_config=SimpleNamespace(),
+                get_model=lambda: fake_model,
+                get_expert_location_updater=lambda: None,
+                get_expert_backup_client=lambda: None,
+                get_weight_updater=lambda: None,
+            )
+
+        old_p2l = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.int64)
+        new_p2l = torch.tensor([[1, 0, 3, 2], [0, 2, 1, 3]], dtype=torch.int64)
+        counts = torch.tensor(
+            [[[5.0, 5.0, 5.0, 5.0], [10.0, 10.0, 0.0, 0.0]]],
+            dtype=torch.float32,
+        )
+        old_meta = SimpleNamespace(physical_to_logical_map=old_p2l, ep_size=2)
+        new_meta = SimpleNamespace(physical_to_logical_map=new_p2l, ep_size=2)
+
+        with (
+            mock.patch("sglang.srt.eplb.eplb_manager.get_exec", return_value=fake_exec),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_MIN_GAIN.get",
+                return_value=0.90,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS.get",
+                return_value=0.90,
+            ),
+        ):
+            # Normal rebalance skips both layers because min_gain=0.90 > gain (0.0 and 0.5).
+            normal_selected = mgr._select_rebalance_layer_ids(
+                old_metadata=old_meta,
+                new_metadata=new_meta,
+                logical_count=counts,
+                candidate_layer_ids=[0, 1],
+                enable_locality_matching=True,
+                is_post_scale_rebalance=False,
+            )
+            self.assertEqual(normal_selected, [])
+
+            # Post-scale rebalance bypasses hysteresis and returns every candidate layer.
+            post_scale_selected = mgr._select_rebalance_layer_ids(
+                old_metadata=old_meta,
+                new_metadata=new_meta,
+                logical_count=counts,
+                candidate_layer_ids=[0, 1],
+                enable_locality_matching=True,
+                is_post_scale_rebalance=True,
+            )
+            self.assertEqual(post_scale_selected, [0, 1])
+
+        # End-to-end rebalance() with has_scaled=True applies all layers despite high min_gain.
+        scaled_state = SimpleNamespace(
+            has_scaled=True,
+            pending_ep_size=None,
+            scale_phase="serving_shrunk",
+        )
+        update_calls = []
+
+        def _record_update_chunk(meta, layer_ids, init_lplb_solvers, *, flat):
+            update_calls.append((list(layer_ids), flat))
+
+        with (
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.ElasticEPStateManager.instance",
+                return_value=scaled_state,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.ElasticEPStateManager.is_scale_pending",
+                return_value=False,
+            ),
+            mock.patch("sglang.srt.eplb.eplb_manager.get_exec", return_value=fake_exec),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_parallel",
+                return_value=SimpleNamespace(tp_rank=0),
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_global_expert_distribution_recorder",
+                return_value=fake_recorder,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.get_global_expert_location_metadata",
+                return_value=old_meta,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LAYER_MIN_GAIN.get",
+                return_value=0.95,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_EWMA_DECAY.get",
+                return_value=0.0,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_EPLB_LOCALITY_MATCHING.get",
+                return_value=True,
+            ),
+            mock.patch(
+                "sglang.srt.eplb.eplb_manager.envs.SGLANG_LOG_EXPERT_LOCATION_METADATA.get",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.cohort_vote_via_store",
+                return_value=True,
+            ),
+            mock.patch(
+                "sglang.srt.elastic_ep.elastic_ep.live_cohort_size",
+                return_value=2,
+            ),
+            mock.patch(
+                "torch.get_device_module",
+                return_value=SimpleNamespace(synchronize=lambda: None),
+            ),
+            mock.patch.object(
+                mgr, "_compute_expert_location_metadata", return_value=new_meta
+            ),
+            mock.patch.object(mgr, "_update_chunk", side_effect=_record_update_chunk),
+        ):
+            list(mgr.rebalance())
+
+        self.assertEqual(update_calls, [([0, 1], True)])
 
 
 if __name__ == "__main__":
