@@ -1287,6 +1287,7 @@ class ModelRunner:
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
             ),
+            prefill_warmup_tokens=hisparse_cfg.prefill_warmup_tokens,
         )
 
     def replay_post_capture_shape(self, phase: str) -> None:
