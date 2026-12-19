@@ -486,6 +486,7 @@ def _npu_mla_pool(
     pool.start_layer, pool.layer_num = start_layer, layer_num
     pool.dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
     pool.use_combined_kv_buffer = combined
+    pool.dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
     pool.dsa_kv_cache_store_c8 = fp8
     pool.is_draft_worker, pool.dcp_size = False, 1
     pool.index_head_dim = 128 if indexer_layer_ids else None
