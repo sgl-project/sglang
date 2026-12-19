@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 from enum import Enum
@@ -728,18 +729,22 @@ if get_platform().is_blackwell and is_flashinfer_available():
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """FlashInfer's MXFP8 quantizer. ``batch_invariant`` runs its batch-invariant
         kernel in place of ``backend``; pass ``use_flashinfer_bi_quantizers(input.device)``."""
+        extra = {}
+        if batch_invariant:
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            extra["backend"] = "auto"
+        if "batch_invariant" in inspect.signature(_raw_flashinfer_mxfp8_quantize).parameters:
+            extra["batch_invariant"] = batch_invariant
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             alignment=alignment,
-            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
-            backend="auto" if batch_invariant else backend,
             sf_swizzle_layout=(
                 SfLayout.layout_128x4
                 if is_sf_swizzled_layout
                 else SfLayout.layout_linear
             ),
-            batch_invariant=batch_invariant,
+            **extra,
         )
 
     @register_custom_op(

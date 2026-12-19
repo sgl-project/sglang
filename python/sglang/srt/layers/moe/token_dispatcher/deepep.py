@@ -29,6 +29,7 @@ from sglang.srt.layers.moe.utils import (
     DispatcherOutputDtype,
     get_deepep_config,
     get_deepep_output_dtype,
+    is_sbo_enabled,
     is_tbo_enabled,
 )
 from sglang.srt.runtime_context import get_parallel
@@ -723,6 +724,7 @@ class _DeepEPDispatcherImplBase:
                 "Per-token NVFP4 DeepEP dispatch requires a DeepEP build that "
                 "provides Buffer.low_latency_dispatch_fp4."
             )
+        self._validate_gpu_mxfp8_dispatch()
 
         # Handle environment variables
         if _is_npu:
@@ -731,8 +733,38 @@ class _DeepEPDispatcherImplBase:
         logger.info_once(
             f"set_deepep_dispatcher_dtype {self.deepep_output_dtype=} "
             f"{self.use_fp8=} {self.use_int8=} "
-            f"{self.use_nvfp4=} {self.use_mxfp4=}"
+            f"{self.use_nvfp4=} {self.use_mxfp4=} {self.use_mxfp8=}"
         )
+
+    def _validate_gpu_mxfp8_dispatch(self) -> None:
+        """Fail loud instead of silently dispatching BF16 on unsupported MXFP8 setups."""
+        if _is_npu or not self.use_mxfp8:
+            return
+        if not is_blackwell():
+            raise RuntimeError(
+                "deepep_dispatcher_output_dtype=mxfp8 requires SM100 or "
+                "newer (the DeepEP dispatch kernel's E4M3+UE8M0 conversion "
+                "is compiled for __CUDA_ARCH__ >= 1000)."
+            )
+        if not self._gpu_mxfp8_kernel_supported():
+            raise RuntimeError(
+                "deepep_dispatcher_output_dtype=mxfp8 requires a DeepEP "
+                "build with in-kernel MXFP8 low-latency dispatch "
+                "(deepseek-ai/DeepEP PR #823); the installed build's "
+                "low_latency_dispatch has no use_mxfp8 parameter."
+            )
+        if is_sbo_enabled() and self.router_topk > 9:
+            # The combine-overlap kernel caps top-k at 9 while the plain
+            # combine takes 16; refuse instead of tripping the kernel assert.
+            raise RuntimeError(
+                f"deepep_dispatcher_output_dtype=mxfp8 with top-k "
+                f"{self.router_topk} exceeds the DeepEP combine-overlap "
+                "kernel's kNumMaxTopk=9 cap under single-batch overlap."
+            )
+
+    def _gpu_mxfp8_kernel_supported(self) -> bool:
+        parameters = inspect.signature(Buffer.low_latency_dispatch).parameters
+        return "use_mxfp8" in parameters
 
     def _validate_and_adjust_dtype(self) -> None:
         """Validate dtype against hardware and adjust if necessary."""
@@ -783,6 +815,17 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.async_finish = async_finish
         self.src2dst = None
         self.quant_config = {}
+
+    def _validate_gpu_mxfp8_dispatch(self) -> None:
+        # The normal-mode buffer has no in-kernel MXFP8 quant and the
+        # caller-side path is not wired for MXFP8, so the flags would be
+        # dropped and BF16 would go on the wire silently.
+        if not _is_npu and self.use_mxfp8:
+            raise RuntimeError(
+                "deepep_dispatcher_output_dtype=mxfp8 supports "
+                "--deepep-mode low_latency only; the normal mode has no "
+                "MXFP8 dispatch path."
+            )
 
     def dispatch_a(
         self,
@@ -1138,6 +1181,12 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     def _dispatch_quant_kwargs(self, hidden_states: torch.Tensor) -> dict:
         """Extra ``low_latency_dispatch`` kwargs; a platform that dispatches
         extra wire formats (int8/uint8/mxfp4) overrides this."""
+        # `_validate_gpu_mxfp8_dispatch` already rejected the unsupported
+        # combinations, so reaching here with the flag set means the buffer
+        # takes `use_mxfp8` (deepseek-ai/DeepEP PR #823) on SM100+. The NPU
+        # path passes the same flag via `_get_npu_mxfp_quantization_kwargs`.
+        if self.use_mxfp8 and not _is_npu:
+            return {"use_mxfp8": True}
         return {}
 
     def _get_npu_mxfp_quantization_kwargs(self, buffer: Buffer) -> dict:

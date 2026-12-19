@@ -21,6 +21,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.moe.moe_runner.deep_gemm_mxfp8_ll import (
+    is_pr823_mxfp8_scale,
+    repack_pr823_mxfp8_scale,
+)
 from sglang.srt.layers.moe.moe_runner import deep_gemm_sm120
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
@@ -968,10 +972,39 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         if quant_info.w2_block_shape is not None:
             scale_block_size = quant_info.w2_block_shape[1]
 
+        if (
+            deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and hidden_states_scale is not None
+            and is_pr823_mxfp8_scale(hidden_states_scale)
+        ):
+            # In-kernel MXFP8 dispatch (DeepEP PR #823) hands over swizzled
+            # uint8 UE8M0 bytes; DeepGEMM wants the same packs as int32,
+            # MN-major. Repack before scale_recipes reads the packed width.
+            hidden_states_scale = repack_pr823_mxfp8_scale(
+                hidden_states_scale, num_tokens=hidden_states.shape[1]
+            )
+
+        # Activation scale granularity is the dispatcher's choice, not the
+        # checkpoint's: MXFP8 dispatch (PR #823) packs per 32 values, FP8
+        # dispatch packs per 128 (4 UE8M0 per int32 either way). Derive the
+        # true block from the packed width so an mxfp8 checkpoint can also be
+        # served with fp8 dispatch.
+        activation_block_size = runner_input.activation_scale_block_size
+        if hidden_states_scale is not None:
+            k_size = hidden_states.shape[-1]
+            packed_width = hidden_states_scale.shape[-1]
+            if (
+                hidden_states_scale.dtype == torch.int
+                and k_size % (4 * packed_width) == 0
+            ):
+                activation_block_size = k_size // (4 * packed_width)
+
         recipe_a, recipe_b = quant_info.scale_recipes(
-            activation_block_size=runner_input.activation_scale_block_size,
+            activation_block_size=activation_block_size,
             hidden_size=hidden_states.shape[-1],
-            activation_scale_width=hidden_states_scale.shape[-1],
+            activation_scale_width=hidden_states_scale.shape[-1]
+            if hidden_states_scale is not None
+            else 0,
         )
 
         # GroupGemm-0
@@ -1603,7 +1636,11 @@ def pre_permute_deepep_ll_to_deep_gemm(
         use_masked_gemm=True,
         masked_m=dispatch_output.masked_m,
         expected_m=dispatch_output.expected_m,
-        activation_scale_block_size=128,
+        # In-kernel MXFP8 dispatch (PR #823) quantizes activations per 32 values;
+        # every other LL dtype scales per 128.
+        activation_scale_block_size=(
+            quant_info.block_shape[1] if quant_info.use_mxfp8 and quant_info.block_shape else 128
+        ),
     )
 
 
