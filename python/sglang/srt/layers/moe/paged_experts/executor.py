@@ -17,7 +17,7 @@ from sglang.srt.layers.moe.paged_experts import runners
 from sglang.srt.layers.moe.paged_experts.precopy import join, maybe_log
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
-    LRUPolicy,
+    ResidencyPolicy,
     plan_waves,
 )
 from sglang.srt.layers.moe.paged_experts.runners import RunnerContract, run_on_slots
@@ -33,7 +33,7 @@ class EagerExecutor:
         *,
         base_method,
         store: HostExpertStore,
-        policy: LRUPolicy,
+        policy: ResidencyPolicy,
         contract: RunnerContract,
         num_experts: int,
         routed_scaling_factor: float,
@@ -167,7 +167,10 @@ class DeviceExecutor:
         self.fused_host_copy = False
 
     def run(self, layer, dispatch_output):
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_decide,
+            paged_experts_decide_decayed_lfu,
+        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         r = self.residency
@@ -176,20 +179,39 @@ class DeviceExecutor:
         topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
-        paged_experts_decide(
-            topk_ids.flatten().to(torch.int32),
-            topk_weights.flatten().to(torch.float32),
-            r.step,
-            r.slot_expert,
-            r.expert_slot,
-            r.slot_lastuse,
-            r.src,
-            r.dst,
-            r.count,
-            run_ids.view(-1),
-            run_w.view(-1),
-            host_ids=self.fused_host_copy,
-        )
+        if not r.is_decayed_lfu:
+            paged_experts_decide(
+                topk_ids.flatten().to(torch.int32),
+                topk_weights.flatten().to(torch.float32),
+                r.step,
+                r.slot_expert,
+                r.expert_slot,
+                r.slot_lastuse,
+                r.src,
+                r.dst,
+                r.count,
+                run_ids.view(-1),
+                run_w.view(-1),
+                host_ids=self.fused_host_copy,
+            )
+        else:
+            paged_experts_decide_decayed_lfu(
+                topk_ids.flatten().to(torch.int32),
+                topk_weights.flatten().to(torch.float32),
+                r.step,
+                r.slot_expert,
+                r.expert_slot,
+                r.slot_lastuse,
+                r.slot_priority,
+                r.priority_base,
+                r.decay_half_life,
+                r.src,
+                r.dst,
+                r.count,
+                run_ids.view(-1),
+                run_w.view(-1),
+                host_ids=self.fused_host_copy,
+            )
         if not self.fused_host_copy:
             self.store.gather(src=r.src, dst=r.dst, count=r.count)
             if not torch.cuda.is_current_stream_capturing():

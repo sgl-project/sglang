@@ -103,7 +103,10 @@ class Precopy:
     def launch(self, hidden_states: torch.Tensor) -> None:
         """After the predicting layer's gather: predict, plan and copy on the side stream; the
         target's next ``join`` waits for it."""
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_precopy_plan
+        from sglang.kernels.ops.moe.paged_experts import (
+            paged_experts_precopy_plan,
+            paged_experts_precopy_plan_decayed_lfu,
+        )
 
         r = self.residency
         dev = torch.get_device_module(self.weight.device)
@@ -116,22 +119,41 @@ class Precopy:
             torch.mm(x, self.weight.t(), out=self.router_out)
             if self.router_out is not self.logits:
                 self.logits.copy_(self.router_out)
-            paged_experts_precopy_plan(
-                self.logits[0],
-                self.top_k,
-                self.margin,
-                self.max_copies,
-                r.step,
-                r.slot_expert,
-                r.expert_slot,
-                r.slot_lastuse,
-                self.src,
-                self.dst,
-                self.count,
-                self.last,
-                self.last_stamp,
-                self.counts,
-            )
+            if not r.is_decayed_lfu:
+                paged_experts_precopy_plan(
+                    self.logits[0],
+                    self.top_k,
+                    self.margin,
+                    self.max_copies,
+                    r.step,
+                    r.slot_expert,
+                    r.expert_slot,
+                    r.slot_lastuse,
+                    self.src,
+                    self.dst,
+                    self.count,
+                    self.last,
+                    self.last_stamp,
+                    self.counts,
+                )
+            else:
+                paged_experts_precopy_plan_decayed_lfu(
+                    self.logits[0],
+                    self.top_k,
+                    self.margin,
+                    self.max_copies,
+                    r.step,
+                    r.slot_expert,
+                    r.expert_slot,
+                    r.slot_lastuse,
+                    r.slot_priority,
+                    self.src,
+                    self.dst,
+                    self.count,
+                    self.last,
+                    self.last_stamp,
+                    self.counts,
+                )
             if self.side_sleep:
                 dev._sleep(self.side_sleep)
             self.store.gather(
