@@ -113,13 +113,15 @@ del _mod, _fn
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
-for _op in (
-    "mamba.fused_qwen4_short_conv_state",
-    "mamba.fused_qwen4_varlen_conv",
-    "mamba.fused_qwen4_verify_conv",
-):
+for _op in ("mamba.fused_qwen4_short_conv_state", "mamba.fused_qwen4_verify_conv"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="qwen4_short_conv")
 del _op
+register_op(
+    "mamba.fused_qwen4_varlen_conv",
+    KernelBackend.TRITON,
+    spec.CUDA_OR_HIP,
+    module="qwen4_short_conv",
+)
 for _op in ("mamba.fused_lfm_short_conv_prefill", "mamba.fused_lfm_short_conv_decode"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="lfm_short_conv")
 del _op
