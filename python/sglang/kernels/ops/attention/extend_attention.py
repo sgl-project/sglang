@@ -29,10 +29,16 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
+from sglang.srt.utils import (
+    is_gfx95_supported,
+    is_gfx942_supported,
+    is_gfx1250_supported,
+    is_hip,
+)
 
 _is_hip = is_hip()
 _is_gfx95 = _is_hip and is_gfx95_supported()
+_is_gfx942 = _is_hip and is_gfx942_supported()
 _is_gfx1250 = _is_hip and is_gfx1250_supported()
 
 logger = logging.getLogger(__name__)
@@ -109,6 +115,19 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
             # matrix_instr_nonkdim=16. Measured on MI350X at head_dim 64, 128, 256.
             BLOCK_M, BLOCK_N = (128, 64)
             num_warps = 8
+        elif (
+            _is_gfx942
+            and envs.SGLANG_ROCM_GFX942_D512_TILES.get()
+            and Lq == 512
+            and Lv == 512
+        ):
+            # gfx942 (CDNA3), head_dim 512 (Gemma 4 global layers): N64 codegen
+            # reaches 512 VGPRs and spills (7 in _fwd_kernel, 57 in
+            # _fwd_kernel_unified, Triton 3.8). N32 keeps BLOCK_M, and so the
+            # KV bytes read and the grid, unchanged and compiles without
+            # scratch (461 / 396 VGPRs).
+            BLOCK_M, BLOCK_N = (64, 32)
+            num_warps = 4
         else:
             BLOCK_M, BLOCK_N = (64, 64)
             num_warps = 4

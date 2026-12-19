@@ -314,6 +314,9 @@ def _with_amd_k31(nv_preset: EnvBool) -> Callable[[], bool]:
 
 
 class Envs:
+    # Opt in to gfx942 head-dimension-512 extend-attention tiles.
+    SGLANG_ROCM_GFX942_D512_TILES = EnvBool(False)
+
     # Organization principles for this registry:
     # - Put every field in exactly one topical section. Prefer an existing
     #   section; add a new one only when no current section is a clear fit.
