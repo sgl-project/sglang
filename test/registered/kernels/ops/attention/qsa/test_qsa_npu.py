@@ -84,6 +84,81 @@ def test_qwen38_packed_prefill_selection():
     _check_selected(actual, scores, starts.cpu(), ends.cpu(), positions, row_lengths)
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["short", "prefix", "legacy", "graph", "no_host_length", "invariant", "mixed"],
+)
+def test_npu_ratio4_prefill(case, monkeypatch):
+    from sgl_kernel_npu.operators import indexer
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    rows, length = (1025, 4099) if case == "prefix" else (31, 31)
+    if case == "legacy":
+        monkeypatch.delattr(indexer, "lightning_indexer_ratio4_prefill", raising=False)
+    if case == "invariant":
+        monkeypatch.setattr(
+            qsa_indexer, "is_batch_invariant_mode_enabled", lambda: True
+        )
+
+    q = torch.ones(rows, 4, 128, device="npu", dtype=torch.bfloat16)
+    keys = _index_keys(length // 4)
+    positions = torch.arange(length - rows, length, dtype=torch.int32, device="npu")
+    lengths = positions.new_tensor([length])
+    starts = torch.zeros_like(positions)
+    metadata = QSAIndexerMetadata(
+        sequence_lengths=lengths,
+        token_to_batch_idx=starts,
+        token_slot_table=torch.arange(length, device="npu").unsqueeze(0),
+        out_cache_loc=positions,
+        token_to_kv_pool=SimpleNamespace(get_qsa_compressed_k_buffer=lambda _: keys),
+        compress_ratio=4,
+        block_topk=512,
+        pending_ring_slots=positions,
+        prefill_sequence_lengths_cpu=None
+        if case in ("no_host_length", "graph")
+        else (length,),
+        is_cuda_graph=case == "graph",
+    )
+    # Run the actual selection and expansion with precomputed projections.
+    layer = SimpleNamespace(
+        layer_id=0,
+        index_n_heads=4,
+        token_topk=2048,
+        block_topk=512,
+        compress_ratio=4,
+        project_qk=lambda hidden, positions, **_: (hidden, None, False),
+        update_key_state_and_compress=lambda *args, **kwargs: None,
+    )
+    layer._forward_impl = partial(QSAIndexer._forward_impl, layer)
+    layer._ratio4_prefill = qsa_indexer._get_ratio4_prefill(4, 512)
+    use_ratio4 = (
+        case in ("short", "prefix")
+        and is_npu_arch22()
+        and hasattr(indexer, "lightning_indexer_ratio4_prefill")
+    )
+
+    def packed(*args, **kwargs):
+        assert not use_ratio4, "Expected LightningIndexer for a single causal suffix"
+        return QSAIndexer.select_prefill_tokens(layer, *args, **kwargs)
+
+    layer.select_prefill_tokens = packed
+    mode = ForwardMode.MIXED if case == "mixed" else ForwardMode.EXTEND
+    tokens = QSAIndexer.forward_npu(
+        layer, q, positions, SimpleNamespace(forward_mode=mode), metadata
+    )
+    ends = (positions + 1) // 4
+    scores = mqa.torch_qsa_mqa_prefill(q.cpu(), keys.cpu(), starts.cpu(), ends.cpu())
+    _check_selected(
+        tokens, scores, starts.cpu(), ends.cpu(), positions, lengths.expand(rows)
+    )
+
+
+@pytest.mark.parametrize("ratio,topk", [(8, 512), (4, 2048)])
+def test_npu_ratio4_prefill_fallback(ratio, topk):
+    assert qsa_indexer._get_ratio4_prefill(ratio, topk) is None
+
+
 def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     # Rank 7 exchanges compact blocks with three KV groups and pads three rows.
     rows = 8192 - 3
