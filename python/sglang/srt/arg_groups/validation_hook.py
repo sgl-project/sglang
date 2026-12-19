@@ -236,8 +236,6 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
             f"got {cfg.moe_runner_backend!r}"
         )
     conflicts = []
-    if cfg.enable_return_indexer_topk:
-        conflicts.append("--enable-return-indexer-topk (indexers are not forced)")
     if attn_dp_enabled_of(cfg):
         conflicts.append("DP attention")
     if cfg.dp_size > 1:

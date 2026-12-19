@@ -150,6 +150,7 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     get_global_routed_experts_forcing,
 )
@@ -172,6 +173,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
+    from sglang.srt.state_capturer.indexer_topk import HeldIndexerRows
     from sglang.srt.state_capturer.routed_experts_forcing import ForcingState
     from sglang.srt.state_capturer.routed_experts_store import ForcingBatch
 
@@ -738,6 +740,9 @@ class Req(ReqDllmMixin):
         self.indexer_topk: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, num_indexer_layers, index_topk)
         )
+        # Rows captured before a retract, returned in place of the re-prefill's;
+        # kept across retracts.
+        self.held_indexer_topk: Optional[HeldIndexerRows] = None
         # Set for a request with a routed_experts_session_key; kept across retracts.
         self.routed_experts_forcing_state: Optional[ForcingState] = None
         # Customized info
@@ -1538,6 +1543,8 @@ class Req(ReqDllmMixin):
         # to ensure shape consistency in KV cache.
         if self.input_embeds is not None:
             self.output_ids = array("q")
+            # Held for the discarded tokens.
+            self.held_indexer_topk = None
             self.weight_version_events = truncate_weight_version_events(
                 self.weight_version_events, num_kept_tokens=self.send_token_offset
             )
@@ -1813,11 +1820,12 @@ def release_req(
     offload_kv: bool = True,
 ) -> bool:
     """Returns whether the request can be resumed."""
-    # Before the release: the snapshot reads rows through the request's KV slots.
+    # Before the release: the snapshots read rows through the request's KV slots.
+    req_to_token = tree_cache.req_to_token_pool.req_to_token
     if (forcing := get_global_routed_experts_forcing()) is not None:
-        forcing.snapshot_on_retract(
-            req, req_to_token=tree_cache.req_to_token_pool.req_to_token
-        )
+        forcing.snapshot_on_retract(req, req_to_token=req_to_token)
+    if (indexer_capturer := get_global_indexer_capturer()) is not None:
+        indexer_capturer.snapshot_on_retract(req, req_to_token=req_to_token)
     resumable = request_retirer.retract(req, offload_kv=offload_kv)
     # NOTE(lsyin): we should use the newly evictable memory instantly.
     num_tokens = remaing_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()

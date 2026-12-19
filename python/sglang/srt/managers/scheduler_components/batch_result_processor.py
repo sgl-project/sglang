@@ -266,7 +266,10 @@ class SchedulerBatchResultProcessor:
             seqlen=seqlen,
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
+            held=req.held_indexer_topk,
         )
+        # Returned: remove the held files now, not when the request is freed.
+        req.held_indexer_topk = None
         expected_rows = max(0, seqlen - 1 - start_len)
         if req.indexer_topk is not None and req.indexer_topk.shape[0] != expected_rows:
             logger.warning(

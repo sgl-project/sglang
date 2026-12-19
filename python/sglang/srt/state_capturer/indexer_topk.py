@@ -3,9 +3,12 @@ import ctypes
 import logging
 import mmap
 import os
+import shutil
+import tempfile
+import time
 import weakref
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Iterator, Optional
 
 import numpy as np
 import pybase64
@@ -16,6 +19,7 @@ from sglang.srt.configs.model_config import (
     get_num_indexer_layers,
     is_deepseek_v4,
 )
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import (
     get_exec,
     get_resources,
@@ -31,11 +35,17 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
     is_zstd_indexer_topk,
 )
 
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import Req
+
 logger = logging.getLogger(__name__)
 
 _FALLOC_FL_KEEP_SIZE = 0x01
 _FALLOC_FL_PUNCH_HOLE = 0x02
 _DEFAULT_NVME_EVICT_BYTES = 2 * _GB
+# Rows gathered at a time: 44 MiB of packed rows for eight layers.
+_GATHER_ROWS = 8192
+_HOLD_LOG_INTERVAL_SECS = 60
 _LIBC_FALLOCATE = None
 
 
@@ -66,6 +76,39 @@ def _punch_hole_keep_size(fd: int, nbytes: int) -> None:
     fn(fd, _FALLOC_FL_PUNCH_HOLE | _FALLOC_FL_KEEP_SIZE, 0, nbytes)
 
 
+class HeldIndexerRows:
+    """Rows ``[start, end)`` a request captured before its retracts, as the host
+    cache stores them: one file per retract, removed with the request.
+    """
+
+    def __init__(self, start: int):
+        self.start = start
+        self.end = start
+        # (first row, file) of each retract's rows.
+        self._files: list[tuple[int, str]] = []
+        weakref.finalize(self, _remove_files, self._files)
+
+    def extend(self, path: str, num_rows: int) -> None:
+        self._files.append((self.end, path))
+        self.end += num_rows
+
+    def spans(self, start: int, stop: int) -> Iterator[tuple[str, int, int]]:
+        """``(file, offset, count)`` of the rows ``[start, stop)``, in order."""
+        ends = [first for first, _ in self._files[1:]] + [self.end]
+        for (first, path), end in zip(self._files, ends):
+            lo, hi = max(start, first), min(stop, end)
+            if lo < hi:
+                yield path, lo - first, hi - lo
+
+
+def _remove_files(files: list[tuple[int, str]]) -> None:
+    for _, path in files:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass  # Its directory went first, when the cache was destroyed.
+
+
 class NvmeMmapHostCache(BaseHostCache):
     """Sparse NVMe file-backed mmap host cache for large indexer top-k pools.
 
@@ -93,6 +136,11 @@ class NvmeMmapHostCache(BaseHostCache):
         self.topk_size = topk_size
         self.name = name
         self._destroyed = False
+        self._held_dir: Optional[str] = None
+        self._num_held_files = 0
+        self._num_held_rows = 0
+        self._hold_secs = 0.0
+        self._hold_logged_at = 0.0
         self._fd = -1
         self._mm: Optional[mmap.mmap] = None
         self._written_bytes_since_evict = 0
@@ -170,6 +218,62 @@ class NvmeMmapHostCache(BaseHostCache):
             out = out.clone()
         return out
 
+    def hold_rows(self, cache_pool_idx: torch.Tensor) -> str:
+        """Copy the stored rows of ``cache_pool_idx`` to a file of their own, next
+        to the cache's, and return it; the caller removes the file."""
+        assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        if self._held_dir is None:
+            self._held_dir = tempfile.mkdtemp(
+                prefix=f"{self._path.stem}_held_", dir=self._path.parent
+            )
+        self._num_held_files += 1
+        path = os.path.join(self._held_dir, f"{self._num_held_files}.rows")
+        started = time.monotonic()
+        with open(path, "wb") as f:
+            for start in range(0, cache_pool_idx.numel(), _GATHER_ROWS):
+                span = cache_pool_idx[start : start + _GATHER_ROWS]
+                f.write(self.buffer.index_select(0, span).numpy())
+        # The copy runs in the scheduler, once per retracted request.
+        now = time.monotonic()
+        self._num_held_rows += cache_pool_idx.numel()
+        self._hold_secs += now - started
+        if now - self._hold_logged_at >= _HOLD_LOG_INTERVAL_SECS:
+            self._hold_logged_at = now
+            logger.info(
+                "NvmeMmapHostCache[%s] has held %d rows (%.2f GB) of retracted "
+                "requests in %d files, in %.1f s",
+                self.name,
+                self._num_held_rows,
+                self._num_held_rows * (self._nbytes // max(self.num_tokens, 1)) / _GB,
+                self._num_held_files,
+                self._hold_secs,
+            )
+        return path
+
+    def read_held_rows(
+        self, path: str, offset: int, count: int, out: torch.Tensor
+    ) -> None:
+        """Read rows ``[offset, offset + count)`` of a ``hold_rows`` file into
+        ``out``, as ``read_rows`` returns them."""
+        row_items = self.num_layers * self.topk_size
+        dtype = self.buffer.numpy().dtype
+        for start in range(0, count, _GATHER_ROWS):
+            num_rows = min(_GATHER_ROWS, count - start)
+            stored = np.fromfile(
+                path,
+                dtype=dtype,
+                count=num_rows * row_items,
+                offset=(offset + start) * row_items * dtype.itemsize,
+            )
+            if stored.size != num_rows * row_items:
+                raise ValueError(f"{path} holds fewer than {offset + count} rows")
+            out[start : start + num_rows] = self._decode_rows(
+                torch.from_numpy(stored).view(num_rows, self.num_layers, self.topk_size)
+            )
+
+    def _decode_rows(self, stored: torch.Tensor) -> torch.Tensor:
+        return stored
+
     def evict_page_cache(self) -> None:
         self._written_bytes_since_evict = 0
         if self._fd < 0 or self._mm is None or self._nbytes <= 0:
@@ -193,6 +297,8 @@ class NvmeMmapHostCache(BaseHostCache):
             return
         self._destroyed = True
         self.buffer = None
+        if self._held_dir is not None:
+            shutil.rmtree(self._held_dir, ignore_errors=True)
         try:
             self._path.unlink(missing_ok=True)
         except OSError:
@@ -247,12 +353,17 @@ class _EliasFanoHostCache(NvmeMmapHostCache):
         # Gather at most 44 MiB of packed rows at a time for eight layers.
         count = cache_pool_idx.numel()
         rows = self.buffer.new_empty((count, self.num_layers, 512))
-        chunk = 8192
-        for start in range(0, count, chunk):
-            span = slice(start, start + chunk)
+        for start in range(0, count, _GATHER_ROWS):
+            span = slice(start, start + _GATHER_ROWS)
             packed = self.buffer.index_select(0, cache_pool_idx[span])
             self._codec.unpack(packed.view(-1, self.WORDS), rows[span].view(-1, 512))
             del packed
+        return rows
+
+    def _decode_rows(self, stored: torch.Tensor) -> torch.Tensor:
+        rows = stored.new_empty((stored.shape[0], self.num_layers, 512))
+        if stored.numel():
+            self._codec.unpack(stored.view(-1, self.WORDS), rows.view(-1, 512))
         return rows
 
 
@@ -309,6 +420,60 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         if self.device_cache is None:
             return
         super().capture(layer_id, topk_indices)
+
+    def snapshot_on_retract(self, req: "Req", *, req_to_token: torch.Tensor) -> None:
+        """Hold the rows a retracted request captured past its held rows, so that it
+        returns the rows of the forwards that produced its tokens rather than those
+        of the re-prefill, which attends its own top-k (rows are not forced).
+
+        Runs before the request releases its KV slots, which index the host cache.
+        """
+        if not req.return_indexer_topk or not self.has_host_cache:
+            return
+        if not req.kv.holds_kv or not req.output_ids:
+            return
+        # Skip the last kept token's row: under overlap scheduling its forward may
+        # still be in flight, with its capture not written yet.
+        end = min(
+            req.kv.kv_committed_len, len(req.origin_input_ids) + len(req.output_ids) - 1
+        )
+        held = req.held_indexer_topk
+        start = req.routed_experts_start_len if held is None else held.end
+        if end <= start:
+            return
+        slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
+        if held is None:
+            held = req.held_indexer_topk = HeldIndexerRows(start)
+        held.extend(self.host_cache.hold_rows(slots), end - start)
+
+    def get_topk(
+        self,
+        req_pool_idx: int,
+        seqlen: int,
+        req_to_token_pool: ReqToTokenPool,
+        start_len: int = 0,
+        held: Optional[HeldIndexerRows] = None,
+    ) -> torch.Tensor:
+        """Rows ``[start_len, seqlen - 1)``: those of ``held``, which starts at
+        ``start_len``, then the live rows past its end."""
+        split = start_len
+        if held is not None:
+            split = max(start_len, min(held.end, seqlen - 1))
+        live = super().get_topk(req_pool_idx, seqlen, req_to_token_pool, split)
+        if split == start_len:
+            return live
+        num_held = split - start_len
+        rows = live.new_empty((num_held + live.shape[0], *live.shape[1:]))
+        filled = 0
+        for path, offset, count in held.spans(start_len, split):
+            self.host_cache.read_held_rows(
+                path, offset, count, out=rows[filled : filled + count]
+            )
+            filled += count
+        if filled != num_held:
+            raise ValueError(f"held rows cover {filled} of {num_held} positions")
+        rows[num_held:] = live
+        return rows
 
     def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
         if isinstance(self.host_cache, _EliasFanoHostCache):

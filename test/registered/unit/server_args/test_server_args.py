@@ -4822,6 +4822,8 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
         self._check(tp_size=2, ep_size=2)
         # With attention TP 1, an all-to-all backend still routes whole batches.
         self._check(moe_a2a_backend="deepep")
+        # Indexer rows are held and returned across retracts, not forced.
+        self._check(enable_return_indexer_topk=True)
         self._check(enable_routed_experts_forcing=False, dp_size=2)
 
     def test_conflicts_are_refused(self):
@@ -4835,7 +4837,6 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
                 "requires --moe-runner-backend .*, got 'auto'",
                 {"moe_runner_backend": "auto"},
             ),
-            ("--enable-return-indexer-topk", {"enable_return_indexer_topk": True}),
             ("DP attention", {"tp_size": 2, "attn_dp_size": 2}),
             ("--dp-size > 1", {"dp_size": 2}),
             ("pipeline parallelism", {"pp_size": 2}),

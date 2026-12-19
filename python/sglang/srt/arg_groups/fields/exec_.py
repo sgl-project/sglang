@@ -211,7 +211,9 @@ class ExecFeatures(msgspec.Struct):
     enable_return_indexer_topk: A[
         bool,
         "Enable returning indexer topk indices of layers with indexer with "
-        "responses. Not supported with pipeline parallelism.",
+        "responses. A retracted request returns the rows it captured before the "
+        "retract, held on disk next to the capture cache; its re-prefill still "
+        "attends its own top-k. Not supported with pipeline parallelism.",
     ] = False
     indexer_topk_encoding: A[
         str,
