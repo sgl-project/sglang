@@ -11,6 +11,13 @@ if is_cuda():
     # this module.
     top_k_renorm_prob = LazyImport("flashinfer.sampling", "top_k_renorm_probs")
     top_p_renorm_prob = LazyImport("flashinfer.sampling", "top_p_renorm_probs")
+    air_top_p_renorm_multi_cta = LazyImport(
+        "sglang.kernels.ops.sampling.top_p_renorm_multi_cta",
+        "air_top_p_renorm_multi_cta",
+    )
+    air_top_p_renorm_multi_cta_applies = LazyImport(
+        "sglang.kernels.ops.sampling.top_p_renorm_multi_cta", "applies"
+    )
 elif is_hip():
     from sglang.kernels.ops.sampling.renorm_triton import (
         top_k_renorm_probs_triton as top_k_renorm_prob,
@@ -34,4 +41,13 @@ else:
     top_k_renorm_prob = None
     top_p_renorm_prob = None
 
-__all__ = ["top_k_renorm_prob", "top_p_renorm_prob"]
+if not is_cuda():
+    air_top_p_renorm_multi_cta = None
+    air_top_p_renorm_multi_cta_applies = None
+
+__all__ = [
+    "air_top_p_renorm_multi_cta",
+    "air_top_p_renorm_multi_cta_applies",
+    "top_k_renorm_prob",
+    "top_p_renorm_prob",
+]
