@@ -126,22 +126,47 @@ def _model_config(text_config, quant_config=None, dtype=torch.bfloat16, **extra)
 
 
 def _reporter(model_config, tp_size, kv_cache_dtype="auto"):
-    reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
-    reporter.scheduler = SimpleNamespace(model_config=model_config)
+    """A SchedulerMetricsReporter built by its constructor with metrics and MFU
+    metrics on, so it computes the estimated-perf constants from the config."""
+    parallel = SimpleNamespace(
+        tp_size=tp_size,
+        attn_dp_rank=0,
+        attn_tp_rank=0,
+        attn_cp_rank=0,
+        dp_rank=0,
+        pp_rank=0,
+        pp_size=1,
+    )
+    observability = SimpleNamespace(
+        decode_log_interval=40,
+        enable_mfu_metrics=True,
+        enable_forward_pass_metrics=False,
+    )
+    scheduler = SimpleNamespace(
+        model_config=model_config,
+        device="cpu",
+        tp_worker=SimpleNamespace(model_runner=SimpleNamespace()),
+        draft_worker=None,
+    )
+    context = SimpleNamespace(
+        enable_metrics=True,
+        is_stats_logging_rank=False,
+        current_scheduler_metrics_enabled=False,
+    )
     with (
-        patch.object(
-            metrics_reporter,
-            "get_parallel",
-            return_value=SimpleNamespace(tp_size=tp_size),
-        ),
+        patch.object(metrics_reporter, "get_parallel", return_value=parallel),
+        patch.object(metrics_reporter, "get_observability", return_value=observability),
         patch.object(
             metrics_reporter,
             "get_model",
             return_value=SimpleNamespace(kv_cache_dtype=kv_cache_dtype),
         ),
     ):
-        reporter._init_estimated_perf_constants()
-    return reporter
+        return SchedulerMetricsReporter(
+            scheduler=scheduler,
+            metrics_collector_context=context,
+            metrics_collector=None,
+        )
 
 
 def _decode_batch(seq_lens, spec_algorithm=SpeculativeAlgorithm.NONE):
