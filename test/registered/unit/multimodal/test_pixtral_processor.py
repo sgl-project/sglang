@@ -16,6 +16,7 @@ from transformers import PixtralProcessor as HFPixtralProcessor
 from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import _get_precomputed_embedding
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, pad_mm_tokens
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -26,6 +27,10 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.nemotron35_reranker import (
     Nemotron35RerankerProcessor,
+)
+from sglang.srt.multimodal.processors.base_processor import (
+    BaseMultiModalProcessorOutput,
+    MultimodalSpecialTokens,
 )
 from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 from sglang.srt.multimodal.transport.feature_transport import (
@@ -276,6 +281,36 @@ class TestPixtralProcessor(CustomTestCase):
         self.assertEqual(appended.match(key_for(["green", "blue"])), 1)
         processor.hf_config.architectures = ["PixtralVisionModel"]
         self.assertFalse(processor.supports_causal_media_prefix)
+
+def test_precomputed_embedding_reaches_pixtral_scheduler(self) -> None:
+        processor = self._make_processor()
+        processor._processor = MagicMock()
+        processor._tokenizer = MagicMock()
+        embedding = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+
+        items, _, _ = processor.process_and_combine_mm_data(
+            base_output=BaseMultiModalProcessorOutput(
+                input_text="",
+                input_ids=[7, 7],
+                images=[
+                    {
+                        "feature": embedding,
+                        "format": "precomputed_embedding",
+                    }
+                ],
+            ),
+            mm_tokens=MultimodalSpecialTokens(image_token_id=7),
+        )
+        result = _get_precomputed_embedding(
+            items=items,
+            items_size=[0, 1],
+            prefix_length=[0],
+            extend_length=[2],
+            items_offset_list=[[(0, 1)]],
+        )
+
+        self.assertIsNotNone(result)
+        torch.testing.assert_close(result, embedding, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
