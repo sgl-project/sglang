@@ -1028,9 +1028,10 @@ export const Playground = ({ config }) => {
         // strip+emit when nothing differs from base.
         const eff = {};
         const baseOf = {};
+        const cur = value || {};
         for (const item of items) {
           baseOf[item.id] = derived ? !!derived[item.id] : false;
-          const v = value[item.id];
+          const v = cur[item.id];
           eff[item.id] = (v === null || v === undefined) ? baseOf[item.id] : v;
         }
         const anyOverride = items.some((it) => eff[it.id] !== baseOf[it.id]);
@@ -1049,9 +1050,10 @@ export const Playground = ({ config }) => {
           .map((item) => ({ item, c: h.evaluateChip(item, base) }))
           .filter(({ c }) => !c.hidden);
         if (visible.length === 0) return null;
+        const cur = value || {};
         // Effective on/off: explicit pick > derived > off.
         const effOn = (id) => {
-          const v = value[id];
+          const v = cur[id];
           if (v !== null && v !== undefined) return v;
           if (derived && derived[id] !== undefined) return derived[id];
           return false;
@@ -1064,7 +1066,7 @@ export const Playground = ({ config }) => {
                 {visible.map(({ item, c }) => (
                   <span key={item.id} className="sg-pg-field" style={s.field}>
                     {renderChip(item.label, effOn(item.id), true,
-                      () => setValue({ ...value, [item.id]: !effOn(item.id) }),
+                      () => setValue({ ...cur, [item.id]: !effOn(item.id) }),
                       { isToggle: true, disabled: c.disabled, disabledReason: c.disableReason })}
                   </span>
                 ))}
@@ -1328,10 +1330,14 @@ export const Playground = ({ config }) => {
           flags = h.insertBeforeTail(flags, adds);
 
           // Role-specific serving port so the router's prefill / decode targets
-          // line up (and prefill+decode don't collide on a single host).
-          const servePort = PD_PORTS[mode].serve;
-          flags = flags.map((f) =>
-            f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          // line up (and prefill+decode don't collide on a single host). When
+          // the base cell already carries this PD role, renderCommandLines
+          // applies the role port so untouched flags stay matched to baseCell.
+          if (sel.pdMode !== mode) {
+            const servePort = PD_PORTS[mode].serve;
+            flags = flags.map((f) =>
+              f.split(/[\s=]/)[0] === "--port" ? `--port ${servePort}` : f);
+          }
 
           // `stripEnv` drops BASE-CELL env keys the role re-values, so a role
           // that disagrees with the base on a key emits one assignment rather
@@ -2142,6 +2148,12 @@ export const Playground = ({ config }) => {
         `--nnodes ${nnodes}`,
         `--node-rank {{NODE_RANK}}`,
         `--dist-init-addr {{NODE0_IP}}:${distPort}`);
+    }
+    const effectivePdServePort = (pdMode && PD_PORTS[pdMode]) ? PD_PORTS[pdMode].serve
+      : (!cell.pd && !config.resolveRecipe && sel.pdMode && PD_PORTS[sel.pdMode])
+        ? PD_PORTS[sel.pdMode].serve : undefined;
+    if (effectivePdServePort !== undefined) {
+      f = f.map((x) => x.split(/[\s=]/)[0] === "--port" ? `--port ${effectivePdServePort}` : x);
     }
     let cmd;
     if (mode === "docker") {
@@ -3232,6 +3244,7 @@ export const Playground = ({ config }) => {
     ? (pgSpecAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "") : "";
   const pgSpecAlgoName = specAlgoLabels[pgSpecAlgoValue.toUpperCase()]
     || pgSpecAlgoValue || "MTP";
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
 
   // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
   // deliberately allowed (combined support is planned upstream), but current
@@ -3259,7 +3272,7 @@ export const Playground = ({ config }) => {
 
   // PD-Disagg router, if configured. When a PD role is active, cURL retargets
   // to the router port and a companion router block renders below the command.
-  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pdMode !== "off"
+  const pdRouter = (baseCell && baseCell.pd && baseCell.router) || (pgPdRole
     && resolveRouter(config.playgroundFeatures
       && config.playgroundFeatures.pdDisagg, base)) || null;
   const curlPort = (pdRouter && pdRouter.port != null)
@@ -3676,7 +3689,7 @@ export const Playground = ({ config }) => {
           role="combobox"
           aria-haspopup="listbox"
           aria-expanded={isOpen}
-          aria-controls={menuId}
+          aria-controls={isOpen ? menuId : undefined}
           aria-labelledby={opts.labelId}
           aria-label={opts.labelId ? undefined : opts.ariaLabel}
           aria-activedescendant={isOpen && openSelectActiveIdx >= 0 ? `${menuId}-opt-${openSelectActiveIdx}` : undefined}
@@ -3784,7 +3797,9 @@ export const Playground = ({ config }) => {
             font: "inherit",
             fontWeight: 600,
             textDecoration: "underline",
-            textUnderlineOffset: "2px",
+            textUnderlineOffset: "0.34em",
+            textDecorationThickness: "1px",
+            textDecorationSkipInk: "none",
           }}
         >
           {m[1]}
@@ -3889,8 +3904,9 @@ export const Playground = ({ config }) => {
           const setValue = (next) => setDeltas((d) =>
             normalizeDeltas(
               updateAxisDeltas(d, axisId, next, constraintBase), derivedMap, base, axisId));
+          const axisValue = deltas[axisId] !== undefined ? deltas[axisId] : handler.initState(fc, base);
           const rendered = handler.render({
-            axisId, value: deltas[axisId], setValue,
+            axisId, value: axisValue, setValue,
             // constraintBase = 5 cell dims + cross-axis facts (dpAttnOn, pdMode).
             fc, base: constraintBase, s, h: helpers, renderChip, renderSelect, renderAxisNote,
             derived: derivedMap[axisId] || null,
@@ -3957,6 +3973,8 @@ export const Playground = ({ config }) => {
                       if (tabs && tabs[nextIndex]) tabs[nextIndex].focus();
                     }}
                     role="tab"
+                    id={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${mode}`}
+                    aria-controls={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
                     aria-selected={activeRunMode === mode}
                   >
                     <span>{mode === "docker" ? "Docker" : "Python"}</span>
@@ -3986,7 +4004,13 @@ export const Playground = ({ config }) => {
               </button>
             </div>
           </div>
-          <pre className="sg-cmd-pre" style={s.commandPre}>
+          <pre
+            className="sg-cmd-pre"
+            role="tabpanel"
+            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
+            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
+            style={s.commandPre}
+          >
             {baseCell ? (
               <span className="sg-cmd-diff-inner">
                 {diffLines.map((d, i) => (
@@ -4012,7 +4036,7 @@ export const Playground = ({ config }) => {
                 {pgPdRole ? (
                   <>Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
                 ) : (
-                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
+                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
                 )}
               </div>
             </div>
@@ -4381,7 +4405,11 @@ export const Playground = ({ config }) => {
                     ...s.primaryBtn,
                     textDecoration: "none",
                     display: "inline-flex", alignItems: "center", gap: "6px",
-                    opacity: submitReady ? 1 : 0.4,
+                    ...(submitReady ? {} : {
+                      background: isDark ? "#2d2d2f" : "#ebebec",
+                      borderColor: isDark ? "#3f3f42" : "#d4d4d8",
+                      color: isDark ? "#b4b4b8" : "#52525b",
+                    }),
                     cursor: submitReady ? "pointer" : "not-allowed",
                   }}
                 >

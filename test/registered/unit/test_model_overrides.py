@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
+    _mla_backend_page_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -46,6 +47,29 @@ class _FakeArgs:
     resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"
     also_resolved: A[Optional[int], Arg(help="y", resolvable=True)] = None
     metadata_but_not_overridable: A[bool, Arg(help="z")] = False
+
+
+class TestTrtllmMhaDraftPageResolution(CustomTestCase):
+    def test_glm53_dsa_keeps_its_logical_page_with_mha_draft(self):
+        view = SimpleNamespace(
+            page_size=256,
+            attention_backend="dsa",
+            decode_attention_backend=None,
+            prefill_attention_backend=None,
+            speculative_draft_attention_backend="trtllm_mha",
+            _model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    index_topk=2048,
+                    index_kpool=4,
+                )
+            ),
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {})
+        view._model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {"page_size": 64})
 
 
 class TestBoundaryParallelismResolution(CustomTestCase):
@@ -2186,6 +2210,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                         ),
                     ),
                 )
+                args._raw_input = {"mem_fraction_static": None}
                 args._model_config = SimpleNamespace(
                     hf_config=PretrainedConfig(
                         architectures=[architecture],
