@@ -1,15 +1,23 @@
 """GLM-4.5/4.6/4.7 streaming drops calls to undefined tools, as non-streaming does."""
 
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
+
 import json
 import unittest
 from unittest.mock import patch
 
-from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    Function,
+    Tool,
+)
+from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.environ import envs
 from sglang.srt.function_call.glm4_moe_detector import Glm4MoeDetector
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -101,6 +109,30 @@ class TestGlmStreamingUndefinedTools(CustomTestCase):
             ):
                 _, calls = _stream(detector_cls(), _chunks(text))
                 self.assertEqual(calls, [("delete_all_files", {"city": "Paris"})])
+
+    def test_dropped_call_leaves_nothing_for_the_final_flush(self):
+        """Streaming `<tool_call>`, the undefined name and `</tool_call>` as
+        separate chunks must not leave a tool slot behind, or the server's final
+        flush sends `{}` arguments for a call whose name was never sent."""
+        request = ChatCompletionRequest(
+            model="test", messages=[{"role": "user", "content": "hi"}], tools=TOOLS
+        )
+        for label, detector_cls, _ in self.CASES:
+            with self.subTest(parser=label):
+                detector = detector_cls()
+                normal, calls = _stream(
+                    detector, ["<tool_call>", "delete_all_files", "</tool_call>"]
+                )
+                self.assertEqual((normal, calls), ("", []))
+                flush = OpenAIServingChat._check_for_unstreamed_tool_args(
+                    None,
+                    detector,
+                    content={"meta_info": {"id": "chatcmpl-test"}},
+                    request=request,
+                    index=0,
+                    created=0,
+                )
+                self.assertIsNone(flush)
 
 
 if __name__ == "__main__":
