@@ -1113,6 +1113,29 @@ print(response.choices[0].message.content)
 
 ---
 
+## Qwen4 Tether
+
+[Tether](https://huggingface.co/Avifenesh/Qwen4-35B-A3B-Tether) proposes a chain
+from Qwen4's accepted residual, attention pages and recurrent state. The target
+verifies every proposal. Tether allocates no separate draft KV cache. The draft
+weights, saved state and working buffers still consume memory.
+
+Use one NVIDIA GPU and the Qwen4-35B-A3B FP8 target with its BF16 vocabulary head.
+Download the v4 draft weights and configuration to a local directory.
+
+```bash
+hf download Avifenesh/Qwen4-35B-A3B-Tether config.json model.safetensors \
+  --revision c394ae253056d411d9d504c40720f21747ad2074 --local-dir ./tether
+sglang serve --model-path Qwen/Qwen4-35B-A3B-FP8 \
+  --speculative-algorithm TETHER --speculative-draft-model-path ./tether \
+  --speculative-num-draft-tokens 5 --ple-offload-embedding
+```
+
+The verification width includes the pending target token. A width of 5 means four
+proposals. Valid widths are 2 through 8. Use the server's speculative metrics
+to check acceptance. A fixed seed does not establish token identity across
+different execution paths.
+
 ## MoE backends for the draft model
 
 When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--speculative-moe-a2a-backend` choose its MoE runner and all-to-all backend. Whether a draft uses them depends on the algorithm:

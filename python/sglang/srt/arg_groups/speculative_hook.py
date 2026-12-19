@@ -353,6 +353,36 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             algo.handle_server_args(server_args)
 
 
+def _handle_tether(server_args: ServerArgs) -> None:
+    from sglang.srt.speculative.tether_model import Qwen4TetherConfig
+
+    cfg = resolving_view(server_args)
+    if not cfg.speculative_draft_model_path:
+        raise ValueError("TETHER requires a local --speculative-draft-model-path")
+    if cfg.tp_size != 1 or cfg.pp_size != 1:
+        raise ValueError("TETHER requires unsharded Qwen4 state (TP1, PP1)")
+    draft = Qwen4TetherConfig.from_pretrained(cfg.speculative_draft_model_path)
+    width = cfg.speculative_num_draft_tokens
+    if width is None:
+        width = 5
+    if not 2 <= width <= draft.max_block_size:
+        raise ValueError("TETHER verification width must be in [2, 8]")
+    if cfg.speculative_num_steps not in (None, 1) or cfg.speculative_eagle_topk not in (
+        None,
+        1,
+    ):
+        raise ValueError("TETHER produces a single chain in one draft step")
+    declare_resolution(
+        server_args,
+        "_handle_tether",
+        speculative_num_steps=1,
+        speculative_eagle_topk=1,
+        speculative_num_draft_tokens=width,
+        speculative_dflash_draft_kv_ring=False,
+        max_running_requests=cfg.max_running_requests or 32,
+    )
+
+
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
