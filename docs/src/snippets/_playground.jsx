@@ -3244,6 +3244,7 @@ export const Playground = ({ config }) => {
     ? (pgSpecAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "") : "";
   const pgSpecAlgoName = specAlgoLabels[pgSpecAlgoValue.toUpperCase()]
     || pgSpecAlgoValue || "MTP";
+  const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
 
   // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
   // deliberately allowed (combined support is planned upstream), but current
@@ -4035,7 +4036,7 @@ export const Playground = ({ config }) => {
                 {pgPdRole ? (
                   <>Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
                 ) : (
-                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
+                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
                 )}
               </div>
             </div>
