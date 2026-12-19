@@ -52,6 +52,11 @@ else:
         CustomAllReduceV2,
     )
 
+try:
+    from flashinfer.comm import MNNVLMulticastCollectiveWorkspace
+except ImportError:
+    MNNVLMulticastCollectiveWorkspace = None
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.server_args import ServerArgs
@@ -778,6 +783,71 @@ def _dp_gather_via_all_reduce(
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
+_multicast_dense_workspaces: dict[int, Optional[object]] = {}
+
+
+def _get_multicast_dense_workspace(group: GroupCoordinator, hidden_size: int):
+    """Lazily initialize a FlashInfer NVSwitch multicast workspace for ``group``."""
+    if (
+        MNNVLMulticastCollectiveWorkspace is None
+        or not envs.SGLANG_OPT_MULTICAST_DENSE_MLP.get()
+        or group.world_size <= 1
+    ):
+        return None
+    key = id(group)
+    if key in _multicast_dense_workspaces:
+        return _multicast_dense_workspaces[key]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    max_rows = envs.SGLANG_OPT_MULTICAST_DVP_MAX_DENSE_ROWS.get()
+    if max_rows is None:
+        max_rows = 224 if group.world_size <= 16 else 64
+    if max_rows <= 0:
+        _multicast_dense_workspaces[key] = None
+        return None
+    rs_override = envs.SGLANG_OPT_MULTICAST_DENSE_RS.get()
+    enable_rs = (group.world_size <= 16) if rs_override is None else rs_override
+    try:
+        ws = MNNVLMulticastCollectiveWorkspace(
+            group.device_group,
+            max_stage_bytes=group.world_size * max_rows * hidden_size * 2,
+            enable_all_gather=True,
+            enable_reduce_scatter=enable_rs,
+        )
+    except Exception as exc:
+        logger.warning(
+            "FlashInfer NVSwitch multicast workspace init failed (%s); falling back to NCCL",
+            exc,
+        )
+        ws = None
+    _multicast_dense_workspaces[key] = ws
+    return ws
+
+
+def _try_multicast_dense_all_gather(
+    group: GroupCoordinator, out: torch.Tensor, inp: torch.Tensor
+) -> bool:
+    if inp.ndim < 2:
+        return False
+    ws = _get_multicast_dense_workspace(group, inp.shape[-1])
+    if ws is None or not ws.supports_all_gather(inp, out):
+        return False
+    ws.all_gather(inp, out=out)
+    return True
+
+
+def _try_multicast_dense_reduce_scatter(
+    group: GroupCoordinator, out: torch.Tensor, inp: torch.Tensor
+) -> bool:
+    if inp.ndim < 2:
+        return False
+    ws = _get_multicast_dense_workspace(group, inp.shape[-1])
+    if ws is None or not ws.supports_reduce_scatter_bf16(inp, out):
+        return False
+    ws.reduce_scatter_bf16(inp, out=out)
+    return True
+
+
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
@@ -793,7 +863,9 @@ def _dp_gather_via_all_gather(
                 local_tokens,
                 group=torch.distributed.group.WORLD,
             )
-        else:
+        elif not _try_multicast_dense_all_gather(
+            get_parallel().tp_group, global_tokens, local_tokens
+        ):
             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
@@ -810,7 +882,9 @@ def _dp_gather_via_all_gather(
             scattered_local_tokens,
             group=torch.distributed.group.WORLD,
         )
-    else:
+    elif not _try_multicast_dense_all_gather(
+        get_parallel().tp_group, global_tokens, scattered_local_tokens
+    ):
         get_parallel().tp_group.all_gather_into_tensor(
             global_tokens, scattered_local_tokens
         )
@@ -1324,12 +1398,18 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        if not _try_multicast_dense_reduce_scatter(
+            get_parallel().tp_group, output, input
+        ):
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank
         ]
-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+        if not _try_multicast_dense_reduce_scatter(
+            get_parallel().tp_group, scattered_local_tokens, input
+        ):
+            get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
         if parallel.attn_cp_size > 1:
             # TP reduce-scatter splits each DP slot over CP x attention TP.
             # Restore both axes: decode (and warmup) holds the full DP slot on
