@@ -64,14 +64,25 @@ MAX_RETRY_COUNT = 3
 
 SERVER_INITIALIZATION_DELAY = 120
 
-if os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0")[0]) * 100
+
+def _visible_device_index() -> int:
+    # ASCEND_RT_VISIBLE_DEVICES is a numeric CSV, but the offline cluster injects
+    # device names (e.g. "Ascend1980-10") into ASCEND_VISIBLE_DEVICES. Keep the
+    # historical first-character behaviour for numeric values and fall back to the
+    # trailing digits of a device name so the import never fails.
+    value = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") or os.environ.get(
+        "ASCEND_VISIBLE_DEVICES", ""
     )
-else:
-    DEFAULT_SERVER_PORT_FOR_TEST = (
-        20000 + int(os.environ.get("ASCEND_VISIBLE_DEVICES", "0")[0]) * 100
-    )
+    first = value.split(",", 1)[0].strip()
+    if not first:
+        return 0
+    if first[0].isdigit():
+        return int(first[0])
+    match = re.search(r"(\d+)$", first)
+    return int(match.group(1)) if match else 0
+
+
+DEFAULT_SERVER_PORT_FOR_TEST = 20000 + _visible_device_index() * 100
 DEFAULT_URL_FOR_TEST = f"http://127.0.0.1:{DEFAULT_SERVER_PORT_FOR_TEST + 66}"
 
 
