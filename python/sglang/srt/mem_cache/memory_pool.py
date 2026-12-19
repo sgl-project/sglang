@@ -2218,6 +2218,10 @@ class KVCache(abc.ABC):
         finalization."""
         raise NotImplementedError(type(self).__name__)
 
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        """Return the finalized spans of the pool's post-capture allocations."""
+        raise NotImplementedError(type(self).__name__)
+
     # Prepared before final KV sizing; reused by the host pool after resizing.
     # page_first MHA uses separate K/V buffers; page_unified uses one page buffer.
     hicache_write_back_staging: (
@@ -3134,6 +3138,9 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         """Token-count primitive shared by composite pools (e.g. SWA sub-pools)."""
         self._post_capture_owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return self._post_capture_owner.get_final_buffer_spans()
 
     @property
     def post_capture_backed_bytes(self) -> int:
@@ -5411,6 +5418,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         for owner in self._post_capture_owners:
             owner.finalize(final_num_tokens)
         self.size = int(final_num_tokens)
+
+    def get_post_capture_buffer_spans(self) -> dict[int, int]:
+        return {
+            ptr: span
+            for owner in self._post_capture_owners
+            for ptr, span in owner.get_final_buffer_spans().items()
+        }
 
     @property
     def post_capture_backed_bytes(self) -> int:
