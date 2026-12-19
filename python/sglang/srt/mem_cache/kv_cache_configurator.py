@@ -41,6 +41,7 @@ from sglang.srt.configs.model_config import (
     is_unlimited_ocr_v2,
     mla_attention_dcp_size,
     uses_compressed_kv_attention,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.distributed.utils import get_pp_indices
@@ -148,13 +149,28 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
-def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
+def _should_elide_dsa_index_k(
+    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
+) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Ascend PD slices the KV list positionally (index-K rides in it, not in
-    # StateType.DSA), so a compact layout would mis-slice PP>1 against PP=1.
-    if _is_npu and get_disagg().disaggregation_mode != "null":
-        return False
+    # Both PD peers use the same owners even when only decode enables offload.
+    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        parallel = get_parallel()
+        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
+        if parallel.pp_size != 1 and not (
+            disagg.disaggregation_mode == "prefill"
+            and disagg.disaggregation_transfer_backend == "mooncake"
+        ):
+            return False
+        if not (
+            kv_cache_dtype == torch.float8_e4m3fn
+            and is_npu_arch35()
+            and parallel.attn_dcp_size == 1
+        ):
+            return False
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
@@ -168,14 +184,17 @@ def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
 
 
 def _should_elide_dsa_shared_kv(*, is_draft_worker: bool) -> bool:
-    # HiSparse, MLA host backup, and PD transfer copy every latent layer, so
-    # they keep the consumers' latent buffers even where index keys are elided.
+    # HiSparse copies every latent layer and unified-key HiCache needs every host layer.
     memory_config = get_memory()
+    disagg = get_disagg()
     return (
         _should_elide_dsa_index_k(is_draft_worker=is_draft_worker)
         and not memory_config.enable_hisparse
-        and not memory_config.enable_hierarchical_cache
-        and get_disagg().disaggregation_mode == "null"
+        and memory_config.hicache_storage_key_scheme != "unified"
+        and (
+            disagg.disaggregation_mode == "null"
+            or disagg.disaggregation_transfer_backend in ("mooncake", "nixl", "fake")
+        )
     )
 
 
@@ -2670,7 +2689,7 @@ class KVCacheConfigurator:
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
-            is_draft_worker=self.is_draft_worker
+            is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
         )
         indexer_layer_ids = None
         if use_compact_indexer_layout:
@@ -2714,14 +2733,29 @@ class KVCacheConfigurator:
             )
         main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
         if main_kv_packed and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
-            # The sparse KV offload reads the main KV as separate unquantized
-            # latent and rope buffers; it has no packed-record path.
-            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
-            raise ValueError(
-                f"--kv-cache-dtype {requested} stores the DSA MLA KV as a packed "
-                "quantized record, which SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
-                "cannot read. Disable it or use --kv-cache-dtype bf16."
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+                get_sparse_kv_offload_mode,
             )
+
+            sparse_kv_offload_mode = get_sparse_kv_offload_mode(
+                model_config=self.model_config,
+                use_mla_backend=self.use_mla_backend,
+                is_draft_worker=self.is_draft_worker,
+            )
+            # Fused PD prefill and draft workers keep full FP8 KV (mode None).
+            # Legacy offload requires separate unquantized KV buffers.
+            if (
+                self.kv_cache_dtype != torch.float8_e4m3fn
+                or sparse_kv_offload_mode == "legacy"
+            ):
+                requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+                raise ValueError(
+                    f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "
+                    "packed quantized record. SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
+                    "supports only the arch35 fp8_e4m3 KV record with fused "
+                    "LIM/Copy-SFA; disable sparse KV offload or use "
+                    "--kv-cache-dtype bf16."
+                )
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
@@ -2899,7 +2933,7 @@ class KVCacheConfigurator:
             tail_extra_slots=(max_speculative_num_draft_tokens() or 0),
             max_running_requests=max_running_requests,
             kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-            fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+            fp8_cast_on_write=uses_dsa_fp8_cast_on_write(self.model_config.hf_config),
             use_fp4_indexer=get_exec().kernel.enable_fp4_indexer,
             **pool_kwargs,
         )
@@ -2997,6 +3031,14 @@ class KVCacheConfigurator:
                     f"{mla_pool_class.__name__}."
                 )
             mla_pool_kwargs["post_capture_active"] = True
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            # Only draft keys may saturate on FP8 writes.
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3189,7 +3231,9 @@ class KVCacheConfigurator:
                         self.model_config.hf_config
                     ),
                     kv_scale_ue8m0=is_kimi_k31(self.model_config.hf_config),
-                    fp8_cast_on_write=is_kimi_k31(self.model_config.hf_config),
+                    fp8_cast_on_write=uses_dsa_fp8_cast_on_write(
+                        self.model_config.hf_config
+                    ),
                     skip_topk_layers=(
                         None
                         if self.is_draft_worker

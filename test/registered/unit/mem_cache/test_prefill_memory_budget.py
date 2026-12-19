@@ -13,7 +13,6 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -40,7 +39,6 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -345,23 +343,6 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             origin_input_ids=array("q", [1] * (page_size + 1)),
             sampling_params=SamplingParams(max_new_tokens=1, ignore_eos=ignore_eos),
         )
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.max_req_len = 16 * page_size
-        scheduler.max_total_num_tokens = allocator.size_full
-        scheduler.page_size = page_size
-        scheduler.max_new_tokens_limit = None
-        scheduler.sliding_window_size = page_size
-        scheduler.chunked_prefill_size = page_size
-        scheduler.token_to_kv_pool_allocator = allocator
-        scheduler.tree_cache = SimpleNamespace(
-            supports_prefix_sharing=lambda: False,
-            window_checkpoint_interval=lambda: 0,
-            window_reprefill_tail_tokens=lambda req=None: 0,
-            transfers_in_flight=lambda: False,
-        )
-        with get_parallel().override(attn_dcp_size=1):
-            scheduler.init_req_max_new_tokens(req)
-        self.assertEqual(req.sampling_params.max_new_tokens, 1)
         req.refresh_fill_ids()
 
         cache = SimpleNamespace(
@@ -409,7 +390,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
                         allocator.free(filler)
                         break
 
-                self.assertIsNone(adder.add_chunked_req(req))
+                self.assertIsNone(adder.add_chunked_req(req, adder.chunk_budget(req)))
                 self.assertEqual(adder.can_run_list, [req])
                 self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
 

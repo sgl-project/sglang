@@ -5,7 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -95,20 +96,33 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
+@runtime_checkable
+class _DeclaresDenseGraphLayers(Protocol):
+    hybrid_prefill_graph_dense_layers: frozenset[int]
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers: Collection[int] = (),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -736,6 +750,11 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=(
+                layer_model.hybrid_prefill_graph_dense_layers
+                if isinstance(layer_model, _DeclaresDenseGraphLayers)
+                else ()
+            ),
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,

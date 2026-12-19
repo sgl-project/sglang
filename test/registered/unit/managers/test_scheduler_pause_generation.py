@@ -29,7 +29,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightSteps,
@@ -42,6 +42,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import RetractionBackup
@@ -86,6 +87,18 @@ def _all_reduce_with_peer(ops, peer_queue_sizes, peer_pending):
             tensor.clamp_(min=peer_pending)
 
     return all_reduce
+
+
+def _retirer() -> RequestRetirer:
+    return RequestRetirer(
+        tree_cache=MagicMock(),
+        beam_coordinator=MagicMock(),
+        hisparse_coordinator=None,
+        uocr_runtime=None,
+        sampling_params_pool=idle_sampling_params_pool(),
+        send_abort_output=MagicMock(),
+        stream_output=MagicMock(),
+    )
 
 
 class TestSchedulerPauseGeneration(CustomTestCase):
@@ -210,9 +223,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler._add_request_to_queue = MagicMock(side_effect=record)
         return requeue_log
 
-    def _decode_req_with_pending_offload(
-        self, scheduler: Scheduler, tp_world_size: int = 1, offload: bool = True
-    ) -> Tuple[Req, List[Tuple[str, bool]]]:
+    def _pending_offload(
+        self, tp_world_size: int = 1, offload: bool = True
+    ) -> Tuple[Req, DecodeKVCacheOffloadManager, _PendingCopy]:
         req = Req(
             rid="run",
             origin_input_text="",
@@ -257,6 +270,12 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         manager.offloading_reqs = IndexedReqList(ListKind.PD_OFFLOADING)
         if offload:
             self.assertTrue(manager.offload_kv_cache(req))
+        return req, manager, copy
+
+    def _decode_req_with_pending_offload(
+        self, scheduler: Scheduler
+    ) -> Tuple[Req, List[Tuple[str, bool]]]:
+        req, manager, copy = self._pending_offload()
         scheduler.decode_offload_manager = manager
 
         frees: List[Tuple[str, bool]] = []
@@ -432,9 +451,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_retract_aborts_requests_the_recompute_cannot_rebuild(self):
         for decode in (False, True):
             with self.subTest(decode=decode):
-                scheduler = self._new_scheduler()
-                scheduler.disagg_decode_prealloc_queue = MagicMock()
-                requeue_log = self._spy_requeue(scheduler)
+                retirer = _retirer()
                 if decode:
                     get_context().override("test", disaggregation_mode="decode")
                 plain, sent, unsent = map(self._make_req, ("plain", "sent", "unsent"))
@@ -442,31 +459,22 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                     req.output_ids.append(7)
                 sent.input_embeds = unsent.input_embeds = [[0.0]] * 3
                 sent.send_token_offset = 1
-                scheduler.running_batch = self._make_batch(
-                    scheduler, reqs=[plain, sent, unsent], with_tensors=True
+
+                reqs_to_abort = retract_all(
+                    reqs=[plain, sent, unsent], request_retirer=retirer
                 )
+                for req in reqs_to_abort:
+                    retirer.abort_retracted(req, reason=req.to_finish)
 
-                scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
-
-                aborted = [
-                    c.args[1] for c in scheduler.send_abort_output.call_args_list
-                ]
+                self.assertEqual(reqs_to_abort, [sent, unsent] if decode else [sent])
+                aborted = [c.args[1] for c in retirer.send_abort_output.call_args_list]
                 # An aborted request drops its cache-side state like a queued one.
-                finished = [
-                    c.args[0] for c in scheduler.tree_cache.finish.call_args_list
-                ]
+                finished = [c.args[0] for c in retirer.tree_cache.finish.call_args_list]
+                self.assertEqual(aborted, reqs_to_abort)
                 self.assertEqual(finished, [r.cache_request_handle for r in aborted])
-                if decode:
-                    queue = scheduler.disagg_decode_prealloc_queue
-                    held = [c.args[0] for c in queue.hold_rebootstrap.call_args_list]
-                    self.assertEqual((aborted, held), ([sent, unsent], [plain]))
-                else:
-                    requeued = [entry["req"] for entry in requeue_log]
-                    self.assertEqual((aborted, requeued), ([sent], [plain, unsent]))
 
     def test_retract_aborts_beam_groups_and_drops_the_beam_tail(self):
-        scheduler = self._new_scheduler()
-        requeue_log = self._spy_requeue(scheduler)
+        retirer = _retirer()
         plain, leader = self._make_req("plain"), self._make_req("leader")
         member_rows = torch.tensor([10, 11])
         group = SimpleNamespace(
@@ -479,16 +487,22 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             retired=False,
         )
         leader.beam_group = group
-        batch = self._make_batch(scheduler, reqs=[plain, leader], with_tensors=True)
+        batch = ScheduleBatch(reqs=[plain, leader])
+        batch.device = "cpu"
+        batch.req_pool_indices = batch.req_pool_indices_cpu = torch.arange(2)
+        batch.seq_lens = batch.seq_lens_cpu = torch.full((2,), 4)
+        batch.orig_seq_lens = torch.full((2,), 4, dtype=torch.int32)
         append_beam_tail(batch)
-        scheduler.running_batch = batch
 
-        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        reqs_to_abort = retract_all(reqs=batch.reqs, request_retirer=retirer)
+        batch.filter_batch(keep_indices=[])
+        for req in reqs_to_abort:
+            retirer.abort_retracted(req, reason=req.to_finish)
 
-        aborted = [c.args[1] for c in scheduler.send_abort_output.call_args_list]
+        self.assertEqual(reqs_to_abort, [leader])
+        aborted = [c.args[1] for c in retirer.send_abort_output.call_args_list]
         self.assertEqual(aborted, [leader])
-        self.assertEqual([entry["req"] for entry in requeue_log], [plain])
-        storage = scheduler.tree_cache.token_to_kv_pool_allocator.storage
+        storage = retirer.tree_cache.token_to_kv_pool_allocator.storage
         storage.release_rows.assert_called_once_with([10, 11])
         self.assertIsNone(group.member_rows)
         self.assertIsNone(batch.beam_tail)
@@ -517,23 +531,22 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertEqual(frees, [("run", True)])
 
     def test_retraction_refused_while_any_rank_tracks_an_offload_copy(self):
-        """Retraction must be refused on every rank, before any KV is freed, while any
-        rank still tracks a device-to-host offload copy after the drain."""
+        """Retraction must be refused on every rank while any rank still tracks a
+        device-to-host offload copy after the drain."""
         min_op, max_op = torch.distributed.ReduceOp.MIN, torch.distributed.ReduceOp.MAX
-        for case, entrypoint, tp_size, offload, peer_acks, peer_pending in (
+        for case, tp_size, offload, peer_acks, peer_pending in (
             # Nothing is tracked here at the call site; only the peer has a copy.
-            ("peer_only", self._retract_by_kv_full, 2, False, [0, 0], 1),
+            ("peer_only", 2, False, [0, 0], 1),
             # This rank has an ack the peer lacks, so the MIN drain leaves its copy.
-            ("asymmetric_acks", self._retract_by_pause, 2, True, [0, 0], 0),
+            ("asymmetric_acks", 2, True, [0, 0], 0),
             # A tracked copy whose ack is missing; checked locally at TP1.
-            ("tracked_without_ack", self._retract_by_pause, 1, True, None, None),
+            ("tracked_without_ack", 1, True, None, None),
         ):
             with self.subTest(case=case):
-                scheduler = self._new_scheduler()
-                req, frees = self._decode_req_with_pending_offload(
-                    scheduler, tp_world_size=tp_size, offload=offload
+                # Held: the manager tracks the request by weak reference.
+                req, manager, _ = self._pending_offload(
+                    tp_world_size=tp_size, offload=offload
                 )
-                manager = scheduler.decode_offload_manager
                 if case == "tracked_without_ack":
                     manager.cache_controller.ack_write_queue.clear()
                     manager.ongoing_offload.clear()
@@ -549,9 +562,8 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                         self.assertEqual(ops, [min_op])
                         ops.clear()
                     with self.assertRaisesRegex(RuntimeError, "refusing to retract"):
-                        entrypoint(scheduler, req)
+                        manager.drain_before_retraction()
 
-                self.assertEqual(frees, [])
                 if tp_size > 1:
                     # A rank that skips the MAX leaves the other ranks waiting in it.
                     self.assertIn(max_op, ops)
@@ -559,16 +571,14 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_pending_storage_backup_ack_does_not_block_retraction(self):
         """A storage-backup ack left queued by the MIN drain must not block retraction:
         backups read only host memory."""
-        scheduler = self._new_scheduler()
-        req, frees = self._decode_req_with_pending_offload(scheduler, tp_world_size=2)
+        req, manager, copy = self._pending_offload(tp_world_size=2)
         # Only this rank has the ack, so the MIN over backup counts leaves it queued.
-        controller = scheduler.decode_offload_manager.cache_controller
-        controller.ack_backup_queue.qsize.return_value = 1
+        manager.cache_controller.ack_backup_queue.qsize.return_value = 1
         all_reduce = _all_reduce_with_peer([], [1, 0], 0)
         with patch.object(torch.distributed, "all_reduce", side_effect=all_reduce):
-            self._retract_by_pause(scheduler, req)
+            manager.drain_before_retraction()
 
-        self.assertEqual(frees, [("run", True)])
+        self.assertTrue(copy.done)
 
     def test_continue_generation_empties_the_cache_of_the_platform_in_use(self):
         """torch_empty_cache must release the device cache through the platform;
@@ -599,14 +609,9 @@ class TestSchedulerPauseGeneration(CustomTestCase):
     def test_pd_decode_abort_finishes_a_retracted_request(self):
         """A retracted request aborted while queued must leave finished, with its
         cache-side state and KV backup released and one abort sent."""
-        scheduler = self._new_scheduler()
-        scheduler.send_abort_output = MagicMock()
-        scheduler.beam_coordinator = MagicMock()
-        scheduler.sampling_params_pool = idle_sampling_params_pool()
-        scheduler.init_request_retirer()
+        retirer = _retirer()
         prealloc_queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        prealloc_queue.scheduler = scheduler
-        prealloc_queue.request_retirer = scheduler.request_retirer
+        prealloc_queue.request_retirer = retirer
         prealloc_queue.retracted_queue = IndexedReqList(
             ListKind.PD_RETRACTED, abort=prealloc_queue._abort_retracted
         )
@@ -617,11 +622,11 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         prealloc_queue.retracted_queue.abort(AbortReq(rid="aborted"))
 
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
-        scheduler.tree_cache.finish.assert_called_once_with(
+        retirer.tree_cache.finish.assert_called_once_with(
             req.cache_request_handle, CacheRequestOutcome.ABORT
         )
         self.assertIsNone(req.kv.retraction_backup)
-        scheduler.send_abort_output.assert_called_once()
+        retirer.send_abort_output.assert_called_once()
 
     def test_pp_retract_waits_for_in_flight_then_retracts_every_micro_batch(self):
         class StopLoop(Exception):

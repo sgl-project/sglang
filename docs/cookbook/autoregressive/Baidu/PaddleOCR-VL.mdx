@@ -124,7 +124,7 @@ One 1080p page (~2700 image tokens) in, 128 tokens out, prefix cache disabled, m
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}>With <code>--trust-remote-code</code> (remote image processor)</td>
+      <td style={{padding: "9px 12px"}}>With <code>{"--trust-remote-code"}</code> (remote image processor)</td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>219 ms</td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>10.9</td>
     </tr>

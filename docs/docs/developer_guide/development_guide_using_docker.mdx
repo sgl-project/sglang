@@ -55,10 +55,12 @@ Now when you run `sglang.launch_server` in the VSCode terminal or start debuggin
 
 The following startup command is an example for internal development by the SGLang team. You can **modify or add directory mappings as needed**, especially for model weight downloads, to prevent repeated downloads by different Docker containers.
 
-❗️ **Note on RDMA**
+<Note>
+**Note on RDMA**
 
-    1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them but keeping them there does not harm. Thus, we enable these two flags by default in the commands below.
-    2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them, though keeping them enabled does not harm. Both flags are included by default in the commands below.
+2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+</Note>
 
 ```bash Command
 # Change the name to yours
