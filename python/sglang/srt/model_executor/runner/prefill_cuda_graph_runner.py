@@ -2586,6 +2586,24 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if slot_slice.data_ptr() != ie.data_ptr():
             slot_slice.copy_(ie)
 
+    def _fill_positions_slot(self, args, layer_kwargs, static_forward_batch):
+        """The outer model.forward can rewrite positions before calling the
+        body (Gemma 3 makes them 1-indexed in place). The captured body reads
+        the static positions, so copy in what the wrapper passes."""
+        positions = layer_kwargs.get("positions")
+        if positions is None and len(args) > 1:
+            positions = args[1]
+        if not isinstance(positions, torch.Tensor):
+            return
+        static_positions = self._get_layer_model_positions(static_forward_batch)
+        if (
+            static_positions is None
+            or static_positions.data_ptr() == positions.data_ptr()
+            or static_positions.dim() != positions.dim()
+        ):
+            return
+        static_positions[..., : positions.shape[-1]].copy_(positions)
+
     def _pack_qwen_bcg_hc_output(self, output):
         if self._qwen_bcg_hc_sidechannel:
             # Replay cannot repeat the model's Python assignment of HC state.
@@ -2632,6 +2650,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 and self.buffer_registry.has_slot("input_embeds")
             ):
                 self._fill_input_embeds_slot(args, layer_kwargs, static_num_tokens)
+            # Under CP the body reads the CP-local positions the runner
+            # builds itself, not the ones the wrapper passes.
+            if not getattr(self, "enable_cp_bcg_capture", False):
+                self._fill_positions_slot(args, layer_kwargs, static_forward_batch)
             if self.buffer_registry.has_slot("input_deepstack_embeds"):
                 _refresh_deepstack_replay_slot(
                     slot=self.buffer_registry.get_slot(
