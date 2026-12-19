@@ -481,6 +481,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_LORA_DUAL_GRAPH` | With the `triton_v2` LoRA backend, also capture a base-only decode CUDA graph next to the adapter graph for every batch size, so adapter-free batches replay the base-only graph. Two graphs per batch size; check the serving command with the `sglang-multi-graph-check` skill before enabling. | `false` |
 | `SGLANG_ZBAL_LOCAL_MEM_SIZE` | Local memory size for the ZBAL (zero-buffer accelerate library) path (NPU only). | `0` |
 | `SGLANG_ZBAL_BOOTSTRAP_URL` | Bootstrap URL for the ZBAL path (NPU only). | `""` |
+| `SGLANG_NPU_HICACHE_HOST_ALLOCATOR` | Allocator for pinned HiCache buffers. Use aclrt for exact-size aclrtMallocHost allocations on Ascend 910B (A2), with CANN libascendcl.so available. Tensor views retain ownership of the allocation. The default torch value uses the PyTorch allocator. | `torch` |
 
 ## Apple Silicon (MLX / MPS)
 
