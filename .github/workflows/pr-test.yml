@@ -414,6 +414,28 @@ jobs:
       run_timeout_minutes: '15'
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
 
+  # Run alongside the GPU suites only when base-a-test-cpu doesn't already cover these files.
+  diffusion-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      always() && needs.check-changes.result == 'success' &&
+      needs.call-gate.outputs.opted-in != 'false' &&
+      needs.check-changes.outputs.processor != 'true' &&
+      needs.check-changes.outputs.server_args_docs != 'true' &&
+      needs.check-changes.outputs.vlm != 'true' &&
+      (github.event_name == 'schedule' || inputs.test_parallel_dispatch == true || (!failure() && !cancelled()))
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: diffusion-test-cpu
+      gate: multimodal_gen
+      suites: base-a-test-cpu
+      test_group: diffusion
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
   base-b-test:
     name: base-b-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
@@ -475,7 +497,7 @@ jobs:
       (always() &&
       !cancelled() &&
       ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())) &&
-      needs.check-changes.outputs.multimodal_gen == 'true')
+      needs.check-changes.outputs.multimodal_gen_gpu == 'true')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/pr-test-multimodal-gen.yml
     with:
@@ -483,6 +505,7 @@ jobs:
       runs_on_map: ${{ needs.check-changes.outputs.runs_on_map }}
       multimodal_gen: ${{ needs.check-changes.outputs.multimodal_gen }}
       multimodal_gen_server: ${{ needs.check-changes.outputs.multimodal_gen_server }}
+      diffusion_metrics_only: ${{ needs.check-changes.outputs.diffusion_metrics_only == 'true' && !inputs.test_parallel_dispatch && !inputs.run_all_tests }}
       diffusion_sm103: ${{ needs.check-changes.outputs.diffusion_sm103 }}
       sgl_kernel: ${{ needs.check-changes.outputs.sgl_kernel }}
       continue_on_error: ${{ needs.check-changes.outputs.continue_on_error }}
@@ -604,6 +627,7 @@ jobs:
         base-a-test,
         base-a-test-cpu,
         cli-test-cpu,
+        diffusion-test-cpu,
         base-b-test,
         base-c-test,
         base-c-test-aarch64,
