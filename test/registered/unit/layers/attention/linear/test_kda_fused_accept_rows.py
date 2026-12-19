@@ -63,14 +63,23 @@ def _static_pool():
 class _FusedAcceptRound:
     """Three requests in rows 1..3 at scratch rows ``keys`` (the request rows
     on the static pool, request units on the unified one) with slots past
-    them, plus an eager padded entry (row 0, scratch row 0, slot 0)."""
+    them, plus an eager padded entry (row 0, padding scratch row, slot 0)."""
 
     def __init__(self, state_pool, high_slots, req_size, keys=None, request_ids=None):
         self.state_pool = state_pool
         spec = state_pool.get_speculative_mamba2_params_all_layers()
         self.scratch_rows = spec.intermediate_ssm.shape[1]
+        self.padding_row = (
+            int(request_ids.ids(torch.zeros(1, dtype=torch.int64))[0])
+            if state_pool.verify_scratch_by_request_unit
+            else 0
+        )
         self.rows = torch.tensor([1, 2, 3, 0])
-        self.keys = self.rows if keys is None else torch.tensor([*keys, 0])
+        self.keys = (
+            self.rows
+            if keys is None
+            else torch.tensor([*keys, self.padding_row], dtype=torch.int32)
+        )
         assert int(high_slots.min()) > int(self.keys.max()), (high_slots, keys)
         self.slots = torch.cat([high_slots.to(torch.int64), torch.tensor([0])])
         self.query_start_loc = torch.arange(
@@ -94,12 +103,16 @@ class _FusedAcceptRound:
             cache = self.layer(layer_id)
             for slot in self.slots.tolist():
                 cache.temporal[slot] = float(slot + 100 * layer_id)
+        unit0_before = [self.layer(l).intermediate_ssm[0].clone() for l in (0, 1)]
+        for layer_id in (0, 1):
+            cache = self.layer(layer_id)
             self.kda._stage_fused_accept(
                 scratch_rows=self.keys,
                 cache_indices=self.slots,
                 ssm_states=cache.temporal,
                 intermediate_ssm=cache.intermediate_ssm,
             )
+        return unit0_before
 
     def verify_indices(self):
         self.kda.forward_metadata = ForwardMetadata(
@@ -135,8 +148,10 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
     ):
         r = _FusedAcceptRound(state_pool, high_slots, req_size, keys, request_ids)
         real_rows, real_slots = r.keys[:_REQUESTS], r.slots[:_REQUESTS]
+        if r.padding_row > 0:
+            r.kda.accept_count[0] = 99
 
-        r.stage_extend()
+        unit0_before = r.stage_extend()
         for layer_id in (0, 1):
             cache = r.layer(layer_id)
             self.assertTrue(
@@ -145,7 +160,14 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
                     cache.temporal[real_slots].to(cache.intermediate_ssm.dtype),
                 )
             )
+            if r.padding_row > 0:
+                self.assertTrue(
+                    torch.equal(cache.intermediate_ssm[0], unit0_before[layer_id]),
+                    "staging touched unit 0 (other sub-pools' sink)",
+                )
         self.assertEqual(r.kda.accept_count[real_rows].tolist(), [0, 0, 0])
+        if r.padding_row > 0:
+            self.assertEqual(int(r.kda.accept_count[0]), 99)
 
         indices, nat = r.verify_indices()
         step = torch.arange(_DRAFT_TOKENS, dtype=torch.int32)
@@ -157,6 +179,12 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
         self.assertLess(int(indices.max()), flat_rows)
         self.assertTrue((indices[_REQUESTS] < 0).all(), "eager pad row is active")
         self.assertEqual(nat[:_REQUESTS].tolist(), [1, 1, 1])
+        if r.padding_row > 0:
+            self.assertEqual(
+                int(nat[_REQUESTS]),
+                1,
+                "inactive pad row read accept_count[0] instead of padding_row",
+            )
 
         r.commit(torch.tensor([2, 0, 1]))
         _, nat = r.verify_indices()
@@ -177,9 +205,93 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
         self.assertGreater(scratch.stride(0), scratch.shape[1] * scratch.stride(1))
         slots = alloc.state_slots.alloc(14)
         (request_ids,) = alloc.request_id_spaces().values()
+        padding = int(request_ids.ids(torch.zeros(1, dtype=torch.int64))[0])
+        self.assertGreater(padding, 0)
         self._check_round(
-            pool, slots[-_REQUESTS:], storage.requests.size, (3, 1, 2), request_ids
+            pool,
+            slots[-_REQUESTS:],
+            storage.requests.size,
+            (padding + 3, padding + 1, padding + 2),
+            request_ids,
         )
+
+    def test_unified_stage_and_commit_keep_padded_entries_off_unit_zero_and_tail(self):
+        """Under unified memory, negative slots in `_stage_fused_accept` and
+        padded `-1` request units in `update_mamba_state_after_mtp_verify` must
+        land on the request sub-pool's padding unit, never clobbering unit 0
+        (other sub-pools' sink) or reading/writing index `-1`."""
+        storage, _, _ = _build(state=True, gamma=_DRAFT_TOKENS)
+        alloc = storage.allocator
+        alloc.state.bind_routes(alloc.get_kvcache().layer_router)
+        pool = alloc.state.pool
+        slots = alloc.state_slots.alloc(14)
+        (request_ids,) = alloc.request_id_spaces().values()
+        padding = int(request_ids.ids(torch.zeros(1, dtype=torch.int64))[0])
+        self.assertGreater(padding, 0)
+        live_units = (padding + 3, padding + 1, padding + 2)
+        r = _FusedAcceptRound(
+            pool, slots[-_REQUESTS:], storage.requests.size, live_units, request_ids
+        )
+
+        cache = r.layer(0)
+        cache.temporal[0].fill_(11.0)
+        cache.temporal[int(slots[-1])].fill_(22.0)
+        cache.temporal[-1].fill_(-777.0)
+        cache.intermediate_ssm[0].fill_(999.0)
+        r.kda.accept_count[0] = 99
+        r.kda.accept_count[padding] = 7
+        r.kda.accept_count[-1] = 42
+
+        # Graph-padded slot (-1) during staging must not write unit 0 or read temporal[-1].
+        r.kda._stage_fused_accept(
+            scratch_rows=torch.tensor([live_units[0], padding], dtype=torch.int32),
+            cache_indices=torch.tensor([int(slots[-1]), -1], dtype=torch.int64),
+            ssm_states=cache.temporal,
+            intermediate_ssm=cache.intermediate_ssm,
+        )
+        self.assertTrue(
+            torch.equal(
+                cache.intermediate_ssm[0],
+                torch.full_like(cache.intermediate_ssm[0], 999.0),
+            ),
+            "_stage_fused_accept clobbered unit 0",
+        )
+        self.assertEqual(
+            int(r.kda.accept_count[0]),
+            99,
+            "_stage_fused_accept clobbered accept_count[0]",
+        )
+        self.assertTrue(
+            torch.equal(
+                cache.intermediate_ssm[padding, 0],
+                cache.temporal[0].to(cache.intermediate_ssm.dtype),
+            ),
+            "_stage_fused_accept read temporal[-1] instead of sink slot 0",
+        )
+        self.assertEqual(int(r.kda.accept_count[padding]), 0)
+        self.assertEqual(int(r.kda.accept_count[live_units[0]]), 0)
+
+        # Padded request unit (-1) during commit must not clobber accept_count[-1] or [0].
+        with patch(f"{_HLA}.fused_conv_window_scatter_with_mask"):
+            r.hybrid.update_mamba_state_after_mtp_verify(
+                last_correct_step_indices=torch.tensor([2, 1], dtype=torch.int32),
+                mamba_track_indices=None,
+                mamba_steps_to_track=None,
+                model=None,
+                req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
+                state_slots=ForwardStateSlots(
+                    working=torch.tensor([int(slots[-1]), -1], dtype=torch.int64),
+                    request_units=torch.tensor([live_units[0], -1], dtype=torch.int32),
+                ),
+            )
+        self.assertEqual(int(r.kda.accept_count[live_units[0]]), 2)
+        self.assertEqual(int(r.kda.accept_count[padding]), 1)
+        self.assertEqual(
+            int(r.kda.accept_count[-1]),
+            42,
+            "padded commit with request_unit=-1 clobbered accept_count[-1]",
+        )
+        self.assertEqual(int(r.kda.accept_count[0]), 99)
 
 
 class TestFusedAcceptGraphRows(CustomTestCase):
@@ -212,6 +324,52 @@ class TestFusedAcceptGraphRows(CustomTestCase):
         step = torch.arange(_DRAFT_TOKENS, dtype=torch.int32)
         expected = r.rows[:_REQUESTS, None].to(torch.int32) * steps + step
         self.assertTrue(torch.equal(captured[:_REQUESTS], expected))
+
+    def test_unified_graph_warmup_on_padding_unit_stays_inactive(self):
+        """Under unified memory, warmup/capture fills verify_scratch_rows with
+        the request sub-pool's padding unit (> 0) and slots with 0: all rows
+        must stay inactive (< 0) until replay copies live units."""
+        storage, _, _ = _build(state=True, gamma=_DRAFT_TOKENS)
+        alloc = storage.allocator
+        alloc.state.bind_routes(alloc.get_kvcache().layer_router)
+        pool = alloc.state.pool
+        slots = alloc.state_slots.alloc(14)
+        (request_ids,) = alloc.request_id_spaces().values()
+        padding = int(request_ids.ids(torch.zeros(1, dtype=torch.int64))[0])
+        self.assertGreater(padding, 0)
+        live_units = (padding + 3, padding + 1, padding + 2)
+        r = _FusedAcceptRound(
+            pool, slots[-_REQUESTS:], storage.requests.size, live_units, request_ids
+        )
+        static_scratch = torch.full((len(r.rows),), padding, dtype=torch.int32)
+        warmup_slots = torch.zeros(len(r.rows), dtype=torch.int64)
+        r.kda.forward_metadata = ForwardMetadata(
+            query_start_loc=r.query_start_loc,
+            mamba_cache_indices=warmup_slots,
+            request_rows=torch.zeros(len(r.rows), dtype=torch.int64),
+            verify_scratch_rows=static_scratch,
+        )
+
+        def build(cur_slots):
+            r.kda.init_forward_metadata_in_graph(None)
+            return r.kda._fused_accept_indices(
+                cache_indices=cur_slots,
+                query_start_loc=r.query_start_loc,
+                intermediate_state_cache=r.layer(0).intermediate_ssm,
+                draft_token_num=_DRAFT_TOKENS,
+            )
+
+        warmup, _ = build(warmup_slots)
+        self.assertTrue((warmup < 0).all(), f"warmup rows activated: {warmup.tolist()}")
+
+        static_scratch.copy_(r.keys)
+        captured, _ = build(r.slots)
+        scratch = r.layer(0).intermediate_ssm
+        pitch = scratch.stride(0) // scratch.stride(1)
+        step = torch.arange(_DRAFT_TOKENS, dtype=torch.int32)
+        expected = r.keys[:_REQUESTS, None].to(torch.int32) * pitch + step
+        self.assertTrue(torch.equal(captured[:_REQUESTS], expected))
+        self.assertTrue((captured[_REQUESTS] < 0).all())
 
 
 if __name__ == "__main__":

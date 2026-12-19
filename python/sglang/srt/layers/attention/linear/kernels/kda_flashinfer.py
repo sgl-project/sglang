@@ -14,7 +14,7 @@ Contract with the Triton KDA reference:
 import logging
 import math
 import os
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 
@@ -108,6 +108,7 @@ def build_fused_accept_indices(
     scratch_pitch: int,
     draft_token_num: int,
     accept_count: torch.Tensor,
+    padding_row: Union[int, torch.Tensor] = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Scratch-row-indexed verify indices + accept lengths for fused-accept mode.
 
@@ -116,20 +117,29 @@ def build_fused_accept_indices(
     request's lifetime); mamba slot ids are sized separately and can exceed
     the scratch rows.
 
-    A padded entry (scratch row 0, which no request holds, or slot < 0 under
-    cuda graph) yields ONLY negative indices (``-scratch_pitch + step`` with
-    ``step < draft_token_num <= scratch_pitch``), which recurrent_kda treats
-    as inactive -- the padding contract must survive any refactor of this
-    arithmetic. ``accept_count`` is zero-based (the accepted drafts of the
-    last verify); the kernel seeds from step ``nat - 1``, so
+    A padded entry (scratch row ``<= padding_row`` -- row 0 on a static pool,
+    or the request sub-pool's padding unit under unified memory -- or
+    ``slot < 0`` under cuda graph) yields ONLY negative indices
+    (``-scratch_pitch + step`` with ``step < draft_token_num <= scratch_pitch``),
+    which recurrent_kda treats as inactive -- the padding contract must survive
+    any refactor of this arithmetic. Inactive rows gather ``accept_count`` from
+    ``padding_row`` rather than unit 0 so unified pools never read other
+    sub-pools' sink rows. ``accept_count`` is zero-based (the accepted drafts
+    of the last verify); the kernel seeds from step ``nat - 1``, so
     ``nat = accept_count + 1`` is clamped to ``[1, draft_token_num]``. All ops
     are device-side and capture-safe.
     """
-    valid = (scratch_rows > 0) & (slots >= 0)
+    pad = (
+        padding_row.to(device=scratch_rows.device, dtype=torch.int64).reshape(())
+        if isinstance(padding_row, torch.Tensor)
+        else padding_row
+    )
+    valid = (scratch_rows > pad) & (slots >= 0)
     rows = torch.where(valid, scratch_rows.to(torch.int32), -1)
     ssm_state_indices = flat_verify_indices(rows, scratch_pitch, draft_token_num)
+    accept_rows = torch.where(valid, scratch_rows.to(torch.int64), pad)
     num_accepted_tokens = (
-        accept_count.index_select(0, rows.clamp(min=0).to(torch.int64))
+        accept_count.index_select(0, accept_rows)
         .clamp(0, draft_token_num - 1)
         .add_(1)
         .to(torch.int32)

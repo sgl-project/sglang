@@ -2265,13 +2265,11 @@ class HybridLinearAttnBackend(AttentionBackend):
                     src_indices_raw,
                     raw_indices=self.conv_scatter_raw_indices,
                 )
-            if mamba_pool.verify_scratch_by_request_unit:
-                assert state_slots.request_units is not None, (
-                    "fused-accept on request-unit scratch needs request units"
-                )
-                keys = state_slots.request_units[:request_number]
-            else:
-                keys = req_pool_indices[:request_number]
+            keys = (
+                src_indices_raw
+                if by_request_unit
+                else req_pool_indices[:request_number]
+            )
             accept_count[keys.to(torch.int64)] = last_correct_step_indices.to(
                 accept_count.dtype
             )

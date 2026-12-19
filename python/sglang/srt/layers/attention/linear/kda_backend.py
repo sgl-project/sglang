@@ -738,6 +738,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 scratch_pitch=scratch_pitch(intermediate_state_cache),
                 draft_token_num=draft_token_num,
                 accept_count=self.accept_count,
+                padding_row=self._fused_accept_padding_row(scratch_rows.device),
             )
         return (
             metadata.fused_accept_state_indices,
@@ -822,10 +823,23 @@ class KDAAttnBackend(MambaAttnBackendBase):
             }
         return {}
 
+    def _fused_accept_padding_row(self, device: torch.device) -> torch.Tensor:
+        """The scratch row padded entries map to: the request sub-pool's
+        padding unit under unified memory (named by request row 0), row 0 on
+        a static pool. Device-side and capture-safe."""
+        row0 = torch.zeros(1, dtype=torch.int64, device=device)
+        if self.state_pool.verify_scratch_by_request_unit:
+            assert self._request_ids is not None, (
+                "fused-accept on request-unit scratch needs request_ids"
+            )
+            return self._request_ids.ids(row0).to(torch.int64).reshape(())
+        return row0.reshape(())
+
     def _fused_accept_rows(self, metadata) -> torch.Tensor:
         """The scratch rows fused accept keys on: request units (padding at
-        the sink unit 0) where the pool keeps verify scratch per request unit,
-        request-table rows (padding at row 0) otherwise."""
+        the request sub-pool's padding unit) where the pool keeps verify
+        scratch per request unit, request-table rows (padding at row 0)
+        otherwise."""
         if self.state_pool.verify_scratch_by_request_unit:
             assert metadata.verify_scratch_rows is not None, (
                 "fused-accept needs verify scratch rows"
@@ -855,10 +869,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
     ):
         """Copy each request's freshly written state into step 0 of its
         scratch row and reset its accepted-draft count to 0, so the first
-        verify reads step 0. Padded entries land on row 0, which no request
-        holds."""
-        rows = torch.where(cache_indices >= 0, scratch_rows.to(torch.int64), 0)
-        slots = cache_indices.to(torch.int64)
+        verify reads step 0. Padded entries land on the padding row (the
+        request sub-pool's padding unit under unified memory, row 0 on a
+        static pool), never unit 0 of other sub-pools' sink."""
+        pad = self._fused_accept_padding_row(scratch_rows.device)
+        valid = (scratch_rows > pad) & (cache_indices >= 0)
+        rows = torch.where(valid, scratch_rows.to(torch.int64), pad)
+        slots = torch.where(valid, cache_indices.to(torch.int64), 0)
         intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
         self.accept_count[rows] = 0
 

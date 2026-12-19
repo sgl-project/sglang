@@ -74,8 +74,8 @@ class ForwardMetadata:
     # request; padded graph rows hold -1, which ring kernels skip. None unless a
     # request-scoped ring or verify scratch exists.
     request_units: Optional[torch.Tensor] = None
-    # request_units with padding sent to the sink unit 0, as request-scoped
-    # verify scratch is indexed. None without verify scratch.
+    # request_units with padding sent to the request sub-pool's padding unit,
+    # as request-scoped verify scratch is indexed. None without verify scratch.
     verify_scratch_rows: Optional[torch.Tensor] = None
     # For topk > 1 eagle
     retrieve_next_token: Optional[torch.Tensor] = None
