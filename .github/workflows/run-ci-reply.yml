@@ -1,0 +1,52 @@
+name: Run CI Reply
+
+on:
+  workflow_run:
+    workflows:
+      - "PR Test Extra"
+      - "PR Test Extra (AMD)"
+      - "PR Test (MLU)"
+      - "PR Test (PPU)"
+      - "PR Test (Xeon)"
+      - "PR Test (NPU)"
+      - "PR Test (XPU)"
+      - "PR Test (MUSA)"
+      - "PR Test (Arm64)"
+      - "PR Test (MLX)"
+    types: [completed]
+  workflow_call:
+    inputs:
+      head_sha:
+        required: true
+        type: string
+      reply_id:
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  write-back:
+    if: inputs.reply_id || github.event.workflow_run.run_attempt > 1
+    # All lines in a reply are for one commit. Serialize edits and keep
+    # every completion, even when several tiers finish together.
+    concurrency:
+      group: run-ci-reply-${{ inputs.head_sha || github.event.workflow_run.head_sha }}
+      queue: max
+    runs-on: ubuntu-latest
+    steps:
+      # Both workflow_run and the issue_comment caller use the default branch.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - run: pip install PyGithub
+      - name: Write the result into the reply
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPLY_ID: ${{ inputs.reply_id }}
+        run: python3 scripts/ci/utils/update_run_ci_reply.py
