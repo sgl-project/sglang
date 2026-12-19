@@ -51,6 +51,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
     LayerwiseOffloadManager,
+    LayerwiseUsageTracker,
     compute_streamed_layers,
     configure_layerwise_offload_modules,
     get_layerwise_offload_component_names_for_pipeline,
@@ -4170,3 +4171,61 @@ def test_layerwise_breakable_graph_preserves_copies_and_event_lifetimes(side_str
         runner.reset()
         manager.release_all()
         manager.remove_forward_hooks()
+
+
+class _UsageTrackedModel(torch.nn.Module, LayerwiseOffloadableModuleMixin):
+    layer_names = ["blocks"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+
+    def forward(self, x):
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+
+def test_layerwise_usage_tracker_leaves_layers_hook_free():
+    module = _UsageTrackedModel()
+    hooks_seen = []
+
+    class Probe(torch.nn.Module):
+        def forward(self, x):
+            hooks_seen.append(any(layer._forward_pre_hooks for layer in module.blocks))
+            return x
+
+    module.blocks.append(Probe())
+    global_hooks = torch.nn.modules.module._global_forward_pre_hooks
+    hooks_before = len(global_hooks)
+    tracker = LayerwiseUsageTracker({"transformer": module, "scheduler": object()})
+
+    module(torch.zeros(1))
+    uses = tracker.finish()
+
+    # models take fast paths that need hook-free blocks
+    assert hooks_seen == [False]
+    assert uses == {"transformer": {"blocks": (1, 1, 1)}}
+    assert len(global_hooks) == hooks_before
+
+
+def test_layerwise_usage_tracker_attributes_calls_to_stages():
+    module = _UsageTrackedModel()
+    stage = None
+    tracker = LayerwiseUsageTracker(
+        {"transformer": module}, stage_name_provider=lambda: stage
+    )
+
+    module(torch.zeros(1))
+    stage = "denoise"
+    module(torch.zeros(1))
+    module(torch.zeros(1))
+    stage = "refine"
+    module(torch.zeros(1))
+    uses, uses_by_stage = tracker.finish_with_stages()
+
+    assert uses == {"transformer": {"blocks": (4, 4)}}
+    assert uses_by_stage == {
+        "denoise": {"transformer": {"blocks": (2, 2)}},
+        "refine": {"transformer": {"blocks": (1, 1)}},
+    }

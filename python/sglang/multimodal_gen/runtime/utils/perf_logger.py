@@ -70,6 +70,9 @@ class RequestMetrics:
         self.active_stage_name: str | None = None
         self.total_duration_ms: float = 0.0
         self.suppress_stage_breakdown: bool = False
+        # A warmup that collects auto-residency metrics times its stages even
+        # without perf_dump_path or stage logging.
+        self.auto_residency_calibration: bool = False
         # Set on the first request after a failed request-based warmup: its
         # timing includes first-use cost the warmup was meant to absorb.
         self.warmup_failed: bool = False
@@ -296,7 +299,11 @@ class StageProfiler:
         self.metrics = metrics
         self.logger = logger
         self.start_time = 0.0
-        self.log_timing = perf_dump_path_provided or envs.SGLANG_DIFFUSION_STAGE_LOGGING
+        self.log_timing = (
+            perf_dump_path_provided
+            or envs.SGLANG_DIFFUSION_STAGE_LOGGING
+            or (metrics is not None and metrics.auto_residency_calibration)
+        )
         self.log_stage_start_end = log_stage_start_end
         self.capture_memory = capture_memory
         self.record_as_step = record_as_step
@@ -314,11 +321,13 @@ class StageProfiler:
         readings came out 2-3x too high. The entry sync attributes queued work
         to the stage that launched it; the exit sync includes this stage's own
         queued work. Opt-in diagnostics only: the flag defaults off.
+        Auto-residency calibration warmups always sync: planning needs the
+        device time of each stage, not its launch time.
         """
         if (
             os.environ.get("SGLANG_DIFFUSION_SYNC_STAGE_PROFILING", "0") == "1"
-            and torch.get_device_module().is_available()
-        ):
+            or (self.metrics is not None and self.metrics.auto_residency_calibration)
+        ) and torch.get_device_module().is_available():
             torch.get_device_module().synchronize()
 
     def __enter__(self):
