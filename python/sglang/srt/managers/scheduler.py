@@ -5218,8 +5218,9 @@ class Scheduler(
         )
         res = min(slot_budget, row_budget)
         if beam_width is not None:
-            # A beam candidate owns beam_width rows once decoding.
-            res = min(res, row_budget // beam_width)
+            # A beam candidate owns beam_width rows once decoding, and each request
+            # counted ahead of it owns one: it fits while those leave beam_width free.
+            res = min(res, max(row_budget - beam_width + 1, 0))
 
         return res
 
