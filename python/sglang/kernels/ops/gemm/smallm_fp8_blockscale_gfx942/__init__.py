@@ -245,7 +245,8 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
     tiles = (SHAPES_TILED_QUANTIZED if quantized else SHAPES_TILED).get((N, K), ())
     tile = next((e for e in tiles if e.min_m <= M <= e.max_m), None)
     if not (
-        (M <= max_m or tile is not None)
+        0 < M
+        and (M <= max_m or tile is not None)
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == (torch.float8_e4m3fnuz if quantized else torch.bfloat16)
         and (
