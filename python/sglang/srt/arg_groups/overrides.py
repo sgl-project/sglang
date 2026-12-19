@@ -1487,6 +1487,14 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
+    elif view.attention_backend == "dsa":
+        if not _deterministic_dsa_accepted(view):
+            raise ValueError(
+                "The dsa attention backend is supported for deterministic inference only "
+                "for models with a pooled DSA indexer (index_kpool > 1, e.g. GLM-5.3-Flash) on "
+                "gfx950 with --dsa-prefill-backend tilelang and --dsa-decode-backend "
+                "tilelang, without speculative decoding."
+            )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
@@ -1494,6 +1502,26 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"but you explicitly specified '{view.attention_backend}'."
         )
     return {}
+
+
+def _deterministic_dsa_accepted(view: Any) -> bool:
+    # Verified on gfx950 with GLM-5.3-Flash (MXFP4 checkpoint; DSA k-pool indexer) with
+    # the TileLang prefill and decode kernels, with the radix cache off. The check is
+    # about attention only; DSA models without the pooled indexer take another top-k
+    # path, not verified.
+    return (
+        is_gfx95_supported()
+        and _dsa_index_kpool(view) > 1
+        and view.dsa_prefill_backend == "tilelang"
+        and view.dsa_decode_backend == "tilelang"
+        and view.speculative_algorithm is None
+    )
+
+
+def _dsa_index_kpool(view: Any) -> int:
+    from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+    return get_dsa_index_kpool(model_config_of(view).hf_config)
 
 
 @register_post_process

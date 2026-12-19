@@ -172,6 +172,12 @@ def smallm_router_glm(
 def glm_moe_topk_output(moe, hidden_states):
     """StandardTopKOutput for a GLM-5.x DeepseekV2MoE (sigmoid noaux_tc, one fused shared expert) on the aiter
     path, or None (unfused path)."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    # It serves only small token counts, so in batch-invariant mode a token's routing
+    # would follow its batch size; the regular gate and top-k run instead.
+    if is_batch_invariant_mode_enabled():
+        return None
     from sglang.srt.eplb.expert_distribution import (
         get_global_expert_distribution_recorder,
     )
