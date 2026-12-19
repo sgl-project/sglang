@@ -80,7 +80,8 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import MAX_LEN, SamplingParams
+from sglang.srt.sampling.stop_regex import IncrementalStopRegex
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1382,11 +1383,29 @@ class Req(ReqDllmMixin):
         # The full tail window is already known to match by the caller.
         return len(self.output_ids)
 
+    @cached_property
+    def _incremental_stop_regex(self) -> Optional[IncrementalStopRegex]:
+        params = self.sampling_params
+        if (
+            not params.stop_strs
+            and len(params.stop_regex_strs) == 1
+            and params.stop_regex_max_len >= MAX_LEN
+        ):
+            return IncrementalStopRegex.create(
+                params.stop_regex_strs[0], self.tokenizer
+            )
+        return None
+
     def _check_str_based_finish(self, new_accepted_len: int = 1):
         if (
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
+            matcher = self._incremental_stop_regex
+            if matcher is not None and not matcher.may_match(
+                self.output_ids, new_accepted_len
+            ):
+                return False
             tail_str = self.tail_str(new_accepted_len)
 
             # Check stop strings

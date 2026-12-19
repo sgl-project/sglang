@@ -1,4 +1,9 @@
-"""Admission checks for stop patterns matched by CPython on the decode path."""
+"""Admission and incremental matching for stop patterns on the decode path."""
+
+import codecs
+import re
+from array import array
+from collections.abc import Callable
 
 try:
     import re._parser as sre_parse
@@ -15,15 +20,10 @@ _REPEAT_OPS = (
     getattr(sre_parse, "POSSESSIVE_REPEAT", None),
 )
 _ATOMIC_GROUP = getattr(sre_parse, "ATOMIC_GROUP", None)
-_SIMPLE_OPS = frozenset(
-    (
-        sre_parse.LITERAL,
-        sre_parse.NOT_LITERAL,
-        sre_parse.IN,
-        sre_parse.ANY,
-        sre_parse.AT,
-    )
+_CHAR_OPS = frozenset(
+    (sre_parse.LITERAL, sre_parse.NOT_LITERAL, sre_parse.IN, sre_parse.ANY)
 )
+_SIMPLE_OPS = _CHAR_OPS | {sre_parse.AT}
 _UNSUPPORTED_OPS = {
     sre_parse.ASSERT: "look-around",
     sre_parse.ASSERT_NOT: "look-around",
@@ -121,3 +121,74 @@ def _check_cost(
                 f"(limit {_MAX_AMBIGUITY_DEGREE})"
             )
     return degree
+
+
+def _supports_incremental_search(parsed: sre_parse.SubPattern) -> bool:
+    if parsed.state.flags != re.UNICODE:
+        return False
+    match list(parsed):
+        case [(sre_parse.MAX_REPEAT, (1, sre_parse.MAXREPEAT, body))]:
+            return len(body) == 1 and body[0][0] in _CHAR_OPS
+        case [
+            (op, _),
+            (sre_parse.MAX_REPEAT, (0, sre_parse.MAXREPEAT, body)),
+            (sre_parse.AT, sre_parse.AT_END),
+        ]:
+            return op in _CHAR_OPS and list(body) == [
+                (sre_parse.IN, [(sre_parse.CATEGORY, sre_parse.CATEGORY_SPACE)])
+            ]
+    return False
+
+
+class IncrementalStopRegex:
+    @classmethod
+    def create(cls, pattern: str, tokenizer):
+        try:
+            if not _supports_incremental_search(sre_parse.parse(pattern)):
+                return None
+            compiled = re.compile(pattern)
+        except (re.error, RecursionError, OverflowError):
+            # Leave malformed patterns to the request's normal error handling.
+            return None
+
+        from sglang.srt.tokenizer.byte_level import get_token_byte_decoder
+
+        token_bytes = get_token_byte_decoder(tokenizer)
+        return cls(compiled, token_bytes) if token_bytes is not None else None
+
+    def __init__(self, pattern: re.Pattern, token_bytes: Callable[[int], bytes]):
+        self._pattern = pattern
+        self._token_bytes = token_bytes
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._carry = ""
+        self._output_ids = None
+        self._checked = 0
+
+    def _advance(self, raw: bytes) -> bool:
+        match = self._pattern.search(self._carry + self._decoder.decode(raw))
+        # For X+ any matching character suffices. For X\s*$ a prior match
+        # survives exactly when the appended text is all whitespace.
+        self._carry = match[0][0] if match else ""
+        pending, _ = self._decoder.getstate()
+        if pending:
+            # Full-prefix decode replaces incomplete UTF-8 only at this boundary.
+            match = self._pattern.search(self._carry + pending.decode(errors="replace"))
+        return match is not None
+
+    def may_match(self, output_ids: array, num_accept_tokens: int) -> bool:
+        start = len(output_ids) - num_accept_tokens
+        if start < 0 or num_accept_tokens <= 0:
+            return True
+        # Req.output_ids is append-only between resets. Rebuild once if a
+        # retraction replaced it or this request already had an output prefix.
+        if self._output_ids is not output_ids or self._checked != start:
+            self._output_ids = output_ids
+            self._decoder.reset()
+            self._carry = ""
+            self._checked = 0
+        for i in range(self._checked, len(output_ids)):
+            matched = self._advance(self._token_bytes(output_ids[i]))
+            if i >= start and matched:
+                return True
+        self._checked = len(output_ids)
+        return False
