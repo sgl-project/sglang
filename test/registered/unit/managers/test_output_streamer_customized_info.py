@@ -288,6 +288,22 @@ class TestOutputStreamerCustomizedInfo(unittest.TestCase):
             {key: [[386.25]]},
         )
 
+    def test_nonstreaming_flush_holds_back_a_possible_stop_string_start(self):
+        """A non-streaming periodic flush must not send a tail that may begin a stop
+        string: text already sent is not trimmed when the stop string completes."""
+        req = _FakeReq("nonstreaming", [10, 11])
+        req.check_match_stop_str_prefix = lambda: True
+        held = _accumulator()
+        held.accept(req=req)
+        self.assertEqual(held.rids, [])
+        self.assertEqual(req.send_token_offset, 0)
+
+        req.check_match_stop_str_prefix = lambda: False
+        flushed = _accumulator()
+        flushed.accept(req=req)
+        self.assertEqual(flushed.rids, ["nonstreaming"])
+        self.assertEqual(req.send_token_offset, 2)
+
     def test_request_level_customized_info_uses_empty_list_for_missing_request(self):
         """Requests without the key take an empty slot, not a ``None`` per token.
 

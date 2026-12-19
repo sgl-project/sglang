@@ -613,8 +613,11 @@ class _GenerationStreamAccumulator:
                     # check_match_stop_str_prefix if  tail_str's suffix match stop_str prefix
                     should_output &= not req.check_match_stop_str_prefix()
             else:
+                # Flushed text cannot be taken back, so hold back a tail that may
+                # be the start of a stop string, as the streaming branch does.
                 should_output = (
                     len(req.output_ids) % self.default_force_stream_interval == 0
+                    and not req.check_match_stop_str_prefix()
                 )
 
         if not should_output:
