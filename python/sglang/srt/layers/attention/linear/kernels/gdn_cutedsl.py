@@ -146,7 +146,9 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             cu_seqlens, total_seq_len, chunk_size=64
         )
 
-        output, _ = self._extend_fn(
+        # The per-chunk states are only read when the prefix cache tracks them.
+        track = kwargs.get("needs_track_state", False)
+        result = self._extend_fn(
             q=q_norm,
             k=k_norm,
             v=v_in,
@@ -157,11 +159,16 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             initial_state_indices=ssm_cache_indices,
+            return_chunk_states=track,
         )
 
         # Match Triton extend interface: (output, last_recurrent_state, h).
-        # The kernel already wrote state back into the pool in place.
-        return output, None, None
+        # The kernel already wrote state back into the pool in place. ``h`` is
+        # the per-chunk state buffer the o kernel reads anyway; the prefix
+        # cache copies its chunk-boundary checkpoints from it, and it is None
+        # when nothing is tracked.
+        output = result[0]
+        return output, None, result[2].unsqueeze(0) if track else None
 
     def target_verify(self, *args, **kwargs):
         raise NotImplementedError("CuteDSLGDNKernel does not support target_verify")
