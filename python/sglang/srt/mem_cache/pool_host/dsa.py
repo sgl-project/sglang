@@ -477,11 +477,6 @@ class DSAIndexerPoolHost(HostKVCache):
                     dst_indices=host_page_indices,
                     item_size=self.indexer_page_stride_size,
                 )
-            elif self.layout in ("page_first", "page_unified"):
-                raise ValueError(
-                    "Layer-sharded DSA indexer HiCache backup with page_first "
-                    "layout is not supported without a per-layer LF->PF kernel."
-                )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "direct":
@@ -507,7 +502,11 @@ class DSAIndexerPoolHost(HostKVCache):
         assert not getattr(self, "_is_dummy", False), (
             "backup on a dummy (non-src DSA) host pool"
         )
-        if self._is_device_layer_sharded(device_pool):
+        # The pointer table already packs the owned layers and any MTP
+        # drafts in host order, so page_first can use the all-layer writer.
+        if self._is_device_layer_sharded(device_pool) and not (
+            self.layout == "page_first" and io_backend == "kernel" and self.layer_num
+        ):
             for layer_id in self._owned_device_layer_ids(device_pool):
                 self._backup_from_device_per_layer(
                     device_pool, host_indices, device_indices, layer_id, io_backend
