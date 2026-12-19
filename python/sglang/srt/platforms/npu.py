@@ -88,8 +88,12 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         return "npu"
 
     def on_destroy_model_parallel(self) -> None:
+        from sglang.srt.hardware_backend.npu.moe.deepgemm_mega_moe import (
+            destroy_buffers,
+        )
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (
             destroy_mega_moe_buffers,
         )
 
+        destroy_buffers()
         destroy_mega_moe_buffers()

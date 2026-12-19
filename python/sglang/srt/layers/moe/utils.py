@@ -46,6 +46,7 @@ class MoeA2ABackend(Enum):
     MORI = "mori"
     ASCEND_FUSEEP = "ascend_fuseep"
     ASCEND_OPS = "ascend_ops"
+    ASCEND_DEEPGEMM = "ascend_deepgemm"
     FLASHINFER = "flashinfer_nvlink_one_sided"
     MEGAMOE = "megamoe"
     DEEPEP_V2 = "deepep_v2"
@@ -83,6 +84,9 @@ class MoeA2ABackend(Enum):
     def is_ascend_ops(self):
         return self == MoeA2ABackend.ASCEND_OPS
 
+    def is_ascend_deepgemm(self):
+        return self == MoeA2ABackend.ASCEND_DEEPGEMM
+
     def is_mori(self):
         return self == MoeA2ABackend.MORI
 
@@ -104,7 +108,11 @@ class MoeA2ABackend(Enum):
     def runs_persistent_kernel(self) -> bool:
         # The MoE kernel keeps its whole grid resident and syncs across ranks in
         # kernel, so it must not overlap a collective issued on another stream.
-        return self.is_megamoe() or self.is_flashinfer_megamoe()
+        return (
+            self.is_megamoe()
+            or self.is_flashinfer_megamoe()
+            or self.is_ascend_deepgemm()
+        )
 
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
