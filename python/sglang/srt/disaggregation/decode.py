@@ -485,10 +485,6 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             ngram_eos_token_id=ngram_eos_token_id,
         )
 
-    def clear(self):
-        self.free_slots = list(range(1, self._alloc_size))
-        self.state.slots.clear()
-
 
 @dataclass
 class DecodeRequest:
