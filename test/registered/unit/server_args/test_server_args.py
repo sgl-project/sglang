@@ -2626,6 +2626,30 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
             self._validate_hisparse_with_spec("NGRAM")
 
 
+class TestTritonMlaDcp(CustomTestCase):
+    @override_platform(is_cuda=True, is_xpu=False)
+    def test_dcp_checks_the_resolved_decode_backend(self):
+        for arch, dcp, backend, decode, rejected in (
+            (AttentionArch.MLA, 2, "triton", None, True),
+            (AttentionArch.MLA, 2, "flashmla", "triton", True),
+            (AttentionArch.MLA, 2, "triton", "flashmla", False),
+            (AttentionArch.MLA, 1, "triton", None, False),
+            (AttentionArch.MHA, 2, "triton", None, False),
+        ):
+            with self.subTest(arch=arch, dcp=dcp, backend=backend, decode=decode):
+                args = ServerArgs(model_path="dummy")
+                args._model_config = MagicMock(attention_arch=arch)
+                args.tp_size = 2
+                args.dcp_size = dcp
+                args.attention_backend = backend
+                args.decode_attention_backend = decode
+                if rejected:
+                    with self.assertRaisesRegex(ValueError, "triton.*MLA"):
+                        handle_attention_backend_compatibility(args)
+                else:
+                    handle_attention_backend_compatibility(args)
+
+
 class TestFa4PageSizeAutoForce(CustomTestCase):
     """FA4 requires page_size 128 for non-MLA models on SM100. The auto-force
     must trigger for `--attention-backend fa4` (combined) too, not only for the

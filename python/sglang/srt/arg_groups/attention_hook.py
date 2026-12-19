@@ -258,6 +258,18 @@ def handle_attention_backend_compatibility(server_args: Any):
     if cfg.dcp_size > 1 and get_platform().is_xpu:
         _check_xpu_dcp(server_args, model_config)
 
+    # Triton MLA decode writes a combined KV row without resolving its DCP owner.
+    if (
+        cfg.dcp_size > 1
+        and get_platform().is_cuda
+        and attention_backends_of(resolved_view(server_args))[1] == "triton"
+        and use_mla_backend(server_args)
+    ):
+        raise ValueError(
+            "The triton decode backend does not support --dcp-size > 1 for MLA "
+            "models on CUDA. Use --dcp-size 1 or a DCP-capable MLA decode backend."
+        )
+
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
