@@ -6,6 +6,8 @@ import glob
 import json
 import os
 
+import pytest
+
 from sglang.multimodal_gen.apps.ComfyUI_SGLDiffusion.convert import (
     convert,
     convert_api,
@@ -494,3 +496,42 @@ def test_cli_writes_workflow_and_report(tmp_path, capsys) -> None:
     assert out["nodes"][0]["type"] == "SGLDUNETLoader"
     assert "UNETLoader -> SGLDUNETLoader" in (tmp_path / "wf_sgld.md").read_text()
     assert "wrote" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("input_name", "output_name"),
+    [("source.json", "converted.md"), ("source.md", "source.json")],
+)
+def test_cli_rejects_a_report_path_that_collides_with_a_workflow(
+    tmp_path, capsys, input_name, output_name
+) -> None:
+    source = tmp_path / input_name
+    output = tmp_path / output_name
+    original = json.dumps({"nodes": [], "links": []})
+    source.write_text(original, encoding="utf-8")
+    output.write_text("existing output", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="2"):
+        main([str(source), "-o", str(output)])
+
+    assert "report path must differ" in capsys.readouterr().err
+    assert source.read_text(encoding="utf-8") == original
+    assert output.read_text(encoding="utf-8") == "existing output"
+
+
+def test_cli_rejects_a_report_hardlinked_to_the_input(tmp_path, capsys) -> None:
+    source = tmp_path / "source.json"
+    source.write_text('{"nodes": [], "links": []}', encoding="utf-8")
+    report = tmp_path / "converted.md"
+    try:
+        os.link(source, report)
+    except OSError as error:
+        pytest.skip(f"Hard links unavailable: {error}")
+    output = tmp_path / "converted.json"
+
+    with pytest.raises(SystemExit, match="2"):
+        main([str(source), "-o", str(output)])
+
+    assert "report path must differ" in capsys.readouterr().err
+    assert json.loads(source.read_text(encoding="utf-8")) == {"nodes": [], "links": []}
+    assert not output.exists()
