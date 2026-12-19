@@ -53,6 +53,10 @@ if is_npu():
     except ImportError:
         pass
 
+_is_gfx95_supported = is_gfx95_supported()
+if _is_gfx95_supported:
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -1169,6 +1173,19 @@ class IndexerKPool(MultiPlatformOp):
                     forward_batch, metadata, pool_seqlens, pool_block_tables, n_real
                 )
             )
+            mqa_schedule, mqa_waves_per_eu = None, None
+            # gfx950 MTP verify: split each request's keys by its real length and
+            # keep the draft rows of one key range on one die
+            if _is_gfx95_supported:
+                mqa_schedule, mqa_waves_per_eu = (
+                    dsa_indexer_hip.grouped_logits_persistent_schedule(
+                        forward_batch,
+                        layer_id,
+                        mqa_seqlens,
+                        pool_max_seq_len,
+                        mqa_next_n,
+                    )
+                )
             logits = aiter_paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
@@ -1178,7 +1195,9 @@ class IndexerKPool(MultiPlatformOp):
                 pool_max_seq_len,
                 preshuffle=True,
                 kv_block_size=block_kv,
+                persistent_schedule=mqa_schedule,
                 next_n=mqa_next_n,
+                waves_per_eu=mqa_waves_per_eu,
             )
         elif use_tilelang_paged_mqa:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
