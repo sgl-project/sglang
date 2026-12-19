@@ -2,6 +2,7 @@
 """Cache-DiT precision guard for timestep-quantized diffusion transformers."""
 
 from functools import wraps
+from weakref import ref
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -13,15 +14,16 @@ def set_quant_precision_guard(transformer):
     modules = getattr(transformer, "modules", None)
     if modules is None:
         return
-    attention_policies = []
-    policies = []
+    attention_policies = {}
+    policies = {}
     for module in modules():
         if getattr(module, "use_mxfp4_attention", False):
-            attention_policies.append(module.attention_quant_description)
+            description = module.attention_quant_description
+            attention_policies[id(description)] = description
         scheme = getattr(module, "scheme", None)
         target = getattr(scheme, "precision_policy_target", None)
-        if target is not None and not any(scheme is p for p in policies):
-            policies.append(scheme)
+        if target is not None:
+            policies[id(scheme)] = scheme
     if not (attention_policies or policies) or getattr(
         transformer.forward, "_sglang_precision_guard", False
     ):
@@ -46,21 +48,36 @@ def set_quant_precision_guard(transformer):
             return original_forward(*args, **kwargs)
         batch, step = context.forward_batch, context.current_timestep
         num_steps = getattr(batch, "num_inference_steps", 0)
-        if batch is not previous_batch or (
-            previous_step is not None and step < previous_step
+        if (
+            (previous_batch is not None and previous_batch() is not batch)
+            or (previous_batch is None and batch is not None)
+            or (previous_step is not None and step < previous_step)
         ):
             previous_signature = force_step = None
         default_policy = default_mxfp4_policy(num_steps)
         signature = tuple(
             resolve_precision(description, "fa", "MXFP4", default_policy)
-            for description in attention_policies
-        ) + tuple(scheme.resolve_precision(default_policy) for scheme in policies)
+            for description in attention_policies.values()
+        ) + tuple(
+            scheme.resolve_precision(default_policy) for scheme in policies.values()
+        )
+        changed = previous_signature is not None and signature != previous_signature
+        reset = previous_signature is None or changed
+        # The guard outlives the request and must not keep its latents resident.
+        previous_batch = ref(batch) if batch is not None else None
+        previous_signature, previous_step = signature, step
+        if reset:
+            force_step = step
+        force = (
+            step == force_step or step < 2 or (num_steps > 0 and step >= num_steps - 2)
+        )
+        if not force:
+            return original_forward(*args, **kwargs)
         contexts = [
             transformer._context_manager.get_context(name)
             for name in transformer._context_names
         ]
-        changed = previous_signature is not None and signature != previous_signature
-        if previous_signature is None or changed:
+        if reset:
             # Drop both CFG histories without restarting the expert's local step counter.
             for cached_context in contexts:
                 cached_context.clear_buffers()
@@ -70,23 +87,17 @@ def set_quant_precision_guard(transformer):
                 ):
                     if calibrator is not None:
                         calibrator.reset_cache()
-            force_step = step
             if changed:
                 logger.info(
                     "step=%d quant precision changed; invalidating cached residuals",
                     step,
                 )
-        previous_signature, previous_batch, previous_step = signature, batch, step
-        force = (
-            step == force_step or step < 2 or (num_steps > 0 and step >= num_steps - 2)
-        )
         masks = [c.cache_config.steps_computation_mask for c in contexts]
-        if force:
-            for cached_context in contexts:
-                # SCM takes precedence over similarity, including static reuse policies.
-                cached_context.cache_config.steps_computation_mask = [1] * max(
-                    num_steps, cached_context.executed_steps + 1
-                )
+        for cached_context in contexts:
+            # SCM takes precedence over similarity, including static reuse policies.
+            cached_context.cache_config.steps_computation_mask = [1] * max(
+                num_steps, cached_context.executed_steps + 1
+            )
         try:
             return original_forward(*args, **kwargs)
         finally:
