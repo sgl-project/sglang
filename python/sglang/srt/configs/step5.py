@@ -103,7 +103,6 @@ class Step5VLConfig(Step3p7Config):
     ) -> None:
         if text_config is None or isinstance(text_config, dict):
             text_config = Step5Config(**(text_config or {}))
-        kwargs.setdefault("language_model_only", True)
         super().__init__(vision_config=vision_config, text_config=text_config, **kwargs)
 
 
