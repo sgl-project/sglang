@@ -796,7 +796,9 @@ def _set_triton_tma_allocator():
 
 
 # --- B TensorDescriptor cache (LRU) ---
-_B_DESC_CACHE_MAX = 64
+# Covers MoE layers x (w13, w2) x tile shapes in use, e.g. 94 x 2 x 2 = 376;
+# a smaller cap misses every lookup when alternating batch sizes switch tiles.
+_B_DESC_CACHE_MAX = 512 if _is_cuda else 64
 _B_DESC_CACHE: OrderedDict[tuple, TensorDescriptor] = OrderedDict()
 
 
