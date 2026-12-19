@@ -580,6 +580,20 @@ class TestMistralLarge4LoRA(CustomTestCase):
         ):
             self._assert_routed_target(model_config, target, want)
 
+    def test_packed_down_can_pair_with_shared_gate_or_up(self):
+        for shared, config in (
+            ("shared_experts", dict(n_shared_experts=1)),
+            ("shared_expert", dict(shared_expert_intermediate_size=64)),
+        ):
+            text = SimpleNamespace(num_hidden_layers=2, num_experts=8, **config)
+            model = SimpleNamespace(hf_text_config=text, hf_config=text)
+            for proj in ("gate_proj", "up_proj", "gate_up_proj"):
+                target = rf".*\.mlp\.(experts\.down_proj|{shared}\.{proj})"
+                with self.subTest(shared=shared, proj=proj):
+                    self._assert_routed_target(model, target, True)
+            self._assert_routed_target(model, TRL_REGEX, False)
+            self._assert_routed_target(model, r".*\.mlp\.[^.]+\.down_proj", False)
+
     def test_lora_hook_regex_skips_dense_layers(self):
         layer_0 = r"^model\.layers\.0\.mlp\..*down_proj$"
         layer_1 = r"^model\.layers\.1\.mlp\..*down_proj$"

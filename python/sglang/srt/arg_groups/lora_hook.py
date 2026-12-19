@@ -227,7 +227,7 @@ def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
     )
 
 
-def _routed_expert_module_names(model_config: Any) -> Iterator[str]:
+def _expert_module_names(model_config: Any) -> Iterator[str]:
     text_config = model_config.hf_text_config
     num_experts = _routed_expert_count(model_config)
     mlp = (
@@ -235,11 +235,18 @@ def _routed_expert_module_names(model_config: Any) -> Iterator[str]:
         if getattr(text_config, "model_type", None) == "mixtral"
         else "mlp"
     )
+    shared = None
+    if getattr(text_config, "n_shared_experts", None):
+        shared = "shared_experts"
+    elif getattr(text_config, "shared_expert_intermediate_size", None):
+        shared = "shared_expert"
     for layer in range(text_config.num_hidden_layers):
         if not _is_routed_moe_layer(text_config, layer):
             continue
         base = f"model.layers.{layer}.{mlp}.experts"
         for proj in MOE_LORA_PROJECTIONS:
+            if shared:
+                yield f"model.layers.{layer}.{mlp}.{shared}.{proj}"
             yield f"{base}.{proj}"
             for expert in range(num_experts):
                 yield f"{base}.{expert}.{proj}"
@@ -253,7 +260,7 @@ def _matching_expert_names(pattern: str, model_config: Any) -> Iterator[str]:
         if model_config.hf_config is model_config.hf_text_config
         else ("", "language_model.")
     )
-    for name in _routed_expert_module_names(model_config):
+    for name in _expert_module_names(model_config):
         if any(regex.fullmatch(prefix + name) for prefix in prefixes):
             yield name
 
@@ -263,6 +270,7 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
         names = get_normalized_target_modules(cfg.lora_target_modules)
     else:
         names = set()
+        shared = set()
         for path in _adapter_paths(cfg.lora_paths):
             target = load_adapter_config(path).get("target_modules") or []
             if isinstance(target, str) and target not in ("all", "all-linear"):
@@ -271,12 +279,19 @@ def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
                 packed = set()
                 for name in _matching_expert_names(target, model_config):
                     _, parent, proj = name.rsplit(".", 2)
-                    if parent != "experts":
+                    if parent == "experts":
+                        packed.add(proj)
+                    elif parent in ("shared_experts", "shared_expert"):
+                        shared.add(proj)
+                    else:
                         return True
-                    packed.add(proj)
                 names |= get_normalized_target_modules(packed)
                 continue
             names |= get_normalized_target_modules(target)
+        # Shared projections can complete the manager's MLP target set, but a
+        # shared-only regex must leave routed experts on their native runner.
+        if names & {"gate_up_proj", "down_proj"}:
+            names |= get_normalized_target_modules(shared)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
