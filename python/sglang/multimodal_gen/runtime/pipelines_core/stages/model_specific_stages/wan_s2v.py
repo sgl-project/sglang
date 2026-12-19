@@ -34,10 +34,7 @@ from sglang.multimodal_gen.runtime.models.vaes.common import (
     DiagonalGaussianDistribution,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
-    PipelineStage,
-    StageParallelismType,
-)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     StageValidators,
     VerificationResult,
@@ -60,8 +57,6 @@ _REMOTE_INPUT_TIMEOUT_S = 60
 class WanS2VBeforeDenoisingStage(PipelineStage):
     """Prepare Wan S2V conditions for the standard denoising loop."""
 
-    relocate_broadcast_batch = True
-
     def __init__(self, transformer, vae, text_encoder, tokenizer, audio_encoder):
         super().__init__()
         self.transformer = transformer
@@ -69,10 +64,6 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         self.text_encoder = text_encoder
         self.tokenizer = tokenizer
         self.audio_encoder = audio_encoder
-
-    @property
-    def parallelism_type(self) -> StageParallelismType:
-        return StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS
 
     def component_uses(
         self, server_args: ServerArgs, stage_name: str | None = None
