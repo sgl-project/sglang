@@ -126,12 +126,69 @@ def _clone_if_runai_streamed_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
 
+_FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
+
+
 def _get_indexer_weight_block_size(
     quant_config: Optional[QuantizationConfig],
 ) -> List[int]:
-    if quant_config is not None and quant_config.weight_block_size is not None:
-        return quant_config.weight_block_size
+    weight_block_size = getattr(quant_config, "weight_block_size", None)
+    if weight_block_size is not None:
+        return list(weight_block_size)
     return [128, 128]
+
+
+def _decode_indexer_block_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Decode UE8M0 (uint8 / float8_e8m0fnu) block scales to float32."""
+    if _FLOAT8_E8M0FNU is not None and scale.dtype == _FLOAT8_E8M0FNU:
+        if not _is_npu:
+            return scale.to(torch.float32)
+        scale = scale.view(torch.uint8)
+    if scale.dtype == torch.uint8:
+        if _FLOAT8_E8M0FNU is not None and not _is_npu:
+            return scale.view(_FLOAT8_E8M0FNU).to(torch.float32)
+        exps = scale.to(torch.int32)
+        return (
+            (exps << 23)
+            .view(torch.float32)
+            .masked_fill(exps == 0, 2.0**-127)
+            .masked_fill(exps == 255, float("nan"))
+        )
+    return scale
+
+
+def _resolve_indexer_block_size(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    quant_config: Optional[QuantizationConfig],
+) -> List[int]:
+    weight_block_size = getattr(quant_config, "weight_block_size", None)
+    if weight_block_size is not None:
+        block_size = list(weight_block_size)
+    elif (
+        weight.ndim == 2
+        and scale.ndim == 2
+        and scale.shape[0] == weight.shape[0]
+        and scale.shape[1] > 0
+        and weight.shape[1] >= scale.shape[1]
+        and weight.shape[1] % scale.shape[1] == 0
+    ):
+        block_size = [1, weight.shape[1] // scale.shape[1]]
+    else:
+        block_size = _get_indexer_weight_block_size(quant_config)
+
+    if weight.ndim == 2 and scale.ndim == 2:
+        expected = (
+            -(-weight.shape[0] // block_size[0]),
+            -(-weight.shape[1] // block_size[1]),
+        )
+        if tuple(scale.shape) != expected:
+            raise ValueError(
+                f"Indexer block-FP8 scale shape {tuple(scale.shape)} does not "
+                f"match weight shape {tuple(weight.shape)} for block_size "
+                f"{block_size} (expected {expected})."
+            )
+    return block_size
 
 
 def _resolve_quark_fp8_block_scale_name(
@@ -230,13 +287,17 @@ def _pair_block_fp8_half(
     arrives, then return the dequantized bf16 weight."""
     module_name, suffix = name.rsplit(".", 1)
     entry = pending.setdefault(module_name, {})
+    if suffix != "weight":
+        for existing in [k for k in entry if k != "weight"]:
+            del entry[existing]
     entry[suffix] = loaded_weight.clone()
-    if len(entry) < 2:
+    if "weight" not in entry or len(entry) < 2:
         return None
     del pending[module_name]
     weight = entry.pop("weight")
     (scale,) = entry.values()
-    block_size = _get_indexer_weight_block_size(quant_config)
+    scale = _decode_indexer_block_scale(scale)
+    block_size = _resolve_indexer_block_size(weight, scale, quant_config)
     return block_quant_dequant(weight, scale, block_size, torch.bfloat16)
 
 
