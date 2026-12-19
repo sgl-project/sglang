@@ -12,10 +12,7 @@ import functools
 import hashlib
 import importlib.metadata
 import json
-import logging
-import os
 import pickle
-import signal
 import struct
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -24,8 +21,6 @@ from sglang.srt.utils.serialization import safe_pickle_loads
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
-
-logger = logging.getLogger(__name__)
 
 
 def load_spec_mismatches(
@@ -308,7 +303,9 @@ def check_protocol_version(version: Any) -> None:
     )
 
 
-def handshake_with_daemon(sock) -> Optional[str]:
+def handshake_with_daemon(
+    sock, *, expected_publication: Optional[str] = None
+) -> Optional[str]:
     """Check the daemon's protocol before any config or weight request."""
     send_msg(sock, {"type": "handshake", "protocol_version": PROTOCOL_VERSION})
     response = recv_msg(sock)
@@ -319,6 +316,11 @@ def handshake_with_daemon(sock) -> Optional[str]:
         raise RuntimeError(
             f"Weight cache handshake failed: {response.get('message', response)}"
         )
+    if (
+        expected_publication is not None
+        and response.get("publication_id") != expected_publication
+    ):
+        raise RuntimeError("Weight cache daemon changed between lookup and fetch")
     transport = response.get("transport_backend")
     if transport is not None and not isinstance(transport, str):
         raise RuntimeError("Invalid weight cache handshake transport.")
@@ -519,67 +521,3 @@ def get_socket_path(device_uuid: str) -> str:
 def get_ready_path(device_uuid: str) -> str:
     """Get the ready-file path for a weight cache daemon's physical GPU."""
     return _format_daemon_path(envs.SGLANG_WEIGHT_CACHE_READY_TEMPLATE, device_uuid)
-
-
-def _read_ready_pid(ready_path: str) -> Optional[int]:
-    """Read the daemon PID from a .ready file. Returns None if unreadable."""
-    try:
-        with open(ready_path) as f:
-            for line in f:
-                if line.startswith("pid="):
-                    return int(line.strip().split("=", 1)[1])
-    except (OSError, ValueError):
-        pass
-    return None
-
-
-def _is_pid_alive(pid: int) -> bool:
-    """Check whether a process is still running."""
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def cleanup_stale_daemon_files(device_uuid: str, *, force: bool = False) -> None:
-    """Validate and clean up .ready/.sock files for a daemon's physical GPU.
-
-    If the .ready file exists and the recorded PID is still alive, the daemon
-    is still running — raise RuntimeError so the caller doesn't clobber it,
-    unless ``force`` is set, in which case the running daemon is killed and its
-    files are taken over (stale-takeover path for a wedged/orphaned daemon).
-    If the PID is dead (or unreadable), the files are stale leftovers from a
-    crashed/killed daemon and are safe to remove.
-    """
-    ready_path = get_ready_path(device_uuid)
-    socket_path = get_socket_path(device_uuid)
-
-    if not os.path.exists(ready_path) and not os.path.exists(socket_path):
-        return
-
-    pid = _read_ready_pid(ready_path) if os.path.exists(ready_path) else None
-
-    if pid is not None and _is_pid_alive(pid):
-        if not force:
-            raise RuntimeError(
-                f"Weight cache daemon for GPU {device_uuid} is already running "
-                f"(pid={pid}, ready={ready_path}). Stop the existing daemon before "
-                f"launching a new one, or pass force=True (--force) to kill it and "
-                f"take over."
-            )
-        logger.warning(
-            f"[weight_cache] force takeover: killing existing daemon pid={pid} "
-            f"for GPU {device_uuid} and reclaiming its socket/ready files."
-        )
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    for path in (ready_path, socket_path):
-        if os.path.exists(path):
-            os.unlink(path)
-            logger.info(f"Removed stale daemon file: {path}")

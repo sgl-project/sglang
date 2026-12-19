@@ -445,6 +445,18 @@ class TestToolCallConstraintCache(CustomTestCase):
         self.assertIsInstance(oversized[1], str)
         self.assertIsNone(cache.get(b"d"))
 
+    def test_ebnf_constraints_are_cached_and_byte_bounded(self):
+        grammar = 'root ::= "' + ("x" * 1000) + '"'
+        size = sys.getsizeof(b"k") + sys.getsizeof(grammar)
+        for kind in ("ebnf", "full_assistant_ebnf"):
+            with self.subTest(kind=kind):
+                cache = ToolCallConstraintCache(max_entries=8, max_bytes=size)
+                self.assertEqual(cache.put(b"k", (kind, grammar)), (kind, grammar))
+                self.assertEqual(cache.get(b"k"), (kind, grammar))
+                oversized = (kind, grammar + "x")
+                self.assertEqual(cache.put(b"big", oversized), oversized)
+                self.assertIsNone(cache.get(b"big"))
+
 
 class TestPythonChatTemplateSegments(CustomTestCase):
     def setUp(self):
@@ -2415,6 +2427,98 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertNotEqual(stripped, first)
                 self.assertEqual(stripped, cold(body()))
 
+    def test_glm47_full_assistant_ebnf_cached_and_keyed_on_all_inputs(self):
+        """GLM-4.7 EBNF caches identical requests, splits on inputs, and isolates flag toggles."""
+        self.chat.tool_call_parser = "glm47"
+        tools = [
+            _WEATHER_TOOL,
+            {"type": "function", "function": {"name": "get_time"}},
+        ]
+
+        def constraint_for(chat, **fields):
+            req = _user_request("hi", input_ids=[1, 2, 3], tools=tools, **fields)
+            return chat._process_messages(req, is_multimodal=False).tool_call_constraint
+
+        def cold(**fields):
+            chat = OpenAIServingChat(self.tm, self.template_manager)
+            chat.tool_call_parser = "glm47"
+            return constraint_for(chat, **fields)
+
+        with (
+            envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True),
+            patch.object(
+                FunctionCallParser,
+                "get_structure_constraint",
+                autospec=True,
+                side_effect=FunctionCallParser.get_structure_constraint,
+            ) as build,
+        ):
+            first = constraint_for(self.chat)
+            self.assertEqual(first[0], "full_assistant_ebnf")
+            self.assertIsInstance(first[1], str)
+            self.assertEqual(constraint_for(self.chat), first)
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(first, cold())
+
+            variants = {
+                "required": {"tool_choice": "required"},
+                "named": {
+                    "tool_choice": ToolChoice(
+                        function=ToolChoiceFuncName(name="get_weather")
+                    )
+                },
+                "thinking_false": {"chat_template_kwargs": {"enable_thinking": False}},
+                "parallel_false": {"parallel_tool_calls": False},
+            }
+            for name, fields in variants.items():
+                with self.subTest(variant=name):
+                    calls = build.call_count
+                    built = constraint_for(self.chat, **fields)
+                    self.assertEqual(built[0], "full_assistant_ebnf")
+                    self.assertNotEqual(built, first)
+                    self.assertEqual(build.call_count, calls + 1)
+                    self.assertEqual(constraint_for(self.chat, **fields), built)
+                    self.assertEqual(build.call_count, calls + 1)
+                    self.assertEqual(built, cold(**fields))
+
+        req_kwargs = {
+            "tool_choice": "required",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        with patch(
+            "sglang.srt.function_call.glm47_moe_detector._glm47_native_structural_tag_available",
+            return_value=False,
+        ):
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True):
+                auto_on = constraint_for(self.chat, tool_choice="auto")
+                req_on = constraint_for(self.chat, **req_kwargs)
+                self.assertEqual(auto_on[0], "full_assistant_ebnf")
+                self.assertEqual(req_on[0], "full_assistant_ebnf")
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(False):
+                self.assertIsNone(constraint_for(self.chat, tool_choice="auto"))
+                self.assertEqual(
+                    constraint_for(self.chat, **req_kwargs)[0], "json_schema"
+                )
+            with envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.override(True):
+                self.assertEqual(constraint_for(self.chat, tool_choice="auto"), auto_on)
+                self.assertEqual(constraint_for(self.chat, **req_kwargs), req_on)
+
+    def test_unconstrained_auto_tool_choice_stays_unkeyed(self):
+        """Auto mode on non-GLM parsers (including parses_required_natively) skips keying."""
+        for parser_name in ("qwen", "qwen4"):
+            with self.subTest(tool_call_parser=parser_name):
+                self.chat.tool_call_parser = parser_name
+                req = _user_request(
+                    "hi", input_ids=[1, 2, 3], tools=[_WEATHER_TOOL], tool_choice="auto"
+                )
+                with patch(
+                    "sglang.srt.entrypoints.openai.serving_chat.tool_call_constraint_key"
+                ) as key_fn:
+                    processed = self.chat._process_messages(req, is_multimodal=False)
+                self.assertIsNone(processed.tool_call_constraint)
+                self.assertEqual(key_fn.call_count, 0)
+                self.assertEqual(len(self.chat._tool_call_constraint_cache._entries), 0)
+
     def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
         """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""
         self.template_manager.chat_template_name = None
@@ -2455,6 +2559,7 @@ class ServingChatTestCase(CustomTestCase):
         ) as parser_cls:
             parser_cls.ToolCallParserEnum = FunctionCallParser.ToolCallParserEnum
             parser = parser_cls.return_value
+            parser.uses_full_assistant_constraint.return_value = False
             parser.get_structure_constraint.return_value = ("structural_tag", "tag")
 
             self.chat._process_messages(req, is_multimodal=False)
