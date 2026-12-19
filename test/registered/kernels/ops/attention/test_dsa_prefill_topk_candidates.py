@@ -201,5 +201,104 @@ def test_ties(k):
     run_bf16(scores, indices, count, thr, k)
 
 
+@pytest.mark.parametrize("k", [512, 2048])
+def test_wide_ties_fp32(k):
+    """Wide rank-k pivot bins (> 256 elements) on fp32 slabs are resolved
+    exactly via the CTA radix select (`radix_ties_large`), covering identical
+    ties, distinct fp32 scores within a single 12-bit fp16 bin, +/-0.0 ties,
+    and 3-stage streaming rows."""
+    _requires_sm100()
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    cap = TOPK_CANDIDATES_CAP
+    counts = [8000, 8000, 4000, cap]
+    scores, indices, count, thr = make_rows(len(counts), k, counts, gen)
+
+    # Row 0: 512 identical copies straddling rank k
+    s0 = scores[0, : counts[0]]
+    vk0 = s0.sort(descending=True).values[k - 1]
+    s0[s0.argsort(descending=True)[k - 256 : k + 256]] = vk0
+    thr[0] = s0.min().half().float()
+
+    # Row 1: 600 distinct fp32 scores in one 12-bit fp16 bin (y in [1.0, 1.0001])
+    s1 = scores[1, : counts[1]]
+    s1[:] = 0.0
+    s1[: k - 200] = 10.0
+    s1[k - 200 : k + 400] = torch.linspace(
+        1.0, 1.0 + 1e-4, 600, dtype=torch.float32, device="cuda"
+    )
+    thr[1] = 0.0
+
+    # Row 2: 400 signed zeros (+0.0 / -0.0) straddling rank k
+    s2 = scores[2, : counts[2]]
+    s2[:] = -5.0
+    s2[: k - 200] = 5.0
+    s2[k - 200 : k + 200] = 0.0
+    s2[k - 200 : k + 200 : 2] = -0.0
+    thr[2] = -5.0
+
+    # Row 3: full cap (3-stage streaming) with 1000 ties at rank k
+    s3 = scores[3, : counts[3]]
+    vk3 = s3.sort(descending=True).values[k - 1]
+    s3[s3.argsort(descending=True)[k - 500 : k + 500]] = vk3
+    thr[3] = s3.min().half().float()
+
+    run_all(scores, indices, count, thr, k)
+
+
+def test_anomaly_flagging_fp32():
+    """Verify per-row `bad_rows` and scalar `any_bad` anomaly flags for normal
+    rows, slab overflow, candidate underflow, and non-finite scores/thresholds."""
+    _requires_sm100()
+    k = 2048
+    gen = torch.Generator(device="cuda").manual_seed(23)
+    counts = [4000, 4000, k - 10, 4000, 4000]
+    scores, indices, count, thr = make_rows(len(counts), k, counts, gen)
+    ks = torch.zeros(len(counts), dtype=torch.int32, device="cuda")
+    ke = torch.full((len(counts),), 8000, dtype=torch.int32, device="cuda")
+    overflow = torch.tensor([0, 1, 0, 0, 0], dtype=torch.int32, device="cuda")
+    scores[3, 100] = float("nan")
+    thr[4] = float("nan")
+
+    bad_rows = torch.empty(len(counts), dtype=torch.uint8, device="cuda")
+    any_bad = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.full((len(counts), k), -7, dtype=torch.int32, device="cuda")
+    topk_candidates(
+        scores,
+        indices,
+        count,
+        thr,
+        out,
+        ks=ks,
+        ke=ke,
+        overflow=overflow,
+        bad_rows=bad_rows,
+        any_bad=any_bad,
+    )
+    torch.cuda.synchronize()
+    assert bad_rows.tolist() == [0, 1, 1, 1, 1]
+    assert int(any_bad.item()) == 1
+
+    # Clean single-row call leaves both bad_rows and any_bad zero.
+    bad_clean = torch.ones(1, dtype=torch.uint8, device="cuda")
+    any_clean = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out_clean = torch.full((1, k), -7, dtype=torch.int32, device="cuda")
+    topk_candidates(
+        scores[:1],
+        indices[:1],
+        count[:1],
+        thr[:1],
+        out_clean,
+        ks=ks[:1],
+        ke=ke[:1],
+        overflow=overflow[:1],
+        bad_rows=bad_clean,
+        any_bad=any_clean,
+    )
+    torch.cuda.synchronize()
+    assert bad_clean.tolist() == [0]
+    assert int(any_clean.item()) == 0
+    check(scores[:1], indices[:1], count[:1], k, out_clean)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

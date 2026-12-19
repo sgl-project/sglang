@@ -392,6 +392,174 @@ def test_sample_grid_cap():
         assert -(-span // stride) <= MAX_SAMPLE_TILES * TILE_KEYS, (span, stride)
 
 
+def _exact_fp32_scores_row(
+    q_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    kv_fp8: torch.Tensor,
+    kv_scale: torch.Tensor,
+    row: int,
+    ks_r: int,
+    ke_r: int,
+) -> torch.Tensor:
+    q = q_fp8[row].float()
+    w = weights[row].float()
+    kv = kv_fp8[ks_r:ke_r].float()
+    sf = kv_scale[ks_r:ke_r].float()
+    return torch.relu(torch.matmul(kv, q.T)).matmul(w) * sf
+
+
+def _assert_row_exact_topk(
+    out_row: torch.Tensor,
+    scores: torch.Tensor,
+    topk: int,
+    offset: int = 0,
+) -> None:
+    n = scores.numel()
+    need = min(topk, n)
+    got = out_row.cpu()
+    if need < topk:
+        valid = got[got >= 0]
+        assert valid.numel() == need
+        assert (got == -1).sum().item() == topk - need
+        rel = valid - offset
+    else:
+        assert int((got < 0).sum().item()) == 0, "unexpected -1 holes in output"
+        rel = got - offset
+    assert torch.unique(rel).numel() == need, "duplicate indices selected"
+    assert bool(((rel >= 0) & (rel < n)).all().item()), "out-of-range indices"
+    if n > topk:
+        ref_vals = torch.topk(scores.cpu(), topk, largest=True).values
+        got_vals = scores.cpu()[rel].sort(descending=True).values
+        assert torch.equal(got_vals, ref_vals), (
+            f"selected scores mismatch: min_got={got_vals[-1].item()} "
+            f"vs kth={ref_vals[-1].item()}"
+        )
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+def test_fp8_indexer_negative_head_dot_exact_relu():
+    """Large negative per-head dot products must be clamped cleanly by ReLU
+    without catastrophic cancellation corrupting small positive heads."""
+    device = torch.device("cuda")
+    rows, topk = 3072, TOPK
+    ks = torch.zeros(rows, dtype=torch.int32, device=device)
+    ke = (
+        16384 + 4 * torch.arange(rows, dtype=torch.int32, device=device)
+    ).contiguous()
+    num_keys = int(ke[-1].item())
+
+    q = torch.zeros((rows, 32, HEAD_DIM), dtype=torch.float32, device=device)
+    q[:, 0, 0] = 128.0
+    q[:, 1, 1:] = 128.0
+    q_fp8 = q.to(torch.float8_e4m3fn)
+
+    weights = torch.zeros((rows, 32), dtype=torch.float32, device=device)
+    weights[:, 0] = 0.01
+    weights[:, 1] = 1.0
+
+    kv = torch.zeros((num_keys, HEAD_DIM), dtype=torch.float32, device=device)
+    kv[:, 0] = 1.0
+    kv[:topk, 1:] = -128.0
+    kv_fp8 = kv.to(torch.float8_e4m3fn)
+
+    kv_scale = torch.linspace(0.12, 0.82, num_keys, dtype=torch.float32, device=device)
+    kv_scale[:topk] = torch.linspace(
+        1.010, 1.018, topk, dtype=torch.float32, device=device
+    )
+    kv_scale[topk : 2 * topk] = torch.linspace(
+        1.000, 1.006, topk, dtype=torch.float32, device=device
+    )
+    kv_scale = (kv_scale / 256.0).contiguous()
+
+    ref_scores = _exact_fp32_scores_row(
+        q_fp8, weights, kv_fp8, kv_scale, 0, 0, int(ke[0].item())
+    )
+    for _ in range(3):
+        out = fp8_indexer_topk(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
+        row0 = out[0].cpu()
+        in_group1 = int(((row0 >= 0) & (row0 < topk)).sum().item())
+        assert in_group1 == topk, f"expected {topk} keys from group 1, got {in_group1}"
+        _assert_row_exact_topk(out[0], ref_scores, topk)
+
+
+@pytest.mark.skipif(not is_fp8_indexer_supported(), reason="SM100 only")
+@pytest.mark.parametrize("case", ["underflow", "overflow"])
+def test_fp8_indexer_cuda_graph_exact_fallback(case):
+    """Candidate underflow and slab overflow trigger the zero-host-sync exact
+    on-GPU fallback and execute cleanly under CUDA Graph capture and replay."""
+    device = torch.device("cuda")
+    rows, n, topk = 16, 16384, TOPK
+    ks = torch.zeros(rows, dtype=torch.int32, device=device)
+    ke = torch.full((rows,), n, dtype=torch.int32, device=device)
+    q = torch.zeros((rows, 32, HEAD_DIM), dtype=torch.float32, device=device)
+    q[:, 0, 0] = 1.0
+    q_fp8 = q.to(torch.float8_e4m3fn)
+    weights = torch.zeros((rows, 32), dtype=torch.float32, device=device)
+    weights[:, 0] = 1.0
+    kv = torch.zeros((n, HEAD_DIM), dtype=torch.float32, device=device)
+    kv[:, 0] = 1.0
+    kv_fp8 = kv.to(torch.float8_e4m3fn)
+
+    if case == "underflow":
+        # High scores on every 65th sampled key push T above non-sampled keys.
+        kv_scale = torch.linspace(0.1, 1.0, n, dtype=torch.float32, device=device)
+        kv_scale[::65] = 10.0
+    else:
+        # >12288 keys tie at T while the true top-k sit past cap=12288.
+        kv_scale = torch.full((n,), 1.0, dtype=torch.float32, device=device)
+        kv_scale[n - topk :] = torch.linspace(
+            2.0, 3.0, topk, dtype=torch.float32, device=device
+        )
+
+    cands = fp8_indexer_candidates(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
+    if case == "underflow":
+        assert int(cands.counts[0].item()) < topk
+    else:
+        assert int(cands.overflow[0].item()) == 1
+
+    out_offsets = torch.arange(rows, dtype=torch.int32, device=device) * 100
+    ref_scores = _exact_fp32_scores_row(q_fp8, weights, kv_fp8, kv_scale, 0, 0, n)
+    out = torch.full((rows, topk), -1, dtype=torch.int32, device=device)
+
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        fp8_indexer_topk(
+            q_fp8,
+            weights,
+            kv_fp8,
+            kv_scale,
+            ks,
+            ke,
+            topk,
+            out_offsets=out_offsets,
+            out=out,
+        )
+    torch.cuda.current_stream(device).wait_stream(stream)
+    torch.cuda.synchronize(device)
+
+    graph = torch.cuda.CUDAGraph()
+    out.fill_(-1)
+    with torch.cuda.graph(graph):
+        fp8_indexer_topk(
+            q_fp8,
+            weights,
+            kv_fp8,
+            kv_scale,
+            ks,
+            ke,
+            topk,
+            out_offsets=out_offsets,
+            out=out,
+        )
+
+    for _ in range(3):
+        out.fill_(-1)
+        graph.replay()
+        torch.cuda.synchronize(device)
+        _assert_row_exact_topk(out[0], ref_scores, topk, offset=int(out_offsets[0]))
+
+
 if __name__ == "__main__":
     import sys
 

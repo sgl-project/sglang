@@ -12,6 +12,7 @@ from typing import Optional
 
 import torch
 
+from .exact_fallback_fp8 import exact_fallback_fp8_topk
 from .fp4_indexer import fp4_indexer_candidates
 from .fp8_indexer import fp8_indexer_candidates
 from .topk_candidates import topk_candidates
@@ -38,15 +39,35 @@ def fp8_indexer_topk(
         out = torch.empty(
             (q_fp8.shape[0], topk), dtype=torch.int32, device=q_fp8.device
         )
-    if q_fp8.shape[0] == 0:  # e.g. a dummy run: nothing to launch
+    rows = q_fp8.shape[0]
+    if rows == 0:  # e.g. a dummy run: nothing to launch
         return out
     cands = fp8_indexer_candidates(q_fp8, weights, kv_fp8, kv_scale, ks, ke, topk)
+    bad_rows = torch.empty((rows,), dtype=torch.uint8, device=q_fp8.device)
+    any_bad = torch.zeros((1,), dtype=torch.int32, device=q_fp8.device)
     topk_candidates(
         cands.scores,
         cands.indices,
         cands.counts,
         cands.thresholds,
         out,
+        out_offsets=out_offsets,
+        ks=ks,
+        ke=ke,
+        overflow=cands.overflow,
+        bad_rows=bad_rows,
+        any_bad=any_bad,
+    )
+    exact_fallback_fp8_topk(
+        q_fp8=q_fp8,
+        weights=weights,
+        kv_fp8=kv_fp8,
+        kv_scale=kv_scale,
+        ks=ks,
+        ke=ke,
+        bad_rows=bad_rows,
+        out=out,
+        any_bad=any_bad,
         out_offsets=out_offsets,
     )
     return out

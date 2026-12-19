@@ -66,31 +66,36 @@ def pick_tail_chunks(num_blocks: int, num_ctas: int, block_tiles: int) -> int:
     return min((1, 2, 4, 8, 16, 32), key=launch_time)
 
 
-# The scratch buffers below are one per process: launches sharing them must not overlap (indexer calls on two
-# streams at once).
-# TODO(DarkSharpness): borrow them from a per-stream zero allocator;
-# a kernel that leaves its scratch zero can share it.
-_WORKSPACE: Optional[torch.Tensor] = None
-_SAMPLE_CODES: Optional[torch.Tensor] = None
+# Per-device scratch buffers (launches on the same device must not overlap).
+_WORKSPACES: dict[int, torch.Tensor] = {}
+_SAMPLE_CODES: dict[int, torch.Tensor] = {}
 
 
 def _workspace(device: torch.device, size: int) -> torch.Tensor:
     """int32 scratch of the scan pieces (zero between launches; every launch leaves it zero)."""
-    global _WORKSPACE
-    if _WORKSPACE is None or _WORKSPACE.numel() < size:
-        _WORKSPACE = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
-    return _WORKSPACE
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _WORKSPACES.get(idx)
+    if buf is None or buf.numel() < size:
+        new_buf = torch.zeros(max(size, 4096), dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _WORKSPACES[idx] = new_buf
+        return new_buf
+    return buf
 
 
 def _sample_codes(device: torch.device) -> torch.Tensor:
     """Scratch of the sample codes between the two threshold passes: per CTA 32 sample tiles x 2 key halves x 256
     math threads x 4 rows x 16 bits (2 rows used at 64 heads; no zeroing needed)."""
-    global _SAMPLE_CODES
-    if _SAMPLE_CODES is None:
-        _SAMPLE_CODES = torch.empty(
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _SAMPLE_CODES.get(idx)
+    if buf is None:
+        new_buf = torch.empty(
             _num_sms(device) * 32 * 2 * 256 * 2, dtype=torch.int32, device=device
         )
-    return _SAMPLE_CODES
+        if not torch.cuda.is_current_stream_capturing():
+            _SAMPLE_CODES[idx] = new_buf
+        return new_buf
+    return buf
 
 
 @cache_once
@@ -144,10 +149,9 @@ def fp8_indexer_candidates(
     ``j = topk * samples / keys``), so the candidates contain the row's exact
     top-``topk``. Rows with at most ``dense_bound`` keys (default ``topk``)
     keep every key (``T = -inf``). ``counts`` keeps counting past ``cap``; such
-    rows set ``overflow``. The ``s w`` half of ``relu(s) w`` comes from the
-    tensor core (q' in four e4m3 terms), so the scores differ from DeepGEMM's
-    by the e4m3 split error of q' (measured <= 1e-6 relative); the candidate
-    set still contains the exact top-k. The blocks of the last, partial wave
+    rows set ``overflow``. Scores are reduced directly via per-head ReLU
+    (``max(s_h, 0) * w_h``) in fp32, matching DeepGEMM's ``fp8_mqa_logits``
+    without linear-term cancellation error. The blocks of the last, partial wave
     are scanned in ``tail_chunks`` pieces each (default: the count that ends
     first, see :func:`pick_tail_chunks`); a cached per-device workspace
     coordinates the pieces, so calls on one device must not overlap. Meant for
