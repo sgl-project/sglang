@@ -835,7 +835,15 @@ class Inkling2Experts(nn.Module):
             else:
                 combined = multicast_all_reduce(sums, group)
         else:
-            combined = group.all_reduce(partial_fn(out=None))
+            # Like Hopper and ROCm: BF16 partial sums above
+            # BF16_COMBINE_MIN_TOKENS halve the prefill traffic.
+            sums = partial_fn(out=None)
+            if (
+                tokens > BF16_COMBINE_MIN_TOKENS
+                and not is_batch_invariant_mode_enabled()
+            ):
+                sums = sums.to(torch.bfloat16)
+            combined = group.all_reduce(sums)
         if not combine:
             return RoutedOutput(combined, self._identity[:tokens], 1)
         return combined.to(out_dtype)
