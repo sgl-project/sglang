@@ -232,6 +232,7 @@ class Spec(msgspec.Struct):
                 "deepep_v2",
                 "pplx",
                 "ascend_ops",
+                "symm_ep",
             ],
             resolvable=True,
         ),

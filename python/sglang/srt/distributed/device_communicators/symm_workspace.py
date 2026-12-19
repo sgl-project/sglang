@@ -13,8 +13,10 @@ the largest size requested in each dimension. A request that arrives after
 finalization attaches to the first workspace it fits, and otherwise opens a
 new one. Every rank must issue the same requests in the same order.
 
-Every kernel sharing one workspace must be ordered on one stream: they share the
-phase word, the double-buffered slots and the semaphores.
+Every kernel sharing one workspace lane must be ordered on one stream: they share
+the lane's phase word, double-buffered slots and semaphores. Independent streams or
+communication planes can request isolated named lanes via ``lane=...`` (default:
+``"default"``) so they receive independent phase words, slots and semaphores.
 """
 
 from __future__ import annotations
@@ -94,11 +96,14 @@ class ControlPlane(msgspec.Struct, frozen=True, kw_only=True):
 
 # NOTE: this is 100% internal and not stable; don't rely on this class
 class _Workspace:
-    def __init__(self, group: ProcessGroup, device: torch.device) -> None:
+    def __init__(
+        self, group: ProcessGroup, device: torch.device, lane: str = "default"
+    ) -> None:
         from sglang.srt.distributed.parallel_state import in_the_same_node_as
 
         self.group: Final = group
         self.device: Final = device
+        self.lane: Final = lane
         self.rank: Final = dist.get_rank(group=group)
         self.world_size: Final = dist.get_world_size(group=group)
         self._requests: List[WorkspaceRequest] = []
@@ -194,12 +199,13 @@ class _Workspace:
         if self.rank == 0:
             # a group's later workspaces come from requests that arrived after it was
             # finalized and did not fit
-            index = _WORKSPACES[self.group.group_name].index(self)
+            index = _WORKSPACES[(self.group.group_name, self.lane)].index(self)
             logger.info(
-                "Symmetric workspace #%d (%s, world_size=%d): %.2f MB, slot = %d B, "
+                "Symmetric workspace #%d (%s, lane=%s, world_size=%d): %.2f MB, slot = %d B, "
                 "pull = %d B, semaphores = %d, multicast = %s, requests:%s",
                 index,
                 self.group.group_name,
+                self.lane,
                 self.world_size,
                 total_bytes / MB,
                 slot_bytes,
@@ -236,7 +242,7 @@ class _Workspace:
             )
             raise RuntimeError(
                 f"symmetric workspace requests differ across ranks of "
-                f"{self.group.group_name}:\n{lines}"
+                f"{self.group.group_name} (lane={self.lane!r}):\n{lines}"
             )
 
     def close(self) -> None:
@@ -313,6 +319,7 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
     rank: int
     world_size: int
     has_multicast: bool
+    lane: str = "default"
     # NOTE: never access the fields below outside this file; not stable API
     _workspace: _Workspace
     _cached_communicators: Dict[Tuple[Optional[int], Optional[int]], Communicator]
@@ -326,6 +333,7 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
             rank=workspace.rank,
             world_size=workspace.world_size,
             has_multicast=workspace.has_multicast,
+            lane=workspace.lane,
             _workspace=workspace,
             _cached_communicators={},
         )
@@ -397,10 +405,12 @@ class WorkspaceLease(msgspec.Struct, frozen=True, kw_only=True):
         return comm
 
 
-_WORKSPACES: Dict[str, List[_Workspace]] = {}
+_WORKSPACES: Dict[Tuple[str, str], List[_Workspace]] = {}
 _SUPPORTED: Dict[str, bool] = {}
 _MULTICAST: Dict[str, bool] = {}
 _V2_PUSH_SLOT_BYTES: Dict[str, int] = {}
+
+DEFAULT_LANE = "default"
 
 # ``WorkspaceRequest.push_slot_bytes`` placeholder: the group's custom all-reduce slot
 V2_PUSH_SLOT = -1
@@ -483,8 +493,15 @@ def request_symm_workspace(
     group: ProcessGroup,
     device: torch.device,
     request: WorkspaceRequest,
+    *,
+    lane: str = DEFAULT_LANE,
 ) -> Optional[WorkspaceLease]:
-    """Declare ``request`` on ``group``'s workspace; None when the group cannot host one.
+    """Declare ``request`` on ``group``'s ``lane`` workspace; None when the group cannot host one.
+
+    Requests sharing ``(group, lane)`` share one symmetric allocation (and must stay
+    ordered on one stream). Distinct ``lane`` names allocate independent phase words,
+    double-buffered slots and semaphores so separate streams or communication planes
+    never race.
 
     ``request.push_slot_bytes == V2_PUSH_SLOT`` (-1) asks for the push slot of the
     group's custom all-reduce, as registered by :func:`register_v2_push_slot_bytes`.
@@ -492,6 +509,8 @@ def request_symm_workspace(
     depend on which workspace the request lands in or on when that is allocated. A
     group with no registered slot cannot host such a request (None).
     """
+    if not lane:
+        raise ValueError("symmetric workspace lane must be a non-empty string")
     if not is_symm_workspace_supported(group, device):
         return None
     if request.push_slot_bytes == V2_PUSH_SLOT:
@@ -499,7 +518,8 @@ def request_symm_workspace(
         if nbytes is None:
             return None
         request = msgspec.structs.replace(request, push_slot_bytes=nbytes)
-    workspaces = _WORKSPACES.setdefault(group.group_name, [])
+    key = (group.group_name, lane)
+    workspaces = _WORKSPACES.setdefault(key, [])
     for workspace in reversed(workspaces):
         if not workspace.finalized or workspace.capacity.fits(request):
             workspace._requests.append(request)
@@ -507,7 +527,7 @@ def request_symm_workspace(
     # TODO(dark): support borrow push & pull workspace separately
     if all(not ws for ws in _WORKSPACES.values()):
         atexit.register(_close_quietly)
-    workspace = _Workspace(group, device)
+    workspace = _Workspace(group, device, lane=lane)
     workspace._requests.append(request)
     workspaces.append(workspace)
     return WorkspaceLease.new(workspace, request)
@@ -516,10 +536,14 @@ def request_symm_workspace(
 def request_group_workspace(
     coordinator: GroupCoordinator,
     request: WorkspaceRequest,
+    *,
+    lane: str = DEFAULT_LANE,
 ) -> Optional[WorkspaceLease]:
     """:func:`request_symm_workspace` on a ``GroupCoordinator``'s group, the one its
-    custom all-reduce uses, so every consumer of that group shares one workspace."""
-    return request_symm_workspace(coordinator.cpu_group, coordinator.device, request)
+    custom all-reduce uses, so every consumer on the same ``lane`` shares one workspace."""
+    return request_symm_workspace(
+        coordinator.cpu_group, coordinator.device, request, lane=lane
+    )
 
 
 def finalize_symm_workspaces() -> None:
@@ -545,21 +569,29 @@ def close_symm_workspaces() -> None:
 
 
 def close_group_symm_workspaces(group: ProcessGroup) -> None:
-    """Release ``group``'s workspaces and forget its cached state (collective).
+    """Release all lanes of ``group``'s workspaces and forget its cached state (collective).
 
     Runs while the group still exists, before it is destroyed; a group created later
     under the same name starts from scratch.
     """
     name = group.group_name
-    for workspace in _WORKSPACES.pop(name, ()):
-        workspace.close()
+    keys = [key for key in list(_WORKSPACES) if key[0] == name]
+    for key in keys:
+        for workspace in _WORKSPACES.pop(key, ()):
+            workspace.close()
     for cache in (_SUPPORTED, _MULTICAST, _V2_PUSH_SLOT_BYTES):
         cache.pop(name, None)
 
 
 def is_multinode_symm_group(group: ProcessGroup) -> bool:
     """Whether ``group`` holds a workspace that spans nodes (FABRIC on ROCm)."""
-    return any(ws.multinode for ws in _WORKSPACES.get(group.group_name, ()))
+    name = group.group_name
+    return any(
+        ws.multinode
+        for key, workspaces in _WORKSPACES.items()
+        if key[0] == name
+        for ws in workspaces
+    )
 
 
 def close_multinode_symm_workspaces() -> None:
@@ -568,12 +600,12 @@ def close_multinode_symm_workspaces() -> None:
     Graceful shutdown aborts the process groups rather than destroying them, and a
     FABRIC workspace is freed collectively on its group, so this must run first.
     """
-    for name in sorted(_WORKSPACES):
-        workspaces = _WORKSPACES[name]
+    for key in sorted(_WORKSPACES):
+        workspaces = _WORKSPACES[key]
         if any(ws.multinode for ws in workspaces):
             for workspace in workspaces:
                 workspace.close()
-            del _WORKSPACES[name]
+            del _WORKSPACES[key]
 
 
 def _close_quietly() -> None:
