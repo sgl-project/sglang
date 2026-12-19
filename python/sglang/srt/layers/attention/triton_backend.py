@@ -1036,7 +1036,11 @@ class TritonAttnBackend(AttentionBackend):
             assert forward_batch.encoder_lens is None, "Not supported"
             # Multi-step spec decode: kv buffers come from spec_info, not the
             # cuda-graph pool, so replay is not involved.
-            if forward_mode.is_decode_or_idle() and spec_info is not None:
+            if (
+                forward_mode.is_decode_or_idle()
+                and spec_info is not None
+                and spec_info.kv_indptr is not None
+            ):
                 # This step's window write ids, in the buffers the multi-step
                 # backend refills from the step's columns before replay.
                 out_cache_locs = self._fill_cuda_graph_window_out_cache_locs(
@@ -1626,7 +1630,9 @@ class TritonAttnBackend(AttentionBackend):
         """
         # NOTE: encoder_lens expected to be zeros or None
         if forward_mode.is_decode_or_idle():
-            assert spec_info is None, "Multi-step cuda graph init is not done here."
+            assert spec_info is None or spec_info.kv_indptr is None, (
+                "Multi-step cuda graph init is not done here."
+            )
             _, num_kv_splits_lens = self._update_decode_kv_buffers(
                 plan, bs, seq_lens, req_pool_indices
             )

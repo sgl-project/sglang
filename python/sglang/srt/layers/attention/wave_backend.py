@@ -168,7 +168,11 @@ class WaveAttnBackend(AttentionBackend):
         if in_capture:
             assert forward_batch.encoder_lens is None, "Not supported"
             # kv buffers come from spec_info rather than the cuda-graph pool.
-            if forward_mode.is_decode_or_idle() and spec_info is not None:
+            if (
+                forward_mode.is_decode_or_idle()
+                and spec_info is not None
+                and spec_info.kv_indptr is not None
+            ):
                 self.forward_metadata = ForwardMetadata(
                     attn_logits=self.cuda_graph_attn_logits,
                     attn_lse=self.cuda_graph_attn_lse,
@@ -209,7 +213,7 @@ class WaveAttnBackend(AttentionBackend):
         spec_info = forward_batch.spec_info
 
         if forward_batch.forward_mode.is_decode_or_idle():
-            if spec_info is None:
+            if spec_info is None or spec_info.kv_indptr is None:
                 kv_indptr[1 : bs + 1] = torch.cumsum(forward_batch.seq_lens, dim=0)
                 kv_indptr = kv_indptr[: bs + 1]
                 kv_indices = torch.empty(
@@ -426,7 +430,7 @@ class WaveAttnBackend(AttentionBackend):
             kv_indptr = self.kv_indptr
             kv_indices = self.cuda_graph_kv_indices
             num_kv_splits = self.cuda_graph_num_kv_splits
-            if spec_info is None:
+            if spec_info is None or spec_info.kv_indptr is None:
                 kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens[:bs], dim=0)
                 kv_indptr = kv_indptr[: bs + 1]
                 create_flashinfer_kv_indices_triton[(bs,)](
