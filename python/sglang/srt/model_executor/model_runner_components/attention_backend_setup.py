@@ -10,6 +10,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
     ATTENTION_BACKENDS,
     attn_backend_wrapper,
+    builds_own_full_attention_backend,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.runtime_context import get_parallel, get_platform
@@ -191,6 +192,16 @@ def _build_resolved_backend(
     resolved: ResolvedAttentionBackendStr,
     init_new_workspace: bool,
 ) -> AttentionBackend:
+    if not resolved.is_draft_override and builds_own_full_attention_backend(
+        model_runner
+    ):
+        # The wrapper builds the full-attention backend itself; building the
+        # configured one first would only pin its workspace.
+        attn_backend = attn_backend_wrapper(model_runner, None)
+        _require_dcp_target_verify(
+            model_runner, getattr(attn_backend, "full_attn_backend", attn_backend)
+        )
+        return attn_backend
     if resolved.is_draft_override:
         attn_backend = attn_backend_wrapper(
             model_runner,
