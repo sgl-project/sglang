@@ -193,7 +193,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -207,7 +207,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -281,7 +281,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -295,7 +295,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
