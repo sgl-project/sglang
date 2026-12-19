@@ -646,6 +646,35 @@ class GroupCoordinator:
                 device=self.device,
             )
 
+        self.host_shm_ar_comm = None
+        has_fast_p2p_ar = any(
+            comm is not None and not comm.disabled
+            for comm in (
+                self.ca_comm,
+                self.pcie_ipc_comm,
+                self.qr_comm,
+                self.pymscclpp_comm,
+                self.torch_symm_mem_comm,
+            )
+        )
+        if (
+            self.use_custom_allreduce
+            and envs.SGLANG_ENABLE_HOST_SHM_ALLREDUCE.get()
+            and self.world_size in (2, 4, 8)
+            and (is_cuda() or is_hip())
+            and not has_fast_p2p_ar
+        ):
+            try:
+                from sglang.srt.distributed.device_communicators.host_shm_all_reduce import (
+                    HostShmAllreduce,
+                )
+                self.host_shm_ar_comm = HostShmAllreduce(
+                    group=self.cpu_group,
+                    device=self.device,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to initialize HostShmAllreduce: {e}")
+
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
             HpuCommunicator,
@@ -857,6 +886,7 @@ class GroupCoordinator:
                 and self.qr_comm is None
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
+                and self.host_shm_ar_comm is None
                 and pynccl_comm is None
             ):
                 inplace_all_reduce(input_, group_name=self.unique_name)
@@ -1110,6 +1140,12 @@ class GroupCoordinator:
         ):
             return "torch_symm_mem"
         if (
+            self.host_shm_ar_comm is not None
+            and not self.host_shm_ar_comm.disabled
+            and self.host_shm_ar_comm.should_host_shm_ar(input_)
+        ):
+            return "host_shm"
+        if (
             is_in_tc_piecewise_cuda_graph()
             and self.get_available_pynccl_comm() is not None
         ):
@@ -1166,7 +1202,8 @@ class GroupCoordinator:
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
-        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
+        host_shm_ar_comm = self.host_shm_ar_comm
+        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, host_shm_ar_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
             out = ca_comm.custom_all_reduce(input_)
@@ -1181,6 +1218,9 @@ class GroupCoordinator:
             out = pymscclpp_comm.all_reduce(input_)
         elif outplace_all_reduce_method == "pcie_ipc":
             return self.pcie_ipc_comm.pcie_ipc_all_reduce(input_)
+        elif outplace_all_reduce_method == "host_shm":
+            assert not host_shm_ar_comm.disabled
+            out = host_shm_ar_comm.host_shm_all_reduce(input_)
         elif outplace_all_reduce_method == "pynccl":
             with pynccl_comm.change_state(enable=True):
                 out = pynccl_comm.outplace_all_reduce(input_)
