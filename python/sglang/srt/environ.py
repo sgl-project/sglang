@@ -351,12 +351,6 @@ class Envs:
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
-    # Multimodal output encoding
-    # ===================================================================
-    # Opt into in-process CPU MP4 encoding instead of the FFmpeg subprocess.
-    SGLANG_USE_PYAV_VIDEO_ENCODER = EnvBool(False)
-
-    # ===================================================================
     # Model configuration, discovery, and weight loading
     # ===================================================================
     SGLANG_USE_MODELSCOPE = EnvBool(False)
@@ -2202,6 +2196,8 @@ class Envs:
     # For pre-tokenized (list[int]) multimodal prompts,
     # preserve the user's original tokens to avoid retokenization drift.
     SGLANG_MM_AVOID_RETOKENIZE = EnvBool(True)
+    # Opt into in-process CPU MP4 encoding instead of the FFmpeg subprocess.
+    SGLANG_USE_PYAV_VIDEO_ENCODER = EnvBool(False)
 
     # ===================================================================
     # Unlimited-OCR v2
