@@ -19,6 +19,7 @@ def apply_token_bitmask_inplace_kernel(
     vocab_size,
     logits_strides,
     bitmask_strides,
+    bitmask_width,
     NUM_SMS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -50,6 +51,9 @@ def apply_token_bitmask_inplace_kernel(
     bitmask_strides : int
         Stride between rows in the bitmask tensor.
 
+    bitmask_width : int
+        Number of packed int32 elements per row in the bitmask tensor.
+
     NUM_SMS : int
         Number of streaming multiprocessors to use.
 
@@ -63,13 +67,15 @@ def apply_token_bitmask_inplace_kernel(
         row_id = work_id // num_blocks
         block_offset = (work_id % num_blocks) * BLOCK_SIZE
         batch_id = row_id if indices_ptr is None else tl.load(indices_ptr + row_id)
+        batch_id = batch_id.to(tl.int64)
         offsets = block_offset + tl.arange(0, BLOCK_SIZE)
         bitmask_offsets = block_offset // 32 + tl.arange(0, BLOCK_SIZE // 32)
         vocab_mask = offsets < vocab_size
-        packed_bitmask_mask = bitmask_offsets < bitmask_strides
+        packed_bitmask_mask = bitmask_offsets < bitmask_width
         packed_bitmask = tl.load(
             bitmask_ptr + batch_id * bitmask_strides + bitmask_offsets,
             packed_bitmask_mask,
+            other=-1,
         )
         bitmask = ((packed_bitmask[:, None] >> (tl.arange(0, 32)[None, :])) & 1) == 0
         bitmask = bitmask.reshape(BLOCK_SIZE)
@@ -93,13 +99,27 @@ def apply_token_bitmask_inplace_triton(
     # Check input dtype
     assert bitmask.dtype == torch.int32, "bitmask must be of type int32"
 
-    # Check input tensor shapes.
-    logits_shape = logits.shape
-    bitmask_shape = bitmask.shape
+    # Check input tensor shapes and inner contiguity.
+    assert logits.ndim in (1, 2), f"logits must be 1D or 2D, got {logits.ndim}D"
+    assert bitmask.ndim in (1, 2), f"bitmask must be 1D or 2D, got {bitmask.ndim}D"
     if logits.ndim == 1:
-        logits_shape = (1, logits_shape[0])
+        logits_shape = (1, logits.shape[0])
+        logits_row_stride = logits.shape[0]
+    else:
+        logits_shape = logits.shape
+        logits_row_stride = logits.stride(0)
     if bitmask.ndim == 1:
-        bitmask_shape = (1, bitmask_shape[0])
+        bitmask_shape = (1, bitmask.shape[0])
+        bitmask_row_stride = bitmask.shape[0]
+    else:
+        bitmask_shape = bitmask.shape
+        bitmask_row_stride = bitmask.stride(0)
+    assert logits_shape[1] <= 1 or logits.stride(-1) == 1, (
+        f"logits last dimension must be contiguous, got stride {logits.stride(-1)}"
+    )
+    assert bitmask_shape[1] <= 1 or bitmask.stride(-1) == 1, (
+        f"bitmask last dimension must be contiguous, got stride {bitmask.stride(-1)}"
+    )
 
     required_bitmask_width = (logits_shape[1] + BITS_PER_BLOCK - 1) // BITS_PER_BLOCK
     assert required_bitmask_width >= bitmask_shape[1], (
@@ -109,8 +129,11 @@ def apply_token_bitmask_inplace_triton(
 
     vocab_size = min(logits_shape[1], bitmask_shape[1] * BITS_PER_BLOCK)
 
-    num_rows = None
-    if isinstance(indices, list) or isinstance(indices, torch.Tensor):
+    if isinstance(indices, torch.Tensor):
+        assert indices.ndim == 1, f"indices must be 1D, got {indices.ndim}D"
+        indices = indices.to(dtype=torch.int32, device=logits.device).contiguous()
+        num_rows = indices.shape[0]
+    elif isinstance(indices, list):
         indices = torch.tensor(indices, dtype=torch.int32, device=logits.device)
         num_rows = indices.shape[0]
     else:
@@ -119,6 +142,9 @@ def apply_token_bitmask_inplace_triton(
         )
         num_rows = logits_shape[0]
 
+    if num_rows == 0 or vocab_size == 0:
+        return
+
     if NUM_SMS > 0:
         grid = (NUM_SMS,)
     else:
@@ -126,16 +152,19 @@ def apply_token_bitmask_inplace_triton(
         grid = (num_rows * num_blocks,)
         NUM_SMS = triton.next_power_of_2(grid[0])
 
+    num_warps = min(32, max(1, BLOCK_SIZE // 32 // max(1, 16 // logits.element_size())))
+
     apply_token_bitmask_inplace_kernel[grid](
         logits,
         bitmask,
         indices,
         num_rows,
         vocab_size,
-        logits_shape[1],
+        logits_row_stride,
+        bitmask_row_stride,
         bitmask_shape[1],
         NUM_SMS,
         BLOCK_SIZE,
-        num_warps=BLOCK_SIZE // 32 // (16 // logits.element_size()),
+        num_warps=num_warps,
         num_stages=3,
     )
