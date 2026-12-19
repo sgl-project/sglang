@@ -10,6 +10,7 @@ import multiprocessing as mp
 import queue
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 import torch
@@ -303,6 +304,35 @@ class TestCudaIpcTransport(CustomTestCase):
             self.assertEqual(pool.active_lease_count, 0)
             self.assertIs(items[0].feature, features[0])
             self.assertIs(items[1].feature, features[1])
+        finally:
+            pool.shutdown()
+
+    def test_host_copy_in_new_thread_waits_for_producer_and_returns_lease(self):
+        pool = MmItemMemoryPool(
+            memory_size=1 << 20,
+            recycle_interval=0.01,
+            base_gpu_id=0,
+            consumer_count=1,
+        )
+        try:
+            source = torch.randn(64, 64, device="cuda")
+            producer = torch.cuda.Stream()
+            producer.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(producer):
+                # Delay the producer; a copy without the ready wait reads stale bytes.
+                torch.cuda._sleep(200_000_000)
+                proxy = pool.wrap_tensor(source, use_pool_handle_cache=True)
+
+            # The tokenizer copies in an executor thread, which has no CUDA context.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                host = executor.submit(pool.move_proxy_to_host, proxy).result()
+
+            self.assertFalse(host.is_cuda)
+            self.assertTrue(torch.equal(host, source.cpu()))
+            deadline = time.monotonic() + 5
+            while pool.active_lease_count and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(pool.active_lease_count, 0)
         finally:
             pool.shutdown()
 

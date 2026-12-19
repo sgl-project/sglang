@@ -17,16 +17,21 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    compute_local_num_token_non_padded,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
+    rebind_eager_tail_moe_counts,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -108,15 +113,31 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         backend.model_runner = SimpleNamespace(spec_algorithm=SpeculativeAlgorithm.NONE)
         return backend
 
-    def _both(self, extend_lens, capacity, starts=None, full=False):
+    def _both(
+        self, extend_lens, capacity, starts=None, full=False, prefix=None, resets=None
+    ):
+        """prefix: cached prefix per request. A hit whose SWA window this step
+        resets (resets, default all) reaches the forward batch with its last
+        window of the prefix folded in front of its extend, as the worker's
+        fold_encoder_swa_replay builds it after the vote."""
         hidden = CaptureHiddenMode.FULL if full else CaptureHiddenMode.NULL
-        forward_batch = _batch(extend_lens, starts, capture=hidden)
+        prefix = prefix or [0] * len(extend_lens)
+        resets = resets if resets is not None else [True] * len(extend_lens)
+        replay = [min(p, SWA_WINDOW) if r else 0 for p, r in zip(prefix, resets)]
+        forward_batch = _batch(
+            [n + r for n, r in zip(extend_lens, replay)],
+            None if starts is None else [s + r for s, r in zip(starts, replay)],
+            capture=hidden,
+        )
         forward_batch.seq_lens_cpu = torch.tensor([400] * len(extend_lens))
         schedule_batch = SimpleNamespace(
             extend_lens=extend_lens,
             extend_logprob_start_lens=starts,
             return_logprob=starts is not None,
             reqs=[SimpleNamespace(return_hidden_states_mode=hidden)] * len(extend_lens),
+            forward_mode=ForwardMode.EXTEND,
+            prefix_lens=prefix,
+            encoder_swa_reset=resets,
         )
         backend = self._backend(capacity)
         with (
@@ -140,6 +161,70 @@ class TestPrefillGraphTailCapacity(CustomTestCase):
         self.assertFalse(self._both([300, 300], 256, starts=[0, 300]))
         self.assertTrue(self._both([300, 300], 428, starts=[0, 300]))
         self.assertFalse(self._both([300], 256, full=True))
+
+    def test_folded_replay_rows_count_against_the_tail_block(self):
+        # Prompt-logprob hits on a 1024-token prefix: their 250-row extends fit
+        # a 512-row block, but the folded extends (each hit's 128 replay rows in
+        # front) do not. Every rank must see that at vote time.
+        hits = dict(starts=[0, 0], prefix=[1024, 1024])
+        self.assertFalse(self._both([250, 250], 512, **hits))
+        self.assertTrue(self._both([250, 250], 756, **hits))
+        # Requests that keep their window fold nothing.
+        self.assertTrue(self._both([250, 250], 512, resets=[False, False], **hits))
+        # Without prompt readers a tail stays one window, folded or not.
+        self.assertTrue(self._both([2, 2], 256, prefix=[1024, 1024]))
+
+    def test_graph_vote_keeps_replay_with_its_request(self):
+        # Only the first request needs its whole extend for prompt logprobs.
+        # Replay on the second request still leaves just one SWA window there.
+        batch = dict(starts=[0, 250], prefix=[1024, 1024])
+        self.assertTrue(self._both([250, 250], 384, resets=[False, True], **batch))
+        self.assertFalse(self._both([250, 250], 384, resets=[True, False], **batch))
+
+
+class TestEagerTailMoeBounds(CustomTestCase):
+    def setUp(self):
+        self.enterContext(get_context().override_server_args())
+        self.enterContext(
+            patch.object(get_flags().moe, "a2a_backend", MoeA2ABackend.MEGAMOE)
+        )
+
+    def test_tp_to_ep_mask_follows_the_compacted_tail(self):
+        # The full extend's padded width gives the last TP rank only 30 real
+        # rows. After replay compacts it to 128 rows, every rank owns 32.
+        for full_rows, tail_lens, shard_counts in (
+            (129, [128], [32, 32, 32, 32]),
+            (130, [128, 1], [33, 32, 32, 32]),
+        ):
+            for rank, expected in enumerate(shard_counts):
+                with (
+                    self.subTest(full_rows=full_rows, rank=rank),
+                    get_parallel().override(
+                        tp_size=4,
+                        tp_rank=rank,
+                        attn_tp_size=4,
+                        attn_tp_rank=rank,
+                        moe_ep_size=4,
+                        moe_ep_rank=rank,
+                    ),
+                ):
+                    global_count = torch.tensor(full_rows, dtype=torch.int32)
+                    local_count = compute_local_num_token_non_padded(
+                        global_count, 132, sharded=True
+                    )
+                    batch = SimpleNamespace(
+                        global_num_token_non_padded_cpu=full_rows,
+                        global_num_token_non_padded=global_count,
+                        num_token_non_padded=local_count,
+                    )
+                    rebind_eager_tail_moe_counts(batch, tail_lens)
+                    self.assertEqual(batch.num_token_non_padded.item(), expected)
+                    self.assertEqual(
+                        batch.global_num_token_non_padded.item(), sum(tail_lens)
+                    )
+                    self.assertEqual(
+                        batch.global_num_token_non_padded_cpu, sum(tail_lens)
+                    )
 
 
 class TestTailReadersCheck(CustomTestCase):

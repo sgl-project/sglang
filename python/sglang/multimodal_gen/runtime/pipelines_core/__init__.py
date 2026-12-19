@@ -66,6 +66,7 @@ def build_pipeline(
             model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=server_args.revision,
         )
         pipeline_cls = model_info.pipeline_cls
         logger.info(f"Using pipeline from model_index.json: {pipeline_cls.__name__}")
