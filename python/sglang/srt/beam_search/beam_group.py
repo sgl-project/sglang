@@ -105,6 +105,7 @@ class BeamGroup:
         # Set once by the coordinator when the group leaves the live set
         # (finish / abort / dead-leader); guards double bookkeeping.
         self.retired = False
+        self.cache_prompt_on_finish = False
 
         # Scheduler wiring, filled in from outside the search core. Members have
         # no Req, so their seq len and KV lengths are implied by the leader's.

@@ -305,8 +305,9 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         neutral.no_stop_trim = user_params.no_stop_trim
         req.sampling_params = neutral
         req.beam_group = group
-        # The leader's decode suffix is a beam path, never a tree entry; this
-        # also skips the prefill-time unfinished insert.
+        # Preserve request-level exclusions (e.g. embedding overrides). Keep
+        # insertion off while any row may still hold a beam-specific suffix.
+        group.cache_prompt_on_finish = not req.skip_radix_cache_insert
         req.skip_radix_cache_insert = True
         self._num_live_groups += 1
         return None
@@ -647,6 +648,17 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
             leader.finish_outside_step(FINISH_LENGTH(length=group.num_committed))
         self._free_member_rows(group)
         self._retire_group(group)
+        # Only a normal finish can give the prompt back to the cache. The
+        # regular release path owns checkpointing, deduplication and unlock.
+        if (
+            group.cache_prompt_on_finish
+            and leader.discard_output_reason is None
+            and group.all_rows is None
+            and leader.kv.kv_committed_len == group.prompt_len
+            and leader.kv.kv_allocated_len == group.prompt_len
+            and self.tree_cache.supports_prefix_sharing()
+        ):
+            leader.skip_radix_cache_insert = False
 
     def _abort_group(self, group: BeamGroup) -> None:
         group.state = BeamGroupState.FINISHED
