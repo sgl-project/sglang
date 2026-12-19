@@ -24,12 +24,17 @@ def _rotary_embedding_kernel(
     num_heads,
     head_size,
     num_tokens,
-    stride_out_bt,
+    stride_out_batch,
+    stride_out_token,
     stride_out_head,
-    stride_x_bt,
+    stride_out_dim,
+    stride_x_batch,
+    stride_x_token,
     stride_x_head,
+    stride_x_dim,
     stride_cos_row,
     stride_sin_row,
+    FLAT_BATCH: tl.constexpr,
     BLOCK_HEADS: tl.constexpr,
     BLOCK_HS_HALF: tl.constexpr,
 ):
@@ -43,10 +48,16 @@ def _rotary_embedding_kernel(
     head_mask = head_offsets < num_heads
 
     head_size_half = head_size // 2
-    x_row_ptrs = x_ptr + bt_idx * stride_x_bt + head_offsets[:, None] * stride_x_head
-    output_row_ptrs = (
-        output_ptr + bt_idx * stride_out_bt + head_offsets[:, None] * stride_out_head
-    )
+    if FLAT_BATCH:
+        x_ptr += bt_idx * stride_x_token
+        output_ptr += bt_idx * stride_out_token
+    else:
+        batch_idx = bt_idx // num_tokens
+        x_ptr += batch_idx * stride_x_batch + token_idx * stride_x_token
+        output_ptr += batch_idx * stride_out_batch + token_idx * stride_out_token
+
+    x_row_ptrs = x_ptr + head_offsets[:, None] * stride_x_head
+    output_row_ptrs = output_ptr + head_offsets[:, None] * stride_out_head
 
     for block_start in range(0, head_size_half, BLOCK_HS_HALF):
         offsets_half = block_start + tl.arange(0, BLOCK_HS_HALF)
@@ -59,8 +70,12 @@ def _rotary_embedding_kernel(
         offsets_x1 = 2 * offsets_half
         offsets_x2 = 2 * offsets_half + 1
 
-        x1_vals = tl.load(x_row_ptrs + offsets_x1[None, :], mask=mask, other=0.0)
-        x2_vals = tl.load(x_row_ptrs + offsets_x2[None, :], mask=mask, other=0.0)
+        x1_vals = tl.load(
+            x_row_ptrs + offsets_x1[None, :] * stride_x_dim, mask=mask, other=0.0
+        )
+        x2_vals = tl.load(
+            x_row_ptrs + offsets_x2[None, :] * stride_x_dim, mask=mask, other=0.0
+        )
 
         x1_fp32 = x1_vals.to(tl.float32)
         x2_fp32 = x2_vals.to(tl.float32)
@@ -70,12 +85,12 @@ def _rotary_embedding_kernel(
         o2_vals = tl.fma(x1_fp32, sin_fp32, x2_fp32 * cos_fp32)
 
         tl.store(
-            output_row_ptrs + offsets_x1[None, :],
+            output_row_ptrs + offsets_x1[None, :] * stride_out_dim,
             o1_vals.to(x1_vals.dtype),
             mask=mask,
         )
         tl.store(
-            output_row_ptrs + offsets_x2[None, :],
+            output_row_ptrs + offsets_x2[None, :] * stride_out_dim,
             o2_vals.to(x2_vals.dtype),
             mask=mask,
         )
@@ -86,16 +101,11 @@ def apply_rotary_embedding(
 ) -> torch.Tensor:
     output = torch.empty_like(x)
 
-    if x.dim() > 3:
-        bsz, num_tokens, num_heads, head_size = x.shape
-    else:
-        num_tokens, num_heads, head_size = x.shape
-        bsz = 1
-
+    # Packed image/text slices can have a gap between batches.
+    x_4d = x.unsqueeze(0) if x.dim() == 3 else x
+    output_4d = output.unsqueeze(0) if output.dim() == 3 else output
+    bsz, num_tokens, num_heads, head_size = x_4d.shape
     assert head_size % 2 == 0, "head_size must be divisible by 2"
-
-    x_reshaped = x.view(bsz * num_tokens, num_heads, head_size)
-    output_reshaped = output.view(bsz * num_tokens, num_heads, head_size)
 
     if interleaved and cos.shape[-1] == head_size:
         cos = cos[..., ::2].contiguous()
@@ -107,19 +117,22 @@ def apply_rotary_embedding(
     _rotary_embedding_kernel[
         lambda META: (bsz * num_tokens, triton.cdiv(num_heads, META["BLOCK_HEADS"]))
     ](
-        output_reshaped,
-        x_reshaped,
+        output_4d,
+        x_4d,
         cos,
         sin,
         num_heads,
         head_size,
         num_tokens,
-        output_reshaped.stride(0),
-        output_reshaped.stride(1),
-        x_reshaped.stride(0),
-        x_reshaped.stride(1),
+        *output_4d.stride(),
+        *x_4d.stride(),
         cos.stride(0),
         sin.stride(0),
+        FLAT_BATCH=bsz == 1
+        or (
+            x_4d.stride(0) == num_tokens * x_4d.stride(1)
+            and output_4d.stride(0) == num_tokens * output_4d.stride(1)
+        ),
     )
 
     return output
