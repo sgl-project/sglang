@@ -1352,6 +1352,9 @@ class Envs:
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
     SGLANG_ROCM_DISABLE_LINEARQUANT = EnvBool(False)
+    # gfx942 DSA sparse decode from a prebuilt code object
+    # (kernels/ops/attention/dsa/dsa_sparse_gfx942), bit-identical to TileLang.
+    SGLANG_ROCM_DSA_SPARSE_GFX942 = EnvBool(True)
     USE_ROCM_AITER_ROPE_BACKEND = EnvStr("0")
     # Enable dual-stream MoE (shared experts vs routed experts) on the
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
