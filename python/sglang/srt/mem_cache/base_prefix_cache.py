@@ -348,6 +348,7 @@ class InitLoadBackParams:
     host_hit_length: int
     mem_quota: Optional[int] = None
     req: Optional[Req] = None
+    min_load_back_tokens: Optional[int] = None
 
 
 class MatchResult(NamedTuple):
