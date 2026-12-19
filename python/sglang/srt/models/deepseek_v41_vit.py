@@ -1,5 +1,6 @@
 """DeepSeek-V4.1 vision tower and aligner."""
 
+import itertools
 from functools import lru_cache
 
 import torch
@@ -58,6 +59,7 @@ class Attention(VisionAttention):
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
             use_data_parallel=True,
+            flatten_batch=True,
             customized_position_embedding_applier=apply_vision_rotary,
         )
 
@@ -73,6 +75,11 @@ class Attention(VisionAttention):
             .forward(
                 x,
                 position_embeddings=(cos, sin),
+                cu_seqlens=(
+                    metadata.cu_seqlens
+                    if self.qkv_backend_name in ("sdpa", "amx_attn")
+                    else None
+                ),
                 forward_metadata=metadata,
             )
             .squeeze(0)
@@ -129,6 +136,40 @@ class ViT(nn.Module):
             torch.tensor([0, x.shape[0]], dtype=torch.int32),
             x.device,
             max_seqlen=x.shape[0],
+        )
+        for block in self.blocks:
+            x = block(x, cos, sin, metadata)
+        return self.norm(x)
+
+    def forward_packed(
+        self, patches: torch.Tensor, grids: list[tuple[int, int]]
+    ) -> torch.Tensor:
+        if not grids:
+            return patches.new_empty((0, self.norm.weight.shape[0]))
+        if len(grids) == 1:
+            return self.forward(patches, int(grids[0][0]), int(grids[0][1]))
+
+        seq_lens = [int(h) * int(w) for h, w in grids]
+        if (
+            any(seq_len <= 0 for seq_len in seq_lens)
+            or sum(seq_lens) != patches.shape[0]
+        ):
+            raise ValueError(
+                "packed vision patches must match positive grid token counts"
+            )
+
+        x = self.patch_embed(patches)
+        rope = [
+            get_vision_cos_sin(int(h), int(w), self.rope_dim, self.rope_theta)
+            for h, w in grids
+        ]
+        cos = torch.cat([cos for cos, _ in rope], dim=0).to(x.device)
+        sin = torch.cat([sin for _, sin in rope], dim=0).to(x.device)
+        cu_seqlens = torch.tensor(
+            [0, *itertools.accumulate(seq_lens)], dtype=torch.int32
+        )
+        metadata = prepare_vision_attention_metadata(
+            cu_seqlens, x.device, max_seqlen=max(seq_lens)
         )
         for block in self.blocks:
             x = block(x, cos, sin, metadata)
