@@ -602,13 +602,18 @@ class PrefillAdder:
         grid = self.mamba_chunk_grid
         return max(limit // grid * grid, min(grid, remaining))
 
+    def _at_prefill_request_limit(self) -> bool:
+        limit = self.prefill_max_requests
+        return limit is not None and len(self.can_run_list) >= limit
+
     @capacity_decision
     def budget_state(self):
         no_token = self.chunked_req_waits or not self.memory_budget.admits_more()
         if no_token:
             return AddReqResult.NO_TOKEN
 
-        if self.rem_input_tokens <= 0:
+        # End the pass before the scheduler matches the next request's prefix.
+        if self.rem_input_tokens <= 0 or self._at_prefill_request_limit():
             return AddReqResult.OTHER
 
         if self.dllm_config is not None:
@@ -1291,7 +1296,7 @@ class PrefillAdder:
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
     ):
-        if (x := self.prefill_max_requests) is not None and len(self.can_run_list) >= x:
+        if self._at_prefill_request_limit():
             return AddReqResult.OTHER
 
         if self.chunked_req_waits:
