@@ -18,8 +18,10 @@ from xgrammar.structural_tag import (
     TriggeredTagsFormat,
 )
 
+from sglang.srt.constrained.json_schema_validation import validate_xgrammar_json_schema
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
-from sglang.srt.environ import envs
+from sglang.srt.environ import ToolStrictLevel, envs
+from sglang.srt.function_call import response_template_structural_tag as xml
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import (
     StreamingParseResult,
@@ -228,6 +230,8 @@ class HunyuanDetector(BaseFormatDetector):
         closing "}" is withheld until </tool_call> arrives.
     """
 
+    requires_native_tool_constraint = True
+
     _TYPE_ALIASES: Dict[str, str] = {
         "str": "string",
         "text": "string",
@@ -372,6 +376,17 @@ class HunyuanDetector(BaseFormatDetector):
             arg_schema = get_schema_properties(parameters).get(arg_key, {})
             if not isinstance(arg_schema, dict):
                 return {}
+            # Keep inferred enum/const types consistent with the native grammar.
+            if (
+                arg_schema
+                and "type" not in arg_schema
+                and (
+                    tool.function.strict
+                    or envs.SGLANG_TOOL_STRICT_LEVEL.get() >= ToolStrictLevel.PARAMETER
+                )
+            ):
+                parameters = xml.typed_parameters(parameters)
+                arg_schema = get_schema_properties(parameters)[arg_key]
             if _is_ref_type(arg_schema):
                 return _resolve_ref_type(arg_schema, parameters) or arg_schema
             return _resolve_union_ref_types(arg_schema, parameters) or arg_schema
@@ -839,12 +854,9 @@ class HunyuanDetector(BaseFormatDetector):
         )
         if tool_choice == "auto":
             block = TagFormat(begin=self.bot_token, content=calls, end=self.eot_token)
-            # Both openers must trigger the same single-call limit.
             suffix = TriggeredTagsFormat(
-                triggers=[self.bot_token]
-                if parallel_tool_calls
-                else [self.bot_token, self.tool_call_start_token],
-                tags=[block] if parallel_tool_calls else [block, *tags],
+                triggers=[self.bot_token, self.tool_call_start_token],
+                tags=[block, *tags],
                 stop_after_first=not parallel_tool_calls,
             )
         else:
@@ -900,9 +912,9 @@ class HunyuanDetector(BaseFormatDetector):
         parameters = tool.function.parameters or {}
         properties = parameters.get("properties") or {}
         required = parameters.get("required") or []
-        if properties or required:
-            # Values stay free text: the dialect writes them unquoted, so only
-            # the argument keys and their order can be constrained.
+        if tool.function.strict:
+            pairs = self._strict_arg_pairs(parameters)
+        elif properties or required:
             required_keys = [key for key in properties if key in required]
             required_keys += [key for key in required if key not in properties]
             pairs = [self._arg_pair(key) for key in required_keys]
@@ -922,7 +934,46 @@ class HunyuanDetector(BaseFormatDetector):
             end=self.tool_call_end_token,
         )
 
-    def _arg_pair(self, key: Optional[str]) -> Format:
+    def _strict_arg_pairs(self, parameters: dict) -> List[Format]:
+        validate_xgrammar_json_schema(parameters)
+        parameters = xml.typed_parameters(parameters)
+        properties = parameters.get("properties", {})
+        required = parameters.get("required", [])
+        if (
+            parameters.get("type", "object") != "object"
+            or set(parameters) - xml._ANNOTATIONS - xml._OBJECT_KEYWORDS
+            or not isinstance(parameters.get("additionalProperties", True), bool)
+            or not set(required).issubset(properties)
+        ):
+            raise ValueError("Unsupported strict Hunyuan tool parameter schema")
+        if not properties and parameters.get("additionalProperties", True):
+            return [StarFormat(content=self._arg_pair(None))]
+        pairs = []
+        for key, schema in properties.items():
+            value = xml._value_format(
+                schema, parameters, json_values=False, closers=self._structural_tokens
+            )
+            # Literal keys and enum/const values bypass free-text exclusions.
+            literals = [key, *(xml._string_choices(schema) or [])]
+            if (
+                value is None
+                or key != key.strip()
+                or any(
+                    token in text
+                    for text in literals
+                    for token in self._structural_tokens
+                )
+            ):
+                raise ValueError(
+                    f"Unsupported strict Hunyuan schema for argument {key!r}"
+                )
+            if value["type"] in ("any_text", "json_schema"):
+                value = {**value, "excludes": self._structural_tokens}
+            pair = self._arg_pair(key, value)
+            pairs.append(pair if key in required else OptionalFormat(content=pair))
+        return pairs or [ConstStringFormat(value="")]
+
+    def _arg_pair(self, key: Optional[str], value: Optional[dict] = None) -> Format:
         if key is None:
             key_format = self._free_text(
                 open_token=self.arg_key_start_token,
@@ -932,9 +983,10 @@ class HunyuanDetector(BaseFormatDetector):
             key_format = ConstStringFormat(
                 value=self.arg_key_start_token + key + self.arg_key_end_token
             )
-        value_format = self._free_text(
-            open_token=self.arg_value_start_token,
-            close_token=self.arg_value_end_token,
+        value_format = self._sequence(
+            ConstStringFormat(value=self.arg_value_start_token),
+            value or AnyTextFormat(excludes=self._structural_tokens),
+            ConstStringFormat(value=self.arg_value_end_token),
         )
         return self._sequence(
             key_format, self._newline(), value_format, self._newline()

@@ -36,6 +36,9 @@ _MAX_STEPS_PER_CHUNK = 1024
 class BaseFormatDetector(ABC):
     """Base class providing two sets of interfaces: one-time and streaming incremental."""
 
+    # A missing or overridden native tag would break a requested constraint.
+    requires_native_tool_constraint = False
+
     def __init__(self):
         # Streaming state management
         # Buffer for accumulating incomplete patterns that arrive across multiple streaming chunks

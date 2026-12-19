@@ -301,7 +301,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             batch, logits_output.hidden_states, source_rows, new_seq_lens
         )
         logits_output.hidden_states = None
-        result = GenerationBatchResult(
+        return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
@@ -311,12 +311,10 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             ),
             speculative_num_draft_tokens=self.block_size,
             new_seq_lens=new_seq_lens,
+            routed_experts_output=target_out.routed_experts_output,
+            indexer_topk_output=target_out.indexer_topk_output,
+            kv_weight_version_record=target_out.kv_weight_version_record,
         )
-        if verify is not None:
-            result.routed_experts_output = target_out.routed_experts_output
-            result.indexer_topk_output = target_out.indexer_topk_output
-            result.kv_weight_version_record = target_out.kv_weight_version_record
-        return result
 
     def _accept(self, *, candidates, next_token_logits, sampling_info, draft_input):
         if (
@@ -1087,17 +1085,27 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             topk=target_topk[:, source_rows],
             committed_len=new_seq_lens,
         )
+        if self._physical_ids:
+            for req in batch.reqs:
+                if req.kv.row_rebound:
+                    req.kv.row_rebound = False
 
     def _live_rows(self, batch: ScheduleBatch) -> torch.Tensor:
         """``[bs]`` whether each request's state was written for its current
         pool row, cache epoch and committed length; others draft nothing."""
         rows_cpu = batch.req_pool_indices_cpu
-        return self._state.live(
+        live = self._state.live(
             rows_cpu=rows_cpu,
             rows=batch.req_pool_indices,
             generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
             committed_len=batch.seq_lens,
         )
+        # Radix insertion can replace physical slots without reallocating the row.
+        if self._physical_ids:
+            for i, req in enumerate(batch.reqs):
+                if req.kv.row_rebound:
+                    live[i] = False
+        return live
 
     def _write_state(self, batch: ScheduleBatch, **values) -> None:
         rows_cpu = batch.req_pool_indices_cpu

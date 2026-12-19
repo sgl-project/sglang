@@ -510,5 +510,7 @@ class FunctionCallParser:
                 )
                 return ("json_schema", json_schema)
         except Exception as e:
+            if self.detector.requires_native_tool_constraint:
+                raise
             logger.error(f"Error getting structure constraint: {e}")
             return None

@@ -390,6 +390,23 @@ class TestHunyuanToolContracts(CustomTestCase):
                 ],
             )
 
+    def test_strict_argument_grammar_for_bare_and_wrapped_calls(self):
+        date, _, search = self.tools[:3]
+        date.function.parameters = {"type": "object", "additionalProperties": False}
+        date.function.strict = search.function.strict = True
+        valid = _hy4_call("search", [("query", "q"), ("count", "2")])
+        invalid = [
+            _hy4_call("search"),
+            _hy4_call("search", [("query", "q"), ("count", "oops")]),
+            _hy4_call("get_current_date", [("extra", "x")]),
+        ]
+        self._assert_accepts(self._grammar("auto"), [valid + self.date], invalid)
+        self._assert_accepts(
+            self._grammar("required"),
+            [_hy4_calls(valid, self.date)],
+            [_hy4_calls(call) for call in invalid],
+        )
+
     def test_bare_tool_call_non_streaming(self):
         call = "<tool_call>get_current_date<tool_sep></tool_call>"
         text = f"Checking. {call}Done."

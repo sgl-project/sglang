@@ -2645,6 +2645,27 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> ToolCallConstraint | None:
         """The tool-call constraint, serialized and cached across requests;
         response-template parsers build theirs per request."""
+        # Check before cache lookup: the client grammar is not part of the tag key.
+        if (
+            request.tool_choice == "auto"
+            and parser.detector.requires_native_tool_constraint
+            and (
+                not request.parallel_tool_calls or parser.constrains_auto_tool_choice()
+            )
+            and (
+                not allow_auto_structural_tag
+                or request.regex
+                or request.ebnf
+                or (
+                    request.response_format is not None
+                    and request.response_format.type != "text"
+                )
+            )
+        ):
+            raise ValueError(
+                "Automatic tool choice with strict tools or parallel_tool_calls=False "
+                "requires XGrammar without another output constraint."
+            )
         template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
         # The reasoning parser owns think tokens, so free text may hold them; template
         # tags exclude their own closers, which can be think literals (Beam's <|end|>).
