@@ -15,6 +15,9 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
     RMSNormScaleShift,
     ScaleResidualLayerNormScaleShift,
 )
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 H = 256
 
@@ -132,3 +135,7 @@ def test_has_sgl_kernel_op_probes_and_warns_once(monkeypatch):
         assert mock_logger.warning.call_count == 1
     finally:
         layernorm._has_sgl_kernel_op.cache_clear()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
