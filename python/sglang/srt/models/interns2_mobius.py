@@ -458,6 +458,9 @@ class InternS2MobiusLayerMlp(nn.Module):
             reduce_results=False,
             prefix=add_prefix("shared_expert", prefix),
         )
+        # Narrow gate_up: keep the shared expert off the QuACK prefill GEMM (see
+        # Qwen2MoeSparseMoeBlock).
+        self.shared_expert.dual_gemm.disable()
         self.shared_expert_gate = ReplicatedLinear(
             config.hidden_size,
             1,
