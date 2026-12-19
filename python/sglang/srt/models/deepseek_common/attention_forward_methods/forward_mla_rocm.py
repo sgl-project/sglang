@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.attention import mla_prep_gfx942
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -82,6 +83,7 @@ from sglang.srt.utils import (
     cdiv,
     get_bool_env_var,
     get_device_core_count,
+    is_gfx942_supported,
     print_warning_once,
 )
 from sglang.srt.utils.aiter import (
@@ -93,6 +95,7 @@ from sglang.srt.utils.aiter import (
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_mla_prep_gfx942 = _use_aiter and is_gfx942_supported()
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -463,6 +466,30 @@ def rocm_absorb_v_bmm(
         attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
 
     return attn_bmm_output
+
+
+def _mla_prep_gfx942(
+    attn: DeepseekV2AttentionMLA,
+    q_nope_out: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    positions: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    kv = get_token_to_kv_pool().layer_router.read(attn.attn_mqa.layer_id).key()
+    q = mla_prep_gfx942.try_mla_prep(
+        q_nope_out,
+        q_pe,
+        k_nope,
+        k_pe,
+        kv,
+        attn.rotary_emb.cos_cache,
+        attn.rotary_emb.sin_cache,
+        positions,
+        out_cache_loc,
+    )
+    return None if q is None else (q, kv)
 
 
 def _fused_rope_cat_and_cache(
@@ -1229,8 +1256,28 @@ class DeepseekMLARocmForwardMixin:
                 **(dict(topk_indices=topk_indices) if topk_indices is not None else {}),
             )
         else:
-            if self._skip_rope_for_aiter_fused_mla() or self._fuse_rope_for_gfx1250_mla(
-                forward_batch
+            if _use_mla_prep_gfx942 and self._skip_rope_for_aiter_fused_mla():
+                prep = None
+                if forward_batch.forward_mode.is_decode():
+                    prep = _mla_prep_gfx942(
+                        self,
+                        q_nope_out,
+                        q_pe,
+                        k_nope,
+                        k_pe,
+                        positions,
+                        forward_batch.out_cache_loc,
+                    )
+                if prep is None:
+                    q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+                    q = torch.cat([q_nope_out, q_pe], dim=-1)
+                    k = torch.cat([k_nope, k_pe], dim=-1)
+                else:
+                    q, k = prep
+                    save_kv_cache = False
+            elif (
+                self._skip_rope_for_aiter_fused_mla()
+                or self._fuse_rope_for_gfx1250_mla(forward_batch)
             ):
                 q, _, _, k = _fused_rope_cat_and_cache(
                     self,
@@ -1481,7 +1528,14 @@ class DeepseekMLARocmForwardMixin:
         # NoPE models (rotary_emb=None, e.g. Kimi-K3) have no rope for the
         # fused kernel to apply; keep both prepare and core on the plain path.
         return (
-            _use_aiter_gfx95
-            and self.current_attention_backend == "aiter"
+            self.current_attention_backend == "aiter"
             and self.rotary_emb is not None
+            and (
+                _use_aiter_gfx95
+                or (
+                    _use_mla_prep_gfx942
+                    and not self.use_dsa
+                    and mla_prep_gfx942.layer_supported(self)
+                )
+            )
         )
