@@ -438,6 +438,18 @@ class TestPromptSegments(_EncodeCase):
         fallback.assert_called_once()
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
+    def test_segments_without_token_ids_do_not_accumulate_in_cache(self):
+        """WhitespaceSplit drops whitespace, so these distinct keys cost zero tokens."""
+
+        def split_on_whitespace(backend):
+            backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+
+        tokenizer = _tokenizer(split_on_whitespace)
+        encoder = ppe._segment_encoder_for(tokenizer)
+        for length in range(1, 9):
+            self._assert_segments_match_encode(tokenizer, ["<|user|>", " " * length])
+        self.assertFalse(encoder.cache)
+
     def test_the_cache_keeps_to_its_token_budget(self):
         with (
             unittest.mock.patch.object(ppe, "_SEGMENT_CACHE_MAX_TOKENS", 40),
