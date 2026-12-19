@@ -101,6 +101,11 @@ _RECIPES: dict[str, dict] = {
         extra=[lambda: ((_t(6, 4), 2), {"dim": -1})],
     ),
     "split_with_sizes": dict(args=lambda: (_t(6, 4), [2, 4])),
+    "divide": dict(
+        args=lambda: (_t(4, 4), 4),
+        extra=[lambda: ((_t(2, 4), 2.5), {})],
+        rejects=[lambda: ((_t(4, 4), _positive(1, 4)), {})],
+    ),
     "embedding": dict(args=lambda: (_t(10, 4), _indices(6, 10))),
     "empty_like": dict(args=lambda: (_t(4, 6),), compare="shape"),
     "flatten": dict(
@@ -156,6 +161,10 @@ _RECIPES: dict[str, dict] = {
         ],
     ),
     "to_dtype": dict(args=lambda: (_t(4, 4), torch.float16), exclude={"non_blocking"}),
+    "unflatten": dict(
+        args=lambda: (_t(2, 6, 4), 1, [2, 3]),
+        extra=[lambda: ((_t(2, 6), -1, [3, -1]), {})],
+    ),
     "unsqueeze": dict(args=lambda: (_t(3, 4), 1)),
 }
 
@@ -323,6 +332,26 @@ def test_lowering_matches_eager_for_schema_variants(
             rtol=5e-3,
             msg=lambda default, name=name: f"lowering {name!r} diverged: {default}",
         )
+
+
+@pytest.mark.skipif(not _HAS_MLX_RUNTIME, reason="requires Torch 2.13 and MLX on MPS")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_reduced_precision_intermediates_round_once(dtype):
+    from sglang.srt.utils.tensor_bridge import mlx_to_torch, torch_to_mlx
+
+    # Near zero, rounding inside sigmoid can change a gate by one ULP. The
+    # cancellation case distinguishes FP32 accumulation from a low-precision sum.
+    logits = torch.linspace(-1, 1, 33, dtype=dtype)
+    streams = torch.tensor([[32768, 2, -32768, 0]], dtype=dtype)
+    numerator = torch.tensor([256], dtype=dtype)
+    for name, args, expected in (
+        ("divide", (torch_to_mlx(numerator), 257), numerator / 257),
+        ("silu", (torch_to_mlx(logits),), torch.nn.functional.silu(logits)),
+        ("sigmoid", (torch_to_mlx(logits),), logits.sigmoid()),
+        ("mean", (torch_to_mlx(streams), [-1]), streams.mean(-1)),
+    ):
+        actual = mlx_to_torch(_lower_mlx_node(name, args, {}), device="cpu")
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
