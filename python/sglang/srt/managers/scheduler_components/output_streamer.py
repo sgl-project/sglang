@@ -68,6 +68,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
 
 
+def _with_own_storage(tensor: torch.Tensor) -> torch.Tensor:
+    """Return ``tensor`` with storage sized to its own payload.
+
+    Pickle IPC serializes a tensor's whole backing storage, so a row view
+    into a dense batch tensor re-sends the entire batch once per request.
+    Clone only when the storage is larger than the logical payload, so
+    tensors that already own exact storage are passed through untouched.
+    """
+    if tensor.is_sparse:
+        return tensor
+    if tensor.untyped_storage().nbytes() <= tensor.numel() * tensor.element_size():
+        return tensor
+    return tensor.clone()
+
+
 class OutputSink(Enum):
     DETOKENIZER = auto()  # Python detokenizer: header once, then deltas
     TOKENIZER = auto()  # --skip-tokenizer-init: per-row route, no decoding
@@ -402,7 +417,7 @@ class SchedulerOutputStreamer:
                 finished_reasons.append(req.finished_reason.to_json())
                 if isinstance(req.embedding, torch.Tensor):
                     embeddings.append([])
-                    tensor_embeddings.append(req.embedding)
+                    tensor_embeddings.append(_with_own_storage(req.embedding))
                     has_tensor_embeddings = True
                 else:
                     embeddings.append(req.embedding)
@@ -423,19 +438,19 @@ class SchedulerOutputStreamer:
         # See paired receiver logic in tokenizer_manager.py.
         stacked_phs = None
         if has_phs:
-            all_have_phs = all(t is not None for t in phs_list)
-            if all_have_phs:
-                if len(phs_list) > 1 and all(
-                    t.shape == phs_list[0].shape for t in phs_list
-                ):
-                    # Stacked: single tensor, wrapped in a list.
-                    stacked_phs = [torch.stack(phs_list)]
-                else:
-                    # Non-stacked: 1 request, mixed shapes, or mixed None.
-                    stacked_phs = phs_list
+            if (
+                len(phs_list) > 1
+                and all(t is not None for t in phs_list)
+                and all(t.shape == phs_list[0].shape for t in phs_list)
+            ):
+                # Stacked: single tensor, wrapped in a list.
+                stacked_phs = [torch.stack(phs_list)]
             else:
-                # Non-stacked: some requests don't have PHS (None entries).
-                stacked_phs = phs_list
+                # Non-stacked: 1 request, mixed shapes, or mixed None.
+                # Row views must not carry the batch storage over IPC.
+                stacked_phs = [
+                    None if t is None else _with_own_storage(t) for t in phs_list
+                ]
 
         self.send_to_detokenizer.send_output(
             BatchEmbeddingOutput(
