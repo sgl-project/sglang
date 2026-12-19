@@ -137,7 +137,7 @@ impl ChatModel {
                 .map(|tokenizer| DeepSeekOutput::new(v41, tokenizer))
         };
         let (chat_encoding_spec, deepseek) = match formatter {
-            ChatFormatter::KimiK3 => (Some("kimi_k3"), None),
+            ChatFormatter::KimiK3(_) => (Some("kimi_k3"), None),
             ChatFormatter::DeepSeekV4(tokenizer) => (Some("dsv4"), deepseek(false, tokenizer)),
             ChatFormatter::DeepSeekV41(tokenizer) => (Some("dsv41"), deepseek(true, tokenizer)),
             _ => (None, None),
@@ -442,6 +442,17 @@ pub fn lower_chat(
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
+    if model.is_kimi_k3()
+        && let Some(thinking) = raw.get("thinking").filter(|v| !v.is_null())
+        && (!thinking.is_object()
+            || !thinking["type"].is_null()
+                && !matches!(
+                    thinking["type"].as_str(),
+                    Some("enabled" | "disabled" | "adaptive")
+                ))
+    {
+        return Err(Unsupported("invalid_kimi_thinking"));
+    }
     if UNSUPPORTED_FIELDS
         .iter()
         .any(|field| raw.get(*field).is_some_and(|v| v != false))
@@ -449,8 +460,10 @@ pub fn lower_chat(
             .get("messages")
             .and_then(Value::as_array)
             .is_some_and(|m| {
-                m.iter()
-                    .any(|m| has_tools_or_media(m) || has_reasoning_alias(m))
+                // Kimi's engine_message folds the assistant alias into reasoning_content.
+                m.iter().any(|m| {
+                    has_tools_or_media(m) || (!model.is_kimi_k3() && has_reasoning_alias(m))
+                })
             })
     {
         return Err(Unsupported("unsupported_chat_feature"));
@@ -772,8 +785,7 @@ fn has_tools_or_media(message: &Value) -> bool {
 }
 
 /// An assistant `reasoning` string, which `ChatCompletionMessageGenericParam`
-/// reads as `reasoning_content` when that is unset. The renderers read only
-/// `reasoning_content`.
+/// reads as `reasoning_content` when that is unset.
 pub fn has_reasoning_alias(message: &Value) -> bool {
     message["role"]
         .as_str()
@@ -1696,6 +1708,53 @@ mod tests {
                 "{messages}"
             );
         }
+    }
+
+    #[test]
+    fn kimi_validates_thinking_before_render() {
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        for thinking in [json!(true), json!({"type":"other"}), json!({"type":1})] {
+            let body = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":thinking});
+            let result = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                &model,
+                |_| panic!("invalid thinking reached render"),
+                None,
+            );
+            assert_eq!(result.err().unwrap().0, "invalid_kimi_thinking");
+        }
+    }
+
+    #[test]
+    fn kimi_lowers_reasoning_alias() {
+        let model = ChatModel {
+            chat_encoding_spec: Some("kimi_k3".into()),
+            ..ChatModel::default()
+        };
+        let body = json!({"model":"m","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","reasoning":"think","content":[
+                {"type":"text","text":"hel"},{"type":"text","text":"lo"}
+            ]},
+            {"role":"user","content":"again"}
+        ]});
+        let result = lower_chat(
+            &serde_json::to_vec(&body).unwrap(),
+            &OpenAiHeaders::default(),
+            &OpenAiSettings::default(),
+            &model,
+            |request| {
+                assert_eq!(request, &body);
+                Some(vec![1])
+            },
+            None,
+        );
+        assert!(result.is_ok());
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use dynamo_renderer::deepseek::v32::DeepSeekV32Formatter;
-use dynamo_renderer::{PromptFormatter, kimi_k3_formatter_for, native_formatter_for};
+use dynamo_renderer::kimi_k3::KimiVersion;
+use dynamo_renderer::{PromptFormatter, native_formatter_for};
 
 use super::legacy::infer_legacy_template_from_model_path;
 use super::loader::DeveloperErrors;
@@ -65,8 +66,9 @@ pub fn select_chat_formatter(
                 Err(error) => (None, Some(error)),
             };
         }
-        if kimi_k3_formatter_for(&model_type_lower, &display_name_lower, true).is_some() {
-            return (Some(ChatFormatter::KimiK3), None);
+        if let Some(version) = KimiVersion::detect(model_type_lower.as_deref(), &display_name_lower)
+        {
+            return (Some(ChatFormatter::KimiK3(version)), None);
         }
         if model_type_lower.as_deref() == Some("inkling_mm_model")
             && let Some(formatter) = native_formatter_for(&model_type_lower, &display_name_lower)

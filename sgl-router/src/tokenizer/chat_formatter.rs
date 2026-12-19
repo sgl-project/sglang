@@ -13,9 +13,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use dynamo_renderer::kimi_k3::KimiVersion;
 use dynamo_renderer::{
-    deepseek_formatter_for, kimi_k3_formatter_for, may_be_fix_tool_schema, ChatTemplate,
-    ContextMixins, OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt,
+    deepseek_formatter_for, may_be_fix_tool_schema, ChatTemplate, ContextMixins,
+    OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt,
 };
 use dynamo_tokenizers::{EncodeSegment, Tokenizer};
 use minijinja::Value;
@@ -201,7 +202,7 @@ impl ChatFormatter {
             .filter(|formatter| {
                 matches!(
                     formatter,
-                    ProcessorFormatter::Glm53(_)
+                    ProcessorFormatter::Glm53 { .. }
                         | ProcessorFormatter::MiniMaxM3 { .. }
                         | ProcessorFormatter::Qwen38 { .. }
                         | ProcessorFormatter::Step3p5 { .. }
@@ -234,13 +235,12 @@ impl ChatFormatter {
     /// tokenized with the checkpoint's chunked encoding.
     pub fn kimi_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
         let model_type = model_type.map(str::to_lowercase);
-        let PromptFormatter::OAI(formatter) =
-            kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
+        let version = KimiVersion::detect(model_type.as_deref(), &model_name(model_id))?;
         Some(Self {
-            formatter,
+            formatter: Arc::new(version.formatter(false)),
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
+            processor: Some(ProcessorFormatter::KimiK3(version)),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
@@ -322,7 +322,7 @@ impl ChatFormatter {
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        matches!(self.processor, Some(ProcessorFormatter::KimiK3(_)))
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -1421,6 +1421,30 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
+    }
+
+    #[test]
+    fn kimi_native_detects_k31() {
+        // `model_type` is authoritative; the name only decides without one.
+        for (model_type, model_id, k31) in [
+            (Some("kimi_k31"), "served-name", true),
+            (Some("kimi_k31"), "moonshotai/kimi-k3", true),
+            (Some("kimi_k3"), "moonshotai/Kimi-K3.1-Pro", false),
+            (None, "moonshotai/Kimi-K3.1-Pro", true),
+            (None, "moonshotai/kimi_k31", true),
+            (None, "moonshotai/Kimi-K3", false),
+        ] {
+            let enc = ChatFormatter::kimi_native(model_type, model_id).unwrap();
+            assert_eq!(
+                matches!(
+                    enc.processor,
+                    Some(ProcessorFormatter::KimiK3(KimiVersion::K31))
+                ),
+                k31,
+                "model_type={model_type:?} model_id={model_id}"
+            );
+        }
+        assert!(ChatFormatter::kimi_native(Some("llama"), "kimi-k3").is_none());
     }
 
     #[test]

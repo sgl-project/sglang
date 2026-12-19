@@ -885,15 +885,11 @@ through `/generate`; thinking follows the template's `enable_thinking` (on by de
 
 ## Kimi-K3
 
-Kimi-K3 renders through `rust/sglang-processor` (dynamo-render's XTML formatter
-with SGLang's request semantics) and is tokenized with the checkpoint's chunked
-tiktoken encoding; shapes the formatter renders differently go to the worker.
-`--tokenizer-backend fast` applies to its `tiktoken.model` and encodes about 15x
-faster than the default tiktoken-rs backend.
-`--tokenizer-path` accepts a
-local `tiktoken.model` or an HF repo id, whose `tiktoken.model`, `config.json`
-and `tokenizer_config.json` are downloaded when it has no `tokenizer.json`.
-With the cookbook's `kimi_k3` parsers, text chats are served through `/generate`.
+Kimi-K3 and Kimi-K3.1 use Dynamo's XTML formatter through `rust/sglang-processor` and the checkpoint's chunked tiktoken encoding. K3.1 (`model_type: kimi_k31`) shares K3's parsers and tokenizer. It joins text parts when the message has no reasoning and preserves the `medium` effort level, which the checkpoint rejects.
+
+With the cookbook's `kimi_k3` parsers, the router serves supported text chats through `/generate`. Requests that require the original JSON spelling of nested or floating-point tool arguments go to the worker.
+
+`--tokenizer-backend fast` applies to `tiktoken.model` and encodes about 15x faster than the default tiktoken-rs backend. `--tokenizer-path` accepts a local `tiktoken.model` or an HF repo ID. For repos without a `tokenizer.json`, the router downloads `tiktoken.model`, `config.json` and `tokenizer_config.json`.
 
 ## MiniMax-M3
 

@@ -43,6 +43,14 @@ pub(super) fn engine_message(message: Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_lowercase();
+    // `_reasoning_alias`: a prior turn's reasoning may arrive as `reasoning`;
+    // reasoning_content wins if both are given.
+    if role == "assistant"
+        && message.get("reasoning_content").is_none_or(Value::is_null)
+        && let Some(reasoning) = message.get("reasoning").filter(|v| v.is_string())
+    {
+        message.insert("reasoning_content".into(), reasoning.clone());
+    }
     let kept: &[&str] = if role == "user" {
         &["content"]
     } else {

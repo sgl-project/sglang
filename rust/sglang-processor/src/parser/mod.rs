@@ -200,6 +200,7 @@ impl ChatResponseProcessor {
                         index: decoded.choice as u32,
                         delta: chat_delta(None, Some(Role::Assistant), None, None),
                         finish_reason: None,
+                        token_ids: None,
                         logprobs: None,
                     }]);
                 }
@@ -215,6 +216,7 @@ impl ChatResponseProcessor {
                         index,
                         delta: chat_delta(None, None, None, Some(reasoning_text)),
                         finish_reason: None,
+                        token_ids: None,
                         logprobs: remaining_logprobs.take(),
                     });
                 }
@@ -223,6 +225,7 @@ impl ChatResponseProcessor {
                         index,
                         delta: chat_delta(Some(normal_text), None, None, None),
                         finish_reason: None,
+                        token_ids: None,
                         logprobs: remaining_logprobs.take(),
                     });
                 }
@@ -234,6 +237,7 @@ impl ChatResponseProcessor {
                             index,
                             delta: chat_delta(None, None, None, Some(reasoning_tail)),
                             finish_reason: None,
+                            token_ids: None,
                             logprobs: None,
                         });
                     }
@@ -242,6 +246,7 @@ impl ChatResponseProcessor {
                             index,
                             delta: chat_delta(Some(normal_tail), None, None, None),
                             finish_reason: None,
+                            token_ids: None,
                             logprobs: None,
                         });
                     }
@@ -254,6 +259,7 @@ impl ChatResponseProcessor {
                         index,
                         delta: chat_delta(None, None, None, None),
                         finish_reason,
+                        token_ids: None,
                         logprobs: remaining_logprobs,
                     }),
                 }

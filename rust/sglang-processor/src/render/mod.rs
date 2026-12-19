@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dynamo_protocols::types::ChatCompletionRequestMessage;
-use dynamo_renderer::kimi_k3::KimiK3Formatter;
+use dynamo_renderer::kimi_k3::KimiVersion;
 use dynamo_renderer::{OAIChatLikeRequest, OAIPromptFormatter, PromptFormatter, RenderedPrompt};
 use serde_json::Value;
 use thiserror::Error;
@@ -86,10 +86,13 @@ pub enum ChatFormatter {
     /// DeepSeek-V4.1 through deepseek-recipe, with the checkpoint tokenizer when known.
     DeepSeekV41(Option<Arc<DeepSeekTokenizer>>),
     /// GLM-5.3's Jinja template, which `render_request` renders as SGLang does.
-    Glm53(PromptFormatter),
+    Glm53 {
+        formatter: PromptFormatter,
+        message_context: String,
+    },
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
-    KimiK3,
+    KimiK3(KimiVersion),
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
@@ -151,7 +154,7 @@ impl ChatFormatter {
                 })
             }
             ChatFormatter::Beam { formatter, .. }
-            | ChatFormatter::Glm53(formatter)
+            | ChatFormatter::Glm53 { formatter, .. }
             | ChatFormatter::MiniMaxM3 { formatter, .. }
             | ChatFormatter::Qwen38 { formatter, .. }
             | ChatFormatter::Step3p5 { formatter, .. } => render_oai(formatter, request),
@@ -180,13 +183,12 @@ impl ChatFormatter {
                     },
                 )
             }
-            ChatFormatter::KimiK3 => {
-                KimiK3Formatter::new(true)
-                    .render_prompt(request)
-                    .map_err(|error| TemplateError::Renderer {
-                        message: error.to_string(),
-                    })
-            }
+            ChatFormatter::KimiK3(version) => version
+                .formatter(true)
+                .render_prompt(request)
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                }),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
@@ -240,10 +242,11 @@ impl ChatFormatter {
                     })
                     .map_err(RenderError::Failed)
             }
-            ChatFormatter::Glm53(formatter) => {
-                render_glm53(formatter, request, default_kwargs).map(text)
-            }
-            ChatFormatter::KimiK3 => render_kimi_k3(request, default_kwargs),
+            ChatFormatter::Glm53 {
+                formatter,
+                message_context,
+            } => render_glm53(formatter, message_context, request, default_kwargs).map(text),
+            ChatFormatter::KimiK3(version) => render_kimi_k3(request, default_kwargs, *version),
             ChatFormatter::MiniMaxM3 {
                 formatter,
                 xml_arguments,
@@ -408,8 +411,8 @@ impl ChatFormatter {
             | ChatFormatter::KimiK25 { .. }
             | ChatFormatter::DeepSeekV4(_)
             | ChatFormatter::DeepSeekV41(_)
-            | ChatFormatter::Glm53(_)
-            | ChatFormatter::KimiK3
+            | ChatFormatter::Glm53 { .. }
+            | ChatFormatter::KimiK3(_)
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
             | ChatFormatter::Step3p5 { .. } => None,
@@ -421,7 +424,7 @@ impl ChatFormatter {
     /// templates).
     pub fn always_thinks(&self) -> bool {
         match self {
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => true,
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53 { .. } => true,
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Step3p5 { thinking, .. } => {
@@ -465,7 +468,7 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { thinking, .. } => thinking
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
-            ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
+            ChatFormatter::KimiK3(_) => ThinkingTemplates::native(true, true)
                 .for_request(tools_enabled)
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
@@ -477,7 +480,7 @@ impl ChatFormatter {
                     .insert("thinking".into(), Value::Bool(enabled));
                 Some(enabled)
             }
-            ChatFormatter::Beam { .. } | ChatFormatter::Glm53(_) => Some(true),
+            ChatFormatter::Beam { .. } | ChatFormatter::Glm53 { .. } => Some(true),
             // M3 reads `thinking_mode`, which its reasoning parser resolves.
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }

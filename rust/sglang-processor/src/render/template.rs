@@ -66,14 +66,14 @@ impl ChatFormatter {
         let (messages, continuation) = match self {
             ChatFormatter::Legacy(_) => None,
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
-            ChatFormatter::KimiK3 if !continuing => None,
+            ChatFormatter::KimiK3(_) if !continuing => None,
             _ => last_assistant_message(request, continuing)?,
         }
         .unzip();
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Glm53(_)
+                | ChatFormatter::Glm53 { .. }
                 | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
                 | ChatFormatter::Step3p5 { .. }
@@ -244,7 +244,7 @@ mod tests {
     /// assistant turn off only to continue it.
     #[test]
     fn kimi_k3_trailing_assistant_message_is_only_continued() {
-        let formatter = ChatFormatter::KimiK3;
+        let formatter = ChatFormatter::KimiK3(dynamo_renderer::kimi_k3::KimiVersion::K3);
         let none = HashMap::new();
         let body = json!({"model": "m", "messages": trailing("Hel".into())});
         let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
