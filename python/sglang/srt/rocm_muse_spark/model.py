@@ -99,7 +99,10 @@ from sglang.srt.rocm_muse_spark import (
 )
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
+    PREFILL_QK_FUSED,
     QK_ROPE_CACHE,
+    offered_q_absmax,
+    prefill_qk_norm_rope_kv_write,
     qk_norm_rope_kv_write,
     qkv_proj_norm_rope_kv_write,
 )
@@ -826,6 +829,29 @@ class MuseSpark1xAttention(nn.Module):
             q, k = self.rotary_emb(positions, q, k)
         return q, k
 
+    def prefill_attention(
+        self,
+        positions: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """QK norm + RoPE and the attention of prefill rows (the Ulysses paths). With
+        SGLANG_ROCM_MUSE_PREFILL_QK_FUSED the norm / RoPE kernel also stores this step's FP8 K/V and hands the
+        extend its |q| maxima, so the attention layer must not store K/V again."""
+        fused = (
+            prefill_qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
+            if PREFILL_QK_FUSED and _USE_FUSED_QK_NORM
+            else None
+        )
+        if fused is None:
+            q, k = self.qk_norm_rope(positions, q, k)
+            return self.attn(q, k, v, forward_batch)
+        q, k, q_absmax, fp8_kv = fused
+        with offered_q_absmax(q, q_absmax, fp8_kv):
+            return self.attn(q, k, v, forward_batch, save_kv_cache=False)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -846,6 +872,7 @@ class MuseSpark1xAttention(nn.Module):
             if FUSED_QKV_CACHE and QK_ROPE_CACHE and _USE_FUSED_QK_NORM
             else None
         )
+        q_absmax = fp8_kv = None
         if projected is not None:
             q, k, v, o_gate = projected
             kv_written = True
@@ -879,8 +906,20 @@ class MuseSpark1xAttention(nn.Module):
                 if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
                 else None
             )
-            kv_written = fused_qk is not None
-            q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
+            prefill_fused = (
+                prefill_qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
+                if fused_qk is None and PREFILL_QK_FUSED and _USE_FUSED_QK_NORM
+                else None
+            )
+            kv_written = True
+            if prefill_fused is not None:
+                # Prefill (plain TP): norm / RoPE / FP8 K/V store / |q| maxima in one kernel.
+                q, k, q_absmax, fp8_kv = prefill_fused
+            elif fused_qk is not None:
+                q, k = fused_qk
+            else:
+                kv_written = False
+                q, k = self.qk_norm_rope(positions, q, k)
         defer = (
             _VERIFY_REDUCE_NORM_GATE
             and (
@@ -891,7 +930,8 @@ class MuseSpark1xAttention(nn.Module):
         )
         VERIFY_REDUCE_DEFERRAL.requested = defer
         try:
-            output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
+            with offered_q_absmax(q, q_absmax, fp8_kv):
+                output = self.attn(q, k, v, forward_batch, save_kv_cache=not kv_written)
         finally:
             VERIFY_REDUCE_DEFERRAL.requested = False
         state = VERIFY_REDUCE_DEFERRAL.take() if defer else None

@@ -719,8 +719,7 @@ def ulysses_attention(
         [attention.q_size, attention.kv_size, attention.kv_size, attention.q_size],
         dim=-1,
     )
-    q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = attention.prefill_attention(positions, q, k, v, forward_batch)
     out = attention._fused_o_norm_gate.forward(out, o_gate)
     # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
     out = _pad_rows(out, sp.padded)
@@ -792,8 +791,7 @@ def _ulysses_attention_local_gate(
     q, k, v = recv[: sp.num_tokens].split(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
-    q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = attention.prefill_attention(positions, q, k, v, forward_batch)
     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
     out = _pad_rows(out, sp.padded)
     heads = _all_to_all(out, group).view(world, rows, -1)
@@ -852,8 +850,7 @@ def _ulysses_attention_pipelined(
     q, k, v = recv.view(-1, recv.shape[-1])[: sp.num_tokens].split(
         [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
     )
-    q, k = attention.qk_norm_rope(positions, q, k)
-    out = attention.attn(q, k, v, forward_batch)
+    out = attention.prefill_attention(positions, q, k, v, forward_batch)
     out = _pad_rows(out, sp.padded)
     return _pipelined_o_projection(
         attention, out, gates, group, o_chunks=o_chunks, hidden=x.shape[1]
