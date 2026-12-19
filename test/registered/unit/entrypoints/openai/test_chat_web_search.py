@@ -66,6 +66,23 @@ class FakeBackend:
 class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
     """The request-independent security and protocol contract."""
 
+    async def test_search_only_sends_string_queries_to_the_backend(self):
+        """Non-string queries were sent as Python text instead of returning a tool error."""
+        backend = FakeBackend()
+        calls = [
+            ("bad", "web_search", '{"query": ["weather", "Paris"]}'),
+            ("number", "web_search", '{"query": 17}'),
+            ("text", "web_search", '{"query": " 17 "}'),
+        ]
+        bad, number, text = await web_tools.execute_web_tool_calls(
+            backend, calls, web_tools.WebToolConfig()
+        )
+
+        self.assertEqual(backend.calls, [("search", "17")])
+        self.assertIsNotNone(bad.error)
+        self.assertIsNotNone(number.error)
+        self.assertIsNone(text.error)
+
     async def test_the_policy_and_the_budget_bound_what_the_backend_is_asked(self):
         for url in (
             "https://user:pass@docs.sglang.io/page",

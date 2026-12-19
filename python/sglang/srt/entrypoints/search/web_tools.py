@@ -619,7 +619,8 @@ def _failed_backend_call(
 async def _execute_search(
     backend: SearchClient, call_id: str, args: dict[str, Any], config: WebToolConfig
 ) -> WebToolExecution:
-    query = str(args.get("query") or "").strip()
+    raw_query = args.get("query")
+    query = raw_query.strip() if isinstance(raw_query, str) else ""
     if not query:
         return _failed(call_id, "web_search requires a non-empty 'query' argument.")
     allowed_domains, blocked_domains = config.domains_for("search")
