@@ -244,20 +244,23 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
 
         self.assertEqual((normal, calls), ("", []))
 
-    def test_closed_invoke_rejects_nonstandard_json_constant(self):
-        text = _wrapped(_invoke("get_weather", '{"city": NaN}'))
+    def test_nonfinite_json_numbers(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", f'{{"city": {value}}}'))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(result.calls, [])
+                self.assertEqual(self._feed([text]), ("", []))
 
-        normal, calls = self._feed([text])
-
-        self.assertEqual((normal, calls), ("", []))
-
-    def test_nonstandard_xml_constant_falls_back_to_string(self):
-        text = _wrapped(_invoke("get_weather", _param("city", "false", "NaN")))
-
-        _, calls = self._feed([text])
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].parameters, '{"city": "NaN"}')
+    def test_nonfinite_xml_numbers_fall_back_to_strings(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", _param("city", "false", value)))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(calls[0].parameters), {"city": value})
 
     def test_malformed_first_invoke_does_not_create_flush_state(self):
         detector = DeepSeekV32Detector()

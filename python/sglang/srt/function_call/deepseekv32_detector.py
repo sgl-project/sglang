@@ -10,12 +10,9 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.function_call.utils import _parse_finite_float
 
 logger = logging.getLogger(__name__)
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 class DeepSeekV32Detector(BaseFormatDetector):
@@ -141,7 +138,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
         invoke_content_stripped = invoke_content.strip()
         if invoke_content_stripped.startswith("{"):
             parsed = json.loads(
-                invoke_content_stripped, parse_constant=_reject_json_constant
+                invoke_content_stripped,
+                parse_constant=_parse_finite_float,
+                parse_float=_parse_finite_float,
             )
             if not isinstance(parsed, dict):
                 raise ValueError("DeepSeek tool arguments must be a JSON object")
@@ -174,7 +173,9 @@ class DeepSeekV32Detector(BaseFormatDetector):
                 # Try to parse as JSON for other types
                 try:
                     parameters[param_name] = json.loads(
-                        param_value.strip(), parse_constant=_reject_json_constant
+                        param_value.strip(),
+                        parse_constant=_parse_finite_float,
+                        parse_float=_parse_finite_float,
                     )
                 except (json.JSONDecodeError, ValueError):
                     parameters[param_name] = param_value.strip()
