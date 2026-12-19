@@ -405,6 +405,7 @@ class OPTForCausalLM(nn.Module):
             (".qkv_proj", ".v_proj", "v"),
         ]
 
+    @torch.no_grad()
     def forward(
         self,
         input_ids: torch.Tensor,
