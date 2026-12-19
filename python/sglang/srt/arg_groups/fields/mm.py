@@ -108,6 +108,17 @@ class Mm(msgspec.Struct):
         "the model-specific default. SGLANG_IO_WORKERS remains supported as an "
         "environment override when this argument is 0.",
     ] = 0
+    mm_decode_slots: A[
+        int,
+        "Maximum number of requests whose decoded media may be held at once, "
+        "whether decoding or waiting for the multimodal processor. A higher "
+        "value overlaps decoding with processing at the cost of up to one more "
+        "decoded set in memory per slot. 0 selects the default: the processor "
+        "worker count, plus one when the processor's GPU temporaries are freed "
+        "between calls (2 with the CPU feature transport, 1 with CUDA IPC). "
+        "Applies to video requests of the Qwen-VL processors, Intern-S1-Pro "
+        "included; not used with --enable-token-space-processor.",
+    ] = 0
     allowed_media_domains: A[
         List[str],
         "Restrict client-supplied HTTP(S) image, video, and audio URLs to these "
