@@ -32,6 +32,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
+from sglang.srt.layers.quantization.kv_cache import add_kv_cache_quant_methods
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -112,6 +113,23 @@ def _mtp_quant_config(quant_config):
     return quant_config
 
 
+def _mtp_kv_cache_quant_config(quant_config):
+    """The quant config whose KV-cache method the MTP attention keeps.
+
+    `_mtp_quant_config` builds the MTP module of a ModelOpt checkpoint
+    unquantized when the checkpoint keeps it in BF16. The checkpoint's KV-cache
+    quantization still applies to the MTP attention, as it does to the
+    target's attention.
+    """
+    if (
+        quant_config is not None
+        and quant_config.get_name() in ("modelopt_fp4", "modelopt_mixed")
+        and _mtp_quant_config(quant_config) is None
+    ):
+        return quant_config
+    return None
+
+
 _EMBEDDING_WEIGHT_NAMES = (
     "model.embed_tokens.weight",
     "model.language_model.embed_tokens.weight",
@@ -157,6 +175,7 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
         prefix: str = "",
     ) -> None:
         nn.Module.__init__(self)
+        kv_cache_quant_config = _mtp_kv_cache_quant_config(quant_config)
         quant_config = self.own_quant_config(config, quant_config)
 
         self.is_multimodal = hasattr(config, "text_config")
@@ -185,6 +204,9 @@ class Qwen3_5ForCausalLMMTP(nn.Module):
             quant_config,
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
+        )
+        add_kv_cache_quant_methods(
+            self.model, kv_cache_quant_config, add_prefix("mtp", prefix)
         )
         self.fc = ReplicatedLinear(
             2 * config.hidden_size,
