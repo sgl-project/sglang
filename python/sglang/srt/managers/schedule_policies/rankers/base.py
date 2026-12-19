@@ -7,6 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
 
+from sglang.srt.mem_cache.unified_cache.swa_recompute import swa_recompute_fits_chunk
+from sglang.srt.runtime_context import get_schedule
+
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -41,12 +44,21 @@ MatchPlan = Union[NoMatch, QueueMatch, HeadWindowMatch]
 
 def prefill_work(tree_cache: BasePrefixCache, r: Req) -> int:
     """The prompt and output tokens of ``r`` not yet cached on device or staged
-    from storage, at least 1."""
+    from storage, at least 1. A feasible SWA replay replaces its recovered prefix."""
     cached = max(
         r.num_matched_prefix_tokens,
         tree_cache.staged_storage_prefix_end(r.cache_request_handle),
     )
-    return max(1, len(r.origin_input_ids) + len(r.output_ids) - cached)
+    work = len(r.origin_input_ids) + len(r.output_ids) - cached
+    if r.swa_recompute_hit_length:
+        chunk = get_schedule().chunked_prefill_size
+        if swa_recompute_fits_chunk(
+            chunk if chunk and chunk > 0 else None,
+            tree_cache.swa_recompute_len,
+            tree_cache.page_size,
+        ):
+            work += tree_cache.swa_recompute_len - r.swa_recompute_hit_length
+    return max(1, work)
 
 
 class BaseRanker:
