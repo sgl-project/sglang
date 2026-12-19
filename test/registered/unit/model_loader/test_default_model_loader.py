@@ -7,9 +7,11 @@ from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import safetensors.torch
 import torch
 
 import sglang.srt.model_loader.loader as loader_mod
+from sglang.srt.beam_search.trie_config import TRIE_OUTPUT_HEAD_FILENAME
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -18,7 +20,188 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class TestDefaultCheckpointSelection(CustomTestCase):
+    def setUp(self):
+        server_args = patch.object(loader_mod, "get_server_args", return_value=None)
+        server_args.start()
+        self.addCleanup(server_args.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = tmp.name
+        self.files = []
+        for role, value in (("main", 1.0), ("draft", 2.0)):
+            path = os.path.join(self.folder, f"{role}.safetensors")
+            safetensors.torch.save_file({role + ".weight": torch.tensor([value])}, path)
+            self.files.append(path)
+        self.config = SimpleNamespace(
+            model_path=self.folder, revision=None, hf_config=SimpleNamespace()
+        )
+        self.model = SimpleNamespace(
+            is_unused_checkpoint_weight=lambda name: not name.startswith("draft.")
+        )
+        self.loader = DefaultModelLoader(
+            LoadConfig(
+                load_format="safetensors",
+                model_loader_extra_config={"enable_multithread_load": False},
+            )
+        )
+
+    def test_ordinary_load_does_not_read_unused_shards(self):
+        with patch.object(
+            loader_mod,
+            "get_model",
+            return_value=SimpleNamespace(
+                weight_loader_disable_mmap=False,
+                weight_loader_prefetch_checkpoints=False,
+                weight_loader_prefetch_num_threads=1,
+                weight_loader_drop_cache_after_load=False,
+            ),
+        ):
+            loaded = dict(self.loader._get_all_weights(self.config, self.model))
+        self.assertEqual(set(loaded), {"draft.weight"})
+        torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_resolution_filters_before_startup_prefetch(self):
+        resolved = self.loader.resolve_model_weights(self.config, self.model)
+        self.assertEqual(resolved[0].weight_files, (self.files[1],))
+        with patch.object(loader_mod, "_prefetch_all_checkpoints") as prefetch:
+            self.loader.start_checkpoint_prefetch(resolved, num_threads=1)
+        prefetch.assert_called_once_with([self.files[1]], num_threads=1)
+
+    def test_model_index_options_preserve_draft_shard_selection(self):
+        for filename, weight, shard in (
+            ("model.safetensors.index.json", "main.weight", self.files[0]),
+            ("draft.safetensors.index.json", "draft.weight", self.files[1]),
+        ):
+            with open(os.path.join(self.folder, filename), "w") as f:
+                json.dump({"weight_map": {weight: os.path.basename(shard)}}, f)
+
+        for index_file in (None, "draft.safetensors.index.json"):
+            with self.subTest(index_file=index_file):
+                self.model.safetensors_index_file = index_file
+                resolved = self.loader.resolve_model_weights(self.config, self.model)
+                self.assertEqual(resolved[0].weight_files, (self.files[1],))
+                with patch.object(
+                    loader_mod,
+                    "get_model",
+                    return_value=SimpleNamespace(
+                        weight_loader_disable_mmap=False,
+                        weight_loader_prefetch_checkpoints=False,
+                        weight_loader_prefetch_num_threads=1,
+                        weight_loader_drop_cache_after_load=False,
+                    ),
+                ):
+                    loaded = dict(self.loader._get_all_weights(self.config, self.model))
+                self.assertEqual(set(loaded), {"draft.weight"})
+                torch.testing.assert_close(loaded["draft.weight"], torch.tensor([2.0]))
+
+    def test_unadapted_model_keeps_all_files(self):
+        resolved = self.loader.resolve_model_weights(self.config, SimpleNamespace())
+        self.assertEqual(set(resolved[0].weight_files), set(self.files))
+
+    def test_unadapted_deepseek_keeps_original_shards(self):
+        from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
+
+        model = DeepseekV2ForCausalLM.__new__(DeepseekV2ForCausalLM)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1)
+        for path, layer, value in zip(self.files, (0, 1), (1.0, 2.0)):
+            safetensors.torch.save_file(
+                {f"model.layers.{layer}.weight": torch.tensor([value])}, path
+            )
+        resolved = self.loader.resolve_model_weights(self.config, model)
+        self.assertEqual(set(resolved[0].weight_files), set(self.files))
+
+    def test_prefixed_secondary_source_is_not_filtered_in_wrong_name_domain(self):
+        source = DefaultModelLoader.Source.init_new(self.config, self.model)
+        source.prefix = "nested."
+        model = SimpleNamespace(secondary_weights=[source])
+        resolved = self.loader.resolve_model_weights(self.config, model)
+        self.assertEqual(set(resolved[1].weight_files), set(self.files))
+
+    def test_layer_remapping_preserves_original_file_list(self):
+        self.loader.load_config.draft_model_idx = 1
+        resolved = self.loader.resolve_model_weights(self.config, self.model)
+        self.assertEqual(set(resolved[0].weight_files), set(self.files))
+
+    def test_qwen_main_and_draft_select_their_own_shards(self):
+        from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
+        from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+        from sglang.srt.models.qwen3_moe import Qwen3MoeForCausalLM
+        from sglang.srt.models.qwen3_moe_mtp import Qwen3MoeForCausalLMMTP
+        from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
+        from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+        from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
+
+        for path, name, value in zip(
+            self.files,
+            ("model.layers.0.weight", "mtp.layers.0.weight"),
+            (1.0, 2.0),
+        ):
+            safetensors.torch.save_file({name: torch.tensor([value])}, path)
+        for main_cls, draft_cls in (
+            (Qwen3MoeForCausalLM, Qwen3MoeForCausalLMMTP),
+            (Qwen3NextForCausalLM, Qwen3NextForCausalLMMTP),
+            (Qwen3_5ForConditionalGeneration, Qwen3_5ForCausalLMMTP),
+            (Qwen4ExpForConditionalGeneration, Qwen4ExpForCausalLMMTP),
+        ):
+            for model_cls, expected in (
+                (main_cls, (self.files[0],)),
+                (draft_cls, (self.files[1],)),
+            ):
+                with self.subTest(model=model_cls.__name__):
+                    model = model_cls.__new__(model_cls)
+                    torch.nn.Module.__init__(model)
+                    resolved = self.loader.resolve_model_weights(self.config, model)
+                    self.assertEqual(resolved[0].weight_files, expected)
+
+    def test_pt_checkpoint_does_not_apply_safetensors_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "pytorch_model.pt")
+            torch.save({"target.weight": torch.ones(1)}, path)
+            model = SimpleNamespace(
+                is_unused_checkpoint_weight=lambda _: True,
+            )
+            loader = DefaultModelLoader(LoadConfig(load_format="pt"))
+            config = SimpleNamespace(
+                model_path=folder, revision=None, hf_config=SimpleNamespace()
+            )
+            resolved = loader.resolve_model_weights(config, model)
+            self.assertFalse(resolved[0].use_safetensors)
+            self.assertEqual(resolved[0].weight_files, (path,))
+
+
 class TestDefaultModelLoader(CustomTestCase):
+    def test_auto_excludes_sid_trie_before_selecting_checkpoint_format(self):
+        loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+        weights = {"model.weight": torch.ones(1)}
+        for filename in ("pytorch_model.bin", "model.safetensors"):
+            with (
+                self.subTest(filename=filename),
+                tempfile.TemporaryDirectory() as folder,
+            ):
+                safetensors.torch.save_file(
+                    {"root_token_ids": torch.tensor([0])},
+                    os.path.join(folder, TRIE_OUTPUT_HEAD_FILENAME),
+                )
+                checkpoint = os.path.join(folder, filename)
+                use_safetensors = filename.endswith(".safetensors")
+                if use_safetensors:
+                    safetensors.torch.save_file(weights, checkpoint)
+                else:
+                    torch.save(weights, checkpoint)
+
+                _, weight_files, selected_safetensors = loader._prepare_weights(
+                    model_name_or_path=folder,
+                    revision=None,
+                    fall_back_to_pt=False,
+                    verify_checksum=False,
+                )
+
+                self.assertEqual(weight_files, [checkpoint])
+                self.assertEqual(selected_safetensors, use_safetensors)
+
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""
         with tempfile.TemporaryDirectory() as model_path:
@@ -295,7 +478,9 @@ class TestModelOptLoaderSelection(CustomTestCase):
         ):
             with self.subTest(quantization=quantization):
                 model_config = SimpleNamespace(
-                    quantization=quantization, _is_already_quantized=lambda: True
+                    quantization=quantization,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                    _is_already_quantized=lambda: True,
                 )
                 self.assertIsInstance(
                     loader_mod.get_model_loader(LoadConfig(), model_config),
@@ -354,6 +539,7 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                 dtype=torch.float32,
                 quantization="modelopt_fp8",
                 _is_already_quantized=lambda: True,
+                is_lm_only=False,
             )
             loader = loader_mod.get_model_loader(
                 LoadConfig(load_format=LoadFormat.SHARDED_STATE), model_config
@@ -392,6 +578,37 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                         value.float(), expected[name].float(), rtol=0, atol=0
                     )
                 self.assertEqual(loaded.experts.intermediate_size_per_partition, 232)
+
+    def test_reload_uses_original_projection_sizes(self):
+        from safetensors.torch import save_file
+
+        from sglang.srt.runtime_context import get_parallel
+
+        model = self._model(is_gated=True, intermediate=232)
+        state = {k: v.clone() for k, v in model.state_dict().items()}
+        loaded = self._load(model, state)
+        key = "experts.w13_weight"
+        expected = loaded.state_dict()[key].float()
+        loaded.state_dict()[key].zero_()
+        loader = loader_mod.ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0),
+        ):
+            path = os.path.join(directory, "model-rank-0-part-0.safetensors")
+            config = SimpleNamespace(
+                model_path=directory, revision=None, is_lm_only=True
+            )
+            state["vision_tower.proj"] = torch.ones(4)
+            save_file(state, path)
+            loader.reload_weights(loaded, config)
+            torch.testing.assert_close(
+                loaded.state_dict()[key].float(), expected, rtol=0, atol=0
+            )
+            state[key] = state[key][:, :-2].contiguous()
+            save_file(state, path)
+            with self.assertRaisesRegex(ValueError, "Unexpected processed shard shape"):
+                loader.reload_weights(loaded, config)
 
     def test_padded_and_aligned_shards_round_trip(self):
         for is_gated in (False, True):
@@ -520,6 +737,45 @@ class TestModelOptFp8ProcessedShards(CustomTestCase):
                 state[key] = state[key][:, :, :-1].contiguous()
                 with self.assertRaisesRegex(ValueError, "processed shard shape"):
                     self._load(model, state)
+
+
+class TestGGUFConfigIsolation(CustomTestCase):
+    """Config isolation for nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB."""
+
+    def test_gemma4_name_mapping_does_not_select_a_transformers_attention_backend(self):
+        from types import SimpleNamespace
+
+        from transformers import Gemma4TextConfig
+
+        from sglang.srt.model_loader.loader import GGUFModelLoader
+
+        config = Gemma4TextConfig(
+            vocab_size=32,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=6,
+            num_kv_shared_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            global_head_dim=16,
+            hidden_size_per_layer_input=0,
+            per_layer_config=None,
+        )
+        before = config._attn_implementation
+        loader = GGUFModelLoader.__new__(GGUFModelLoader)
+        names = loader._get_gguf_weights_map(SimpleNamespace(hf_config=config))
+        self.assertEqual(names["token_embd.weight"], "model.embed_tokens.weight")
+        self.assertEqual(config._attn_implementation, before)
+        self.assertEqual(config.num_kv_shared_layers, 2)
+        self.assertEqual(
+            names["blk.5.layer_output_scale.weight"], "model.layers.5.layer_scalar"
+        )
+        for projection in ("k", "v"):
+            self.assertEqual(
+                names[f"blk.5.attn_{projection}.weight"],
+                f"model.layers.5.self_attn.{projection}_proj.weight",
+            )
 
 
 if __name__ == "__main__":
