@@ -174,7 +174,7 @@ def copy_all_layer_kv_cache_tiled(
     num_locs_upper: tl.constexpr,
     BYTES_PER_TILE: tl.constexpr,
 ):
-    """2D tiled kernel. Safe for in-place copy."""
+    """2D tiled kernel. Safe for in-place copy within a single launch when target rows are unique."""
     bid = tl.program_id(0)
     tid = tl.program_id(1)
 
@@ -198,6 +198,8 @@ def copy_all_layer_kv_cache_tiled(
 
     mask = mask_loc[:, None] & mask_byte[None, :]
     vals = tl.load(src_ptr, mask=mask)
+    # Load every source row in this byte tile before any warp overwrites it.
+    tl.debug_barrier()
     tl.store(tgt_ptr, vals, mask=mask)
 
 
