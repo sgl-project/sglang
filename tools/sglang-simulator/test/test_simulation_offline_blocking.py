@@ -55,6 +55,37 @@ def _run_mode(mode, tmp_path, config_path):
     return metrics, arrivals
 
 
+def test_peak_output_rate_skips_idle_seconds(monkeypatch):
+    from sglang_simulator.simulation import utils
+    from sglang_simulator.simulation.types import RequestStats
+
+    # Catch a dense per-second allocation without actually allocating it.
+    zeros = utils.np.zeros
+
+    def bounded_zeros(shape, *args, **kwargs):
+        if isinstance(shape, int):
+            assert shape < 1_000_000
+        return zeros(shape, *args, **kwargs)
+
+    monkeypatch.setattr(utils.np, "zeros", bounded_zeros)
+
+    def request(start, latencies):
+        return RequestStats(
+            created_time=start,
+            last_event_time=start + sum(latencies),
+            output_length=len(latencies),
+            gen_token_latencies=latencies,
+        )
+
+    # Anchor at the earliest arrival (0.5), regardless of input order.
+    # Tokens at 0.75, 1.0 and 1.25 share a bucket. 1.5 starts the next.
+    early = request(0.5, [0.25, 0.5, 0.25])
+    overlap = request(0.75, [0.25])
+    late = request(90 * 86400 + 0.5, [0.125, 0.25])
+    assert utils.calc_metrics([late, overlap, early])["max_output_tokens_per_s"] == 3.0
+    assert utils.calc_metrics([])["max_output_tokens_per_s"] == 0.0
+
+
 def test_request_rate_offline_matches_blocking(tmp_path):
     # Give both clocks the same batch latencies. Requests should overlap, with
     # enough time per token to measure scheduling independently of HTTP overhead.
