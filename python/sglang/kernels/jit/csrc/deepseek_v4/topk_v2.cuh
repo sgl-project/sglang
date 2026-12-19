@@ -243,12 +243,80 @@ SGL_DEVICE void trivial_transform(const TopKProblem& problem, const PageTransfor
   });
 }
 
+// Mode 2 resolves ties by group id, but atomic append still leaves the selected
+// groups in arbitrary order. Sort the staged logical ids before expanding them:
+// physical KV slots need not be monotonic. All KPOOL paths stage kMaxTopK ids.
+SGL_DEVICE void order_kpool_groups(int32_t* groups, uint32_t k, uint32_t length) {
+  static_assert(kMaxTopK == 2 * kBlockSize);
+  if (k <= 1) return;
+  const uint32_t tid = threadIdx.x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(USE_ROCM)
+  // GLM selects 512 groups. Use the spare staging slots for a membership
+  // bitmap and one count per warp. Each selected id is unique.
+  constexpr uint32_t kWords = 1024;
+  static_assert(kBlockSize == kWords && 512 + kWords + 32 <= kMaxTopK);
+  if (k <= 512 && length <= kWords * 32) {
+    const uint32_t lane = tid % 32;
+    const uint32_t warp = tid / 32;
+    auto bits = reinterpret_cast<uint32_t*>(groups + 512);
+    auto counts = bits + kWords;
+    bits[tid] = 0;
+    __syncthreads();
+    if (tid < k) {
+      const uint32_t id = groups[tid];
+      if (id < length) atomicOr(bits + id / 32, 1u << (id % 32));
+    }
+    __syncthreads();
+    uint32_t mask = bits[tid];
+    const uint32_t count = __popc(mask);
+    uint32_t prefix = count;
+#pragma unroll
+    for (uint32_t step = 1; step < 32; step <<= 1) {
+      const uint32_t other = __shfl_up_sync(0xffffffffu, prefix, step);
+      if (lane >= step) prefix += other;
+    }
+    if (lane == 31) counts[warp] = prefix;
+    __syncthreads();
+    if (__reduce_add_sync(0xffffffffu, counts[lane]) != k) return;
+    uint32_t pos = __reduce_add_sync(0xffffffffu, lane < warp ? counts[lane] : 0u) + prefix - count;
+    while (mask) {
+      groups[pos++] = tid * 32 + __ffs(mask) - 1;
+      mask &= mask - 1;
+    }
+    __syncthreads();
+    return;
+  }
+#endif
+  const uint32_t width = 1u << (32 - __clz(k - 1));
+  if (tid + k < width) groups[tid + k] = INT_MAX;
+  __syncthreads();
+
+  // In-place bitonic network. Each active thread owns one disjoint pair per stage.
+  for (uint32_t size = 2; size <= width; size <<= 1) {
+    for (uint32_t stride = size >> 1; stride; stride >>= 1) {
+      if (tid < width / 2) {
+        const uint32_t lo = 2 * tid - (tid & (stride - 1));
+        const uint32_t hi = lo + stride;
+        const int32_t a = groups[lo];
+        const int32_t b = groups[hi];
+        const bool ascending = (lo & size) == 0;
+        groups[lo] = ascending ? min(a, b) : max(a, b);
+        groups[hi] = ascending ? max(a, b) : min(a, b);
+      }
+      __syncthreads();
+    }
+  }
+}
+
 template <TopKMode kMode>
 SGL_DEVICE void paged_transform(const TopKProblem& problem, int32_t* out, const PageTransform& transform) {
   static_assert(kMode != TopKMode::INDICES, "paged_transform requires page-table output");
   static_assert(kMaxTopK % kBlockSize == 0);
   if constexpr (kMode == TopKMode::KPOOL) {
     const auto staged = problem.out;
+    if constexpr (impl::kDeterministic) {
+      order_kpool_groups(staged, problem.topk, problem.seq_len);
+    }
     return kpool_expand(problem.seq_len, problem.topk, out, transform, [staged](uint32_t r) { return staged[r]; });
   }
   constexpr uint32_t kNumElems = kMaxTopK / kBlockSize;
