@@ -118,6 +118,9 @@ _LOOPABLE_ARCHITECTURES: Dict[str, LayerCallContract] = {
     "Qwen3MoeForCausalLM": LayerCallContract(
         per_layer_args=("capture_output", "captured_last_layer_outputs")
     ),
+    "Qwen3_5ForConditionalGeneration": LayerCallContract(
+        per_layer_args=("captured_last_layer_outputs",)
+    ),
 }
 
 

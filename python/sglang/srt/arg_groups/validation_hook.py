@@ -284,12 +284,33 @@ def validate_training_free_loop(server_args: Any) -> None:
     if config is None:
         return
     model_config = model_config_of(server_args)
-    loopable_call_contract(model_config.hf_config.architectures or [])
+    architectures = model_config.hf_config.architectures or []
+    loopable_call_contract(architectures)
     check_loop_placement(
         config,
         num_hidden_layers=model_config.num_hidden_layers,
         pp_size=cfg.pp_size,
     )
+    if "Qwen3_5ForConditionalGeneration" in architectures:
+        full_attention_layers = model_config.hf_text_config.full_attention_layer_ids
+        # Full-attention iterations can overwrite the current KV positions.
+        # Linear attention would also advance the state of the preceding prefix.
+        if any(
+            layer not in full_attention_layers
+            for layer in range(config.start, config.end)
+        ):
+            raise ValueError(
+                "--training-free-loop with Qwen3.5/Qwen3.8 requires a "
+                "full-attention window. Linear attention has recurrent state."
+            )
+        vision_config = getattr(model_config.hf_config, "vision_config", None)
+        if config.start < 3 and getattr(
+            vision_config, "deepstack_visual_indexes", None
+        ):
+            raise ValueError(
+                "--training-free-loop cannot include the Qwen3.5/Qwen3.8 "
+                "DeepStack injection layers."
+            )
     chunk = cfg.chunked_prefill_size
     unsupported = unsupported_with(
         config,

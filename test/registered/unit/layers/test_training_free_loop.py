@@ -836,6 +836,23 @@ class TestStartupValidation(CustomTestCase):
             chunked_prefill_size=-1,
         )
 
+    def test_qwen35_accepts_full_attention_and_rejects_recurrent_state(self):
+        from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
+
+        model_config = _model_config("Qwen3_5ForConditionalGeneration")
+        model_config.hf_text_config = Qwen3_5TextConfig(
+            full_attention_interval=4, num_hidden_layers=model_config.num_hidden_layers
+        )
+        self._validate(
+            model_config=model_config,
+            training_free_loop='{"start":3,"end":4,"k":2}',
+        )
+        with self.assertRaisesRegex(ValueError, "full-attention window"):
+            self._validate(
+                model_config=model_config,
+                training_free_loop='{"start":2,"end":4,"k":2}',
+            )
+
     def test_rejects_bad_configs_and_models(self):
         for fields, model_config, message in (
             (dict(training_free_loop='{"start":1}'), None, "end"),
