@@ -2,6 +2,8 @@
 
 #include "hicache.cuh"
 #include "relayout.cuh"
+#include <atomic>
+#include <cstring>
 #include <dlfcn.h>
 #include <limits>
 #include <vector>
@@ -184,6 +186,14 @@ inline bool try_copy_page_first_pages_batch(
 #elif defined(USE_ROCM) || !defined(CUDA_VERSION) || (CUDA_VERSION < 12080)
   return false;
 #else
+  // Skip batch memcpy permanently once the runtime or driver reports it is
+  // unimplemented (e.g. PPU/SAIL SDK 2.1.0 returns hggcErrorNotImplemented).
+  // cudaErrorNotSupported / cudaErrorInvalidValue stay per-call fallbacks.
+  static std::atomic<bool> batch_copy_unavailable{false};
+  if (batch_copy_unavailable.load(std::memory_order_relaxed)) {
+    return false;
+  }
+
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
   thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
@@ -256,11 +266,20 @@ inline bool try_copy_page_first_pages_batch(
       attrs_idxs.data(),
       1,
       stream);
-  if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver || err == cudaErrorInvalidValue) {
-    (void)cudaGetLastError();
-    return false;
+  if (err != cudaSuccess) {
+    const char* err_name = cudaGetErrorName(err);
+    const bool runtime_unimplemented =
+        err == cudaErrorCallRequiresNewerDriver ||
+        (err_name != nullptr && std::strcmp(err_name, "hggcErrorNotImplemented") == 0);
+    if (runtime_unimplemented) {
+      batch_copy_unavailable.store(true, std::memory_order_relaxed);
+    }
+    if (runtime_unimplemented || err == cudaErrorNotSupported || err == cudaErrorInvalidValue) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    host::RuntimeCheck(false, "cudaMemcpyBatchAsync failed. error=", cudaGetErrorString(err));
   }
-  host::RuntimeCheck(err == cudaSuccess, "cudaMemcpyBatchAsync failed. error=", cudaGetErrorString(err));
   return true;
 #endif
 }
