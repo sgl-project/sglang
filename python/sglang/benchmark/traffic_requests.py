@@ -256,11 +256,26 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
 
 
 async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
-    """Each non-empty line of a streamed response body, without its SSE prefix."""
+    """Each data payload of a streamed response body, without its SSE prefix.
+
+    Named events (e.g. ``event: sglext_ids``) frame the data line that
+    follows them, and comments, ``id:`` and ``retry:`` lines carry no
+    payload at all, so none of them are yielded: callers parse every
+    payload as JSON.
+    """
     async for line in response.content:
         line = line.strip()
-        if line:
-            yield line[len(prefix) :] if line.startswith(prefix) else line
+        if not line or line.startswith(b":"):
+            continue
+        if line.startswith(prefix):
+            yield line[len(prefix) :]
+        elif line.startswith(b"data:"):
+            # SSE makes the space after "data:" optional.
+            yield line[len(b"data:") :].lstrip(b" ")
+        elif line.startswith((b"event:", b"id:", b"retry:")):
+            continue
+        else:
+            yield line
 
 
 class _TokenTimer:
