@@ -802,7 +802,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.swa_free_group = []
         self.swa_page_ids_group = []
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return self._kvcache.get_cpu_copy(
             indices,
             mamba_indices=mamba_indices,

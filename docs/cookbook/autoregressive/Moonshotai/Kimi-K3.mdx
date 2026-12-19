@@ -2,8 +2,10 @@
 title: Kimi-K3
 description: "Deploy Moonshot AI's Kimi-K3 with SGLang — a 2.8T-parameter hybrid Mixture-of-Experts vision-language model (Kimi Delta Attention + MLA, 16/896 active experts) with NVIDIA, AMD, and NPU recipes."
 modalities: [text]
-capabilities: [vlm, mllm, vqa, video-understanding]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -103,8 +105,7 @@ decode attention. DCP shards the target MLA KV cache; RadixArk DSPARK's draft KV
 remains replicated. DCP relies on
 [AITER DCP support (#34432)](https://github.com/sgl-project/sglang/pull/34432) and
 the [DCP KV-free fix (#38941)](https://github.com/sgl-project/sglang/pull/38941).
-No source overlay is required for DCP. This recipe remains **Final Verification
-In Progress**; the recorded speed numbers use their original configurations and
+No source overlay is required for DCP. This recipe remains **Verifying**. The recorded speed numbers use their original configurations and
 do not validate the DCP8 recipe.
 
 ### Mamba ratio calculator
@@ -152,8 +153,7 @@ available at launch.
 
 The B300 1×8 `Unified` Low-Latency and Balanced cells are **Verified** — a speed round on the final
 weights is published below — and all four Ascend NPU cells (A3 `Unified`, `Prefill`, `Decode`, and
-950PR/DT `Unified`) are **Verified** as well. Every other cell is still marked **Final Verification
-In Progress**: the recipe runs, but its serving round on the final weights and current code is still
+950PR/DT `Unified`) are **Verified** as well. Every other cell is still marked **Verifying**: the recipe runs, but its serving round on the final weights and current code is still
 open. Accuracy has not been re-measured on any cell — re-measure before you rely on one.
 </Note>
 
@@ -180,19 +180,19 @@ Capacity levers, all in the Playground. Each trades precision or cache behavior 
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--mamba-radix-cache-strategy extra_buffer_lazy</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--mamba-radix-cache-strategy extra_buffer_lazy"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>4 state slots per request instead of 5</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--mamba-ssm-dtype bfloat16</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--mamba-ssm-dtype bfloat16"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>~halves state bytes; with spec on, KDA verification falls back from the fused kernel to Triton</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--kv-cache-dtype fp8_e4m3</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--kv-cache-dtype fp8_e4m3"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>halves KV bytes per token; under PD both roles must match at connect</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--mem-fraction-static</code> 0.90–0.92</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--mem-fraction-static"}</code> 0.90–0.92</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>cheapest first win when the boot log shows a large idle <code>avail mem</code></td>
     </tr>
     <tr>
@@ -209,6 +209,8 @@ Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request �
 **Attention backend.** Leave all three attention knobs unset on Blackwell: K3 resolves prefill, decode, and — under DSPARK — verification as a set (`trtllm_mla` across the board; `cutedsl_mla` takes decode and verification under DCP). On the non-DCP recipes, setting any one of the three cancels the auto-resolution for the others. The B200 Balanced and High-Throughput cells pin `--decode-attention-backend cutedsl_mla`, which is what auto-resolution picks for those DCP recipes anyway — it is written out because it is the shape they were brought up on, not because it changes the resolution. H100/H200 pin `flashmla` for decode.
 
 **Context length.** `--context-length` bounds the longest accepted request plus some context-scaled buffers; it does not size the KV pool. For long context the lever that adds capacity is `fp8_e4m3` KV.
+
+**Tokenizer for long prompts.** For long or multi-turn agentic prompts, add `--tokenizer-backend fastokens`. K3's tokenizer encodes every prompt in Python on the API server, so this CPU time grows with the prompt and adds to time to first token. [fastokens](https://github.com/crusoecloud/fastokens) encodes it in Rust and returns the same token ids. The Docker image includes it. With pip, install `"sglang[fastokens]"`, or the launch fails with an `ImportError`. With Dynamo in front of SGLang workers (`dynamo.frontend --dyn-chat-processor sglang`), the frontend encodes the prompt, so set `DYN_TOKENIZER=fastokens` (or pass `--tokenizer fastokens`) on `dynamo.frontend`. Dynamo's tokenizer prefix cache (`DYN_TOKENIZER_CACHE`) only serves Dynamo's own chat processor, so it does not help on this path.
 
 **DSPARK.** Adds `--speculative-algorithm DSPARK` plus the draft checkpoint on top of the showing strategy. Leave `--speculative-draft-attention-backend` unset. The published B300 DSPARK numbers pin the acceptance length with `SGLANG_SIMULATE_ACC_LEN`, so no measured acceptance rate exists for a real workload yet — measure against the same recipe running NOSPEC before adopting.
 
@@ -271,7 +273,7 @@ Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request �
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Ascend 950PR/DT Series 4×8</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>TP32/dp1 + DeepEP</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>Unified</code> only; DSPARK baked in; shared experts / dense MLP shard over attention-TP (<code>--shared-experts-tp-size 4</code>); radix cache off; pin <code>GLOO</code>/<code>HCCL_SOCKET_IFNAME</code> on every node</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>Unified</code> only; DSPARK baked in; shared experts / dense MLP shard over attention-TP (<code>{"--shared-experts-tp-size 4"}</code>); radix cache off; pin <code>GLOO</code>/<code>HCCL_SOCKET_IFNAME</code> on every node</td>
     </tr>
   </tbody>
 </table>
@@ -322,7 +324,7 @@ Outside the verified B300 1×8 `Unified` cells and the four Ascend NPU cells, no
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_HIP_K3_FLYDSL_SOURCE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>auto</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Which FlyDSL implementation backs the fused decode: <code>sglang</code> / <code>aiter</code> pin one, and <code>auto</code> prefers SGLang's vendored kernel but binds AITER's when the vendored one is missing or does not take the recurrent state dtype. The vendored kernel takes an FP32 state only; AITER's (<code>aiter.ops.flydsl.linear_attention_kernels</code>, from <a href="https://github.com/ROCm/aiter/pull/6026">ROCm/aiter#6026</a>) also takes the BF16 state of <code>--mamba-ssm-dtype bfloat16</code>, so <code>auto</code> serves that state on AITER's kernel.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Which FlyDSL implementation backs the fused decode: <code>sglang</code> / <code>aiter</code> pin one, and <code>auto</code> prefers SGLang's vendored kernel but binds AITER's when the vendored one is missing or does not take the recurrent state dtype. The vendored kernel takes an FP32 state only; AITER's (<code>aiter.ops.flydsl.linear_attention_kernels</code>, from <a href="https://github.com/ROCm/aiter/pull/6026">ROCm/aiter#6026</a>) also takes the BF16 state of <code>{"--mamba-ssm-dtype bfloat16"}</code>, so <code>auto</code> serves that state on AITER's kernel.</td>
     </tr>
   </tbody>
 </table>
@@ -417,7 +419,7 @@ K3's hybrid HiCache tiers the paged MLA KV **and** the KDA/mamba state across L1
 
 PD splits prefill and decode into separate server groups; because K3 is hybrid, the transfer moves **both** the paged MLA KV and the KDA recurrent state.
 
-- **Transfer**: the CUDA cells emit **NiXL** (RDMA); Mooncake stays selectable in the Playground. The Ascend NPU cells emit `--disaggregation-transfer-backend ascend` — the KV/KDA transfer rides the Ascend memory fabric instead (see [below](#npu-pd)).
+- **Transfer**: the CUDA cells emit **NIXL** (RDMA); Mooncake stays selectable in the Playground. The Ascend NPU cells emit `--disaggregation-transfer-backend ascend` — the KV/KDA transfer rides the Ascend memory fabric instead (see [below](#npu-pd)).
 - **Ports**: prefill `30000`, decode `30100` (derived ZMQ/dist ranges must not collide on a shared host).
 - **Decode state pool**: radix cache disabled — one slot per request; `--mamba-radix-cache-strategy` is inert. Keep `--disaggregation-decode-extra-slots` pinned: unpinned it defaults to twice the batch below 32 requests and **zero** above.
 
@@ -568,11 +570,11 @@ does not control EPD encoder output or PD KV/KDA transfer. K3 already defaults t
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>EPD</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Supported on the public <code>kimi-k3</code> branch. Use an <code>--encoder-only</code> vision role and a <code>--language-only</code> prefill role; add the normal decode role for full EPD. See the <a href="../../../docs/advanced_features/epd_disaggregation">EPD guide</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Supported on the public <code>kimi-k3</code> branch. Use an <code>{"--encoder-only"}</code> vision role and a <code>{"--language-only"}</code> prefill role; add the normal decode role for full EPD. See the <a href="../../../docs/advanced_features/epd_disaggregation">EPD guide</a>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MM encoder DP</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Built in. K3 shards complete images across TP ranks, so leave <code>--mm-enable-dp-encoder</code> unset in unified, PD-prefill, and encoder-only roles.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Built in. K3 shards complete images across TP ranks, so leave <code>{"--mm-enable-dp-encoder"}</code> unset in unified, PD-prefill, and encoder-only roles.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MM feature transport</td>
@@ -640,11 +642,11 @@ Two presets come out of this, at `N = 8k` GPUs:
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Peak Throughput</strong> — <code>dp = k</code>, attention-TP 8</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>State shards 8-way. The per-step KDA all-reduce stays within one 8-GPU B200/B300 node, or spans two 4-GPU GB200/GB300 nodes over MNNVL. <code>--kv-cache-dtype fp8_e4m3</code> is load-bearing — bf16 KV does not fit 128 requests per replica.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>State shards 8-way. The per-step KDA all-reduce stays within one 8-GPU B200/B300 node, or spans two 4-GPU GB200/GB300 nodes over MNNVL. <code>{"--kv-cache-dtype fp8_e4m3"}</code> is load-bearing — bf16 KV does not fit 128 requests per replica.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Maximum sustained TPS — the default large-scale shape.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Peak Capacity (+DCP8)</strong> — <code>dp = k</code> + <code>--dcp-size 8</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Peak Capacity (+DCP8)</strong> — <code>dp = k</code> + <code>{"--dcp-size 8"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Deduplicates the attention-TP group's MLA KV: concurrency ceiling +72% at the same engine throughput, ~1.8× ITL.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Context ≥ ~16K, or per-replica concurrency past 128.</td>
     </tr>
@@ -688,8 +690,8 @@ Scale by holding the per-replica shape fixed and moving only the replica count; 
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>GPUs</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>B200/B300 nodes</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>GB200/GB300 nodes</th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}><code>--tp-size</code> / <code>--ep-size</code></th>
-      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--attn-dp-size</code></th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--tp-size"}</code> / <code>{"--ep-size"}</code></th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--attn-dp-size"}</code></th>
     </tr>
   </thead>
   <tbody>

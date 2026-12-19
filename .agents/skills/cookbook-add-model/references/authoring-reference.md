@@ -17,10 +17,14 @@ Engine extension (adding a new playground axis) lives in [engine-axis.md](engine
 the HuggingFace org (`deepseek-ai`, `Qwen`, `moonshotai`, ...); the file
 name is a short hyphenated model id (`deepseek-v4`, `qwen3.5`, ...).
 
-**Shape**: must be a single `export const config = { ... }` literal. Do not
-use function calls, spreads, fragment refs, or IIFE — Mintlify re-evaluates
-this export at hydration time with module-level identifiers out of scope,
-and any non-literal value crashes with `ReferenceError`.
+**Shape**: write a single `export const config = { ... }` literal. Mintlify
+re-evaluates this export at hydration time with module-level identifiers out
+of scope, so anything that reads a module-level name (a helper call, a
+spread, a fragment ref) crashes with `ReferenceError`. A self-contained IIFE
+does hydrate — the `commandBuilder` configs and the wrapped-legacy configs
+are written that way — but a new model config has no use for one. Never give
+a new config `resolveCommand`: that field exists only for pages carried over
+from the retired per-model pickers (see the `cookbook-migrate-model` skill).
 
 **Required fields** (engine reads these — see the `_deployment.jsx` header for
 the full contract):
@@ -324,10 +328,33 @@ ratings from zero (the old rows stay but no page reads them). Pick stable ids
 when adding a model; for a rename on a live page, say in the PR which recipes
 it resets. `node docs/scripts/export_rating_ids.mjs` lists every current key.
 
+**Community notes** — A page can carry reader notes (GitHub sign-in, each note
+reviewed before it shows) by ending with a section, after the model's own
+sections:
+
+```mdx
+## Community notes
+
+Tips and workarounds from readers who ran this model. Every note is reviewed before it appears; notes are not verified by SGLang.
+
+import { CommunityNotes } from "/src/snippets/_community.jsx";
+
+<CommunityNotes />
+```
+
+There is no config field: the section is the opt-in. Notes are stored under the
+page path and tagged with the same ids as the ratings (the Deployment panel
+broadcasts them as a `sglang-deploy-recipe` event). So the same rule applies:
+moving/renaming a page with this section orphans its notes (they need a manual
+`page_path` migration in the notes database), and renaming a hardware, dim or
+option id stops notes tagged with the old id from matching "This setup" (they
+still show under "Whole page").
+
 **Mintlify constraints** — Module-level statements are stripped. The config
-MUST be a single `export const config = { ... }` literal — no function calls,
-spreads, fragment refs, or IIFE (Mintlify re-evaluates the export at hydration
-with module-level identifiers out of scope; any non-literal crashes with
+MUST be self-contained — for a new model, a single
+`export const config = { ... }` literal with no calls to, spreads of, or refs
+to anything at module scope (Mintlify re-evaluates the export at hydration
+with module-level identifiers out of scope; reading one crashes with
 `ReferenceError`). In MDX, capitalized JSX tags get rebound — use the built-in
 Mintlify components (`<Accordion>`, `<Tabs>`, `<Card>`, ...) as documented.
 Avoid `!(x in y)` anywhere (Mintlify's AST walker crashes on it) — use
