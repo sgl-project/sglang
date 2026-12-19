@@ -1940,6 +1940,11 @@ class ShardedStateLoader(BaseModelLoader):
                     param_data.copy_(tensor)
                     state_dict.pop(key)
         _raise_on_missing_state_keys(model, state_dict)
+        # This path also restores into a live model after a failed weight update.
+        with torch.no_grad():
+            for name in getattr(model, "zero_missing_disk_weights", ()):
+                if name in state_dict:
+                    state_dict[name].zero_()
 
         post_load_weights(model)
 

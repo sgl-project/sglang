@@ -1,4 +1,4 @@
-"""Prefill admission accounts for held rows and groups compatible requests."""
+"""Prefill batches keep full embeddings separate from token IDs."""
 
 import unittest
 from types import SimpleNamespace

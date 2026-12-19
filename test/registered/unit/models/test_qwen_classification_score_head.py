@@ -3,10 +3,13 @@ score.bias scores like HF (no bias), and one that ships score.bias is scored
 with it."""
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from safetensors.torch import save_file
 from transformers import Qwen2Config
 
 from sglang.srt.configs.load_config import LoadConfig
@@ -16,7 +19,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     RemoteInstanceModelLoader,
-    _raise_on_missing_state_keys,
+    ShardedStateLoader,
 )
 from sglang.srt.models import qwen2_classification, qwen3_classification
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -94,7 +97,10 @@ class TestQwenClassificationScoreHead(CustomTestCase):
                     device="cpu",
                     gpu_id=0,
                     model_config=SimpleNamespace(
-                        dtype=torch.float32, revision=None, quantization=None
+                        dtype=torch.float32,
+                        model_path="original",
+                        revision=None,
+                        quantization=None,
                     ),
                     custom_weight_loaders={},
                     get_model=lambda: model,
@@ -220,20 +226,27 @@ class TestQwenClassificationScoreHead(CustomTestCase):
         client.build_group.assert_not_called()
 
     def test_snapshot_without_bias_still_loads(self):
-        """Snapshots saved while the head was bias-free must keep loading by
-        state-dict key, and only score.bias may be absent."""
-        for case in _CASES:
-            with self.subTest(cls=case[1]):
+        loader = ShardedStateLoader(LoadConfig(load_format="sharded_state"))
+        with (
+            TemporaryDirectory() as directory,
+            patch(
+                "sglang.srt.model_loader.loader._checkpoint_shard_rank", return_value=0
+            ),
+        ):
+            shard = Path(directory) / "model-rank-0-part-0.safetensors"
+            save_file({"score.weight": self.weight}, shard)
+            for case in _CASES:
                 model = _build(*case)
-                _raise_on_missing_state_keys(model, {"score.bias": model.score.bias})
-                with self.assertRaisesRegex(ValueError, "score.weight"):
-                    _raise_on_missing_state_keys(
-                        model,
-                        {
-                            "score.bias": model.score.bias,
-                            "score.weight": model.score.weight,
-                        },
-                    )
+                model.load_weights([("score.bias", self.bias)])
+                config = SimpleNamespace(is_lm_only=False)
+                loader._load_sharded_state_files(model, config, directory, {})
+                torch.testing.assert_close(
+                    model.score(self.hidden), self.hidden @ self.weight.T
+                )
+
+            save_file({"score.bias": self.bias}, shard)
+            with self.assertRaisesRegex(ValueError, "score.weight"):
+                loader._load_sharded_state_files(model, config, directory, {})
 
 
 if __name__ == "__main__":
