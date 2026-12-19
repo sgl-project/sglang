@@ -261,3 +261,37 @@ def flash_mla_sparse_fwd_small_heads(
     return flash_mla.flash_mla_sparse_fwd_small_heads(
         q, kv, indices, sm_scale, active_heads, attn_sink, topk_length
     )
+
+
+def has_sparse_mqa() -> bool:
+    """Whether the installed wheel carries the SM100 sparse-MQA kernels behind
+    the functions below."""
+    return hasattr(flash_mla, "flash_mla_sparse_mqa_fwd")
+
+
+def flash_mla_sparse_mqa_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """Sparse MQA over bf16 ``[s_kv, 1, 512]`` ``[K | V]`` rows, SM100 only:
+    scores use K, the output sums V. q is ``[s_q, 1..128, 256]`` bf16 and
+    indices ``[s_q, 1, topk]`` int32 (``-1`` masked, topk a multiple of 128).
+    Returns (output, max_logits, lse), the statistics natural-log."""
+    return flash_mla.flash_mla_sparse_mqa_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out
+    )
+
+
+def flash_mla_sparse_mqa_fp8_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """``flash_mla_sparse_mqa_fwd`` over uint8 ``[s_kv, 1, 528]`` rows
+    ``[K e4m3 | V e4m3 | 4 fp32 power-of-two scales, one per 128 values]``."""
+    return flash_mla.flash_mla_sparse_mqa_fp8_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out
+    )
+
+
+def sparse_mqa_fp8_gather_bf16(kv, rows, out=None):
+    """Dequantize the 528-byte rows ``kv[rows]`` into bf16 ``[len(rows), 1, 512]``
+    rows; zeros for row ids outside ``[0, s_kv)``."""
+    return flash_mla.sparse_mqa_fp8_gather_bf16(kv, rows, out)

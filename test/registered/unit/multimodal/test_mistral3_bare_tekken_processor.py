@@ -12,6 +12,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tokenizers import Tokenizer
@@ -89,6 +90,25 @@ class TestMistral3BareTekkenProcessor(CustomTestCase):
         config = _mistral3_config(model_type="llava")
         with self.assertRaises(OSError):
             self._load(config)
+
+    def test_native_mistral5_uses_vision_merge_size(self):
+        config = SimpleNamespace(
+            model_type=processor_mod.MISTRAL_LARGE_5_MODEL_TYPE,
+            vision_config=SimpleNamespace(
+                patch_size=PATCH_SIZE,
+                image_size=IMAGE_SIZE,
+                spatial_merge_size=SPATIAL_MERGE_SIZE,
+            ),
+        )
+        with (
+            mock.patch.object(processor_mod, "is_mistral_model", return_value=True),
+            mock.patch.object(
+                processor_mod, "load_mistral_config", return_value=config
+            ),
+        ):
+            processor = self._load({})
+        self.assertEqual(type(processor).__name__, "PixtralProcessor")
+        self.assertEqual(processor.spatial_merge_size, SPATIAL_MERGE_SIZE)
 
     def test_mistral3_with_tokenizer_json_still_raises(self):
         with self.assertRaises(OSError):

@@ -42,6 +42,7 @@ from sglang.srt.model_executor.forward_batch_info import (
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.utils import is_hip
 
 
 def gdp_split_conv_output(
@@ -74,13 +75,36 @@ def gdp_gates(
     a: torch.Tensor,
     b: torch.Tensor,
     num_householder: int,
+    decay_lower_bound: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Linear-space decay alpha ``[T, H]`` and post-sigmoid beta ``[T * n, H]``,
     both FP32, matching the HF reference's FP32 gate math."""
+    log_alpha, beta = _gdp_log_gates(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        a=a,
+        b=b,
+        num_householder=num_householder,
+        decay_lower_bound=decay_lower_bound,
+    )
+    return log_alpha.exp(), beta
+
+
+def _gdp_log_gates(
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    num_householder: int,
+    decay_lower_bound: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     log_alpha = -A_log.float().exp() * F.softplus(a.float() + dt_bias.float())
+    if decay_lower_bound is not None:
+        log_alpha = log_alpha.clamp_min(decay_lower_bound)
     beta = b.float().sigmoid().reshape(-1, A_log.shape[0])
     assert beta.shape[0] == a.shape[0] * num_householder
-    return log_alpha.exp(), beta
+    return log_alpha, beta
 
 
 def gdp_prefill_flashinfer(
@@ -196,8 +220,12 @@ def gdp_verify_flashinfer(
 
 
 def _gdp_prefill_backend(device: torch.device) -> str:
-    """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    """FLA on gfx950; FlashInfer cuDNN on SM100-family parts and Cake on SM90."""
+    if is_hip():
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        if arch == "gfx950":
+            return "fla"
+        raise NotImplementedError(f"ROCm GDP needs gfx950, got {arch}.")
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
@@ -307,8 +335,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = text_config.gdp_num_householder
+        clamp = getattr(text_config, "gdp_g_clamp_value", None)
+        self.decay_lower_bound = None if clamp is None else -clamp
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        if (
+            self.prefill_backend == "fla"
+            and self.state_pool.mamba_cache.temporal.dtype != torch.float32
+        ):
+            raise ValueError("ROCm GDP requires FP32 temporal state.")
         # Scratch row of each verify batch row (request slot i owns row i).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -320,6 +355,10 @@ class GDPAttnBackend(MambaAttnBackendBase):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
+        if in_capture and self.prefill_backend == "fla":
+            raise NotImplementedError(
+                "ROCm GDP is eager-only; disable decode and prefill CUDA graphs."
+            )
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self.track_plan = None
 
@@ -327,6 +366,12 @@ class GDPAttnBackend(MambaAttnBackendBase):
         super().init_forward_metadata(forward_batch)
         self.track_plan = None
         metadata = self.forward_metadata
+        if self.prefill_backend == "fla":
+            # Eager pad rows map to reserved slot 0. Both ROCm kernels use -1.
+            slots = metadata.mamba_cache_indices
+            metadata.mamba_cache_indices = slots.masked_fill(
+                slots == 0, self.pad_slot_id
+            )
         mode = forward_batch.forward_mode
         if (
             self.is_draft_worker
@@ -384,16 +429,31 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
-            layer=layer,
-            query=query,
-            key=key,
-            value=value,
-            a=a,
-            b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-        )
+        if self.prefill_backend == "fla":
+            from sglang.srt.layers.attention.linear.gdp_fla import gdp_decode_fla
+
+            log_decay, beta = _gdp_log_gates(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                a=a,
+                b=b,
+                num_householder=self.num_householder,
+                decay_lower_bound=self.decay_lower_bound,
+            )
+            out = gdp_decode_fla(
+                query, key, value, log_decay, beta, ssm_states, cache_indices
+            )
+        else:
+            out = gdp_decode_flashinfer(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
@@ -441,12 +501,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
         ).transpose(0, 1)[: mixed_qkv.shape[0]]
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        alpha, beta = gdp_gates(
+        use_fla = self.prefill_backend == "fla"
+        gate_fn = _gdp_log_gates if use_fla else gdp_gates
+        decay, beta = gate_fn(
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             a=a,
             b=b,
             num_householder=self.num_householder,
+            decay_lower_bound=self.decay_lower_bound if use_fla else None,
         )
         if plan is not None and plan.pre_src is not None:
             ssm_states[plan.pre_dst] = ssm_states[plan.pre_src]
@@ -455,7 +518,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 query,
                 key,
                 value,
-                alpha,
+                decay,
                 beta,
                 ssm_states,
                 cache_indices,
@@ -463,13 +526,15 @@ class GDPAttnBackend(MambaAttnBackendBase):
             )
         else:
             out = self._prefill_split(
-                query, key, value, alpha, beta, ssm_states, cache_indices, plan
+                query, key, value, decay, beta, ssm_states, cache_indices, plan
             )
         if plan is not None and plan.post_src is not None:
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
         return out.unsqueeze(0)
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
+        if self.prefill_backend == "fla":
+            raise NotImplementedError("ROCm GDP does not support speculative verify.")
         metadata = self.forward_metadata
         if metadata.retrieve_parent_token is not None:
             raise NotImplementedError("GDP verify supports chain drafts (topk=1) only.")
@@ -510,13 +575,21 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
 
     def _prefill(
-        self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+        self, query, key, value, decay, beta, ssm_states, cache_indices, cu_seqlens
     ) -> torch.Tensor:
+        if self.prefill_backend == "fla":
+            from sglang.srt.layers.attention.linear.gdp_fla import gdp_prefill_fla
+
+            # ModelRunner clears fresh slots and copies cached prefixes before
+            # extend. Keep using the live slot for later chunks and snapshots.
+            return gdp_prefill_fla(
+                query, key, value, decay, beta, ssm_states, cache_indices, cu_seqlens
+            )
         return gdp_prefill_flashinfer(
             query=query,
             key=key,
             value=value,
-            alpha=alpha,
+            alpha=decay,
             beta=beta,
             ssm_states=ssm_states,
             cache_indices=cache_indices,
@@ -525,7 +598,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
 
     def _prefill_split(
-        self, query, key, value, alpha, beta, ssm_states, cache_indices, plan
+        self, query, key, value, decay, beta, ssm_states, cache_indices, plan
     ) -> torch.Tensor:
         beta = beta.view(query.shape[0], self.num_householder, -1)
 
@@ -534,7 +607,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 query.index_select(0, tokens),
                 key.index_select(0, tokens),
                 value.index_select(0, tokens),
-                alpha.index_select(0, tokens),
+                decay.index_select(0, tokens),
                 beta.index_select(0, tokens).flatten(0, 1),
                 ssm_states,
                 slots,

@@ -32,6 +32,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
+from sglang.srt.configs.mistral_large_5 import is_mistral_large_5_text_config
 from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
     MOE_LAYER_TYPES,
@@ -80,12 +81,13 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.mistral_large_5_indexer import MistralLarge5Indexer
 from sglang.srt.models.nemotron_shortcut_vision import (
     NemotronShortcutMultiModalProjector,
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +277,8 @@ class NemotronShortcutGDPMixer(nn.Module):
     ) -> torch.Tensor:
         projected, _ = self.in_proj(hidden_states)
         z, mixed_vkq, b, a = projected.split(self.split_sizes, dim=-1)
-        a = self._clamp_decay_input(a)
+        if self.g_clamp_value is not None:
+            a = self._clamp_decay_input(a)
         core = self.attn(forward_batch, mixed_qkv=mixed_vkq.contiguous(), a=a, b=b)
         core = core.reshape(-1, self.value_dim)
         core = self.norm(core, z.contiguous())
@@ -332,7 +335,7 @@ class NemotronShortcutAttention(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
-        use_sdsa: bool = True,
+        use_indexer: bool = True,
     ):
         super().__init__()
         tp_size = get_parallel().attn_tp_size
@@ -361,13 +364,19 @@ class NemotronShortcutAttention(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
-        # SDSA: the indexer's one-head query/key pick each query's top-k keys
-        # (layers/attention/sdsa_backend.py).
+        # The indexer picks each query's top-k keys: one-head query/key for
+        # SDSA (sdsa_backend.py), multi-head FP8 queries with head weights for
+        # Mistral 5's sparse MQA (sparse_mqa_backend.py).
+        indexer_cls = (
+            MistralLarge5Indexer
+            if is_mistral_large_5_text_config(config)
+            else NemotronShortcutIndexer
+        )
         self.indexer = (
-            NemotronShortcutIndexer(
+            indexer_cls(
                 config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
             )
-            if use_sdsa
+            if use_indexer
             else None
         )
         self.attn = RadixAttention(
@@ -387,11 +396,7 @@ class NemotronShortcutAttention(nn.Module):
         if self.indexer is None:
             out = self.attn(q, k, v, forward_batch)
         else:
-            index_q, _ = self.indexer.q_proj(hidden_states)
-            index_k, _ = self.indexer.k_proj(hidden_states)
-            out = self.attn(
-                q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
-            )
+            out = self.attn(q, k, v, forward_batch, **self.indexer(hidden_states))
         out, _ = self.o_proj(out)
         return out
 
@@ -419,6 +424,11 @@ class NemotronShortcutIndexer(nn.Module):
             prefix=add_prefix("k_proj", prefix),
         )
 
+    def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
+        index_q, _ = self.q_proj(hidden_states)
+        index_k, _ = self.k_proj(hidden_states)
+        return {"sdsa_index_q": index_q, "sdsa_index_k": index_k}
+
 
 def route_logit_space(
     *,
@@ -427,15 +437,41 @@ def route_logit_space(
     topk: int,
     renormalize: bool,
     bias: torch.Tensor,
+    stable_ties: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select topk(logits + bias), weight by the unbiased sigmoid scores
     (routed_scaling_factor is applied by the caller)."""
     logits = gating_output.float()
-    topk_ids = torch.topk(logits + bias, k=topk, dim=-1, sorted=False)[1]
+    keys = logits + bias
+    if stable_ties:
+        topk_ids = keys.argsort(dim=-1, descending=True, stable=True)[:, :topk]
+    else:
+        topk_ids = torch.topk(keys, k=topk, dim=-1, sorted=False)[1]
     topk_weights = logits.gather(1, topk_ids).sigmoid()
     if renormalize:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
     return topk_weights, topk_ids.to(torch.int32)
+
+
+def route_score_space(
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select topk(sigmoid(logits) + bias), weight by the unbiased sigmoid
+    scores (routed_scaling_factor is applied by the caller)."""
+    scores = gating_output.float().sigmoid()
+    topk_ids = torch.topk(scores + bias, k=topk, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(1, topk_ids)
+    if renormalize:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return topk_weights, topk_ids.to(torch.int32)
+
+
+_ROUTE_BY_BIAS_SPACE = {"logit": route_logit_space, "score": route_score_space}
 
 
 def _check_clamped_relu2_backend() -> None:
@@ -490,13 +526,21 @@ class NemotronShortcutMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        route = _ROUTE_BY_BIAS_SPACE[config.moe_router_bias_space]
+        if (
+            route is route_logit_space
+            and is_mistral_large_5_text_config(config)
+            and get_platform().is_gfx95
+        ):
+            route = functools.partial(route_logit_space, stable_ties=True)
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_id,
             renormalize=config.num_experts_per_tok > 1,
             scoring_func="sigmoid",
             custom_routing_function=functools.partial(
-                route_logit_space, bias=self.gate.e_score_correction_bias
+                route,
+                bias=self.gate.e_score_correction_bias,
             ),
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
@@ -676,18 +720,24 @@ class ShortcutMoELayer(nn.Module):
 
 
 class NemotronShortcutMoEAttentionLayer(nn.Module):
-    """Attention then latent MoE on a plain residual: the MTP block. Routed and
-    shared experts both read the post-attention state; the attention is dense."""
+    """Attention then latent MoE on a plain residual: the MTP block; the
+    attention is dense (Nemotron Shortcut) or sparse MQA with the block's own
+    indexer (Mistral 5). The shared experts read the post-attention state, and
+    so do the routed experts unless ``shortcut``, where they read the block
+    input through their own norm."""
 
-    def __init__(self, config, layer_id, quant_config, prefix):
+    def __init__(self, config, layer_id, quant_config, prefix, shortcut=False):
         super().__init__()
+        self.shortcut_input_layernorm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if shortcut else None
+        )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.self_attn = NemotronShortcutAttention(
             config,
             layer_id,
             quant_config,
             prefix=add_prefix("self_attn", prefix),
-            use_sdsa=False,
+            use_indexer=is_mistral_large_5_text_config(config),
         )
         self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.moe = NemotronShortcutMoE(
@@ -697,12 +747,19 @@ class NemotronShortcutMoEAttentionLayer(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> torch.Tensor:
+        routed_input = (
+            None
+            if self.shortcut_input_layernorm is None
+            else self.shortcut_input_layernorm(hidden_states)
+        )
         if not forward_batch.forward_mode.is_idle():
             hidden_states = hidden_states + self.self_attn(
                 self.input_layernorm(hidden_states), forward_batch
             )
         moe_input = self.pre_moe_layernorm(hidden_states)
-        return hidden_states + self.moe(moe_input, moe_input, forward_batch)
+        if routed_input is None:
+            routed_input = moe_input
+        return hidden_states + self.moe(routed_input, moe_input, forward_batch)
 
 
 class NemotronShortcutTextModel(nn.Module):
@@ -740,6 +797,9 @@ class NemotronShortcutTextModel(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.residual_dtype = (
+            torch.float32 if config.residual_in_fp32 else torch.get_default_dtype()
+        )
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -752,8 +812,7 @@ class NemotronShortcutTextModel(nn.Module):
     ) -> torch.Tensor:
         if input_embeds is None:
             input_embeds = self.embed_tokens(input_ids)
-        # The wide residual streams are carried in FP32.
-        streams = input_embeds.repeat(1, self.num_streams).float()
+        streams = input_embeds.repeat(1, self.num_streams).to(self.residual_dtype)
         for layer in self.layers:
             streams = layer(streams, forward_batch)
         return self.norm(self.residual_readout(streams))
