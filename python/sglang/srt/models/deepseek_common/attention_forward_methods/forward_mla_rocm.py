@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
+from sglang.kernels.ops.gemm import mla_v_bmm_gfx942
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
@@ -395,7 +396,12 @@ def rocm_absorb_v_bmm(
                     YQ=_bmm_buf.transpose(0, 1),
                     backend="gluon",
                 )
-            else:
+            elif not (
+                _use_aiter
+                and mla_v_bmm_gfx942.try_mla_v_bmm(
+                    attn_output, attn.w_vc, attn.w_scale, _bmm_buf
+                )
+            ):
                 torch.bmm(
                     attn_output.to(torch.bfloat16).transpose(0, 1),
                     _absorb_weight_bf16(attn.w_vc, attn.w_scale),
