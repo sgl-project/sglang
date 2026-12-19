@@ -1,9 +1,15 @@
+import ctypes
 import logging
 import uuid
+from contextlib import nullcontext
 
 import torch
 
-from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 
 logging.basicConfig(
@@ -179,7 +185,77 @@ def test_batch_operation(config: HiCacheStorageConfig):
     logger.info(f"✅ Batch operation passed")
 
 
+def test_packed_mha_roundtrip() -> None:
+    store = MooncakeStore.__new__(MooncakeStore)
+    store.mha_suffix = "0"
+    store.config_prefix = None
+    store.unified_suffixes = None
+    store.is_mla_backend = False
+    store.should_split_heads = False
+    store.dcp_size = 1
+    store.enable_storage_metrics = False
+    store.use_probe_key = False
+    store._use_group_semantics = False
+    store.request_context = lambda **kwargs: nullcontext()
+    objects: dict[str, bytes] = {}
+
+    def put(
+        keys: list[str],
+        ptrs: list[int],
+        sizes: list[int],
+        *_args: object,
+        **_kwargs: object,
+    ) -> list[int]:
+        for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+            objects[key] = ctypes.string_at(ptr, size)
+        return [0] * len(keys)
+
+    def get(keys: list[str], ptrs: list[int], sizes: list[int]) -> list[int]:
+        for key, ptr, size in zip(keys, ptrs, sizes, strict=True):
+            payload = objects[key]
+            assert len(payload) <= size
+            ctypes.memmove(ptr, payload, len(payload))
+        return [len(objects[key]) for key in keys]
+
+    store._batch_exist = lambda keys: [int(key in objects) for key in keys]
+    store._put_batch_zero_copy_impl = put
+    store._get_batch_zero_copy_impl = get
+    full, full_buffer = create_mock_host_kv_cache(32, 1, 8)
+    swa, swa_buffer = create_mock_host_kv_cache(32, 1, 8)
+    store.registered_pools = {PoolName.SWA: swa}
+    keys = ["a", "b"]
+    src, dst = torch.arange(2), torch.arange(2, 4)
+    legacy_keys = [f"{key}_0_{part}" for key in keys for part in ("k", "v")]
+    objects.update(dict.fromkeys(legacy_keys, b"old"))
+    assert store.batch_exists(keys) == 2
+    full.l3_packed_page_format = swa.l3_packed_page_format = "test_v1"
+    store.unified_chunk_spans = None
+    store._iter_host_pool_buffers = lambda _pool: ()
+    store.register_mem_pool_host(full)
+    assert store.batch_exists(keys) == 0
+    assert store.batch_set_v1(keys, src) == [True, True]
+    assert store.batch_exists(keys) == 2
+    assert store.batch_get_v1(keys, dst) == [True, True]
+    torch.testing.assert_close(full_buffer[:16], full_buffer[16:])
+
+    write_swa = PoolTransfer(name=PoolName.SWA, keys=keys, host_indices=src)
+    read_swa = PoolTransfer(name=PoolName.SWA, keys=keys, host_indices=dst)
+    assert store.batch_exists_v2(keys, [read_swa]).kv_hit_pages == 0
+    assert store.batch_set_v2([write_swa]) == {PoolName.SWA: [True, True]}
+    assert store.batch_exists_v2(keys, [read_swa]).kv_hit_pages == 2
+    assert store.batch_get_v2([read_swa]) == {PoolName.SWA: [True, True]}
+    torch.testing.assert_close(swa_buffer[:16], swa_buffer[16:])
+    full_keys = {f"{key}_0_kv_packed_test_v1" for key in keys}
+    swa_keys = {f"{key}_0_swa_packed_test_v1" for key in keys}
+    assert set(objects) == set(legacy_keys) | full_keys | swa_keys
+    objects["a_0_swa_packed_test_v1"] = b"short"
+    assert store.batch_get_v2([read_swa]) == {PoolName.SWA: [False, True]}
+    objects["a_0_kv_packed_test_v1"] = b"short"
+    assert store.batch_get_v1(keys, dst) == [False, True]
+
+
 if __name__ == "__main__":
+    test_packed_mha_roundtrip()
     test_single_operation()
     test_batch_operation(
         make_hicache_storage_config(is_mla_model=False, tp_rank=0, tp_size=1)

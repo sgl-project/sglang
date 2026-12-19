@@ -1906,6 +1906,11 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
 
 
 def get_mha_host_pool_cls(buffer_info: MHABufferInfo) -> type:
+    custom_pool = buffer_info.get_host_pool_cls()
+    if custom_pool is not None:
+        if not issubclass(custom_pool, MHATokenToKVPoolHost):
+            raise TypeError("A custom MHA host pool must inherit MHATokenToKVPoolHost")
+        return custom_pool
     scale_layout = buffer_info.scales.layout if buffer_info.scales is not None else None
     if scale_layout in (
         KVScaleLayout.MXFP8_INTERLEAVED,
