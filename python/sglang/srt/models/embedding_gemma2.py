@@ -372,12 +372,8 @@ class EmbeddingGemma2VocabParallelEmbedding(VocabParallelEmbedding):
         self.embed_scale: torch.Tensor
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self.mm_token_ids:
-            for mm_id in self.mm_token_ids:
-                if (input_ids == mm_id).any():
-                    input_ids = torch.where(
-                        input_ids == mm_id, self.pad_token_id, input_ids
-                    )
+        for mm_id in self.mm_token_ids:
+            input_ids = torch.where(input_ids == mm_id, self.pad_token_id, input_ids)
         return super().forward(input_ids) * self.embed_scale.to(
             cast(torch.dtype, self.weight.dtype)
         )
