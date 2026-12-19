@@ -51,10 +51,21 @@ export const config = {
       id: "kv",
       title: "KV cache",
       default: "bf16",
-      showWhen: (s) => s.hw === "b200" && s.quant === "nvfp4",
+      showWhen: (s) => s.quant === "nvfp4",
       options: [
-        { id: "bf16",  label: "BF16",        flags: ["--kv-cache-dtype bf16"] },
-        { id: "nvfp4", label: "NVFP4 (4-bit)", flags: ["--kv-cache-dtype nvfp4"] },
+        {
+          id: "bf16",
+          label: "BF16",
+          // RTX and DGX Spark recipes already pin BF16 in their base commands.
+          flags: (s) => s.hw === "b200" ? ["--kv-cache-dtype bf16"] : [],
+        },
+        {
+          id: "nvfp4",
+          label: "NVFP4 (4-bit)",
+          disabled: (s) => s.hw !== "b200",
+          disableReason: "Use BF16 KV with NVFP4 weights on RTX and DGX Spark. Four-bit KV is available only on B200.",
+          flags: ["--kv-cache-dtype nvfp4"],
+        },
       ],
     },
   ],
