@@ -92,6 +92,27 @@ class TestCouldStartHeader(CustomTestCase):
         self.assertFalse(could_start_header("to=foo<|eom"))
         self.assertFalse(could_start_header("to=foo<x"))
 
+    def test_prose_with_whitespace_before_message_marker_is_rejected(self):
+        # A complete `<|message|>` later in the text does not make prose whose
+        # recipient part contains whitespace a header.
+        self.assertFalse(
+            could_start_header(
+                "to=user is a recipient. <|message|> precedes "
+                "<atem:function_calls> syntax."
+            )
+        )
+        self.assertFalse(could_start_header("to=foo bar<|message|>"))
+
+    def test_message_marker_not_right_after_recipient_is_rejected(self):
+        self.assertFalse(could_start_header("to=foo<x <|message|> y"))
+
+    def test_complete_header_is_accepted(self):
+        self.assertTrue(could_start_header("to=user<|message|>hello"))
+        self.assertTrue(
+            could_start_header("to=functions.get_weather<|message|><atem:invoke")
+        )
+        self.assertTrue(could_start_header("  to=user<|message|>hello"))
+
 
 if __name__ == "__main__":
     import unittest
