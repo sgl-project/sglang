@@ -91,20 +91,26 @@ class _AsyncStatAccumulator(_StatAccumulator):
         spec: PlanningSpec,
         rank: int,
         group: dist.ProcessGroup,
-    ) -> RecordedWindow:
+    ) -> tuple[RecordedWindow, torch.Tensor | None]:
         slot_counts = counts if rank == 0 else None
-        source_totals = active_sources = None
+        source_totals = local_totals = active_sources = None
         if source_groups := spec.source_groups:
             ranks_per_group = dist.get_world_size(group) // source_groups
-            source = rank // ranks_per_group
-            source_totals = counts.new_zeros(
+            source_totals = counts.new_empty(
                 (source_groups, *counts.shape[1:]), dtype=torch.int64
             )
-            torch.sum(counts, dim=0, out=source_totals[source])
+            if ranks_per_group == 1:
+                # Each source owns a whole row. Gather it without reducing a
+                # zero-padded copy of every other source's histogram.
+                local_totals = counts.sum(dim=0, dtype=torch.int64)
+            else:
+                source_totals.zero_()
+                source = rank // ranks_per_group
+                torch.sum(counts, dim=0, out=source_totals[source])
         if spec.collect_active_sources:
             # Count the ranks with local assignments before counts is reduced.
             active_sources = counts.amax(dim=-1).gt(0).to(torch.int32)
-        return RecordedWindow(slot_counts, source_totals, active_sources)
+        return RecordedWindow(slot_counts, source_totals, active_sources), local_totals
 
     def take_rebalance_snapshot(
         self,
@@ -147,7 +153,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
                 fresh._curr_index = current._curr_index
                 if self._enable:
                     history = _DequeCollection(maxlens=self.window_sizes)
-                window = self._prepare_snapshot(counts, spec, rank, group)
+                window, local_totals = self._prepare_snapshot(counts, spec, rank, group)
         except Exception:
             logger.exception("Async EPLB could not prepare a recorder snapshot")
             prepare_failed = True
@@ -165,10 +171,16 @@ class _AsyncStatAccumulator(_StatAccumulator):
         assert window is not None
         # Failures inside device collectives propagate to the serving worker.
         if window.source_totals is not None:
-            dist.reduce(window.source_totals, dst=0, group=group)
+            if local_totals is not None:
+                dist.all_gather_into_tensor(
+                    window.source_totals, local_totals, group=group
+                )
+            else:
+                dist.reduce(window.source_totals, dst=0, group=group)
         if window.active_sources is not None:
             dist.reduce(window.active_sources, dst=0, group=group)
-        dist.all_reduce(counts, group=group)
+        # Only the planner reads the per-step counts.
+        dist.reduce(counts, dst=0, group=group)
 
         # The planner owns the old buffer until its host copy finishes.
         # Publication only swaps ready objects. No fallible copy or device

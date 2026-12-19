@@ -88,35 +88,44 @@ class _RoutingTensors(NamedTuple):
         )
 
 
-def _install_routing_layer(
+def _make_layer_writeback(
     current: ExpertLocationMetadata,
     layer: int,
     host_rows: _RoutingTensors,
     staged_rows: _RoutingTensors,
-) -> None:
-    """Publish staged device rows and their CPU mirrors in place."""
+    write_weights: WeightWriteback,
+) -> WeightWriteback:
+    """Slice the live tables on the worker, leaving only copies for the owner."""
     width = staged_rows.logical_to_physical.size(-1)
-    current.physical_to_logical_map[layer].copy_(staged_rows.physical_to_logical)
+    physical = current.physical_to_logical_map[layer]
     replica_slots = current.logical_to_all_physical_map[layer, :, :width]
-    replica_slots.copy_(staged_rows.logical_to_physical)
     replica_counts = current.logical_to_all_physical_map_num_valid[layer]
-    replica_counts.copy_(staged_rows.replica_counts)
-    static_dispatch = current.logical_to_rank_dispatch_physical_map
-    if staged_rows.static_dispatch is not None:
-        assert static_dispatch is not None
-        static_dispatch[layer].copy_(staged_rows.static_dispatch)
+    dispatch = current.logical_to_rank_dispatch_physical_map
+    static_row = dispatch[layer] if dispatch is not None else None
+    host_physical = current.physical_to_logical_map_cpu[layer]
+    host_slots = current.logical_to_all_physical_map_cpu[layer, :, :width]
 
-    current.physical_to_logical_map_cpu[layer].copy_(host_rows.physical_to_logical)
-    current.logical_to_all_physical_map_cpu[layer, :, :width].copy_(
-        host_rows.logical_to_physical
-    )
-    for algorithm, (physical, count) in current._mega_gate_maps.items():
-        if algorithm == "static":
-            assert static_dispatch is not None
-            physical[layer, ..., 0].copy_(static_dispatch[layer])
-        else:
-            physical[layer, :, :width].copy_(replica_slots)
-            count[layer].copy_(replica_counts)
+    def writeback():
+        write_weights()
+        physical.copy_(staged_rows.physical_to_logical)
+        replica_slots.copy_(staged_rows.logical_to_physical)
+        replica_counts.copy_(staged_rows.replica_counts)
+        if static_row is not None:
+            assert staged_rows.static_dispatch is not None
+            static_row.copy_(staged_rows.static_dispatch)
+        host_physical.copy_(host_rows.physical_to_logical)
+        host_slots.copy_(host_rows.logical_to_physical)
+
+        # A forward can create a gate cache while this layer is in flight.
+        for algorithm, (slots, count) in current._mega_gate_maps.items():
+            if algorithm == "static":
+                assert static_row is not None
+                slots[layer, ..., 0].copy_(static_row)
+            else:
+                slots[layer, :, :width].copy_(replica_slots)
+                count[layer].copy_(replica_counts)
+
+    return writeback
 
 
 @dataclass(frozen=True)
@@ -378,11 +387,14 @@ class NpuEplbRuntime:
                 if destination is not None:
                     assert source is not None
                     destination.copy_(source, non_blocking=True)
-            writeback = self._stage_weights(
+            write_weights = self._stage_weights(
                 layer, host_rows.physical_to_logical, work_handles
             )
             if submitted is not None:
                 submitted.set_result(None)
+            writeback = _make_layer_writeback(
+                self.metadata, layer, host_rows, routing.device_rows, write_weights
+            )
             # The caller can install only after the stream and its Work handles drain.
             self._migration_stream.synchronize()
         self.stage_seconds += time.perf_counter() - start
@@ -491,9 +503,6 @@ class NpuEplbRuntime:
         layer = step % self.metadata.num_layers
         get_global_expert_distribution_recorder().before_layer_install(layer)
         writeback()
-        _install_routing_layer(
-            self.metadata, layer, routing.host_rows[step], routing.device_rows
-        )
         self.narrowed_replica_layers.discard(layer)
         if step == routing.last_step:
             self._routing_plan = None
@@ -538,15 +547,16 @@ class NpuEplbRuntime:
             self.snapshot_group = get_eplb_group()
             dist.all_reduce(tp_probe, group=self.snapshot_group)
         if warmup_buffers is not None:
-            if self.spec.source_groups:
-                # Static dispatch reduces per-source histograms to the planner.
-                # HCCL initializes Reduce separately from AllReduce. Borrow the
-                # send buffer before the warmup exchanges and drains its stream.
-                dist.reduce(
-                    warmup_buffers[0].view(torch.int64),
-                    dst=0,
+            # HCCL initializes each collective separately. Reuse the migration
+            # buffers before the first exchange, without reserving more HBM.
+            send, recv = warmup_buffers
+            if self.spec.source_groups == self.world_size:
+                dist.all_gather_into_tensor(
+                    recv.view(torch.int64).flatten()[: self.world_size],
+                    send.view(torch.int64)[:1],
                     group=self.snapshot_group,
                 )
+            dist.reduce(send.view(torch.int32), dst=0, group=self.snapshot_group)
             if self.use_all_to_all:
                 warm_up_all_to_all(
                     *warmup_buffers, self.world_size, self.migration_group

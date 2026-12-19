@@ -339,8 +339,7 @@ class TestAsyncEplbMemory(unittest.TestCase):
             self.assertTrue(torch.equal(loaded.logical_to_all_physical_map, wider))
         slots = meta.logical_to_all_physical_map
         self.assertEqual(slots.size(-1), 3)
-        cache, counts = meta.mega_gate_maps("dynamic")
-        original = slots.data_ptr(), cache.data_ptr()
+        original = slots.data_ptr()
         staging = runtime._RoutingTensors.allocate_layer(meta)
         for layout, inverse in [
             ([0, 1, 2, 3, 2, 2], [[0, -1, -1], [1, -1, -1], [2, 4, 5], [3, -1, -1]]),
@@ -350,8 +349,21 @@ class TestAsyncEplbMemory(unittest.TestCase):
             staging.physical_to_logical.copy_(torch.tensor(layout))
             staging.logical_to_physical.copy_(expected)
             staging.replica_counts.copy_((expected >= 0).sum(-1))
-            runtime._install_routing_layer(meta, 0, staging, staging)
-            self.assertEqual((slots.data_ptr(), cache.data_ptr()), original)
+            before = slots.clone()
+            write_weights = Mock()
+            publish = runtime._make_layer_writeback(
+                meta, 0, staging, staging, write_weights
+            )
+            # The first forward may create this cache after staging.
+            cache, counts = meta.mega_gate_maps("dynamic")
+            write_weights.assert_not_called()
+            self.assertTrue(torch.equal(slots, before))
+            publish()
+            write_weights.assert_called_once_with()
+            self.assertEqual(slots.data_ptr(), original)
+            self.assertEqual(
+                cache.data_ptr(), meta.mega_gate_maps("dynamic")[0].data_ptr()
+            )
             self.assertTrue(torch.equal(slots[0], expected))
             self.assertTrue(torch.equal(cache[0], expected))
             self.assertTrue(torch.equal(counts[0], (expected >= 0).sum(-1)))
@@ -724,6 +736,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 patch.object(runtime, "get_eplb_group", return_value=tp),
                 patch.object(runtime.dist, "all_reduce") as reduce,
                 patch.object(runtime.dist, "reduce") as to_root,
+                patch.object(runtime.dist, "all_gather_into_tensor") as gather,
                 patch.object(runtime.dist, "all_to_all_single") as exchange,
                 patch.object(runtime, "_warm_migration_group") as warm,
             ):
@@ -742,11 +755,17 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     exchange.assert_not_called()
                 to_root.assert_called_once()
                 payload = to_root.call_args.args[0]
-                self.assertEqual(payload.dtype, torch.int64)
+                self.assertEqual(payload.dtype, torch.int32)
                 self.assertEqual(payload.data_ptr(), send.data_ptr())
                 self.assertEqual(
                     to_root.call_args.kwargs, {"dst": 0, "group": worker.snapshot_group}
                 )
+                gather.assert_called_once()
+                out, local = gather.call_args.args
+                self.assertEqual(out.data_ptr(), recv.data_ptr())
+                self.assertEqual(local.data_ptr(), send.data_ptr())
+                self.assertEqual(out.numel(), local.numel() * worker.world_size)
+                self.assertIs(gather.call_args.kwargs["group"], worker.snapshot_group)
                 if probe is None:
                     reduce.assert_not_called()
                     self.assertIs(worker.snapshot_group, migration)
@@ -755,8 +774,10 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     self.assertIs(worker.snapshot_group, tp)
                 worker.spec.source_groups = 0
                 to_root.reset_mock()
+                gather.reset_mock()
                 worker.open_transport(None, None, None, probe, (send, recv))
-                to_root.assert_not_called()
+                gather.assert_not_called()
+                to_root.assert_called_once()
 
 
 class TestAsyncEplbSnapshot(unittest.TestCase):
@@ -783,7 +804,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 manager.dist,
                 get_rank=Mock(return_value=0),
                 get_world_size=Mock(return_value=2),
-                all_reduce=Mock(),
+                all_gather_into_tensor=Mock(),
                 reduce=Mock(),
             ),
         ):
@@ -794,10 +815,15 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 migration,
                 enough_samples=True,
             )
-            manager.dist.all_reduce.assert_called_once_with(counts, group=migration)
-            manager.dist.reduce.assert_called_once_with(
-                snapshot.source_totals, dst=0, group=migration
-            )
+            manager.dist.reduce.assert_called_once_with(counts, dst=0, group=migration)
+            gather = manager.dist.all_gather_into_tensor
+            gather.assert_called_once()
+            out, local = gather.call_args.args
+            self.assertIs(out, snapshot.source_totals)
+            self.assertIs(gather.call_args.kwargs["group"], migration)
+            self.assertEqual(out.shape, (2, 1, 4))
+            self.assertEqual(local.dtype, torch.int64)
+            self.assertTrue(torch.equal(local, expected.sum(dim=0)))
         self.assertIs(accumulator._communication_group, tp)
         vote.assert_called_once_with(
             coordinator.ControlPoint.SNAPSHOT_PREPARE, True, False
@@ -809,6 +835,19 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         self.assertFalse(fresh.get_all().any())
         fresh.append(torch.ones(1, 4, dtype=torch.int32))
         self.assertTrue(torch.equal(snapshot.slot_counts, expected))
+
+    def test_node_histograms_reduce_contributions_from_ranks_on_the_same_node(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        spec = PlanningSpec(8, 2, None, 2, EplbAlgorithm.deepseek)
+        counts = torch.full((2, 1, 8), 2**30, dtype=torch.int32)
+        with patch.object(manager.dist, "get_world_size", return_value=4):
+            window, local = accumulator._prepare_snapshot(counts, spec, 3, object())
+        self.assertIsNone(local)
+        self.assertIsNone(window.slot_counts)
+        self.assertFalse(window.source_totals[0].any())
+        self.assertTrue(torch.equal(window.source_totals[1], counts.sum(dim=0)))
 
     def test_nonroot_rotates_utilization_history_only_after_global_admission(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
@@ -829,9 +868,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         args = (spec, lambda _: True, vote, object())
         with (
             patch.object(manager, "get_exec") as config,
-            patch.multiple(
-                manager.dist, get_rank=Mock(return_value=1), all_reduce=Mock()
-            ),
+            patch.multiple(manager.dist, get_rank=Mock(return_value=1), reduce=Mock()),
         ):
             config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 1.0
             take = accumulator.take_rebalance_snapshot
@@ -841,7 +878,9 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
             self.assertIs(accumulator._global_physical_count_of_buffered_step, buffer)
             self.assertEqual(accumulator.window_samples, 1)
             snapshot = take(*args, enough_samples=True)
-            manager.dist.all_reduce.assert_called_once()
+            manager.dist.reduce.assert_called_once_with(
+                buffer.get_all(), dst=0, group=args[-1]
+            )
 
         self.assertIsNone(snapshot.slot_counts)
         self.assertEqual(accumulator._history.mean(), {})
@@ -872,7 +911,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                         patch.multiple(
                             manager.dist,
                             get_rank=Mock(return_value=1),
-                            all_reduce=Mock(),
+                            all_gather_into_tensor=Mock(),
                             reduce=Mock(),
                         ),
                     ):
@@ -887,7 +926,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                             )
                         )
                         manager.dist.reduce.assert_not_called()
-                        manager.dist.all_reduce.assert_not_called()
+                        manager.dist.all_gather_into_tensor.assert_not_called()
                     point = coordinator.ControlPoint
                     vote.assert_called_once_with(
                         point.RECORDER_WINDOW if gated else point.SNAPSHOT_PREPARE,
@@ -913,7 +952,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 vote = Mock(side_effect=[(False, True), (not reset_failed, False)])
                 spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
                 with patch.multiple(
-                    manager.dist, get_rank=Mock(return_value=1), all_reduce=Mock()
+                    manager.dist, get_rank=Mock(return_value=1), reduce=Mock()
                 ):
                     args = (spec, lambda _: True, vote, object())
                     take = accumulator.take_rebalance_snapshot
@@ -922,7 +961,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                             take(*args, enough_samples=True)
                     else:
                         self.assertIsNone(take(*args, enough_samples=True))
-                    manager.dist.all_reduce.assert_not_called()
+                    manager.dist.reduce.assert_not_called()
                 self.assertFalse(buffer.get_all().any())
                 self.assertEqual(
                     [call.args[0] for call in vote.call_args_list],
