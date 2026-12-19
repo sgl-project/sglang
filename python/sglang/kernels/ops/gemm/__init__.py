@@ -304,6 +304,12 @@ register_op(
 # Same contract as gemm.dual_gemm_swiglu; a separate op because the registry holds one spec per (op, backend).
 register_op("gemm.quack_swiglu_gemm", KernelBackend.CUTE_DSL, _SM120)
 register_op(
+    "gemm.quack_swiglu_gemm_prefill",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X | spec.CUDA_SM90_ONLY,
+    module="quack_swiglu_gemm",
+)
+register_op(
     "gemm.dual_gemm_swiglu_fp8",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM10X,
@@ -400,6 +406,16 @@ def dual_gemm_swiglu_quack(
     )
 
 
+def dual_gemm_swiglu_quack_prefill(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+) -> torch.Tensor:
+    """SM100/SM90 BF16 gate/up projection with SwiGLU in the GEMM epilogue (QuACK)."""
+    return get_kernel("gemm.quack_swiglu_gemm_prefill", KernelBackend.CUTE_DSL)(
+        x, gate_up_weight
+    )
+
+
 def bmm_fp8(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -459,6 +475,7 @@ __all__ = [
     "dual_gemm_swiglu",
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
+    "dual_gemm_swiglu_quack_prefill",
     "fp8_scaled_mm",
     "kimi_k3_tiny_gemm",
     "npu_w8a8_block_fp8_grouped_matmul",
