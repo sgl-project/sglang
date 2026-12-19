@@ -297,6 +297,8 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO` | Target fraction to evict down to when the file-backend max size is reached. | `0.9` |
 | `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` | Minimum free space to keep on the file-backend volume (accepts SI/IEC suffixes). | `0` |
 | `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR` | Storage directory for the HiCache NIXL backend. | Not set |
+| `SGLANG_HICACHE_PREFETCH_TIMING_TRACE` | Emit `HICACHE_PREFETCH_TIMING` JSON records for each prefetch boundary, host/buffer handoff and forward entry. Records carry host, PID, request ID, attempt ID and operation ID, with local monotonic nanosecond timestamps. Consume records include queue, lookup, read and ACK wait durations. H2D completion uses the existing transfer metrics. | `false` |
+| `SGLANG_HICACHE_TRACE_RUN_ID` | Run identifier attached to opt-in HiCache prefetch timing records. Correlate durations within one host/process. Prompt contents, token IDs and cache keys are excluded. | `""` |
 
 
 ## Function Calling / Tool Use
