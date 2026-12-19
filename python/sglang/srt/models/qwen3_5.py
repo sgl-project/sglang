@@ -826,7 +826,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if get_parallel().pp_size != 1:
             return False
         widths = [proj.weight.shape[1] for proj in projections]
-        if projections[0].weight.shape[0] != projections[1].weight.shape[0]:
+        input_size = projections[0].weight.shape[0]
+        if input_size % 32 != 0 or input_size != projections[1].weight.shape[0]:
             return False
         # CK's bpreshuffle GEMM requires N % 64 == 0. TP4 has BA=32,
         # so pad only the packed result, preserving the original Linear sizes.
@@ -840,7 +841,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         offset = 0
         for proj, width in zip(projections, widths):
             source = proj.weight.t()
-            if not use_aiter_bpreshuffle_gemm(width):
+            if not use_aiter_bpreshuffle_gemm(width, input_size):
                 source = shuffle_weight(source, (16, 16))
             # AITER's shuffle is local to 16 output rows; concatenating aligned
             # shuffled blocks is identical to shuffling their concatenation.

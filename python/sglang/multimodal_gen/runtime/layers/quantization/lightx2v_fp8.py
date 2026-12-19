@@ -31,7 +31,9 @@ class LightX2VFp8LinearMethod(Fp8LinearMethod):
         **extra_weight_attrs: Any,
     ) -> None:
         # The inherited rowwise path leaves checkpoint weights unshuffled.
-        if use_aiter_bpreshuffle_gemm(sum(output_partition_sizes)):
+        if use_aiter_bpreshuffle_gemm(
+            sum(output_partition_sizes), input_size_per_partition
+        ):
             raise ValueError(
                 "LightX2V scaled FP8 checkpoints do not support AITER pre-shuffled "
                 "GEMM; set SGLANG_USE_AITER=0."
