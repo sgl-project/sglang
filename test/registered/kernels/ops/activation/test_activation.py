@@ -376,5 +376,53 @@ def test_swiglu_oai_split_is_the_marlin_gpt_oss_activation() -> None:
     torch.testing.assert_close(out.float(), reference, rtol=1.6e-2, atol=1e-2)
 
 
+def test_swiglu_oai_row_offset_past_int32_boundary() -> None:
+    """Row offsets past 2**31 must not wrap in int32 for either MiniMax-M3 kernel."""
+    from sglang.kernels.ops.activation.minimax_m3_swiglu import (
+        swiglu_oai_mxfp8_quant,
+        swiglu_oai_split,
+    )
+
+    n_inter = 128
+    two_i = 2 * n_inter
+    slot = 4 * two_i
+    stride0 = (1 << 30) + slot
+    base = 1 << 31
+    total_elems = (1 << 32) + 4 * slot
+    needed_bytes = total_elems * 2 + (512 << 20)
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < needed_bytes:
+        pytest.skip(f"Need {needed_bytes / (1 << 30):.1f} GiB free VRAM")
+
+    backing = torch.zeros(total_elems, dtype=torch.bfloat16, device="cuda")
+    # Poison the signed-int32 wrapped address for row 2 (base + int32(2 * stride0)).
+    backing[2 * slot : 2 * slot + two_i] = 5.0
+    for row_idx, val in enumerate((1.0, 2.0, 3.0)):
+        start = base + row_idx * stride0
+        backing[start : start + two_i] = val
+
+    x = torch.as_strided(
+        backing, size=(3, two_i), stride=(stride0, 1), storage_offset=base
+    )
+    out = torch.as_strided(
+        backing, size=(3, n_inter), stride=(stride0, 1), storage_offset=base + two_i
+    )
+
+    alpha, beta, limit = 1.702, 1.0, 7.0
+    swiglu_oai_split(x, alpha=alpha, beta=beta, limit=limit, out=out)
+    ref_out = swiglu_oai_split(x.contiguous(), alpha=alpha, beta=beta, limit=limit)
+    torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
+    assert (
+        torch.count_nonzero(backing[2 * slot + two_i : 2 * slot + two_i + n_inter]) == 0
+    )
+
+    q, s = swiglu_oai_mxfp8_quant(x, alpha=alpha, beta=beta, limit=limit)
+    q_ref, s_ref = swiglu_oai_mxfp8_quant(
+        x.contiguous(), alpha=alpha, beta=beta, limit=limit
+    )
+    assert torch.equal(q, q_ref)
+    assert torch.equal(s, s_ref)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))
