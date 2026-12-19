@@ -2726,6 +2726,9 @@ class MessageProcessingResult:
     tool_call_constraint: Optional[ToolCallConstraint] = None
     skip_special_tokens: bool = True
     require_reasoning: bool = False
+    # The prompt already closed the reasoning, so the output starts in the
+    # answer: user stop strings apply from the first token.
+    reasoning_over_at_start: bool = False
     reasoning_end_token_ids: Optional[List[int]] = None
     # The tool-call constraint is the response template's own grammar.
     template_tool_call_grammar: bool = False

@@ -80,7 +80,10 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    get_request_reasoning_over_at_start,
+)
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -446,6 +449,16 @@ class Req(ReqDllmMixin):
 
         # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
         self._is_reasoning_over = False
+        # The prompt already closed the reasoning (continued final message),
+        # so the output starts in the answer: no end marker will appear, the
+        # request must not be treated as reasoning, and stop strings apply
+        # from the first token.
+        if require_reasoning and get_request_reasoning_over_at_start(
+            sampling_params.custom_params
+        ):
+            self._is_reasoning_over = True
+        # Index in output_ids just past the think-end marker; stop strings/regex only match from here on
+        self._reasoning_end_idx = 0
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
@@ -1275,6 +1288,16 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
+    def _in_reasoning(self) -> bool:
+        # The matcher exists only while the scheduler tracks the reasoning end.
+        # Without it (no think_end_ids), _is_reasoning_over never flips, so
+        # treating the request as reasoning would disable every stop string.
+        return (
+            self.require_reasoning
+            and self._think_end_matcher is not None
+            and not self._is_reasoning_over
+        )
+
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
         max_len_tail_str = max(
             self.sampling_params.stop_str_max_len + 1,
@@ -1282,9 +1305,11 @@ class Req(ReqDllmMixin):
         )
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
-        return min(
+        tail_len = min(
             max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
         )
+        # Never look back into the reasoning section.
+        return max(min(tail_len, len(self.output_ids) - self._reasoning_end_idx), 0)
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
         # Check stop strings and stop regex patterns together
@@ -1295,10 +1320,15 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len == 0:
+            return ""
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
         if not self.sampling_params.stop_strs:
+            return False
+
+        if self._in_reasoning():
             return False
 
         tail_str = self.tail_str()
@@ -1516,7 +1546,8 @@ class Req(ReqDllmMixin):
         # Stop string beats EOS/stop-token matched in the same step (speculative
         # decoding can accept >1 token): token-based would trim only the last
         # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
+        # User stop strings/regex only apply to the final answer, not the reasoning.
+        if not self._in_reasoning() and self._check_str_based_finish(new_accepted_len):
             self._cap_finished_len_at_max_new_tokens()
             return
 
@@ -1781,11 +1812,18 @@ class Req(ReqDllmMixin):
             if token == think_end_lookahead_id:
                 self.reasoning_tokens += position
                 self._is_reasoning_over = True
+                # The lookahead token opens the answer, so it is not reasoning.
+                self._reasoning_end_idx = len(self.output_ids) - (
+                    len(token_id) - position
+                )
                 return
             matched = self._think_end_matcher.advance(matched, token)
             if matched == len(self._think_end_matcher):
                 self.reasoning_tokens += position + 1
                 self._is_reasoning_over = True
+                self._reasoning_end_idx = len(self.output_ids) - (
+                    len(token_id) - 1 - position
+                )
                 return
 
         self._think_end_match_len = matched

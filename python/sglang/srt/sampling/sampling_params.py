@@ -197,6 +197,30 @@ def set_request_answer_frame(sampling_params: Dict, mode: Optional[str]) -> None
         _set_custom_param(sampling_params, REQUEST_ANSWER_FRAME_KEY, mode)
 
 
+# Private transport, like the grammar flag above: the prompt already closed
+# the reasoning (a continued final message), so the output starts in the
+# answer and every stop string applies from the first token.
+REQUEST_REASONING_OVER_AT_START_KEY = "__sglang_reasoning_over_at_start"
+
+
+def get_request_reasoning_over_at_start(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return (
+        isinstance(custom_params, dict)
+        and custom_params.get(REQUEST_REASONING_OVER_AT_START_KEY) is True
+    )
+
+
+def set_request_reasoning_over_at_start(sampling_params: Dict, closed: bool) -> None:
+    """Mark a request whose prompt already closed the reasoning."""
+    if not closed:
+        return
+    custom_params = dict(sampling_params.get("custom_params") or {})
+    custom_params[REQUEST_REASONING_OVER_AT_START_KEY] = True
+    sampling_params["custom_params"] = custom_params
+
+
 def validate_custom_params(custom_params: Any) -> None:
     if custom_params is None:
         return
