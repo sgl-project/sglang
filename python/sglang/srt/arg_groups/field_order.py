@@ -614,5 +614,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "kv_cache_k_mean_path",
 )
 # fmt: on

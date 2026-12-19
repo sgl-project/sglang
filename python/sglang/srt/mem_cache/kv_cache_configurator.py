@@ -2131,6 +2131,11 @@ class KVCacheConfigurator:
                 PageMajorMHATokenToKVPool if enable_page_major else MHATokenToKVPool
             ),
         )
+        if self.kv_cache_dtype_str == "nvfp4" and self._uses_sm90_nvfp4_backend():
+            # Hopper NVFP4: page-major pages in the sm90_nvfp4 decode layout.
+            from sglang.srt.mem_cache.sm90_nvfp4_pool import SM90NVFP4TokenToKVPool
+
+            mha_pool_class = SM90NVFP4TokenToKVPool
         mla_pool_class = self._resolve_kv_pool_class(
             kind="mla", default=MLATokenToKVPool
         )
@@ -2546,6 +2551,14 @@ class KVCacheConfigurator:
             # reads the plain per-layer contiguous layout.
             enable_page_major = False
         return enable_page_major
+
+    def _uses_sm90_nvfp4_backend(self) -> bool:
+        from sglang.srt.arg_groups.model_override_base import (
+            attention_backends_of,
+            resolved_view,
+        )
+
+        return "sm90_nvfp4" in attention_backends_of(resolved_view(self.server_args))
 
     def _resolve_kv_pool_class(self, *, kind: KVPoolKind, default: type) -> type:
         pool_cls = current_platform.get_kv_pool_cls(kind=kind)

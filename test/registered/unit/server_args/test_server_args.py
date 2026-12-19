@@ -1800,6 +1800,131 @@ class TestKV4Compatibility(unittest.TestCase):
             resolution_result(args, "prefill_attention_backend"), "flashinfer"
         )
 
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_nvfp4_on_sm90_selects_sm90_nvfp4_backend(self):
+        args = self._make_unrouted_nvfp4_args()
+        handle_nvfp4_prefill_kv_dequant_dtype(args)
+        self.assertEqual(
+            resolution_result(args, "prefill_attention_backend"), "sm90_nvfp4"
+        )
+        self.assertEqual(
+            resolution_result(args, "decode_attention_backend"), "sm90_nvfp4"
+        )
+
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_nvfp4_on_sm90_overrides_model_default_backend(self):
+        # Olmo2's model override declares fa3 on Hopper; that is not a user choice.
+        args = self._make_unrouted_nvfp4_args()
+        declare_resolution(args, "_olmo2_overrides", attention_backend="fa3")
+        handle_nvfp4_prefill_kv_dequant_dtype(args)
+        self.assertEqual(
+            resolution_result(args, "prefill_attention_backend"), "sm90_nvfp4"
+        )
+        self.assertEqual(
+            resolution_result(args, "decode_attention_backend"), "sm90_nvfp4"
+        )
+
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_nvfp4_on_sm90_rejects_unsupported_options(self):
+        for overrides in (
+            {"attention_backend": "fa3"},
+            {"decode_attention_backend": "trtllm_mha"},
+            {"prefill_kv_cache_dequant_dtype": "fp8_e4m3"},
+            {"enable_deterministic_inference": True},
+        ):
+            with self.subTest(overrides=overrides):
+                args = self._make_unrouted_nvfp4_args(**overrides)
+                with self.assertRaises(ValueError):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm90=False, is_sm100=True, is_sm120=False)
+    def test_sm90_nvfp4_backend_requires_hopper(self):
+        args = self._make_unrouted_nvfp4_args(attention_backend="sm90_nvfp4")
+        with self.assertRaises(ValueError):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_sm90_nvfp4_backend_requires_nvfp4_cache(self):
+        for dtype in ("auto", "fp8_e4m3"):
+            with self.subTest(dtype=dtype):
+                args = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype=dtype,
+                    attention_backend="sm90_nvfp4",
+                )
+                with self.assertRaisesRegex(ValueError, "kv-cache-dtype=nvfp4"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_nvfp4_on_sm90_rejects_hybrid_models_and_context_parallel(self):
+        dense = SimpleNamespace(is_hybrid_swa=False)
+        cases = (
+            ("hybrid swa", SimpleNamespace(is_hybrid_swa=True), None, {}),
+            ("mamba", dense, object(), {}),
+            ("dcp", dense, None, {"dcp_size": 2}),
+        )
+        for name, model_config, mamba, overrides in cases:
+            with (
+                self.subTest(name),
+                patch(
+                    "sglang.srt.arg_groups.kv_cache_hook.model_config_of",
+                    return_value=model_config,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.kv_cache_hook.mambaish_config",
+                    return_value=mamba,
+                ),
+            ):
+                args = self._make_unrouted_nvfp4_args(**overrides)
+                handle_nvfp4_prefill_kv_dequant_dtype(args)
+                with self.assertRaisesRegex(ValueError, "nvfp4 on SM90"):
+                    handle_kv4_compatibility(args)
+        with (
+            patch(
+                "sglang.srt.arg_groups.kv_cache_hook.model_config_of",
+                return_value=dense,
+            ),
+            patch(
+                "sglang.srt.arg_groups.kv_cache_hook.mambaish_config",
+                return_value=None,
+            ),
+        ):
+            args = self._make_unrouted_nvfp4_args()
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+            handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm90=True, is_sm100=False, is_sm120=False)
+    def test_k_mean_path_on_sm90_nvfp4(self):
+        with tempfile.NamedTemporaryFile(suffix=".safetensors") as f:
+            args = self._make_unrouted_nvfp4_args(kv_cache_k_mean_path=f.name)
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+            self.assertEqual(
+                resolution_result(args, "decode_attention_backend"), "sm90_nvfp4"
+            )
+        args = self._make_unrouted_nvfp4_args(
+            kv_cache_k_mean_path="/nonexistent/k_mean.safetensors"
+        )
+        with self.assertRaisesRegex(ValueError, "no such file"):
+            handle_nvfp4_prefill_kv_dequant_dtype(args)
+
+    def test_k_mean_path_requires_sm90_nvfp4(self):
+        cases = (
+            (dict(is_sm90=True, is_sm100=False), "fp8_e4m3"),
+            (dict(is_sm90=False, is_sm100=True), "nvfp4"),
+        )
+        for platform, dtype in cases:
+            with (
+                self.subTest(platform=platform, dtype=dtype),
+                override_platform(is_cuda=True, is_sm120=False, **platform),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype=dtype,
+                    kv_cache_k_mean_path="k_mean.safetensors",
+                )
+                with self.assertRaisesRegex(ValueError, "kv-cache-k-mean-path"):
+                    handle_nvfp4_prefill_kv_dequant_dtype(args)
+
     @override_platform(is_cuda=True, is_sm100=False, is_sm120=True)
     def test_prefill_kv_dequant_dtype_rejects_native_prefill_off_sm100(self):
         args = self._make_unrouted_nvfp4_args(prefill_kv_cache_dequant_dtype="nvfp4")
