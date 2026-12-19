@@ -47,6 +47,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_used_len,
 )
 from sglang.srt.utils import (
+    get_device_core_count,
     is_gfx95_supported,
     is_gfx1250_supported,
     print_info_once,
@@ -272,6 +273,12 @@ def _check_gfx1250_fp8_prefill_attn_aiter() -> None:
 
 # Max qlen limitation of the asm ps kernels to handle q with bf16 dtype
 _MLA_ASM_PS_MAX_QLEN = 4
+
+# gfx1250 page-64 asm MLA decode KV splits: by default the power of two at or
+# below (2/3 CUs) / bs, capped at 8; tuned on 96 CUs at 9k context.
+_GFX1250_ASM_MLA_SPLIT_CU_SHARE = (2, 3)
+_GFX1250_ASM_MLA_MAX_AUTO_SPLITS = 8
+_GFX1250_ASM_MLA_MAX_SPLITS = 16
 
 # (query head count -> query lengths) at which aiter's scheduler treats the
 # count as native, on gfx950 with an fp8 query and KV. None means any length.
@@ -817,6 +824,7 @@ class AiterAttnBackend(AttentionBackend):
     use_mla_auto_kv_splits: bool = False
     use_aiter_triton_mla_decode: bool = False
     deterministic_mla_kv_splits: Optional[int] = None
+    gfx1250_mla_asm_decode: bool = False
 
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
@@ -999,6 +1007,7 @@ class AiterAttnBackend(AttentionBackend):
         self.runner_ids = model_runner.runner_ids
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        self.gfx1250_mla_asm_decode = self._init_gfx1250_mla_asm_decode(model_runner)
 
         # sliding window attention. Resolve the SWA pool rather than reading it
         # straight off the active pool: a frozen-KV MTP draft worker's active
@@ -1351,6 +1360,9 @@ class AiterAttnBackend(AttentionBackend):
                         f"enabled (page size {self.page_size}, kernel block "
                         f"size {triton_mla_block_size(self.page_size)})"
                         if self.use_aiter_triton_mla_decode
+                        else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND=asm "
+                        "selects the page-64 ASM MLA decode)"
+                        if self.gfx1250_mla_asm_decode
                         else "disabled (SGLANG_AITER_MLA_DECODE_BACKEND resolved "
                         f"to {self.mla_decode_backend!r}; auto picks triton "
                         "with bf16 activations, no DCP, qk_rope_head_dim > 0)"
@@ -1519,7 +1531,10 @@ class AiterAttnBackend(AttentionBackend):
 
         Matches main's ``_use_mla_ps_kernel and dcp_world_size <= 1`` when ASM
         is off. DCP ASM needs the same buffers with fast_mode scheduling.
+        The gfx1250 ASM decode builds its own page table and needs neither.
         """
+        if self.gfx1250_mla_asm_decode:
+            return False
         return (_use_mla_ps_kernel and self.dcp_world_size <= 1) or (
             self.use_mla_dcp_asm and self.dcp_world_size > 1
         )
@@ -3286,6 +3301,10 @@ class AiterAttnBackend(AttentionBackend):
                         page_size=self.page_size,
                     )
                     triton_mla_seqused_k = forward_batch.seq_lens[:bs].to(torch.int32)
+                elif self.gfx1250_mla_asm_decode:
+                    self._build_asm_mla_page_table(
+                        forward_batch.req_pool_indices, forward_batch.seq_lens, bs
+                    )
                 elif self._use_mla_decode_persist_metadata():
                     metadata_fast_mode, metadata_intra_batch_mode = (
                         self._mla_decode_metadata_modes()
@@ -4295,6 +4314,8 @@ class AiterAttnBackend(AttentionBackend):
                     triton_mla_tables[:, : tables.shape[1]].copy_(tables)
                     triton_mla_seqused_k = self.cuda_graph_triton_mla_seqused_k[:bs]
                     triton_mla_seqused_k.copy_(seq_lens[:bs])
+                elif self.gfx1250_mla_asm_decode:
+                    self._build_asm_mla_page_table(req_pool_indices, seq_lens, bs)
                 elif self._use_mla_decode_persist_metadata():
                     metadata_fast_mode, metadata_intra_batch_mode = (
                         self._mla_decode_metadata_modes()
@@ -5151,16 +5172,21 @@ class AiterAttnBackend(AttentionBackend):
                         q, layer, kv_indices, qk_nope_head_dim
                     )
                 elif layer.qk_head_dim != (kv_lora_rank + qk_rope_head_dim):
-                    K_Buffer = torch.index_select(K_Buffer, 0, kv_indices)
-                    kvc, k_pe = torch.split(
-                        K_Buffer, [kv_lora_rank, qk_rope_head_dim], dim=-1
-                    )
+                    if self.gfx1250_mla_asm_decode:
+                        kvc, k_pe = self.token_to_kv_pool.gather_kv_latent(
+                            layer.layer_id, kv_indices, q.dtype
+                        )
+                    else:
+                        K_Buffer = torch.index_select(K_Buffer, 0, kv_indices)
+                        kvc, k_pe = torch.split(
+                            K_Buffer, [kv_lora_rank, qk_rope_head_dim], dim=-1
+                        )
 
-                    if self.kv_cache_dtype == fp8_dtype:
-                        dtype = q.dtype
+                        if self.kv_cache_dtype == fp8_dtype:
+                            dtype = q.dtype
 
-                        kvc = kvc.to(dtype)
-                        k_pe = k_pe.to(dtype)
+                            kvc = kvc.to(dtype)
+                            k_pe = k_pe.to(dtype)
 
                     if (
                         self.use_fp8_prefill_attn
@@ -5219,6 +5245,12 @@ class AiterAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    if self.gfx1250_mla_asm_decode:
+                        # mla_prefill_fwd reads the pool as token-major rows.
+                        raise RuntimeError(
+                            "Absorbed MLA extend is not supported with "
+                            "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250"
+                        )
                     if self.head_pad_mode == "zero":
                         # 12 heads/rank (Kimi-K3 TP8): zero-pad q to 16 heads,
                         # run the aiter MLA prefill kernel, slice 12 back.
@@ -5999,6 +6031,178 @@ class AiterAttnBackend(AttentionBackend):
 
             return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
+    def _init_gfx1250_mla_asm_decode(self, model_runner) -> bool:
+        """State for aiter's non-persistent page-64 asm MLA decode on gfx1250.
+
+        On exactly when the pool is seg-packed (SGLANG_AITER_MLA_DECODE_BACKEND=asm
+        on gfx1250 without DCP): the paged Gluon and Triton decode kernels read
+        token-major pages, so nothing can fall back once the pool has that layout.
+        """
+        if not getattr(self.token_to_kv_pool, "mla_seg_page_layout", False):
+            if (
+                is_gfx1250_supported()
+                and self.use_mla
+                and self.mla_decode_backend == "asm"
+                and self.dcp_world_size <= 1
+            ):
+                raise ValueError(
+                    "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs the "
+                    "seg-packed MLA KV pool, which "
+                    f"{type(self.token_to_kv_pool).__name__} does not provide."
+                )
+            return False
+        from aiter.ops.triton.fusions.fused_kv_cache import (
+            fused_qk_rope_cat_and_cache_mla,
+        )
+
+        if (
+            "seg_page_size"
+            not in inspect.signature(fused_qk_rope_cat_and_cache_mla).parameters
+        ):
+            raise RuntimeError(
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm on gfx1250 needs an aiter "
+                "build with "
+                "ROCm/aiter#7133 (seg_page_size in fused_qk_rope_cat_and_cache_mla)."
+            )
+        if not (
+            is_gfx1250_supported()
+            and self.use_mla
+            and self.dcp_world_size <= 1
+            and self.page_size == 64
+            and self.num_head in (8, 16, 32, 64, 128)
+            and get_spec().speculative_algorithm is None
+            and model_runner.sliding_window_size is None
+        ):
+            raise ValueError(
+                "SGLANG_AITER_MLA_DECODE_BACKEND=asm: aiter's gfx1250 asm MLA decode "
+                "needs one CP rank, page size 64, 8/16/32/64/128 heads per rank "
+                f"and no speculative decoding; got num_head={self.num_head} "
+                f"page_size={self.page_size} dcp={self.dcp_world_size}"
+            )
+        from sglang.kernels.ops.kvcache.mla_seg_buffer import (
+            build_mla_page_table,
+            quant_pad_mla_q,
+        )
+
+        self._asm_mla_build_page_table = build_mla_page_table
+        self._asm_mla_quant_pad_q = quant_pad_mla_q
+        max_reqs, max_tokens = self.req_to_token.shape
+        max_pages = -(-max_tokens // self.page_size)
+        dev = self.device
+        self.asm_mla_kv_indptr = torch.zeros(
+            max_reqs + 1, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_kv_indices = torch.zeros(
+            max_reqs * max_pages, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_last_page_len = torch.ones(max_reqs, dtype=torch.int32, device=dev)
+        self.asm_mla_qo_indptr = torch.arange(
+            max_reqs + 1, dtype=torch.int32, device=dev
+        )
+        self.asm_mla_kv_scale_one = torch.ones(1, dtype=torch.float32, device=dev)
+        self.asm_mla_q_scale = (
+            None
+            if self.token_to_kv_pool.mla_asm_dynamic_q
+            else self.asm_mla_kv_scale_one
+        )
+        self.asm_mla_cu_num = get_device_core_count(model_runner.gpu_id)
+        self.asm_mla_fixed_splits = envs.SGLANG_AITER_MLA_GFX1250_ASM_SPLITS.get()
+        # Allocated here, not on first use: a first use under graph capture
+        # would leave the tensor unwritten for later eager forwards.
+        self.asm_mla_split_indptr = {
+            s: torch.arange(0, (max_reqs + 1) * s, s, dtype=torch.int32, device=dev)
+            for s in range(1, _GFX1250_ASM_MLA_MAX_SPLITS + 1)
+        }
+        logger.info(
+            "aiter MLA decode: gfx1250 non-persistent asm, %d heads, %d CUs",
+            self.num_head,
+            self.asm_mla_cu_num,
+        )
+        return True
+
+    def _build_asm_mla_page_table(
+        self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int
+    ) -> None:
+        self._asm_mla_build_page_table(
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens[:bs],
+            self.page_size,
+            self.asm_mla_kv_indptr,
+            self.asm_mla_kv_indices,
+            self.asm_mla_last_page_len,
+        )
+
+    def _asm_mla_num_kv_splits(self, bs: int) -> int:
+        if self.asm_mla_fixed_splits > 0:
+            return min(_GFX1250_ASM_MLA_MAX_SPLITS, self.asm_mla_fixed_splits)
+        num, den = _GFX1250_ASM_MLA_SPLIT_CU_SHARE
+        target = (self.asm_mla_cu_num * num // den) // max(bs, 1)
+        if target < 1:
+            return 1
+        return min(_GFX1250_ASM_MLA_MAX_AUTO_SPLITS, 1 << (target.bit_length() - 1))
+
+    def _forward_gfx1250_asm_mla_decode(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        sinks,
+    ) -> torch.Tensor:
+        soft_cap = (
+            float(layer.logit_cap or 0.0)
+            if getattr(layer, "logit_capping_method", None) == "tanh"
+            else 0.0
+        )
+        if (
+            sinks is not None
+            or forward_batch.spec_info is not None
+            or soft_cap != 0
+            or layer.qk_head_dim != 576
+            or layer.v_head_dim != 512
+        ):
+            raise ValueError(
+                "gfx1250 asm MLA decode supports plain causal MLA only "
+                "(no sinks, soft cap or speculative decoding)"
+            )
+        bs = forward_batch.batch_size
+        num_heads = layer.tp_q_head_num
+        if q.dtype == fp8_dtype:
+            # Already rotated, cast and padded by the fused rope kernel.
+            q_fp8, q_scale = q, self.asm_mla_q_scale
+        else:
+            q_fp8, q_scale = self._asm_mla_quant_pad_q(
+                q.view(bs, num_heads, layer.qk_head_dim),
+                fp8_dtype,
+                self.asm_mla_q_scale,
+            )
+        # K is divided by k_scale before it is written to the cache.
+        if layer.k_scale is not None and layer.k_scale_float != 1.0:
+            kv_scale = layer.k_scale.reshape(1).float()
+        else:
+            kv_scale = self.asm_mla_kv_scale_one
+        splits = self._asm_mla_num_kv_splits(bs)
+        kv_buffer = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+        o = q.new_empty((bs, num_heads, layer.v_head_dim), dtype=self.input_dtype)
+        mla_decode_fwd(
+            q_fp8,
+            kv_buffer.view(-1, self.page_size, 1, layer.qk_head_dim),
+            o,
+            self.asm_mla_qo_indptr[: bs + 1],
+            self.asm_mla_kv_indptr[: bs + 1],
+            self.asm_mla_kv_indices,
+            self.asm_mla_last_page_len[:bs],
+            1,
+            page_size=self.page_size,
+            nhead_kv=1,
+            sm_scale=layer.scaling,
+            num_kv_splits=splits,
+            num_kv_splits_indptr=self.asm_mla_split_indptr[splits][: bs + 1],
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+        )
+        return o.view(bs, num_heads * layer.v_head_dim)
+
     def forward_decode(
         self,
         q: torch.Tensor,
@@ -6009,7 +6213,10 @@ class AiterAttnBackend(AttentionBackend):
         save_kv_cache=True,
         sinks=None,
     ):
-        q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
+        # fp8 Q here is the fused rope kernel's padded asm-decode input; a
+        # reshape would copy it out of its padded rows.
+        if not (self.gfx1250_mla_asm_decode and q.dtype == fp8_dtype):
+            q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
 
         k_descale = None
         v_descale = None
@@ -6100,6 +6307,9 @@ class AiterAttnBackend(AttentionBackend):
                 )
 
         if self.use_mla:
+            if self.gfx1250_mla_asm_decode:
+                o = self._forward_gfx1250_asm_mla_decode(q, layer, forward_batch, sinks)
+                return o.reshape(-1, layer.tp_q_head_num * layer.v_head_dim)
             if self.dcp_world_size > 1 and not forward_batch.forward_mode.is_idle():
                 k_buffer = self.kv_layers.read(layer.layer_id).key()
                 return self._forward_decode_dcp(q, k_buffer, layer, k_descale)
