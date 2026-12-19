@@ -467,13 +467,39 @@ def late_layer_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: Optional[list[bool]] = None,
+    window_floors: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens,
     or its whole extend where whole_extend is set.
     Returns (token indices into the extend, per-request tail lengths, per-row
-    absolute window floor). The floor is seq_len - tail_len, so a tail shorter
-    than tail_len reads rows the request wrote before this extend. A whole
-    extend keeps every row's plain window."""
+    absolute window floor). The floor is seq_len - tail_len (raised to the
+    request's window_floors entry where given), so a tail shorter than tail_len
+    reads rows the request wrote before this extend. A whole extend keeps every
+    row's plain window."""
+    token_indices, tail_lens_cpu, floor = _late_layer_tail_rows(
+        extend_lens_cpu=extend_lens_cpu,
+        seq_lens_cpu=seq_lens_cpu,
+        tail_len=tail_len,
+        device=device,
+        whole_extend=whole_extend,
+    )
+    if window_floors is None:
+        return token_indices, tail_lens_cpu, floor
+    lens = async_h2d([window_floors, tail_lens_cpu], dtype=torch.int64, device=device)
+    row_floors = torch.repeat_interleave(
+        lens[0], lens[1], output_size=sum(tail_lens_cpu)
+    )
+    return token_indices, tail_lens_cpu, torch.maximum(floor, row_floors.int())
+
+
+def _late_layer_tail_rows(
+    *,
+    extend_lens_cpu: list[int],
+    seq_lens_cpu: list[int],
+    tail_len: int,
+    device: torch.device,
+    whole_extend: Optional[list[bool]],
+) -> tuple[torch.Tensor, list[int], torch.Tensor]:
     if whole_extend is not None and any(whole_extend):
         return _whole_extend_tail_layout(
             extend_lens_cpu=extend_lens_cpu,

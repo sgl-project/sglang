@@ -3,11 +3,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 import torch
 
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
     MHABufferInfo,
@@ -801,7 +802,13 @@ def build_dsv4_unified_pool_plans(
         index_pool = (
             kvcache.index_pools[index_ratios[name]] if name in index_ratios else None
         )
+        layer_ids = info.layer_ids
         if isinstance(region, DSV4PagedBufferInfo):
+            buffers = region.buffers
+            if name == PoolName.SWA:
+                layer_ids, buffers = _dsv4_host_swa_layers(
+                    swa=info, kept_layer_ids=kvcache.host_swa_layer_ids()
+                )
             layer_bytes = host.item_bytes
             fp8_indexer = region.layout == "index_fused" and not getattr(
                 index_pool, "use_fp4_indexer", False
@@ -842,7 +849,7 @@ def build_dsv4_unified_pool_plans(
                     region.page_bytes,
                     *encoding,
                 )
-                for buffer in region.buffers
+                for buffer in buffers
             ]
         elif isinstance(region, DSV4CheckpointBufferInfo):
             layer_bytes = host.state_page_bytes
@@ -853,9 +860,23 @@ def build_dsv4_unified_pool_plans(
         else:
             raise TypeError(f"Unsupported unified DSV4 region: {type(region).__name__}")
         plans[name.value] = _unified_layer_plan(
-            "udsv4v1", identity, info.layer_ids, geometries, layer_bytes, host.layer_num
+            "udsv4v1", identity, layer_ids, geometries, layer_bytes, host.layer_num
         )
     return plans
+
+
+def _dsv4_host_swa_layers(
+    *, swa: DevicePoolInfo, kept_layer_ids: Sequence[int]
+) -> tuple[tuple[int, ...], list[torch.Tensor]]:
+    """The SWA layers the host tier backs up, with their device buffers in buffer
+    order."""
+    kept = set(kept_layer_ids)
+    layers = [
+        (layer_id, buffer)
+        for layer_id, buffer in zip(swa.layer_ids, swa.buffer_info.buffers, strict=True)
+        if layer_id in kept
+    ]
+    return tuple(layer_id for layer_id, _ in layers), [b for _, b in layers]
 
 
 def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> None:
@@ -1123,7 +1144,12 @@ def build_deepseek_v4_hicache_stack(
     swa_info = swa.buffer_info if swa is not None else None
     mtp_swa_device_buffers = []
     swa_layer_mapping = {}
+    host_swa_layer_ids: tuple[int, ...] = ()
+    host_swa_buffers = []
     if swa_info is not None:
+        host_swa_layer_ids, host_swa_buffers = _dsv4_host_swa_layers(
+            swa=swa, kept_layer_ids=kvcache.host_swa_layer_ids()
+        )
         _require_single_row_dsv4_swa_pages(
             logical_page_size=kvcache.swa_page_size,
             physical_page_size=swa_info.page_slots,
@@ -1147,11 +1173,11 @@ def build_deepseek_v4_hicache_stack(
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
             mtp_swa_device_buffers.extend(draft_swa.buffer_info.buffers)
-        # Map the SWA layers alone; the MLA layers own no SWA buffer.
+        # Map the backed-up SWA layers alone; the MLA layers own no SWA buffer.
         swa_layer_mapping = with_packed_draft_layer_mapping(
-            _dsv4_transfer_layer_mapping(swa.layer_ids, kvcache.start_layer),
+            _dsv4_transfer_layer_mapping(host_swa_layer_ids, kvcache.start_layer),
             transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=len(swa.layer_ids),
+            target_device_layer_num=len(host_swa_layer_ids),
             draft_layer_num=len(mtp_swa_device_buffers),
         )
 
@@ -1174,6 +1200,26 @@ def build_deepseek_v4_hicache_stack(
         swa_page_size=kvcache.swa_page_size,
         c128_attn_allocator=c128_attn_allocator,
     )
+    drops_late_swa = swa is not None and len(host_swa_buffers) < len(swa.layer_ids)
+    if drops_late_swa:
+        # Spend the bytes of the rows left out on more windows. A sidecar draft
+        # SWA pool takes the same page count, so its rows count too.
+        page_bytes = swa_info.page_bytes
+        draft_page_bytes = len(mtp_swa_device_buffers) * page_bytes + sum(
+            _sidecar_draft_swa_layer_bytes(params, swa_num_host_pages=1)
+        )
+        swa_num_host_pages = (
+            swa_num_host_pages
+            * (len(swa.layer_ids) * page_bytes + draft_page_bytes)
+            // (len(host_swa_buffers) * page_bytes + draft_page_bytes)
+        )
+        logger.info(
+            "DeepSeek-V4 HiCache backs up the SWA rows of %d of %d layers "
+            "(decoder SWA bounded replay) in %d host pages",
+            len(host_swa_buffers),
+            len(swa.layer_ids),
+            swa_num_host_pages,
+        )
 
     reserve_dsv4_paged_host_memory(
         infos=infos,
@@ -1193,6 +1239,10 @@ def build_deepseek_v4_hicache_stack(
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
     )
+    if drops_late_swa:
+        # Storage keys must not mix SWA pages with and without the late layers.
+        # TODO(vincentzed): allow PD prefill to reuse decode's full-layer L3 pages.
+        logical_host_pool.storage_format_tag = "early-swa"
     entries = [
         build_pool_entry(
             name=PoolName.KV,
@@ -1208,7 +1258,7 @@ def build_deepseek_v4_hicache_stack(
         swa_host_pool = DeepSeekV4PagedHostPool(
             pool_name=str(PoolName.SWA),
             device_buffers=[
-                *swa_info.buffers,
+                *host_swa_buffers,
                 *mtp_swa_device_buffers,
             ],
             item_bytes=swa_info.page_bytes,
@@ -2443,6 +2493,9 @@ class _DeepSeekV4Strategy(StackStrategy):
             storage_backend_extra_config=storage_backend_extra_config,
             enable_storage_metrics=enable_storage_metrics,
         )
+        if hicache_drops_late_swa_rows():
+            # The host tier keeps no decoder-tail rows; see checkpoint_kv_cache.
+            cache.checkpoint_holdback_tokens = cache.window_reprefill_tail_tokens()
         # NPU drives C128 as an independent tree component, so adding a KV-derived
         # sidecar would duplicate transfers. Add that sidecar only on GPU.
         # The *_ROPE entries only resolve under unified fp8 kv; entry_map filters

@@ -73,7 +73,9 @@ def _dsv4_fixture(
     page_size=256,
     host_page_size=256,
     states=(),
+    host_layer_ids=None,
 ):
+    host_layer_ids = layer_ids if host_layer_ids is None else host_layer_ids
     if states:
         region = DSV4CheckpointBufferInfo(
             states=tuple(
@@ -101,11 +103,12 @@ def _dsv4_fixture(
         page_size=page_size,
         get_device_pool_infos=lambda: (info,),
         index_pools={ratio: SimpleNamespace() for ratio in (1, 2, 4)},
+        host_swa_layer_ids=lambda: list(host_layer_ids),
     )
     host = SimpleNamespace(
         layout="page_unified",
         page_size=host_page_size,
-        layer_num=len(layer_ids),
+        layer_num=len(host_layer_ids),
         item_bytes=16,
         state_page_bytes=16,
     )
@@ -143,6 +146,17 @@ class TestDSV4UnifiedPoolPlans(CustomTestCase):
                 self.assertEqual(full[name].chunk_spans, ((0, 16), (16, 16)))
                 self.assertEqual(full[PoolName.KV], stage[PoolName.KV])
                 self.assertEqual(stage[PoolName.KV].page_bytes, 0)
+
+    def test_swa_plan_covers_only_the_layers_the_host_keeps(self):
+        """Unified storage starts when the host backs up only the early SWA
+        layers (decoder SWA bounded replay)."""
+        full = self._plans(*_dsv4_fixture(name=PoolName.SWA, layer_ids=(3, 7, 21)))
+        early = self._plans(
+            *_dsv4_fixture(
+                name=PoolName.SWA, layer_ids=(3, 7, 21), host_layer_ids=(3, 7)
+            )
+        )
+        self.assertEqual(early[PoolName.SWA].suffixes, full[PoolName.SWA].suffixes[:2])
 
     def test_native_formats_do_not_share_objects(self):
         """Equal-sized pages must miss across payload, page and FP8 encodings."""
