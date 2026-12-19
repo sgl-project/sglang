@@ -25,6 +25,10 @@ import torch.multiprocessing as mp
 from sglang_forward_hot_reload import forward_hot_reload as fhr
 
 CANDIDATES = {
+    "dual": (
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+        "def make_draft_forward(orig):\n    return lambda x: orig(x) + 2\n"
+    ),
     "plain": "def make_forward(orig):\n    return lambda x: orig(x) + 1\n",
     "tf32": (
         "import torch\n"
@@ -110,6 +114,10 @@ class Runner:
         self.recapture_decode_cuda_graph()
 
     def recapture_decode_cuda_graph(self):
+        self.init_decode_cuda_graph()
+
+    def init_decode_cuda_graph(self):
+        self.decode_cuda_graph_runner = None
         if self.fail_once:
             self.fail_once = False
             raise ValueError("capture rejected")
@@ -117,6 +125,7 @@ class Runner:
         with patch("torch.cuda.is_current_stream_capturing", return_value=True):
             self.model.forward(torch.tensor([[1.0]]))
         self.replay = self.model.forward
+        self.decode_cuda_graph_runner = object()
 
 
 def engine():
@@ -206,6 +215,54 @@ def rank_main(rank, root):
                 )
                 assert (status / f"rank-{rank}.json").read_text() == out
                 return json.loads(out)
+
+            # The replay callable changes only on recapture. A new target
+            # forward alone must never opt the draft into the swap.
+            runner, scheduler = engine()
+            draft = Runner()
+            draft.decode_cuda_graph_runner = object()
+            runner.decode_cuda_graph_runner = object()
+            with case.assertRaisesRegex(RuntimeError, "DSpark"):
+                load(scheduler, "dual")
+            assert runner.replay(x).item() == 6
+            worker = types.SimpleNamespace(
+                _hosts_draft=True,
+                draft_model_runner=draft,
+                _draft_context=contextlib.nullcontext,
+            )
+            scheduler.draft_worker = worker
+            dspark = types.ModuleType("dspark_worker_v2")
+            dspark.DSparkWorkerV2 = types.SimpleNamespace
+            dspark.draft_pp_context = contextlib.nullcontext
+            module = "sglang.srt.speculative.dspark_components.dspark_worker_v2"
+            with patch.dict(sys.modules, {module: dspark}):
+                load(scheduler, "plain")
+                assert runner.replay(x).item() == 7
+                assert draft.replay(x).item() == 6
+                fhr.restore_forward(scheduler)
+                for _ in range(2):
+                    out = load(scheduler, "dual")
+                    assert runner.replay(x).item() == 7
+                    assert draft.replay(x).item() == 8
+                    assert all(c["capture"] for c in out["draft_calls"])
+                    with case.assertRaisesRegex(RuntimeError, "restore"):
+                        load(scheduler, "plain")
+                    fhr.restore_forward(scheduler)
+                    assert runner.replay(x).item() == draft.replay(x).item() == 6
+
+                with case.assertRaisesRegex(RuntimeError, "eager fallback"):
+                    load(scheduler, "dual", eager_fallback=True)
+                runner.fail_once = rank == 0
+                with case.assertRaisesRegex(RuntimeError, "kept the previous"):
+                    load(scheduler, "dual")
+                assert runner.replay(x).item() == draft.replay(x).item() == 6
+                draft.fail_once = rank == 1
+                with case.assertRaisesRegex(RuntimeError, "kept the previous"):
+                    load(scheduler, "dual")
+                assert runner.replay(x).item() == draft.replay(x).item() == 6
+                draft.decode_cuda_graph_runner = draft.eager_runner
+                with case.assertRaisesRegex(RuntimeError, "decode graph"):
+                    load(scheduler, "dual")
 
             # Out and back twice; nothing is left behind.
             runner, scheduler = engine()

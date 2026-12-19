@@ -8,12 +8,14 @@ graph would capture.
 """
 
 import contextlib
+import gc
 import hashlib
 import json
 import os
 import sys
 import tomllib
 import unittest
+import weakref
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -184,10 +186,81 @@ def _refused_reloads(rank: int, directory: str) -> None:
         assert graph.replay() == 7
 
 
+def _draft_capture_rollback(rank: int, directory: str) -> None:
+    from sglang.srt.speculative.dspark_components import dspark_worker_v2 as dspark
+
+    candidate = _candidate(directory)
+    with (
+        _tp_rank(rank=rank, directory=directory) as (scheduler, target),
+        patch.object(dspark, "draft_pp_context", contextlib.nullcontext),
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.current_stream", return_value=SimpleNamespace(cuda_stream=0)),
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        contextlib.ExitStack() as cleanup,
+    ):
+        cleanup.callback(gc.unfreeze)
+        captured_forwards = []
+        scheduler.tp_worker.model_runner.decode_cuda_graph_runner = target
+        worker = scheduler.draft_worker = create_autospec(
+            dspark.DSparkWorkerV2, instance=True
+        )
+        worker._hosts_draft = True
+        worker._draft_context.side_effect = contextlib.nullcontext
+        draft = worker.draft_model_runner = create_autospec(ModelRunner, instance=True)
+        graph = _DecodeGraph()
+        draft.model = graph.model
+        draft.is_draft_worker = True
+        draft.eager_runner = object()
+        draft.prefill_cuda_graph_runner = None
+        draft.decode_cuda_graph_runner = graph
+        draft.recapture_decode_cuda_graph.side_effect = (
+            ModelRunner.recapture_decode_cuda_graph.__get__(draft)
+        )
+
+        def capture():
+            # Recapture can refreeze the heap while the old forward is still live.
+            captured_forwards.append(weakref.ref(draft.model.forward))
+            gc.freeze()
+            # ModelRunner releases the old graph before attempting capture.
+            draft.decode_cuda_graph_runner = None
+            graph.capture()
+            with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+                graph.replay()
+            draft.decode_cuda_graph_runner = graph
+
+        draft.init_decode_cuda_graph.side_effect = capture
+        graph.reject_next_capture = rank == 1
+        out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
+        assert not out.success and "capture rejected" in out.message, out.message
+        assert target.replay() == draft.decode_cuda_graph_runner.replay() == 6
+        gc.collect()
+        assert captured_forwards[0]() is None
+
+        out = _rpc(scheduler, "plugin_forward_hot_reload", **candidate)
+        assert out.success, out.message
+        active = captured_forwards[-1]
+        assert target.replay() == 7
+        assert draft.decode_cuda_graph_runner.replay() == 8
+
+        # A rejected restore must keep the active candidate alive for retry.
+        graph.reject_next_capture = rank == 1
+        out = _rpc(scheduler, "plugin_restore_forward")
+        assert not out.success and "capture rejected" in out.message, out.message
+        assert active() is draft.model.forward
+        assert target.replay() == 7
+        assert draft.decode_cuda_graph_runner.replay() == 8
+
+        out = _rpc(scheduler, "plugin_restore_forward")
+        assert out.success, out.message
+        assert target.replay() == draft.decode_cuda_graph_runner.replay() == 6
+        gc.collect()
+        assert active() is None
+
+
 class TestForwardHotReloadPlugin(CustomTestCase):
-    def _run_on_two_ranks(self, body) -> None:
+    def _run_on_two_ranks(self, body, candidate=CANDIDATE) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
-            (Path(directory) / "candidate.py").write_text(CANDIDATE)
+            (Path(directory) / "candidate.py").write_text(candidate)
             fork_ranks(body, args=(directory,), nprocs=2)
 
     def test_reload_and_restore_switch_the_forward_on_every_rank(self):
@@ -199,6 +272,12 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         """A file that does not match its pinned hash, or a capture rejected on one
         rank, leaves every rank on the original forward and able to reload again."""
         self._run_on_two_ranks(_refused_reloads)
+
+    def test_draft_capture_failure_rolls_back_both_graphs_on_every_rank(self):
+        paired = CANDIDATE + (
+            "def make_draft_forward(original):\n    return lambda x: original(x) + 2\n"
+        )
+        self._run_on_two_ranks(_draft_capture_rollback, paired)
 
 
 if __name__ == "__main__":
