@@ -474,5 +474,211 @@ class TestMaxPackedQueryRows(CustomTestCase):
                 self.assertEqual(rows, expected)
 
 
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    "MegaAttention requires SM100/SM103",
+)
+class TestDSparkMegaAttention(CustomTestCase):
+    def test_dspark_mega_matches_legacy_and_replays_in_cuda_graph(self):
+        from sglang.kernels.ops.attention.dsv4 import (
+            fused_k_norm_rope_flashmla,
+            fused_rope_inplace,
+        )
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.kernels.ops.attention.dsv4.rope import (
+            precompute_cos_sin_table,
+            precompute_freqs_cis,
+        )
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            flash_mla_with_kvcache,
+            get_mla_metadata,
+        )
+        from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
+        from sglang.srt.models.deepseek_v4_dspark import (
+            DSparkAttention,
+            DSparkV4CudaStage,
+        )
+
+        torch.manual_seed(123)
+        device = torch.device("cuda")
+        heads, head_dim, rope_dim, groups, rank, swa, page_size = (
+            64,
+            512,
+            64,
+            8,
+            1024,
+            128,
+            256,
+        )
+        softmax_scale = head_dim**-0.5
+        rope_kwargs = dict(
+            dim=rope_dim,
+            seqlen=8192,
+            original_seq_len=0,
+            base=10000.0,
+            factor=16.0,
+            beta_fast=32,
+            beta_slow=1,
+        )
+        freqs_cis = precompute_freqs_cis(**rope_kwargs).to(device)
+        cos_sin_cache = precompute_cos_sin_table(**rope_kwargs).to(device)
+        attn_sink = torch.randn(heads, dtype=torch.float32, device=device) * 0.1
+
+        layout = KVLayout.V41_NEW
+        bpt = layout.bytes_per_token
+        swa_buf = torch.zeros(
+            (64, layout.page_bytes(page_size)), dtype=torch.uint8, device=device
+        )
+        swa_k = swa_buf[:, : page_size * bpt].view(64, page_size, 1, bpt)
+        n_slots = 16 * page_size
+        fused_k_norm_rope_flashmla(
+            torch.randn(n_slots, head_dim, dtype=torch.bfloat16, device=device) * 0.25,
+            torch.ones(head_dim, dtype=torch.bfloat16, device=device),
+            1e-6,
+            freqs_cis,
+            torch.arange(n_slots, dtype=torch.int32, device=device) % page_size,
+            torch.arange(n_slots, dtype=torch.int32, device=device),
+            swa_buf,
+            page_size=page_size,
+            layout=layout,
+        )
+
+        wo_a_w = (
+            torch.randn(groups, rank, heads * head_dim // groups, device=device)
+            .to(torch.bfloat16)
+            * 0.02
+        )
+        wo_b_w = (
+            torch.randn(256, groups * rank, device=device).to(torch.bfloat16) * 0.02
+        )
+
+        class _WoB(torch.nn.Module):
+            deepgemm_mxfp8_input = False
+
+            def forward(self, x, skip_all_reduce=False):
+                return x @ wo_b_w.T, None
+
+        class _StubMegaBackend(DeepseekV4MegaAttnBackend):
+            def __init__(self, idx, pos, topk_len):
+                self._idx = idx
+                self._pos = pos
+                self._topk_len = topk_len
+
+            def forward(
+                self,
+                *,
+                q,
+                k,
+                v,
+                layer,
+                forward_batch,
+                compress_ratio,
+                attn_sink,
+                save_kv_cache,
+                cos_sin_cache,
+            ):
+                data, scale, _ = flash_mla_mega_decode(
+                    q,
+                    swa_k,
+                    self._idx,
+                    self._pos,
+                    cos_sin_cache,
+                    softmax_scale,
+                    attn_sink=attn_sink,
+                    topk_length=self._topk_len,
+                    use_legacy=False,
+                )
+                return data, scale
+
+        layer = DSparkAttention.__new__(DSparkAttention)
+        torch.nn.Module.__init__(layer)
+        layer.is_dsv41 = True
+        layer.attn_tp_size = 1
+        layer.n_heads = heads
+        layer.n_local_heads = heads
+        layer.n_local_groups = groups
+        layer.o_lora_rank = rank
+        layer.head_dim = head_dim
+        layer.mega_wq_b_permuted = True
+        layer.mega_cos_sin_cache = cos_sin_cache
+        layer.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a_w))
+        layer.wo_b = _WoB()
+        layer.attn = SimpleNamespace(layer_id=0)
+        layer._local_attn_sink = lambda _heads=None: attn_sink
+
+        for bs in (4, 16):
+            sched_meta, _ = get_mla_metadata()
+            rows = bs * 5
+            q_raw = torch.randn(
+                rows, heads, head_dim, dtype=torch.bfloat16, device=device
+            ) * 0.25
+            q_packed = pack_query(q_raw, heads)
+            pos = (torch.arange(rows, dtype=torch.int32, device=device) % 5) + 120
+            base = (
+                torch.arange(bs, dtype=torch.int32, device=device) * page_size
+            ).repeat_interleave(5)
+            idx = base[:, None] + torch.arange(swa, dtype=torch.int32, device=device)
+            topk_len = torch.full((rows,), swa, dtype=torch.int32, device=device)
+            backend = _StubMegaBackend(idx, pos, topk_len)
+            fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+
+            # Reference legacy path
+            q_leg = q_raw.clone()
+            fused_rope_inplace(q_leg[..., -rope_dim:], None, freqs_cis, positions=pos)
+            o_leg = flash_mla_with_kvcache(
+                q=q_leg.unsqueeze(1),
+                k_cache=swa_k,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=head_dim,
+                tile_scheduler_metadata=sched_meta,
+                softmax_scale=softmax_scale,
+                is_fp8_kvcache=True,
+                indices=idx.unsqueeze(1),
+                topk_length=topk_len,
+                attn_sink=attn_sink,
+                use_legacy=False,
+            )[0].squeeze(1)
+            fused_rope_inplace(
+                o_leg[..., -rope_dim:], None, freqs_cis, positions=pos, inverse=True
+            )
+            o_leg = _apply_wo_a_bf16_matmul(
+                o_leg.view(rows, groups, -1),
+                wo_a_w,
+                is_decode=False,
+                is_target_verify=True,
+                fast_path=True,
+            ).reshape(rows, -1)
+            expected, _ = layer.wo_b(o_leg)
+
+            eager_out = layer._forward_mega(q_packed, fb, backend, False)
+            cos = torch.nn.functional.cosine_similarity(
+                eager_out.float().flatten().unsqueeze(0),
+                expected.float().flatten().unsqueeze(0),
+            ).item()
+            self.assertGreater(cos, 0.998)
+
+            # CUDA Graph capture + replay parity
+            out_buf = torch.empty_like(eager_out)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out_buf.copy_(layer._forward_mega(q_packed, fb, backend, False))
+            out_buf.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_buf, eager_out, rtol=0, atol=0)
+
+        # Verify DSparkV4CudaStage passes x_quant and enables cross-layer fusion
+        captured = {}
+        stage = DSparkV4CudaStage.__new__(DSparkV4CudaStage)
+        stage.self_attn = lambda p, h, f, *, x_quant=None, defer_all_reduce=False: (
+            captured.update(x_quant=x_quant, defer_all_reduce=defer_all_reduce)
+        )
+        sentinel = object()
+        stage._run_boundary_attention("h", "p", "f", sentinel)
+        self.assertIs(captured["x_quant"], sentinel)
+        self.assertTrue(captured["defer_all_reduce"])
+
+
 if __name__ == "__main__":
     unittest.main()
