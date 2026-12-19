@@ -9,7 +9,6 @@ import torch
 
 from sglang.srt.utils.device import (
     is_gfx95_supported,
-    is_gfx942_supported,
     is_hip,
     is_npu,
 )
@@ -123,24 +122,11 @@ _TILELANG_DTYPES = {
 }
 
 
-# gfx942 (MI300X/MI325X) has 64 KiB of LDS per workgroup; gfx950 has 160 KiB.
-_GFX942_LDS_BYTES = 64 * 1024
-
-
-def _prefill_num_stages(
-    block_q: int, heads: int, block_n: int, head_dim: int, dtype: torch.dtype
-) -> int:
-    """Pipeline depth for the prefill kernels. The default 3 stages need
-    (block_q * heads + 3 * block_n) * head_dim elements of shared memory, which
-    overflows gfx942's LDS for bf16 at head_dim 128; use the deepest that fits."""
-    if not is_gfx942_supported():
-        return 3
-    itemsize = torch.empty((), dtype=dtype).element_size()
-    for stages in (3, 2, 1):
-        lds_bytes = (block_q * heads + stages * block_n) * head_dim * itemsize
-        if lds_bytes <= _GFX942_LDS_BYTES:
-            return stages
-    return 1
+# Pipeline depth of the prefill kernels. On ROCm one stage: TileLang's HIP codegen
+# rejects a pipelined loop with a symbolic trip count at two or more stages
+# (tile-ai/tilelang#4424). Go back to 3 once the ROCm image ships TileLang v0.1.16+,
+# which has tile-ai/tilelang#3356 and #3547.
+_PREFILL_NUM_STAGES = 1 if is_hip() else 3
 
 
 def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
@@ -572,7 +558,7 @@ def tilelang_qsa_mqa_prefill(
         heads=heads,
         head_dim=head_dim,
         block_q=block_q,
-        num_stages=_prefill_num_stages(block_q, heads, 64, head_dim, scoring_dtype),
+        num_stages=_PREFILL_NUM_STAGES,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
@@ -674,9 +660,7 @@ def tilelang_qsa_mqa_prefill_relative(
         key_splits=_prefill_key_splits(
             padded_rows // block_q, width, block_n, q.device
         ),
-        num_stages=_prefill_num_stages(
-            block_q, heads, block_n, head_dim, scoring_dtype
-        ),
+        num_stages=_PREFILL_NUM_STAGES,
         dtype=_TILELANG_DTYPES[scoring_dtype],
     )(
         q_padded.reshape(-1, head_dim),
