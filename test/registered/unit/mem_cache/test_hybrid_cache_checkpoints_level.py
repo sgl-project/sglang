@@ -341,6 +341,79 @@ class TestRequestEndCheckpoints(CustomTestCase):
         self.assertEqual(_cached_len(cache, t2), 4)
         cache.sanity_check()
 
+    def test_buffer_only_storage_two_wave_identical_replay_and_continuation(self):
+        """Under buffer_only external storage, wave 1 persists a near-tail
+        checkpoint reusable within input_len - 1, and wave 2 preserves the
+        prompt-end checkpoint so both identical replays and continuations hit."""
+        for level in (2, 3):
+            with self.subTest(level=level):
+                cache, allocator, pool = _build(level, page_size=1)
+                cache.enable_storage = True
+                cache.host_memory_mode = "buffer_only"
+                model_cfg = SimpleNamespace(
+                    hf_text_config=SimpleNamespace(mamba_chunk_size=4)
+                )
+                with get_context().override_server_args(
+                    mamba_radix_cache_strategy="extra_buffer",
+                    _mamba_cache_chunk_size=4,
+                    mamba_track_interval=32,
+                    hybrid_cache_checkpoints_level=level,
+                ):
+                    # Wave 1: full 16-token grid-aligned prefill steps back to 12.
+                    req1 = _running_req(cache, allocator, pool, up_to=0)
+                    req1.prefix_len = 0
+                    req1.extend_end = len(PROMPT)
+                    req1.kv.mamba_last_track_seqlen = None
+                    batch1 = ScheduleBatch(reqs=[req1])
+                    batch1.tree_cache = cache
+                    batch1.req_to_token_pool = pool
+                    batch1.token_to_kv_pool_allocator = allocator
+                    batch1.model_config = model_cfg
+                    entry1 = batch1._mamba_radix_cache_v2_req_prepare_for_extend(req1)
+                    self.assertTrue(entry1.track_mask)
+                    self.assertEqual(req1.kv.mamba_last_track_seqlen, 12)
+                    req1.finished_reason = FINISH_LENGTH(length=0)
+                    cache.checkpoint(req1, up_to=len(PROMPT))
+                    cache.unlock(req1.lock)
+
+                    max_ident = req1._compute_max_prefix_len(len(PROMPT))
+                    self.assertEqual(max_ident, len(PROMPT) - 1)
+                    self.assertEqual(_cached_len(cache, PROMPT[:max_ident]), 12)
+
+                    # Wave 2: match & lock wave-1's checkpoint at 12, then extend
+                    # 12 -> 16 (single grid), which preserves the prompt-end 16.
+                    matched = cache.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", PROMPT[:max_ident])))
+                    )
+                    self.assertEqual(matched.device_prefix_len, 12)
+                    req2 = _running_req(cache, allocator, pool, up_to=0)
+                    req2.prefix_len = 12
+                    req2.kv.cache_protected_len = 12
+                    req2.last_node = matched.last_device_node
+                    req2.lock = cache.lock(matched.last_device_node)
+                    req2.extend_end = len(PROMPT)
+                    req2.kv.mamba_last_track_seqlen = None
+                    batch2 = ScheduleBatch(reqs=[req2])
+                    batch2.tree_cache = cache
+                    batch2.req_to_token_pool = pool
+                    batch2.token_to_kv_pool_allocator = allocator
+                    batch2.model_config = model_cfg
+                    entry2 = batch2._mamba_radix_cache_v2_req_prepare_for_extend(req2)
+                    self.assertTrue(entry2.track_mask)
+                    self.assertEqual(req2.kv.mamba_last_track_seqlen, len(PROMPT))
+                    req2.finished_reason = FINISH_LENGTH(length=0)
+                    cache.checkpoint(req2, up_to=len(PROMPT))
+                    cache.unlock(req2.lock)
+
+                    # Both identical-prompt replay and continuation now hit.
+                    self.assertEqual(_cached_len(cache, PROMPT[:max_ident]), 12)
+                    continuation = PROMPT + [17, 18]
+                    max_cont = req2._compute_max_prefix_len(len(continuation))
+                    self.assertEqual(
+                        _cached_len(cache, continuation[:max_cont]), len(PROMPT)
+                    )
+                    cache.sanity_check()
+
 
 # The decode checkpoint grid is lcm(chunk, page, interval) = the interval. It is
 # twice the draft length so two verifies in a row never both cross a boundary,
