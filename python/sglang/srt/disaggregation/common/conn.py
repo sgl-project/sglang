@@ -2003,14 +2003,16 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --page-size value."
             )
 
-        if (
-            info.kv_cache_dtype is not None
-            and info.kv_cache_dtype != self.kv_cache_dtype_str
+        if info.kv_cache_dtype is not None and (
+            info.kv_cache_dtype == "auto"
+            or self.kv_cache_dtype_str == "auto"
+            or info.kv_cache_dtype != self.kv_cache_dtype_str
         ):
             raise RuntimeError(
                 f"KV cache dtype mismatch: prefill server has kv_cache_dtype={info.kv_cache_dtype}, "
                 f"but decode server has kv_cache_dtype={self.kv_cache_dtype_str}. "
-                f"Both servers must use the same --kv-cache-dtype value."
+                f"Both servers must use the same resolved KV cache dtype "
+                f"(check --kv-cache-dtype and --dtype)."
             )
 
         minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
