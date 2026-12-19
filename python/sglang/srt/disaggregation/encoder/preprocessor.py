@@ -244,19 +244,26 @@ class EncoderPreprocessor:
                 if "return_attention_mask" not in self.vision_config["audio"]:
                     self.vision_config["audio"]["return_attention_mask"] = True
                 if "padding" not in self.vision_config["audio"]:
-                    if self.model_type == "qwen2_audio":
+                    # Pad to the 30s Whisper window, as the aggregated
+                    # processors do, so both modes extract the same features.
+                    if self.model_type in ("qwen2_audio", "qwen3_asr"):
                         self.vision_config["audio"]["padding"] = "max_length"
                     else:
                         self.vision_config["audio"]["padding"] = True
                 if "truncation" not in self.vision_config["audio"]:
-                    if (
+                    if self.model_type == "qwen2_audio":
+                        # Qwen2-Audio's tower takes exactly 3000 mel frames (one
+                        # 30s window). Truncate longer clips, as the aggregated
+                        # Qwen2AudioMultimodalProcessor does; otherwise the
+                        # tower raises and /encode returns 500.
+                        self.vision_config["audio"]["truncation"] = True
+                    elif (
                         hasattr(self, "audio_processor")
                         and self.audio_processor is not None
                     ):
                         if self.audio_processor.__class__.__name__ in {
                             "Gemma3nProcessor",
                             "GlmAsrProcessor",
-                            "Qwen2AudioProcessor",
                             "Qwen3OmniMoeProcessor",
                         }:
                             self.vision_config["audio"]["truncation"] = False

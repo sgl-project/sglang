@@ -3,9 +3,13 @@ from typing import Union
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.qwen3_asr import Qwen3ASRForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import _get_feat_extract_output_lengths
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -56,6 +60,58 @@ class Qwen3ASRMultimodalProcessor(BaseMultimodalProcessor):
         positions = torch.arange(seq_len, dtype=torch.long)
         mrope_positions = positions.unsqueeze(0).expand(3, -1).clone()
         return mrope_positions, torch.tensor([0], dtype=torch.long)
+
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        """Rebuild the request from encoder output on an EPD language worker.
+
+        ``audio_feature_lens`` holds the mel-frame count of each clip. The
+        prompt gets one ``<|audio_pad|>`` per audio token, as the aggregated
+        path produces, and each clip takes its rows of ``embeddings``.
+        """
+        audio_feature_lens = kwargs.get("audio_feature_lens", None)
+        audio_token_counts = None
+        if audio_feature_lens is not None:
+            audio_token_counts = _get_feat_extract_output_lengths(
+                audio_feature_lens.flatten()
+            )
+
+        input_ids, offsets, modality_list = self.build_input_ids(
+            prompt,
+            audio_seq_lens=audio_token_counts,
+        )
+
+        mm_items = []
+        consumed_per_modality = {}
+        for modality, offset in zip(modality_list, offsets):
+            num_tokens = offset[1] - offset[0] + 1
+            embedding_start = consumed_per_modality.get(modality, 0)
+            consumed_per_modality[modality] = embedding_start + num_tokens
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=modality,
+                    offsets=[offset],
+                    precomputed_embeddings=embeddings[modality][
+                        embedding_start : embedding_start + num_tokens
+                    ],
+                )
+            )
+
+        if mm_items:
+            mm_items[0].audio_feature_lens = audio_token_counts
+
+        mrope_positions, mrope_position_delta = self.compute_mrope_positions(
+            input_ids, mm_items
+        )
+
+        return MultimodalProcessorOutput(
+            mm_items=mm_items,
+            input_ids=input_ids,
+            audio_start_id=self.audio_start_id,
+            audio_token_id=self.audio_token_id,
+            audio_end_id=self.audio_end_id,
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
+        )
 
     async def process_mm_data_async(
         self,
