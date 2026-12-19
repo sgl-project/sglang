@@ -7,11 +7,16 @@ import threading
 import unittest
 import weakref
 from types import MethodType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.moe.paged_experts import AscendRunnerContract
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe import expert_pool, expert_store
+from sglang.srt.hardware_backend.npu.moe.paged_experts import (
+    AscendRunnerContract,
+    NpuMoEFormat,
+)
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
@@ -53,7 +58,13 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -176,7 +187,7 @@ def _create(method, layer, contract):
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
-        patch(_METHOD + "get_exec", return_value=_exec()),
+        _paged_config(),
     ):
         method.create_weights(
             layer=layer,
@@ -188,12 +199,13 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _exec(enable_disk=False, deterministic=False):
-    return SimpleNamespace(
-        moe=SimpleNamespace(
-            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+def _paged_config(decode=Backend.DISABLED, **kwargs):
+    return get_context().override_server_args(
+        cuda_graph_config=CudaGraphConfig(
+            decode=PhaseConfig(backend=decode),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        **kwargs,
     )
 
 
@@ -206,7 +218,7 @@ def _load(method, layer, disk=False, router_top_k=K):
     with (
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
-        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        _paged_config(paged_experts_enable_disk=disk),
         patch(_METHOD + "process_model_config", return_value=model_config),
     ):
         method.process_weights_after_loading(layer)
@@ -314,25 +326,105 @@ class TestAscendContract(CustomTestCase):
         self.assertEqual(config.num_local_experts, K)
         self.assertFalse(config.no_combine)
 
-    def test_rejects_graphs_and_nz_weights_at_startup(self):
-        """The contract refuses, before the checkpoint loads, what the MVP cannot serve:
-        CUDA graphs (no device-side wave planning) and NZ weights (the host store must
-        equal the GPU rows verbatim)."""
-        module = "sglang.srt.hardware_backend.npu.moe.paged_experts."
-        with patch(module + "cuda_graph_fully_disabled", return_value=False):
-            with self.assertRaisesRegex(
-                RuntimeError, "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
-            ):
-                AscendRunnerContract().validate(_exec())
-        with patch(module + "cuda_graph_fully_disabled", return_value=True):
-            with patch.dict(os.environ):
-                os.environ.pop("SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT", None)
-                with self.assertRaisesRegex(
-                    RuntimeError, "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT"
+    def test_decode_graph_backends(self):
+        with envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True):
+            for backend in (Backend.FULL, Backend.DISABLED):
+                with self.subTest(backend=backend), _paged_config(backend):
+                    AscendRunnerContract().validate(get_exec())
+            with _paged_config(Backend.BREAKABLE):
+                with self.assertRaisesRegex(RuntimeError, "decode graph backend"):
+                    AscendRunnerContract().validate(get_exec())
+
+    def test_rejects_disk_cache(self):
+        with (
+            _paged_config(paged_experts_enable_disk=True),
+            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
+            self.assertRaisesRegex(RuntimeError, "--paged-experts-enable-disk"),
+        ):
+            AscendRunnerContract().validate(get_exec())
+
+    def test_rejects_nz_weights_by_default(self):
+        nd = envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT
+        with _paged_config(), nd.override(False):
+            for unset in (False, True):
+                if unset:
+                    nd.clear()
+                with (
+                    self.subTest(unset=unset),
+                    self.assertRaisesRegex(RuntimeError, nd.name),
                 ):
-                    AscendRunnerContract().validate(_exec())
-            with patch.dict(os.environ, {"SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1"}):
-                AscendRunnerContract().validate(_exec())  # accepted: eager, ND weights
+                    AscendRunnerContract().validate(get_exec())
+
+    def test_rejects_deterministic_inference(self):
+        with (
+            _paged_config(enable_deterministic_inference=True),
+            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
+            self.assertRaisesRegex(RuntimeError, "--enable-deterministic-inference"),
+        ):
+            AscendRunnerContract().validate(get_exec())
+
+
+class TestAscendExpertPool(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # Only device discovery needs an NPU. Run the real probe with CPU buffers.
+        with patch.object(expert_pool, "torch") as device_api:
+            device_api.device.return_value = torch.device("cpu")
+            self.pool = expert_pool.ExpertPool()
+
+    def _check_fallback(self, package, reason):
+        with (
+            patch.dict("sys.modules", {"memfabric_hybrid": package}),
+            self.assertLogs(expert_pool.logger, "WARNING") as logs,
+        ):
+            self.assertIsNone(self.pool.allocate(64))
+        self.assertIn(reason, logs.output[0])
+        self.assertIsNone(self.pool.mf_offload)
+        self.assertFalse(self.pool.available)
+        self.assertIsNone(self.pool.allocate(128))
+
+    def test_mixed_schemes_with_identical_checkpoint_rows(self):
+        # Same checkpoint rows, but only the first layer packs its weights.
+        rows = {"w13_weight": ((64,), torch.int8)}
+        packed = SimpleNamespace(w13_scheme=object(), w2_scheme=object())
+        plain = SimpleNamespace(w13_scheme=SimpleNamespace(), w2_scheme=object())
+        first, second = [
+            expert_pool.layout_key(8, rows, NpuMoEFormat.scheme_types(layer))
+            for layer in (packed, plain)
+        ]
+        self.pool.register(first)
+        self.pool.register(first)
+        self.pool.register(second)
+        self.assertEqual(self.pool._total_pool_bytes(256, first), 2 * 256 + 512)
+
+    def test_missing_memfabric_disables_the_pool(self):
+        self._check_fallback(None, "memfabric_hybrid")
+
+    def test_initialization_failure_disables_the_pool(self):
+        package = Mock()
+        package.offload.Offload.return_value.initialize.return_value = -1
+        self._check_fallback(package, "Offload.initialize returned -1")
+
+    def test_failed_sparse_copy_probe_releases_the_pool(self):
+        package = Mock()
+        offload = package.offload.Offload.return_value
+        offload.initialize.return_value = 0
+        offload.sparse_copy.return_value = 7
+        self._check_fallback(package, "Offload.sparse_copy probe returned 7")
+        offload.uninitialize.assert_called_once_with()
+
+    def test_page_in_propagates_runtime_sparse_copy_failure(self):
+        # After initialization the rows belong to MemFabric. A failed transfer
+        # must stop the wave before its runner can read stale slot weights.
+        offload = Mock()
+        offload.sparse_copy.return_value = 9
+        slab = torch.empty(64, dtype=torch.uint8)
+        pool = Mock()
+        pool.allocate.return_value = (offload, slab, slab.data_ptr())
+        store = expert_store.NpuExpertStore({"weight": ((4,), torch.float32)}, 4, pool)
+        layer = SimpleNamespace(weight=torch.zeros(2, 4))
+        with self.assertRaisesRegex(RuntimeError, "Offload.sparse_copy returned 9"):
+            store.page_in(layer, [(3, 1)])
 
 
 class _FakeCombining(CombiningContract):
@@ -1117,7 +1209,7 @@ def _tiered_layer(
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
         patch(_METHOD + "TieredExpertStore", _CpuTiered),
-        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        _paged_config(paged_experts_enable_disk=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
@@ -1707,6 +1799,10 @@ class TestPlanBookkeeping(CustomTestCase):
         new = copy.copy(ref)
         new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
         new.host = ref.host
+
+        def state(s):
+            return s.row_expert, s.row_stamp, s.clock, s.maps()
+
         for step in range(steps):
             # The device's step: some rows emptied or stamped with the clock it published.
             for _ in range(rng.randrange(3)):
@@ -1736,7 +1832,6 @@ class TestPlanBookkeeping(CustomTestCase):
             )  # read_maps sets them
             want = _reference_device_plan(ref, row.clone(), drop)
             got = disk_tier._DeviceState._plan(new, row.numpy().copy())
-            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
             if want != got or state(ref) != state(new):
                 return step
         return None
