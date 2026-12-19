@@ -2324,6 +2324,19 @@ def aiter_w8a8_block_fp8_linear(
     else:
         use_triton = True
 
+    # GLM-5.3-Flash shared expert on gfx942 (TP8 shard shapes, M <= 64): one launch per GEMM
+    if _use_aiter_gfx942 and not use_triton and use_bp_gemm and bias is None:
+        from sglang.kernels.ops.gemm import glm_shexp_fp8_bs_gfx942 as glm_shexp
+
+        if input_scale is None:
+            out = glm_shexp.try_glm_shexp_fp8_bs_linear(input_2d, weight, weight_scale)
+        else:
+            out = glm_shexp.try_glm_shexp_fp8_bs_linear_q(
+                input_2d, input_scale, weight, weight_scale
+            )
+        if out is not None:
+            return out.view(*output_shape)
+
     # if input_scale not None, input is quanted
     if input_scale is not None:
         q_input = input_2d
