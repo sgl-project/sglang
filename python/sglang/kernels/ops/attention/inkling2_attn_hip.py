@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx942_supported
 
 LOG2E = 1.4426950408889634
 LOG2E_C = tl.constexpr(LOG2E)
@@ -487,8 +489,23 @@ def _rel_verify_combine(
 
 
 VERIFY_MIN_CHUNK = 64
+# Read once: window layers' split count follows the batch (verify_window_splits).
+# Swept on MI300X only, so gfx950 (and CUDA) keep 32 splits with the flag set.
+VERIFY_WINDOW_SPLITS = (
+    envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_WINDOW_SPLITS.get() and is_gfx942_supported()
+)
 # Extends up to this many tokens per request take rel_verify_attention.
 REL_VERIFY_MAX_EXTEND = 16
+
+
+def verify_window_splits(batch, kv_heads):
+    """Key splits of a sliding-window layer's short extends: about 256 programs per
+    split level over (request, KV head), 2 to 32 splits. A window layer lists at most
+    its window's keys, so at larger batches the default 32 splits mostly write empty
+    partials that the combine then reads (swept on MI300X: 8-token verify, 1024-key
+    window, 1-64 requests)."""
+    per_split = max(1, 256 // max(1, batch * kv_heads))
+    return max(2, min(32, 1 << (per_split.bit_length() - 1)))
 
 
 def rel_verify_attention(
@@ -529,6 +546,8 @@ def rel_verify_attention(
     small = window < 0 and batch * kv_heads <= 4
     splits = 128 if small else 32
     block_n = 64 if small else 32
+    if VERIFY_WINDOW_SPLITS and window >= 0:
+        splits = verify_window_splits(batch, kv_heads)
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
     mid_o = torch.empty(
