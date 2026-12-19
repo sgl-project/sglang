@@ -8,6 +8,7 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -33,13 +34,17 @@ class IntelAMXAttnBackend(AttentionBackend):
         self.runner_ids = model_runner.runner_ids
         self.use_mla = model_runner.use_mla_backend
 
-        # full->SWA translated out_cache_loc, computed once per forward (the only
-        # set_kv_buffer is in eager forward_extend; decode writes KV in-kernel).
+        # Full-to-SWA write locations are used by eager and FP8 decode stores.
         self.use_sliding_window_kv_pool = self.token_to_kv_pool.layer_router.routes_to(
             IdSpaceKind.SLIDING_WINDOW
         )
         self.swa_out_cache_loc = None
-        self._swa_req_to_token = None
+        self._swa_index_mapping = None
+        self._swa_index_mapping_page_size = 1
+        if self.use_sliding_window_kv_pool:
+            assert isinstance(self.token_to_kv_pool, SWAKVPool)
+            self._swa_index_mapping = self.token_to_kv_pool.full_to_swa_index_mapping
+            self._swa_index_mapping_page_size = self.token_to_kv_pool.page_size
 
         self.num_head = (
             model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
@@ -154,7 +159,6 @@ class IntelAMXAttnBackend(AttentionBackend):
             )
         else:
             self.swa_out_cache_loc = None
-        self._swa_req_to_token = None
 
     def _is_swa_layer(self, layer_id: int) -> bool:
         return (
@@ -163,37 +167,6 @@ class IntelAMXAttnBackend(AttentionBackend):
                 layer_id, IdSpaceKind.SLIDING_WINDOW
             )
         )
-
-    def _swa_kv_indices(
-        self,
-        req_to_token: torch.Tensor,
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-    ):
-        """This batch's rows of ``req_to_token``, in the SWA pool's index space.
-
-        ``req_to_token`` holds full-pool indices, but a sliding-window layer's
-        K/V buffer only has ``swa_size`` rows. Feeding it full indices reads out
-        of bounds as soon as the allocator hands one out past that -- and since
-        the allocator walks its free list in order, that first happens long
-        after startup, once cumulative allocations exceed ``swa_size``.
-
-        Returns the compacted table plus the ``req_pool_indices`` that address
-        it; the kernels take their row stride from ``req_to_token.size(1)``.
-        """
-        cached = self._swa_req_to_token
-        if cached is not None and cached[0] is req_to_token:
-            return cached[1], cached[2]
-
-        rows = req_to_token[req_pool_indices, : int(seq_lens.max())]
-        translated = self.runner_ids.ids_in(IdSpaceKind.SLIDING_WINDOW, rows).to(
-            req_to_token.dtype
-        )
-        indices = torch.arange(
-            translated.shape[0], dtype=torch.int64, device=translated.device
-        )
-        self._swa_req_to_token = (req_to_token, translated, indices)
-        return translated, indices
 
     def get_cpu_graph_seq_len_fill_value(self):
         return 1
@@ -204,7 +177,6 @@ class IntelAMXAttnBackend(AttentionBackend):
         num_tokens: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        out_cache_loc: torch.Tensor,
         encoder_lens,
         forward_mode,
         spec_info,
@@ -223,7 +195,7 @@ class IntelAMXAttnBackend(AttentionBackend):
         max_extend_len = -1
         self.forward_metadata = (attn_logits, max_extend_len)
         self.extend_metadata = None
-        self._init_swa_forward_metadata(out_cache_loc)
+        self._init_swa_forward_metadata(None)
 
     def init_cpu_graph_state(self, max_bs: int, max_num_tokens: int):
         pass
@@ -276,6 +248,11 @@ class IntelAMXAttnBackend(AttentionBackend):
         if seq_lens.dtype != torch.int64:
             seq_lens = seq_lens.to(torch.int64)
 
+        kv_index_mapping = (
+            self._swa_index_mapping
+            if self._is_swa_layer(layer.layer_id) and not layer.is_cross_attention
+            else None
+        )
         key_scale = layer.k_scale_float or 1.0
         value_scale = layer.v_scale_float or 1.0
         is_causal = True
@@ -284,12 +261,6 @@ class IntelAMXAttnBackend(AttentionBackend):
 
         # Gemma4's KV-shared layers pass k=v=None - the layer they share with
         # already wrote their extend K/V to the cache
-        req_to_token = self.req_to_token_pool.req_to_token
-        req_pool_indices = forward_batch.req_pool_indices
-        if self._is_swa_layer(layer.layer_id) and not layer.is_cross_attention:
-            req_to_token, req_pool_indices = self._swa_kv_indices(
-                req_to_token, req_pool_indices, seq_lens
-            )
         self.extend_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k,
@@ -299,8 +270,8 @@ class IntelAMXAttnBackend(AttentionBackend):
             value_buffer,
             key_scale,
             value_scale,
-            req_to_token,
-            req_pool_indices,
+            self.req_to_token_pool.req_to_token,
+            forward_batch.req_pool_indices,
             seq_lens,
             extend_seq_lens,
             extend_start_loc,
@@ -312,6 +283,8 @@ class IntelAMXAttnBackend(AttentionBackend):
             forward_batch.encoder_lens,
             sinks,
             tree_mask,
+            kv_index_mapping,
+            self._swa_index_mapping_page_size,
             is_causal,
         )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
@@ -378,13 +351,11 @@ class IntelAMXAttnBackend(AttentionBackend):
             )
             k = None
             v = None
-        if self._is_swa_layer(layer.layer_id) and not layer.is_cross_attention:
-            # When k/v survive the block above the kernel writes them itself, so
-            # the write location needs the same translation set_kv_buffer got.
-            cache_loc = self.swa_out_cache_loc
-            req_to_token, req_pool_indices = self._swa_kv_indices(
-                req_to_token, req_pool_indices, seq_lens
-            )
+        kv_index_mapping = (
+            self._swa_index_mapping
+            if self._is_swa_layer(layer.layer_id) and not layer.is_cross_attention
+            else None
+        )
         self.decode_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             key_buffer,
@@ -392,8 +363,8 @@ class IntelAMXAttnBackend(AttentionBackend):
             key_scale,
             value_scale,
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            k,
-            v,
+            k if save_kv_cache else None,
+            v if save_kv_cache else None,
             cache_loc,
             attn_logits,
             req_to_token,
@@ -405,6 +376,8 @@ class IntelAMXAttnBackend(AttentionBackend):
             layer.sliding_window_size + 1,
             forward_batch.encoder_lens,
             sinks,
+            kv_index_mapping,
+            self._swa_index_mapping_page_size,
         )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
