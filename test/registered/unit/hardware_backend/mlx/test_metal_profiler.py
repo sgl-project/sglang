@@ -160,6 +160,14 @@ class TestSchedulerProfilerManagerMPS(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+        # A launched scheduler publishes the device namespace these methods read.
+        device_patcher = patch(
+            "sglang.srt.managers.scheduler_components.profiler_manager.get_device",
+            return_value=SimpleNamespace(gpu_id=0, base_gpu_id=0),
+        )
+        device_patcher.start()
+        self.addCleanup(device_patcher.stop)
+
     def _make_manager(self, output_dir):
         from sglang.srt.managers.scheduler_components.profiler_manager import (
             SchedulerProfilerManager,
