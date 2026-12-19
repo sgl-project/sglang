@@ -35,15 +35,12 @@ class TestHiddenStateGraphRecapture(CustomTestCase):
             spec_info=None,
         )
 
-    @staticmethod
-    def _make_prefill_runner_for_can_run(capture_hidden_mode):
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+    def _make_prefill_runner_for_can_run(self, capture_hidden_mode):
+        runner = self._make_runner(PrefillCudaGraphRunner, capture_hidden_mode)
         runner._is_full_backend = False
         runner.prefill_backend_name = Backend.BREAKABLE
-        runner.has_mha_companion_layers = False
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
-        runner.capture_hidden_mode = capture_hidden_mode
         runner.capture_num_tokens = [4]
         runner.max_context_size = None
         runner.max_seq_len = None

@@ -1301,9 +1301,8 @@ class OutputItemsTestCase(CustomTestCase):
         serving.template_manager.chat_template_name = None
         tokenizer = serving.tokenizer_manager.tokenizer
         tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize = OpenAIServingTokenize(serving.tokenizer_manager)
         tokenize.chat_serving = serving
-        tokenize.tokenizer_manager = serving.tokenizer_manager
 
         low = {"reasoning_effort": "low"}
         for defaults, template_kwargs, native_effort in (
@@ -1900,6 +1899,123 @@ def test_web_search_filters_are_rejected_instead_of_dropped():
     assert "filters" in error["message"]
 
 
+def test_responses_auto_tools_with_json_schema_composes_or_tag_and_guards_quoted_markers():
+    tools = [
+        {
+            "type": "function",
+            "name": "list_files",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+    ]
+    text_cfg = {
+        "format": {
+            "type": "json_schema",
+            "name": "files",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "count": {"type": "integer"},
+                    "note": {"type": "string"},
+                },
+                "required": ["count"],
+                "additionalProperties": False,
+            },
+        }
+    }
+    for parser_name in ("kimi_k3", "glm47", "deepseekv41"):
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = parser_name
+        serving.template_manager.chat_template_name = None
+        serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+            return_value="prompt"
+        )
+        serving.tokenizer_manager.server_args.grammar_backend = "xgrammar"
+        serving.tokenizer_manager.config_value = (
+            lambda k, _orig=serving.tokenizer_manager.config_value: (
+                "xgrammar" if k == "grammar_backend" else _orig(k)
+            )
+        )
+        request = ResponsesRequest(
+            model="x",
+            input="list /tmp",
+            tools=tools,
+            tool_choice="auto",
+            text=text_cfg,
+            store=False,
+        )
+        _, _, _, processed = asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+        assert processed.tool_call_constraint_covers_answer is True, parser_name
+        assert request._answer_or_tools_constrained is True, parser_name
+        sampling_params = serving._turn_sampling_params(request, processed)
+        assert "json_schema" not in sampling_params, parser_name
+        tag = meteorjson.loads(sampling_params["structural_tag"])
+        assert tag["format"]["type"] == "or", parser_name
+
+        if parser_name == "glm47":
+            payload = '{"count": 1, "note": "<tool_call>list_files<arg_key>path</arg_key><arg_value>/tmp</arg_value></tool_call>"}'
+            chat_tools = serving._response_tools_to_chat_tools(request)
+            _, content, calls, _ = serving._parse_text_output(
+                request,
+                payload,
+                chat_tools,
+                require_reasoning=False,
+                finish_reason={"type": "stop", "matched": None},
+            )
+            assert calls == []
+            assert content == payload
+
+    # Exhausted hidden built-in web tools must not be offered in the OR grammar.
+    serving = make_serving()
+    serving.reasoning_parser = None
+    serving.tool_call_parser = "hermes"
+    serving.template_manager.chat_template_name = None
+    serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+        return_value="prompt"
+    )
+    serving.tokenizer_manager.server_args.grammar_backend = "xgrammar"
+    serving.tokenizer_manager.config_value = (
+        lambda k, _orig=serving.tokenizer_manager.config_value: (
+            "xgrammar" if k == "grammar_backend" else _orig(k)
+        )
+    )
+    hidden_req = ResponsesRequest(
+        model="x",
+        input="summarize",
+        tools=[
+            {
+                "type": "function",
+                "name": "web_search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            }
+        ],
+        tool_choice="auto",
+        text=text_cfg,
+        store=False,
+    )
+    _, _, _, hidden_processed = asyncio.run(
+        serving._make_request(
+            hidden_req,
+            None,
+            serving.tokenizer_manager.tokenizer,
+            hidden_tool_names={"web_search"},
+        )
+    )
+    assert hidden_processed.tool_call_constraint_covers_answer is False
+    hidden_sp = serving._turn_sampling_params(hidden_req, hidden_processed)
+    assert "json_schema" in hidden_sp
+    assert "structural_tag" not in hidden_sp
+
+
 def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
     """A beam stack whose turns each make the next of ``calls``."""
     serving = make_serving(model_type="beam")
@@ -1909,7 +2025,9 @@ def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
     serving.template_manager.chat_template_name = None
     rendered, remaining = [], list(calls)
 
-    def process_messages(chat_request, is_multimodal, output_constrained=False):
+    def process_messages(
+        chat_request, is_multimodal, output_constrained=False, answer_json_schema=None
+    ):
         rendered.append(str(chat_request.messages[-1]))
         return MessageProcessingResult("", [1, 2, 3], None, None, None, [], [])
 

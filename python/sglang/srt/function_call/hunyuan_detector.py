@@ -869,8 +869,12 @@ class HunyuanDetector(BaseFormatDetector):
             )
         if not thinking_mode:
             return StructuralTag(format=suffix)
-        reasoning = self._free_text(open_token=None, close_token=self.think_end_token)
-        return StructuralTag(format=SequenceFormat(elements=[reasoning, suffix]))
+        return StructuralTag(
+            format=self._sequence(self.get_inline_reasoning_format(), suffix)
+        )
+
+    def get_inline_reasoning_format(self) -> Format:
+        return self._free_text(open_token=None, close_token=self.think_end_token)
 
     def get_auto_tool_call_structural_tag(
         self,
