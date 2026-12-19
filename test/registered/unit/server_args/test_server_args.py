@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -19,6 +20,7 @@ import torch
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
     kv_cache_hook,
+    moe_hook,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
@@ -156,6 +158,13 @@ _mock_device = patch(
     "sglang.srt.arg_groups.serving_hook.get_device", return_value="cuda"
 )
 _mock_device.start()
+
+
+@contextmanager
+def _without_deepep_v2_capacity_env():
+    with patch.dict(os.environ, {}, clear=False):
+        envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.clear()
+        yield
 
 
 class TestServerArgsPositionalOrder(CustomTestCase):
@@ -5170,6 +5179,103 @@ class TestDeepEPv2Args(CustomTestCase):
         args._resolved_overrides = [("test", {"moe_a2a_backend": "deepep"})]
         with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(1):
             validate_deepep_v2_dispatch_token_budget(args)
+
+    def test_unset_env_derives_budget_for_no_callback_model(self):
+        # The issue's Ergo launch: 16K prefill over TP8/EP8 needs 2048 tokens
+        # per rank; a flat 128 default rejected it before any weight was read.
+        args = self._args(
+            chunked_prefill_size=16384,
+            max_prefill_tokens=16384,
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+        )
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        with _without_deepep_v2_capacity_env():
+            validate_deepep_v2_dispatch_token_budget(args)
+            self.assertEqual(
+                moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 2048
+            )
+
+    def test_unset_env_derives_decode_graph_dominating_budget(self):
+        args = self._args(
+            chunked_prefill_size=64,
+            max_prefill_tokens=64,
+            tp_size=1,
+            attn_dp_size=1,
+        )
+        with _without_deepep_v2_capacity_env():
+            validate_deepep_v2_dispatch_token_budget(args)
+            # Decode graph max_bs=512 from _args dominates the 64-token prefill.
+            self.assertEqual(moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 512)
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(511):
+            with self.assertRaisesRegex(ValueError, "decode CUDA graph"):
+                validate_deepep_v2_dispatch_token_budget(args)
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(512):
+            validate_deepep_v2_dispatch_token_budget(args)
+
+    def test_explicit_env_keeps_issue_config_boundary(self):
+        args = self._args(
+            chunked_prefill_size=16384,
+            max_prefill_tokens=16384,
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+        )
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(2047):
+            with self.assertRaisesRegex(ValueError, "required=2048, capacity=2047"):
+                validate_deepep_v2_dispatch_token_budget(args)
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(2048):
+            validate_deepep_v2_dispatch_token_budget(args)
+
+    def test_resolver_prefers_explicit_env(self):
+        args = self._args(
+            chunked_prefill_size=16384,
+            max_prefill_tokens=16384,
+            tp_size=8,
+            ep_size=8,
+            attn_dp_size=1,
+        )
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(4096):
+            self.assertEqual(
+                moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 4096
+            )
+
+    def test_unset_env_uses_model_prefill_policy(self):
+        from sglang.srt.configs import moe_model_registry
+
+        seen = []
+
+        def prefill_dispatch_tokens(cfg, tokens):
+            seen.append(tokens)
+            return tokens // 2
+
+        moe_model_registry.register_deepep_v2_model(
+            "TestDerivedPrefillPolicyMoe",
+            prefill_dispatch_tokens=prefill_dispatch_tokens,
+        )
+        self.addCleanup(
+            moe_model_registry._DEEPEP_V2_MODELS.pop, "TestDerivedPrefillPolicyMoe"
+        )
+        args = self._args(
+            chunked_prefill_size=4096,
+            tp_size=8,
+            attn_dp_size=2,
+            max_running_requests=16,
+        )
+        args._model_config.hf_config.architectures = ["TestDerivedPrefillPolicyMoe"]
+        with _without_deepep_v2_capacity_env():
+            validate_deepep_v2_dispatch_token_budget(args)
+            self.assertEqual(
+                moe_hook.deepep_v2_max_dispatch_tokens_per_rank(args), 2048
+            )
+        with envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(2047):
+            with self.assertRaisesRegex(ValueError, "required=2048"):
+                validate_deepep_v2_dispatch_token_budget(args)
+        self.assertTrue(seen)
+        self.assertTrue(all(tokens == 4096 for tokens in seen))
 
 
 class TestHandleCrashDumpEnv(CustomTestCase):
