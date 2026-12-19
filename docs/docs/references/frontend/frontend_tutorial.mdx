@@ -225,7 +225,7 @@ for out in state.text_iter():
 
 ## Complex Prompts
 
-You may use `&#123;system|user|assistant&#125;_&#123;begin|end&#125;` to define complex prompts.
+You may use `{system|user|assistant}_{begin|end}` to define complex prompts.
 
 ```python Example
 @function

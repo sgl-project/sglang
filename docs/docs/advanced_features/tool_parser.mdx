@@ -73,9 +73,9 @@ This guide demonstrates how to use SGLang’s [Function calling](https://platfor
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`llama4`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Llama 4 (e.g. `meta-llama/Llama-4-Scout-17B-16E-Instruct`)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`minicpm5`</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.05)"}}>MiniCPM5 models with XML tool calls (e.g., `openbmb/MiniCPM5-2B`)</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parses `<function>` and `<param>` tags and recovers missing parameter closing tags in complete function blocks.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`mistral`</td>
@@ -111,6 +111,12 @@ This guide demonstrates how to use SGLang’s [Function calling](https://platfor
 </table>
 
 
+
+### MiniCPM5 Responses tools
+
+For MiniCPM5-15B-A2.5B (`model_type` is `minicpm5_moe`), launch with `--tool-call-parser minicpm5` to use namespace and custom tools with `/v1/responses`. Responses and streaming events use the public tool names.
+
+To reuse tools found by client-side search, include the `tool_search_output` items in `input`. You can also continue a stored response with `previous_response_id` when the server is launched with `--enable-response-store`. SGLang collects new members from repeated searches in the same namespace. Tool definitions you supply in `tools` take precedence over matching search results.
 
 ## OpenAI Compatible API
 
@@ -629,7 +635,7 @@ Note that this feature is still under development on Blackwell.
 
 ### How to enable
 - Launch the server with `--tool-call-parser pythonic`
-- You may also specify --chat-template with the improved template for the model (e.g., `--chat-template=examples/chat_template/tool_chat_template_llama4_pythonic.jinja`).
+- You may also specify `--chat-template` with the improved template for the model (e.g., `--chat-template=examples/chat_template/tool_chat_template_llama4_pythonic.jinja`).
 This is recommended because the model expects a special prompt format to reliably produce valid pythonic tool call outputs. The template ensures that the prompt structure (e.g., special tokens, message boundaries like `<|eom|>`, and function call delimiters) matches what the model was trained or fine-tuned on. If you do not use the correct chat template, tool calling may fail or produce inconsistent results.
 
 #### Forcing Pythonic Tool Call Output Without a Chat Template

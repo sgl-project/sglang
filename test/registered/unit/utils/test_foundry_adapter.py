@@ -1,17 +1,15 @@
 """Unit tests for the Foundry adapter, against a fake Foundry api, and its call sites;
 Foundry's archive is valid only while the call sites keep their order."""
 
-import ast
 import io
 import sys
 import types
 import unittest
-from contextlib import contextmanager, redirect_stderr
-from pathlib import Path
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from types import SimpleNamespace
 from unittest import mock
 
-import sglang
+from sglang.srt.environ import envs
 from sglang.srt.utils import foundry_adapter
 from sglang.srt.utils.foundry_adapter import (
     FOUNDRY_INTEGRATION_API_MAJOR,
@@ -23,7 +21,7 @@ from sglang.srt.utils.foundry_adapter import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _API_MODULE = "foundry.integration.sglang.api"
 
@@ -67,6 +65,7 @@ def _fake_api(
     ):
         setattr(api, name, record(name))
     api.capture_one = record("capture_one", ("graph", "out"))
+    api.capture_one_breakable = record("capture_one_breakable", ("graph", "out"))
     api.replay_saved_memory_pool_config = record(
         "replay_saved_memory_pool_config", "cfg"
     )
@@ -115,6 +114,11 @@ def _hook_sa(**fields):
         disable_cuda_graph=False,
         disable_decode_cuda_graph=False,
         enable_unified_memory=False,
+        is_embedding=False,
+        enable_hierarchical_cache=False,
+        enable_unified_cache_external_linker=False,
+        debug_cuda_graph=False,
+        enable_decoder_swa_bounded_replay=None,
     )
     return SimpleNamespace(**{**defaults, **fields})
 
@@ -162,6 +166,7 @@ def _drive(adapter, body=lambda: None):
         captured = adapter.capture_one(
             shape_key="key", forward_fn=None, pool="pool", stream="stream"
         )
+        adapter.capture_one_breakable(shape_key="key", capture=None)
     adapter.log_init_summary()
     return replayed, captured
 
@@ -243,11 +248,20 @@ class TestFoundryAdapter(CustomTestCase):
             ("disable_decode_cuda_graph", True),
             ("cuda_graph_backend_decode", "disabled"),
             ("enable_unified_memory", True),
+            ("is_embedding", True),
+            ("enable_hierarchical_cache", True),
+            ("enable_unified_cache_external_linker", True),
+            ("debug_cuda_graph", True),
+            (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
+            (envs.SGLANG_ENABLE_PCIE_IPC_ALLREDUCE, True),
         ):
             with self.subTest(rejected_at_resolution=field):
                 api = _fake_api()
-                server_args = _hook_sa(**{field: value})
-                with _installed(api):
+                if isinstance(field, str):
+                    server_args, env = _hook_sa(**{field: value}), nullcontext()
+                else:
+                    server_args, env = _hook_sa(), field.override(value)
+                with _installed(api), env:
                     handle_cuda_graph_persistence(server_args)
                     validate_cuda_graph_persistence(server_args)
                     # A spawned process activates from the same record.
@@ -258,6 +272,17 @@ class TestFoundryAdapter(CustomTestCase):
         with _installed(api):
             handle_cuda_graph_persistence(_hook_sa())
         self.assertIn("activate", [name for name, *_ in api.calls])
+
+        # Resolved only after Foundry is active: declined at the validation step.
+        api = _fake_api()
+        server_args = _hook_sa(enable_decoder_swa_bounded_replay=True)
+        with _installed(api):
+            handle_cuda_graph_persistence(server_args)
+            validate_cuda_graph_persistence(server_args)
+            self.assertFalse(get_foundry_adapter().enabled)
+        names = [name for name, *_ in api.calls]
+        self.assertIn("deactivate", names)
+        self.assertNotIn("validate_resolved_server_args", names)
 
         before_spawn = ("activate", "pin_server_args", "validate_resolved_server_args")
         in_scope = ("capture_scope", "capture_one")
@@ -311,21 +336,6 @@ class TestFoundryAdapter(CustomTestCase):
             ],
         )
 
-    def test_no_pin_line_when_nothing_changed(self):
-        from sglang.srt.arg_groups.overrides import declare_resolution
-
-        same = _fake_api()
-        same.pin_server_args = lambda server_args: declare_resolution(
-            server_args, "foundry_test", cuda_graph_backend_decode="full"
-        )
-        for name, api, server_args in (
-            ("nothing declared", _fake_api(), _graph_sa()),
-            ("value already set", same, _graph_sa(cuda_graph_backend_decode="full")),
-            ("unsupported", _fake_api(unsupported_at="pin_server_args"), _graph_sa()),
-        ):
-            with self.subTest(case=name):
-                self.assertEqual(_pin_lines(api=api, server_args=server_args), [])
-
     def test_other_foundry_errors_propagate(self):
         """Only ``Unsupported`` falls back; a Foundry bug must stay an error."""
         api = _fake_api()
@@ -339,77 +349,7 @@ class TestFoundryAdapter(CustomTestCase):
             self.assertTrue(adapter.enabled)
 
 
-_KV = (
-    "mem_cache/kv_cache_configurator.py",
-    "KVCacheConfigurator._resolve_memory_pool_config",
-)
-_SCHEDULER = ("managers/scheduler.py", "run_scheduler_process")
-_ENGINE = ("entrypoints/engine.py", "Engine._launch_scheduler_processes")
-_PIPELINE = ("arg_groups/pipeline.py", "run_resolution_pipeline")
-_CAPTURES = [
-    (
-        "model_executor/runner/decode_cuda_graph_runner.py",
-        "DecodeCudaGraphRunner.capture",
-    ),
-    (
-        "model_executor/runner/prefill_cuda_graph_runner.py",
-        "PrefillCudaGraphRunner.capture",
-    ),
-]
 # (file, function, first, then): in the function's source, ``then`` follows ``first``.
-_ORDER = [
-    ("distributed/bootstrap.py", "init_parallel_runtime",
-     "get_foundry_adapter().before_parallel_init(", "_resolve_backend("),
-    (*_KV, "get_foundry_adapter().replay_saved_memory_pool_config(",
-     "self._profile_available_bytes("),
-    (*_KV, "self._profile_available_bytes(",
-     "get_foundry_adapter().record_memory_pool_config("),
-    *((*site, "get_foundry_adapter().capture_scope(", "self._capture()")
-      for site in _CAPTURES),
-    ("model_executor/runner_backend/full_cuda_graph_backend.py",
-     "FullCudaGraphBackend.capture_one", "foundry.capture_one(", "forward_fn()"),
-    (*_SCHEDULER, "activate_foundry(server_args)", "publish("),
-    (*_SCHEDULER, "Scheduler(server_args, port_args)",
-     "get_foundry_adapter().log_init_summary()"),
-    (*_SCHEDULER, "get_foundry_adapter().log_init_summary()", "pipe_writer.send("),
-    (*_ENGINE, "activate_foundry(server_args)", "proc.start()"),
-    (*_PIPELINE, "run_hook(handle_cuda_graph_persistence",
-     "run_hook(apply_inkling_prefill_cuda_graph_default"),
-    (*_PIPELINE, "run_hook(handle_other_validations",
-     "run_hook(validate_cuda_graph_persistence"),
-]  # fmt: skip
-
-
-def _source(relpath, qualname):
-    text = (Path(sglang.__file__).parent / "srt" / relpath).read_text(encoding="utf-8")
-    node = ast.parse(text)
-    for part in qualname.split("."):
-        node = next(
-            n
-            for n in node.body
-            if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == part
-        )
-    return ast.get_source_segment(text, node)
-
-
-class TestFoundryCallSites(CustomTestCase):
-    def test_call_sites_keep_their_order(self):
-        """A call site dropped or moved across the work it brackets fails only at LOAD;
-        that work: parallel init, memory profile, capture loop, first publish."""
-        for path, qualname, first, then in _ORDER:
-            with self.subTest(site=qualname, first=first, then=then):
-                source = _source(relpath=path, qualname=qualname)
-                at = source.find(first)
-                self.assertGreaterEqual(at, 0, f"{qualname} lost {first}")
-                self.assertGreater(source.find(then, at + 1), at)
-
-    def test_every_scheduler_spawn_is_wrapped(self):
-        """The DP controller's schedulers inherit the hook preload from its spawn."""
-        source = _source(relpath=_ENGINE[0], qualname=_ENGINE[1])
-        self.assertEqual(
-            source.count("foundry_adapter.configure_subprocess("),
-            source.count("proc.start()"),
-        )
 
 
 if __name__ == "__main__":

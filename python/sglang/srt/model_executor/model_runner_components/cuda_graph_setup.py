@@ -5,7 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Optional
+from collections.abc import Collection
+from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -52,7 +53,6 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
-    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
@@ -96,20 +96,33 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
+@runtime_checkable
+class _DeclaresDenseGraphLayers(Protocol):
+    hybrid_prefill_graph_dense_layers: frozenset[int]
+
+
 def has_hybrid_graph_handlers(
     *,
     attention_layers: list[Any],
     moe_layers: list[Any],
     start_layer: int,
     end_layer: int,
+    dense_layers: Collection[int] = (),
 ) -> bool:
-    """Accept pure MoE layers while rejecting gaps in the local decoder range."""
+    """Accept pure MoE layers while rejecting gaps in the local decoder range.
+    ``dense_layers`` are layer ids the model declares as plain MLP blocks, which
+    have nothing to hand to the graph."""
     return (
         0 <= start_layer < end_layer
         and end_layer <= len(attention_layers)
         and end_layer <= len(moe_layers)
         and all(
-            attention_layers[i] is not None or moe_layers[i] is not None
+            attention_layers[i] is not None
+            or moe_layers[i] is not None
+            or i in dense_layers
             for i in range(start_layer, end_layer)
         )
     )
@@ -294,6 +307,22 @@ def sync_elastic_cuda_graph_config(
         )
 
 
+def _uses_deep_gemm_moe_runner(
+    moe_runner_backend: str, moe_a2a_backend: str, quantization: Optional[str]
+) -> bool:
+    """Whether a model with these MoE choices and quantization runs DeepGEMM."""
+    if moe_runner_backend == "deep_gemm":
+        return True
+    if moe_runner_backend != "auto" or quantization not in ("fp8", "mxfp8"):
+        return False
+    from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+
+    return Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
+        MoeRunnerBackend(moe_runner_backend), MoeA2ABackend(moe_a2a_backend)
+    )
+
+
 def refresh_deep_gemm_layout_memory_budget(
     model_runner: ModelRunner,
     *,
@@ -318,32 +347,43 @@ def refresh_deep_gemm_layout_memory_budget(
         # already used a world-wide collective, so this guard is rank-uniform
         # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
+        from sglang.srt.configs.model_execution import (
+            ModelRole,
+            draft_moe_backend_names,
+            model_execution_config,
+        )
+        from sglang.srt.runtime_context import model_execution_configs_installed
+
         if model_runner.is_draft_worker:
-            moe_runner_backend = (
-                get_spec().speculative_moe_runner_backend
-                or get_exec().moe.moe_runner_backend
-            )
-            moe_a2a_backend = (
-                get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
+            if (
+                _deep_gemm_layout_memory_budget_initialized
+                or model_execution_configs_installed()
+            ):
+                # A draft may live on the last pipeline stage only, so it never
+                # reduces over WORLD itself; the target and the scheduler set
+                # and refresh the shared budget with every rank.
+                return
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                *draft_moe_backend_names(), model_runner.model_config.quantization
             )
         else:
-            moe_runner_backend = get_exec().moe.moe_runner_backend
-            moe_a2a_backend = get_exec().moe.moe_a2a_backend
-
-        uses_deep_gemm_moe_runner = moe_runner_backend == "deep_gemm"
-        if moe_runner_backend == "auto" and model_runner.model_config.quantization in (
-            "fp8",
-            "mxfp8",
-        ):
-            from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
-            from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-
-            uses_deep_gemm_moe_runner = (
-                Fp8MoEMethod.is_deepgemm_moe_runner_backend_enabled(
-                    MoeRunnerBackend(moe_runner_backend),
-                    MoeA2ABackend(moe_a2a_backend),
-                )
+            uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                get_exec().moe.moe_runner_backend,
+                get_exec().moe.moe_a2a_backend,
+                model_runner.model_config.quantization,
             )
+            draft = model_execution_config(ModelRole.DRAFT)
+            if (
+                not uses_deep_gemm_moe_runner
+                and draft is not None
+                and draft.moe_backends is not None
+            ):
+                # Every rank resolved the draft, so this decision is rank-uniform.
+                uses_deep_gemm_moe_runner = _uses_deep_gemm_moe_runner(
+                    draft.moe_backends.runner_backend.value,
+                    draft.moe_backends.a2a_backend.value,
+                    draft.quantization,
+                )
         if not uses_deep_gemm_moe_runner:
             return
 
@@ -361,7 +401,7 @@ def refresh_deep_gemm_layout_memory_budget(
         cpu_group=world_group.cpu_group,
     )
     budget_bytes = set_masked_standard_layout_memory_budget(
-        int(available_memory_gb * (1 << 30))
+        int(available_memory_gb * (1 << 30)), all_rank=not solo_join
     )
     _deep_gemm_layout_memory_budget_initialized = True
     logger.info(
@@ -710,6 +750,11 @@ def capture_prefill_graph(
             moe_layers=model_runner.moe_layers,
             start_layer=model_runner.layer_info.start_layer,
             end_layer=model_runner.layer_info.end_layer,
+            dense_layers=(
+                layer_model.hybrid_prefill_graph_dense_layers
+                if isinstance(layer_model, _DeclaresDenseGraphLayers)
+                else ()
+            ),
         )
     )
     # A decoder may own fewer attention layers than the runner's layer range,
