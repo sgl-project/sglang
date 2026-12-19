@@ -804,6 +804,59 @@ class TestMegaMoEFastPrepare(CustomTestCase):
                 )
             )
 
+    def test_prepare_inputs_fast_static_active_mask(self):
+        # Rows < buffer_capacity without compact index pads to capacity and must
+        # pass a cached int8 active mask so dummy rows are skipped by MegaMoE.
+        self.mega_mod._STATIC_ACTIVE_MASKS.clear()
+        state = SimpleNamespace(
+            ep_size=16,
+            buffer_capacity=1024,
+            topk_ids=torch.zeros((16, 8), dtype=torch.int64),
+            topk_weights=torch.ones((16, 8), dtype=torch.float32),
+        )
+        x = torch.randn((16, 4))
+        px1, pids1, pw1, mask1 = self.mega_mod._prepare_inputs_fast(
+            x, state, num_experts=256, int4=False, num_token_non_padded=None
+        )
+        self.assertEqual(px1.shape, (1024, 4))
+        self.assertEqual(pids1.shape, (1024, 8))
+        self.assertEqual(pw1.shape, (1024, 8))
+        self.assertIsNotNone(mask1)
+        self.assertEqual(mask1.shape, (1024,))
+        self.assertEqual(mask1.dtype, torch.int8)
+        self.assertTrue(torch.equal(mask1[:16], torch.ones(16, dtype=torch.int8)))
+        self.assertTrue(torch.equal(mask1[16:], torch.zeros(1008, dtype=torch.int8)))
+
+        # Second call reuses the exact cached tensor object.
+        _, _, _, mask2 = self.mega_mod._prepare_inputs_fast(
+            x, state, num_experts=256, int4=False, num_token_non_padded=None
+        )
+        self.assertIs(mask1, mask2)
+
+        # Unpadded full-capacity batch passes mask=None.
+        state_full = SimpleNamespace(
+            ep_size=16,
+            buffer_capacity=16,
+            topk_ids=torch.zeros((16, 8), dtype=torch.int64),
+            topk_weights=torch.ones((16, 8), dtype=torch.float32),
+        )
+        _, _, _, mask_full = self.mega_mod._prepare_inputs_fast(
+            x, state_full, num_experts=256, int4=False, num_token_non_padded=None
+        )
+        self.assertIsNone(mask_full)
+
+        # Dynamic num_token_non_padded keeps using _get_active_mask.
+        sentinel = torch.ones(1024, dtype=torch.int8)
+        ntnp = torch.tensor([10], dtype=torch.int32)
+        with patch.object(
+            self.mega_mod, "_get_active_mask", return_value=sentinel
+        ) as mock_get:
+            _, _, _, mask_dyn = self.mega_mod._prepare_inputs_fast(
+                x, state, num_experts=256, int4=False, num_token_non_padded=ntnp
+            )
+        mock_get.assert_called_once_with(1024, ntnp)
+        self.assertIs(mask_dyn, sentinel)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,7 @@ _BUFFER_NAME = "ascend_ops_mega_moe"
 _MASK_CACHE_ATTR = "_npu_mega_moe_active_masks"
 _ROW_INDICES: dict[tuple[torch.device, int], torch.Tensor] = {}
 _DUMMY_IDS: dict[tuple[torch.device, int], torch.Tensor] = {}
+_STATIC_ACTIVE_MASKS: dict[tuple[torch.device, int, int], torch.Tensor] = {}
 
 
 def _mega_moe_ops():
@@ -365,6 +366,19 @@ def _get_active_mask(rows: int, num_token_non_padded: torch.Tensor) -> torch.Ten
     return mask
 
 
+def _get_static_active_mask(
+    mask_rows: int, active_rows: int, device: torch.device
+) -> torch.Tensor:
+    key = (device, mask_rows, active_rows)
+    mask = _STATIC_ACTIVE_MASKS.get(key)
+    if mask is None:
+        mask = torch.zeros(mask_rows, dtype=torch.int8, device=device)
+        if active_rows > 0:
+            mask[:active_rows] = 1
+        _STATIC_ACTIVE_MASKS[key] = mask
+    return mask
+
+
 def _prepare_inputs_fast(
     x: torch.Tensor,
     state: _MegaMoEState,
@@ -388,11 +402,12 @@ def _prepare_inputs_fast(
     else:
         mask_rows = rows
 
-    mask = (
-        None
-        if num_token_non_padded is None
-        else _get_active_mask(mask_rows, num_token_non_padded)
-    )
+    if num_token_non_padded is not None:
+        mask = _get_active_mask(mask_rows, num_token_non_padded)
+    elif rows < mask_rows:
+        mask = _get_static_active_mask(mask_rows, rows, x.device)
+    else:
+        mask = None
     return x.contiguous(), ids, weights, mask
 
 
