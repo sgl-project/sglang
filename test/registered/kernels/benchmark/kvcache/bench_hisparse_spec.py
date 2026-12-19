@@ -1,3 +1,32 @@
+"""Speculative HiSparse swap.
+
+One L20Y, batch 32, top-2048, 4 steps, 656-byte rows, disjoint host slots,
+hot buffer 8192, one layer. Median of 10, metadata restored outside the timer.
+Before is the kernel at HEAD; after is the address-ordered copy.
+
+    hit rate    before     after
+    90%         1.921 ms   0.713 ms
+    91%         1.843 ms   0.651 ms
+    92%         1.777 ms   0.583 ms
+    93%         1.712 ms   0.515 ms
+    94%         1.220 ms   0.452 ms
+    95%         1.118 ms   0.383 ms
+    96%         1.031 ms   0.321 ms
+    97%         0.939 ms   0.250 ms
+    98%         0.854 ms   0.185 ms
+    99%         0.762 ms   0.122 ms
+
+The cases below share one host index space so a CUDA graph can walk about a
+million token ids. The hot buffer stays 4096 with 782 unique misses, so the
+working set does not fit and commit still has to admit victims. CUDA graph on
+the same L20Y, batch 32:
+
+    spec_1_full             0.285 ms
+    spec_4_full             1.231 ms
+    spec_1_full_3_shared    1.975 ms
+    lru_1_full              0.964 ms
+"""
+
 from __future__ import annotations
 
 from typing import NamedTuple
@@ -24,12 +53,14 @@ NUM_SHARED_LAYERS = 3
 TOP_K = 2048
 HOT_BUFFER_SIZE = 4096
 PAGE_SIZE = 64
-ITEM_WORDS = 72
+ITEM_WORDS = 82  # 656 bytes: 512B FP8 nope + 16B scale + 128B BF16 rope
 ITEM_SIZE_BYTES = ITEM_WORDS * 8
 MISS_COUNT_PER_STEP = 196
 UNIQUE_MISS_COUNT = 782
 # CUDA Graph benchmarking replays 100 swap calls per graph. Keep every replay
 # on a fresh miss range while staying inside the native GLM-5.2 context length.
+# Requests share this host index space; disjoint slots are covered by
+# test_disjoint_host_slots_copy_656_byte_rows.
 MISS_ADVANCE = 800
 SEQ_LEN = 1_048_576
 TOKEN_SCALE = 1_000_003
@@ -134,10 +165,11 @@ def _build_state(batch_size: int) -> _BenchmarkState:
     host_cache_locs = torch.arange(SEQ_LEN, dtype=torch.int64, device=DEVICE)
     host_cache_locs = host_cache_locs.view(1, -1).repeat(batch_size, 1).contiguous()
     host_cache = torch.empty((SEQ_LEN, ITEM_WORDS), dtype=torch.int64, pin_memory=True)
-    host_cache.copy_(
-        torch.arange(SEQ_LEN, dtype=torch.int64).view(-1, 1) * TOKEN_SCALE
-        + torch.arange(ITEM_WORDS, dtype=torch.int64).view(1, -1)
-    )
+    word_index = torch.arange(ITEM_WORDS, dtype=torch.int64).view(1, -1)
+    for start in range(0, SEQ_LEN, 262144):
+        end = min(start + 262144, SEQ_LEN)
+        rows = torch.arange(start, end, dtype=torch.int64).view(-1, 1)
+        host_cache[start:end].copy_(rows * TOKEN_SCALE + word_index)
     device_buffers = torch.empty(
         (NUM_INDEX_LAYERS, batch_size * physical_tokens_per_req, ITEM_WORDS),
         dtype=torch.int64,
