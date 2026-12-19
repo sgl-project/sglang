@@ -697,6 +697,78 @@ def test_group_desc_propagated_via_real_new_group(group_name):
     )
 
 
+def test_aiter_reduce_scatter_uses_its_own_limit(monkeypatch):
+    """The all-reduce cutoff can admit an oversized RS or reject a valid one."""
+    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
+    monkeypatch.setenv("SGLANG_DP_USE_REDUCE_SCATTER", "1")
+    monkeypatch.setenv("SGLANG_USE_1STAGE_ALLREDUCE", "0")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device: 0)
+    group = parallel_state.GroupCoordinator.__new__(parallel_state.GroupCoordinator)
+    group.world_size = 2
+    source = torch.arange(32, dtype=torch.float32).view(4, 8)
+    out = torch.empty(2, 8)
+    group.ca_comm = SimpleNamespace(
+        disabled=False,
+        should_custom_rs=lambda x, dim: dim == 0 and x.numel() <= 32,
+        should_custom_ar=lambda x: x.numel() > 32,
+        reduce_scatter=lambda x, y, registered: y.copy_(x[:2] + x[2:]),
+    )
+    assert group._maybe_aiter_reduce_scatter(out, source)
+    torch.testing.assert_close(out, source[:2] + source[2:])
+    assert not group._maybe_aiter_reduce_scatter(out[:, :4].contiguous(), source)
+    assert not group._maybe_aiter_reduce_scatter(source, source.repeat(2, 1))
+    with parallel_state.envs.SGLANG_USE_1STAGE_ALLREDUCE.override(True):
+        assert not group._maybe_aiter_reduce_scatter(out, source)
+
+    # An older communicator has only the all-reduce predicate.
+    del group.ca_comm.should_custom_rs
+    assert not group._maybe_aiter_reduce_scatter(out, source)
+    group.ca_comm.should_custom_ar = lambda x: True
+    assert group._maybe_aiter_reduce_scatter(out, source)
+
+    # Capture warmup on a side stream must still take the capture path.
+    group.ca_comm._IS_CAPTURING = True
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: 1)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(parallel_state, "is_in_tc_piecewise_cuda_graph", lambda: False)
+    assert group._maybe_aiter_reduce_scatter(out, source)
+    torch.testing.assert_close(out, torch.zeros_like(out))
+
+
+def _check_aiter_side_stream(comm, rank):
+    """Two eager streams must not reuse a communicator's IPC buffers."""
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("side stream touched the shared IPC buffers")
+
+    custom = SimpleNamespace(
+        disabled=False,
+        should_custom_ag=lambda x: True,
+        should_custom_ar=lambda x: True,
+        reduce_scatter=unexpected,
+        all_gather_reg=unexpected,
+        all_gather_unreg=unexpected,
+        _pool={"input": SimpleNamespace(tensor=torch.empty(64, dtype=torch.uint8))},
+    )
+    with (
+        patch.object(comm, "ca_comm", custom),
+        patch.object(parallel_state, "is_hip", return_value=True),
+        patch.object(torch.cuda, "current_stream", return_value=1),
+        patch.object(torch.cuda, "default_stream", return_value=0),
+        parallel_state.envs.SGLANG_USE_AITER_AG.override(True),
+        parallel_state.envs.SGLANG_DP_USE_REDUCE_SCATTER.override(True),
+    ):
+        source = torch.arange(16, dtype=torch.float32) + rank
+        shard = torch.empty(8)
+        gathered = torch.empty_like(source)
+        assert not comm._maybe_aiter_reduce_scatter(shard, source)
+        comm._reduce_scatter_tensor(shard, source)
+        assert not comm.aiter_all_gather_staged(gathered, shard, unexpected)
+        comm._all_gather_into_tensor(gathered, shard)
+        torch.testing.assert_close(gathered, torch.arange(16) * 2.0 + 1)
+
+
 def _run_variable_collectives_gloo(rank, init_method):
     world_size = 2
     dist.init_process_group(
@@ -721,6 +793,7 @@ def _run_variable_collectives_gloo(rank, init_method):
             patch.object(parallel_state, "_is_cpu", True),
             parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False),
         ):
+            _check_aiter_side_stream(comm, rank)
             for sizes in (None, [2, 2], [1, 3], [0, 2], [2, 0], [0, 0]):
                 counts = sizes if sizes is not None else [2, 2]
                 base = torch.arange(sum(counts) * 3, dtype=torch.float32).reshape(-1, 3)
