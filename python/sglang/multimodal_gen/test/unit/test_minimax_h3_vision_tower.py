@@ -96,11 +96,13 @@ def published_server_args():
 
 
 def _tensor_parallel_scope(size: int, rank: int):
-    # the widths use_tensor_parallel_group publishes for a folded TP group
+    # Simulate the folded TP widths without inheriting either process group
+    # from an earlier test that initialized single-rank model parallelism.
     return get_parallel().override(
         tp_size=size,
         tp_rank=rank,
         tp_group=None,
+        attn_tp_group=None,
         attn_tp_rank=rank,
         moe_tp_rank=rank,
         **derive_parallel_widths(
