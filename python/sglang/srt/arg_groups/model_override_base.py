@@ -5,13 +5,34 @@ creating a dependency back to ``overrides.py``.
 """
 
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Collection
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from sglang.srt.platforms import current_platform
+import msgspec
+
+import sglang.srt.platforms as _platforms
+from sglang.srt.platforms.interface import (
+    AttentionBackendRequest,
+    AttentionPhase,
+    require_out_of_tree_impl,
+)
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_mps
 
 logger = logging.getLogger(__name__)
+
+_UNSET_PLATFORM = object()
+# Kept as a module attribute so tests patching
+# ``model_override_base.current_platform`` continue to intercept lookups; when
+# unpatched, lookups resolve ``sglang.srt.platforms.current_platform``
+# dynamically so patches on ``sglang.srt.platforms`` also take effect.
+current_platform: Any = _UNSET_PLATFORM
+
+
+def _active_platform() -> Any:
+    if current_platform is not _UNSET_PLATFORM:
+        return current_platform
+    return _platforms.current_platform
 
 
 # Constant per-architecture overrides.
@@ -404,6 +425,621 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+_BUILTIN_HYBRID_LINEAR_ARCHS = frozenset(
+    {
+        "BailingMoeV2LinearForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "FalconH1ForCausalLM",
+        "FalconMambaForCausalLM",
+        "Glm5NextForConditionalGeneration",
+        "InklingForConditionalGeneration",
+        "Inkling2ForConditionalGeneration",
+        "InternS2PreviewForConditionalGeneration",
+        "JetNemotronForCausalLM",
+        "JetVLMForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+        "KimiLinearForCausalLM",
+        "Lfm2ForCausalLM",
+        "Lfm2MoeForCausalLM",
+        "Lfm2VlForConditionalGeneration",
+        "MambaForCausalLM",
+        "Mamba2ForCausalLM",
+        "MiniCPMSALAForCausalLM",
+        "NemotronHForCausalLM",
+        "NemotronH_Nano_VL_V2",
+        "Qwen3NextForCausalLM",
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5MoeForConditionalGeneration",
+        "ZayaForCausalLM",
+    }
+)
+
+_SINK_FALLBACK_ARCHS = frozenset(
+    {
+        "FlintForCausalLM",
+        "GptOssForCausalLM",
+        "GraniteMoeSWAForCausalLM",
+        "GraniteSWAForCausalLM",
+        "IQuestQ1ForCausalLM",
+        "IQuestQ1MTP",
+    }
+)
+
+
+def is_out_of_tree_platform() -> bool:
+    """Whether the active SRT platform is an out-of-tree plugin."""
+    return _active_platform().is_out_of_tree()
+
+
+def active_platform_device_name() -> str:
+    """Short device name of the active SRT platform."""
+    return getattr(_active_platform(), "device_name", "unknown")
+
+
+def _safe_cfg_getattr(obj: Any, name: str, default: Any = None) -> Any:
+    """Read an optional config attribute safely.
+
+    Heterogeneous HF configs (e.g. ``Gemma4TextConfig`` in Transformers v5)
+    raise ``AmbiguousGlobalPerLayerAttributeError`` (a ``RuntimeError``) when
+    accessing a per-layer attribute like ``head_dim`` globally.
+    """
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, name, default)
+    except (AttributeError, RuntimeError):
+        return default
+
+
+def _extract_text_config(hf_config: Any) -> Any:
+    if hf_config is None:
+        return None
+    get_text_config = _safe_cfg_getattr(hf_config, "get_text_config", None)
+    if callable(get_text_config):
+        try:
+            text_cfg = get_text_config()
+            if text_cfg is not None:
+                return text_cfg
+        except Exception:
+            pass
+    return _safe_cfg_getattr(hf_config, "text_config", None) or hf_config
+
+
+def _is_positive_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def _config_has_sliding_window(obj: Any) -> bool:
+    if obj is None:
+        return False
+    if _is_positive_number(_safe_cfg_getattr(obj, "sliding_window_size", None)):
+        return True
+    if _safe_cfg_getattr(
+        obj, "use_sliding_window", True
+    ) is not False and _is_positive_number(
+        _safe_cfg_getattr(obj, "sliding_window", None)
+    ):
+        return True
+    pattern = _safe_cfg_getattr(obj, "sliding_window_pattern", None)
+    if isinstance(pattern, str):
+        return bool(pattern.strip())
+    return bool(pattern)
+
+
+def _detect_hybrid_linear(
+    hf_config: Any,
+    text_cfg: Any,
+    model_config: Any,
+    model_arch: Optional[str],
+) -> bool:
+    if model_arch in _BUILTIN_HYBRID_LINEAR_ARCHS:
+        return True
+    if model_arch == "GraniteMoeHybridForCausalLM":
+        for cfg_obj in (hf_config, text_cfg):
+            layer_types = _safe_cfg_getattr(cfg_obj, "layer_types", None)
+            if layer_types and "mamba" in layer_types:
+                return True
+    if hf_config is not None:
+        from sglang.srt.configs.model_config import uses_kda_attention
+
+        if uses_kda_attention(hf_config):
+            return True
+        if model_arch is not None:
+            from sglang.srt.configs.linear_attn_model_registry import (
+                get_linear_attn_spec,
+            )
+
+            try:
+                if get_linear_attn_spec(hf_config) is not None:
+                    return True
+            except AttributeError:
+                # Minimal SimpleNamespace test configs may omit get_text_config().
+                pass
+    if (
+        model_config is not None
+        and getattr(model_config, "hf_config", None) is not None
+    ):
+        if callable(getattr(model_config.hf_config, "get_text_config", None)):
+            from sglang.srt.configs.hybrid_arch import mambaish_config
+
+            try:
+                if mambaish_config(model_config) is not None:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def build_attention_backend_request(
+    server_args: Any,
+    hf_config: Any = None,
+    *,
+    model_config: Any = None,
+    is_mla: Optional[bool] = None,
+    phase: AttentionPhase = "both",
+    has_sliding_window: Optional[bool] = None,
+    has_attention_sinks: Optional[bool] = None,
+    is_dsa: Optional[bool] = None,
+    is_dsv4: Optional[bool] = None,
+    is_hybrid_linear: Optional[bool] = None,
+    is_diffusion: bool = False,
+    is_deterministic: Optional[bool] = None,
+) -> AttentionBackendRequest:
+    """Build an ``AttentionBackendRequest`` without triggering model config I/O."""
+    is_view = isinstance(server_args, (ResolvedView, ResolvingConfig))
+    cfg = server_args if is_view else resolving_view(server_args)
+    raw = record_of(server_args) if is_view else server_args
+
+    if model_config is None:
+        model_config = getattr(raw, "_model_config", None)
+    if hf_config is None and model_config is not None:
+        hf_config = getattr(model_config, "hf_config", None)
+
+    archs = getattr(hf_config, "architectures", None) if hf_config is not None else None
+    model_arch = archs[0] if archs else None
+
+    raw_attn_arch = (
+        getattr(model_config, "attention_arch", None)
+        if model_config is not None
+        else None
+    )
+    if raw_attn_arch is None:
+        attention_arch = None
+    elif hasattr(raw_attn_arch, "name"):
+        attention_arch = raw_attn_arch.name
+    else:
+        attention_arch = str(raw_attn_arch)
+
+    resolved_is_mla = bool(is_mla) if is_mla is not None else attention_arch == "MLA"
+
+    if is_dsa is None or is_dsv4 is None:
+        from sglang.srt.configs.model_config import is_deepseek_dsa, is_deepseek_v4
+
+        resolved_is_dsa = (
+            bool(is_dsa)
+            if is_dsa is not None
+            else (hf_config is not None and is_deepseek_dsa(hf_config))
+        )
+        resolved_is_dsv4 = (
+            bool(is_dsv4)
+            if is_dsv4 is not None
+            else (hf_config is not None and is_deepseek_v4(hf_config))
+        )
+    else:
+        resolved_is_dsa = bool(is_dsa)
+        resolved_is_dsv4 = bool(is_dsv4)
+
+    text_cfg = _extract_text_config(hf_config)
+    if is_hybrid_linear is None:
+        resolved_is_hybrid_linear = _detect_hybrid_linear(
+            hf_config, text_cfg, model_config, model_arch
+        )
+    else:
+        resolved_is_hybrid_linear = bool(is_hybrid_linear)
+
+    if has_sliding_window is None:
+        mc_swa_size = (
+            getattr(model_config, "sliding_window_size", None)
+            if model_config is not None
+            else None
+        )
+        resolved_swa = bool(
+            (
+                model_config is not None
+                and (
+                    getattr(model_config, "is_hybrid_swa", False)
+                    or _is_positive_number(mc_swa_size)
+                )
+            )
+            or _config_has_sliding_window(hf_config)
+            or _config_has_sliding_window(text_cfg)
+        )
+    else:
+        resolved_swa = bool(has_sliding_window)
+
+    if has_attention_sinks is None:
+        sink_attrs = (
+            "learnable_sink",
+            "add_swa_attention_sink_bias",
+            "add_full_attention_sink_bias",
+        )
+        resolved_sinks = bool(
+            (
+                model_config is not None
+                and getattr(model_config, "has_attention_sinks", False)
+            )
+            or (
+                hf_config is not None
+                and any(
+                    bool(_safe_cfg_getattr(obj, attr, False))
+                    for obj in (hf_config, text_cfg)
+                    if obj is not None
+                    for attr in sink_attrs
+                )
+            )
+            or (model_config is None and model_arch in _SINK_FALLBACK_ARCHS)
+        )
+    else:
+        resolved_sinks = bool(has_attention_sinks)
+
+    head_dim = (
+        getattr(model_config, "head_dim", None) if model_config is not None else None
+    )
+    if head_dim is None and text_cfg is not None:
+        head_dim = _safe_cfg_getattr(text_cfg, "head_dim", None)
+    v_head_dim = (
+        getattr(model_config, "v_head_dim", None) if model_config is not None else None
+    )
+    if v_head_dim is None and text_cfg is not None:
+        v_head_dim = _safe_cfg_getattr(text_cfg, "v_head_dim", None)
+    swa_head_dim = (
+        getattr(model_config, "swa_head_dim", None)
+        if model_config is not None
+        else None
+    )
+    swa_v_head_dim = (
+        getattr(model_config, "swa_v_head_dim", None)
+        if model_config is not None
+        else None
+    )
+
+    kv_cache_dtype = getattr(cfg, "kv_cache_dtype", None) or "auto"
+    is_speculative = getattr(cfg, "speculative_algorithm", None) is not None
+    resolved_deterministic = (
+        bool(is_deterministic)
+        if is_deterministic is not None
+        else bool(
+            getattr(cfg, "enable_deterministic_inference", False)
+            or getattr(cfg, "rl_on_policy_target", None) is not None
+        )
+    )
+
+    return AttentionBackendRequest(
+        model_arch=model_arch,
+        attention_arch=attention_arch,
+        phase=phase,
+        has_sliding_window=resolved_swa,
+        has_attention_sinks=resolved_sinks,
+        is_mla=resolved_is_mla,
+        is_dsa=resolved_is_dsa,
+        is_dsv4=resolved_is_dsv4,
+        is_hybrid_linear=resolved_is_hybrid_linear,
+        is_diffusion=is_diffusion,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        swa_head_dim=swa_head_dim,
+        swa_v_head_dim=swa_v_head_dim,
+        kv_cache_dtype=kv_cache_dtype,
+        is_speculative=is_speculative,
+        is_deterministic=resolved_deterministic,
+    )
+
+
+def resolve_platform_attention_backend(
+    request: AttentionBackendRequest,
+) -> Optional[str]:
+    """Ask the active platform for the default attention backend for ``request``."""
+    return _active_platform().resolve_attention_backend(request)
+
+
+def resolve_platform_attention_overrides(
+    server_args: Any,
+    hf_config: Any = None,
+    *,
+    model_config: Any = None,
+    is_mla: Optional[bool] = None,
+    has_sliding_window: Optional[bool] = None,
+    has_attention_sinks: Optional[bool] = None,
+    is_dsa: Optional[bool] = None,
+    is_dsv4: Optional[bool] = None,
+    is_hybrid_linear: Optional[bool] = None,
+    is_diffusion: bool = False,
+    is_deterministic: Optional[bool] = None,
+) -> Dict[str, str]:
+    """Resolve unified or per-phase attention overrides from the active platform.
+
+    Respects backends already specified on ``server_args``:
+    - If ``attention_backend`` or both ``prefill_attention_backend`` and
+      ``decode_attention_backend`` are already set, returns ``{}``.
+    - If only one phase is already set, queries the platform for the remaining
+      unset phase (falling back to ``phase="both"`` if that returns ``None``)
+      without overwriting the explicit phase.
+    - If no backend is set, first queries ``phase="both"``; when that returns
+      ``None`` on an out-of-tree platform, queries ``"prefill"`` and
+      ``"decode"`` independently and keeps whichever phase(s) the platform
+      resolves.
+    """
+    cfg = (
+        server_args
+        if isinstance(server_args, (ResolvedView, ResolvingConfig))
+        else resolving_view(server_args)
+        if hasattr(server_args, "_resolved_overrides")
+        else server_args
+    )
+    explicit_unified = getattr(cfg, "attention_backend", None)
+    explicit_prefill = getattr(cfg, "prefill_attention_backend", None)
+    explicit_decode = getattr(cfg, "decode_attention_backend", None)
+    if explicit_unified is not None or (
+        explicit_prefill is not None and explicit_decode is not None
+    ):
+        return {}
+
+    common_kwargs = dict(
+        model_config=model_config,
+        is_mla=is_mla,
+        has_sliding_window=has_sliding_window,
+        has_attention_sinks=has_attention_sinks,
+        is_dsa=is_dsa,
+        is_dsv4=is_dsv4,
+        is_hybrid_linear=is_hybrid_linear,
+        is_diffusion=is_diffusion,
+        is_deterministic=is_deterministic,
+    )
+
+    if explicit_prefill is None and explicit_decode is None:
+        unified = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="both", **common_kwargs
+            )
+        )
+        if unified is not None:
+            return {"attention_backend": unified}
+        if not is_out_of_tree_platform():
+            return {}
+        prefill = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="prefill", **common_kwargs
+            )
+        )
+        decode = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="decode", **common_kwargs
+            )
+        )
+        if prefill is not None and decode is not None:
+            if prefill == decode:
+                return {"attention_backend": prefill}
+            return {
+                "prefill_attention_backend": prefill,
+                "decode_attention_backend": decode,
+            }
+        overrides: Dict[str, str] = {}
+        if prefill is not None:
+            overrides["prefill_attention_backend"] = prefill
+        if decode is not None:
+            overrides["decode_attention_backend"] = decode
+        return overrides
+
+    if not is_out_of_tree_platform():
+        return {}
+    missing_phase: AttentionPhase = "prefill" if explicit_prefill is None else "decode"
+    resolved = resolve_platform_attention_backend(
+        build_attention_backend_request(
+            server_args, hf_config, phase=missing_phase, **common_kwargs
+        )
+    )
+    if resolved is None:
+        resolved = resolve_platform_attention_backend(
+            build_attention_backend_request(
+                server_args, hf_config, phase="both", **common_kwargs
+            )
+        )
+    if resolved is None:
+        return {}
+    return {f"{missing_phase}_attention_backend": resolved}
+
+
+def oot_triton_attention_fallback(subsystem: str) -> str:
+    """Return ``"triton"`` on Triton-capable OOT platforms, else fail fast."""
+    active_platform = _active_platform()
+    if active_platform.capabilities.supports_triton:
+        return "triton"
+    require_out_of_tree_impl(
+        active_platform,
+        hook="resolve_attention_backend",
+        subsystem=subsystem,
+    )
+
+
+def apply_platform_attention_fallback(
+    cfg: Any,
+    platform_overrides: Dict[str, str],
+    fallback: Union[str, Callable[[], str]],
+) -> Dict[str, str]:
+    """Merge ``platform_overrides`` with a per-phase ``fallback`` for any unset phase.
+
+    Preserves explicit per-phase choices on ``cfg`` and single-phase choices
+    returned by ``resolve_platform_attention_overrides``:
+    - If ``attention_backend`` or both per-phase backends are already set on
+      ``cfg``, returns ``{}``.
+    - If ``platform_overrides`` already covers every unset phase, returns
+      ``platform_overrides`` without invoking ``fallback`` (also setting
+      ``attention_backend`` when both effective phases match).
+    - If neither phase is set on ``cfg`` or ``platform_overrides``, returns
+      ``{"attention_backend": fallback_backend}``.
+    - Otherwise fills only the remaining unset phase with ``fallback_backend``
+      (also setting ``attention_backend`` when both effective phases match).
+    """
+    existing_prefill = getattr(cfg, "prefill_attention_backend", None)
+    existing_decode = getattr(cfg, "decode_attention_backend", None)
+    if getattr(cfg, "attention_backend", None) is not None or (
+        existing_prefill is not None and existing_decode is not None
+    ):
+        return {}
+
+    result = dict(platform_overrides)
+    if "attention_backend" in result:
+        return result
+
+    prefill = result.get("prefill_attention_backend", existing_prefill)
+    decode = result.get("decode_attention_backend", existing_decode)
+    if prefill is not None and decode is not None:
+        if prefill == decode:
+            if existing_prefill is None and existing_decode is None:
+                return {"attention_backend": prefill}
+            result["attention_backend"] = prefill
+        return result
+
+    fallback_backend = fallback() if callable(fallback) else fallback
+    if prefill is None and decode is None:
+        return {"attention_backend": fallback_backend}
+
+    if prefill is None:
+        result["prefill_attention_backend"] = fallback_backend
+        prefill = fallback_backend
+    if decode is None:
+        result["decode_attention_backend"] = fallback_backend
+        decode = fallback_backend
+    if prefill == decode:
+        if existing_prefill is None and existing_decode is None:
+            return {"attention_backend": prefill}
+        result["attention_backend"] = prefill
+    return result
+
+
+def is_attention_backend_supported(
+    backend: Optional[str],
+    request: AttentionBackendRequest,
+    builtin_allowed: Collection[str],
+) -> bool:
+    """Whether ``backend`` is accepted for ``request`` on the active platform.
+
+    Consults ``current_platform.supports_attention_backend(backend, request)``
+    first: ``True`` admits a platform-owned backend, ``False`` rejects even a
+    built-in backend, and ``None`` defers to ``builtin_allowed``.
+    """
+    if backend is None:
+        return False
+    verdict = _active_platform().supports_attention_backend(backend, request)
+    if verdict is not None:
+        return bool(verdict)
+    return backend in builtin_allowed
+
+
+def effective_attention_backends(
+    builtin_allowed: Collection[str],
+    request: AttentionBackendRequest,
+) -> tuple[str, ...]:
+    """Return the effective allowlist for ``request`` on the active platform.
+
+    In-tree platforms keep ``builtin_allowed`` unchanged. Out-of-tree platforms
+    drop built-in entries explicitly rejected (``False``) by
+    ``supports_attention_backend`` and append ``resolve_attention_backend`` if
+    implemented.
+    """
+    platform = _active_platform()
+    if not platform.is_out_of_tree():
+        return tuple(builtin_allowed)
+    allowed = [
+        b
+        for b in builtin_allowed
+        if platform.supports_attention_backend(b, request) is not False
+    ]
+    try:
+        resolved = platform.resolve_attention_backend(request)
+        if resolved is None and request.phase != "both":
+            resolved = platform.resolve_attention_backend(
+                msgspec.structs.replace(request, phase="both")
+            )
+    except NotImplementedError:
+        resolved = None
+    if resolved is not None and resolved not in allowed:
+        allowed.append(resolved)
+    return tuple(allowed)
+
+
+def format_unsupported_attention_backend_error(
+    model_label: str,
+    builtin_allowed: Collection[str],
+    *,
+    builtin_message: str,
+    prefill_req: Optional[AttentionBackendRequest] = None,
+    decode_req: Optional[AttentionBackendRequest] = None,
+    request: Optional[AttentionBackendRequest] = None,
+    prefill_backend: Optional[str] = None,
+    decode_backend: Optional[str] = None,
+    attention_backend: Optional[str] = None,
+) -> str:
+    """Format an attention-backend assertion message without contradicting OOT verdicts.
+
+    In-tree platforms receive ``builtin_message`` verbatim. Out-of-tree
+    platforms see the filtered effective allowlist and note explicit platform
+    rejections.
+    """
+    platform = _active_platform()
+    if not platform.is_out_of_tree():
+        return builtin_message
+
+    device_name = getattr(platform, "device_name", type(platform).__name__)
+    if prefill_req is not None and decode_req is not None:
+        eff_prefill = effective_attention_backends(builtin_allowed, prefill_req)
+        eff_decode = effective_attention_backends(builtin_allowed, decode_req)
+        rejected = []
+        if (
+            prefill_backend is not None
+            and platform.supports_attention_backend(prefill_backend, prefill_req)
+            is False
+        ):
+            rejected.append(f"prefill={prefill_backend!r}")
+        if (
+            decode_backend is not None
+            and platform.supports_attention_backend(decode_backend, decode_req) is False
+        ):
+            rejected.append(f"decode={decode_backend!r}")
+        reject_note = (
+            f" (explicitly rejected by platform {device_name!r}: {', '.join(rejected)})"
+            if rejected
+            else ""
+        )
+        if eff_prefill == eff_decode:
+            return (
+                f"{model_label} on platform {device_name!r} requires one of "
+                f"{list(eff_prefill)}, got prefill={prefill_backend!r}, "
+                f"decode={decode_backend!r}{reject_note}"
+            )
+        return (
+            f"{model_label} on platform {device_name!r} requires prefill in "
+            f"{list(eff_prefill)} and decode in {list(eff_decode)}, got "
+            f"prefill={prefill_backend!r}, decode={decode_backend!r}{reject_note}"
+        )
+
+    assert request is not None
+    eff = effective_attention_backends(builtin_allowed, request)
+    reject_note = ""
+    if (
+        attention_backend is not None
+        and platform.supports_attention_backend(attention_backend, request) is False
+    ):
+        reject_note = f" (explicitly rejected by platform {device_name!r})"
+    return (
+        f"{model_label} on platform {device_name!r} requires one of "
+        f"{list(eff)}, got {attention_backend!r}{reject_note}"
+    )
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
@@ -422,12 +1058,26 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         2.3 Otherwise, we will use triton backend.
     """
     cfg = resolving_view(server_args)
-    # OOT platforms provide their own default attention backend.
-    if current_platform.is_out_of_tree():
-        return current_platform.get_default_attention_backend()
+    active_platform = _active_platform()
+    request = build_attention_backend_request(
+        server_args,
+        model_config=model_config,
+        is_mla=use_mla_backend,
+    )
+    platform_backend = resolve_platform_attention_backend(request)
+    if platform_backend is not None:
+        return platform_backend
+    if active_platform.is_out_of_tree():
+        if active_platform.capabilities.supports_triton:
+            return "triton"
+        require_out_of_tree_impl(
+            active_platform,
+            hook="resolve_attention_backend",
+            subsystem="default attention backend",
+        )
 
     if get_platform().is_mlu:
-        return current_platform.get_default_attention_backend()
+        return active_platform.get_default_attention_backend()
 
     # Whisper requires flashinfer for cross-attention CUDA graph support.
     if "WhisperForConditionalGeneration" in (

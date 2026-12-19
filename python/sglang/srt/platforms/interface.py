@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 # Re-export for convenience
 __all__ = [
+    "AttentionBackendRequest",
+    "AttentionPhase",
     "KVPoolKind",
     "PlatformCapabilities",
     "SRTPlatform",
@@ -41,6 +43,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+AttentionPhase = Literal["both", "prefill", "decode"]
 KVPoolKind = Literal["mha", "mla", "dsa"]
 
 _LEGACY_KV_POOL_HOOKS: dict[str, str] = {
@@ -84,6 +87,33 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_pynccl: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+
+
+class AttentionBackendRequest(msgspec.Struct, frozen=True, kw_only=True):
+    """Model and launch context passed to platform attention-backend hooks.
+
+    Constructed during server-argument resolution before any model or backend
+    is instantiated, so it carries config-level facts only and stays
+    import-safe.
+    """
+
+    model_arch: Optional[str] = None
+    attention_arch: Optional[str] = None
+    phase: AttentionPhase = "both"
+    has_sliding_window: bool = False
+    has_attention_sinks: bool = False
+    is_mla: bool = False
+    is_dsa: bool = False
+    is_dsv4: bool = False
+    is_hybrid_linear: bool = False
+    is_diffusion: bool = False
+    head_dim: Optional[int] = None
+    v_head_dim: Optional[int] = None
+    swa_head_dim: Optional[int] = None
+    swa_v_head_dim: Optional[int] = None
+    kv_cache_dtype: str = "auto"
+    is_speculative: bool = False
+    is_deterministic: bool = False
 
 
 class SRTPlatform(DeviceMixin):
@@ -130,6 +160,61 @@ class SRTPlatform(DeviceMixin):
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
         raise NotImplementedError
+
+    def resolve_attention_backend(
+        self, request: AttentionBackendRequest
+    ) -> Optional[str]:
+        """Return the default attention backend for ``request``, or None.
+
+        Consulted during server-argument resolution whenever an attention
+        backend is unset (both in generic selection and in per-model override
+        providers). Returning ``None`` defers to SGLang's built-in selection
+        (or to per-phase ``"prefill"``/``"decode"`` resolution when
+        ``request.phase == "both"`` on an out-of-tree platform).
+
+        By default, in-tree platforms return ``None`` (preserving built-in
+        per-device / CUDA selection unchanged), while out-of-tree platforms
+        fall back to ``get_default_attention_backend()`` for non-diffusion
+        requests so existing plugins continue to work without overriding this
+        method. An out-of-tree platform that overrides neither method raises
+        ``NotImplementedError`` when no backend is specified.
+        """
+        if not self.is_out_of_tree() or request.is_diffusion:
+            return None
+        return self.get_default_attention_backend()
+
+    def supports_attention_backend(
+        self, backend: str, request: AttentionBackendRequest
+    ) -> Optional[bool]:
+        """Whether this platform supports ``backend`` for ``request``.
+
+        Return ``True`` to admit ``backend`` past model-specific built-in
+        allowlists (for example an out-of-tree backend registered via
+        ``register_attention_backend``), ``False`` to reject ``backend`` even
+        when a built-in allowlist would accept it, or ``None`` to defer to
+        SGLang's built-in check.
+
+        By default, in-tree platforms return ``None``. Out-of-tree platforms
+        return ``True`` when ``backend`` matches
+        ``resolve_attention_backend(request)`` (falling back to
+        ``phase="both"`` when a per-phase call returns ``None``), and ``None``
+        otherwise. ``NotImplementedError`` from ``resolve_attention_backend``
+        is treated as ``None`` so an explicit built-in ``--attention-backend``
+        does not require a platform default.
+        """
+        if not self.is_out_of_tree():
+            return None
+        try:
+            resolved = self.resolve_attention_backend(request)
+            if resolved is None and request.phase != "both":
+                resolved = self.resolve_attention_backend(
+                    msgspec.structs.replace(request, phase="both")
+                )
+        except NotImplementedError:
+            return None
+        if resolved is not None and backend == resolved:
+            return True
+        return None
 
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         """Return the default draft attention backend for an algorithm."""
