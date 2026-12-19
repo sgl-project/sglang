@@ -106,7 +106,7 @@ def _video_request(**overrides) -> SimpleNamespace:
 @unittest.skipUnless(condition=torch.cuda.is_available(), reason="needs CUDA")
 class TestStreamedEncode(CustomTestCase):
     def test_nvenc_stream_muxes_the_frames_actually_written(self):
-        from sglang.multimodal_gen.runtime.entrypoints import utils
+        from sglang.multimodal_gen.runtime.postprocess.video import encoder
         from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
             NvencVideoEncoder,
         )
@@ -126,7 +126,7 @@ class TestStreamedEncode(CustomTestCase):
                 mock.patch.object(
                     NvencVideoEncoder, "open", return_value=writer
                 ) as open_nvenc,
-                mock.patch.object(utils, "_maybe_mux_audio_into_mp4") as mux_audio,
+                mock.patch.object(encoder, "_maybe_mux_audio_into_mp4") as mux_audio,
             ):
                 stream(torch.zeros((1, 3, 2, 8, 8), device="cuda"))
                 stream(torch.zeros((1, 3, 1, 8, 8), device="cuda"))

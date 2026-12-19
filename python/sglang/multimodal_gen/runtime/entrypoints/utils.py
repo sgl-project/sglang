@@ -18,16 +18,8 @@ from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import encode_png
+from sglang.multimodal_gen.runtime.postprocess.video import encoder as video_encoder
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
-from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
-    _maybe_mux_audio_into_mp4,
-    _split_sample_audio,
-    _try_save_cuda_video_direct,
-    _try_save_cuda_videos_direct,
-    _try_save_video_with_audio,
-    attach_audio_to_video_sample,
-    select_output_audio,
-)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
@@ -246,7 +238,7 @@ def materialize_output_sample(
     upscaling_scale: int = 4,
 ) -> MaterializedOutput:
     """materialize samples, apply postprocessing if applicable"""
-    sample_without_audio, audio = _split_sample_audio(sample)
+    sample_without_audio, audio = video_encoder._split_sample_audio(sample)
     frames = _sample_to_uint8_frames(sample_without_audio)
 
     # frames are uint8 numpy arrays in THWC format at this point
@@ -309,7 +301,7 @@ def save_materialized_output(
     os.makedirs(os.path.dirname(save_file_path), exist_ok=True)
     if data_type == DataType.VIDEO:
         quality = output_compression / 10 if output_compression is not None else 5
-        saved_with_audio = _try_save_video_with_audio(
+        saved_with_audio = video_encoder._try_save_video_with_audio(
             save_file_path=save_file_path,
             frames=materialized.frames,
             fps=materialized.fps,
@@ -327,7 +319,7 @@ def save_materialized_output(
                 x264_preset=x264_preset,
             )
 
-            _maybe_mux_audio_into_mp4(
+            video_encoder._maybe_mux_audio_into_mp4(
                 save_file_path=save_file_path,
                 audio=materialized.audio,
                 frames=materialized.frames,
@@ -411,7 +403,7 @@ def save_outputs(
     output_paths: list[str] = []
     samples = (
         [
-            attach_audio_to_video_sample(sample, audio, idx, len(outputs))
+            video_encoder.attach_audio_to_video_sample(sample, audio, idx, len(outputs))
             for idx, sample in enumerate(outputs)
         ]
         if data_type == DataType.VIDEO
@@ -429,7 +421,7 @@ def save_outputs(
     ):
         for path in save_file_paths:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        parallel_results = _try_save_cuda_videos_direct(
+        parallel_results = video_encoder._try_save_cuda_videos_direct(
             samples,
             save_file_paths,
             fps=fps,
@@ -465,7 +457,7 @@ def save_outputs(
                 os.makedirs(os.path.dirname(save_file_path) or ".", exist_ok=True)
                 direct_saved = parallel_results is not None and parallel_results[idx]
                 if not direct_saved:
-                    direct_saved = _try_save_cuda_video_direct(
+                    direct_saved = video_encoder._try_save_cuda_video_direct(
                         save_file_path=save_file_path,
                         sample=sample,
                         fps=fps,
@@ -477,7 +469,9 @@ def save_outputs(
                     if samples_out is not None:
                         samples_out.append(sample)
                     if audios_out is not None:
-                        audios_out.append(select_output_audio(audio, idx, len(outputs)))
+                        audios_out.append(
+                            video_encoder.select_output_audio(audio, idx, len(outputs))
+                        )
                     output_paths.append(save_file_path)
                     log_saved_output(logger, save_file_path)
                     continue
@@ -505,7 +499,9 @@ def save_outputs(
             samples_out.append(sample)
         if audios_out is not None:
             if data_type == DataType.VIDEO:
-                audios_out.append(select_output_audio(audio, idx, len(outputs)))
+                audios_out.append(
+                    video_encoder.select_output_audio(audio, idx, len(outputs))
+                )
             else:
                 audios_out.append(audio)
         if frames_out is not None:

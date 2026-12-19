@@ -236,7 +236,7 @@ def test_video_with_audio_uses_single_pass_encoder(tmp_path, monkeypatch):
 
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
     monkeypatch.setattr(encoder, "scipy_wavfile", FakeWavFile)
-    monkeypatch.setattr(output_utils, "_maybe_mux_audio_into_mp4", fail_legacy_mux)
+    monkeypatch.setattr(encoder, "_maybe_mux_audio_into_mp4", fail_legacy_mux)
 
     materialized = MaterializedOutput(
         sample=None,
@@ -274,8 +274,8 @@ def test_x264_preset_reaches_every_video_save_path(tmp_path, monkeypatch):
         encoder = "single-pass" if "audio_path" in kwargs else "ffmpeg"
         presets.append((encoder, kwargs["x264_preset"]))
 
-    monkeypatch.setattr(output_utils, "_try_save_cuda_videos_direct", parallel_save)
-    monkeypatch.setattr(output_utils, "_try_save_cuda_video_direct", direct_save)
+    monkeypatch.setattr(encoder, "_try_save_cuda_videos_direct", parallel_save)
+    monkeypatch.setattr(encoder, "_try_save_cuda_video_direct", direct_save)
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
     monkeypatch.setattr(encoder, "scipy_wavfile", FakeWavFile)
 
@@ -327,7 +327,7 @@ def test_video_audio_single_pass_failure_falls_back(tmp_path, monkeypatch):
     monkeypatch.setattr(x264, "save_video_ffmpeg", encode_spy)
     monkeypatch.setattr(encoder, "scipy_wavfile", FakeWavFile)
     monkeypatch.setattr(
-        output_utils,
+        encoder,
         "_maybe_mux_audio_into_mp4",
         lambda **kwargs: mux_calls.append(kwargs),
     )
@@ -376,7 +376,7 @@ def test_video_direct_save_short_circuits_materialization(tmp_path, monkeypatch)
     direct_calls = []
 
     monkeypatch.setattr(
-        output_utils,
+        encoder,
         "_try_save_cuda_video_direct",
         lambda **kwargs: direct_calls.append(kwargs) or True,
     )
@@ -481,9 +481,9 @@ def test_multiple_videos_use_parallel_direct_save_with_serial_fallback(
 
     serial_calls = []
 
-    monkeypatch.setattr(output_utils, "_try_save_cuda_videos_direct", parallel_save)
+    monkeypatch.setattr(encoder, "_try_save_cuda_videos_direct", parallel_save)
     monkeypatch.setattr(
-        output_utils,
+        encoder,
         "_try_save_cuda_video_direct",
         lambda **kwargs: serial_calls.append(kwargs) or True,
     )

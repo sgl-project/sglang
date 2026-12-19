@@ -1559,7 +1559,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 f"{_COSMOS3_STAGES}.EncodeWhileDecoding", side_effect=open_stream
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as mux,
         ):
@@ -1581,7 +1581,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils."
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder."
                 "_maybe_mux_audio_into_mp4"
             ) as cpu_mux,
         ):

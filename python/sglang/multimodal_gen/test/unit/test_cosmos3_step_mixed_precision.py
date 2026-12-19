@@ -277,7 +277,7 @@ class TestInstallAndDispatch(unittest.TestCase):
 
     def test_install_wraps_hf_quant_config_variant(self):
         # The `modelopt_fp8` hf_quant_config path uses a different
-        # ModelOptFp8LinearMethod class (modelopt_quant.py); the installer
+        # ModelOptFp8LinearMethod class (modelopt/config.py); the installer
         # must wrap it too and the shared W8A16 dequant must hold.
         layer = ReplicatedLinear(
             32,
