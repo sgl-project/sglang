@@ -480,7 +480,10 @@ async def benchmark(
     goodput = None
     if args.goodput:
         goodput = calculate_goodput(
-            outputs=outputs, goodput_slos=dict(args.goodput), dur_s=benchmark_duration
+            outputs=outputs,
+            goodput_slos=dict(args.goodput),
+            dur_s=benchmark_duration,
+            tokenizer=tokenizer,
         )
     steady_state = None
     steady_state_ratio = args.steady_state_concurrency_ratio

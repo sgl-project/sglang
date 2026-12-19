@@ -9,6 +9,8 @@ import msgspec
 from sglang.benchmark.result_table import print_rows, print_section
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
     from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 GOODPUT_SLO_METRICS = ("ttft", "tpot", "e2el")
@@ -24,23 +26,49 @@ class GoodputMetrics(msgspec.Struct, frozen=True):
 
 
 def calculate_goodput(
-    outputs: list[RequestFuncOutput], goodput_slos: dict[str, float], dur_s: float
+    outputs: list[RequestFuncOutput],
+    goodput_slos: dict[str, float],
+    dur_s: float,
+    tokenizer: PreTrainedTokenizerBase | None = None,
 ) -> GoodputMetrics:
     num_good = 0
     num_met = dict.fromkeys(goodput_slos, 0)
+    retokenize_output_len = None
     for output in outputs:
         if not output.success:
             continue
-        # A single-token response has no inter-token interval; its TPOT counts as 0.
-        tpot = 0.0
-        if output.output_len > 1:
-            tpot = (output.latency - output.ttft) / (output.output_len - 1)
-        observed_ms = {
+        if getattr(output, "output_len_reported", True):
+            output_len: int | None = output.output_len
+        elif tokenizer is not None:
+            if retokenize_output_len is None:
+                from sglang.benchmark.traffic_metrics import (
+                    retokenize_output_len as _retokenize_output_len,
+                )
+
+                retokenize_output_len = _retokenize_output_len
+            output_len = retokenize_output_len(output, tokenizer)
+        else:
+            output_len = None
+
+        observed_ms: dict[str, float | None] = {
             "ttft": output.ttft * 1000,
-            "tpot": tpot * 1000,
             "e2el": output.latency * 1000,
         }
-        met = [name for name, slo in goodput_slos.items() if observed_ms[name] <= slo]
+        if output_len is None or output_len <= 0:
+            observed_ms["tpot"] = None
+        elif output_len == 1:
+            # A single-token response has no inter-token interval; its TPOT counts as 0.
+            observed_ms["tpot"] = 0.0
+        else:
+            observed_ms["tpot"] = (
+                (output.latency - output.ttft) / (output_len - 1)
+            ) * 1000
+
+        met = [
+            name
+            for name, slo in goodput_slos.items()
+            if observed_ms[name] is not None and observed_ms[name] <= slo
+        ]
         for name in met:
             num_met[name] += 1
         if len(met) == len(goodput_slos):
