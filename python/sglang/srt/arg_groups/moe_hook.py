@@ -568,6 +568,8 @@ def handle_a2a_moe(server_args: Any):
         if envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
             import torch
 
+            if get_device_sm() == 107:
+                raise ValueError("FlashInfer MegaMOE NVFP4 W4A16 requires Blackwell.")
             if model_config_of(server_args).dtype != torch.bfloat16:
                 raise ValueError(
                     "FlashInfer MegaMOE NVFP4 W4A16 requires --dtype bfloat16."
