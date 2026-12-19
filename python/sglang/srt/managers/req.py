@@ -710,6 +710,7 @@ class Req(ReqDllmMixin):
         self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
+        self.spec_num_proposed_drafts = 0
         self.spec_num_correct_drafts = 0
 
         self.spec_num_block_accept_tokens = 0

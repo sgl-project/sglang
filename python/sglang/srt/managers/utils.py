@@ -252,6 +252,20 @@ class GenerationBatchResult:
         """Whether to record this verification in speculative acceptance statistics."""
         return True
 
+    @property
+    def proposals_per_request(self) -> int:
+        """Use the completed verify's width, even if the next batch has switched."""
+        if not self.has_draft_proposals:
+            return 0
+        width = self.speculative_num_draft_tokens
+        if width is None:
+            spec = get_spec()
+            width = (
+                spec.speculative_num_draft_tokens
+                or (spec.speculative_num_steps or 0) + 1
+            )
+        return width - 1
+
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
 
