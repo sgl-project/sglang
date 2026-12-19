@@ -11,3 +11,4 @@ pub mod metrics;
 pub mod mm_prefetch;
 pub mod routes;
 pub mod shutdown;
+pub mod spans;
