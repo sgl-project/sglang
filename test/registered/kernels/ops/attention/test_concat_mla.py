@@ -89,7 +89,7 @@ DEVICE = "cuda"
 DTYPE = torch.bfloat16
 
 # Test configurations
-NUM_TOKENS_LIST = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+NUM_TOKENS_LIST = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
 
 
 @pytest.mark.parametrize(
@@ -228,8 +228,8 @@ def test_concat_mla_k_jit_vs_aot(num_tokens: int) -> None:
     triton.testing.assert_close(k_jit, k_aot, atol=0, rtol=0)
 
 
-DIM_0_LIST = [1, 2, 4, 8, 16, 32]
-DIM_1_LIST = [1, 2, 4, 8, 16, 128]
+DIM_0_LIST = [0, 1, 2, 4, 8, 16, 32]
+DIM_1_LIST = [0, 1, 2, 4, 8, 16, 128]
 
 
 @pytest.mark.parametrize(

@@ -150,6 +150,9 @@ struct ConcatMlaKKernel {
         .ensure_alignment(kAlignRope)
         .verify(k_rope);
 
+    if (N.unwrap() == 0) {
+      return;
+    }
     const auto num_tokens = static_cast<int>(N.unwrap());
     constexpr uint32_t kNumWarpsPerBlock = 32;
     const auto grid_size = div_ceil(static_cast<uint32_t>(num_tokens * NUM_HEAD_CHUNKS), kNumWarpsPerBlock);
@@ -249,6 +252,9 @@ struct ConcatMlaAbsorbQKernel {
         .ensure_alignment(kAlignOut)
         .verify(out);
 
+    if (N0.unwrap() == 0 || N1.unwrap() == 0) {
+      return;
+    }
     const auto num_items = static_cast<int>(N0.unwrap() * N1.unwrap());
     const auto dim_1 = static_cast<int>(N1.unwrap());
     constexpr uint32_t kNumWarpsPerBlock = 32;
