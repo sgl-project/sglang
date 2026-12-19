@@ -1407,7 +1407,10 @@ class NvlPool:
     FAKE_BASE = 1 << 44
 
     def __init__(self, nbytes, node, chunk_bytes, host_map=False):
-        import nvlink_vmm
+        try:
+            from . import nvlink_vmm
+        except ImportError:
+            import nvlink_vmm
 
         self.vmm, self.nbytes, self.node, self.shm_path = nvlink_vmm, nbytes, node, None
         before = meminfo()
