@@ -20,6 +20,10 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func,
 )
+from sglang.kernels.ops.speculative.tree_reject_sampling import (
+    can_softmax_gumbel_topk_triton,
+    softmax_gumbel_topk_triton,
+)
 from sglang.kernels.plugin_kernels.megakernel.spec import (
     RecurrentCommitIO,
     SupportsRecurrentCommit,
@@ -113,6 +117,46 @@ def resolve_num_tokens_per_req(
 # The per-step offset also separates successive draft draws if their absolute
 # position inputs overlap.
 _DRAFT_GUMBEL_SEED_SALT = 0x44524146545F0000
+# Odd signed-int64 mixing constant separating sibling frontier branches that
+# share (request seed, position, draft_step) when topk > 1.
+_DRAFT_BRANCH_SEED_STEP = 0x517CC1B727220A95
+
+
+def sampled_tree_draft_token_bounds(num_steps: int, topk: int) -> Tuple[int, int]:
+    """Return ``(n_min, n_full)`` valid ``speculative_num_draft_tokens`` bounds
+    for unbiased sampled draft trees.
+
+    Interior expanded levels must remain intact (pruning a node based on its
+    own drawn probability biases the proposal), while last-level leaves may be
+    deterministically truncated in ascending draw order.
+    """
+    if num_steps < 1 or topk < 1:
+        raise ValueError(
+            f"num_steps and topk must be >= 1, got num_steps={num_steps}, topk={topk}"
+        )
+    if topk == 1:
+        n = num_steps + 1
+        return n, n
+    if num_steps == 1:
+        return 2, 1 + topk
+    n_full = 1 + topk + (num_steps - 1) * topk * topk
+    n_min = 1 + topk + (num_steps - 2) * topk * topk + 1
+    return n_min, n_full
+
+
+def expand_draft_branch_seeds(sampling_seeds: torch.Tensor, topk: int) -> torch.Tensor:
+    """Expand per-request seeds to ``(bs * topk,)`` with independent branch streams.
+
+    Branch 0 retains the original request seed so ``topk == 1`` is unchanged.
+    """
+    if topk == 1:
+        return sampling_seeds
+    bs = sampling_seeds.shape[0]
+    branch_offsets = (
+        torch.arange(topk, dtype=torch.int64, device=sampling_seeds.device)
+        * _DRAFT_BRANCH_SEED_STEP
+    ).repeat(bs)
+    return sampling_seeds.repeat_interleave(topk) + branch_offsets
 
 
 def fast_sample(
@@ -122,6 +166,7 @@ def fast_sample(
     sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
+    top_ks: Optional[torch.Tensor] = None,
 ):
     """Draw from ``probs`` with the exponential-race form of Gumbel-max.
 
@@ -185,6 +230,13 @@ def fast_sample(
     else:
         if not envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get():
             sample_index = torch.multinomial(probs, num_samples=num_samples)
+            if top_ks is not None:
+                greedy = (top_ks <= 1).view(-1, 1)
+                if num_samples == 1:
+                    greedy_index = probs.argmax(dim=-1, keepdim=True)
+                else:
+                    greedy_index = fast_topk(probs, num_samples, dim=-1)[1]
+                sample_index = torch.where(greedy, greedy_index, sample_index)
             return probs.gather(1, sample_index), sample_index
         q = torch.empty_like(probs, dtype=torch.float32).exponential_(1.0)
         if (
@@ -205,6 +257,10 @@ def fast_sample(
             return probs.gather(1, sample_index), sample_index
         q.clamp_min_(torch.finfo(torch.float32).tiny)
         scores = probs.float() / q
+
+    if top_ks is not None and num_samples > 1:
+        greedy = (top_ks <= 1).view(-1, 1)
+        scores = torch.where(greedy, probs.to(scores.dtype), scores)
 
     if num_samples == 1:
         # The seeded path's float64 scores fall back to torch.argmax.
@@ -248,6 +304,7 @@ def sample_draft_proposal(
     temperatures: torch.Tensor,
     top_ks: Optional[torch.Tensor] = None,
     *,
+    num_samples: int = 1,
     sampling_seeds: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
@@ -255,15 +312,16 @@ def sample_draft_proposal(
 ):
     """Leviathan draft proposal: q = softmax(logits / T), X ~ q.
 
-    Returns (q, q(X), X). The verify's accept test coin*q(X) < p(X) is unbiased
-    only if q is exactly the distribution X was drawn from, so callers must hand
-    the returned q (not a recomputed one) to the verify.
+    Returns (q, q(X), X). For ``num_samples > 1``, draws ``num_samples`` tokens
+    without replacement in draw order (Gumbel top-k). The verify's accept test
+    is unbiased only if q is exactly the distribution X was drawn from, so
+    callers must hand the returned q (not a recomputed one) to the verify.
 
-    A greedy row (``top_k == 1``) proposes its argmax instead. SamplingParams
-    rewrites temperature 0 to ``temperature=1.0, top_k=1``, so T alone cannot
-    tell a greedy request from a T=1 one, and sampling a sharp-but-not-
-    degenerate distribution proposes a non-argmax token often enough to cost
-    real accept length.
+    A greedy row (``top_k == 1``) proposes its deterministic top-k instead.
+    SamplingParams rewrites temperature 0 to ``temperature=1.0, top_k=1``, so T
+    alone cannot tell a greedy request from a T=1 one, and sampling a
+    sharp-but-not-degenerate distribution proposes a non-argmax token often
+    enough to cost real accept length.
 
     That row's X is then not drawn from the q returned beside it, which the
     unbiasedness argument above otherwise rests on. It stays correct because
@@ -273,10 +331,62 @@ def sample_draft_proposal(
     (p - q)+ it resamples from is p itself. Both arms commit the target argmax,
     which is what greedy means. Drop that renorm and this stops holding.
     """
-    if fused:
+    if fused and num_samples == 1:
         # One fused kernel; callers pass the `use_fused_draft_sample` decision.
         return sampling_softmax_sample(next_token_logits, temperatures, top_ks=top_ks)
+    if top_ks is not None:
+        # Assert rather than skip on a device mismatch: a host-side top_ks would
+        # make this correction silently vanish, and the symptom -- draft accept
+        # length quietly dropping about 20% -- reads as a model problem, not a
+        # plumbing one.
+        assert top_ks.device == next_token_logits.device, (
+            f"top_ks must be on {next_token_logits.device} to reach the draft "
+            f"proposal, got {top_ks.device}; the caller has to carry the real "
+            "per-request top_k, not a host placeholder"
+        )
+    if (
+        num_samples > 1
+        and sampling_seeds is None
+        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+        and can_softmax_gumbel_topk_triton(next_token_logits, num_samples)
+    ):
+        return softmax_gumbel_topk_triton(
+            next_token_logits, temperatures, top_ks=top_ks, num_samples=num_samples
+        )
     probs = sampling_softmax(next_token_logits, temperatures=temperatures)
+    if num_samples > 1:
+        if sampling_seeds is None and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get():
+            # Log-space Gumbel top-k over the positive support of fp32 `probs`:
+            # logits / T - log(Exp(1)) matches log(q) + Gumbel without fp32
+            # division underflow, masking `probs == 0` to -inf keeps draws
+            # strictly aligned with the stored fp32 `q` the verifier reads, and
+            # greedy rows blend in a single topk call (no duplicate fast_topk).
+            temps = temperatures.float().view(-1, 1)
+            safe_temps = torch.where(temps > 0.0, temps, torch.ones_like(temps))
+            scaled_logits = next_token_logits.float() / safe_temps
+            exp_noise = (
+                torch.empty_like(scaled_logits, dtype=torch.float32)
+                .exponential_(1.0)
+                .clamp_min_(torch.finfo(torch.float32).tiny)
+            )
+            scores = torch.where(
+                probs > 0.0, scaled_logits - exp_noise.log(), float("-inf")
+            )
+            if top_ks is not None:
+                greedy = (top_ks <= 1).view(-1, 1)
+                scores = torch.where(greedy, next_token_logits.float(), scores)
+            topk_index = scores.topk(num_samples, dim=-1).indices
+            topk_p = probs.gather(1, topk_index)
+            return probs, topk_p, topk_index
+        topk_p, topk_index = fast_sample(
+            probs,
+            num_samples=num_samples,
+            sampling_seeds=sampling_seeds,
+            positions=positions,
+            draft_step=draft_step,
+            top_ks=top_ks,
+        )
+        return probs, topk_p, topk_index
     topk_p, topk_index = fast_sample(
         probs,
         num_samples=1,
@@ -285,15 +395,6 @@ def sample_draft_proposal(
         draft_step=draft_step,
     )
     if top_ks is not None:
-        # Assert rather than skip on a device mismatch: a host-side top_ks would
-        # make this correction silently vanish, and the symptom -- draft accept
-        # length quietly dropping about 20% -- reads as a model problem, not a
-        # plumbing one.
-        assert top_ks.device == probs.device, (
-            f"top_ks must be on {probs.device} to reach the draft proposal, "
-            f"got {top_ks.device}; the caller has to carry the real per-request "
-            "top_k, not a host placeholder"
-        )
         greedy = (top_ks <= 1).view(-1, 1)
         topk_index = torch.where(greedy, probs.argmax(dim=-1, keepdim=True), topk_index)
         topk_p = probs.gather(1, topk_index)
@@ -506,6 +607,9 @@ def record_stream_for_v2_verify(batch, verify_input, fwd_stream):
                     "retrieve_index",
                     "retrieve_next_token",
                     "retrieve_next_sibling",
+                    "draft_probs",
+                    "draft_probs_row",
+                    "target_to_draft_id",
                 )
             ]
         )

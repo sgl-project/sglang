@@ -20,6 +20,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
 from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
+    tree_speculative_sampling_triton,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import ShardedLogitsView
 from sglang.srt.environ import envs
@@ -1077,7 +1078,10 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
-        if use_rejection_sampling:
+        use_tree_rs = use_rejection_sampling and verify_input.tree_topk > 1
+        if use_tree_rs:
+            sampling_fn = tree_speculative_sampling_triton
+        elif use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
@@ -1117,9 +1121,39 @@ def _tree_accept(
             if use_rejection_sampling
             else torch.zeros_like(target_probs)
         )
+        t2d = getattr(verify_input, "target_to_draft_id", None) if use_tree_rs else None
+        draft_probs_row = (
+            getattr(verify_input, "draft_probs_row", None) if use_tree_rs else None
+        )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
+        if use_tree_rs:
+            if verify_input.spec_steps == 0 and verify_input.draft_token_num == 1:
+                # Trivial 1-node tree (adaptive 0-step fallback): no draft nodes
+                # are verified; the kernel samples pure target_probs[:, 0].
+                draft_probs = torch.empty(
+                    (bs, 1, target_probs.shape[-1]),
+                    dtype=torch.float32,
+                    device=target_probs.device,
+                )
+                draft_probs_row = torch.full(
+                    (bs, 1), -1, dtype=torch.int32, device=target_probs.device
+                )
+                t2d = None
+            elif (
+                draft_probs is None
+                or draft_probs_row is None
+                or (
+                    t2d.shape != (target_probs.shape[-1],)
+                    if t2d is not None
+                    else draft_probs.shape[-1] != target_probs.shape[-1]
+                )
+            ):
+                raise ValueError(
+                    "Tree rejection sampling requires draft_probs, draft_probs_row, "
+                    "and a matching target vocab (or target_to_draft_id map)."
+                )
+        elif use_rejection_sampling and (
             draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
         ):
             raise ValueError(
@@ -1135,23 +1169,41 @@ def _tree_accept(
             candidates=candidates,
             device=device,
         )
-        sampling_fn(
-            predicts=predict,  # mutable
-            accept_index=accept_index,  # mutable
-            accept_token_num=num_correct_drafts,  # mutable
-            candidates=candidates,
-            # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
-            retrive_index=verify_input.retrieve_index,
-            retrive_next_token=verify_input.retrieve_next_token,
-            retrive_next_sibling=verify_input.retrieve_next_sibling,
-            uniform_samples=coins,
-            uniform_samples_for_final_sampling=coins_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=get_spec().speculative_accept_threshold_single,
-            threshold_acc=get_spec().speculative_accept_threshold_acc,
-            deterministic=True,
-        )
+        if use_tree_rs:
+            sampling_fn(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=verify_input.retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                draft_probs_row=draft_probs_row,
+                target_to_draft_id=t2d,
+                max_topk=verify_input.tree_topk,
+            )
+        else:
+            sampling_fn(
+                predicts=predict,  # mutable
+                accept_index=accept_index,  # mutable
+                accept_token_num=num_correct_drafts,  # mutable
+                candidates=candidates,
+                # kwarg LHS retained as `retrive_*` to match sgl_kernel op schema.
+                retrive_index=verify_input.retrieve_index,
+                retrive_next_token=verify_input.retrieve_next_token,
+                retrive_next_sibling=verify_input.retrieve_next_sibling,
+                uniform_samples=coins,
+                uniform_samples_for_final_sampling=coins_for_final_sampling,
+                target_probs=target_probs,
+                draft_probs=draft_probs,
+                threshold_single=get_spec().speculative_accept_threshold_single,
+                threshold_acc=get_spec().speculative_accept_threshold_acc,
+                deterministic=True,
+            )
         del (
             target_probs,
             draft_probs,

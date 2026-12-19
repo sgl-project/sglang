@@ -16,9 +16,13 @@ if is_npu():
     except ImportError:
         chain_speculative_sampling_triton = None
         tree_speculative_sampling_target_only = None
+    tree_speculative_sampling_triton = None
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,
+    )
+    from sglang.kernels.ops.speculative.tree_reject_sampling import (
+        tree_speculative_sampling_triton,
     )
 
     if is_cuda():
@@ -42,4 +46,8 @@ else:
     else:
         tree_speculative_sampling_target_only = None
 
-__all__ = ["chain_speculative_sampling_triton", "tree_speculative_sampling_target_only"]
+__all__ = [
+    "chain_speculative_sampling_triton",
+    "tree_speculative_sampling_target_only",
+    "tree_speculative_sampling_triton",
+]

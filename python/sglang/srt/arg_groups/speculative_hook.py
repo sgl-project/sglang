@@ -1679,10 +1679,55 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "EAGLE / EAGLE3 / NEXTN, not "
                 f"speculative_algorithm={cfg.speculative_algorithm}."
             )
-        if cfg.speculative_eagle_topk != 1:
+        if cfg.speculative_eagle_topk is None or cfg.speculative_eagle_topk < 1:
             raise ValueError(
-                "--speculative-use-rejection-sampling requires --speculative-eagle-topk=1."
+                "--speculative-use-rejection-sampling requires "
+                f"--speculative-eagle-topk >= 1, got {cfg.speculative_eagle_topk}."
             )
+        if cfg.speculative_eagle_topk > 1:
+            if resolved_view(server_args).speculative_use_block_verification:
+                raise ValueError(
+                    "--speculative-use-block-verification requires "
+                    "--speculative-eagle-topk=1."
+                )
+            if cfg.device != "cuda":
+                raise ValueError(
+                    "--speculative-use-rejection-sampling with "
+                    "--speculative-eagle-topk > 1 currently requires CUDA or ROCm."
+                )
+            if cfg.pp_size > 1:
+                raise ValueError(
+                    "--speculative-use-rejection-sampling with "
+                    "--speculative-eagle-topk > 1 is not supported with pipeline "
+                    "parallelism (pp_size > 1)."
+                )
+            if cfg.disaggregation_mode == "decode":
+                raise ValueError(
+                    "--speculative-use-rejection-sampling with "
+                    "--speculative-eagle-topk > 1 is not supported on a "
+                    "PD-disaggregation decode server."
+                )
+            from sglang.srt.speculative.spec_utils import (
+                sampled_tree_draft_token_bounds,
+            )
+
+            n_min, n_full = sampled_tree_draft_token_bounds(
+                cfg.speculative_num_steps, cfg.speculative_eagle_topk
+            )
+            if cfg.speculative_num_draft_tokens is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_eagle_family",
+                    speculative_num_draft_tokens=n_full,
+                )
+            elif not (n_min <= cfg.speculative_num_draft_tokens <= n_full):
+                raise ValueError(
+                    "Unbiased sampled draft trees with "
+                    f"speculative_num_steps={cfg.speculative_num_steps}, "
+                    f"speculative_eagle_topk={cfg.speculative_eagle_topk} require "
+                    f"speculative_num_draft_tokens in [{n_min}, {n_full}], "
+                    f"got {cfg.speculative_num_draft_tokens}."
+                )
         if cfg.enable_deterministic_inference and not cfg.device.startswith("cuda"):
             raise ValueError(
                 "Deterministic rejection sampling is currently supported only on "
@@ -1921,6 +1966,10 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
     if cfg.speculative_algorithm == "STANDALONE":
         return (3, 1, 4)
     if model_arch in ("LlamaForCausalLM", "Grok1ForCausalLM", "Grok1VForCausalLM"):
+        if cfg.speculative_use_block_verification:
+            return (3, 1, 4)
+        if cfg.speculative_use_rejection_sampling:
+            return (5, 4, 60)
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
         # One ECHO step; the cookbook's low-latency recipes pass 2.

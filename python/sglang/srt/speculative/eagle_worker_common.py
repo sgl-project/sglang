@@ -446,6 +446,7 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
+    target_to_draft_id: Optional[torch.Tensor] = None,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -527,6 +528,28 @@ def build_eagle_verify_input(
         draft_tokens,
     ) = tree_outputs
 
+    draft_probs_row = None
+    if draft_probs is not None and topk > 1:
+        # Map each expanded tree node u -> its row r in compact draft_probs (bs, R, V_d).
+        # Under unbiased prefix selection (top_scores_index == [0..N-2]), expanded
+        # node u = parent_list[b, r] + 1 (root: -1 + 1 = 0). When num_steps == 1,
+        # parent_list has 0 columns and only the root (node 0) uses row 0.
+        draft_probs_row = torch.full(
+            (bs, num_draft_tokens),
+            -1,
+            dtype=torch.int32,
+            device=draft_probs.device,
+        )
+        if parent_list.shape[1] == 0:
+            draft_probs_row[:, 0] = 0
+        else:
+            row_ids = torch.arange(
+                parent_list.shape[1],
+                dtype=torch.int32,
+                device=draft_probs.device,
+            ).expand(bs, -1)
+            draft_probs_row.scatter_(1, parent_list + 1, row_ids)
+
     return EagleVerifyInput(
         draft_token=draft_tokens,
         custom_mask=tree_mask,
@@ -542,6 +565,10 @@ def build_eagle_verify_input(
         seq_lens_sum=None,
         seq_lens_cpu=None,
         draft_probs=draft_probs,
+        draft_probs_row=draft_probs_row,
+        target_to_draft_id=target_to_draft_id
+        if (draft_probs is not None and topk > 1)
+        else None,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
     )
