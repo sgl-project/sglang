@@ -8,7 +8,13 @@ from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    VERIFY_DFLASH_GREEDY,
+    LogitsProcessorOutput,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_logits_variant,
+)
 from sglang.srt.sampling.verify_accept import BlockAccept
 
 logger = logging.getLogger(__name__)
@@ -38,7 +44,16 @@ class DFlashVerifyEpilogue:
         self.captured_bs: set[int] = set()
         self._logged_first_serve = False
 
+    def can_replay(self, forward_batch, *, padded: bool) -> bool:
+        return (
+            forward_batch.forward_mode.is_target_verify()
+            and getattr(forward_batch.spec_info, "fold_greedy_accept", False)
+            and forward_batch.batch_size > 0
+        )
+
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
+        if get_capture_logits_variant() != VERIFY_DFLASH_GREEDY:
+            return
         if (
             runner.model_runner.is_draft_worker
             or runner.ragged_verify_mode
@@ -46,8 +61,9 @@ class DFlashVerifyEpilogue:
             or not isinstance(out, LogitsProcessorOutput)
             or out.next_token_logits is None
             or forward_batch.batch_size > self.max_bs
+            or num_tokens != forward_batch.batch_size * self.block_size
         ):
-            return
+            raise RuntimeError("Invalid DFLASH greedy graph capture")
         self._record(out, forward_batch)
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self.captured_bs.add(forward_batch.batch_size)

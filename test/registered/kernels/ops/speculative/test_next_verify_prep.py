@@ -372,11 +372,17 @@ def test_dflash_verify_epilogue_padded_replay():
     )
     logits = torch.zeros(bucket * width, 32, device="cuda")
     out = LogitsProcessorOutput(next_token_logits=logits)
-    epilogue.capture_hook(runner, out, batch, bucket * width)
-    assert not epilogue.captured(bucket)
+    from sglang.srt.layers.logits_processor import VERIFY_DFLASH_GREEDY
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        capture_logits_variant,
+    )
+
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with capture_logits_variant(VERIFY_DFLASH_GREEDY):
         epilogue.capture_hook(runner, out, batch, bucket * width)
+        assert not epilogue.captured(bucket)
+        with torch.cuda.graph(graph):
+            epilogue.capture_hook(runner, out, batch, bucket * width)
     assert epilogue.captured(bucket)
     for offset in (0, 1, 2):
         prefix.add_(1)

@@ -151,8 +151,6 @@ class TestDFlashServerBase(
 ):
     """The default config: the only class in this file with the full contract set."""
 
-    extra_env_overrides = ((envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE, True),)
-
 
 class DFlashPage256RadixMixin:
     """Radix-attention smoke test for the page_size=256 configs."""

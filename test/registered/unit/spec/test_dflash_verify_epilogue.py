@@ -4,8 +4,19 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import (
+    VERIFY_DFLASH_GREEDY,
+    VERIFY_FULL_LOGITS,
+    VERIFY_VOCAB_SHARDS,
+    LogitsProcessorOutput,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+    DecodeCudaGraphRunner,
+)
+from sglang.srt.model_executor.runner_utils.capture_mode import capture_logits_variant
 from sglang.srt.speculative import dflash_verify_epilogue as ve
+from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -24,6 +35,8 @@ def _fake_accept(**kw):
 def _verify_batch():
     return SimpleNamespace(
         batch_size=_BUCKET,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=SimpleNamespace(fold_greedy_accept=True),
         seq_lens=torch.full((_BUCKET,), 10, dtype=torch.int64),
         input_ids=torch.zeros(_BUCKET * _BLOCK, dtype=torch.int64),
     )
@@ -39,6 +52,64 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_alternating_batches_select_the_tail_before_replay(self):
+        class Worker:
+            _selector_sample = None
+            _can_skip_verify_logits = DFlashWorkerV2._can_skip_verify_logits
+            _can_fold_greedy_accept = DFlashWorkerV2._can_fold_greedy_accept
+
+        worker = Worker()
+        worker._verify_epilogue = self.epilogue
+        runner = SimpleNamespace(
+            _dflash_epilogue=self.epilogue, _verify_logits_processor=None
+        )
+        batch = _verify_batch()
+        facts = SimpleNamespace(all_greedy=True, edits_logits=False)
+        batch.sampling_info = SimpleNamespace(
+            facts=facts, sampling_mask_batch_indices=None
+        )
+        batch.return_logprob = False
+        verify = SimpleNamespace(batch=batch)
+
+        def select(layout=None, padded=False):
+            batch.spec_info.fold_greedy_accept = worker._can_fold_greedy_accept(
+                verify, layout
+            )
+            return DecodeCudaGraphRunner._resolve_logits_variant(
+                runner, batch, padded=padded
+            )
+
+        self.assertEqual(select(), VERIFY_DFLASH_GREEDY)
+        facts.all_greedy = False
+        self.assertIsNone(select())
+        runner._verify_logits_processor = SimpleNamespace(
+            verify_uses_vocab_shards=lambda _: False
+        )
+        self.assertEqual(select(), VERIFY_FULL_LOGITS)
+        self.assertEqual(select(padded=True), VERIFY_VOCAB_SHARDS)
+        facts.all_greedy = True
+        self.assertEqual(select(), VERIFY_FULL_LOGITS)
+        runner._verify_logits_processor = None
+        for obj, field, value in (
+            (facts, "edits_logits", True),
+            (batch, "return_logprob", True),
+            (batch.sampling_info, "sampling_mask_batch_indices", [0]),
+            (worker, "_selector_sample", object()),
+            (worker, "_verify_epilogue", None),
+            (batch, "forward_mode", ForwardMode.IDLE),
+        ):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self.assertIsNone(select())
+        self.assertIsNone(select(layout=object()))
+        self.assertEqual(select(padded=True), VERIFY_DFLASH_GREEDY)
+
+    def test_ordinary_graphs_capture_no_accept_work(self):
+        with patch.object(self.epilogue, "_record") as record:
+            for variant in (None, VERIFY_FULL_LOGITS, VERIFY_VOCAB_SHARDS):
+                with capture_logits_variant(variant):
+                    self.epilogue.capture_hook(None, None, None, 0)
+            record.assert_not_called()
 
     def test_only_locally_captured_bucket_can_serve(self):
         """A restored graph cannot borrow another bucket's capture status."""

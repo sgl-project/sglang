@@ -971,9 +971,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE.get()
             and is_cuda()
             and not is_dmtp_draft_config(self.draft_model_runner.model_config.hf_config)
-            and decode_graph.backend != Backend.DISABLED
+            and decode_graph.backend == Backend.FULL
             and self._use_triton_accept_bonus
-            and self._megakernel_dflash_runtime is None
+            and get_parallel().pp_size == 1
             and target_runner.decode_graph_runner_cls is None
             and not get_parallel().attn_dp_enabled
             and not self._tp_sync.enabled(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY)
@@ -986,6 +986,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             device=self.device,
             logits_processor=self._target_logits_processor,
         )
+        target_runner.dflash_verify_epilogue = epilogue
         target_runner.capture_tail_hooks.append(epilogue.capture_hook)
         return epilogue
 
@@ -1139,6 +1140,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             return None
         processors[0].defer_verify_gather = True
         return processors[0]
+
+    def _can_fold_greedy_accept(self, verify: VerifyStep, layout) -> bool:
+        return (
+            self._verify_epilogue is not None
+            and layout is None
+            and verify.batch.sampling_info.facts.all_greedy
+            and self._can_skip_verify_logits(verify)
+        )
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
@@ -4107,6 +4116,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch.seq_lens_cpu = draft_input.nxt_kv_lens_cpu
                 batch.seq_lens_sum = int(draft_input.nxt_kv_lens_sum)
 
+            verify_input.fold_greedy_accept = self._can_fold_greedy_accept(
+                verify, layout
+            )
             verify_forward_batch, _ = verify_input.prepare_for_verify(
                 batch,
                 self.target_worker,
@@ -4166,14 +4178,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             barrier=self.target_worker.sampling_barrier,
         )
         epilogue = self._verify_epilogue
-        if (
-            epilogue is not None
-            and can_run_cuda_graph
-            and layout is None
-            and info.facts.all_greedy
-            and self._can_skip_verify_logits(verify)
-            and epilogue.captured(self.model_runner.decode_cuda_graph_runner.bs)
-        ):
+        if verify_input.replayed_greedy_accept:
+            assert epilogue is not None and can_run_cuda_graph
+            assert epilogue.captured(self.model_runner.decode_cuda_graph_runner.bs)
             accept = epilogue.read_accept(bs, self._next_accept_bonus_buffers(bs))
         else:
             target_predict = None

@@ -2075,9 +2075,9 @@ class Envs:
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
-    # Capture greedy acceptance in the target verify graph. Sampled replays
-    # also execute the tail and discard its result, so opt in for greedy serving.
-    SGLANG_OPT_DFLASH_VERIFY_EPILOGUE = EnvBool(False)
+    # Give eligible greedy DFLASH batches a target graph with acceptance.
+    # Set to 0 to capture only the ordinary verify graphs.
+    SGLANG_OPT_DFLASH_VERIFY_EPILOGUE = EnvBool(True)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

@@ -481,6 +481,7 @@ class ModelRunner:
             get_spec().speculative_algorithm
         )
         self.capture_tail_hooks = []
+        self.dflash_verify_epilogue = None
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
         # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
