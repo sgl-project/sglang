@@ -1,7 +1,6 @@
 """Unit tests for the Muse Glimmer MLX model file's load path — no weights, no server.
 
-End-to-end coverage needs the private packaged artifact, so the checkpoint-schema
-logic is pinned here with tiny synthetic weights instead:
+Small synthetic checkpoints cover the original exports and packed INT4:
 
 1. ``flatten_rc_config`` — RC nested-config translation, including the two
    convention conversions (qk_scale_factor gains sqrt(head_dim); NoPE layers
@@ -18,7 +17,10 @@ logic is pinned here with tiny synthetic weights instead:
 from __future__ import annotations
 
 import importlib.util
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from sglang.test.ci.ci_register import register_mlx_ci
 from sglang.test.test_utils import CustomTestCase
@@ -33,7 +35,16 @@ _SKIP_REASON = "requires mlx + mlx_lm"
 
 if _HAS_MLX:
     import mlx.core as mx
+    import mlx.nn as nn
 
+    from sglang.srt.hardware_backend.mlx.kv_cache import (
+        BatchedDecodeContext,
+        ContiguousAttentionKVCache,
+        WindowedAttentionKVCache,
+        clear_context,
+        set_context,
+    )
+    from sglang.srt.hardware_backend.mlx.model_runner import MlxModelRunner
     from sglang.srt.hardware_backend.mlx.models.muse_glimmer_mlx import (
         Model,
         ModelArgs,
@@ -270,6 +281,166 @@ class TestSanitize(CustomTestCase):
         del raw["model.layers.0.mlp.up_proj.weight"]
         with self.assertRaisesRegex(ValueError, "missing"):
             model.sanitize(raw)
+
+
+@unittest.skipUnless(_HAS_MLX, _SKIP_REASON)
+class TestFractionalQ4(CustomTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.config = dict(
+            model_type="muse_glimmer",
+            quantization_config=dict(
+                quant_method="fractional_q4", format="packed", bits=4, group_size=256
+            ),
+            text_config=dict(
+                _RC_TEXT_CONFIG,
+                hidden_size=256,
+                head_dim=128,
+                intermediate_size=512,
+                vocab_size=256,
+                num_hidden_layers=2,
+                max_position_embeddings=4096,
+                sliding_window=2048,
+                layer_rope_theta=[500000.0, 0],
+            ),
+        )
+        self.weights = {}
+        self.prefix = "model.language_model.layers.0."
+        for key, w in _rc_weights(ModelArgs.from_dict(self.config)).items():
+            if "vision_tower" in key:
+                continue
+            if w.ndim == 1:
+                self.weights[key] = w.astype(mx.bfloat16)
+                continue
+            rows, cols = w.shape
+            gate = key.endswith("self_attn.gate_proj.weight")
+            zero, diag, scale = (9, 7, 1.0) if gate else (4, 6, 0.5)
+            q = mx.where(mx.eye(rows, cols), diag, zero).astype(mx.uint8)
+            self.weights[key + "_packed"] = q[:, ::2] | (q[:, 1::2] << 4)
+            shape = (rows, cols // 256)
+            self.weights[key + "_scale"] = mx.full(shape, scale, mx.float16)
+            self.weights[key + "_offset"] = mx.full(shape, -zero, mx.float16)
+
+    def load(self):
+        (self.path / "config.json").write_text(json.dumps(self.config))
+        shard = "model-00001-of-00002.safetensors"
+        index = dict.fromkeys(self.weights, shard)
+        index["model.vision_tower.layers.0.mlp.fc1.weight_packed"] = (
+            "model-00002-of-00002.safetensors"
+        )
+        (self.path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": index})
+        )
+        mx.save_safetensors(str(self.path / shard), self.weights)
+        return MlxModelRunner(
+            model_path=str(self.path), disable_radix_cache=True, pool_size=4096
+        )
+
+    def test_embedding_and_distinct_adjacent_groups(self):
+        embed = "model.language_model.embed_tokens.weight"
+        self.weights[embed + "_packed"][5, :8] = mx.array(
+            [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE], mx.uint8
+        )
+        self.weights[embed + "_offset"][5] = -7.25
+        down = self.prefix + "mlp.down_proj.weight"
+        self.weights[down + "_packed"][0] = 0x54
+        self.weights[down + "_scale"][0] = mx.array([0.25, 0.5])
+        self.weights[down + "_offset"][0] = mx.array([-3.75, -4.5])
+        model = self.load().model
+        values = model.model.embed_tokens(mx.array([[5]]))
+        self.assertEqual(values.dtype, mx.float16)
+        self.assertEqual(
+            values[0, 0, :16].tolist(), [(i - 7.25) * 0.5 for i in range(16)]
+        )
+        proj = model.layers[0].mlp.down_proj
+        self.assertIsInstance(proj, nn.QuantizedLinear)
+        self.assertEqual(proj.group_size, 128)
+        indices = mx.array([0, 1, 128, 255, 256, 257, 384, 511])
+        x = (indices[:, None] == mx.arange(512)).astype(mx.float16)
+        self.assertEqual(
+            proj(x)[:, 0].tolist(),
+            [0.0625, 0.3125, 0.0625, 0.3125, -0.25, 0.25, -0.25, 0.25],
+        )
+
+    def test_fused_gate_norms_and_head(self):
+        runner = self.load()
+        self.assertEqual(runner._get_attn_config(), (1, 128, mx.float16))
+        model = runner.model
+        ids = mx.array([[11, 132]])
+        emb = model.model.embed_tokens(ids)
+        layer = model.layers[0]
+        q = layer.self_attn._inner.q_proj(emb).reshape(1, 2, 2, 256)
+        heads = emb.reshape(1, 2, 2, 128)
+        self.assertTrue(mx.array_equal(q[..., :128], heads))
+        self.assertTrue(mx.array_equal(q[..., 128:], -2 * heads))
+        for norm, offset in [
+            (layer.input_layernorm, 0.1),
+            (layer.post_attn_norm, 0.2),
+            (layer.post_attention_layernorm, 0.3),
+            (layer.post_ffn_norm, 0.4),
+        ]:
+            self.assertTrue(
+                mx.all(
+                    norm.weight == mx.array(offset, mx.bfloat16).astype(mx.float16) + 1
+                )
+            )
+        self.assertTrue(
+            mx.array_equal(
+                model.model.norm.weight,
+                self.weights["model.language_model.norm.weight"].astype(mx.float16),
+            )
+        )
+        hidden = model.model(ids).astype(mx.float32)
+        self.assertTrue(
+            mx.allclose(model(ids), 20 * mx.tanh(hidden * 0.2 / 20), atol=0.002)
+        )
+
+    def test_decode_sees_exact_window(self):
+        model = self.load().model
+        x = mx.zeros((1, 2048, 256), mx.float16)
+        x[:, 0, :] = 4096
+        x[:, 1, :] = 2048
+        for i, cache, expected in [
+            (0, WindowedAttentionKVCache(2048), 0.5),
+            (1, ContiguousAttentionKVCache(), 1.5),
+        ]:
+            attn = model.layers[i].self_attn
+            mx.eval(attn(x, mask="causal", cache=cache))
+            ctx = BatchedDecodeContext(
+                batch_size=1,
+                seq_lens=[2048],
+                attention_layer_caches=[[cache]],
+                attention_pool_index_by_layer={i: 0},
+            )
+            set_context(ctx)
+            try:
+                output = attn(x[:, -1:])
+            finally:
+                clear_context()
+            self.assertTrue(
+                mx.allclose(output, mx.full_like(output, expected), atol=0.002)
+            )
+
+    def test_reject_unexpected_text_tensor(self):
+        self.weights[self.prefix + "mlp.extra.weight"] = mx.zeros((1,))
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_reject_foreign_group_size(self):
+        self.config["quantization_config"]["group_size"] = 128
+        with self.assertRaises(ValueError):
+            self.load()
+
+    def test_reject_incomplete_or_malformed_offset(self):
+        key = self.prefix + "self_attn.gate_proj.weight_offset"
+        self.weights[key] = mx.zeros((256, 2), mx.float16)
+        with self.assertRaises(ValueError):
+            self.load()
+        del self.weights[key]
+        with self.assertRaises(ValueError):
+            self.load()
 
 
 if __name__ == "__main__":

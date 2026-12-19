@@ -13,19 +13,8 @@
 # ==============================================================================
 """Pre-execution gate for checkpoint-shipped model code on the MLX backend.
 
-mlx-lm's loader executes ``config.json``'s ``model_file`` unconditionally:
-``mlx_lm.utils.load_model`` imports that Python file straight out of the
-checkpoint directory, and ``mlx_lm.load()`` exposes no ``trust_remote_code``
-parameter to refuse it. The gate therefore lives on the SGLang side:
-
-1. Resolve the model path (local directory or HF repo id + revision) to a
-   local directory exactly once, with mlx-lm's own resolver.
-2. Inspect THAT directory's ``config.json``. If it declares ``model_file``
-   and the server was not started with ``--trust-remote-code``, refuse
-   before any checkpoint Python can execute.
-3. Hand the same resolved directory to ``mlx_lm.load`` (for which an
-   existing local directory is a no-op resolution), so the inspected and
-   executed snapshots cannot diverge.
+Inspect the exact snapshot used by the loader. Older mlx-lm versions can
+execute a checkpoint's model_file without an explicit trust check.
 """
 
 from __future__ import annotations
@@ -66,11 +55,10 @@ def resolve_model_directory(model_path: str, revision: Optional[str] = None) -> 
     return Path(resolved)
 
 
-def ensure_remote_code_allowed(model_dir: Path, trust_remote_code: bool) -> None:
-    """Refuse ``model_file`` checkpoints unless remote code is trusted.
+def ensure_remote_code_allowed(model_dir: Path, trust_remote_code: bool) -> dict:
+    """Return the inspected config, refusing untrusted ``model_file`` checkpoints.
 
-    Must be called with the SAME resolved directory that is subsequently
-    passed to ``mlx_lm.load``. Raises :class:`RemoteCodeGateError` before
+    Raises :class:`RemoteCodeGateError` before
     any checkpoint Python executes when the checkpoint declares
     ``model_file`` without ``--trust-remote-code``, when its config is
     unreadable, or when the ``model_file`` value is malformed.
@@ -96,7 +84,7 @@ def ensure_remote_code_allowed(model_dir: Path, trust_remote_code: bool) -> None
 
     model_file = config.get("model_file")
     if model_file is None:
-        return
+        return config
 
     if not isinstance(model_file, str) or not model_file:
         raise RemoteCodeGateError(
@@ -124,3 +112,4 @@ def ensure_remote_code_allowed(model_dir: Path, trust_remote_code: bool) -> None
             "would execute at load time. Refusing to load it: restart the "
             "server with --trust-remote-code if you trust this checkpoint."
         )
+    return config
