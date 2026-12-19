@@ -28,7 +28,7 @@ def _stored(backend, output, bucket):
     rows = backend._output_rows(output, bucket)
     buffer = backend._alloc_full_buffer(output, bucket)
     backend._copy_output_to_buffer(output, buffer, rows)
-    return backend._slice_output(buffer, rows)
+    return backend._slice_output(buffer, output, rows)
 
 
 class TestBreakableOutputRows(CustomTestCase):
