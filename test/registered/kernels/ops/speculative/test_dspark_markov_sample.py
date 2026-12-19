@@ -1,7 +1,12 @@
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 import unittest
 from unittest import mock
@@ -12,9 +17,10 @@ from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
 )
 from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
 
-DEVICE = torch.device("cuda")
+DEVICE = torch.device(get_device())
 
 
 def _offset(value: int) -> torch.Tensor:
@@ -426,8 +432,8 @@ class TestMarkovSampleStep(CustomTestCase):
             )
 
         resolve()  # Warm both kernel variants before capture.
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = torch.xpu.XPUGraph() if DEVICE.type == "xpu" else torch.cuda.CUDAGraph()
+        with torch.get_device_module(DEVICE).graph(graph):
             resolve()
 
         for fg_val in (False, True, False):
