@@ -845,6 +845,48 @@ def test_width_boundary_and_fifo_order():
     assert [scheduled[r].first_start for r in "abc"] == [0.0, 0.0, 1.0]
 
 
+def test_ready_queue_index_preserves_simultaneous_admission_order():
+    class RecordingEstimator(_FixedEstimator):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def est_excursion(self, nbytes, req_id, wave_index):
+            self.calls.append((req_id, wave_index))
+            return super().est_excursion(nbytes, req_id, wave_index)
+
+    estimator = RecordingEstimator()
+    scheduled = schedule_transfers(
+        {
+            ("edge", 1): [_request("z", emits=(0.0, 0.0))],
+            0: [_request("a")],
+            "empty": [],
+            "empty2": [],
+            "empty3": [],
+        },
+        estimator,
+    )
+    assert estimator.calls == [("z", 0), ("a", 0), ("z", 1)]
+    assert list(scheduled) == ["z", "a"]
+    assert scheduled["a"].last_done == 1.0
+    assert scheduled["z"].last_done == 2.0
+
+
+def test_ready_queue_index_keeps_future_head_after_releases():
+    # Each newly released wave temporarily overtakes the far-future head. The
+    # latter must still be admitted once, even after stale entries are compacted.
+    first = _request("many", emits=(0.0,) * 80)
+    future = _request("future", emits=(1000.0,))
+    scheduled = schedule_transfers(
+        {"queue": [first, future], **{i: [] for i in range(4)}},
+        _FixedEstimator(),
+        max_inflight_waves=2,
+    )
+    assert scheduled["many"].last_done == 80.0
+    assert scheduled["future"].first_start == 1000.0
+    assert scheduled["future"].last_done == 1001.0
+
+
 def test_same_request_waves_are_serial_without_reserving_another_slot():
     scheduled = schedule_edge(
         [_request("a", emits=(0.0, 0.0)), _request("b")],

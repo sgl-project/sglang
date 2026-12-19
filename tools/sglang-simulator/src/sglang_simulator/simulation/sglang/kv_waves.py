@@ -204,7 +204,44 @@ def schedule_transfers(
     free = {queue: max_inflight_waves for queue in waiting}
     in_flight: list[_InFlight] = []
     placed: dict[str, list[tuple[float, float, float, float]]] = {}
-    now = min((heap[0][0] for heap in waiting.values() if heap), default=0.0)
+    # Index only queues with both work and a free slot. Keep each queue's
+    # original position so simultaneous admissions still use mapping order.
+    # At the default single-prefill queue count, a scan is cheaper than the
+    # bookkeeping; retain it for that small case.
+    use_index = len(waiting) > DEFAULT_TRANSFER_QUEUES
+    queue_keys = list(waiting) if use_index else []
+    queue_order = {queue: i for i, queue in enumerate(queue_keys)}
+    eligible: list[tuple[float, int]] = []
+    advertised: dict[int, tuple[float, int]] = {}
+
+    def refresh(queue: Hashable) -> None:
+        i = queue_order[queue]
+        heap = waiting[queue]
+        if not heap or not free[queue]:
+            advertised.pop(i, None)
+            return
+        emit = heap[0][0]
+        old = advertised.get(i)
+        if old is not None and old[0] == emit:
+            return
+        event = (emit, i)
+        advertised[i] = event
+        heapq.heappush(eligible, event)
+
+    def prune() -> None:
+        # A queue's head can move before its old entry reaches the heap root.
+        while eligible and advertised.get(eligible[0][1]) is not eligible[0]:
+            heapq.heappop(eligible)
+        if len(eligible) > 2 * len(advertised) + 32:
+            eligible[:] = advertised.values()
+            heapq.heapify(eligible)
+
+    if use_index:
+        for queue in waiting:
+            refresh(queue)
+        now = eligible[0][0] if eligible else 0.0
+    else:
+        now = min((heap[0][0] for heap in waiting.values() if heap), default=0.0)
 
     def rates() -> list[float]:
         moving = [f for f in in_flight if f.data_start <= now]
@@ -220,8 +257,20 @@ def schedule_transfers(
             for f in in_flight
         ]
 
-    while in_flight or any(waiting.values()):
-        for queue, heap in waiting.items():
+    while in_flight or (eligible if use_index else any(waiting.values())):
+        if use_index:
+            due = []
+            while eligible and eligible[0][0] <= now:
+                event = heapq.heappop(eligible)
+                i = event[1]
+                if advertised.get(i) is event:
+                    del advertised[i]
+                    due.append(i)
+            ready = (queue_keys[i] for i in sorted(due))
+        else:
+            ready = waiting
+        for queue in ready:
+            heap = waiting[queue]
             while free[queue] and heap and heap[0][0] <= now:
                 _, req_id, index = heapq.heappop(heap)
                 item = by_id[req_id]
@@ -250,6 +299,8 @@ def schedule_transfers(
                     )
                 )
                 free[queue] -= 1
+            if use_index:
+                refresh(queue)
 
         rate = rates()
         ends = []
@@ -260,9 +311,13 @@ def schedule_transfers(
                 ends.append(f.start + f.service + f.excursion)
             else:
                 ends.append(now + f.work / r)
-        candidates = ends + [
-            heap[0][0] for queue, heap in waiting.items() if heap and free[queue]
-        ]
+        if use_index:
+            prune()
+            candidates = ends + ([eligible[0][0]] if eligible else [])
+        else:
+            candidates = ends + [
+                heap[0][0] for queue, heap in waiting.items() if heap and free[queue]
+            ]
         step = min(t for t in candidates if t >= now)
 
         for f, r in zip(in_flight, rate):
@@ -283,6 +338,11 @@ def schedule_transfers(
             if f.index + 1 < len(f.item.waves):
                 release = max(f.item.waves[f.index + 1].emit, done)
                 heapq.heappush(waiting[f.queue], (release, f.item.req_id, f.index + 1))
+
+        if use_index:
+            for queue in {f.queue for f in finished}:
+                refresh(queue)
+            prune()
 
     scheduled = {}
     for req_id, intervals in placed.items():
