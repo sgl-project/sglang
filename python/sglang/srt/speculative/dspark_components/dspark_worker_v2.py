@@ -1234,6 +1234,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
+        has_teacher_forcing = any(
+            getattr(req, "forced_output_token_ids", None) is not None
+            for req in batch.reqs
+        )
         fold_eligible = (
             self._verify_executor.verify_epilogue is not None
             and proposal.folded
@@ -1244,6 +1248,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not facts.edits_logits
+            and not has_teacher_forcing
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
@@ -1328,6 +1333,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            reqs=batch.reqs if has_teacher_forcing else None,
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:

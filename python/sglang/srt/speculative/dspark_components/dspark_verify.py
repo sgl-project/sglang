@@ -258,6 +258,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        reqs=None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
@@ -282,6 +283,21 @@ class TargetVerifyExecutor:
             rejection_noise=self._rejection_noise,
             split_group=self._split_accept_group,
         )
+        if reqs is not None and any(
+            getattr(req, "forced_output_token_ids", None) is not None for req in reqs
+        ):
+            cap_lens = layout.verify_lens if layout is not None else None
+            correct_len, bonus, cap_trim_lens = _apply_dspark_teacher_forcing(
+                candidates=verify_ids_2d,
+                prefix_lens=prefix_lens,
+                reqs=reqs,
+                gamma=self.gamma,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                cap_lens=cap_lens,
+                correct_len=correct_len,
+                bonus=bonus,
+                cap_trim_lens=cap_trim_lens,
+            )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
         )
@@ -1070,6 +1086,61 @@ class DsparkVerifyEpilogue:
                     positions=inject_layout.positions,
                     pool=pool,
                 )
+
+
+def _apply_dspark_teacher_forcing(
+    *,
+    candidates: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    reqs,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cap_lens: Optional[torch.Tensor],
+    correct_len: torch.Tensor,
+    bonus: torch.Tensor,
+    cap_trim_lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """KV-exact SpecDec-aware teacher forcing for DSpark verify on GPU (zero CPU-GPU sync)."""
+    bs = candidates.shape[0]
+    device = candidates.device
+    stride = verify_num_draft_tokens
+    arange_stride = torch.arange(stride, dtype=torch.int64, device=device)
+
+    tf_mask = torch.zeros((bs,), dtype=torch.bool, device=device)
+    forced_win = torch.zeros((bs, stride), dtype=torch.int32, device=device)
+    rem_cap = torch.full((bs,), gamma, dtype=torch.int32, device=device)
+
+    for i, req in enumerate(reqs):
+        forced = getattr(req, "forced_output_token_ids", None)
+        if forced is None:
+            continue
+        tf_mask[i] = True
+        forced_gpu = getattr(req, "_forced_output_tokens_gpu", None)
+        if forced_gpu is None or forced_gpu.device != device:
+            forced_gpu = torch.tensor(forced, dtype=torch.int32, device=device)
+            req._forced_output_tokens_gpu = forced_gpu
+        total_len = len(forced)
+        offset_i = prefix_lens[i].to(torch.int64) - len(req.origin_input_ids) + 1
+        pos = (offset_i + arange_stride).clamp(0, total_len - 1)
+        forced_win[i] = forced_gpu.index_select(0, pos)
+        rem_cap[i] = (total_len - offset_i - 1).clamp(0, gamma).to(torch.int32)
+
+    matches = candidates[:, 1 : 1 + gamma].to(torch.int32) == forced_win[:, :gamma]
+    tf_correct = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
+
+    max_correct = rem_cap
+    if cap_lens is not None:
+        max_correct = torch.minimum(
+            max_correct, (cap_lens.to(torch.int32) - 1).clamp(min=0)
+        )
+    tf_cap_trim = (tf_correct - max_correct).clamp(min=0)
+    tf_correct = torch.minimum(tf_correct, max_correct)
+    tf_bonus = forced_win.gather(1, tf_correct.to(torch.int64).unsqueeze(1)).squeeze(1)
+
+    out_correct = torch.where(tf_mask, tf_correct.to(correct_len.dtype), correct_len)
+    out_bonus = torch.where(tf_mask, tf_bonus.to(bonus.dtype), bonus)
+    out_trim = torch.where(tf_mask, tf_cap_trim.to(cap_trim_lens.dtype), cap_trim_lens)
+    return out_correct, out_bonus, out_trim
 
 
 def build_block_accept(

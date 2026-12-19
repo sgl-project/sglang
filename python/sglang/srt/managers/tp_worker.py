@@ -680,6 +680,35 @@ class TpModelWorker(BaseTpWorker):
             can_run_cuda_graph=can_run_cuda_graph,
         )
 
+    @staticmethod
+    def _apply_teacher_forcing_next_tokens(
+        batch: Optional[ScheduleBatch],
+        next_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        if batch is None or not batch.reqs or next_token_ids is None:
+            return next_token_ids
+        if not any(
+            getattr(req, "forced_output_token_ids", None) is not None
+            for req in batch.reqs
+        ):
+            return next_token_ids
+        seq_lens = getattr(batch, "seq_lens", None)
+        if seq_lens is None or next_token_ids.shape[0] < len(batch.reqs):
+            return next_token_ids
+        device = next_token_ids.device
+        dtype = next_token_ids.dtype
+        for i, req in enumerate(batch.reqs):
+            forced = getattr(req, "forced_output_token_ids", None)
+            if forced is None:
+                continue
+            forced_gpu = getattr(req, "_forced_output_tokens_gpu", None)
+            if forced_gpu is None or forced_gpu.device != device:
+                forced_gpu = torch.tensor(forced, dtype=torch.int32, device=device)
+                req._forced_output_tokens_gpu = forced_gpu
+            pos = (seq_lens[i] - len(req.origin_input_ids)).clamp(0, len(forced) - 1)
+            next_token_ids[i] = forced_gpu[pos].to(dtype)
+        return next_token_ids
+
     def _maybe_finalize_elastic_cuda_graph_scale(self) -> None:
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
@@ -840,10 +869,13 @@ class TpModelWorker(BaseTpWorker):
                             pending_output_ids.get(req, []) for req in batch.reqs
                         ]
                 # For normal requests, sample the next token ids.
-                batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output,
-                    forward_batch,
-                    uncommitted_output_ids=uncommitted_output_ids,
+                batch_result.next_token_ids = self._apply_teacher_forcing_next_tokens(
+                    batch,
+                    self.model_runner.sample(
+                        logits_output,
+                        forward_batch,
+                        uncommitted_output_ids=uncommitted_output_ids,
+                    ),
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
