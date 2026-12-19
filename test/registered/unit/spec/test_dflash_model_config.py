@@ -16,8 +16,9 @@ from sglang.kernels.spec import KernelBackend
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.model_loader.utils import set_default_torch_dtype
 from sglang.srt.models import dflash
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_spec
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
@@ -73,6 +74,33 @@ def _load_norm(norm):
     weight = torch.linspace(-0.4, 0.6, norm.weight.numel())
     loader = getattr(norm.weight, "weight_loader", dflash.default_weight_loader)
     loader(norm.weight, weight)
+
+
+@pytest.mark.parametrize(
+    "draft,prefill,expected",
+    [
+        ("trtllm_mha", "fa4", torch.float32),
+        (None, "trtllm_mha", torch.float32),
+        ("fa4", "trtllm_mha", torch.bfloat16),
+        (None, "fa3", torch.bfloat16),
+    ],
+)
+def test_attention_sink_dtype_and_checkpoint_shard(draft, prefill, expected):
+    config = _config(num_attention_heads=4, num_key_value_heads=2)
+    config.dflash_config["attention_sink_bias"] = True
+    with (
+        get_spec().override(speculative_draft_attention_backend=draft),
+        get_exec().kernel.override(prefill_attention_backend=prefill),
+        get_parallel().override(
+            tp_rank=1, tp_size=2, attn_tp_rank=1, attn_tp_size=2, moe_tp_size=2
+        ),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        sinks = dflash.DFlashAttention(config, layer_id=0).attention_sink_bias
+
+    source = torch.tensor([-2.5, 1.0, 0.375, -1.25], dtype=torch.bfloat16)
+    sinks.weight_loader(sinks, source)
+    torch.testing.assert_close(sinks, source[2:].to(expected), rtol=0, atol=0)
 
 
 def _reference_norm(x, norm, gemma):
