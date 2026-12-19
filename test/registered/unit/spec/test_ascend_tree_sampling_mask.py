@@ -5,6 +5,11 @@ import pytest
 import torch
 
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
+from sglang.srt.managers.scheduler_components.internal_state import (
+    SchedulerInternalStateController,
+    UpdateRejected,
+)
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import spec_sampling_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -42,6 +47,23 @@ def test_ascend_tree_sampling_mask_admission(monkeypatch):
         assert validate(req, eagle) is None
         cfg.speculative_use_rejection_sampling = True
         assert "target-only" in validate(req, eagle)
+
+
+def test_ascend_tree_threshold_guard_tracks_live_mask_requests(monkeypatch):
+    monkeypatch.setattr(spec_sampling_mask, "SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE", True)
+    req = SimpleNamespace(return_sampling_mask=True, finished=lambda: False)
+    scheduler = SimpleNamespace(
+        spec_algorithm=SpeculativeAlgorithm.EAGLE3,
+        request_lists=lambda: {"running": [req]},
+    )
+    controller = SchedulerInternalStateController(scheduler, record_step_time=False)
+    with get_context().override_server_args(enable_watermark=False):
+        key = "speculative_accept_threshold_acc"
+        with pytest.raises(UpdateRejected, match="Ascend EAGLE"):
+            controller._validate_accept_threshold(key, 0.5)
+        controller._validate_accept_threshold(key, 1.0)
+        req.finished = lambda: True
+        controller._validate_accept_threshold(key, 0.5)
 
 
 def test_ascend_tree_sampling_mask_uses_committed_rows_and_detects_overflow():
