@@ -98,6 +98,7 @@ def _launch(
     drain_state=0,
     loop_starts=True,
     on_finish=None,
+    context_len=8192,
     **overrides,
 ):
     """`RustServer.launch` (or a subclass's) with the extension stubbed; returns
@@ -107,7 +108,11 @@ def _launch(
     follows the launch."""
     scheduler = SimpleNamespace(
         server_args=SimpleNamespace(),
-        model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
+        model_config=SimpleNamespace(
+            is_multimodal=False, is_generation=True, context_len=context_len
+        ),
+        max_req_input_len=context_len - 6,
+        pd_warmup_input_limit=None,
     )
     with (
         get_context().override_server_args(host="127.0.0.1", port=port, **overrides),
@@ -314,6 +319,20 @@ def test_drain_stops_the_warmups_without_failing(
     )
     fail_startup.assert_not_called()
     server_cls.return_value.finish_custom_warmups.assert_not_called()
+
+
+def test_prefill_shapes_stays_within_the_scheduler_limits(listener):
+    """The listener client carries the scheduler's request limits, so with
+    `--context-length 512` the prefill sweep stops below it instead of sending
+    a 512-token prompt the listener refuses."""
+    server_cls, fail_startup = _launch(
+        listener.port, warmups="prefill_shapes", context_len=512
+    )
+
+    lengths = [len(body["input_ids"]) for body in listener.generated]
+    assert lengths == [64, 128, 192, 256, 384]
+    fail_startup.assert_not_called()
+    server_cls.return_value.finish_custom_warmups.assert_called_once_with()
 
 
 def test_launcher_refuses_warmups_rust_cannot_run(registered_warmup):

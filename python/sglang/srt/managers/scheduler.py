@@ -2344,6 +2344,19 @@ class Scheduler(
             ]
         )
 
+    @property
+    def pd_warmup_input_limit(self) -> Optional[int]:
+        # Keep local queue limits out of max_req_input_len. Auto-truncating on
+        # just one side of a real PD handoff can leave KV pages unwritten.
+        if self.disagg_prefill_bootstrap_queue is not None:
+            return self.disagg_prefill_bootstrap_queue.max_input_len
+        if (queue := self.disagg_decode_prealloc_queue) is not None:
+            page_size = queue.token_to_kv_pool_allocator.page_size
+            # Decode charges whole prompt pages plus its per-request reserve.
+            available = queue.max_total_num_tokens - queue.num_reserved_decode_tokens
+            return max(0, available // page_size * page_size)
+        return None
+
     def get_init_info(self) -> Dict[str, Any]:
         """Return scheduler initialization info for handshake.
 
@@ -2357,6 +2370,9 @@ class Scheduler(
             "max_req_input_len": self.max_req_input_len,
             "startup_time": self.startup_time,
         }
+
+        if get_serving().warmups and (limit := self.pd_warmup_input_limit) is not None:
+            result_dict["pd_warmup_input_limit"] = limit
 
         if self.rust_server is not None:
             # The main process waits for this process's crash dump.
