@@ -7,8 +7,11 @@ from typing import TYPE_CHECKING
 import msgspec
 
 from sglang.benchmark.result_table import print_rows, print_section
+from sglang.benchmark.traffic_metrics import retokenize_output_len
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
     from sglang.benchmark.traffic_requests import RequestFuncOutput
 
 GOODPUT_SLO_METRICS = ("ttft", "tpot", "e2el")
@@ -24,23 +27,42 @@ class GoodputMetrics(msgspec.Struct, frozen=True):
 
 
 def calculate_goodput(
-    outputs: list[RequestFuncOutput], goodput_slos: dict[str, float], dur_s: float
+    outputs: list[RequestFuncOutput],
+    goodput_slos: dict[str, float],
+    dur_s: float,
+    *,
+    tokenizer: PreTrainedTokenizerBase | None = None,
 ) -> GoodputMetrics:
     num_good = 0
     num_met = dict.fromkeys(goodput_slos, 0)
     for output in outputs:
         if not output.success:
             continue
-        # A single-token response has no inter-token interval; its TPOT counts as 0.
-        tpot = 0.0
-        if output.output_len > 1:
-            tpot = (output.latency - output.ttft) / (output.output_len - 1)
+        tpot_ms = None
+        if "tpot" in goodput_slos:
+            output_len = output.output_len
+            # A requested cap is not a count when the response omits usage.
+            if not output.output_len_reported:
+                output_len = (
+                    retokenize_output_len(output, tokenizer)
+                    if tokenizer is not None
+                    else 0
+                )
+            if output_len > 1:
+                tpot_ms = (output.latency - output.ttft) / (output_len - 1) * 1000
+            elif output_len == 1 or output.output_len_reported:
+                # A single-token response has no inter-token interval.
+                tpot_ms = 0.0
         observed_ms = {
             "ttft": output.ttft * 1000,
-            "tpot": tpot * 1000,
+            "tpot": tpot_ms,
             "e2el": output.latency * 1000,
         }
-        met = [name for name, slo in goodput_slos.items() if observed_ms[name] <= slo]
+        met = [
+            name
+            for name, slo in goodput_slos.items()
+            if (observed := observed_ms[name]) is not None and observed <= slo
+        ]
         for name in met:
             num_met[name] += 1
         if len(met) == len(goodput_slos):
