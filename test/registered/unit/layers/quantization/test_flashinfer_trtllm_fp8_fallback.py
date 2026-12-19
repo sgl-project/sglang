@@ -14,7 +14,9 @@ Regression guard for two coupled behaviors in
   correct for bf16 output, so fp16 output must fall back to triton.
 
 So the fallback must key on output dtype and K (>= 256), independent of any
-``format_ue8m0`` scale attribute. These tests pin that exactly, mocking the
+``format_ue8m0`` scale attribute. Shapes TRT-LLM cannot run (K % 256 != 0 with
+K >= 256) or runs slowly (m * n > 2^20) go to the CUTLASS groupwise kernel
+instead; ``test_prefers_cutlass`` pins that choice. These tests pin that exactly, mocking the
 backend selector and the two GEMM implementations so they run on CPU CI.
 """
 
@@ -88,6 +90,17 @@ class TestFlashinferTrtllmFp8Fallback(CustomTestCase):
         triton_spy, trtllm_spy = self._invoke(torch.bfloat16, 128)
         triton_spy.assert_called_once()
         trtllm_spy.assert_not_called()
+
+    def test_prefers_cutlass(self):
+        """TRT-LLM -> CUTLASS switch: K % 256 != 0 or m * n > 2^20, K >= 256."""
+        prefers = fp8_utils._trtllm_block_fp8_prefers_cutlass
+        self.assertFalse(prefers(M, N, 128))  # K < 256: Triton fallback
+        self.assertFalse(prefers(4096, 12800, 128))
+        self.assertTrue(prefers(1, 5120, 3200))  # TRT-LLM has no tactic
+        self.assertTrue(prefers(5, 384, 896))
+        self.assertFalse(prefers(1, 2048, 4096))  # decode stays on TRT-LLM
+        self.assertFalse(prefers(128, 5120, 2048))  # m * n < 2^20
+        self.assertTrue(prefers(4096, 12800, 5120))
 
 
 class TestFlashinferPrequantizedInput(CustomTestCase):
