@@ -28,7 +28,7 @@ def backend():
     obj.use_flash_mla = obj.use_mla = True
     obj.use_paged_mtp = False
     obj.use_dsa = False
-    obj.dense_mla_dcp_target = obj.dsa_dcp_target = False
+    obj.dense_mla_dcp_target = obj.dsa_dcp_target = obj.gqa_dcp_target = False
     obj.dcp_size, obj.dcp_rank = 1, 0
     obj.needs_cpu_seq_lens = False
     obj.device = "cpu"

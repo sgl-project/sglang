@@ -22,10 +22,13 @@ Usage:
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt import runtime_context as rc
+from sglang.srt.arg_groups import overrides as arg_overrides
+from sglang.srt.arg_groups.attention_hook import _check_ascend_gqa_dcp
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_gqa_dcp_extend_layout,
@@ -45,6 +48,95 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+class TestAscendGQADCPValidation(CustomTestCase):
+    @staticmethod
+    def _server_args(**overrides):
+        attrs = dict(
+            attention_backend="ascend",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            nnodes=1,
+            pp_size=1,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            tp_size=8,
+            dcp_size=2,
+            speculative_algorithm=None,
+            dllm_algorithm=None,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+            enable_unified_memory=False,
+            dcp_comm_backend="a2a",
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    @staticmethod
+    def _model_config(**overrides):
+        attrs = dict(
+            get_total_num_kv_heads=lambda: 2,
+            head_dim=256,
+            v_head_dim=256,
+            is_encoder_decoder=False,
+            sliding_window_size=None,
+            attention_chunk_size=None,
+            hf_text_config=SimpleNamespace(is_causal=True),
+            hf_config=SimpleNamespace(is_causal=True),
+        )
+        attrs.update(overrides)
+        return SimpleNamespace(**attrs)
+
+    def test_accepts_causal_gqa_with_a2a(self):
+        _check_ascend_gqa_dcp(self._server_args(), self._model_config())
+
+    def test_rejects_noncausal_attention(self):
+        for model_config in (
+            self._model_config(hf_text_config=SimpleNamespace(is_causal=False)),
+            self._model_config(hf_config=SimpleNamespace(is_causal=False)),
+        ):
+            with self.subTest(model_config=model_config):
+                with self.assertRaisesRegex(ValueError, "causal attention"):
+                    _check_ascend_gqa_dcp(self._server_args(), model_config)
+
+    def test_rejects_dllm(self):
+        with self.assertRaisesRegex(ValueError, "causal attention"):
+            _check_ascend_gqa_dcp(
+                self._server_args(dllm_algorithm="LowConfidence"),
+                self._model_config(),
+            )
+
+    def test_rejects_explicit_ag_rs_comm_backend(self):
+        with self.assertRaisesRegex(ValueError, "--dcp-comm-backend a2a"):
+            _check_ascend_gqa_dcp(
+                self._server_args(dcp_comm_backend="ag_rs"),
+                self._model_config(),
+            )
+
+    def test_comm_backend_default_selects_a2a_for_ascend_gqa_only(self):
+        platform = SimpleNamespace(
+            is_cuda=False, is_hip=False, is_xpu=False, is_npu=True
+        )
+        view = self._server_args(dcp_comm_backend=None)
+        with (
+            patch.object(arg_overrides, "get_platform", return_value=platform),
+            patch.object(arg_overrides, "is_fi_a2a_supported", return_value=False),
+            patch.object(arg_overrides, "use_mla_backend", return_value=False),
+        ):
+            self.assertEqual(
+                arg_overrides._dcp_comm_backend_default(view),
+                {"dcp_comm_backend": "a2a"},
+            )
+        with (
+            patch.object(arg_overrides, "get_platform", return_value=platform),
+            patch.object(arg_overrides, "is_fi_a2a_supported", return_value=False),
+            patch.object(arg_overrides, "use_mla_backend", return_value=True),
+        ):
+            self.assertEqual(
+                arg_overrides._dcp_comm_backend_default(view),
+                {"dcp_comm_backend": "ag_rs"},
+            )
 
 
 class TestGQADecodeMetadata(CustomTestCase):

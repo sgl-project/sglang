@@ -48,7 +48,7 @@ def backend():
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
     obj.use_flash_mla = obj.use_mla = False
-    obj.dense_mla_dcp_target = obj.dsa_dcp_target = False
+    obj.dense_mla_dcp_target = obj.dsa_dcp_target = obj.gqa_dcp_target = False
     obj.dcp_size, obj.dcp_rank = 1, 0
     obj.is_draft_worker = True
     obj.needs_cpu_seq_lens = False

@@ -112,6 +112,18 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         )
 
 
+def _is_noncausal_model(model_config: Any) -> bool:
+    if model_config.is_encoder_decoder:
+        return True
+    for cfg in (
+        getattr(model_config, "hf_text_config", None),
+        getattr(model_config, "hf_config", None),
+    ):
+        if getattr(cfg, "is_causal", True) is False:
+            return True
+    return False
+
+
 def _check_ascend_gqa_dcp(server_args: Any, model_config: Any) -> None:
     view = resolved_view(server_args)
     if set(attention_backends_of(view)) != {"ascend"}:
@@ -137,15 +149,21 @@ def _check_ascend_gqa_dcp(server_args: Any, model_config: Any) -> None:
         )
     if (
         view.speculative_algorithm is not None
+        or view.dllm_algorithm is not None
         or view.disaggregation_mode != "null"
         or view.enable_hierarchical_cache
         or view.enable_unified_memory
-        or model_config.is_encoder_decoder
+        or _is_noncausal_model(model_config)
         or model_config.sliding_window_size is not None
         or model_config.attention_chunk_size is not None
     ):
         raise ValueError(
             "Ascend GQA DCP requires ordinary causal attention with a local KV pool."
+        )
+    if view.dcp_comm_backend != "a2a":
+        raise ValueError(
+            "Ascend GQA DCP only supports --dcp-comm-backend a2a, "
+            f"got {view.dcp_comm_backend!r}."
         )
 
 

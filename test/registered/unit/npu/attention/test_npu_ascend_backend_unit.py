@@ -1066,6 +1066,7 @@ class TestInitCudaGraphState(CustomTestCase):
             speculative_num_draft_tokens=None,
             dense_mla_dcp_target=False,
             dsa_dcp_target=False,
+            gqa_dcp_target=False,
             dcp_size=1,
             is_hybrid_swa=False,
             use_sliding_window_kv_pool=False,

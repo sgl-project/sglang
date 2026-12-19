@@ -1788,7 +1788,12 @@ def _dcp_comm_backend_default(view: Any) -> dict:
         nnodes=view.nnodes,
     ):
         backend = "fi_a2a"
-    elif platform.is_cuda or platform.is_hip or platform.is_xpu:
+    elif (
+        platform.is_cuda
+        or platform.is_hip
+        or platform.is_xpu
+        or (platform.is_npu and not use_mla_backend(view))
+    ):
         backend = "a2a"
     else:
         backend = "ag_rs"

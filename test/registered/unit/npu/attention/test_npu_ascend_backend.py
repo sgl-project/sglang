@@ -722,6 +722,7 @@ class TestMlaPrefixCacheDcp(CustomTestCase):
         backend.use_flash_mla = backend.use_paged_mtp = False
         backend.dense_mla_dcp_target = size > 1
         backend.dsa_dcp_target = False
+        backend.gqa_dcp_target = False
         backend.is_hybrid_swa = False
         backend.use_sliding_window_kv_pool = False
         backend.page_size = page_size
@@ -950,6 +951,7 @@ class TestMlaPrefixFia(CustomTestCase):
         backend = AscendAttnBackend.__new__(AscendAttnBackend)
         backend.dcp_size = 1
         backend.use_mla = True
+        backend.gqa_dcp_target = False
         backend.use_fia = use_fia
         backend.is_dllm_model = False
         backend.qk_nope_head_dim = 128
