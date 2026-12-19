@@ -55,6 +55,16 @@ def _dense_to_csr_kernel(
     """Row t: its first min(lengths[t], WIDTH) entries to out_indices[start:], negative
     entries (pad rows) clamped to row 0; out_indptr[t + 1] = start + that count."""
     t = tl.program_id(0)
+    if WIDTH <= BLOCK_W:
+        # one block a row: its index loads do not wait for its length / start, they go out
+        # with the length loads (one cold-memory round trip instead of two); only the store is
+        # masked by the length
+        offs_w = tl.arange(0, BLOCK_W)
+        idx_row = tl.load(
+            indices_ptr + t.to(tl.int64) * INDEX_STRIDE + offs_w,
+            mask=offs_w < WIDTH,
+            other=0,
+        )
     if INLINE_STARTS:
         offs_n = tl.arange(0, BLOCK_N)
         prev = tl.load(lengths_ptr + offs_n, mask=offs_n < t, other=0)
@@ -65,13 +75,20 @@ def _dense_to_csr_kernel(
         start = tl.sum(tl.load(block_sums_ptr + offs_b, mask=offs_b < b, other=0))
         start += tl.load(local_starts_ptr + t)
     length = tl.minimum(tl.maximum(tl.load(lengths_ptr + t), 0), WIDTH)
-    for c in tl.static_range(0, WIDTH, BLOCK_W):
-        offs = c + tl.arange(0, BLOCK_W)
-        m = offs < length
-        idx = tl.load(
-            indices_ptr + t.to(tl.int64) * INDEX_STRIDE + offs, mask=m, other=0
+    if WIDTH <= BLOCK_W:
+        tl.store(
+            out_indices_ptr + start + offs_w,
+            tl.maximum(idx_row, 0),
+            mask=offs_w < length,
         )
-        tl.store(out_indices_ptr + start + offs, tl.maximum(idx, 0), mask=m)
+    else:
+        for c in tl.static_range(0, WIDTH, BLOCK_W):
+            offs = c + tl.arange(0, BLOCK_W)
+            m = offs < length
+            idx = tl.load(
+                indices_ptr + t.to(tl.int64) * INDEX_STRIDE + offs, mask=m, other=0
+            )
+            tl.store(out_indices_ptr + start + offs, tl.maximum(idx, 0), mask=m)
     tl.store(out_indptr_ptr + t + 1, start + length)
     if t == 0:
         tl.store(out_indptr_ptr, 0)
@@ -125,6 +142,25 @@ def dense_to_csr(
     return out_indices, indptr
 
 
+_ZERO_INDPTR_ROWS = 1 << 16
+_ZERO_INDPTR = {}
+
+
+def _zero_indptr(n: int, device) -> torch.Tensor:
+    """The empty prefix CSR indptr [n + 1] of a window-only layer: the first n + 1 entries of one
+    cached all-zero buffer (the kernel only reads it), so the layer launches no memset a call.
+    The buffer is made outside a graph capture (what a capture allocates is not zero-filled until
+    replay) and is never freed (captured graphs keep pointing at it); otherwise a fresh zeros."""
+    buf = _ZERO_INDPTR.get(device)
+    if buf is None and not torch.cuda.is_current_stream_capturing():
+        buf = _ZERO_INDPTR[device] = torch.zeros(
+            _ZERO_INDPTR_ROWS, dtype=torch.int32, device=device
+        )
+    if buf is None or n + 1 > buf.shape[0]:
+        return torch.zeros(n + 1, dtype=torch.int32, device=device)
+    return buf[: n + 1]
+
+
 def _rows(cache: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """A [pages, page_size, 1, bytes] interleaved cache as its (values, scales) row views,
     slot s at row s: fp8 [rows, 512] + ue8m0 [rows, 16], or e2m1 pairs [rows, 256] (uint8)
@@ -169,18 +205,24 @@ def opus_v41_sparse_attention(
     extra_topk_length: Optional[torch.Tensor] = None,
     csr_cache: Optional[dict] = None,
     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    q_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """q [n, h, 512] bf16 over the first topk_length[t] slots of indices[t] in the SWA
     cache, then those of extra_indices[t] in the compressed cache; returns [n, h, 512] bf16.
     csr_cache (one forward's dict) keeps the SWA lists' CSR, which every layer shares.
-    q_rope_freqs=(freqs_real, positions): q's rope tail is not yet rotated; the q quant does it."""
+    q_rope_freqs=(freqs_real, positions): q's rope tail is not yet rotated; the q quant does it.
+    q_quant=(q8 [n, h, 512] fp8, q_scale [n, h, 16] ue8m0): q is already roped and quantized (q is q8,
+    only its shape is read)."""
     mla_sparse_prefill_v41 = aiter_mla_sparse_prefill_v41()
 
     n, h, d = q.shape
-    assert d == 512 and q.dtype == torch.bfloat16
+    assert d == 512 and (q_quant is not None or q.dtype == torch.bfloat16)
     if n == 0:
-        return torch.empty_like(q)
-    if q_rope_freqs is not None:
+        return torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    if q_quant is not None:
+        assert q_rope_freqs is None
+        q8, q_scale = q_quant
+    elif q_rope_freqs is not None:
         q8, q_scale = rope_fp8_grid_quantize(q, *q_rope_freqs)
     else:
         q8, q_scale = fp8_grid_quantize(q.reshape(n * h, d))
@@ -207,7 +249,7 @@ def opus_v41_sparse_attention(
     else:
         prefix_values, prefix_scales = swa_values, swa_scales
         prefix_idx = swa_idx[:1]
-        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
+        prefix_ptr = _zero_indptr(n, q.device)
     return mla_sparse_prefill_v41(
         q8,
         q_scale,

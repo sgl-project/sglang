@@ -3565,12 +3565,15 @@ class DeepseekV4HipRadixBackend(
         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         wo_a_quant_freqs: Optional[torch.Tensor] = None,
         q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        q_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **_,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """inv_rope=(freqs_real, positions) has the kernel apply the inverse RoPE
         to the last freqs_real.shape[-1] dims of every output head. q_rope_freqs, the same
         pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
-        q quant, any other route ropes it in place first."""
+        q quant, any other route ropes it in place first. q_quant=(q8, q_scale): wq_b's GEMM
+        already roped and quantized q (q is q8); only the V4.1 interleaved aiter_sparse decode
+        route takes it, which the model checked."""
         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
 
@@ -3742,6 +3745,10 @@ class DeepseekV4HipRadixBackend(
                     extra_indices,
                     extra_topk_lengths,
                 )
+            if q_quant is not None:
+                assert backend == "aiter_sparse" and hip_kv_layout_interleaved(), (
+                    "a pre-quantized q needs the V4.1 interleaved aiter_sparse route"
+                )
             input_dict = dict(
                 q=q,
                 k_cache=swa_k_cache,
@@ -3762,6 +3769,8 @@ class DeepseekV4HipRadixBackend(
                 input_dict["inv_rope"] = inv_rope
             if q_rope_freqs is not None:
                 input_dict["q_rope_freqs"] = q_rope_freqs
+            if q_quant is not None:
+                input_dict["q_quant"] = q_quant
             if backend == "aiter_sparse" and hip_kv_layout_interleaved():
                 if core_attn_metadata._aiter_sparse_masked_indices is None:
                     core_attn_metadata._aiter_sparse_masked_indices = {}
