@@ -3287,7 +3287,7 @@ Use `--boundary-reduction` to choose which optional FFN output reductions may co
 | `ar` | Use all-reduce followed by token redistribution where needed. |
 | `rs` | Permit fixed-size reduce-scatter when the layout and backend support it; otherwise use `ar`. |
 | `rsv` | Permit variable-size reduce-scatter for eligible attention-DP paths; otherwise use `ar`. |
-| `rs+rsv` | Permit both, trying the eligible variable-size path first, then fixed-size, then `ar`. |
+| `rs+rsv` | Permit both, preferring eligible fixed-size reduce-scatter on equal-length `MAX_LEN` batches; otherwise try variable-size reduce-scatter, then fall back to `ar`. |
 
 For DeepSeek-V4 and V4.1, `auto` preserves the existing `SGLANG_DP_USE_REDUCE_SCATTER` setting: `rsv` when false (the CUDA default), or `rs+rsv` when true (the HIP default). An explicit policy overrides this environment preference. Fixed-size reduce-scatter still requires one attention-TP rank per DP shard, MAX_LEN padding; variable-size reduce-scatter still requires an eligible DP/EP layout or variable-length gather. Ineligible layouts fall back to all-reduce plus scatter. CP, expert all-to-all and asynchronous TBO retain their required collectives regardless of this policy.
 

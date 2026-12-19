@@ -89,10 +89,10 @@ def select_dp_return(
     takes it too, as that gather's inverse, when ``may_reduce_scatterv``.
     Whether the reduce-scatter is usable follows the DP group, which an
     elastic scale-up changes, so it is read for each batch."""
-    if reduce_scatterv or (
-        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
-    ):
-        return dp_reduce_scatterv
+    # MAX_LEN rows are equal per rank: the fixed-size reduce-scatter is one
+    # collective, where reduce_scatterv issues one grouped ncclReduce per rank,
+    # so it is checked first; a variable gather is never MAX_LEN-padded, so
+    # its scatterv inverse below is not shadowed.
     padding = forward_batch.dp_padding_mode
     if (
         may_reduce_scatter
@@ -101,6 +101,10 @@ def select_dp_return(
         and can_use_dp_reduce_scatter()
     ):
         return dp_reduce_scatter
+    if reduce_scatterv or (
+        may_reduce_scatterv and dp_gather_is_variable(forward_batch)
+    ):
+        return dp_reduce_scatterv
     return None
 
 
