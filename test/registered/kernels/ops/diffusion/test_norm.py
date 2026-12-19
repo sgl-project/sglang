@@ -1204,5 +1204,34 @@ def test_qkv_head_rmsnorm_bitexact(tokens):
         assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
+@pytest.mark.parametrize("rows", [4096, 5000])
+@torch.inference_mode()
+def test_group_norm_silu_twopass_large_offset_stability(rows):
+    """Two-pass channels-last GroupNorm must not suffer catastrophic variance
+    cancellation on large-mean inputs or drift on large non-integer constants."""
+    from sglang.kernels.ops.diffusion.norm.group_norm_silu_twopass_triton import (
+        group_norm_silu_rows,
+    )
+
+    torch.manual_seed(0)
+    c, num_groups, eps = 64, 32, 1e-5
+    w = torch.ones(c, device=DEVICE, dtype=torch.float32)
+    b = torch.zeros(c, device=DEVICE, dtype=torch.float32)
+
+    x_shifted = 10000.0 + 0.05 * torch.randn(1, rows, c, device=DEVICE, dtype=torch.float32)
+    ref = (
+        F.group_norm(x_shifted.double().permute(0, 2, 1), num_groups, w.double(), b.double(), eps)
+        .permute(0, 2, 1)
+        .float()
+    )
+    y = group_norm_silu_rows(x_shifted, w, b, num_groups, eps, apply_silu=False)
+    torch.testing.assert_close(y, ref, rtol=5e-2, atol=5e-2)
+
+    # Constant large non-power-of-two float32 input must normalize to exact zero.
+    x_const = torch.full((1, rows, c), 10000.00390625, device=DEVICE, dtype=torch.float32)
+    y_const = group_norm_silu_rows(x_const, w, b, num_groups, eps, apply_silu=False)
+    torch.testing.assert_close(y_const, torch.zeros_like(y_const), rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

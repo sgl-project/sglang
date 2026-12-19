@@ -11,9 +11,10 @@ kernel for the channels_last VAE decoder fast path with a different contract:
   views or (N, L, C) rows) are normalized without any layout round-trip,
   which is what makes a channels_last decoder run end-to-end without
   nchwToNhwc transposes;
-- fp32 statistics, with the affine transform folded into per-(batch, channel)
-  ``scale``/``shift`` in a separate finalize kernel, so the apply pass is a
-  pure elementwise kernel;
+- fp32 centered Chan/Welford statistics, storing per-(batch, channel)
+  ``mean``/``scale``/``bias`` in a separate finalize kernel and centering
+  ``x - mean`` in the elementwise apply pass so large-offset activations do
+  not suffer catastrophic cancellation;
 - optional SiLU epilogue (``apply_silu=False`` gives plain GroupNorm);
 - restricted static shapes: power-of-two ``C <= 2048`` that ``num_groups``
   divides.  Support is a predicate (``can_use_group_norm_silu_4d`` /
@@ -32,44 +33,62 @@ _MAX_CHANNELS = 2048
 @triton.jit
 def _gn_partial_rows_kernel(
     x_ptr,
-    psum_ptr,
-    psq_ptr,
+    pmean_ptr,
+    pm2_ptr,
     rows,
     rows_per_prog,
     C: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
     # x is (N, rows, C) with C innermost-contiguous (channels_last view).
+    # Maintain anchor-shifted per-channel Chan/Welford (count, mean, m2) across
+    # blocks in a single DRAM pass so large means avoid E[x^2] - E[x]^2
+    # catastrophic cancellation and constant-input rounding drift.
     chunk = tl.program_id(0).to(tl.int64)
     n = tl.program_id(1).to(tl.int64)
     nchunks = tl.num_programs(0)
     row0 = chunk * rows_per_prog
     cols = tl.arange(0, C)
-    acc_s = tl.zeros((C,), tl.float32)
-    acc_q = tl.zeros((C,), tl.float32)
     x_base = x_ptr + n * rows * C
+    anchor = tl.load(x_base + row0 * C + cols).to(tl.float32)
+    cnt = tl.zeros((), tl.float32)
+    mean = tl.zeros((C,), tl.float32)
+    m2 = tl.zeros((C,), tl.float32)
     for r_off in range(0, rows_per_prog, BLOCK_R):
         rs = row0 + r_off + tl.arange(0, BLOCK_R)
         m = rs < rows
-        x = tl.load(
-            x_base + rs[:, None] * C + cols[None, :],
-            mask=m[:, None],
-            other=0.0,
-        ).to(tl.float32)
-        acc_s += tl.sum(x, 0)
-        acc_q += tl.sum(x * x, 0)
+        block_cnt = tl.sum(m.to(tl.float32))
+        if block_cnt > 0.0:
+            x = tl.load(
+                x_base + rs[:, None] * C + cols[None, :],
+                mask=m[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            dx0 = tl.where(m[:, None], x - anchor[None, :], 0.0)
+            block_mean = anchor + tl.sum(dx0, 0) / block_cnt
+            dx = tl.where(m[:, None], x - block_mean[None, :], 0.0)
+            block_m2 = tl.sum(dx * dx, 0)
+            new_cnt = cnt + block_cnt
+            delta = block_mean - mean
+            mean = tl.where(
+                cnt == 0.0, block_mean, mean + delta * (block_cnt / new_cnt)
+            )
+            m2 = m2 + block_m2 + delta * delta * (cnt * block_cnt / new_cnt)
+            cnt = new_cnt
     out_off = (n * nchunks + chunk) * C + cols
-    tl.store(psum_ptr + out_off, acc_s)
-    tl.store(psq_ptr + out_off, acc_q)
+    tl.store(pmean_ptr + out_off, mean)
+    tl.store(pm2_ptr + out_off, m2)
 
 
 @triton.jit
 def _gn_finalize_kernel(
-    psum_ptr,
-    psq_ptr,
+    pmean_ptr,
+    pm2_ptr,
     w_ptr,
     b_ptr,
-    ss_ptr,
+    params_ptr,
+    rows,
+    rows_per_prog,
     nchunks,
     group_numel,
     eps,
@@ -80,30 +99,51 @@ def _gn_finalize_kernel(
     g = tl.program_id(0).to(tl.int64)
     n = tl.program_id(1).to(tl.int64)
     cols = g * CPG + tl.arange(0, CPG)
-    s = tl.zeros((), tl.float32)
-    q = tl.zeros((), tl.float32)
+    # Pass 1 over partial chunks: anchor-shifted group mean.
+    anchor = tl.load(pmean_ptr + (n * nchunks) * C + g * CPG)
+    total_diff = tl.zeros((), tl.float32)
     for k0 in range(0, nchunks, BLOCK_K):
         ks = k0 + tl.arange(0, BLOCK_K)
         m = ks < nchunks
+        chunk_rows = tl.minimum(
+            tl.maximum(rows - ks * rows_per_prog, 0), rows_per_prog
+        ).to(tl.float32)
         offs = (n * nchunks + ks)[:, None] * C + cols[None, :]
-        s += tl.sum(tl.load(psum_ptr + offs, mask=m[:, None], other=0.0))
-        q += tl.sum(tl.load(psq_ptr + offs, mask=m[:, None], other=0.0))
-    mean = s / group_numel
-    var = q / group_numel - mean * mean
-    var = tl.maximum(var, 0.0)
+        pmean = tl.load(pmean_ptr + offs, mask=m[:, None], other=0.0)
+        total_diff += tl.sum(
+            tl.where(m[:, None], (pmean - anchor) * chunk_rows[:, None], 0.0)
+        )
+    mean = anchor + total_diff / group_numel
+
+    # Pass 2 over partial chunks: Chan merge of within-chunk M2 +
+    # between-chunk sum(chunk_rows * (pmean - mean)^2).
+    m2_total = tl.zeros((), tl.float32)
+    for k0 in range(0, nchunks, BLOCK_K):
+        ks = k0 + tl.arange(0, BLOCK_K)
+        m = ks < nchunks
+        chunk_rows = tl.minimum(
+            tl.maximum(rows - ks * rows_per_prog, 0), rows_per_prog
+        ).to(tl.float32)
+        offs = (n * nchunks + ks)[:, None] * C + cols[None, :]
+        pmean = tl.load(pmean_ptr + offs, mask=m[:, None], other=0.0)
+        pm2 = tl.load(pm2_ptr + offs, mask=m[:, None], other=0.0)
+        diff = tl.where(m[:, None], pmean - mean, 0.0)
+        m2_total += tl.sum(pm2 + diff * diff * chunk_rows[:, None])
+
+    var = m2_total / group_numel
     rstd = tl.rsqrt(var + eps)
     w = tl.load(w_ptr + cols).to(tl.float32)
     b = tl.load(b_ptr + cols).to(tl.float32)
     scale = w * rstd
-    shift = b - mean * scale
-    tl.store(ss_ptr + n * 2 * C + cols, scale)
-    tl.store(ss_ptr + (n * 2 + 1) * C + cols, shift)
+    tl.store(params_ptr + (n * 3) * C + cols, mean)
+    tl.store(params_ptr + (n * 3 + 1) * C + cols, scale)
+    tl.store(params_ptr + (n * 3 + 2) * C + cols, b)
 
 
 @triton.jit
 def _gn_apply_rows_kernel(
     x_ptr,
-    ss_ptr,
+    params_ptr,
     y_ptr,
     rows,
     C: tl.constexpr,
@@ -113,13 +153,16 @@ def _gn_apply_rows_kernel(
     pid = tl.program_id(0).to(tl.int64)
     n = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, C)
-    scale = tl.load(ss_ptr + n * 2 * C + cols)
-    shift = tl.load(ss_ptr + (n * 2 + 1) * C + cols)
+    mean = tl.load(params_ptr + (n * 3) * C + cols)
+    scale = tl.load(params_ptr + (n * 3 + 1) * C + cols)
+    bias = tl.load(params_ptr + (n * 3 + 2) * C + cols)
     rs = pid * BLOCK_R + tl.arange(0, BLOCK_R)
     m = rs < rows
     offs = n * rows * C + rs[:, None] * C + cols[None, :]
     x = tl.load(x_ptr + offs, mask=m[:, None], other=0.0).to(tl.float32)
-    y = x * scale[None, :] + shift[None, :]
+    # Center x before multiplying by scale so large means do not cancel in
+    # x * scale + (bias - mean * scale).
+    y = (x - mean[None, :]) * scale[None, :] + bias[None, :]
     if SILU:
         y = y * tl.sigmoid(y)
     tl.store(y_ptr + offs, y.to(y_ptr.dtype.element_ty), mask=m[:, None])
@@ -132,20 +175,22 @@ def _gn_silu_rows(x3, weight, bias, num_groups, eps, apply_silu):
     block_r = max(1, 8192 // c)
     rows_per_prog = block_r * 32
     nchunks = triton.cdiv(rows, rows_per_prog)
-    psum = torch.empty((n_batch, nchunks, c), device=x3.device, dtype=torch.float32)
-    psq = torch.empty_like(psum)
+    pmean = torch.empty((n_batch, nchunks, c), device=x3.device, dtype=torch.float32)
+    pm2 = torch.empty_like(pmean)
     with torch.get_device_module().device(x3.device):
         _gn_partial_rows_kernel[(nchunks, n_batch)](
-            x3, psum, psq, rows, rows_per_prog, C=c, BLOCK_R=block_r, num_warps=4
+            x3, pmean, pm2, rows, rows_per_prog, C=c, BLOCK_R=block_r, num_warps=4
         )
-        ss = torch.empty((n_batch, 2, c), device=x3.device, dtype=torch.float32)
+        params = torch.empty((n_batch, 3, c), device=x3.device, dtype=torch.float32)
         block_k = max(1, min(4096 // cpg, triton.next_power_of_2(nchunks)))
         _gn_finalize_kernel[(num_groups, n_batch)](
-            psum,
-            psq,
+            pmean,
+            pm2,
             weight,
             bias,
-            ss,
+            params,
+            rows,
+            rows_per_prog,
             nchunks,
             rows * cpg,
             eps,
@@ -156,7 +201,7 @@ def _gn_silu_rows(x3, weight, bias, num_groups, eps, apply_silu):
         )
         y3 = torch.empty_like(x3)
         _gn_apply_rows_kernel[(triton.cdiv(rows, block_r), n_batch)](
-            x3, ss, y3, rows, C=c, BLOCK_R=block_r, SILU=apply_silu, num_warps=4
+            x3, params, y3, rows, C=c, BLOCK_R=block_r, SILU=apply_silu, num_warps=4
         )
     return y3
 
