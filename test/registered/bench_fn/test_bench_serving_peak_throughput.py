@@ -278,6 +278,31 @@ class TestBenchServingPeakOutputThroughput(CustomTestCase):
         )
         self.assertAlmostEqual(m_usage.max_output_tokens_per_s, 8.0)
 
+    def test_steady_state_peak_uses_reported_or_retokenized_length(self):
+        for reported, text, expected in (
+            (False, "one two three", 3),
+            (False, "", 0),
+            (True, "one two three", 8),
+        ):
+            with self.subTest(reported=reported, text=text):
+                output = _make_output(
+                    start_time=1.0,
+                    ttft=0.1,
+                    itl=[0.1] if text else [],
+                    latency=0.5,
+                    output_len=8 if reported else 100,
+                    generated_text=text,
+                    output_len_reported=reported,
+                )
+                metrics = calculate_steady_state_metrics(
+                    [output], _WordTokenizer(), concurrency_ratio=1.0
+                )
+                self.assertAlmostEqual(metrics.peak_output_throughput, expected)
+                self.assertAlmostEqual(metrics.total_output, output.output_len)
+                self.assertAlmostEqual(
+                    metrics.total_output_retokenized, len(text.split())
+                )
+
     def test_retokenized_itl_zero_token_and_multi_segment_chunks(self):
         out = _make_output(
             start_time=0.0,
