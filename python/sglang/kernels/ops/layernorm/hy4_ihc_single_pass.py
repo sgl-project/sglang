@@ -473,14 +473,16 @@ def _ihc_stage2_kernel(
 def hy4_ihc_single_pass_supported(
     *, hc_mult: int, hidden_size: int, dtype: torch.dtype
 ) -> bool:
-    """Coverage: NVIDIA SM90 (the local GPU), hc_mult 4, hidden 3072, bf16
-    activations. The tile tables were measured on H200 only; every other case
+    """Coverage: NVIDIA SM80+ CUDA GPUs (Ampere, Ada, Hopper, Blackwell),
+    hc_mult 4, hidden 3072, bf16 activations. All kernels use portable Triton
+    tensor-core mma and gpu-scope acq_rel atomics; no SM90-only PTX, TMA or
+    cluster operations are used, so SM80 is the real floor. Every other case
     takes the generic kernels."""
     return (
         hc_mult == HC_MULT
         and hidden_size == HIDDEN_SIZE
         and dtype == torch.bfloat16
-        and current_arch().is_sm(9, 0)
+        and current_arch().is_sm_at_least(8, 0)
     )
 
 
