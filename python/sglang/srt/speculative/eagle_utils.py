@@ -799,6 +799,63 @@ def _sharded_sampling_applies(
     )
 
 
+def validate_spec_opt_out_request(req, spec_algorithm):
+    """Reject algorithms that do not implement target-root one-token acceptance."""
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not req.sampling_params.disable_speculative_decoding or spec_algorithm.is_none():
+        return None
+    if spec_algorithm not in (
+        SpeculativeAlgorithm.EAGLE,
+        SpeculativeAlgorithm.EAGLE3,
+        SpeculativeAlgorithm.STANDALONE,
+    ):
+        return (
+            "disable_speculative_decoding is supported only with EAGLE, EAGLE3, "
+            "and STANDALONE. It limits acceptance to one target-sampled token; "
+            "draft-model work still runs."
+        )
+    if req.custom_logit_processor is not None:
+        return (
+            "disable_speculative_decoding does not yet support custom logit processors."
+        )
+    return None
+
+
+def _sample_spec_opt_out_roots(
+    next_token_logits, verify_input, batch, target_sampler, sampling_info
+):
+    """Sample root rows with the normal target sampler and decode positions.
+
+    Keep the full request-row layout so custom processors, seeds and grammar
+    metadata retain their indices. Only opted-out rows are committed. The copy
+    protects verify logits/logprobs from the sampler's in-place softmax.
+    """
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.runtime_context import get_parallel
+
+    roots = verify_input.retrieve_index[:, 0].long()
+    root_logits = next_token_logits.index_select(0, roots)
+    if target_sampler is None:
+        raise ValueError("Per-request speculative opt-out requires the target sampler")
+    tokens = target_sampler(
+        LogitsProcessorOutput(next_token_logits=root_logits),
+        sampling_info,
+        False,
+        [],
+        [],
+        batch.seq_lens,
+    )
+    # Match verify's unconditional stochastic TP synchronization: the normal
+    # sampler only synchronizes under its own optional policy/grammar settings.
+    parallel = get_parallel()
+    group = parallel.attn_tp_group if is_dp_attention_enabled() else parallel.tp_group
+    if group.world_size > 1:
+        group.broadcast(tokens, src=0)
+    return tokens
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -807,6 +864,7 @@ def eagle_sample(
     sampling_info: SamplingBatchInfo,
     *,
     watermark: bool,
+    target_sampler=None,
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len: Optional[torch.Tensor] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
@@ -838,16 +896,28 @@ def eagle_sample(
         if logits_layout is not None and logits_layout.kind == "vocab"
         else None
     )
-    if vocab_shard is not None and not _sharded_sampling_applies(
-        verify_input=verify_input,
-        facts=sampling_info.facts,
-        return_logprob=batch.return_logprob,
-        has_local_keys=local_keys is not None,
+    opt_out_rows = getattr(sampling_info, "spec_opt_out_rows", None)
+    if vocab_shard is not None and (
+        opt_out_rows is not None
+        or not _sharded_sampling_applies(
+            verify_input=verify_input,
+            facts=sampling_info.facts,
+            return_logprob=batch.return_logprob,
+            has_local_keys=local_keys is not None,
+        )
     ):
         logits = logits_output.gather_vocab_shard()
         vocab_shard = None
 
-    return _tree_accept(
+    # Sample before acceptance can change logits or consume random numbers.
+    # In rejection sampling the verifier can retain a draft proposal even at
+    # the root, so shortening the accepted path alone is insufficient.
+    if opt_out_rows is not None:
+        root_tokens = _sample_spec_opt_out_roots(
+            logits, verify_input, batch, target_sampler, sampling_info
+        )
+
+    predict, accept_lens, accept_index = _tree_accept(
         verify_input=verify_input,
         batch=batch,
         logits_output=logits_output,
@@ -862,6 +932,21 @@ def eagle_sample(
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
     )
+
+    if opt_out_rows is not None:
+        from sglang.srt.sampling.verify_accept import TreeAccept
+
+        roots = verify_input.retrieve_index[:, 0].long().index_select(0, opt_out_rows)
+        predict.index_copy_(
+            0, roots, root_tokens.index_select(0, opt_out_rows).to(predict.dtype)
+        )
+        # Truncate both lengths and index sentinels before VerifyStep.commit
+        # updates penalties, watermark state and returned logprobs.
+        accepted = TreeAccept(
+            tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+        ).first_row_only(opt_out_rows)
+        return accepted.tokens, accepted.accept_lens, accepted.accept_index
+    return predict, accept_lens, accept_index
 
 
 def _tree_accept(

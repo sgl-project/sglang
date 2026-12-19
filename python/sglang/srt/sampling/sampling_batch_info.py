@@ -135,6 +135,9 @@ class SamplingBatchInfo:
     # Per-row top_k of mask requests (1 elsewhere); bounds the capture width.
     sampling_mask_top_ks: Optional[List[int]] = None
 
+    # Request rows limited to one target token each, or None on the default path.
+    spec_opt_out_rows: Optional[torch.Tensor] = None
+
     # The facts over the rows and the stages' inputs, built last.
     facts: SamplingFacts = SamplingFacts()
 
@@ -203,6 +206,19 @@ class SamplingBatchInfo:
         self.watermark_prefill = (
             build_watermark_prefill(self.watermark, reqs, num_prefill_rows)
             if self.watermark is not None and num_prefill_rows > 0
+            else None
+        )
+
+        # Launch state is rebuilt after filtering, reordering or merging batches.
+        # Derive the indices from host requests without a device synchronization.
+        opt_out_rows = [
+            i
+            for i, r in enumerate(reqs)
+            if getattr(r.sampling_params, "disable_speculative_decoding", False) is True
+        ]
+        self.spec_opt_out_rows = (
+            async_h2d(opt_out_rows, dtype=torch.long, device=self.device)
+            if opt_out_rows
             else None
         )
 

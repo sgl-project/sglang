@@ -477,6 +477,30 @@ class TestStepBuilds(CustomTestCase):
         req.tokenizer.eos_token_id = eos_id
         return req
 
+    def test_spec_opt_out_rows_follow_each_launch(self):
+        enabled, disabled = self._make_req(), self._make_req()
+        enabled.sampling_params.disable_speculative_decoding = False
+        disabled.sampling_params.disable_speculative_decoding = True
+        info = _make_info()
+        for requests, expected in (
+            ([enabled, disabled], [1]),
+            ([disabled, enabled], [0]),
+            ([disabled, disabled], [0, 1]),
+            ([enabled], None),
+            ([disabled], [0]),
+            ([], None),
+        ):
+            with self.subTest(rows=expected):
+                with patch.object(
+                    torch.Tensor, "item", side_effect=AssertionError("device sync")
+                ):
+                    info.set_launch_state(requests, _rows(), num_prefill_rows=0)
+                snapshot = info.copy_for_forward()
+                if expected is None:
+                    self.assertIsNone(snapshot.spec_opt_out_rows)
+                else:
+                    self.assertEqual(snapshot.spec_opt_out_rows.tolist(), expected)
+
     def test_mask_rows(self):
         """Mask rows index the batch; support rows index the mask rows."""
         reqs = [

@@ -1168,6 +1168,9 @@ pub struct SamplingParams {
     /// max_new_tokens wins.
     #[prost(bool, optional, tag = "29")]
     pub use_remaining_context: ::core::option::Option<bool>,
+    /// Commit one target token per iteration while retaining draft work.
+    #[prost(bool, optional, tag = "30")]
+    pub disable_speculative_decoding: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct WatermarkRequestConfig {

@@ -18,6 +18,7 @@ and the async host copy must read the round it was handed."""
 
 import os
 import unittest
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -452,6 +453,29 @@ class TestPostVerifyGraphs(CustomTestCase):
         self.assertEqual(drawn, before)
         self.assertTrue(torch.equal(torch.get_rng_state(), state))
 
+    def test_opt_out_bypasses_post_verify_commit_graph(self):
+        info = SimpleNamespace(
+            facts=SamplingFacts(all_greedy=True), spec_opt_out_rows=torch.tensor([0])
+        )
+        batch = SimpleNamespace(
+            sampling_info=info,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            hisparse_coordinator=None,
+            seq_lens=torch.tensor([1]),
+            mamba_track_indices=None,
+            return_logprob=False,
+        )
+        verify = SimpleNamespace(
+            topk=1, draft_probs=None, draft_token_num=4, max_tree_depth=4
+        )
+        logits = SimpleNamespace(
+            next_token_logits=torch.zeros(4, 8), next_token_logits_layout=None
+        )
+        graphs = object.__new__(EaglePostVerifyGraphs)
+        self.assertIsNone(graphs._key(batch, verify, logits, True))
+        info.spec_opt_out_rows = None
+        self.assertIsNotNone(graphs._key(batch, verify, logits, True))
+
     def test_a_packed_verify_result_is_one_buffer_holding_the_stock_values(self):
         """With SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST a sampled verify result goes to
         the TP group in one broadcast: predict, accept_index and num_correct_drafts
@@ -525,12 +549,20 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
         generator = torch.Generator(device="cuda").manual_seed(0)
         stream = torch.cuda.Stream()
         forced = []
+
+        def commit_probe(worker, batch, accept_lens, *args, **kwargs):
+            # Capture a device operation so the commit graph is not empty.
+            committed.copy_(accept_lens)
+
         with (
+            warnings.catch_warnings(),
             torch.cuda.stream(stream),
             patch.object(spec_utils, "SIMULATE_ACC_LEN", sim_acc_len),
             patch.object(spec_utils, "SIMULATE_ACC_METHOD", "match-expected"),
             patch.object(spec_utils, "SIMULATE_ACC_TOKEN_MODE", "real-draft-token"),
-            patch.object(spec_utils, "commit_mamba_states_after_verify"),
+            patch.object(
+                spec_utils, "commit_mamba_states_after_verify", side_effect=commit_probe
+            ),
             # a model without recurrent state stages no state slots
             patch.object(
                 eagle_post_verify_graphs, "mambaish_config", return_value=None
@@ -545,7 +577,9 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                 wraps=eagle_utils.verify_tree_greedy_func,
             ) as tree_kernel,
         ):
+            warnings.filterwarnings("error", message="The CUDA Graph is empty.*")
             for bs in BATCH_SIZES:
+                committed = torch.empty(bs, dtype=torch.int32, device="cuda")
                 # the verify graph's logits buffer: one per batch size, refilled
                 logits_buf = torch.empty(bs * TOKENS, VOCAB, device="cuda")
                 previous = None
@@ -571,6 +605,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     graphs.join()
                     if graphed:
                         self.assertIsNotNone(got)
+                        torch.testing.assert_close(committed, want[1])
                     else:
                         self.assertIsNone(got)
                         got = _eager(batch, verify_input, logits, worker_rng, graphs)

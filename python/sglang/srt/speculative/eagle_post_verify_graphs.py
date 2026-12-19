@@ -221,6 +221,8 @@ class EaglePostVerifyGraphs:
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
             or info.facts.edits_logits
+            # The graph commits a full tree before per-request root replacement.
+            or getattr(info, "spec_opt_out_rows", None) is not None
             # the replayed sampling info carries no seeds and no min-p
             or info.facts.seeded
             or info.facts.need_min_p
