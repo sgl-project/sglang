@@ -43,6 +43,35 @@ E2M1_VALUES = (
     -6.0,
 )
 E2M1_BOUNDS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
+# Rounding to nearest with ties to the even code, as the hardware cvt.rn does:
+# a magnitude moves up a code past these midpoints, and at or past the others.
+_E2M1_UP_ABOVE = (0.25, 1.25, 2.5, 5.0)
+_E2M1_UP_AT_OR_ABOVE = (0.75, 1.75, 3.5)
+FLOAT8_E4M3_MAX = 448.0
+
+
+def _nvfp4_quantize_torch(
+    tensor_2d: torch.Tensor, global_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """NVFP4 quantize in PyTorch: ``[R, D]`` to (``[R, D/2]`` uint8 payload with
+    the even element in the low nibble, ``[R, D/16]`` uint8 E4M3 block scales)."""
+    rows, dim = tensor_2d.shape
+    gs = global_scale.float().reshape(())
+    blocks = tensor_2d.float().view(rows, dim // 16, 16)
+    amax = blocks.abs().amax(-1)
+    # Saturate at E4M3's max like the hardware conversion.
+    scale = (amax / (E2M1_MAX * gs)).clamp(max=FLOAT8_E4M3_MAX).to(torch.float8_e4m3fn)
+    # Guard on the decoded scale, as the native kernel does: a nonzero block whose
+    # scale underflows to E4M3 zero stores an all-zero payload.
+    denom = scale.float() * gs
+    inv = torch.where(denom != 0, 1.0 / denom, 0.0)
+    scaled = blocks * inv.unsqueeze(-1)
+    mag = scaled.abs()
+    codes = sum((mag > t).to(torch.uint8) for t in _E2M1_UP_ABOVE) + sum(
+        (mag >= t).to(torch.uint8) for t in _E2M1_UP_AT_OR_ABOVE
+    )
+    codes = (codes | ((scaled < 0).to(torch.uint8) << 3)).view(rows, dim // 2, 2)
+    return codes[..., 0] | (codes[..., 1] << 4), scale.view(torch.uint8)
 
 
 class FP4MXBlock16KVQuantizeUtil:
@@ -144,8 +173,8 @@ class NVFP4KVQuantizeUtil:
     (global FP32 + block FP8 E4M3).
 
     Quantize formula:  x_fp4 * block_scale * global_scale = x_bf16
-    - Quantize: ``nvfp4_kv_quantize`` (SM100+), fallback ``fp4_quantize`` (SM90)
-    - Dequantize: ``nvfp4_kv_dequantize`` (SM100+)
+    - Quantize: ``nvfp4_kv_quantize`` (SM100+), PyTorch fallback (SM90)
+    - Dequantize: ``nvfp4_kv_dequantize`` (SM100+), PyTorch fallback (SM90)
     """
 
     @staticmethod
@@ -155,7 +184,8 @@ class NVFP4KVQuantizeUtil:
         """Quantize BF16/FP16 tensor to NVFP4 format.
 
         Requires SM90+.  Uses ``nvfp4_kv_quantize`` on SM100+ (native PTX),
-        falls back to ``fp4_quantize`` on SM90.
+        falls back to PyTorch on SM90, where FlashInfer's FP4 quantizers
+        refuse to run.
 
         Args:
             tensor: Input tensor of shape [B, M, N]
@@ -195,19 +225,7 @@ class NVFP4KVQuantizeUtil:
             # nvfp4_kv_quantize takes global_scale directly (not inverted)
             fp4_2d, scales_2d = nvfp4_kv_quantize(tensor_2d, global_scale)
         else:
-            # SM90: fp4_quantize takes inverted global_scale
-            from flashinfer import fp4_quantize
-
-            global_scale_inv = 1.0 / global_scale
-            fp4_2d, scales_2d = fp4_quantize(
-                tensor_2d,
-                global_scale_inv,
-                sf_vec_size=16,
-                sf_use_ue8m0=False,
-                is_sf_swizzled_layout=False,
-                is_sf_8x4_layout=False,
-                enable_pdl=None,
-            )
+            fp4_2d, scales_2d = _nvfp4_quantize_torch(tensor_2d, global_scale)
 
         fp4_data = fp4_2d.view(b, m, fp4_2d.shape[-1])
         block_scales = scales_2d.view(b, m, scales_2d.shape[-1]).view(
