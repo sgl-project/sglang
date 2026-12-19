@@ -116,7 +116,7 @@ class ExpertLocationMetadata:
 
     def __post_init__(self):
         num_layers_0, num_physical_experts_0 = self.physical_to_logical_map.shape
-        num_layers_1, num_logical_experts_0, num_physical_experts_1 = (
+        num_layers_1, num_logical_experts_0, replica_capacity = (
             self.logical_to_all_physical_map.shape
         )
         num_layers_2, num_logical_experts_1 = (
@@ -124,10 +124,12 @@ class ExpertLocationMetadata:
         )
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
-        assert num_physical_experts_1 >= num_physical_experts_0, (
-            f"fan-out {num_physical_experts_1} narrower than the live width "
-            f"{num_physical_experts_0}"
-        )
+        # Fixed async placements keep at least one slot for every other expert.
+        if replica_capacity < num_physical_experts_0:
+            assert get_exec().moe.eplb_async_rebalance
+            assert (
+                replica_capacity >= num_physical_experts_0 - num_logical_experts_0 + 1
+            )
 
     # -------------------------------- construction ------------------------------------
 
@@ -308,10 +310,21 @@ class ExpertLocationMetadata:
         if physical_capacity is None:
             physical_capacity = num_physical_experts
 
+        # Fixed async EP can give one expert at most all redundant slots plus
+        # its original slot. Keep the graph address stable across rebalances
+        # and preserve any holes already present in a loaded inverse map.
+        replica_capacity = physical_capacity
+        if (
+            get_exec().moe.eplb_async_rebalance
+            and physical_capacity == num_physical_experts
+        ):
+            redundant = num_physical_experts - logical_to_all_physical_map.size(1)
+            replica_capacity = max(redundant + 1, logical_to_all_physical_map.size(-1))
+
         # Pad the fan-out, not physical_to_logical_map: a -1 there faults the gather.
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
-            (0, physical_capacity - logical_to_all_physical_map.shape[-1]),
+            (0, replica_capacity - logical_to_all_physical_map.shape[-1]),
             value=-1,
         )
 
@@ -745,10 +758,10 @@ def compute_logical_to_rank_dispatch_physical_map(
     logical_to_all_physical_map: torch.Tensor,
     ep_size: int,
     num_physical_experts: int,
-    ep_rank: int,
+    ep_rank: int | None,
     seed: int = 42,
 ):
-
+    """Return one rank's static picks, or the full table when ep_rank is None."""
     r = random.Random(seed)
 
     device = logical_to_all_physical_map.device
@@ -794,7 +807,9 @@ def compute_logical_to_rank_dispatch_physical_map(
         )
 
     assert torch.all(result != -1)
-    return result[:, :, ep_rank].contiguous().to(dtype=dtype, device=device)
+    if ep_rank is not None:
+        result = result[:, :, ep_rank]
+    return result.contiguous().to(dtype=dtype, device=device)
 
 
 def _compact_candidates(
@@ -860,12 +875,20 @@ def _nearest_expert_dispatch(
     num_local_node_physical_experts: Optional[int],
 ) -> torch.Tensor:
     """Vectorized _find_nearest_expert for every (layer, logical expert, rank)."""
+    # Only replicated experts need a rank search. With a small redundancy
+    # budget nearly all rows dispatch to the same slot on every rank.
+    result = candidates[..., :1].expand(*num_valid.shape, ep_size).clone()
+    search = (num_valid != 1).nonzero(as_tuple=True)
+    if not search[0].numel():
+        return result
+    candidates = candidates[search]
+    num_valid = num_valid[search]
     width = candidates.shape[-1]
     device = candidates.device
     valid = torch.arange(width, device=device) < num_valid[..., None]
     ranks = torch.arange(ep_size, device=device)
 
-    _, result = _first_match(
+    _, picks = _first_match(
         candidates, valid, candidates // num_local_gpu_physical_experts, ranks
     )
     if num_gpus_per_node is not None and num_local_node_physical_experts is not None:
@@ -876,9 +899,9 @@ def _nearest_expert_dispatch(
             ranks // num_gpus_per_node,
         )
         narrows = (node_count > 0) & (node_count < num_valid[..., None])
-        result = torch.where((result == -1) & narrows, node_pick, result)
-    single = (num_valid == 1)[..., None]
-    return torch.where(single, candidates[..., :1].expand_as(result), result)
+        picks = torch.where((picks == -1) & narrows, node_pick, picks)
+    result[search] = picks
+    return result
 
 
 def _compute_gpu_id_of_physical_expert(

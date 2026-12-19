@@ -1,0 +1,555 @@
+"""Stage Ascend expert weights and publish routing at a forward boundary."""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import torch
+import torch.distributed as dist
+
+from sglang.srt.distributed.utils import all_gather_single
+from sglang.srt.environ import envs
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    get_eplb_group,
+)
+from sglang.srt.eplb.expert_location_updater import update_expert_weights_single_layer
+from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
+from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
+from sglang.srt.hardware_backend.npu.eplb.exchange import (
+    stage_all_to_all,
+    warm_up_all_to_all,
+)
+from sglang.srt.hardware_backend.npu.eplb.placement import (
+    PlanningSpec,
+    RecordedWindow,
+    plan_migration,
+)
+from sglang.srt.hardware_backend.npu.eplb.plan_exchange import (
+    PlacementRows,
+    allocate_plan_header,
+    broadcast_placement,
+    populated_replica_width,
+)
+from sglang.srt.hardware_backend.npu.eplb.transport import (
+    _allocate_migration_warmup_buffers,
+    _hccl_batch_plan,
+    _hccl_batch_size,
+    _make_comm_rank_lookup,
+    _submit_hccl_batches,
+    _use_layer_batches,
+    _warm_migration_group,
+)
+from sglang.srt.hardware_backend.npu.eplb.weights import (
+    _ExpertWeightAdapter,
+    _make_weight_writeback,
+    _PackedExpertFields,
+)
+from sglang.srt.utils import get_bool_env_var
+
+
+class _RoutingTensors(NamedTuple):
+    """The routing fields carried by both pinned host rows and device staging."""
+
+    physical_to_logical: torch.Tensor
+    logical_to_physical: torch.Tensor
+    replica_counts: torch.Tensor
+    static_dispatch: torch.Tensor | None = None
+
+    @classmethod
+    def allocate_layer(cls, metadata: ExpertLocationMetadata) -> _RoutingTensors:
+        def allocate(table: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(table[0], memory_format=torch.contiguous_format)
+
+        static_dispatch = metadata.logical_to_rank_dispatch_physical_map
+        return cls(
+            physical_to_logical=allocate(metadata.physical_to_logical_map),
+            logical_to_physical=allocate(metadata.logical_to_all_physical_map),
+            replica_counts=allocate(metadata.logical_to_all_physical_map_num_valid),
+            static_dispatch=allocate(static_dispatch)
+            if static_dispatch is not None
+            else None,
+        )
+
+    def pin_memory(self) -> _RoutingTensors:
+        return _RoutingTensors(
+            *(
+                table.contiguous().pin_memory() if table is not None else None
+                for table in self
+            )
+        )
+
+    def row_at(self, row: int) -> _RoutingTensors:
+        return _RoutingTensors(
+            *(table[row] if table is not None else None for table in self)
+        )
+
+
+def _make_layer_writeback(
+    current: ExpertLocationMetadata,
+    layer: int,
+    host_rows: _RoutingTensors,
+    staged_rows: _RoutingTensors,
+    write_weights: WeightWriteback,
+) -> WeightWriteback:
+    """Slice the live tables on the worker, leaving only copies for the owner."""
+    width = staged_rows.logical_to_physical.size(-1)
+    physical = current.physical_to_logical_map[layer]
+    replica_slots = current.logical_to_all_physical_map[layer, :, :width]
+    replica_counts = current.logical_to_all_physical_map_num_valid[layer]
+    dispatch = current.logical_to_rank_dispatch_physical_map
+    static_row = dispatch[layer] if dispatch is not None else None
+    host_physical = current.physical_to_logical_map_cpu[layer]
+    host_slots = current.logical_to_all_physical_map_cpu[layer, :, :width]
+
+    def writeback():
+        write_weights()
+        physical.copy_(staged_rows.physical_to_logical)
+        replica_slots.copy_(staged_rows.logical_to_physical)
+        replica_counts.copy_(staged_rows.replica_counts)
+        if static_row is not None:
+            assert staged_rows.static_dispatch is not None
+            static_row.copy_(staged_rows.static_dispatch)
+        host_physical.copy_(host_rows.physical_to_logical)
+        host_slots.copy_(host_rows.logical_to_physical)
+
+        # A forward can create a gate cache while this layer is in flight.
+        for algorithm, (slots, count) in current._mega_gate_maps.items():
+            if algorithm == "static":
+                assert static_row is not None
+                slots[layer, ..., 0].copy_(static_row)
+            else:
+                slots[layer, :, :width].copy_(replica_slots)
+                count[layer].copy_(replica_counts)
+
+    return writeback
+
+
+@dataclass(frozen=True)
+class _RoutingPlan:
+    """Pinned host tables and views of the reusable one-layer device buffers."""
+
+    host_rows: dict[int, _RoutingTensors]
+    device_rows: _RoutingTensors
+    last_step: int
+
+
+class NpuEplbRuntime:
+    def __init__(
+        self,
+        weights: dict[int, list[torch.Tensor]],
+        metadata: ExpertLocationMetadata,
+        spec: PlanningSpec,
+        rank: int,
+        world_size: int,
+        ranks_per_node: int,
+        *,
+        order_submissions: bool = False,
+        pack_small_fields: bool = False,
+        use_prefill_admission: bool = False,
+    ):
+        # Peer batches must use the size checked across ranks at startup.
+        self.p2p_batch_size = _hccl_batch_size(
+            world_size, ranks_per_node, spec.physical_experts
+        )
+        self.metadata = metadata
+        self.spec = spec
+        self.rank = rank
+        self.world_size = world_size
+        self.ranks_per_node = ranks_per_node
+        # Opened together after all ranks agree on the startup configuration.
+        self.plan_group: dist.ProcessGroup
+        self.migration_group: dist.ProcessGroup
+        # Reused only by the single planner worker. Allocate it before the startup vote.
+        self._plan_header = allocate_plan_header()
+        self.log_metrics = get_bool_env_var(
+            "SGLANG_EXPERT_LOCATION_UPDATER_LOG_METRICS"
+        )
+        self.layer_ids = tuple(sorted(weights.keys()))
+        adapter = _ExpertWeightAdapter(
+            weights, list(self.layer_ids), rank, compute_format_digest=True
+        )
+        self.weight_format_digest = adapter.weight_format_digest
+        self.weights = {
+            layer: adapter.make_weight_views(weights[layer]) for layer in self.layer_ids
+        }
+        if any(
+            field.size(0) != spec.local_experts
+            for field in self.weights[self.layer_ids[0]]
+        ):
+            raise ValueError(
+                "Async EPLB weight rows do not match the local expert count"
+            )
+        limit = envs.SGLANG_NPU_EPLB_STAGING_ROWS.get()
+        if limit != 0 and limit < 2:
+            raise ValueError("SGLANG_NPU_EPLB_STAGING_ROWS must be 0 or at least 2")
+        self.staging_rows = min(limit or spec.local_experts, spec.local_experts)
+        self._weight_staging = adapter.create_temp_buffers(self.staging_rows)
+        self._packed_fields = (
+            _PackedExpertFields.create(
+                self._weight_staging,
+                ordered=order_submissions,
+                send_rows=spec.local_experts,
+            )
+            if pack_small_fields
+            else None
+        )
+        # Ordered decode waits for submission. Keep it on the P2P path, as
+        # well as packed fields whose staging views are not dense rows.
+        self.use_all_to_all = (
+            not order_submissions
+            and not self.log_metrics
+            and self._packed_fields is None
+            and _use_layer_batches(world_size, ranks_per_node)
+        )
+        # Reserve one layer before KV sizing. The owner event fences its reuse
+        # after writes from the preceding layer have been enqueued.
+        self._routing_buffers = _RoutingTensors.allocate_layer(metadata)
+        # A loaded placement can have holes before the last populated slot.
+        initial_replicas = metadata.logical_to_all_physical_map_cpu
+        self._replica_width = populated_replica_width(initial_replicas)
+        # An initial mapping may expose only nearby replicas on this rank.
+        # Startup takes the union across ranks; install clears one layer at a time.
+        self.narrowed_replica_layers: set[int] = set()
+        if spec.dispatch_mode == "random":
+            visible_slots = (initial_replicas[..., : self._replica_width] >= 0).sum(
+                dim=(1, 2)
+            )
+            narrowed = (visible_slots < spec.physical_experts).nonzero().flatten()
+            self.narrowed_replica_layers.update(narrowed.tolist())
+        self.device = self._weight_staging[0].device
+        self.device_module = torch.get_device_module(self.device)
+        self._migration_stream = self.device_module.Stream(device=self.device)
+        self._owner_stream = self.device_module.current_stream()
+        self._owner_ready = self.device_module.Event()
+        self.order_submissions = order_submissions
+        self.use_prefill_admission = use_prefill_admission
+        self._routing_plan: _RoutingPlan | None = None
+        self.stage_seconds = self.install_enqueue_seconds = 0.0
+        self.interleaved_layers = 0
+
+    def planner(self, window: RecordedWindow):
+        self.stage_seconds = self.install_enqueue_seconds = 0.0
+        self.interleaved_layers = 0
+        self._owner_stream = self.device_module.current_stream()
+        # Only the root needs the reduced counts, until its D2H copy completes.
+        event_error = None
+        if self.rank == 0:
+            try:
+                self._owner_ready.record(self._owner_stream)
+            except Exception as error:
+                event_error = str(error)
+
+        device_window: RecordedWindow | None = window
+
+        def compute() -> PlacementRows | None:
+            nonlocal device_window
+            error = event_error
+            placement = None
+            if self.rank == 0 and error is None:
+                try:
+                    assert device_window is not None
+                    host_window = self._copy_window_to_host(device_window)
+                    device_window = None
+                    current = self.metadata.physical_to_logical_map_cpu
+                    placement = plan_migration(
+                        host_window,
+                        current,
+                        self.spec,
+                        self.ranks_per_node,
+                        self.layer_ids,
+                        num_logical_experts=self.metadata.num_logical_experts,
+                        narrowed_layers=self.narrowed_replica_layers,
+                    )
+                    if (
+                        placement is not None
+                        and self.staging_rows < self.spec.local_experts
+                    ):
+                        placement = split_placement(
+                            placement,
+                            current,
+                            self.spec.local_experts,
+                            self.staging_rows,
+                        )
+                except Exception as exc:
+                    error = str(exc)
+            return broadcast_placement(
+                placement,
+                error,
+                self.rank,
+                self.plan_group,
+                self.metadata.physical_to_logical_map_cpu.shape,
+                self.metadata.num_logical_experts,
+                header=self._plan_header,
+            )
+
+        return compute
+
+    def _copy_window_to_host(self, window: RecordedWindow) -> RecordedWindow:
+        assert window.slot_counts is not None
+        self.device_module.set_device(self.device)
+        with self.device_module.stream(self._migration_stream):
+            self._migration_stream.wait_event(self._owner_ready)
+            return window.map_counts(torch.Tensor.cpu)
+
+    def prepare(self, placement: PlacementRows | None) -> tuple[int, ...]:
+        if placement is None:
+            return ()
+        replica_table = placement.logical_to_physical
+        incoming_width = replica_table.size(-1)
+        # Include the previous populated columns so shrinking the active width
+        # overwrites stale replicas. The graph still points to the full table.
+        install_width = max(self._replica_width, incoming_width)
+        self._replica_width = install_width
+        num_logical = replica_table.size(1)
+        replica_buffer = self._routing_buffers.logical_to_physical
+        device_rows = self._routing_buffers._replace(
+            logical_to_physical=replica_buffer.view(-1)[
+                : num_logical * install_width
+            ].view(num_logical, install_width)
+        )
+        host_replica_table = replica_table
+        if incoming_width < install_width:
+            host_replica_table = torch.nn.functional.pad(
+                replica_table, (0, install_width - incoming_width), value=-1
+            )
+        static_dispatch = None
+        if device_rows.static_dispatch is not None:
+            # Without replicas the inverse table already gives the static pick.
+            static_dispatch = placement.local_dispatch
+            if static_dispatch is None:
+                static_dispatch = replica_table[..., 0]
+        # Pageable H2D blocks the worker on the current stream. Keep the plan
+        # pinned until the asynchronous routing copies have drained.
+        self.device_module.set_device(self.device)
+        pinned = _RoutingTensors(
+            physical_to_logical=placement.physical_to_logical,
+            logical_to_physical=host_replica_table,
+            replica_counts=(replica_table != -1).sum(dim=-1),
+            static_dispatch=static_dispatch,
+        ).pin_memory()
+        # Give successive installs of one layer distinct control votes. The
+        # low component (modulo num_layers) is the actual model layer.
+        steps = placement.layers
+        if self.staging_rows < self.spec.local_experts:
+            steps = tuple(
+                i * self.metadata.num_layers + layer for i, layer in enumerate(steps)
+            )
+        self._routing_plan = _RoutingPlan(
+            host_rows={step: pinned.row_at(i) for i, step in enumerate(steps)},
+            device_rows=device_rows,
+            last_step=steps[-1],
+        )
+        return steps
+
+    def _check_stream(self):
+        if self.device_module.current_stream() != self._owner_stream:
+            raise RuntimeError("EPLB target forwards changed their owning stream")
+
+    def record_source_ready(self) -> None:
+        self._check_stream()
+        # Reuse the event after the previous transfers finish and their writes
+        # are on the owner stream.
+        self._owner_ready.record(self._owner_stream)
+
+    def stage(
+        self, layer: int, submitted: Future[None] | None = None
+    ) -> WeightWriteback:
+        """Run on the migration worker. The forward thread owns the writeback."""
+        self.device_module.set_device(self.device)
+        start = time.perf_counter()
+        routing = self._routing_plan
+        assert routing is not None
+        host_rows = routing.host_rows[layer]
+        layer = layer % self.metadata.num_layers
+        # Keep the Work handles alive through stream completion.
+        work_handles: list[dist.Work] = []
+        with self.device_module.stream(self._migration_stream):
+            self._migration_stream.wait_event(self._owner_ready)
+            for destination, source in zip(routing.device_rows, host_rows, strict=True):
+                if destination is not None:
+                    assert source is not None
+                    destination.copy_(source, non_blocking=True)
+            write_weights = self._stage_weights(
+                layer, host_rows.physical_to_logical, work_handles
+            )
+            if submitted is not None:
+                submitted.set_result(None)
+            writeback = _make_layer_writeback(
+                self.metadata, layer, host_rows, routing.device_rows, write_weights
+            )
+            # The caller can install only after the stream and its Work handles drain.
+            self._migration_stream.synchronize()
+        self.stage_seconds += time.perf_counter() - start
+        return writeback
+
+    def _stage_weights(
+        self, layer: int, planned_layout: torch.Tensor, work_handles: list[dist.Work]
+    ) -> WeightWriteback:
+        old_layout = self.metadata.physical_to_logical_map_cpu[layer].tolist()
+        new_layout = planned_layout.tolist()
+        if old_layout == new_layout:
+            # A replica-order update only publishes the staged routing rows.
+            return lambda: None
+
+        comm_ranks = _make_comm_rank_lookup(
+            old_layout, new_layout, self.spec.local_experts
+        )
+        weights, staging = self.weights[layer], self._weight_staging
+        # Decide globally, including ranks with no sends or receives. For
+        # isolated moves avoid involving all peers in a collective per field.
+        if self.use_all_to_all and len(comm_ranks) >= self.world_size:
+            first = self.rank * self.spec.local_experts
+            slots = slice(first, first + self.spec.local_experts)
+            rows = stage_all_to_all(
+                weights,
+                staging,
+                old_layout[slots],
+                new_layout[slots],
+                comm_ranks,
+                self.rank,
+                self.world_size,
+                self.migration_group,
+            )
+            return _make_weight_writeback(weights, staging, rows)
+
+        return self._stage_p2p(
+            weights, old_layout, new_layout, comm_ranks, work_handles
+        )
+
+    def _stage_p2p(self, weights, old_layout, new_layout, comm_ranks, work_handles):
+        """Pack narrow fields and submit matching batches through the shared updater."""
+        staging = self._weight_staging
+        writeback_rows = []
+        send_fields, receive_buffers = weights, staging
+        packed = self._packed_fields
+        packed_for_local_copy = False
+        if packed is not None:
+            first = self.rank * self.spec.local_experts
+            local_slots = slice(first, first + self.spec.local_experts)
+            packed_for_local_copy = packed.pack_for_local_copies(
+                weights, old_layout[local_slots], new_layout[local_slots]
+            )
+            send_fields = [weights[i] for i in packed.direct_indices] + [
+                packed.send_buffer
+            ]
+            receive_buffers = packed.receive_buffers
+
+        batch_size = self.p2p_batch_size
+        order = None
+        if self.world_size == self.ranks_per_node:
+            order, batch_size = _hccl_batch_plan(
+                old_layout,
+                new_layout,
+                self.metadata.num_logical_experts,
+                self.world_size,
+                batch_size,
+                len(send_fields),
+                num_moving=len(comm_ranks),
+            )
+        self.interleaved_layers += order is not None
+        expert_order = order or range(len(old_layout))
+
+        def stage_transfers(p2p_op_infos, rows):
+            writeback_rows.extend(rows)
+            # A sender that had no local copies can defer packing until it has an isend.
+            if (
+                packed is not None
+                and not packed_for_local_copy
+                and any(op.op == dist.isend for _, ops in p2p_op_infos for op in ops)
+            ):
+                packed.pack(weights)
+            _submit_hccl_batches(p2p_op_infos, expert_order, batch_size, work_handles)
+
+        update_expert_weights_single_layer(
+            routed_experts_weights=send_fields,
+            temp_buffers=receive_buffers,
+            old_physical_to_logical_map=old_layout,
+            new_physical_to_logical_map=new_layout,
+            num_local_physical_experts=self.spec.local_experts,
+            num_gpu_per_node=self.ranks_per_node,
+            rank=self.rank,
+            world_size=self.world_size,
+            log_metrics=self.log_metrics,
+            group=self.migration_group,
+            comm_ranks=comm_ranks,
+            stage_transfers=stage_transfers,
+        )
+        return _make_weight_writeback(weights, staging, writeback_rows)
+
+    def install(self, layer: int, writeback: WeightWriteback) -> None:
+        self._check_stream()
+        start = time.perf_counter()
+        routing = self._routing_plan
+        assert routing is not None
+        step = layer
+        layer = step % self.metadata.num_layers
+        get_global_expert_distribution_recorder().before_layer_install(layer)
+        writeback()
+        self.narrowed_replica_layers.discard(layer)
+        if step == routing.last_step:
+            self._routing_plan = None
+        self.install_enqueue_seconds += time.perf_counter() - start
+
+    def synchronize(self):
+        # The coordinator joins the worker before draining both streams.
+        self._migration_stream.synchronize()
+        self._owner_stream.synchronize()
+        self._routing_plan = None
+
+    def staging_memory(self) -> tuple[int, int, int]:
+        """Return weight bytes, routing bytes, and the number of packed fields."""
+        weight_bytes = sum(tensor.nbytes for tensor in self._weight_staging)
+        routing_bytes = sum(
+            tensor.nbytes for tensor in self._routing_buffers if tensor is not None
+        )
+        packed = self._packed_fields
+        if packed is None:
+            return weight_bytes, routing_bytes, 0
+        return (
+            weight_bytes + packed.send_buffer.nbytes,
+            routing_bytes,
+            len(packed.packed_indices),
+        )
+
+    def allocate_warmup_buffers(self):
+        return _allocate_migration_warmup_buffers(self.world_size, self._weight_staging)
+
+    def open_transport(
+        self, cpu_timeout, hccl_timeout, hccl_options, tp_probe, warmup_buffers
+    ) -> None:
+        self.plan_group = dist.new_group(backend="gloo", timeout=cpu_timeout)
+        # Migration and foreground TP can be submitted in different orders.
+        self.migration_group = dist.new_group(
+            backend="hccl", timeout=hccl_timeout, pg_options=hccl_options
+        )
+        # Snapshots are submitted between epochs, after the previous transfers
+        # drain and before the next layer starts.
+        self.snapshot_group = self.migration_group
+        if tp_probe is not None:
+            self.snapshot_group = get_eplb_group()
+            dist.all_reduce(tp_probe, group=self.snapshot_group)
+        if warmup_buffers is not None:
+            # HCCL initializes each collective separately. Reuse the migration
+            # buffers before the first exchange, without reserving more HBM.
+            send, recv = warmup_buffers
+            if self.spec.source_groups == self.world_size:
+                all_gather_single(
+                    recv.view(torch.int64).flatten()[: self.world_size],
+                    send.view(torch.int64)[:1],
+                    group=self.snapshot_group,
+                )
+            dist.reduce(send.view(torch.int32), dst=0, group=self.snapshot_group)
+            if self.use_all_to_all:
+                warm_up_all_to_all(
+                    *warmup_buffers, self.world_size, self.migration_group
+                )
+            _warm_migration_group(self.migration_group, *warmup_buffers)
+
+    def close(self) -> None:
+        dist.destroy_process_group(self.migration_group)
+        dist.destroy_process_group(self.plan_group)

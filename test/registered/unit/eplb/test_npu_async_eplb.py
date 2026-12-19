@@ -1,0 +1,1505 @@
+"""CPU regressions for Ascend async EPLB planning and startup."""
+
+import os
+import unittest
+import weakref
+from concurrent.futures import Future, wait
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm
+from sglang.srt.hardware_backend.npu.eplb import coordinator, placement, transport
+from sglang.srt.hardware_backend.npu.eplb.placement import (
+    PlanningSpec,
+    RecordedWindow,
+    plan_migration,
+)
+from sglang.srt.hardware_backend.npu.eplb.weights import _PackedExpertFields
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestEplbControl(unittest.TestCase):
+    def test_gathered_vote_reuses_rows_and_broadcasts_mismatch(self):
+        group = Mock()
+        group.rank.return_value = 0
+        group.size.return_value = 4
+        control = transport.EplbControl(group, gather_votes=True)
+        peer = torch.tensor([3, -3, 2, -2, 7, -7, 1, 1])
+
+        def gather(flags, rows, *, dst, group):
+            for row in rows:
+                row.copy_(flags)
+            rows[-1].copy_(peer)
+
+        with (
+            patch.object(transport.dist, "gather", side_effect=gather),
+            patch.object(transport.dist, "broadcast") as broadcast,
+        ):
+            self.assertEqual(control.vote(3, 2, 7, True, False), (False, True))
+            peer[6:] = 0
+            self.assertEqual(control.vote(3, 2, 7, True, False), (True, False))
+            for column in (0, 2, 4):
+                peer[column] += 1
+                peer[column + 1] -= 1
+                with self.assertRaisesRegex(RuntimeError, "protocol boundaries"):
+                    control.vote(3, 2, 7, True, False)
+                peer[column] -= 1
+                peer[column + 1] += 1
+            self.assertEqual(broadcast.call_count, 5)
+
+
+class TestExpertFieldPacking(unittest.TestCase):
+    def test_replica_scatter_only_reuses_free_staging_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.weights import _prepare_scatter_slots
+
+        buffer = torch.arange(4).view(4, 1)
+        rows = [(0, 4), (0, 2), (1, 5), (1, 3)]
+        self.assertIsNone(_prepare_scatter_slots([buffer[:3]], rows))
+        self.assertIsNone(_prepare_scatter_slots([buffer], rows[:3] + [(3, 3)]))
+        self.assertEqual(buffer.flatten().tolist(), [0, 1, 2, 3])
+        self.assertEqual(_prepare_scatter_slots([buffer], rows), [4, 5, 2, 3])
+        self.assertEqual(buffer.flatten().tolist(), [0, 1, 0, 1])
+
+    def test_w4a8_receive_rows_retain_field_order(self):
+        # Two direct matrices interspersed with six scale and bias fields.
+        widths = (96, 36, 18, 18, 96, 40, 20, 20)
+        weights = [
+            torch.full((24, width * 1024), i, dtype=torch.uint8)
+            for i, width in enumerate(widths)
+        ]
+        staging = [torch.zeros_like(w) for w in weights]
+        self.assertIsNone(_PackedExpertFields.create(staging, ordered=True))
+        packed = _PackedExpertFields.create(staging, ordered=False)
+        self.assertEqual(packed.direct_indices, (0, 4))
+        self.assertEqual(packed.packed_indices, (1, 2, 3, 5, 6, 7))
+        packed.pack(weights)
+        packed.receive_buffers[-1][3].copy_(packed.send_buffer[2])
+        for i in packed.packed_indices:
+            self.assertTrue(torch.equal(staging[i][3], weights[i][2]))
+            self.assertFalse(staging[i][2].any())
+
+    def test_unified_packing_limits_the_whole_send_buffer(self):
+        staging = [torch.empty(33, 65536, dtype=torch.uint8) for _ in range(2)]
+        original = [field.data_ptr() for field in staging]
+        self.assertIsNone(_PackedExpertFields.create(staging, ordered=False))
+        self.assertEqual([field.data_ptr() for field in staging], original)
+
+
+class TestAsyncEplbPlanning(unittest.TestCase):
+    @staticmethod
+    def _plan_two_replicas(ordinary_peak, total):
+        # The 50 fixed hot steps already occupy the entire top 5% of this
+        # window. One ordinary step over the old peak would raise the P95.
+        current = torch.tensor([[0, 1, 0, 2]])
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek, "random")
+
+        counts = torch.tensor(
+            [[[ordinary_peak, 0, total - ordinary_peak, 0]]] * 950
+            + [[[0, total, 0, 0]]] * 50,
+            dtype=torch.int32,
+        )
+        return plan_migration(
+            RecordedWindow(slot_counts=counts),
+            current,
+            spec,
+            2,
+            (0,),
+            num_logical_experts=3,
+            narrowed_layers={0},
+        )
+
+    def test_dynamic_replica_checks_full_window_p95(self):
+        self.assertIsNone(self._plan_two_replicas(80, 128))
+        safer = self._plan_two_replicas(104, 128)
+        self.assertIsNotNone(safer)
+        self.assertEqual(safer.physical_to_logical.tolist(), [[0, 1, 0, 2]])
+        self.assertEqual(safer.logical_to_physical[0, 0].tolist(), [0, 2])
+
+    def test_dynamic_replica_bounds_correlated_source_draws(self):
+        # Aligned generators can repeat the first 201 draws across both
+        # sources. The independent bound used to admit this route-only plan.
+        self.assertIsNone(self._plan_two_replicas(311, 512))
+
+    def test_random_admission_uses_active_sources_per_step(self):
+        current = torch.arange(32).reshape(1, 32)
+        current[:, 2] = 0
+        current[:, 3:] -= 1
+        spec = PlanningSpec(32, 2, None, 1, EplbAlgorithm.deepseek, "random")
+        counts = torch.zeros(1000, 1, 32, dtype=torch.int32)
+        counts[:950, 0, 0] = 104
+        counts[:950, 0, 2] = 24
+        counts[950:, 0, 1] = 128
+        active_sources = torch.tensor([[2]] * 950 + [[16]] * 50)
+        args = (current, spec, 16, (0,))
+        kwargs = dict(num_logical_experts=31, narrowed_layers={0})
+        self.assertIsNone(
+            plan_migration(RecordedWindow(slot_counts=counts), *args, **kwargs)
+        )
+        plan = plan_migration(
+            RecordedWindow(slot_counts=counts, active_sources=active_sources),
+            *args,
+            **kwargs,
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.layers, (0,))
+
+    def test_balanced_single_copy_window_skips_solver(self):
+        current = torch.tensor([[2, 0, 3, 1]])
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        # Counts are unequal per expert, but each live rank gets eight.
+        counts = torch.tensor([[[5, 3, 1, 7]]], dtype=torch.int32).repeat(16, 1, 1)
+        with patch.object(PlanningSpec, "compute", autospec=True) as compute:
+            self.assertIsNone(
+                plan_migration(
+                    RecordedWindow(slot_counts=counts),
+                    current,
+                    spec,
+                    2,
+                    (0,),
+                    num_logical_experts=4,
+                )
+            )
+        compute.assert_not_called()
+
+    def test_charge_the_busiest_receiver_only_for_unique_local_plans(self):
+        old = torch.arange(8).repeat(3, 1)
+        target = old.clone()
+        target[0, [0, 4]] = target[0, [4, 0]]
+        target[1:, :4], target[1:, 4:] = old[1:, 4:], old[1:, :4]
+
+        # Ideal rank load is 400. Six saved assignments clear the five
+        # needed for one receive, but not the eight needed for four.
+        counts = torch.full((1, 3, 8), 100)
+        spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek)
+        observed, _ = placement._summarize_rank_loads(counts.numpy(), spec, (0, 1, 2))
+
+        def selected(charge):
+            return placement._select_layers_for_migration(
+                (0, 1, 2),
+                old,
+                target,
+                counts,
+                4,
+                {0: 6, 1: 6, 2: 10},
+                observed=observed,
+                charge_transfers=charge,
+            )
+
+        self.assertEqual(selected(True), (2, 0))
+        self.assertEqual(selected(False), (2, 0, 1))
+
+    def test_follow_a_moving_hotspot_in_physical_slot_order(self):
+        # Two hot logical experts start on the same rank. After each move,
+        # a different pair becomes hot at the first rank's current slots.
+        layout = torch.tensor([[0, 1, 2, 3]])
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        for _ in range(2):
+            hot = layout[0, :2]
+            observed = torch.ones(4, dtype=torch.int32)
+            observed[hot] = 30
+            counts = observed[layout].repeat(16, 1, 1)
+            plan = plan_migration(
+                RecordedWindow(slot_counts=counts),
+                layout,
+                spec,
+                2,
+                (0,),
+                num_logical_experts=4,
+            )
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.layers, (0,))
+            layout = plan.physical_to_logical
+            self.assertTrue(torch.equal(layout.sort().values, torch.arange(4)[None]))
+            # Use a fresh window with different counts for the same hot pair.
+            future = torch.ones(4, dtype=torch.int32)
+            future[hot] = 19
+            after = future[layout].view(2, 2).sum(dim=1)
+            self.assertEqual(after.tolist(), [20, 20])
+            self.assertIsNone(
+                plan_migration(
+                    RecordedWindow(slot_counts=future[layout].repeat(16, 1, 1)),
+                    layout,
+                    spec,
+                    2,
+                    (0,),
+                    num_logical_experts=4,
+                )
+            )
+
+    def test_sparse_window_keeps_only_eligible_layers_in_the_solver(self):
+        current = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]])
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        counts = torch.tensor([[[2, 2, 2, 2], [30, 10, 1, 1]]]).repeat(16, 1, 1)
+        with (
+            patch.object(
+                PlanningSpec, "compute", autospec=True, side_effect=PlanningSpec.compute
+            ) as solve,
+            patch.object(
+                placement, "_prefer_fewer_moves", wraps=placement._prefer_fewer_moves
+            ) as search,
+        ):
+            plan = plan_migration(
+                RecordedWindow(slot_counts=counts),
+                current,
+                spec,
+                2,
+                (0, 1),
+                num_logical_experts=4,
+            )
+
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.layers, (1,))
+        self.assertEqual(plan.physical_to_logical.shape, (1, 4))
+        self.assertEqual(solve.call_args.args[1].size(1), 1)
+        self.assertEqual(search.call_args.args[-1], (0,))
+
+    def test_empty_multi_node_window_skips_solver(self):
+        spec = PlanningSpec(4, 2, None, 2, EplbAlgorithm.deepseek)
+        current = torch.arange(4).view(1, 4)
+        with patch.object(PlanningSpec, "compute") as compute:
+            for steps in (0, 2):
+                window = RecordedWindow(torch.zeros(steps, 1, 4, dtype=torch.int32))
+                self.assertIsNone(
+                    plan_migration(
+                        window, current, spec, 1, (0,), num_logical_experts=4
+                    )
+                )
+            compute.assert_not_called()
+
+    def test_only_static_scalar_solvers_can_merge_steps(self):
+        current = torch.tensor([[0, 1, 2, 0]])
+        slots = torch.tensor([[[2, 1, 0, 3]], [[0, 1, 5, 2]]], dtype=torch.int32)
+        window = RecordedWindow(slots, slots.long())
+        per_step = torch.tensor([[[5, 1, 0]], [[2, 1, 5]]], dtype=torch.int32)
+
+        for algorithm, mode, expected in (
+            (EplbAlgorithm.deepseek, "static", per_step.sum(0, keepdim=True)),
+            (EplbAlgorithm.deepseek_vec, "static", per_step),
+            (EplbAlgorithm.deepseek, "random", per_step),
+        ):
+            with self.subTest(algorithm=algorithm, mode=mode):
+                spec = PlanningSpec(4, 2, None, 1, algorithm, mode)
+                torch.testing.assert_close(
+                    window.solver_counts(current, 3, spec), expected
+                )
+
+    def test_static_admission_preserves_seeded_picks_when_matching_slots(self):
+        from sglang.srt.eplb import expert_location as el
+
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1]] * 3)
+        target = torch.tensor(
+            [
+                [4, 0, 1, 5, 3, 2, 1, 0],
+                [4, 0, 1, 5, 3, 2, 1, 0],
+                [1, 0, 3, 2, 5, 4, 1, 0],
+            ]
+        )
+        inverse = torch.full((3, 6, 3), -1)
+        for layer, row in enumerate(target):
+            for expert in range(6):
+                slots = (row == expert).nonzero().flatten()
+                inverse[layer, expert, : len(slots)] = slots
+        counts = torch.zeros(2, 3, 8, dtype=torch.int32)
+        counts[:, :, 0] = 8
+        sources = torch.zeros(4, 3, 8, dtype=torch.long)
+        sources[0] = counts.sum(0)
+        spec = PlanningSpec(8, 2, None, 1, EplbAlgorithm.deepseek, "static")
+        with (
+            patch.object(el, "_prefer_same_node_experts", return_value=False),
+            patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+            patch.object(placement, "score_dispatch_migration", side_effect=[0, 2, 1]),
+            patch.object(
+                placement, "_align_placement", wraps=placement._align_placement
+            ) as align,
+        ):
+            plan = plan_migration(
+                RecordedWindow(counts, sources),
+                current,
+                spec,
+                4,
+                (0, 1, 2),
+                num_logical_experts=6,
+            )
+            # The first layer is rejected and the last only permutes local rows.
+            self.assertEqual(align.call_args.kwargs["layer_ids"], (1, 2))
+            self.assertEqual(plan.layers, (1,))
+            self.assertEqual(plan.physical_to_logical[0, :2].tolist(), [0, 4])
+            expected = inverse.clone()
+            expected[1] = plan.logical_to_physical[0]
+            picks = el.compute_logical_to_rank_dispatch_physical_map(
+                expected, 4, 8, None
+            )
+            self.assertTrue(torch.equal(plan.static_dispatch[0], picks[1]))
+            self.assertTrue(
+                torch.equal(
+                    plan.physical_to_logical[0, picks[1]],
+                    torch.arange(6)[:, None].expand(6, 4),
+                )
+            )
+
+    def test_static_peak_handles_missing_ranks_and_split_slots(self):
+        from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
+            _static_rank_peak_bound,
+        )
+
+        # Slot zero is shared between destinations 1 and 3. Destination 2
+        # receives nothing. The second step exceeds the first source's cap.
+        slots = torch.tensor([[2, 3, 0], [7, 1, 0]], dtype=torch.int32).numpy()
+        destinations = torch.tensor([[1, 3, 2], [3, 3, 2]]).numpy()
+        sources = torch.tensor([[3, 4, 0], [6, 0, 0]]).numpy()
+        peak = _static_rank_peak_bound(slots, destinations, sources, 4)
+        self.assertEqual(peak.tolist(), [5, 7])
+        sources.fill(0)
+        self.assertFalse(_static_rank_peak_bound(slots, destinations, sources, 4).any())
+
+
+class TestAsyncEplbMemory(unittest.TestCase):
+    def test_reserve_all_redundant_slots_for_one_expert(self):
+        from sglang.srt.eplb import expert_location as el
+        from sglang.srt.hardware_backend.npu.eplb import runtime
+
+        physical = torch.tensor([[0, 1, 2, 3, 0, 1]])
+        initial = torch.tensor([[[0, 4], [1, 5], [2, -1], [3, -1]]])
+        with patch.object(el, "get_exec") as config:
+            moe = config.return_value.moe
+            moe.ep_dispatch_algorithm = "dynamic"
+            moe.eplb_async_rebalance = False
+            full = el.ExpertLocationMetadata._init_raw(2, physical, initial)
+            self.assertEqual(full.logical_to_all_physical_map.size(-1), 6)
+            moe.eplb_async_rebalance = True
+            meta = el.ExpertLocationMetadata._init_raw(2, physical, initial)
+            unique = el.ExpertLocationMetadata._init_raw(
+                2, physical[:, :4], initial[:, :, :1]
+            )
+            self.assertEqual(unique.logical_to_all_physical_map.size(-1), 1)
+            wider = torch.tensor(
+                [[[0, -1, -1, 4], [1, 5, -1, -1], [2, -1, -1, -1], [3, -1, -1, -1]]]
+            )
+            loaded = el.ExpertLocationMetadata._init_raw(2, physical, wider)
+            self.assertTrue(torch.equal(loaded.logical_to_all_physical_map, wider))
+        slots = meta.logical_to_all_physical_map
+        self.assertEqual(slots.size(-1), 3)
+        original = slots.data_ptr()
+        staging = runtime._RoutingTensors.allocate_layer(meta)
+        for layout, inverse in [
+            ([0, 1, 2, 3, 2, 2], [[0, -1, -1], [1, -1, -1], [2, 4, 5], [3, -1, -1]]),
+            ([0, 1, 2, 3, 0, 1], [[0, 4, -1], [1, 5, -1], [2, -1, -1], [3, -1, -1]]),
+        ]:
+            expected = torch.tensor(inverse)
+            staging.physical_to_logical.copy_(torch.tensor(layout))
+            staging.logical_to_physical.copy_(expected)
+            staging.replica_counts.copy_((expected >= 0).sum(-1))
+            before = slots.clone()
+            write_weights = Mock()
+            publish = runtime._make_layer_writeback(
+                meta, 0, staging, staging, write_weights
+            )
+            # The first forward may create this cache after staging.
+            cache, counts = meta.mega_gate_maps("dynamic")
+            write_weights.assert_not_called()
+            self.assertTrue(torch.equal(slots, before))
+            publish()
+            write_weights.assert_called_once_with()
+            self.assertEqual(slots.data_ptr(), original)
+            self.assertEqual(
+                cache.data_ptr(), meta.mega_gate_maps("dynamic")[0].data_ptr()
+            )
+            self.assertTrue(torch.equal(slots[0], expected))
+            self.assertTrue(torch.equal(cache[0], expected))
+            self.assertTrue(torch.equal(counts[0], (expected >= 0).sum(-1)))
+
+    def test_warmup_reuses_disjoint_staging_rows(self):
+        field = torch.zeros(5, 16, dtype=torch.uint8)
+        strided = torch.zeros(5, 32, dtype=torch.uint8)[:, ::2]
+        with patch.object(transport, "_EPLB_WARMUP_BYTES_PER_PEER", 16):
+            send, recv = transport._allocate_migration_warmup_buffers(
+                4, [strided, field[1:], field[:3], field]
+            )
+        send.fill_(1)
+        for i, row in enumerate(recv):
+            row.fill_(i + 2)
+        self.assertEqual(send.shape, (16,))
+        self.assertEqual(recv.shape, (3, 16))
+        self.assertTrue(torch.equal(field[:, 0], torch.tensor([1, 2, 3, 4, 0])))
+        self.assertFalse(strided.any())
+        # No full-sized field (or synchronous startup) keeps the dedicated allocation.
+        with patch.object(
+            transport.torch, "empty", side_effect=[send, recv]
+        ) as allocate:
+            transport._allocate_migration_warmup_buffers(4, [field[:3]])
+            self.assertEqual(allocate.call_count, 2)
+
+
+class TestBoundedEplbStaging(unittest.TestCase):
+    def test_rotating_a_cut_avoids_a_third_install(self):
+        from sglang.srt.hardware_backend.npu.eplb.bounded import _transitions
+
+        # The first three slots belong to rank 0, the last three to rank 1.
+        # Starting the six-cycle at slot 0 fills rank 0 before reaching rank 1.
+        old = list(range(6))
+        target = old[1:] + old[:1]
+        (middle,) = _transitions(old, target, local=3, limit=2)
+        self.assertCountEqual(middle, old)
+        for a, b in ((old, middle), (middle, target)):
+            for start in (0, 3):
+                changes = sum(a[j] != b[j] for j in range(start, start + 3))
+                self.assertLessEqual(changes, 2)
+
+    def test_split_cycle_preserves_coverage_and_final_replica_order(self):
+        from sglang.srt.eplb import expert_location as el
+        from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
+
+        # A full-rank change including retirement of a copy of 0 and creation of 4.
+        current = torch.tensor([[0, 1, 2, 3, 4, 5, 0, 1]])
+        target = torch.tensor([[2, 3, 4, 5, 1, 0, 1, 4]])
+        inverse = torch.tensor([[[5, -1], [6, 4], [0, -1], [1, -1], [7, 2], [3, -1]]])
+        picks = inverse[..., :1].expand(-1, -1, 2)
+        plan = placement.MigrationPlacement((0,), target, inverse, picks)
+        with patch.object(el, "_prefer_same_node_experts", return_value=False):
+            result = split_placement(plan, current, local=4, limit=2)
+        self.assertGreater(len(result.layers), 1)
+        previous = current[0]
+        for row, replicas, dispatch in zip(*result[1:], strict=True):
+            self.assertLessEqual(int((row != previous).view(2, 4).sum(1).max()), 2)
+            self.assertTrue((dispatch >= 0).all())
+            self.assertTrue(
+                torch.equal(row[dispatch], torch.arange(6)[:, None].expand(-1, 2))
+            )
+            for expert, slots in enumerate(replicas):
+                self.assertCountEqual(
+                    slots[slots >= 0].tolist(),
+                    (row == expert).nonzero().flatten().tolist(),
+                )
+            previous = row
+        self.assertTrue(torch.equal(previous, target[0]))
+        self.assertTrue(torch.equal(result.logical_to_physical[-1, :, :2], inverse[0]))
+        self.assertTrue(torch.equal(result.static_dispatch[-1], picks[0]))
+        with self.assertRaisesRegex(ValueError, "two rows"):
+            split_placement(plan, current, local=4, limit=1)
+
+    def test_compact_rows_stage_before_local_swap(self):
+        from sglang.srt.eplb.expert_location_updater import (
+            update_expert_weights_single_layer,
+        )
+        from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
+
+        weight = torch.arange(4, dtype=torch.uint8).view(4, 1)
+        buffers = [torch.empty(2, 1, dtype=torch.uint8)]
+        staged = []
+
+        def stage(ops, rows):
+            staged.extend(rows)
+
+        def run(target):
+            update_expert_weights_single_layer(
+                [weight],
+                buffers,
+                [0, 1, 2, 3],
+                target,
+                4,
+                1,
+                0,
+                1,
+                stage_transfers=stage,
+            )
+
+        run([0, 3, 2, 1])
+        self.assertEqual(staged, [(0, 1), (1, 3)])
+        self.assertEqual(weight.flatten().tolist(), [0, 1, 2, 3])
+        _make_weight_writeback([weight], buffers, staged)()
+        self.assertEqual(weight.flatten().tolist(), [0, 3, 2, 1])
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            run([1, 2, 3, 0])
+
+    def test_packing_retains_full_send_capacity(self):
+        fields = [
+            torch.arange(16, dtype=torch.uint8).view(4, 4),
+            torch.arange(8, dtype=torch.uint8).view(4, 2),
+        ]
+        staging = [torch.empty_like(field[:2]) for field in fields]
+        packed = _PackedExpertFields.create(staging, ordered=False, send_rows=4)
+        packed.pack(fields)
+        self.assertEqual(packed.receive_buffers[-1].size(0), 2)
+        self.assertTrue(torch.equal(packed.send_buffer, torch.cat(fields, 1)))
+
+    def test_dump_across_repeated_installs_and_ring_wrap(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        acc = object.__new__(manager._AsyncStatAccumulator)
+        buffer = manager._CircularBuffer((1, 3), 3, torch.int32, "cpu")
+        acc._global_physical_count_of_buffered_step = buffer
+        layout = torch.tensor([[0, 1, 2]])
+        acc._expert_location_metadata = SimpleNamespace(
+            physical_to_logical_map_cpu=layout,
+            physical_to_logical_map=layout,
+            num_layers=1,
+            num_logical_experts=3,
+        )
+        acc._previous_layouts = []
+        acc.window_samples = 0
+        for i in range(4):
+            buffer.append(torch.tensor([[i + 1, 0, 0]], dtype=torch.int32))
+            acc.window_samples += 1
+            if i in (1, 2):
+                acc.before_layer_install(0)
+                layout.copy_(layout.roll(-1, dims=1))
+        self.assertEqual(
+            acc._logical_counts(buffer.get_all()).squeeze(1).tolist(),
+            [[0, 0, 4], [2, 0, 0], [0, 3, 0]],
+        )
+
+
+class TestAsyncEplbTransport(unittest.TestCase):
+    def test_single_row_rotation_needs_no_gather_indices(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+
+        # Ranks 0 and 1 swap one expert each. Rank 2 still joins the collective.
+        peers = transport._make_comm_rank_lookup([0, 1, 2], [1, 0, 2], 1)
+        for rank, target in enumerate((1, 0, 2)):
+            weight = torch.full((1, 4), rank, dtype=torch.uint8)
+            buffer = torch.empty_like(weight)
+            with (
+                patch.object(exchange.torch, "tensor", side_effect=AssertionError),
+                patch.object(exchange.dist, "all_to_all_single") as transfer,
+            ):
+                rows = exchange.stage_all_to_all(
+                    [weight], [buffer], [rank], [target], peers, rank, 3, None
+                )
+            transfer.assert_called_once()
+            recv, send, rx, tx = transfer.call_args.args
+            self.assertEqual(rx, tx)
+            self.assertEqual(len(send), len(recv))
+            if rank == 2:
+                self.assertEqual(len(send), 0)
+                self.assertEqual(rows, [])
+            else:
+                self.assertEqual(send.data_ptr(), weight.data_ptr())
+                self.assertEqual(rows, [(0, 0)])
+
+    def test_exchange_rejects_insufficient_staging_capacity(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        old = list(range(24))
+        new = old[3:] + old[:3]
+        peers = transport._make_comm_rank_lookup(old, new, 3)
+        with self.assertRaisesRegex(ValueError, "incoming experts"):
+            _plan_exchange(old[:3], new[:3], peers, 0, 8, 2)
+        with self.assertRaisesRegex(ValueError, "local experts"):
+            _plan_exchange(old[:3], [1, 2, 0], {}, 0, 8, 2)
+
+    def test_exchange_interleaves_large_and_small_peer_queues(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _ordered_moves
+
+        peers = {e: ([0], [1]) for e in range(4)}
+        peers[4] = ([0], [2])
+        peers[5] = ([3], [2])
+        moves, remaining = _ordered_moves(peers, 8, by_pair=True)
+        self.assertEqual(remaining, [5, 0, 0, 1, 0, 0, 0, 0])
+        self.assertEqual([e for _, _, _, e in moves], [0, 1, 4, 5, 2, 3])
+        shuffled = dict(reversed(list(peers.items())))
+        self.assertEqual(_ordered_moves(shuffled, 8, by_pair=True)[0], moves)
+
+    def test_busy_sender_keeps_staging_space_for_outgoing_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        # Every peer sends to rank zero. Greedily accepting those receives
+        # would leave rank zero sending a single live row each round.
+        world, local = 8, 26
+        old = list(range(world * local))
+        new = old.copy()
+        for slot in range(local):
+            row, peer = divmod(slot, world - 1)
+            other = (peer + 1) * local + row
+            new[slot], new[other] = old[other], old[slot]
+        peers = transport._make_comm_rank_lookup(old, new, local)
+        steps, indices, _, rows = _plan_exchange(
+            old[:local], new[:local], peers, 0, world, local
+        )
+        self.assertLessEqual(len(steps), 5)
+        self.assertEqual(sorted(indices), list(range(local)))
+        self.assertEqual(sorted(dst for _, dst in rows), list(range(local)))
+        for step in steps:
+            count = sum(step.send_splits)
+            if count > 1:
+                self.assertLessEqual(step.recv_rows.stop + count, local)
+
+    def test_exchange_reuses_only_unfilled_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        # Replay the wire order independently of the planner. Include idle
+        # peers, replicated sources and destinations, and a full rotation.
+        rng = torch.Generator().manual_seed(42)
+        world, local = 8, 12
+        old = [i % 80 for i in range(world * local)]
+        for capacity in (2, 5, local):
+            for trial in range(16):
+                new = old.copy()
+                if trial == 0 and capacity == local:
+                    new = old[local:] + old[:local]
+                else:
+                    slots = [
+                        r * local + j
+                        for r in range(world - trial % 4)
+                        for j in torch.randperm(local, generator=rng)[
+                            :capacity
+                        ].tolist()
+                    ]
+                    for slot, i in zip(
+                        slots,
+                        torch.randperm(len(slots), generator=rng).tolist(),
+                        strict=True,
+                    ):
+                        new[slot] = old[slots[i]]
+                    if new.count(new[slots[-1]]) > 1:
+                        new[slots[-1]] = new[slots[0]]
+                peers = transport._make_comm_rank_lookup(old, new, local)
+                rank_rows = [slice(r * local, (r + 1) * local) for r in range(world)]
+                plans = [
+                    _plan_exchange(old[s], new[s], peers, r, world, capacity)
+                    for r, s in enumerate(rank_rows)
+                ]
+                staged = [[] for _ in plans]
+                for steps in zip(*(plan[0] for plan in plans), strict=True):
+                    for src, step in enumerate(steps):
+                        send = plans[src][1][step.send_rows]
+                        if len(send) > 1:
+                            self.assertLessEqual(
+                                step.recv_rows.stop + len(send), capacity
+                            )
+                        self.assertEqual(sum(step.send_splits), len(send))
+                        offset = 0
+                        for dst, count in enumerate(step.send_splits):
+                            self.assertEqual(count, steps[dst].recv_splits[src])
+                            staged[dst].extend(
+                                old[src * local + i]
+                                for i in send[offset : offset + count]
+                            )
+                            offset += count
+                for r, (_, indices, start, rows) in enumerate(plans):
+                    live = old[rank_rows[r]]
+                    staged[r].extend(live[i] for i in indices[start:])
+                    self.assertLessEqual(len(staged[r]), capacity)
+                    for src, dst in rows:
+                        live[dst] = staged[r][src]
+                    self.assertEqual(live, new[rank_rows[r]])
+
+    def test_only_index_experts_gaining_remote_owners(self):
+        # Expert 0 leaves rank 0, stays on rank 2, and gains ranks 1 and 3.
+        # Duplicate slots on rank 1 must share a single receive.
+        old = [0, 1, 2, 3, 4, 3, 0, 5, 6, 7, 7, 8]
+        new = [2, 1, 4, 0, 3, 0, 5, 0, 6, 7, 0, 8]
+        self.assertEqual(
+            transport._make_comm_rank_lookup(old, new, 3),
+            {0: ([0, 2], [1, 3]), 4: ([1], [0])},
+        )
+        self.assertEqual(transport._make_comm_rank_lookup([0, 1], [1, 0], 2), {})
+
+    def test_single_batch_respects_topology_device_and_override(self):
+        chunk = transport.envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE
+        with (
+            patch.dict(os.environ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_ascend_950", return_value=True
+            ) as a5,
+        ):
+            os.environ.pop(chunk.name, None)
+            self.assertEqual(transport._hccl_batch_size(8, 8, 400), 400)
+            self.assertEqual(transport._hccl_batch_size(8, 4, 400), 32)
+            self.assertEqual(transport._hccl_batch_size(8, 8, 912), 912)
+            self.assertEqual(transport._hccl_batch_size(4, 4, 200), 32)
+            with chunk.override(32):
+                self.assertFalse(transport._use_layer_batches(8, 8))
+                self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
+            with chunk.override(0), self.assertRaisesRegex(ValueError, "positive"):
+                transport._hccl_batch_size(8, 8, 400)
+            a5.return_value = False
+            self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
+
+    def test_batch_budget_counts_sends_and_receives_per_rank(self):
+        # A dense rotation sends and receives all 114 local rows per rank.
+        # A single swap uses the same weights, but only two rows per peer.
+        old = [i % 896 for i in range(912)]
+        dense = old[114:] + old[:114]
+        sparse = old.copy()
+        sparse[0], sparse[114] = sparse[114], sparse[0]
+        plan = transport._hccl_batch_plan
+        with patch.object(transport, "_hccl_endpoint_rows") as count_rows:
+            self.assertEqual(
+                plan(old, sparse, 896, 8, 912, 12, num_moving=2), (None, 912)
+            )
+            count_rows.assert_not_called()
+        self.assertEqual(plan(old, dense, 896, 8, 912, 4), (None, 912))
+        order, size = plan(old, dense, 896, 8, 912, 12)
+        self.assertIsNone(order)
+        self.assertLess(size, 912)
+        for start in range(0, 896, size):
+            for rank in range(8):
+                slots = slice(rank * 114, (rank + 1) * 114)
+                moved = set(old[slots]) ^ set(dense[slots])
+                rows = sum(start <= e < start + size for e in moved)
+                self.assertLessEqual(rows * 12, transport._HCCL_BATCH_OP_LIMIT)
+
+    def test_batch_budget_counts_fanout_to_new_replica_owners(self):
+        old = [0, 1, 1, 2, 1, 3, 1, 4, 1, 5, 1, 6, 1, 7, 1, 8]
+        new = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8]
+        sends, receives = transport._hccl_endpoint_rows(old, new, 8, 9)
+        self.assertEqual(sends[0, 0], 7)
+        self.assertEqual(receives[:, 0].sum(), 7)
+
+    def test_only_cap_single_host_migration_buffers(self):
+        from sglang.srt.hardware_backend.npu.eplb.startup import _migration_buffer_mib
+
+        for value, local, remote in (("400", 32, 400), ("16", 16, 16), ("", 32, 64)):
+            with self.subTest(value=value), patch.dict(os.environ, HCCL_BUFFSIZE=value):
+                self.assertEqual(_migration_buffer_mib(1), local)
+                self.assertEqual(_migration_buffer_mib(2), remote)
+                self.assertEqual(os.environ["HCCL_BUFFSIZE"], value)
+        with patch.dict(os.environ, HCCL_BUFFSIZE="0"), self.assertRaises(ValueError):
+            _migration_buffer_mib(1)
+
+    def test_snapshot_reuses_a_warmed_group(self):
+        from sglang.srt.hardware_backend.npu.eplb import runtime
+
+        plan, migration, tp = object(), object(), object()
+        send = torch.arange(64, dtype=torch.uint8)
+        for probe in (None, torch.zeros(1, dtype=torch.int32)):
+            worker = object.__new__(runtime.NpuEplbRuntime)
+            worker.use_all_to_all = probe is not None
+            worker.world_size = 8
+            recv = torch.empty(7, 64, dtype=torch.uint8)
+            worker.spec = SimpleNamespace(source_groups=8)
+            with (
+                self.subTest(warm_tp=probe is not None),
+                patch.object(
+                    runtime.dist, "new_group", side_effect=[plan, migration] * 2
+                ),
+                patch.object(runtime, "get_eplb_group", return_value=tp),
+                patch.object(runtime.dist, "all_reduce") as reduce,
+                patch.object(runtime.dist, "reduce") as to_root,
+                patch.object(runtime, "all_gather_single") as gather,
+                patch.object(runtime.dist, "all_to_all_single") as exchange,
+                patch.object(runtime, "_warm_migration_group") as warm,
+            ):
+                worker.open_transport(None, None, None, probe, (send, recv))
+                warm.assert_called_once_with(migration, send, recv)
+                if worker.use_all_to_all:
+                    exchange.assert_called_once()
+                    out, src, rx, tx = exchange.call_args.args
+                    self.assertEqual(out.data_ptr(), recv.data_ptr())
+                    self.assertIs(src, send)
+                    self.assertEqual(rx, [8] * 8)
+                    self.assertEqual(rx, tx)
+                    self.assertIs(exchange.call_args.kwargs["group"], migration)
+                    self.assertTrue(torch.equal(recv[0], send.roll(32)))
+                else:
+                    exchange.assert_not_called()
+                to_root.assert_called_once()
+                payload = to_root.call_args.args[0]
+                self.assertEqual(payload.dtype, torch.int32)
+                self.assertEqual(payload.data_ptr(), send.data_ptr())
+                self.assertEqual(
+                    to_root.call_args.kwargs, {"dst": 0, "group": worker.snapshot_group}
+                )
+                gather.assert_called_once()
+                out, local = gather.call_args.args
+                self.assertEqual(out.data_ptr(), recv.data_ptr())
+                self.assertEqual(local.data_ptr(), send.data_ptr())
+                self.assertEqual(out.numel(), local.numel() * worker.world_size)
+                self.assertIs(gather.call_args.kwargs["group"], worker.snapshot_group)
+                if probe is None:
+                    reduce.assert_not_called()
+                    self.assertIs(worker.snapshot_group, migration)
+                else:
+                    reduce.assert_called_once_with(probe, group=tp)
+                    self.assertIs(worker.snapshot_group, tp)
+                worker.spec.source_groups = 0
+                to_root.reset_mock()
+                gather.reset_mock()
+                worker.open_transport(None, None, None, probe, (send, recv))
+                gather.assert_not_called()
+                to_root.assert_called_once()
+
+
+class TestAsyncEplbSnapshot(unittest.TestCase):
+    def test_snapshot_group_does_not_replace_live_metrics_group(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        tp, migration = object(), object()
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator._communication_group = tp
+        accumulator._enable = False
+        accumulator._previous_layouts = []
+        accumulator.window_samples = 3
+        buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+        for index in range(3):
+            buffer.append(torch.full((1, 4), index + 1, dtype=torch.int32))
+        accumulator._global_physical_count_of_buffered_step = buffer
+        counts = buffer.get_all()
+        expected = counts.clone()
+        vote = Mock(return_value=(True, False))
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek, "static")
+        with (
+            torch.inference_mode(),
+            patch.object(manager, "all_gather_single") as gather,
+            patch.multiple(
+                manager.dist,
+                get_rank=Mock(return_value=0),
+                get_world_size=Mock(return_value=2),
+                reduce=Mock(),
+            ),
+        ):
+            snapshot = accumulator.take_rebalance_snapshot(
+                spec,
+                lambda _: True,
+                vote,
+                migration,
+                enough_samples=True,
+            )
+            manager.dist.reduce.assert_called_once_with(counts, dst=0, group=migration)
+            gather.assert_called_once()
+            out, local = gather.call_args.args
+            self.assertIs(out, snapshot.source_totals)
+            self.assertIs(gather.call_args.kwargs["group"], migration)
+            self.assertEqual(out.shape, (2, 1, 4))
+            self.assertEqual(local.dtype, torch.int64)
+            self.assertTrue(torch.equal(local, expected.sum(dim=0)))
+        self.assertIs(accumulator._communication_group, tp)
+        vote.assert_called_once_with(
+            coordinator.ControlPoint.SNAPSHOT_PREPARE, True, False
+        )
+        self.assertIs(snapshot.slot_counts, counts)
+        fresh = accumulator._global_physical_count_of_buffered_step
+        self.assertEqual(accumulator.window_samples, 0)
+        self.assertEqual(fresh._curr_index, 1)
+        self.assertFalse(fresh.get_all().any())
+        fresh.append(torch.ones(1, 4, dtype=torch.int32))
+        self.assertTrue(torch.equal(snapshot.slot_counts, expected))
+
+    def test_node_histograms_reduce_contributions_from_ranks_on_the_same_node(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        spec = PlanningSpec(8, 2, None, 2, EplbAlgorithm.deepseek)
+        counts = torch.full((2, 1, 8), 2**30, dtype=torch.int32)
+        with patch.object(manager.dist, "get_world_size", return_value=4):
+            window, local = accumulator._prepare_snapshot(counts, spec, 3, object())
+        self.assertIsNone(local)
+        self.assertIsNone(window.slot_counts)
+        self.assertFalse(window.source_totals[0].any())
+        self.assertTrue(torch.equal(window.source_totals[1], counts.sum(dim=0)))
+
+    def test_nonroot_rotates_utilization_history_only_after_global_admission(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator._enable = True
+        accumulator.window_sizes = (2,)
+        accumulator._history = manager._DequeCollection(accumulator.window_sizes)
+        accumulator._history.append(0.5)
+        accumulator._reset_server_log_history = False
+        accumulator._previous_layouts = []
+        accumulator.window_samples = 1
+        buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
+        buffer.append(torch.ones(1, 4, dtype=torch.int32))
+        accumulator._global_physical_count_of_buffered_step = buffer
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        vote = Mock(side_effect=[(False, False), (True, False)])
+        args = (spec, lambda _: True, vote, object())
+        with (
+            patch.object(manager, "get_exec") as config,
+            patch.multiple(manager.dist, get_rank=Mock(return_value=1), reduce=Mock()),
+        ):
+            config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 1.0
+            take = accumulator.take_rebalance_snapshot
+            self.assertIsNone(take(*args, enough_samples=True))
+            self.assertEqual(accumulator._history.mean(), {2: 0.5})
+            self.assertFalse(accumulator._reset_server_log_history)
+            self.assertIs(accumulator._global_physical_count_of_buffered_step, buffer)
+            self.assertEqual(accumulator.window_samples, 1)
+            snapshot = take(*args, enough_samples=True)
+            manager.dist.reduce.assert_called_once_with(
+                buffer.get_all(), dst=0, group=args[-1]
+            )
+
+        self.assertIsNone(snapshot.slot_counts)
+        self.assertEqual(accumulator._history.mean(), {})
+        self.assertTrue(accumulator._reset_server_log_history)
+        self.assertEqual(accumulator.window_samples, 0)
+        self.assertIsNot(accumulator._global_physical_count_of_buffered_step, buffer)
+
+    def test_large_snapshot_all_reduces_counts_but_only_planner_keeps_them(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        spec = PlanningSpec(912, 114, None, 1, EplbAlgorithm.deepseek)
+        for rank in (0, 1):
+            accumulator = object.__new__(manager._AsyncStatAccumulator)
+            accumulator._enable = False
+            accumulator._previous_layouts = []
+            accumulator.window_samples = 100
+            buffer = manager._CircularBuffer((93, 912), 100, torch.int32, "meta")
+            accumulator._global_physical_count_of_buffered_step = buffer
+            group = object()
+            with patch.multiple(
+                manager.dist,
+                get_rank=Mock(return_value=rank),
+                all_reduce=Mock(),
+                reduce=Mock(),
+            ):
+                snapshot = accumulator.take_rebalance_snapshot(
+                    spec,
+                    None,
+                    Mock(return_value=(True, False)),
+                    group,
+                    enough_samples=True,
+                )
+                manager.dist.all_reduce.assert_called_once_with(
+                    buffer.get_all(), group=group
+                )
+                manager.dist.reduce.assert_not_called()
+            self.assertIs(snapshot.slot_counts, buffer.get_all() if rank == 0 else None)
+
+    def test_incomplete_snapshot_keeps_all_recorders_and_skips_device_collectives(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        for gated in (False, True):
+            for local_ready in (False, True):
+                with self.subTest(gated=gated, local_ready=local_ready):
+                    accumulator = object.__new__(manager._AsyncStatAccumulator)
+                    accumulator._enable = gated
+                    accumulator._previous_layouts = []
+                    counts = torch.ones(2, 1, 4, dtype=torch.int32)
+                    accumulator._global_physical_count_of_buffered_step = (
+                        SimpleNamespace(
+                            get_all=Mock(return_value=counts), _curr_index=0
+                        )
+                    )
+                    accumulator.reset = Mock()
+                    vote = Mock(return_value=(False, False))
+                    spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+                    with (
+                        patch.object(manager, "get_exec") as config,
+                        patch.object(manager, "all_gather_single") as gather,
+                        patch.multiple(
+                            manager.dist,
+                            get_rank=Mock(return_value=1),
+                            reduce=Mock(),
+                            all_reduce=Mock(),
+                        ),
+                    ):
+                        config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 0.9
+                        self.assertIsNone(
+                            accumulator.take_rebalance_snapshot(
+                                spec,
+                                lambda _: True,
+                                vote,
+                                object(),
+                                enough_samples=local_ready,
+                            )
+                        )
+                        manager.dist.reduce.assert_not_called()
+                        manager.dist.all_reduce.assert_not_called()
+                        gather.assert_not_called()
+                    point = coordinator.ControlPoint
+                    vote.assert_called_once_with(
+                        point.RECORDER_WINDOW if gated else point.SNAPSHOT_PREPARE,
+                        local_ready,
+                        False,
+                    )
+                    accumulator.reset.assert_not_called()
+                    self.assertTrue((counts == 1).all())
+
+    def test_rejected_snapshot_discards_the_window_or_fails_closed(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        point = coordinator.ControlPoint
+        for reset_failed in (False, True):
+            with self.subTest(reset_failed=reset_failed):
+                accumulator = object.__new__(manager._AsyncStatAccumulator)
+                accumulator._enable = False
+                accumulator._previous_layouts = []
+                buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+                buffer.append(torch.ones(1, 4, dtype=torch.int32))
+                accumulator._global_physical_count_of_buffered_step = buffer
+                # Peer preparation failed. All ranks must agree on the reset.
+                vote = Mock(side_effect=[(False, True), (not reset_failed, False)])
+                spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+                with patch.multiple(
+                    manager.dist,
+                    get_rank=Mock(return_value=1),
+                    reduce=Mock(),
+                    all_reduce=Mock(),
+                ):
+                    args = (spec, lambda _: True, vote, object())
+                    take = accumulator.take_rebalance_snapshot
+                    if reset_failed:
+                        with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                            take(*args, enough_samples=True)
+                    else:
+                        self.assertIsNone(take(*args, enough_samples=True))
+                    manager.dist.reduce.assert_not_called()
+                    manager.dist.all_reduce.assert_not_called()
+                self.assertFalse(buffer.get_all().any())
+                self.assertEqual(
+                    [call.args[0] for call in vote.call_args_list],
+                    [point.SNAPSHOT_PREPARE, point.SNAPSHOT_COMPLETE],
+                )
+
+
+class TestAsyncEplbPlanExchange(unittest.TestCase):
+    def test_placement_preserves_holes_and_trims_only_changed_layers(self):
+        from sglang.srt.hardware_backend.npu.eplb import plan_exchange
+
+        physical = torch.tensor([[0, 1, 0, 1], [0, 1, 0, 1]])
+        logical = torch.tensor(
+            [[[0, -1, -1, 2], [1, 3, -1, -1]], [[0, -1, 2, -1], [1, 3, -1, -1]]]
+        )
+        plan = placement.MigrationPlacement((1,), physical[1:], logical[1:])
+        messages = []
+        with patch.multiple(
+            plan_exchange.dist,
+            broadcast=Mock(
+                side_effect=lambda tensor, **_: messages.append(tensor.tolist())
+            ),
+            all_reduce=Mock(),
+        ):
+            rows = plan_exchange.broadcast_placement(
+                plan,
+                None,
+                0,
+                None,
+                physical.shape,
+                2,
+                header=plan_exchange.allocate_plan_header(),
+            )
+        self.assertEqual(messages[0], [1, 3, 0])
+        torch.testing.assert_close(rows.logical_to_physical, logical[1:, :, :3])
+
+    def test_placement_receive_failure_stops_the_payload_broadcast(self):
+        from sglang.srt.hardware_backend.npu.eplb import plan_exchange
+
+        physical = torch.tensor([[0, 1]])
+        plan = placement.MigrationPlacement((0,), physical, physical.unsqueeze(-1))
+        broadcast = Mock()
+        with (
+            patch.multiple(
+                plan_exchange.dist,
+                broadcast=broadcast,
+                all_reduce=Mock(side_effect=lambda status, **_: status.fill_(1)),
+            ),
+            self.assertRaisesRegex(RuntimeError, "rank 1 could not allocate placement"),
+        ):
+            plan_exchange.broadcast_placement(
+                plan,
+                None,
+                0,
+                None,
+                physical.shape,
+                2,
+                header=plan_exchange.allocate_plan_header(),
+            )
+        broadcast.assert_called_once()
+
+
+class TestAsyncEplbCoordinator(unittest.TestCase):
+    def _staging(self):
+        control = Mock()
+        control.vote.return_value = (True, False)
+        runtime = Mock(world_size=2)
+        c = coordinator.AsyncEplbCoordinator(control, runtime)
+        self.addCleanup(c._executor.shutdown)
+        c.phase = coordinator.Phase.STAGING
+        c.epoch = 4
+        c._layers = (7,)
+        c._future = Future()
+        c._future.set_result(Mock())
+        return c
+
+    def test_release_writeback_before_submitting_the_next_layer(self):
+        c = self._staging()
+        c._layers = (7, 9)
+        c._future = Future()
+        c._future.set_result(lambda: None)
+        c._pending_submission = (Future(), c._future)
+        writeback = weakref.ref(c._future.result())
+        # A mock would retain the writeback in its call history.
+        c.runtime.install = lambda layer, copy: copy()
+        c.runtime.order_submissions = False
+        c.runtime.record_source_ready.side_effect = lambda: self.assertIsNone(
+            writeback()
+        )
+        self.assertFalse(c.poll())
+        c.runtime.record_source_ready.assert_called_once()
+        self.assertEqual(c.layers_installed, 1)
+
+    def test_idle_scheduler_vote_still_detects_drift(self):
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            for column in range(5):
+                c = self._staging()
+                self.assertTrue(c.poll())
+                local = list(c.dp_vote())
+                self.assertEqual(local, [4, 0, -1, 0, 0])
+                c.observe_dp_votes([local, local])
+                self.assertFalse(c.has_dp_vote)
+                peer = local.copy()
+                peer[column] += 1
+                with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                    c.observe_dp_votes([local, peer])
+
+    def test_unwritten_gather_row_is_invalid_at_epoch_zero(self):
+        c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
+        self.addCleanup(c._executor.shutdown)
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                c.observe_dp_votes([list(c.dp_vote()), [0] * 5])
+
+    def test_reset_idle_vote_tracks_epoch_and_requires_every_rank(self):
+        c = self._staging()
+        c.reset()
+        row = list(c.dp_vote())
+        self.assertEqual(row, [4, 0, -1, 0, 0])
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                c.observe_dp_votes([row])
+
+    def test_scheduler_vote_needs_every_rank_and_is_consumed_once(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        self.assertFalse(c.poll())
+        c.runtime.install.assert_not_called()
+        c._control.vote.assert_not_called()
+        # A forward without an intervening gather must use the control group.
+        self.assertTrue(c.poll())
+        c._control.vote.assert_called_once_with(
+            4, coordinator.Phase.STAGING, 7, True, False
+        )
+        c.runtime.install.assert_called_once()
+
+    def test_scheduler_rechecks_after_idle_and_discards_vote_on_reset(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        c.observe_dp_votes([local, local])
+        self.assertTrue(c.poll())
+        c._control.vote.assert_not_called()
+        c.runtime.install.assert_called_once()
+        c = self._staging()
+        c.observe_dp_votes([local, local])
+        c.reset()
+        self.assertFalse(c.has_dp_vote)
+        c.runtime.install.assert_not_called()
+
+    def test_repeated_ready_votes_still_check_peers_before_install(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, local])
+        with patch.object(c, "_local_ready") as check:
+            self.assertEqual(list(c.dp_vote()), local)
+            c.observe_dp_votes([local, local])
+            check.assert_not_called()
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        self.assertFalse(c.poll())
+        c.runtime.install.assert_not_called()
+
+    def test_scheduler_rejects_partial_groups_drift_and_failed_staging(self):
+        failed = []
+        with patch.object(coordinator, "_FAILED_OWNERS", failed):
+            for remote in ([3, 2, 7, 1, 0], [4, 1, 7, 1, 0], [4, 2, 8, 1, 0], None):
+                with self.subTest(remote=remote):
+                    c = self._staging()
+                    rows = [list(c.dp_vote())]
+                    if remote is not None:
+                        rows.append(remote)
+                    with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                        c.observe_dp_votes(rows)
+                    c.runtime.install.assert_not_called()
+            c = self._staging()
+            c.observe_dp_votes([list(c.dp_vote()), [4, 2, 7, 0, 1]])
+            with self.assertRaisesRegex(
+                coordinator.UnsafeRebalanceFailure, "staging failed"
+            ):
+                c.poll()
+            c.runtime.install.assert_not_called()
+
+    def test_scheduler_plan_failure_drains_before_disabling(self):
+        c = self._staging()
+        c.phase = coordinator.Phase.PLANNING
+        c._future = Future()
+        c._future.set_exception(RuntimeError("plan failed"))
+        vote = list(c.dp_vote())
+        self.assertEqual(vote[-2:], [0, 1])
+        c.observe_dp_votes([vote, [*vote[:3], 1, 0]])
+        with self.assertRaises(coordinator.RebalanceAborted):
+            c.poll()
+        c.runtime.synchronize.assert_called_once()
+        self.assertEqual(c.phase, coordinator.Phase.DISABLED)
+
+    def test_consume_ready_vote_before_forward_without_double_advance(self):
+        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+        c = self._staging()
+        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
+        manager._async_coordinator = c
+        events = []
+
+        def steps():
+            events.append(c.poll())
+            yield
+            events.append("next")
+            yield
+
+        manager._main_generator = steps()
+        c.observe_dp_votes([list(c.dp_vote())] * 2)
+        manager.on_forward_pass_start(is_extend_in_batch=False)
+        c.runtime.install.assert_called_once()
+        manager.on_forward_pass_end()
+        self.assertEqual(events, [True])
+        manager.on_forward_pass_start(is_extend_in_batch=False)
+        self.assertEqual(events, [True])
+        manager.on_forward_pass_end()
+        self.assertEqual(events, [True, "next"])
+
+    def test_extend_consumes_scheduler_vote_after_forward(self):
+        from sglang.srt.hardware_backend.npu.eplb.manager import NpuAsyncEPLBManager
+
+        c = self._staging()
+        manager = NpuAsyncEPLBManager.__new__(NpuAsyncEPLBManager)
+        manager._async_coordinator = c
+        manager._main_generator = (c.poll() for _ in range(1))
+        c.observe_dp_votes([list(c.dp_vote())] * 2)
+        manager.on_forward_pass_start(is_extend_in_batch=True)
+        c.runtime.install.assert_not_called()
+        manager.on_forward_pass_end()
+        c.runtime.install.assert_called_once()
+        c._control.vote.assert_not_called()
+
+    def test_normal_dispatch_waits_for_enqueue_but_not_device_completion(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager as npu_manager
+        from sglang.srt.layers.moe.utils import DeepEPMode
+
+        c = self._staging()
+        c.runtime.order_submissions = False
+        issued, release = Event(), Event()
+
+        def stage(layer, submitted):
+            submitted.set_result(None)
+            issued.set()
+            release.wait()
+
+        c.runtime.stage.side_effect = stage
+        manager = npu_manager.NpuAsyncEPLBManager.__new__(
+            npu_manager.NpuAsyncEPLBManager
+        )
+        manager._async_coordinator = c
+        try:
+            c._start_stage(7)
+            self.assertTrue(issued.wait(2))
+            with (
+                patch.object(npu_manager, "get_exec") as config,
+                patch(
+                    "sglang.srt.layers.moe.utils.get_deepep_mode",
+                    return_value=DeepEPMode.AUTO,
+                ),
+            ):
+                config.return_value.moe.moe_a2a_backend = "deepep"
+                manager.on_forward_pass_start(is_extend_in_batch=False)
+                self.assertTrue(c.submission_pending)
+                manager.on_forward_pass_start(is_extend_in_batch=True)
+                self.assertFalse(c.submission_pending)
+                self.assertFalse(c._future.done())
+                c.runtime.install.assert_not_called()
+        finally:
+            release.set()
+
+    def test_submission_failure_prevents_dispatch(self):
+        c = self._staging()
+        c.runtime.order_submissions = True
+        c.runtime.stage.side_effect = RuntimeError("failed during enqueue")
+        with self.assertRaisesRegex(
+            coordinator.UnsafeRebalanceFailure, "before dispatch"
+        ):
+            c._start_stage(7)
+        c.runtime.install.assert_not_called()
+
+    def test_slow_cpu_plan_can_drain_after_deadline(self):
+        working, release = Event(), Event()
+        runtime = Mock()
+        runtime.prepare.return_value = (0,)
+        control = Mock()
+        control.vote.side_effect = lambda epoch, phase, layer, ready, error: (
+            ready,
+            error,
+        )
+        eplb = coordinator.AsyncEplbCoordinator(control, runtime)
+
+        def planner():
+            working.set()
+            release.wait()
+
+        def finish_during_drain(futures, *, timeout):
+            self.assertGreater(timeout, 0)
+            release.set()
+            return wait(futures, timeout=timeout)
+
+        try:
+            eplb.start(planner)
+            self.assertTrue(working.wait(2))
+            eplb._deadline = 0
+            with (
+                patch.object(coordinator, "wait", side_effect=finish_during_drain),
+                self.assertRaises(coordinator.RebalanceAborted),
+            ):
+                eplb.poll()
+            self.assertEqual(eplb.phase, coordinator.Phase.DISABLED)
+            runtime.stage.assert_not_called()
+            runtime.install.assert_not_called()
+            runtime.synchronize.assert_called_once()
+        finally:
+            release.set()
+            eplb._executor.shutdown(wait=True)
+
+
+class TestAsyncEplbStartup(unittest.TestCase):
+    def test_ascend_async_requires_an_expert_parallel_backend(self):
+        from sglang.srt.hardware_backend.npu.eplb import validate_async_eplb_args
+
+        cfg = SimpleNamespace(
+            device="npu",
+            enable_eplb=True,
+            ep_size=16,
+            tp_size=16,
+            moe_a2a_backend="none",
+        )
+        with self.assertRaisesRegex(ValueError, "expert-parallel MoE backend"):
+            validate_async_eplb_args(cfg)
+
+    def test_rank_setup_failure_or_disagreement_closes_control_group(self):
+        from sglang.srt.hardware_backend.npu.eplb import startup
+
+        control_group = object()
+        parallel = SimpleNamespace(
+            nnodes=1, tp_rank=0, num_dp_ranks=1, dist_timeout=None
+        )
+        moe = SimpleNamespace(
+            eplb_rebalance_num_iterations=20,
+            expert_distribution_recorder_buffer_size=10,
+            ep_dispatch_algorithm="static",
+        )
+        metadata = SimpleNamespace(
+            physical_to_logical_map_cpu=torch.tensor([[0, 1, 0, 1]]),
+            num_logical_experts=2,
+        )
+        transport = Mock(
+            layer_ids=(0,),
+            weight_format_digest=b"test",
+            use_prefill_admission=False,
+            p2p_batch_size=1,
+            use_all_to_all=False,
+            narrowed_replica_layers=set(),
+            staging=(torch.zeros(2),),
+            device="cpu",
+        )
+        torch_npu = SimpleNamespace(_C=SimpleNamespace())
+        torch_npu._C._distributed_c10d = SimpleNamespace(
+            ProcessGroupHCCL=SimpleNamespace(Options=SimpleNamespace)
+        )
+        ctx = SimpleNamespace(
+            get_disagg=lambda: SimpleNamespace(disaggregation_mode="decode"),
+            get_exec=lambda: SimpleNamespace(moe=moe),
+            get_parallel=lambda: parallel,
+            get_schedule=Mock(),
+            reports_expert_balancedness=lambda: False,
+        )
+
+        failure = "warmup allocation failed"
+        allocate = transport.allocate_warmup_buffers
+
+        def gather(peers, local, *, group):
+            self.assertIs(group, control_group)
+            if failed_rank == 0:
+                self.assertEqual(local, f"RuntimeError: {failure}")
+                peers[:] = [local, None]
+            elif failed_rank == 1:
+                self.assertIsInstance(local, tuple)
+                peers[:] = [local, f"RuntimeError: {failure}"]
+            else:
+                local_settings, _ = local
+                peer_settings = {
+                    **local_settings,
+                    mismatch: True,
+                }
+                peers[:] = [local, (peer_settings, [])]
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {"torch_npu": torch_npu, "sglang.srt.runtime_context": ctx},
+            ),
+            patch.multiple(
+                startup,
+                _validate_migration_topology=Mock(),
+                _make_planning_spec=Mock(
+                    return_value=PlanningSpec(
+                        4, 2, None, 1, EplbAlgorithm.deepseek, "random"
+                    )
+                ),
+                _hccl_blocking_wait=Mock(return_value=False),
+                NpuEplbRuntime=Mock(return_value=transport),
+                get_global_expert_location_metadata=Mock(return_value=metadata),
+                get_global_expert_distribution_recorder=Mock(
+                    return_value=SimpleNamespace(records_source_counts=False)
+                ),
+            ),
+            patch.multiple(
+                startup.dist,
+                get_world_size=Mock(return_value=2),
+                new_group=Mock(return_value=control_group),
+                destroy_process_group=Mock(),
+                all_gather_object=gather,
+            ),
+        ):
+            model = SimpleNamespace(routed_experts_weights_of_layer={})
+            for failed_rank, mismatch in (
+                (0, None),
+                (1, None),
+                (None, "placement.collect_active_sources"),
+                (None, "use_all_to_all"),
+            ):
+                with self.subTest(failed_rank=failed_rank, mismatch=mismatch):
+                    allocate.reset_mock()
+                    allocate.side_effect = (
+                        RuntimeError(failure) if failed_rank == 0 else None
+                    )
+                    allocate.return_value = (None, None)
+                    startup.dist.new_group.reset_mock()
+                    startup.dist.destroy_process_group.reset_mock()
+                    expected = (
+                        (
+                            ValueError,
+                            f"rank 1 differs from rank 0 in {mismatch}",
+                        )
+                        if mismatch is not None
+                        else (RuntimeError, f"rank {failed_rank}:.*{failure}")
+                    )
+                    with self.assertRaisesRegex(*expected):
+                        startup.create_npu_async_eplb(
+                            None, model, startup_weight_load=None
+                        )
+                    allocate.assert_called_once_with()
+                    self.assertEqual(startup.dist.new_group.call_count, 1)
+                    self.assertEqual(
+                        startup.dist.new_group.call_args.kwargs["backend"], "gloo"
+                    )
+                    startup.dist.destroy_process_group.assert_called_once_with(
+                        control_group
+                    )
+                    transport.open_transport.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

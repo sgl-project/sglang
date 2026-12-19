@@ -1,4 +1,5 @@
 # This file is copied from https://github.com/deepseek-ai/EPLB/blob/main/eplb.py since that one is not a pypi package
+import heapq
 from typing import Tuple
 
 import numpy as np
@@ -41,35 +42,61 @@ def balanced_packing(
 def _greedy_packing(
     order: np.ndarray, weight: np.ndarray, num_packs: int, groups_per_pack: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Greedy packing for all layers at once.
-
-    Per layer, items are taken in ``order`` (heaviest first) and each goes to
-    the lightest pack that still has room, lowest pack index on ties. Pack
-    weights accumulate in float64 in the same order as the per-layer Python
-    loop this replaces, so the result is identical; stepping all layers
-    together keeps the Python loop at ``num_groups`` iterations instead of
-    ``num_layers * num_groups * num_packs``.
-
-    Parameters:
-        order: [X, n], item ids of each layer sorted by descending weight
-        weight: [X, n], float64 weight of each item
-    """
+    """Assign in sorted order, breaking equal float64 loads by lowest pack id."""
     num_layers, num_groups = order.shape
+    if num_layers <= 8:
+        # For a few layers a heap costs less than launching NumPy operations
+        # per item. Keep only packs with room, keyed by (load, pack id).
+        return _pack_few_layers(order, weight, num_packs, groups_per_pack)
+
+    # Process all layers together. Keep a contiguous row per greedy step
+    # and scatter the results back to original item ids only once.
     layers = np.arange(num_layers)
-    pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
-    pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
-    pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
-    for k in range(num_groups):
-        group = order[:, k]
-        has_room = pack_items < groups_per_pack
-        # argmin returns the first minimum, matching min() over ascending ids.
-        pack = np.where(has_room, pack_weights, np.inf).argmin(axis=1)
-        assert has_room[layers, pack].all()
-        pack_index[layers, group] = pack
-        rank_in_pack[layers, group] = pack_items[layers, pack]
-        pack_weights[layers, pack] += weight[layers, group]
-        pack_items[layers, pack] += 1
+    sorted_weights = weight[layers, order.T]
+    packs = np.empty((num_groups, num_layers), dtype=np.int64)
+    slots = np.empty_like(packs)
+    loads = np.zeros((num_layers, num_packs), dtype=np.float64)
+    flat_loads = loads.ravel()
+    counts = np.zeros(loads.size, dtype=np.int64)
+    offsets = layers * num_packs
+    for values, pack, slot in zip(sorted_weights, packs, slots, strict=True):
+        loads.argmin(axis=1, out=pack)
+        selected = offsets + pack
+        slot[:] = counts[selected]
+        count = slot + 1
+        counts[selected] = count
+        # Mark a pack full on its last assignment. All other loads stay
+        # valid, so the next step needs no full capacity mask.
+        flat_loads[selected] = np.where(
+            count == groups_per_pack, np.inf, flat_loads[selected] + values
+        )
+
+    pack_index = np.empty_like(order)
+    rank_in_pack = np.empty_like(order)
+    pack_index[layers, order.T] = packs
+    rank_in_pack[layers, order.T] = slots
+    return pack_index, rank_in_pack
+
+
+def _pack_few_layers(order, weight, num_packs, groups_per_pack):
+    pack_index = np.empty_like(order)
+    rank_in_pack = np.empty_like(order)
+    for layer, (groups, values) in enumerate(
+        zip(order.tolist(), weight.tolist(), strict=True)
+    ):
+        heap = [(0.0, pack, 0) for pack in range(num_packs)]
+        packs = [0] * len(groups)
+        slots = [0] * len(groups)
+        for group in groups:
+            load, pack, slot = heap[0]
+            packs[group] = pack
+            slots[group] = slot
+            if slot + 1 == groups_per_pack:
+                heapq.heappop(heap)
+            else:
+                heapq.heapreplace(heap, (load + values[group], pack, slot + 1))
+        pack_index[layer] = packs
+        rank_in_pack[layer] = slots
     return pack_index, rank_in_pack
 
 

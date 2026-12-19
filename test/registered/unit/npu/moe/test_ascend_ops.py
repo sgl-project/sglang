@@ -16,6 +16,7 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MC2State,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -226,6 +227,70 @@ class TestCombineMc2(CustomTestCase):
         self.assertEqual(call.args[5], "hccl-comm")
         self.assertEqual(call.kwargs["global_bs"], 0)
         self.assertEqual(call.kwargs["comm_quant_mode"], 0)
+
+
+class TestAllGatherRowSizes(CustomTestCase):
+    def _resolve(self, rows, *, sliced, rank, local_rows, sp_active=False, **overrides):
+        batch = SimpleNamespace(
+            input_ids=torch.empty(rows, dtype=torch.int64),
+            input_embeds=None,
+            tbo_children=None,
+            tbo_parent_token_range=None,
+        )
+        vars(batch).update(overrides)
+        dispatcher = _dispatcher()
+        with (
+            disp.get_forward().scoped(
+                forward_batch=batch,
+                sp_active=sp_active,
+                moe_input_attn_tp_sliced=sliced,
+                ascend_allgather_row_sizes=None,
+            ),
+            disp.get_parallel().override(
+                tp_size=4, attn_tp_size=4, attn_dp_size=1, attn_cp_size=1
+            ),
+            patch.object(disp.dist, "get_world_size", return_value=4),
+            patch.object(disp.dist, "get_rank", return_value=rank),
+            patch.object(dispatcher, "_allgather_row_sizes") as exchange,
+        ):
+            sizes = dispatcher._resolve_allgather_row_sizes(
+                local_rows, dispatcher.tp_group, torch.device("cpu")
+            )
+        return sizes, exchange
+
+    def test_pure_tp_uses_padded_batch_shape(self):
+        for rows in (2, 8, 11):
+            for sliced in (True, False):
+                shards = torch.empty(rows).tensor_split(4)
+                expected = [len(shard) if sliced else rows for shard in shards]
+                for rank, local in enumerate(expected):
+                    sizes, exchange = self._resolve(
+                        rows, sliced=sliced, rank=rank, local_rows=local
+                    )
+                    self.assertEqual(sizes, expected)
+                    exchange.assert_not_called()
+
+    def test_unknown_layout_or_overlap_still_exchanges_counts(self):
+        for overrides in (
+            dict(sliced=None),
+            dict(sliced=True, input_ids=None),
+            dict(sliced=True, input_embeds=torch.empty(8, 4)),
+            dict(sliced=True, sp_active=True),
+            dict(sliced=True, tbo_children=[object()]),
+            dict(sliced=True, tbo_parent_token_range=(0, 4)),
+        ):
+            _, exchange = self._resolve(8, rank=0, local_rows=2, **overrides)
+            exchange.assert_called_once()
+
+    def test_prefill_graph_uses_capture_bucket_rows(self):
+        with prefill_graph_scope(full_graph=False):
+            sizes, exchange = self._resolve(11, sliced=True, rank=3, local_rows=4)
+        self.assertEqual(sizes, [4] * 4)
+        exchange.assert_not_called()
+
+    def test_inconsistent_local_rows_raise_before_collectives(self):
+        with self.assertRaisesRegex(ValueError, "expected 3"):
+            self._resolve(11, sliced=True, rank=0, local_rows=2)
 
 
 class TestCombineAllGather(CustomTestCase):

@@ -29,6 +29,9 @@ from sglang.srt.layers.attn_tp_push_comm import (
     push_all_gather_into_tensor,
     push_reduce_scatter_tensor,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
@@ -430,7 +433,7 @@ def get_dp_global_num_tokens() -> List[int]:
 
 
 def ascend_allgather_row_sizes_for_batch(
-    forward_batch,
+    forward_batch: ForwardBatch,
     *,
     use_cp: bool,
     use_tp_attn_a2a_scatter: Optional[bool],
@@ -451,11 +454,28 @@ def ascend_allgather_row_sizes_for_batch(
             return getattr(metadata, "per_rank_actual_token", None)
         return None
 
-    if parallel.attn_cp_size != 1 or parallel.attn_dp_size == 1:
+    if parallel.attn_cp_size != 1:
         return None
-    dp_rows = forward_batch.global_num_tokens_padded_cpu
-    if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
-        return None
+    if parallel.attn_dp_size == 1:
+        # Pure TP has no DP counts. Use the padded token dimension before
+        # the FFN split only when it describes the entire MoE input. Graph
+        # buckets, SP padding and overlapping sub-batches own their layouts.
+        if (
+            use_tp_attn_a2a_scatter is None
+            or parallel.attn_tp_size != parallel.tp_size
+            or is_in_prefill_graph_scope()
+            or get_forward().sp_active
+            or forward_batch.input_ids is None
+            or forward_batch.input_embeds is not None
+            or forward_batch.tbo_children is not None
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return None
+        dp_rows = [forward_batch.input_ids.shape[0]]
+    else:
+        dp_rows = forward_batch.global_num_tokens_padded_cpu
+        if dp_rows is None or len(dp_rows) != parallel.attn_dp_size:
+            return None
     attn_tp_size = parallel.attn_tp_size
     if attn_tp_size == 1:
         return dp_rows

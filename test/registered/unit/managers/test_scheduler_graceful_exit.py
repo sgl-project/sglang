@@ -16,7 +16,9 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestSchedulerGracefulExit(CustomTestCase):
-    def _run_scheduler_process(self, events, *, loop_error=None, release_error=None):
+    def _run_scheduler_process(
+        self, events, *, loop_error=None, release_error=None, async_eplb=False
+    ):
         def release_graphs():
             if release_error is not None:
                 raise release_error
@@ -26,6 +28,9 @@ class TestSchedulerGracefulExit(CustomTestCase):
         scheduler.gracefully_exit = True
         scheduler.async_d2h_worker = None
         scheduler.run_event_loop.side_effect = loop_error
+        scheduler.tp_worker.model_runner.eplb_manager.close.side_effect = lambda: (
+            events.append("drain EPLB")
+        )
         scheduler.release_all_cuda_graphs.side_effect = release_graphs
         scheduler.release_host_resources.side_effect = lambda: events.append(
             "release host resources"
@@ -33,6 +38,10 @@ class TestSchedulerGracefulExit(CustomTestCase):
         with (
             patch.multiple(
                 scheduler_module,
+                _is_npu=async_eplb,
+                get_exec=lambda: SimpleNamespace(
+                    moe=SimpleNamespace(eplb_async_rebalance=async_eplb)
+                ),
                 load_plugins=MagicMock(),
                 publish=MagicMock(),
                 spawn_world_rank=MagicMock(),
@@ -80,13 +89,20 @@ class TestSchedulerGracefulExit(CustomTestCase):
             ],
         )
 
+    def test_async_eplb_drains_before_graph_and_communicator_teardown(self):
+        events = []
+        self._run_scheduler_process(events, async_eplb=True)
+        self.assertEqual(events[:2], ["drain EPLB", "release graphs"])
+
     def test_crash_after_a_shutdown_request_skips_only_the_release(self):
         """A shutdown request can arrive and the same iteration then hit a device
         error. Releasing synchronizes the device, which may be wedged; the rest
         of the teardown runs as before."""
         events = []
         with self.assertRaises(SystemExit):
-            self._run_scheduler_process(events, loop_error=RuntimeError("device"))
+            self._run_scheduler_process(
+                events, loop_error=RuntimeError("device"), async_eplb=True
+            )
 
         self.assertEqual(
             events,
