@@ -46,6 +46,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils import cached_const_arange
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -3445,13 +3446,13 @@ class DeepseekV4AscendAttnBackend(
         context_lens = seq_lens.clamp(max=swa_window)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
-        window_col = torch.arange(swa_window, dtype=torch.int32, device=device)
+        window_col = cached_const_arange(swa_window, dtype=torch.int32, device=device)
         window_pos = (seq_lens - context_lens).unsqueeze(1) + window_col
         window_valid = window_col.unsqueeze(0) < context_lens.unsqueeze(1)
         positions[:, :swa_window] = torch.where(window_valid, window_pos, -1)
 
-        block_off = torch.arange(block_size, dtype=torch.int32, device=device)
-        block_row = torch.arange(bs, device=device).unsqueeze(1)
+        block_off = cached_const_arange(block_size, dtype=torch.int32, device=device)
+        block_row = cached_const_arange(bs, device=device).unsqueeze(1)
         positions[block_row, context_lens.unsqueeze(1) + block_off] = (
             seq_lens.unsqueeze(1) + block_off
         )

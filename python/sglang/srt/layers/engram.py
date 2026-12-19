@@ -88,7 +88,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import cached_const_arange, is_cuda, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -437,7 +437,7 @@ class EngramHasher(nn.Module):
             starts = forward_batch.extend_start_loc.to(torch.int64)
             lens_cpu = forward_batch.extend_seq_lens_cpu
             row = torch.repeat_interleave(
-                torch.arange(bs, device=device),
+                cached_const_arange(bs, device=device),
                 lens,
                 # The host total skips the device sum's sync.
                 output_size=sum(lens_cpu) if lens_cpu is not None else None,
@@ -529,13 +529,13 @@ class EngramHasher(nn.Module):
         num_tokens = input_ids.shape[0]
         device = input_ids.device
         input_ids = input_ids.to(torch.int64)
-        shifts = torch.arange(n, device=device)
+        shifts = cached_const_arange(n, device=device)
         if kmode == MODE_DECODE:
             tokens = torch.cat(
                 [input_ids.unsqueeze(-1), history.to(torch.int64).flip(-1)], dim=-1
             )
         else:
-            t = torch.arange(num_real, device=device)
+            t = cached_const_arange(num_real, device=device)
             if kmode == MODE_VERIFY:
                 row = t // block
                 offset = t - row * block
