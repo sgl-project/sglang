@@ -192,9 +192,7 @@ class TestStreamLifecycle(_StreamTestCase):
         npu = _NpuPatch()
         with npu:
             sm.warmup_npu_streams()
-            self.assertIs(
-                sm.get_cmo_stream(), sm.get_npu_stream(sm.CMO_STREAM)
-            )
+            self.assertIs(sm.get_cmo_stream(), sm.get_npu_stream(sm.CMO_STREAM))
             self.assertIs(
                 sm.get_share_stream(), sm.get_npu_stream(sm.SHARED_EXPERT_STREAM)
             )
@@ -236,9 +234,7 @@ class TestStreamLifecycle(_StreamTestCase):
         npu = _NpuPatch()
         with npu:
             with sm.use_npu_stream(sm.SHARED_EXPERT_STREAM) as stream:
-                self.assertIs(
-                    stream, sm.get_npu_stream(sm.SHARED_EXPERT_STREAM)
-                )
+                self.assertIs(stream, sm.get_npu_stream(sm.SHARED_EXPERT_STREAM))
         self.assertIs(stream, npu.streams[0])
 
     def test_stream_key_cache_bounded_above_256(self):
@@ -249,15 +245,11 @@ class TestStreamLifecycle(_StreamTestCase):
                 for i in range(135):
                     name = f"extra_stream_{i}"
                     expected = f"npu:{device_index}:{name}"
-                    self.assertEqual(
-                        sm._stream_key(name, device_index), expected
-                    )
+                    self.assertEqual(sm._stream_key(name, device_index), expected)
                     stream = sm.get_npu_stream(name, create=True)
                     self.assertIs(sm.get_npu_stream(name), stream)
         self.assertEqual(sm._STREAM_KEY_CACHE_MAX, 256)
-        self.assertLessEqual(
-            len(sm._STREAM_KEY_CACHE), sm._STREAM_KEY_CACHE_MAX
-        )
+        self.assertLessEqual(len(sm._STREAM_KEY_CACHE), sm._STREAM_KEY_CACHE_MAX)
         sm.clear_npu_streams_for_test()
         self.assertEqual(len(sm._STREAM_KEY_CACHE), 0)
 
@@ -278,12 +270,8 @@ class TestSharedExpertReexports(_StreamTestCase):
         self.assertIs(npu_utils.set_share_stream, sm.set_share_stream)
         self.assertIs(npu_utils.wait_share_stream, sm.wait_share_stream)
         self.assertIs(npu_utils.process_shared_expert, sm.process_shared_expert)
-        self.assertIs(
-            npu_utils.get_indexer_weight_stream, sm.get_indexer_weight_stream
-        )
-        self.assertIs(
-            npu_utils.set_indexer_weight_stream, sm.set_indexer_weight_stream
-        )
+        self.assertIs(npu_utils.get_indexer_weight_stream, sm.get_indexer_weight_stream)
+        self.assertIs(npu_utils.set_indexer_weight_stream, sm.set_indexer_weight_stream)
 
     def test_cmo_and_utils_share_one_stream(self):
         npu = _NpuPatch()
@@ -451,17 +439,19 @@ class TestGraphBackendWarmup(_StreamTestCase):
 
         runner = MagicMock(name="cuda_graph_runner")
         runner.device_module.current_device.return_value = 0
-        with patch.object(
-            torch,
-            "npu",
-            SimpleNamespace(is_available=lambda: True),
-            create=True,
-        ), patch.object(
-            backend_module, "warmup_npu_streams"
-        ) as warmup_mock, patch.object(
-            backend_module,
-            "get_parallel",
-            return_value=SimpleNamespace(tp_group=SimpleNamespace(world_size=1)),
+        with (
+            patch.object(
+                torch,
+                "npu",
+                SimpleNamespace(is_available=lambda: True),
+                create=True,
+            ),
+            patch.object(backend_module, "warmup_npu_streams") as warmup_mock,
+            patch.object(
+                backend_module,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=SimpleNamespace(world_size=1)),
+            ),
         ):
             backend = backend_module.NPUCudaGraphBackend(runner)
         self.addCleanup(backend.cleanup)
@@ -483,13 +473,15 @@ class TestGraphBackendWarmup(_StreamTestCase):
         ):
             runner = MagicMock(name="cuda_graph_runner")
             runner.device_module.current_device.return_value = 0
-            with npu_ctx, patch.object(
-                backend_module, "warmup_npu_streams"
-            ) as warmup_mock, patch.object(
-                backend_module,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    tp_group=SimpleNamespace(world_size=1)
+            with (
+                npu_ctx,
+                patch.object(backend_module, "warmup_npu_streams") as warmup_mock,
+                patch.object(
+                    backend_module,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        tp_group=SimpleNamespace(world_size=1)
+                    ),
                 ),
             ):
                 backend = backend_module.NPUCudaGraphBackend(runner)
@@ -516,9 +508,7 @@ class TestGraphBackendWarmup(_StreamTestCase):
                 model_runner=SimpleNamespace(device="npu"),
             )
 
-        flags = SimpleNamespace(
-            capture=SimpleNamespace(enable_torch_compile=False)
-        )
+        flags = SimpleNamespace(capture=SimpleNamespace(enable_torch_compile=False))
         compile_flags = SimpleNamespace(
             capture=SimpleNamespace(enable_torch_compile=True)
         )
@@ -532,33 +522,30 @@ class TestGraphBackendWarmup(_StreamTestCase):
                 create=True,
             ),
         ):
-            with npu_ctx, get_parallel().override(
-                tp_group=SimpleNamespace(barrier=MagicMock())
-            ), patch.object(
-                backend_module, "get_flags", return_value=flags
-            ), patch.object(
-                backend_module, "warmup_npu_streams"
-            ) as warmup_mock:
+            with (
+                npu_ctx,
+                get_parallel().override(tp_group=SimpleNamespace(barrier=MagicMock())),
+                patch.object(backend_module, "get_flags", return_value=flags),
+                patch.object(backend_module, "warmup_npu_streams") as warmup_mock,
+            ):
                 backend_module.BreakableNPUGraphBackend(make_runner())
             warmup_mock.assert_not_called()
 
-        with self._npu_available_ctx(), get_parallel().override(
-            tp_group=SimpleNamespace(barrier=MagicMock())
-        ), patch.object(
-            backend_module, "get_flags", return_value=flags
-        ), patch.object(
-            backend_module, "warmup_npu_streams"
-        ) as warmup_mock:
+        with (
+            self._npu_available_ctx(),
+            get_parallel().override(tp_group=SimpleNamespace(barrier=MagicMock())),
+            patch.object(backend_module, "get_flags", return_value=flags),
+            patch.object(backend_module, "warmup_npu_streams") as warmup_mock,
+        ):
             backend_module.BreakableNPUGraphBackend(make_runner())
         warmup_mock.assert_called_once_with()
 
-        with self._npu_available_ctx(), get_parallel().override(
-            tp_group=SimpleNamespace(barrier=MagicMock())
-        ), patch.object(
-            backend_module, "get_flags", return_value=compile_flags
-        ), patch.object(
-            backend_module, "warmup_npu_streams"
-        ) as warmup_mock:
+        with (
+            self._npu_available_ctx(),
+            get_parallel().override(tp_group=SimpleNamespace(barrier=MagicMock())),
+            patch.object(backend_module, "get_flags", return_value=compile_flags),
+            patch.object(backend_module, "warmup_npu_streams") as warmup_mock,
+        ):
             with self.assertRaisesRegex(AssertionError, "torch.compile"):
                 backend_module.BreakableNPUGraphBackend(make_runner())
         warmup_mock.assert_not_called()
@@ -640,8 +627,7 @@ class TestRecordStreamLifetime(_StreamTestCase):
             current_device=lambda: 0,
             current_stream=lambda: active[0],
             stream=stream_ctx,
-            is_current_stream_capturing=lambda: active[0]
-            in (current, share_stream),
+            is_current_stream_capturing=lambda: active[0] in (current, share_stream),
             is_available=lambda: False,
         )
         with patch.object(torch, "npu", npu_mod, create=True):
@@ -693,12 +679,11 @@ class TestDsaIndexerWeightStreamHelper(CustomTestCase):
         indexer, weights = self._make_indexer()
         x = torch.randn(2, 2, 4)
         npu = _NpuPatch()
-        with npu, patch.object(
-            envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=False
+        with (
+            npu,
+            patch.object(envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=False),
         ):
-            x_2d, out_weights, stream, event = (
-                indexer._project_indexer_weights_npu(x)
-            )
+            x_2d, out_weights, stream, event = indexer._project_indexer_weights_npu(x)
         self.assertEqual(x_2d.shape, (4, 4))
         self.assertIs(out_weights, weights)
         self.assertIsNone(stream)
@@ -709,8 +694,9 @@ class TestDsaIndexerWeightStreamHelper(CustomTestCase):
     def test_multi_stream_enabled_projects_on_indexer_weight_stream(self):
         indexer, weights = self._make_indexer()
         x = torch.randn(2, 2, 4)
-        with _typed_npu_patch() as npu, patch.object(
-            envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True
+        with (
+            _typed_npu_patch() as npu,
+            patch.object(envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True),
         ):
             contexts_at_call = []
 
@@ -719,12 +705,8 @@ class TestDsaIndexerWeightStreamHelper(CustomTestCase):
                 return (weights,)
 
             indexer.weights_proj.side_effect = proj
-            x_2d, out_weights, stream, event = (
-                indexer._project_indexer_weights_npu(x)
-            )
-            self.assertIs(
-                stream, sm.get_npu_stream(sm.INDEXER_WEIGHT_STREAM)
-            )
+            x_2d, out_weights, stream, event = indexer._project_indexer_weights_npu(x)
+            self.assertIs(stream, sm.get_npu_stream(sm.INDEXER_WEIGHT_STREAM))
             self.assertEqual(contexts_at_call, [[stream]])
         self.assertEqual(x_2d.shape, (4, 4))
         self.assertIs(out_weights, weights)
@@ -740,6 +722,10 @@ _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 @unittest.skipUnless(_HAS_NPU, "Requires Ascend NPU")
 class TestRealNpuStreams(_StreamTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(torch.npu.set_device, torch.npu.current_device())
+
     def test_stream_device_binding_on_all_devices(self):
         seen = {}
         for d in range(torch.npu.device_count()):
@@ -764,18 +750,18 @@ class TestRealNpuStreams(_StreamTestCase):
             x = torch.randn(512, 512, device=f"npu:{d}")
             w = torch.randn(512, 512, device=f"npu:{d}")
             reference = x @ w
-            side = sm.shared_expert_on_independent_stream(
-                x.clone(), lambda h: h @ w
-            )
+            side = sm.shared_expert_on_independent_stream(x.clone(), lambda h: h @ w)
             sm.wait_share_stream()
-            with sm.use_npu_stream(sm.CMO_STREAM):
-                side_cmo = x.relu() @ w
-            sm.wait_cmo_stream()
-            torch.npu.synchronize()
-            max_diff = (side - reference).abs().max().item()
-            self.assertLessEqual(max_diff, 1e-4)
-            cmo_diff = (side_cmo - x.relu() @ w).abs().max().item()
-            self.assertLessEqual(cmo_diff, 1e-4)
+            # Enqueue the consumers before synchronizing the device. A global
+            # barrier before the reads would mask a missing stream dependency.
+            error = (side - reference).abs().max()
+            with sm.join_cmo_after_ffn():
+                with sm.use_npu_stream(sm.CMO_STREAM):
+                    side_cmo = x.relu() @ w
+            snapshot = side_cmo.clone()
+            cmo_error = (snapshot - x.relu() @ w).abs().max()
+            self.assertLessEqual(error.item(), 1e-4)
+            self.assertLessEqual(cmo_error.item(), 1e-4)
 
     def test_temporary_input_lifetime_record_stream_safety(self):
         for d in range(torch.npu.device_count()):
@@ -808,23 +794,22 @@ class TestRealNpuStreams(_StreamTestCase):
             w_buf = torch.randn(256, 256, device=f"npu:{d}")
             out_buf = torch.empty(256, 256, device=f"npu:{d}")
 
+            capture_stream.wait_stream(torch.npu.current_stream())
             with torch.npu.stream(capture_stream):
                 eager = sm.shared_expert_on_independent_stream(
                     x_buf, lambda h: h @ w_buf
                 )
                 sm.wait_share_stream()
-                sm.wait_cmo_stream()
-                out_buf.copy_(eager)
+                with sm.join_cmo_after_ffn():
+                    out_buf.copy_(eager)
             torch.npu.synchronize()
 
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph, stream=capture_stream):
-                out = sm.shared_expert_on_independent_stream(
-                    x_buf, lambda h: h @ w_buf
-                )
+                out = sm.shared_expert_on_independent_stream(x_buf, lambda h: h @ w_buf)
                 sm.wait_share_stream()
-                sm.wait_cmo_stream()
-                out_buf.copy_(out)
+                with sm.join_cmo_after_ffn():
+                    out_buf.copy_(out)
 
             new_x = torch.randn(256, 256, device=f"npu:{d}")
             x_buf.copy_(new_x)

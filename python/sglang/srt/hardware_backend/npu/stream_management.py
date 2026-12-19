@@ -1,5 +1,14 @@
+"""Device-local NPU streams shared by eager execution and graph capture.
+
+Warmup only allocates streams. A worker waits for its producer on entry to
+use_npu_stream. The caller must join before consuming results, using a recorded
+event or an explicit wait. Qwen3 scopes eager CMO joins to one FFN. During
+capture only a participating worker can be joined.
+"""
+
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 
@@ -34,7 +43,9 @@ def _stream_key(name: str, device_index: int) -> str:
             return key
         key = f"npu:{device_index}:{name}"
         if len(_STREAM_KEY_CACHE) < _STREAM_KEY_CACHE_MAX:
-            _STREAM_KEY_CACHE[cache_key] = key
+            with _STREAM_LOCK:
+                if len(_STREAM_KEY_CACHE) < _STREAM_KEY_CACHE_MAX:
+                    _STREAM_KEY_CACHE[cache_key] = key
         return key
     return f"npu:{device_index}:{name}"
 
@@ -103,11 +114,42 @@ def wait_npu_stream(name: str) -> None:
     npu_mod.current_stream().wait_stream(stream)
 
 
+# Only a scoped FFN owns these eager forks. Explicit waits keep their
+# existing semantics, including for streams supplied via set_cmo_stream().
+_cmo_forks = ContextVar("cmo_forks", default=None)
+
+
+@contextmanager
+def join_cmo_after_ffn():
+    """Join CMO work from boundary.prepare and the MLP (including hooks)."""
+    if _is_capturing(torch.npu):
+        # Keep the original capture-aware join. A break may have already
+        # closed the segment that forked CMO.
+        yield
+        wait_cmo_stream()
+        return
+
+    token = _cmo_forks.set(())
+    try:
+        yield
+    finally:
+        forks = _cmo_forks.get()
+        _cmo_forks.reset(token)
+        for caller, side in forks:
+            caller.wait_stream(side)
+
+
 @contextmanager
 def use_npu_stream(name: str):
     npu_mod = torch.npu
     stream = _get_or_create_stream(npu_mod, name, create=True)
-    stream.wait_stream(npu_mod.current_stream())
+    caller = npu_mod.current_stream()
+    stream.wait_stream(caller)
+    if name == CMO_STREAM and not torch.compiler.is_compiling():
+        forks = _cmo_forks.get()
+        if forks is not None and (caller, stream) not in forks:
+            # The fork itself must be balanced even if a later hint fails.
+            _cmo_forks.set((*forks, (caller, stream)))
     with npu_mod.stream(stream):
         yield stream
 
@@ -124,9 +166,7 @@ def clear_npu_streams_for_test() -> None:
         _STREAM_KEY_CACHE.clear()
         streams = _streams()
         for key in [
-            key
-            for key in streams
-            if isinstance(key, str) and key.startswith("npu:")
+            key for key in streams if isinstance(key, str) and key.startswith("npu:")
         ]:
             del streams[key]
 
@@ -154,8 +194,6 @@ def get_share_stream():
 
 def set_share_stream(stream) -> None:
     set_npu_stream(SHARED_EXPERT_STREAM, stream)
-    # TODO LKL: set stream limit has impact on precision
-    # torch.npu.set_stream_limit(share_stream, 8, 16)
 
 
 def wait_share_stream() -> None:

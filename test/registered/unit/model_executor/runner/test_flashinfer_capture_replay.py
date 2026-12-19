@@ -13,6 +13,7 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
+import json
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -183,7 +184,16 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
         self.hook.assert_called_once_with()
 
     def test_a_warm_restart_captures_once_without_tuning(self):
+        self.enter(
+            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(20)
+        )
+        self.config.use_cuda_graph = True
         self._startup(OP)
+        (entry,) = autotune.flashinfer_managed_autotune_cache_root().glob(
+            "v2/*/entries/*.json"
+        )
+        policy = json.loads(entry.read_text())["profiling_policy"]
+        self.assertEqual(policy[policy.index("cuda_graph_profile_replays") + 1], 20)
         self._capture(OP, OTHER_OP)
         self._restart()
         self._startup(OP)
@@ -235,6 +245,38 @@ class TestCaptureReplayLifecycle(_PublishedConfig):
             )
         self.assertEqual(self.captures, 1)
         self.hook.assert_called_once_with()
+
+    def test_a_persistence_fallback_tunes_the_shape_it_captured(self):
+        # Foundry SAVE fell back inside capture(): the graph keeps the default,
+        # the store gains the tactic for the next SAVE.
+        self._startup(OP)
+        self.profiled.clear()
+        foundry = SimpleNamespace(enabled=True)
+        served = []
+
+        def capture():
+            self.captures += 1
+            foundry.enabled = False
+            served.append(self._choose(OTHER_OP))
+
+        with (
+            patch.object(autotune, "get_foundry_adapter", return_value=foundry),
+            patch.object(
+                autotune,
+                "uses_flashinfer_capture_replay",
+                side_effect=lambda runner: not foundry.enabled,
+            ),
+        ):
+            autotune.capture_with_flashinfer_replay(
+                self.runner, capture, lambda: self._choose(OTHER_OP), self.hook
+            )
+        self.assertEqual((served, self.captures), ([-1], 1))
+        self.assertEqual(sorted(self.profiled), [-1, 0, 1, 2])
+        self.hook.assert_called_once_with()
+        self._restart()
+        self._startup(OP)
+        self.assertEqual(self._capture(OTHER_OP), [1])
+        self.assertEqual((self.captures, self.profiled), (1, []))
 
 
 if __name__ == "__main__":

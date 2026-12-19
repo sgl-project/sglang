@@ -12,6 +12,20 @@ from sglang.srt.hardware_backend.npu.stream_management import (
     wait_share_stream,
 )
 
+# Preserve the public helpers historically imported from this module.
+__all__ = [
+    "CMO_STREAM",
+    "get_cmo_stream",
+    "get_share_stream",
+    "prepare_weight_cache",
+    "set_cmo_stream",
+    "set_share_stream",
+    "shared_expert_on_independent_stream",
+    "use_npu_stream",
+    "wait_cmo_stream",
+    "wait_share_stream",
+]
+
 
 def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
     """
@@ -19,7 +33,7 @@ def prepare_weight_cache(handle, cache, PREFETCH_MAX_SIZE=1000000000):
     This affects the time spent in prefetch:
         time ≈ PREFETCH_MAX_SIZE / system_bandwidth
     """
-    if cache is None:
+    if cache is None or (isinstance(cache, list) and not cache):
         return
 
     from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported

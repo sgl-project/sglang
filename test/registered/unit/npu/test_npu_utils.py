@@ -12,24 +12,24 @@ import torch
 from sglang.srt.hardware_backend.npu import utils as utils_mod
 from sglang.srt.hardware_backend.npu.stream_management import (
     clear_npu_streams_for_test,
+    get_indexer_weight_stream,
+    get_share_stream,
+    process_shared_expert,
+    set_share_stream,
+    wait_share_stream,
 )
 from sglang.srt.hardware_backend.npu.utils import (
     NPUACLFormat,
     _call_once,
     _is_nz_aligned,
-    get_indexer_weight_stream,
-    get_share_stream,
     init_zbal,
     is_ascend_950,
     is_npu_arch35,
     is_npu_op_supported,
     lazy_init_zbal_gva_mem,
     npu_format_cast,
-    process_shared_expert,
     set_default_server_args,
-    set_share_stream,
     use_npu_arch35_mxfp8_wo_a,
-    wait_share_stream,
 )
 from sglang.srt.mem_cache.pool_host import npu_host_memory as hm
 from sglang.test.ci.ci_register import register_npu_ci

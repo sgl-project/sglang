@@ -15,9 +15,11 @@ import torch
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
+    get_token_ids_logprobs_chunk,
 )
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
-from sglang.test.logprob_test_utils import coverage_cases
+from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -89,7 +91,7 @@ def _run(proc, batch, fast, chunk_size):
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
         return states
 
-    return proc.forward(
+    result, sampled = proc.forward(
         pruned_states=pruned_states,
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
@@ -98,6 +100,7 @@ def _run(proc, batch, fast, chunk_size):
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
+    return finalized(result), sampled
 
 
 def _assert_nested_close(test, ref, got, label, rtol, atol):
@@ -123,6 +126,20 @@ def _flatten(nested):
 def _shape_of(nested):
     if isinstance(nested, list):
         return [_shape_of(item) for item in nested]
+    return None
+
+
+def _sync_error(fn):
+    """The RuntimeError torch raises if `fn` synchronizes, or None."""
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        fn()
+    except RuntimeError as exc:
+        return exc
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
     return None
 
 
@@ -360,6 +377,53 @@ class TestFastInputLogprobs(CustomTestCase):
             rtol=1e-4,
             atol=1e-4,
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
+    def test_token_ids_index_does_not_synchronize(self):
+        """Indexing by a Python token-id list must not synchronize the CUDA stream."""
+        if not is_pin_memory_available("cuda"):
+            self.skipTest("without pinned memory the copy stays pageable")
+        if (
+            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            is None
+        ):
+            self.skipTest("sync debug mode does not flag a pageable H2D copy here")
+
+        torch.manual_seed(0)
+        logits = torch.randn(5, VOCAB, device="cuda")
+        truth = torch.log_softmax(logits, dim=-1)
+        for label, rows, normalizer in (
+            ("fast path", logits, compute_row_log_normalizer(logits)),
+            ("log-probabilities", truth, None),
+        ):
+            with self.subTest(label):
+                vals, idxs = [], []
+
+                def read():
+                    vals.clear()
+                    idxs.clear()
+                    get_token_ids_logprobs_chunk(
+                        rows,
+                        [[0, 3], None, [1]],
+                        [2, 1, 2],
+                        vals,
+                        idxs,
+                        log_normalizer=normalizer,
+                        copy_to_pinned_cpu=True,
+                    )
+
+                # Warm up: the first pinned-pool allocation can synchronize.
+                read()
+                self.assertIsNone(_sync_error(read))
+                (first,), none, (last,) = vals
+                torch.testing.assert_close(
+                    first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(none, [])
+                torch.testing.assert_close(
+                    last, truth[3:5, [1]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(idxs, [[[0, 3]] * 2, [], [[1]] * 2])
 
 
 if __name__ == "__main__":
