@@ -3334,6 +3334,9 @@ class Scheduler(
             get_chunked_req=lambda: self.chunked_req,
             get_request_lists=self.request_lists,
             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
+            get_disagg_prefill_bootstrap_queue=lambda: (
+                self.disagg_prefill_bootstrap_queue
+            ),
             get_spec_total_num_accept_tokens=lambda: (
                 self.metrics_reporter.spec_total_num_accept_tokens
             ),
@@ -5660,9 +5663,8 @@ class Scheduler(
                     batch_has_bidir = True
                 if req.input_embeds is not None:
                     batch_has_embeds = True
-
-            if self.enable_lora:
-                running_loras.add(req.lora_id)
+                if self.enable_lora:
+                    running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:

@@ -193,6 +193,23 @@ class VisionAttentionMetadata:
     sequence_lengths: Optional[torch.Tensor] = None
     flashinfer_max_seqlen: Optional[int] = None
 
+    @classmethod
+    def for_layout(
+        cls,
+        cu_seqlens: torch.Tensor,
+        *,
+        max_seqlen: int,
+        host_ends: Optional[list[int]],
+    ) -> VisionAttentionMetadata:
+        """Metadata of this kind for another layout, which `auto` times kernels on;
+        a subclass a caller-owned backend reads builds its own."""
+        return prepare_vision_attention_metadata(
+            cu_seqlens,
+            cu_seqlens.device,
+            max_seqlen=max_seqlen,
+            actual_seq_lengths_cpu=host_ends,
+        )
+
 
 def prepare_vision_attention_metadata(
     cu_seqlens: torch.Tensor,
@@ -226,6 +243,7 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
     device: torch.device,
     *,
     elem_per_token: int,
+    max_seqlen: Optional[int] = None,
 ) -> VisionAttentionMetadata:
     cu_seqlens = cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
     seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
@@ -243,7 +261,9 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
         padded_seq_lens = seq_lens
 
     elem_indptrs = padded_indptrs * elem_per_token
-    real_max_seqlen = int(seq_lens.max().item())
+    real_max_seqlen = (
+        max_seqlen if max_seqlen is not None else int(seq_lens.max().item())
+    )
     max_seqlen = next(
         (size for size in FLASHINFER_MAX_SEQLEN_BUCKETS if size >= real_max_seqlen),
         math.ceil(real_max_seqlen / FLASHINFER_MAX_SEQLEN_BUCKETS[-1])
@@ -252,6 +272,7 @@ def prepare_flashinfer_cudnn_vision_attention_metadata(
     return prepare_vision_attention_metadata(
         cu_seqlens,
         device=device,
+        max_seqlen=real_max_seqlen,
         packed_indptrs=torch.cat([elem_indptrs] * 3),
         sequence_lengths=padded_seq_lens.view(-1, 1, 1, 1),
         flashinfer_max_seqlen=max_seqlen,
@@ -276,7 +297,11 @@ def _get_cu_seqlens_for_shape(batch_size: int, seqlen: int, device) -> torch.Ten
 
 
 def _padded_batch_layout(
-    cu_seqlens: torch.Tensor, bsz: int, seq_len: int, device: torch.device
+    cu_seqlens: torch.Tensor,
+    bsz: int,
+    seq_len: int,
+    device: torch.device,
+    seq_lens: Optional[torch.Tensor] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Describe a padded batch to a varlen kernel.
 
@@ -301,7 +326,10 @@ def _padded_batch_layout(
     # costs the zeroed output below, the result is the same.
     if cu_seqlens is padded_cu_seqlens:
         return None
-    seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(device=device, dtype=torch.int32)
+    if seq_lens is None:
+        seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(
+            device=device, dtype=torch.int32
+        )
     return padded_cu_seqlens, seq_lens
 
 
@@ -431,6 +459,7 @@ class VisionSdpaAttention(nn.Module):
         s: int,
         cu_seqlens: Optional[torch.Tensor],
         flatten_batch: bool = False,
+        cache: bool = True,
     ) -> Optional[torch.Tensor]:
         r"""
         Creates a non-causal 4D mask of shape `(b, 1, s, s)` or `(1, 1, s, s)`.
@@ -445,8 +474,12 @@ class VisionSdpaAttention(nn.Module):
             return None
 
         cu_seqlens_tuple = tuple(cu_seqlens.cpu().tolist())
-
-        return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
+        generate = (
+            self._generate_mask_cache
+            if cache
+            else self._generate_mask_cache.__wrapped__
+        )
+        return generate(s, flatten_batch, cu_seqlens_tuple)
 
     def _maskless_seq_lens(
         self,
@@ -595,7 +628,11 @@ class VisionSdpaAttention(nn.Module):
         # [b, 1, s, s]
         if attention_mask is None:
             attention_mask = self.generate_patch_attention_mask(
-                s, cu_seqlens, flatten_batch=self.flatten_batch
+                s,
+                cu_seqlens,
+                flatten_batch=self.flatten_batch,
+                # vision `auto` probes: their masks would stay on the host
+                cache=kwargs.get("cache_mask", True),
             )
 
         if attention_mask is None:
@@ -678,7 +715,9 @@ class VisionTritonAttention(nn.Module):
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             seq_lens = forward_metadata.seq_lens
             max_seqlen = forward_metadata.max_seqlen
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
             output = None
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, seq_lens, max_seqlen]; models
@@ -763,7 +802,9 @@ class VisionFlash3Attention(nn.Module):
         if forward_metadata is not None:
             cu_seqlens_gpu = forward_metadata.cu_seqlens
             max_seqlen = forward_metadata.max_seqlen
-            padded = _padded_batch_layout(cu_seqlens_gpu, bsz, seq_len, q.device)
+            padded = _padded_batch_layout(
+                cu_seqlens_gpu, bsz, seq_len, q.device, forward_metadata.seq_lens
+            )
         elif isinstance(cu_seqlens, list):
             # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; models without
             # a runner keep passing tensors even when the graph env var is set.
@@ -886,6 +927,94 @@ class VisionFlash4Attention(nn.Module):
         )
 
         return output
+
+
+class VisionTorchFlash2Attention(nn.Module):
+    """FlashAttention-2 as bundled with PyTorch, in one varlen call over all
+    sequences; runs on any NVIDIA GPU from SM80 and reads q/k/v through strides."""
+
+    def __init__(
+        self,
+        **kwargs,
+    ):
+        if not _is_cuda:
+            raise Exception("VisionTorchFlash2Attention is only available for cuda")
+        super().__init__()
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor | SingletonCache | list | None,
+        bsz: int,
+        seq_len: int,
+        softmax_scale: Optional[float] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if (
+            kwargs.get("attention_mask") is not None
+            or tuple(kwargs.get("window_size", (-1, -1))) != (-1, -1)
+            or kwargs.get("s_aux") is not None
+        ):
+            raise NotImplementedError(
+                "Vision FA2 does not support masks, windows or sinks"
+            )
+        if isinstance(cu_seqlens, list):
+            cu_seqlens_gpu, max_seqlen = cu_seqlens
+        else:
+            if forward_metadata is not None:
+                cu_seqlens_gpu = forward_metadata.cu_seqlens
+                max_seqlen = forward_metadata.max_seqlen
+            else:
+                cu_seqlens_gpu = resolve_seqlens(
+                    cu_seqlens, bsz, seq_len, device=q.device
+                )
+                cu_seqlens_gpu = cu_seqlens_gpu.to(device=q.device, dtype=torch.int32)
+            padded = None
+            if forward_metadata is not None or cu_seqlens is not None:
+                padded = _padded_batch_layout(
+                    cu_seqlens_gpu,
+                    bsz,
+                    seq_len,
+                    q.device,
+                    forward_metadata.seq_lens if forward_metadata is not None else None,
+                )
+            if padded is not None:
+                # aten FA2 has no seqused_q/k. Match the FA3 fallback for padded rows.
+                offsets, lengths = padded
+                output = torch.zeros_like(q)
+                context_attention_fwd(
+                    q,
+                    k,
+                    v,
+                    output,
+                    offsets,
+                    lengths,
+                    seq_len,
+                    is_causal=False,
+                    sm_scale=softmax_scale,
+                )
+                return output
+            if forward_metadata is None:
+                max_seqlen = resolve_precomputed_max_seqlen(
+                    cu_seqlens_gpu, kwargs.get("max_seqlen")
+                )
+        # returns (output, logsumexp, rng_state, unused, debug_attn_mask)
+        return torch.ops.aten._flash_attention_forward(
+            q,
+            k,
+            v,
+            cu_seqlens_gpu,
+            cu_seqlens_gpu,
+            max_seqlen,
+            max_seqlen,
+            0.0,
+            False,
+            False,
+            scale=softmax_scale,
+        )[0]
 
 
 class VisionFlashInferAttention(nn.Module):
@@ -1311,6 +1440,7 @@ QKV_BACKEND_IMPL = {
     "sdpa": VisionSdpaAttention,
     "fa3": VisionFlash3Attention,
     "fa4": VisionFlash4Attention,
+    "fa2": VisionTorchFlash2Attention,
     "flashinfer_cudnn": VisionFlashInferAttention,
     "ascend_attn": VisionAscendAttention,
     "aiter_attn": VisionAiterAttention,
@@ -1319,8 +1449,11 @@ QKV_BACKEND_IMPL = {
 }
 
 # backends that read q/k/v through explicit per-dim strides, and so accept the
-# strided views of the packed qkv projection output instead of dense copies
-STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
+# strided views of the packed qkv projection output instead of dense copies;
+# `auto` passes them on, and its timings include any copy a backend makes
+STRIDED_QKV_BACKENDS = frozenset(
+    {"fa2", "fa3", "fa4", "triton_attn", "amx_attn", "auto"}
+)
 
 
 def _apply_rotary_pos_emb_eager(
@@ -1342,6 +1475,40 @@ def _rotate_in_float(
     # rotate_half's halves as one view op instead of two slices (head sizes are even)
     first, second = x_float.chunk(2, dim=-1)
     return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
+
+
+def _default_backend(passed_backend: Optional[str]) -> str:
+    """The constructor's backend, else the platform default:
+
+    - CUDA (Hopper SM90): "fa3"
+    - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
+    - CUDA (other): "triton_attn"
+    - Ascend NPU: "ascend_attn"
+    - Other platforms: device-specific optimized backend or "sdpa"
+    """
+    if passed_backend is not None and passed_backend != "auto":
+        return passed_backend
+    if is_cuda():
+        major, _ = get_device_capability()
+        if major == 9:
+            return "fa3"
+        if major in (10, 12):
+            # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
+            return "fa4"
+        return "triton_attn"
+    if _is_npu:
+        return "ascend_attn"
+    if _is_musa:
+        return "fa3" if get_device_capability() >= (3, 1) else "triton_attn"
+    if _is_hip:
+        if get_device_capability() >= (9, 4) and _use_aiter:
+            return "aiter_attn"
+        return "triton_attn"
+    if _is_cpu and _is_cpu_amx_available:
+        return "amx_attn"
+    if _is_xpu:
+        return "xpu_attn"
+    return "sdpa"
 
 
 class VisionAttentionBackend(nn.Module):
@@ -1405,9 +1572,15 @@ class VisionAttention(nn.Module):
         window_size: Tuple[int, int] = (-1, -1),
         eager_rotary: bool = False,
         packed_input: bool = False,
+        measure_backends: bool = False,
+        dp_warms_all_ranks: bool = False,
+        one_image_per_call: bool = False,
         **kwargs,
     ):
+        """``measure_backends`` lets a caller-owned ``qkv_backend`` be replaced,
+        per shape bucket, by a faster backend as `--mm-attention-backend auto` does."""
         super().__init__()
+        self._dp_warms_all_ranks = dp_warms_all_ranks
         self.eager_rotary = eager_rotary
         # read once, as the models that build ViT CUDA graphs read it at init
         self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
@@ -1451,10 +1624,39 @@ class VisionAttention(nn.Module):
             customized_position_embedding_applier
         )
         self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
+        self._measures_backends = False
+        backend_kwargs = dict(
+            head_dim=self.head_size,
+            num_heads=self.num_attention_heads_per_partition,
+            num_kv_heads=self.num_attention_kv_heads_per_partition,
+            dropout=dropout,
+            flatten_batch=flatten_batch,
+            softmax_in_single_precision=softmax_in_single_precision,
+            softmax_scale=softmax_scale,
+            use_data_parallel=use_data_parallel,
+            workspace_buffer=workspace_buffer,
+        )
         if self._caller_owned_backend:
             self.qkv_backend_name: str = type(qkv_backend).__name__
             self.qkv_backend = qkv_backend
             backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
+            if measure_backends and self._can_measure_backends(
+                use_sink=use_sink, window_size=window_size
+            ):
+                from sglang.srt.layers.attention.vision_auto import (
+                    VisionAutoAttention,
+                )
+
+                self._caller_owned_backend = False
+                self._measures_backends = True
+                # candidates are handed the strided views; `auto` times their copies
+                backend_accepts_strided_qkv = True
+                self.qkv_backend = VisionAutoAttention(
+                    incumbent=self.qkv_backend_name,
+                    incumbent_backend=qkv_backend,
+                    one_image_per_call=one_image_per_call,
+                    **backend_kwargs,
+                )
         else:
             _passed_backend = qkv_backend
             qkv_backend = self._determine_attention_backend(_passed_backend)
@@ -1462,21 +1664,39 @@ class VisionAttention(nn.Module):
                 print_info_once(
                     f"Multimodal attention backend not set. Use {qkv_backend}."
                 )
+            if qkv_backend == "auto" or (
+                measure_backends
+                and _passed_backend is not None
+                and (
+                    not get_context().is_config_namespace_published("mm")
+                    or get_mm().mm_attention_backend is None
+                )
+            ):
+                incumbent = _default_backend(_passed_backend)
+                qkv_backend = (
+                    "auto"
+                    if self._can_measure_backends(
+                        use_sink=use_sink, window_size=window_size
+                    )
+                    else incumbent
+                )
             print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
 
             self.qkv_backend_name = qkv_backend
+            self._measures_backends = qkv_backend == "auto"
             backend_accepts_strided_qkv = qkv_backend in STRIDED_QKV_BACKENDS
-            self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
-                head_dim=self.head_size,
-                num_heads=self.num_attention_heads_per_partition,
-                num_kv_heads=self.num_attention_kv_heads_per_partition,
-                dropout=dropout,
-                flatten_batch=flatten_batch,
-                softmax_in_single_precision=softmax_in_single_precision,
-                softmax_scale=softmax_scale,
-                use_data_parallel=use_data_parallel,
-                workspace_buffer=workspace_buffer,
-            )
+            if qkv_backend == "auto":
+                from sglang.srt.layers.attention.vision_auto import (
+                    VisionAutoAttention,
+                )
+
+                self.qkv_backend = VisionAutoAttention(
+                    incumbent=incumbent,
+                    one_image_per_call=one_image_per_call,
+                    **backend_kwargs,
+                )
+            else:
+                self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](**backend_kwargs)
 
         self.use_qkv_parallel = use_qkv_parallel
         # `qkv_proj` writes q, k and v interleaved into a single buffer, so slicing
@@ -1612,17 +1832,40 @@ class VisionAttention(nn.Module):
         )
         return q_norm, k_norm
 
+    def _can_measure_backends(
+        self, *, use_sink: bool, window_size: Tuple[int, int]
+    ) -> bool:
+        """Whether `auto` may time other kernels for this layer, rather than
+        resolve to the platform default."""
+        deterministic = (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.enable_deterministic_inference
+        )
+        return (
+            is_cuda()
+            # ViT CUDA graph runners prepare metadata for one named backend
+            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+            # A warmup image may reach only one DP rank. Never start a timing
+            # sweep on another rank during the first live request.
+            and not (
+                not self._dp_warms_all_ranks
+                and get_context().is_config_namespace_published("mm")
+                and get_mm().mm_enable_dp_encoder
+                and get_parallel().attn_tp_size > 1
+            )
+            and not deterministic
+            and not self._uses_rl_on_policy_target()
+            and not use_sink
+            and tuple(window_size) == (-1, -1)
+            and self.num_attention_kv_heads_per_partition
+            == self.num_attention_heads_per_partition
+        )
+
     def _determine_attention_backend(self, passed_backend: Optional[str]) -> str:
         """Decide the multimodal attention backend string.
 
-        Priority: server args override > constructor arg > platform default.
-
-        Platform defaults:
-        - CUDA (Hopper SM90): "fa3"
-        - CUDA (Blackwell SM100/SM103/SM120/SM121): "fa4"
-        - CUDA (other): "triton_attn"
-        - Ascend NPU: "ascend_attn"
-        - Other platforms: device-specific optimized backend or "sdpa"
+        Priority: server args override > constructor arg > platform default
+        (see `_default_backend`).
         """
         try:
             override_backend = get_mm().mm_attention_backend
@@ -1634,35 +1877,8 @@ class VisionAttention(nn.Module):
             override_backend = None
         if override_backend is not None:
             backend = override_backend
-        elif passed_backend is not None:
-            backend = passed_backend
-        elif is_cuda():
-            major, _ = get_device_capability()
-            if major == 9:
-                backend = "fa3"
-            elif major in (10, 12):
-                # SM120/SM121 use SGLang's architecture-owned fa4_sm120 kernels.
-                backend = "fa4"
-            else:
-                backend = "triton_attn"
-        elif _is_npu:
-            backend = "ascend_attn"
-        elif _is_musa:
-            if get_device_capability() >= (3, 1):
-                backend = "fa3"
-            else:
-                backend = "triton_attn"
-        elif _is_hip:
-            if get_device_capability() >= (9, 4) and _use_aiter:
-                backend = "aiter_attn"
-            else:
-                backend = "triton_attn"
-        elif _is_cpu and _is_cpu_amx_available:
-            backend = "amx_attn"
-        elif _is_xpu:
-            backend = "xpu_attn"
         else:
-            backend = "sdpa"
+            backend = _default_backend(passed_backend)
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 
@@ -1989,7 +2205,16 @@ class VisionAttention(nn.Module):
                 forward_metadata=forward_metadata,
             )
         else:
-            output = self.qkv_backend.forward(
+            backend = self.qkv_backend
+            if self._measures_backends:
+                if cu_seqlens is None and forward_metadata is not None:
+                    cu_seqlens = forward_metadata.cu_seqlens
+                # skips a wrapper call per layer, which host-bound calls would feel
+                backend = (
+                    backend.decided_for(forward_metadata, cu_seqlens, attention_mask)
+                    or backend
+                )
+            output = backend.forward(
                 q=q,
                 k=k,
                 v=v,
