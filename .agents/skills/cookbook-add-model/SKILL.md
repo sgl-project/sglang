@@ -6,10 +6,11 @@ disable-model-invocation: true
 
 # Add a model to the SGLang Cookbook
 
-> Migrating an **existing legacy-template page** (one that imports a monolithic
-> `…/autoregressive/<slug>-deployment.jsx` generator)? Use the
-> `cookbook-migrate-model` skill instead — same target format, but the legacy
-> page (not the user) is the source of truth.
+> Migrating an **existing legacy page** (one whose config wraps its original
+> command generator — `resolveCommand` + `cells: []`, header comment
+> `// Migrated from legacy …`)? Use the `cookbook-migrate-model` skill
+> instead — same target format, but the legacy page (not the user) is the
+> source of truth.
 
 The cookbook is **config-driven**: two shared engines contain NO model-specific code —
 `docs/src/snippets/_deployment.jsx` (the 5-dim deploy matrix) and
@@ -98,7 +99,7 @@ benchmarks (Phases 2 + 4); everything else is filling the template.
 5. **sglang version / image tag** — ask which sglang build the recipes + benchmarks ran on
    (a release like `0.5.x`, or `main`/nightly). **Never guess or hallucinate it.** This one
    tag fills `dockerImages` and the benchmarks' `sglang_version`; when the user is unsure,
-   default the image to `lmsysorg/sglang:dev` (nightly) rather than inventing a release.
+   default the image to `lmsysorg/sglang-nightly:dev` (nightly) rather than inventing a release.
 6. **Pre-flight**: `gh pr list --repo sgl-project/sglang --search "<model>"` (dup check).
 
 **Hardware reference** (the shared `HARDWARE_CATALOG` in `_deployment.jsx`). A GPU **not** in
@@ -114,14 +115,14 @@ this table (RTX PRO 6000, GH200, future chips) goes in the model's own `config.h
 | GB200 | NVIDIA | 192GB | `lmsysorg/sglang:<ver>` (or `-cu130`) |
 | GB300 | NVIDIA | 288GB | `lmsysorg/sglang:<ver>` (or `-cu130`) |
 | DGX Spark | NVIDIA | 128GB (unified) | `lmsysorg/sglang:<ver>` — needs a **CUDA 13** build |
-| MI300X | AMD | 192GB | `lmsysorg/sglang:<ver>-rocm720-mi30x` |
-| MI325X | AMD | 256GB | `lmsysorg/sglang:<ver>-rocm720-mi30x` |
-| MI350X | AMD | 288GB | `lmsysorg/sglang:<ver>-rocm720-mi35x` |
-| MI355X | AMD | 288GB | `lmsysorg/sglang:<ver>-rocm720-mi35x` |
+| MI300X | AMD | 192GB | `lmsysorg/sglang-rocm:<ver>-rocm720-mi30x` |
+| MI325X | AMD | 256GB | `lmsysorg/sglang-rocm:<ver>-rocm720-mi30x` |
+| MI350X | AMD | 288GB | `lmsysorg/sglang-rocm:<ver>-rocm720-mi35x` |
+| MI355X | AMD | 288GB | `lmsysorg/sglang-rocm:<ver>-rocm720-mi35x` |
 
 - **Image tag (`<ver>`)**: don't guess — ask the user for the tag the recipes ran on, or
   default to `dev` (nightly). The same tag goes in `dockerImages` and benchmarks'
-  `sglang_version`; the engine falls back to `lmsysorg/sglang:dev` for any unmapped hw.
+  `sglang_version`; the engine falls back to `lmsysorg/sglang-nightly:dev` for any unmapped hw.
 - **TP sizing** (sanity-check recipes): `weight_GB / gpu_mem`, round up to a power of 2,
   ~20–30% headroom. BF16 ≈ params×2 GB, FP8 ≈ ×1, FP4 ≈ ×0.5. MoE → **total** weight, not
   active params. FP4 is Blackwell-only (B200/B300/GB200/GB300/DGX Spark). GB200/GB300
@@ -163,7 +164,7 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
      `modelNames`/`defaultAccuracy` keys).
 4. **Fill `cells[]`** with the verified recipes from Phase 1 (replace every EXAMPLE cell;
    set `verified: true` only on tested combos), and `modelNames` with real HF slugs,
-   `dockerImages` for your hw (use the Phase-1 tag, or default `lmsysorg/sglang:dev` — never
+   `dockerImages` for your hw (use the Phase-1 tag, or default `lmsysorg/sglang-nightly:dev` — never
    a guessed release; key by `hw`, or a more specific key — `hw|variant|quant`, `variant|quant`,
    `hw|quant|strategy`, `hw|quant`, resolved in that order before `hw` — when one
    variant/quant/strategy needs its own image), `multiNodeHints` only for fabric-specific hw
