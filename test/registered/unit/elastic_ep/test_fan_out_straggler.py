@@ -69,7 +69,10 @@ class TestFanOutStraggler(CustomTestCase):
             call.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await call
-            second = await _call(comm, "req", range(30, 34))
+            # The cancelled request was already dispatched, so its three
+            # remaining replies still arrive, ahead of the next call's.
+            # They must be discarded, not credited to the next call.
+            second = await _call(comm, "req", [1, 2, 3, *range(30, 34)])
             return await asyncio.wait_for(second, timeout=1.0)
 
         self.assertEqual(asyncio.run(body()), [30, 31, 32, 33])
