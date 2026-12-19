@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.server_traffic import benchmark, run_benchmark
 from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -99,6 +99,23 @@ class _BenchmarkRunTestCase(CustomTestCase):
                 args=args,
             )
         )
+
+
+class TestEmbeddingGoodput(CustomTestCase):
+    def test_embeddings_reject_token_generation_slos_before_setup(self):
+        for backend in ("sglang-embedding", "vllm-embedding"):
+            for metric in ("ttft", "tpot"):
+                with self.subTest(backend=backend, metric=metric):
+                    args = TrafficArgs(
+                        backend=backend, goodput=[(metric, 100.0), ("e2el", 500.0)]
+                    )
+                    with patch(
+                        "sglang.benchmark.server_traffic.set_ulimit",
+                        side_effect=AssertionError("Benchmark setup started"),
+                    ) as setup:
+                        with self.assertRaisesRegex(ValueError, "embedding.*e2el"):
+                            run_benchmark(args)
+                        setup.assert_not_called()
 
 
 class TestServerTrafficTraceTimestamps(_BenchmarkRunTestCase):
