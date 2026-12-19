@@ -376,6 +376,7 @@ class TestForwardExtend(CustomTestCase):
             None,
         )
         with (
+            patch.object(gdn_mod, "scatter_nd_update_") as scatter,
             patch.object(
                 gdn_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
             ) as conv,
@@ -395,6 +396,7 @@ class TestForwardExtend(CustomTestCase):
 
         self.assertEqual(out.shape, (6, 2, 4))
         self.assertEqual(conv.call_args.kwargs["run_mode"], 0)
+        scatter.assert_not_called()
         backend._track_mamba_state_extend.assert_not_called()
 
     def test_prefill_with_track_and_final_state(self):
@@ -405,12 +407,17 @@ class TestForwardExtend(CustomTestCase):
             [[0, 1, 2, 3], [0, 1, 2, 3]]
         )
         backend.forward_metadata.conv_states_mask_indices = torch.tensor([0, 1])
+        slots = torch.tensor([3, 1], dtype=torch.int32)
+        backend.forward_metadata.mamba_cache_indices = slots
+        states = backend.state_layer_cache.return_value.temporal
+        final_state = torch.arange(64, dtype=torch.float16).view(2, 2, 4, 4)
         backend.chunk_gdn.return_value = (
             torch.zeros(6, 2, 4),
-            torch.zeros(2, 2, 4, 4),
+            final_state,
             torch.zeros(2, 2, 4, 4),
         )
         with (
+            patch.object(gdn_mod, "scatter_nd_update_") as scatter,
             patch.object(
                 gdn_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
             ),
@@ -427,6 +434,11 @@ class TestForwardExtend(CustomTestCase):
                 torch.zeros(6),
                 torch.zeros(6),
             )
+        scatter.assert_called_once()
+        pool, indices, updates = scatter.call_args.args
+        self.assertIs(pool, states)
+        torch.testing.assert_close(indices, slots[:, None])
+        torch.testing.assert_close(updates, final_state.to(states.dtype))
         backend._track_mamba_state_extend.assert_called_once()
 
     def test_target_verify_without_padding(self):
