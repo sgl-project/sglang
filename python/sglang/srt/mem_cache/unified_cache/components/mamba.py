@@ -104,7 +104,7 @@ class MambaComponent(TreeComponent):
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
         # --strip-thinking-cache keys a finished reasoning request at its prompt,
-        # and its tracked states have moved past the prompt by then.
+        # and its tracked states may have advanced past the prompt by then.
         self.publishes_prompt_end = (
             get_exec().mamba.enable_hybrid_cache_prompt_end_checkpoint
             or (

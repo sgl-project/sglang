@@ -296,8 +296,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache.sanity_check()
 
     def test_strip_thinking_publishes_the_prompt_end_on_a_unified_server(self):
-        """Under --strip-thinking-cache a finish keeps only the prompt, so a unified
-        server publishes the prompt end while it runs; a PD decode worker does not."""
+        """Only unified servers implicitly enable prompt checkpoints when stripping reasoning."""
         for mode, published in (("null", True), ("decode", False)):
             with self.subTest(mode=mode):
                 cache, allocator, pool = _build(
