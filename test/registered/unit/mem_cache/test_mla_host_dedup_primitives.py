@@ -169,6 +169,7 @@ class _DSAPoolStub(DSATokenToKVPool):
         self.kv_cache_dim = 6
         self.index_head_dim, self.quant_block_size = 128, 128
         self.skip_topk_layers = [i in skip for i in range(layer_num)]
+        self.skip_kv_layers = [False] * layer_num
         g = torch.Generator().manual_seed(seed)
         self.kv_buffer = [
             torch.randint(
