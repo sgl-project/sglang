@@ -20,6 +20,38 @@ def _tool(name: str, properties: dict) -> Tool:
 
 
 class TestDotsToolDetector(unittest.TestCase):
+    def test_xml_number_preserves_integer_literals(self):
+        tools = [_tool("lookup", {"key": {"type": "number"}})]
+        for raw, expected in [
+            ("9007199254740993", 9007199254740993),
+            ("-9223372036854775807", -9223372036854775807),
+            ("9007199254740992", 9007199254740992),
+            ("0.25", 0.25),
+            ("1.5e2", 150),
+            ("unknown", "unknown"),
+        ]:
+            text = (
+                '<dots_function_call><invoke name="lookup">'
+                f'<parameter name="key">{raw}</parameter>'
+                "</invoke></dots_function_call>"
+            )
+            with self.subTest(raw=raw, streaming=False):
+                result = DotsToolDetector().detect_and_parse(text, tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {"key": expected}
+                )
+            with self.subTest(raw=raw, streaming=True):
+                detector = DotsToolDetector()
+                split = text.index(raw) + 1
+                first = detector.parse_streaming_increment(text[:split], tools)
+                last = detector.parse_streaming_increment(text[split:], tools)
+                self.assertFalse(first.calls)
+                self.assertEqual(len(last.calls), 1)
+                self.assertEqual(
+                    json.loads(last.calls[0].parameters), {"key": expected}
+                )
+
     def test_streaming_buffers_partial_marker_and_emits_all_complete_calls(self):
         tools = [_tool("search", {"query": {"type": "string"}})]
         detector = DotsToolDetector()
