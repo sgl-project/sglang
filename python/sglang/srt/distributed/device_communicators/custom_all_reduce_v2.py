@@ -45,6 +45,7 @@ from sglang.kernels.ops.communication.all_reduce import (
     IPCManager,
     custom_all_reduce,
     custom_all_reduce_rmsnorm,
+    custom_reduce_scatter,
     get_all_reduce_module,
     get_all_reduce_rmsnorm_module,
 )
@@ -387,6 +388,10 @@ class CustomAllReduceV2:
         priority and override all of the size parameters above.
         """
         self.disabled = True
+        self._rs_pack_bytes = 0
+        self._eager_rs_max_bytes = 0
+        self._graph_rs_max_bytes = 0
+        self._max_rs_bytes = 0
         if not can_use_custom_all_reduce_v2(group=group, device=device):
             return
 
@@ -632,6 +637,25 @@ class CustomAllReduceV2:
         # the cached eager launches were chosen under the old table
         self._config = config
         self._eager_plan_cache.clear()
+        self._rs_pack_bytes = 16 * self.world_size
+        has_mc = getattr(getattr(self, "_lease", None), "has_multicast", True)
+        if (
+            _is_hip
+            or not has_mc
+            or not self._has_pull
+            or self._max_pull_size <= 0
+            or config.num_mc_blocks is None
+        ):
+            self._eager_rs_max_bytes = 0
+            self._graph_rs_max_bytes = 0
+        else:
+            self._eager_rs_max_bytes = min(
+                self._max_pull_size, config.eager.rs_mc_max_bytes
+            )
+            self._graph_rs_max_bytes = min(
+                self._max_pull_size, config.graph.rs_mc_max_bytes
+            )
+        self._max_rs_bytes = max(self._eager_rs_max_bytes, self._graph_rs_max_bytes)
 
     @cached_property
     def has_multicast(self) -> bool:
@@ -654,8 +678,13 @@ class CustomAllReduceV2:
         if not self._has_pull:
             return
 
+        rs_cap = self._max_pull_size if self.config.num_mc_blocks is not None else 0
+
         def uncap(heuristic):
-            return heuristic._replace(two_shot_pull_threshold=self._max_pull_size)
+            return heuristic._replace(
+                two_shot_pull_threshold=self._max_pull_size,
+                rs_mc_max_bytes=rs_cap if heuristic.mc.max_bytes > 0 else 0,
+            )
 
         self.config = self.config._replace(
             graph=uncap(self.config.graph),
@@ -781,6 +810,55 @@ class CustomAllReduceV2:
 
     # graph inputs are not registered on ROCm: capture takes the same kernel
     all_gather_reg = all_gather_unreg
+
+    # ------------------------------------------------------------------
+    # Reduce-scatter (NVLink multicast pull plane on CUDA)
+    # ------------------------------------------------------------------
+
+    def should_custom_rs(self, inp: torch.Tensor) -> bool:
+        """Check whether equal-chunk reduce-scatter can use NVLink multicast.
+
+        Every rank must decide the same way, so this looks at size and dtype
+        only, never at tensor addresses.
+        """
+        if self.disabled or self.forced_algo is not None or self._max_rs_bytes <= 0:
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES:
+            return False
+        in_bytes = inp.numel() * inp.element_size()
+        if (
+            in_bytes <= 0
+            or in_bytes > self._max_rs_bytes
+            or in_bytes % self._rs_pack_bytes != 0
+        ):
+            return False
+        if (
+            self._eager_rs_max_bytes == self._graph_rs_max_bytes
+            and "obj" in self.__dict__
+        ):
+            return True
+        capturing = (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        )
+        # Avoid triggering lazy _Workspace.finalize() during raw stream capture
+        # outside capture(), where workspace creation asserts non-capturing state.
+        if capturing and not self._in_capture and "obj" not in self.__dict__:
+            return False
+        limit = self._graph_rs_max_bytes if capturing else self._eager_rs_max_bytes
+        return in_bytes <= limit
+
+    def custom_reduce_scatter(
+        self, inp: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        # The pull kernel moves 16-byte vectors; align misaligned views locally
+        # so ranks never diverge on per-rank tensor addresses.
+        if inp.data_ptr() % 16 != 0:
+            inp = inp.clone()
+        dst = out if out.data_ptr() % 16 == 0 else torch.empty_like(out)
+        custom_reduce_scatter(self.obj, inp, dst)
+        if dst is not out:
+            out.copy_(dst)
+        return out
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()

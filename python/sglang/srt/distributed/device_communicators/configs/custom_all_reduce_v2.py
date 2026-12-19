@@ -63,6 +63,7 @@ class Heuristic(NamedTuple):
     hier_2shot_push: Range = Range(0, 0)  # default: hier_2shot_push disabled
     ring_simple: Range = Range(0, 0)  # default: ring_simple disabled
     hier_ring_simple: Range = Range(0, 0)  # default: hier_ring_simple disabled
+    rs_mc_max_bytes: int = 0  # default: multicast reduce-scatter disabled
 
     def max_push_bytes(self, world_size: int) -> int:
         """Per-slot push plane bytes this heuristic needs."""
@@ -79,6 +80,7 @@ class Heuristic(NamedTuple):
             self.one_shot_pull_threshold,
             self.two_shot_pull_threshold,
             self.mc.max_bytes,
+            self.rs_mc_max_bytes,
         )
 
     def clip(
@@ -98,6 +100,7 @@ class Heuristic(NamedTuple):
             # stream through their own FIFOs, so no workspace bounds them
             ring_simple=self.ring_simple,
             hier_ring_simple=self.hier_ring_simple,
+            rs_mc_max_bytes=min(self.rs_mc_max_bytes, max_pull_bytes),
         )
 
 
@@ -163,6 +166,8 @@ def _pack_heuristic(*args) -> Heuristic:
 
 # SM100 (Blackwell, B200/B300/GB200). Tuned on B200 (148 SMs); world 16 on GB200;
 # the 2shot_push rows (world 4 / 8) on B300.
+# Multicast reduce-scatter (`rs_mc_max_bytes`) stays 0 by default on SM100/SM107
+# until crossovers are tuned on Blackwell/Rubin; SM90 rows enable it below.
 @cache
 def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     mc_blocks = {5: 64, 6: 48, 7: 48, 8: 32, 16: 32}
@@ -300,14 +305,22 @@ def _sm107_configs(num_sm: int) -> dict[int, AllReduceConfig]:
 @cache
 def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
     def config(
-        world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int
+        world_size: int,
+        *,
+        graph: tuple,
+        eager: tuple,
+        two_shot_push: int,
+        graph_rs_mc: int = 0,
+        eager_rs_mc: int = 0,
     ) -> AllReduceConfig:
         return AllReduceConfig(
             graph=_pack_heuristic(*graph)._replace(
-                two_shot_push_threshold=two_shot_push
+                two_shot_push_threshold=two_shot_push,
+                rs_mc_max_bytes=graph_rs_mc,
             ),
             eager=_pack_heuristic(*eager)._replace(
-                two_shot_push_threshold=two_shot_push
+                two_shot_push_threshold=two_shot_push,
+                rs_mc_max_bytes=eager_rs_mc,
             ),
             num_push_blocks=num_sm,
             num_pull_blocks=64,
@@ -332,6 +345,7 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(128.0 * KB, 128.0 * KB, 64.00 * MB),
             eager=(128.0 * KB, 128.0 * KB, 12.00 * MB, Range(0, 32 * MB)),
             two_shot_push=16 * MB,
+            eager_rs_mc=12 * MB,
         ),
         5: config(
             5,
@@ -356,6 +370,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             graph=(64.00 * KB, 64.00 * KB, 32.00 * MB, Range(0, 64 * MB)),
             eager=(64.00 * KB, 64.00 * KB, 16.00 * MB, Range(0, 64 * MB)),
             two_shot_push=2 * MB,
+            graph_rs_mc=16 * MB,
+            eager_rs_mc=16 * MB,
         ),
     }
 

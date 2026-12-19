@@ -439,6 +439,30 @@ struct AllReduceKernel {
   using PushParams = AllReducePushParams<kWorldSize>;
   using PullParams = AllReducePullParams<kWorldSize>;
   using vec_t = device::AlignedVector<packed_t<T>, 16 / (sizeof(T) * 2)>;
+  using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
+  // NOTE: too much traffic will degrade performance in multicast impl
+  static constexpr uint32_t kMulticastNumThreads = 512u;
+
+  static void copy_async(void* dst, const void* src, int64_t nbytes, cudaStream_t stream) {
+    using namespace host;
+    if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
+      // based on micro benchmark, only enable when batch size is small + aligned
+      constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
+      if (nbytes > 0 && nbytes % device::kMaxVecBytes == 0 &&
+          ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) % device::kMaxVecBytes == 0) &&
+          nbytes <= threshold_MB * 1024 * 1024) {
+        const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
+        const auto num_copy_vecs = static_cast<uint32_t>(nbytes / device::kMaxVecBytes);
+        constexpr uint32_t kNumCopyThreads = 128u;
+        const uint32_t num_copy_blocks = div_ceil(num_copy_vecs, kNumCopyThreads);
+        LaunchKernel(num_copy_blocks, kNumCopyThreads, stream)
+            .enable_pdl(kUsePDL)(copy_kernel, dst, src, num_copy_vecs);
+        return;
+      }
+    }
+    // safe fallback to cudaMemcpyAsync for large size or older architecture
+    CHECK_CUDA(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream));
+  }
 
  public:
   static Tensor
@@ -533,33 +557,15 @@ struct AllReduceKernel {
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
-    const auto cuda_memcpy = [&](void* dst, const void* src) {
-      if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
-        // based on micro benchmark, only enable when batch size is small + aligned
-        constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;
-        if (nbytes % device::kMaxVecBytes == 0 && nbytes <= threshold_MB * 1024 * 1024) {
-          const auto copy_kernel = memcpy_kernel<device::kMaxVecBytes>;
-          const uint32_t num_copy_vecs = nbytes / device::kMaxVecBytes;
-          const uint32_t num_copy_threads = 128u;
-          const uint32_t num_copy_blocks = div_ceil(num_copy_vecs, num_copy_threads);
-          LaunchKernel(num_copy_blocks, num_copy_threads, stream)
-              .enable_pdl(kUsePDL)(copy_kernel, dst, src, num_copy_vecs);
-          return;
-        }
-      }
-      // safe fallback to cudaMemcpyAsync for large size or older architecture
-      CHECK_CUDA(cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyDeviceToDevice, stream));
-    };
     const uint32_t num_blocks = comm.get_pull_blocks();
     const auto local_workspace = ws.workspaces[pull.rank];
 
     using LS = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     using LS_GRAPH = LoadStoreImpl<vec_t, kWorldSize, /*kUseGraph=*/true>;
-    using MC = MultiCastImpl<vec_t, kWorldSize, /*kUseGraph=*/false>;
     if (algo == "1shot_pull") {
       // first copy to the workspace
       CHECK_HOST(!use_multicast);
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph) copy_async(local_workspace, in.data_ptr(), nbytes, stream);
       const auto kernel = use_graph ? all_reduce_1shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
                                     : all_reduce_1shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
       // then launch kernel to reduce and write to output
@@ -568,14 +574,12 @@ struct AllReduceKernel {
     } else /* algo == "2shot_pull" */ {
       const uint32_t avg_vecs = div_ceil(num_vecs, kWorldSize);
       // first copy to the workspace
-      if (!use_graph) cuda_memcpy(local_workspace, in.data_ptr());
+      if (!use_graph) copy_async(local_workspace, in.data_ptr(), nbytes, stream);
 
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
         CHECK_HOST(!use_graph);
         const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
-        // NOTE: too much traffic will degrade performance in multicast impl
-        constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();
         LaunchKernel(num_blocks, kMulticastNumThreads, stream)  //
             .enable_pdl(kUsePDL)(kernel, params);
@@ -587,9 +591,52 @@ struct AllReduceKernel {
       }
 
       // finally copy from the workspace to output
-      if (!use_graph) cuda_memcpy(out.data_ptr(), local_workspace);
+      if (!use_graph) copy_async(out.data_ptr(), local_workspace, nbytes, stream);
     }
     return out;
+  }
+
+  static void run_reduce_scatter(const CommunicatorRef comm_ref, const TensorView in, const TensorView out) {
+    using namespace host;
+    const auto& comm = *comm_ref.get();
+    CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
+    CHECK_HOST(in.IsContiguous() && out.IsContiguous());
+    CHECK_HOST(is_type<T>(in.dtype()) && is_type<T>(out.dtype()));
+    CHECK_HOST(in.device().device_type == kDLGPU && out.device().device_type == kDLGPU);
+    CHECK_HOST(in.device().device_id == out.device().device_id);
+    const auto in_elems_int64 = in.numel();
+    const auto out_elems_int64 = out.numel();
+    const auto in_bytes = static_cast<int64_t>(in_elems_int64 * sizeof(T));
+    const auto out_bytes = static_cast<int64_t>(out_elems_int64 * sizeof(T));
+    CHECK_HOST(out_bytes > 0 && in_bytes == out_bytes * kWorldSize)
+        << "in_bytes=" << in_bytes << ", out_bytes=" << out_bytes << ", world=" << kWorldSize;
+    CHECK_HOST(
+        out_bytes % 16 == 0 && reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 &&
+        reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
+    const auto shard_vecs_int64 = out_bytes / 16;
+    const auto shard_vecs = static_cast<uint32_t>(shard_vecs_int64);
+    CHECK_HOST(static_cast<int64_t>(shard_vecs) == shard_vecs_int64) << shard_vecs_int64;
+    const auto stream = LaunchKernel::resolve_device(in.device());
+
+    const auto& pull = comm.get_pull_obj();
+    // Validate the full staging slice once (offset 0) so every rank enforces
+    // `in_bytes <= pull.num_bytes` uniformly, then offset only `mc_workspace`
+    // for this rank's shard since `MultiCastImpl` reads only `mc_workspace`.
+    auto ws = pull.get_workspace<kWorldSize>(in_bytes);
+    CHECK_HOST(ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
+    copy_async(ws.workspaces[pull.rank], in.data_ptr(), in_bytes, stream);
+
+    ws.mc_workspace += static_cast<int64_t>(pull.rank) * out_bytes;
+    const auto params = PullParams{
+        .output = out.data_ptr(),
+        .num_vecs = shard_vecs,
+        .rank = pull.rank,
+        .graph_params = nullptr,
+        .ws = ws,
+    };
+    const auto num_blocks = comm.get_pull_multicast_blocks();
+    const auto kernel = all_reduce_1shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
+    LaunchKernel(num_blocks, kMulticastNumThreads, stream).enable_pdl(kUsePDL)(kernel, params);
   }
 
 #ifdef USE_ROCM
