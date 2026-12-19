@@ -1,4 +1,4 @@
-"""gfx942 BF16 GEMM for decode-sized M, bit-identical to F.linear."""
+"""gfx942 BF16 GEMM for decode-sized M; bit-identical to F.linear except REORDERED."""
 
 import ctypes
 import logging
@@ -11,15 +11,19 @@ from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
 KERNELS = {
-    "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a"),
-    "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b"),
-    "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c"),
+    "a": ("bf16_gfx942_n4096_k2048_a.co", "glm_oproj_gfx942_a", 512, 512),
+    "b": ("bf16_gfx942_n4096_k2048_b.co", "glm_oproj_gfx942_b", 512, 512),
+    "c": ("bf16_gfx942_n4096_k2048_c.co", "glm_oproj_gfx942_c", 512, 512),
+    "d": ("bf16_gfx942_n6416_k4096_a.co", "glm_kda_inproj_gfx942_a", 3208, 64),
+    "e": ("bf16_gfx942_n6416_k4096_b.co", "glm_kda_inproj_gfx942_b", 6416, 128),
+    "f": ("bf16_gfx942_n6416_k4096_c.co", "glm_kda_inproj_gfx942_c", 3208, 128),
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
     (4096, 2048): "aabcbbbcbccccccc",
+    (6416, 4096): "deff",
 }
-_GRID, _BLOCK = 512, 512
+REORDERED = {(6416, 4096)}
 _fns = {}
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,10 @@ def try_bf16_smallm_linear(x, weight):
     if not (
         table is not None
         and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
+        and (
+            (N, K) not in REORDERED
+            or envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get()
+        )
         and 1 <= M <= len(table)
         and K == weight.shape[1]
         and x.dtype == torch.bfloat16
@@ -67,7 +75,7 @@ def try_bf16_smallm_linear(x, weight):
             ):
                 _fns[key] = False
                 return None
-            co, name = KERNELS[key]
+            co, name = KERNELS[key][:2]
             mod = ctypes.c_void_p()
             check_hip(
                 hip_lib().hipModuleLoad(
@@ -82,5 +90,6 @@ def try_bf16_smallm_linear(x, weight):
             return None
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     args = Args(x.data_ptr(), weight.data_ptr(), out.data_ptr(), M)
-    fn.launch(_GRID, args, torch.cuda.current_stream().cuda_stream, block=_BLOCK)
+    grid, block = KERNELS[key][2:]
+    fn.launch(grid, args, torch.cuda.current_stream().cuda_stream, block=block)
     return out
