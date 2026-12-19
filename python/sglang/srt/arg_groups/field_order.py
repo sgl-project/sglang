@@ -614,5 +614,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "media_worker_gpu_ids",
 )
 # fmt: on

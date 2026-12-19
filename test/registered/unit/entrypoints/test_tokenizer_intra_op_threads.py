@@ -38,6 +38,9 @@ def test_http_launchers_size_the_tokenizer_threads_before_the_engine(
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
     monkeypatch.setattr(http_server, "_reserve_http_socket", lambda server_args: None)
+    monkeypatch.setattr(
+        http_server, "_resolve_media_worker_gpus", lambda server_args: None
+    )
     seen = []
 
     def record(*args, **kwargs):

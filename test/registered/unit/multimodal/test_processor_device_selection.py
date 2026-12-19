@@ -110,6 +110,101 @@ def _gpu_placement(empty_cache=None):
     )
 
 
+class TestIsolatedMediaArgs(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _manager(self, base, video_device=None, **kwargs):
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+        manager = TokenizerManager.__new__(TokenizerManager)
+        manager.server_args = ServerArgs(
+            model_path="dummy",
+            base_gpu_id=base,
+            mm_process_config={"video_preprocessing_device": video_device},
+            **kwargs,
+        )
+        publish(manager.server_args, role="tokenizer")
+        return manager
+
+    def test_local_projection_preserves_published_input_and_resolution(self):
+        import pickle
+
+        from sglang.srt.runtime_context import assert_published, get_device
+
+        manager = self._manager(3)
+        original = manager.server_args
+        self.assertIs(manager._get_media_server_args(), original)
+        manager.isolated_media_gpu = (5, "GPU-test")
+        local = manager._get_media_server_args()
+        assert_published(original, role="tokenizer")
+        self.assertEqual(get_device().base_gpu_id, 3)
+        self.assertEqual(original.base_gpu_id, 3)
+        self.assertEqual(original.resolved_dict()["base_gpu_id"], 3)
+        self.assertEqual(
+            local.resolved_dict(), dict(original.resolved_dict(), base_gpu_id=0)
+        )
+        restored = pickle.loads(pickle.dumps(local))
+        self.assertEqual(restored.base_gpu_id, 0)
+        with self.assertRaises(AttributeError):
+            restored.base_gpu_id = 1
+
+    def test_recorded_ids_distinguish_engine_and_worker_devices(self):
+        import os
+
+        from sglang.srt.entrypoints.server_utils import build_server_info
+
+        manager = self._manager(3)
+        logger = "uvicorn.error"
+        with self.assertNoLogs(logger, level="INFO"):
+            manager._get_media_server_args()
+        manager.isolated_media_gpu = (5, "GPU-test")
+        with self.assertLogs(logger, level="INFO") as logs:
+            manager._get_media_server_args()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn(
+            f"pid={os.getpid()} base_gpu_id=3 parent_gpu_id=5 "
+            "local_gpu_id=0 gpu_uuid=GPU-test",
+            logs.records[0].getMessage(),
+        )
+        self.assertEqual(build_server_info(manager.server_args, {})["base_gpu_id"], 3)
+        self.assertEqual(manager._server_args_for_dump()["base_gpu_id"], 3)
+
+    @patch("sglang.srt.disaggregation.encoder.receiver.EncoderBootstrapServer")
+    @patch("sglang.srt.managers.tokenizer_manager.create_mm_receiver")
+    def test_encoder_receiver_uses_media_worker_device(self, receiver, _bootstrap):
+        from sglang.srt.runtime_context import get_device
+
+        manager = self._manager(1, language_only=True)
+        manager.model_config = SimpleNamespace(
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(
+                architectures=["Qwen2VLForConditionalGeneration"]
+            ),
+        )
+        for assignment, expected in ((None, 1), ((3, "GPU-test"), 0)):
+            with self.subTest(assignment=assignment):
+                manager.isolated_media_gpu = assignment
+                manager._media_server_args = manager._get_media_server_args()
+                manager.init_disaggregation(start_pd_bootstrap_service=False)
+                receiver.assert_called_once()
+                self.assertEqual(receiver.call_args.args[0].base_gpu_id, expected)
+                self.assertEqual(get_device().base_gpu_id, 1)
+                receiver.reset_mock()
+
+    def test_single_visible_device(self):
+        for device in (None, "cpu", "cuda", "cuda:0"):
+            manager = self._manager(0, device)
+            manager.isolated_media_gpu = (0, "GPU-test")
+            self.assertIs(manager._get_media_server_args(), manager.server_args)
+        manager = self._manager(1, "cuda:1")
+        self.assertIs(manager._get_media_server_args(), manager.server_args)
+        manager.isolated_media_gpu = (1, "GPU-test")
+        with self.assertRaisesRegex(ValueError, "cuda:0"):
+            manager._get_media_server_args()
+
+
 class TestFastImageProcessorDevice(CustomTestCase):
     def setUp(self):
         reset_context()

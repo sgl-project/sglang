@@ -255,6 +255,43 @@ def validate_rust_server_unsupported_args(server_args: Any) -> None:
         raise rust_server_refusal(offending)
 
 
+def validate_media_worker_gpu_ids(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    ids = cfg.media_worker_gpu_ids
+    if ids is None:
+        return
+    if (
+        cfg.tokenizer_worker_num < 2
+        or cfg.enable_http2
+        or cfg.encoder_only
+        or envs.SGLANG_RUST_SERVER.get()
+    ):
+        raise ValueError(
+            "--media-worker-gpu-ids requires Uvicorn with --tokenizer-worker-num > 1"
+        )
+    if not get_platform().is_cuda or cfg.device not in (None, "cuda"):
+        raise ValueError("--media-worker-gpu-ids requires NVIDIA CUDA")
+    if len(ids) != cfg.tokenizer_worker_num or any(
+        type(i) is not int or i < 0 for i in ids
+    ):
+        raise ValueError(
+            "--media-worker-gpu-ids requires one non-negative GPU ID per tokenizer worker"
+        )
+    if isinstance(cfg.mm_process_config, dict):
+        validate_isolated_video_device(
+            cfg.mm_process_config.get("video_preprocessing_device")
+        )
+
+
+def validate_isolated_video_device(device) -> None:
+    import torch
+
+    if str(device).startswith("cuda:") and torch.device(device).index != 0:
+        raise ValueError(
+            "An isolated media worker can only use cuda:0 for video preprocessing"
+        )
+
+
 def validate_response_store(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if cfg.enable_response_store and cfg.disaggregation_mode != "null":

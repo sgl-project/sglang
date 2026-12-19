@@ -75,6 +75,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
+from uvicorn.supervisors import multiprocess
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
@@ -151,7 +152,8 @@ from sglang.srt.entrypoints.systemone.protocol import (
 )
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing
 from sglang.srt.entrypoints.uvicorn_worker_spawn import (
-    skip_main_reimport_in_spawned_workers,
+    MediaWorkerConfig,
+    worker_config,
 )
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
@@ -2966,6 +2968,65 @@ class _SigquitForwardingMultiprocess(Multiprocess):
     def __init__(self, *args, **kwargs):
         self._sigquit_handler = signal.getsignal(signal.SIGQUIT)
         super().__init__(*args, **kwargs)
+        self._assign_media_devices = (
+            isinstance(self.config, MediaWorkerConfig)
+            and not self.config.use_native_worker_id
+        )
+
+    def _add_media_worker(self) -> None:
+        config = copy.copy(self.config)
+        assert isinstance(config, MediaWorkerConfig)
+        config.device = config.devices[len(self.processes)]
+        # The original supervisor owns the first reserved SO_REUSEPORT socket.
+        options = (
+            {"worker_id": len(self.processes) + 1} if config.supports_worker_id else {}
+        )
+        worker = multiprocess.Process(config, self.sockets, **options)
+        worker.start()
+        self.processes.append(worker)
+
+    def init_processes(self) -> None:
+        if not self._assign_media_devices:
+            return super().init_processes()
+        for _ in range(self.processes_num):
+            self._add_media_worker()
+
+    def handle_ttin(self) -> None:
+        if isinstance(self.config, MediaWorkerConfig) and len(self.processes) >= len(
+            self.config.devices
+        ):
+            logger.warning("All configured media worker GPU slots are in use")
+            return
+        if not self._assign_media_devices:
+            return super().handle_ttin()
+        self._add_media_worker()
+        self.processes_num += 1
+
+    def _visit_media_workers(self, operation) -> None:
+        # Uvicorn creates replacements from the supervisor's config. Give it
+        # one slot at a time, sharing signal handlers and the shutdown event.
+        view = copy.copy(self)
+        view.processes_num = 1
+        for index, worker in enumerate(self.processes):
+            if self.should_exit.is_set():
+                return
+            view.config = worker.config
+            view.processes = [worker]
+            operation(view)
+            # Uvicorn keeps the old worker and aborts a failed rolling restart.
+            if operation is Multiprocess.restart_all and view.processes[0] is worker:
+                return
+            self.processes[index] = view.processes[0]
+
+    def restart_all(self) -> None:
+        if not self._assign_media_devices:
+            return super().restart_all()
+        self._visit_media_workers(Multiprocess.restart_all)
+
+    def keep_subprocess_alive(self) -> None:
+        if not self._assign_media_devices:
+            return super().keep_subprocess_alive()
+        self._visit_media_workers(Multiprocess.keep_subprocess_alive)
 
     def handle_quit(self) -> None:
         if callable(self._sigquit_handler):
@@ -2976,10 +3037,9 @@ class _SigquitForwardingMultiprocess(Multiprocess):
 
 
 def _run_uvicorn_workers(
-    app_path: str, reserved_socket: Optional[socket.socket] = None, **uvicorn_options
+    config: uvicorn.Config, reserved_socket: Optional[socket.socket] = None
 ) -> None:
     """What ``uvicorn.run()`` does for workers > 1, minus its SIGQUIT trap."""
-    config = uvicorn.Config(app_path, **uvicorn_options)
     if reserved_socket is None:
         sockets = [config.bind_socket()]
     else:
@@ -3262,6 +3322,32 @@ def _limit_tokenizer_intra_op_threads() -> None:
     logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
 
+def _resolve_media_worker_gpus(
+    server_args: ServerArgs,
+) -> Optional[tuple[tuple[int, str], ...]]:
+    ids = server_args.media_worker_gpu_ids
+    # Ray serves HTTP on the driver regardless of the scheduler node rank.
+    if ids is None or (server_args.node_rank != 0 and not server_args.use_ray):
+        return None
+
+    # Direct Python callers may not have run the CLI's argument resolution.
+    server_args.resolve_once()
+    count = torch.cuda.device_count()
+    devices = []
+    for gpu_id in ids:
+        if gpu_id >= count:
+            raise ValueError(
+                f"--media-worker-gpu-ids: GPU {gpu_id} is out of range "
+                f"({count} visible CUDA devices)"
+            )
+        # CUDA ordinals already reflect the parent's CUDA_VISIBLE_DEVICES order.
+        uuid = str(torch.cuda.get_device_properties(gpu_id).uuid)
+        if not uuid.startswith(("GPU-", "MIG-")):
+            uuid = f"GPU-{uuid}"
+        devices.append((gpu_id, uuid))
+    return tuple(devices)
+
+
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     """Bind host:port before the model load, for the HTTP server to listen on.
 
@@ -3324,6 +3410,7 @@ def _setup_and_run_http_server(
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
     reserved_metrics_socket: Optional[socket.socket] = None,
+    worker_gpu_devices: Optional[tuple[tuple[int, str], ...]] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3541,11 +3628,12 @@ def _setup_and_run_http_server(
                     "ssl_ca_certs": get_serving().ssl_ca_certs,
                     "ssl_keyfile_password": get_serving().ssl_keyfile_password,
                 }
-                with skip_main_reimport_in_spawned_workers():
+                with worker_config(
+                    app_path, worker_gpu_devices, **uvicorn_options
+                ) as config:
                     if get_serving().enable_http_worker_reuseport:
                         if reserved_socket is not None:
                             reserved_socket.close()
-                        config = uvicorn.Config(app_path, **uvicorn_options)
                         supervisor = _ReusePortMultiprocess(config)
                         logger.info(
                             f"Uvicorn running on {config.host}:{config.port} "
@@ -3553,9 +3641,7 @@ def _setup_and_run_http_server(
                         )
                         supervisor.run()
                     else:
-                        _run_uvicorn_workers(
-                            app_path, reserved_socket=reserved_socket, **uvicorn_options
-                        )
+                        _run_uvicorn_workers(config, reserved_socket=reserved_socket)
             # Close the dedicated metrics server (and its exposition helper) before
             # _shutdown_schedulers_after_http_workers sweeps descendant processes.
             metrics_stack.close()
@@ -3597,6 +3683,7 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    worker_gpu_devices = _resolve_media_worker_gpus(server_args)
     reserved_socket = _reserve_http_socket(server_args)
     reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
@@ -3675,6 +3762,7 @@ def launch_server(
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
                 reserved_metrics_socket=reserved_metrics_socket,
+                worker_gpu_devices=worker_gpu_devices,
             )
     finally:
         if reserved_socket is not None:

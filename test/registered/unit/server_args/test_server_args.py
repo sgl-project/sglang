@@ -1462,6 +1462,70 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
 
 
+class TestMediaWorkerGpuIds(CustomTestCase):
+    @override_platform(is_cuda=True)
+    def test_cli_preserves_order_and_duplicates(self):
+        args = prepare_server_args(
+            [
+                "--model-path",
+                "dummy",
+                "--tokenizer-worker-num",
+                "3",
+                "--media-worker-gpu-ids",
+                "2",
+                "0",
+                "2",
+            ]
+        )
+        args.resolve_once()
+        self.assertEqual(args.media_worker_gpu_ids, [2, 0, 2])
+
+    @override_platform(is_cuda=True)
+    def test_invalid_placement(self):
+        for ids, options in (
+            ([], {}),
+            ([0], {}),
+            ([-1, 0], {}),
+            ([0], {"tokenizer_worker_num": 1}),
+            ([0, 1], {"enable_http2": True}),
+            ([0, 1], {"encoder_only": True}),
+            ([0, 1], {"device": "cpu"}),
+        ):
+            with self.subTest(ids=ids, options=options):
+                args = ServerArgs(
+                    model_path="dummy",
+                    media_worker_gpu_ids=ids,
+                    **{"tokenizer_worker_num": 2, **options},
+                )
+                with self.assertRaisesRegex(ValueError, "--media-worker-gpu-ids"):
+                    args.resolve_once()
+
+    @override_platform(is_cuda=True)
+    def test_conflicting_video_device_fails_during_resolution(self):
+        args = ServerArgs(
+            model_path="dummy",
+            tokenizer_worker_num=2,
+            media_worker_gpu_ids=[1, 0],
+            mm_process_config={"video_preprocessing_device": "cuda:1"},
+        )
+        with self.assertRaisesRegex(ValueError, "cuda:0"):
+            args.resolve_once()
+
+    @override_platform(is_cuda=True)
+    def test_explicit_transport_is_preserved(self):
+        for transport in ("cuda_ipc", "cuda_vmm"):
+            args = ServerArgs(
+                model_path="dummy",
+                tokenizer_worker_num=2,
+                media_worker_gpu_ids=[1, 0],
+                mm_feature_transport=transport,
+            )
+            with self.assertLogs(serving_hook.logger, level="INFO") as logs:
+                handle_multimodal_feature_transport(args)
+            self.assertIn("worker GPUs [1, 0]", "\n".join(logs.output))
+            self.assertEqual(resolution_result(args, "mm_feature_transport"), transport)
+
+
 class TestMultimodalFeatureTransport(CustomTestCase):
     @staticmethod
     def _set_model_type(server_args, *, is_multimodal):
