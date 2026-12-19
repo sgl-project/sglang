@@ -2150,13 +2150,8 @@ class OpenAIServingChat(OpenAIServingBase):
 
     @staticmethod
     def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
-        """Whether the output opened the answer that the template's grammar
-        admits instead of calls, after which no text is a call."""
-        return (
-            reasoning_parser is not None
-            and isinstance(reasoning_parser.detector, ResponseTemplateReasoningDetector)
-            and reasoning_parser.detector.answer_started
-        )
+        """Once the parser opens a final answer, its text cannot be a tool call."""
+        return reasoning_parser is not None and reasoning_parser.detector.answer_started
 
     def _inline_think_tokens(self) -> tuple[str, str]:
         if self._reasoning_detector is not None:
@@ -2525,6 +2520,17 @@ class OpenAIServingChat(OpenAIServingBase):
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
+        tool_call_constraint = processed_messages.tool_call_constraint
+        # Only when the tool-call tag was installed, not dropped for another
+        # output constraint.
+        if processed_messages.tool_call_reasoning_in_grammar:
+            tool_tag = convert_json_schema_to_str(
+                tool_call_constraint[1]
+                if isinstance(tool_call_constraint[1], str)
+                else tool_call_constraint[1].model_dump(by_alias=True)
+            )
+            if sampling_params.get("structural_tag") == tool_tag:
+                set_request_reasoning_in_grammar(sampling_params, True)
         self._set_answer_frame_off(sampling_params)
         set_request_reasoning_open(
             sampling_params,
@@ -3166,6 +3172,13 @@ class OpenAIServingChat(OpenAIServingBase):
         xgrammar_reasoning = (
             prompt_opens_reasoning if self.uses_qwen4_thinking_kwargs else thinking_mode
         ) and (self.reasoning_parser is None)
+        # Harmony must own analysis and the next assistant opener; activating its
+        # suffix after <|end|> otherwise allows only an empty <|call|> stop.
+        harmony_tag_reasoning = (
+            self.tool_call_parser == self.reasoning_parser == "gpt-oss"
+            and thinking_mode
+        )
+        tool_call_reasoning_in_grammar = False
         tool_call_constraint = None
         tool_call_constraint_covers_answer = False
         template_tool_parser = None
@@ -3235,7 +3248,9 @@ class OpenAIServingChat(OpenAIServingBase):
                             True if enable_thinking is None else bool(enable_thinking)
                         )
                     else:
-                        constraint_thinking_mode = xgrammar_reasoning
+                        constraint_thinking_mode = (
+                            xgrammar_reasoning or harmony_tag_reasoning
+                        )
                     tool_call_constraint = self._tool_call_constraint(
                         request,
                         parser,
@@ -3244,6 +3259,11 @@ class OpenAIServingChat(OpenAIServingBase):
                             self.tokenizer_manager.config_value("grammar_backend")
                             == "xgrammar"
                         ),
+                    )
+                    tool_call_reasoning_in_grammar = (
+                        harmony_tag_reasoning
+                        and tool_call_constraint is not None
+                        and tool_call_constraint[0] == "structural_tag"
                     )
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
@@ -3332,6 +3352,7 @@ class OpenAIServingChat(OpenAIServingBase):
             configure_response_template_request(request)
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
+        result.tool_call_reasoning_in_grammar = tool_call_reasoning_in_grammar
         result.tool_call_constraint_covers_answer = tool_call_constraint_covers_answer
         result.require_reasoning = thinking_mode
         if template_tool_parser is not None and result.uses_response_template:
