@@ -33,17 +33,26 @@ from .int8_b32 import (
 
 def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, owned_res: bool = True):
     R = rpw
-    S = int(os.getenv("M31_V16_STREAM_S3", "3")) if R == 3 else sub_rows(R)
+    if R == 3:
+        S = int(os.getenv("M31_V16_STREAM_S3", "3"))
+    elif R == 2:
+        S = int(os.getenv("M31_V18_STREAM_S2", "2"))
+    else:
+        S = sub_rows(R)
     assert R % S == 0, (R, S)
     N_SUB = R // S
     wave_mode = (os.getenv("M31_V17_STREAM_WAVE", "1") != "0") and (S <= 4)
+    direct_push = os.getenv("M31_V18_AR_DIRECT_PUSH", "0") != "0"
+    hoist_local = os.getenv("M31_V18_AR_HOIST_LOCAL", "0") != "0"
     BUF_MAX_ROWS = REG_MAX_ROWS if wave_mode else STM_MAX_ROWS
     BUF_RED_OFF = REG_RED_OFF if wave_mode else STM_RED_OFF
     BUF_STG_OFF = REG_STG_OFF if wave_mode else STM_STG_OFF
+    MAX_Q_SLOT = BUF_MAX_ROWS // WORLD
     codec = "e8m0" if use_e8m0 else "bf16s"
     mode = "own" if owned_res else "fullres"
     wtag = "wv17" if wave_mode else "v161"
-    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}_h6144_ranks4"
+    v18tag = ("_dp" if direct_push else "") + ("_hl" if hoist_local else "")
+    name = f"ar_stream_int8_{codec}_{mode}_r{R}_s{S}_{wtag}{v18tag}_h6144_ranks4"
 
     @fx.struct
     class Shared:
@@ -118,7 +127,12 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                         ok = (j0 + ri < q) & (rw < i32_rows)
                         xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
                         lv = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok))
-                        int8_b32_store(lv, mine + BUF_STG_OFF + fx.Int64(rw) * ROWB, tx, ok, use_e8m0)
+                        stg_dst = (
+                            sel4(c, *bs) + BUF_STG_OFF + fx.Int64(me * MAX_Q_SLOT + j0 + ri) * ROWB
+                            if const_expr(direct_push)
+                            else mine + BUF_STG_OFF + fx.Int64(rw) * ROWB
+                        )
+                        int8_b32_store(lv, stg_dst, tx, ok, use_e8m0)
                     fx.rocdl.s_waitcnt(vmcnt=0)
                     if const_expr(wave_mode):
                         register_arrive(*bs, c, me, rw0 + j * S, wave, ej, sok)
@@ -134,17 +148,33 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                                 register_wait_reduced(mine, rw0 + j * S, wave, ej)
                             else:
                                 wait_reduced_stream(mine, rw0 + j * S, ej)
-                        for r in range_constexpr(S):
-                            ri = j * S + r
-                            rw = rw0 + ri
-                            ok = (j0 + ri < q) & (rw < i32_rows)
-                            y_pul = int8_b32_finish_wave(
-                                int8_b32_fetch_wave(sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok),
-                                tx, use_e8m0,
-                            )
-                            ypk = Vec.from_elements([pk_bf16(y_pul[2 * n], y_pul[2 * n + 1]) for n in range_constexpr(4)], fx.Int32)
-                            outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
-                            buffer_ops.buffer_store(ypk, outr, off, mask=ok)
+                        if const_expr(hoist_local):
+                            fetches = []
+                            for r in range_constexpr(S):
+                                ri = j * S + r
+                                rw = rw0 + ri
+                                ok = (j0 + ri < q) & (rw < i32_rows)
+                                fetches.append(int8_b32_fetch_wave(sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok))
+                            for r in range_constexpr(S):
+                                ri = j * S + r
+                                rw = rw0 + ri
+                                ok = (j0 + ri < q) & (rw < i32_rows)
+                                y_pul = int8_b32_finish_wave(fetches[r], tx, use_e8m0)
+                                ypk = Vec.from_elements([pk_bf16(y_pul[2 * n], y_pul[2 * n + 1]) for n in range_constexpr(4)], fx.Int32)
+                                outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
+                                buffer_ops.buffer_store(ypk, outr, off, mask=ok)
+                        else:
+                            for r in range_constexpr(S):
+                                ri = j * S + r
+                                rw = rw0 + ri
+                                ok = (j0 + ri < q) & (rw < i32_rows)
+                                y_pul = int8_b32_finish_wave(
+                                    int8_b32_fetch_wave(sel4(c, *bs) + BUF_RED_OFF + fx.Int64(j0 + ri) * ROWB, tx, ok),
+                                    tx, use_e8m0,
+                                )
+                                ypk = Vec.from_elements([pk_bf16(y_pul[2 * n], y_pul[2 * n + 1]) for n in range_constexpr(4)], fx.Int32)
+                                outr = buffer_ops.create_buffer_resource_from_addr(arg_out + fx.Int64(rw) * ROWB, num_records_bytes=ROWB)
+                                buffer_ops.buffer_store(ypk, outr, off, mask=ok)
                         buffer_ops.buffer_store(ej, cr, rw0 + j * S, mask=(tx == 0) & sok)
                 else:
                     wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=ROWB)
@@ -182,31 +212,57 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                 for j in range_constexpr(N_SUB):
                     ej = e_list[j]
                     sok = sub_ok(j)
+                    if const_expr(hoist_local):
+                        locs_h, rvs_h = [], []
+                        for r in range_constexpr(S):
+                            ri = j * S + r
+                            rw = rw0 + ri
+                            ok = (j0 + ri < q) & (rw < i32_rows)
+                            xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
+                            locs_h.append(Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok)))
+                            rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
+                            rvs_h.append(bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok))))
                     if const_expr(wave_mode):
                         register_wait_pullers(mine, me, rw0 + j * S, wave, ej, sok)
                     else:
                         wait_pullers(mine, me, rw0 + j * S, ej, sok)
                     if const_expr(owned_res):
                         s_list, res_pks = [], []
+                        peers_all = []
                         for r in range_constexpr(S):
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
-                            loc = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok))
-                            rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
-                            rv = bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok)))
+                            if const_expr(not hoist_local):
+                                xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
+                                loc = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok))
+                                rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
+                                rv = bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok)))
                             peers = [
                                 int8_b32_fetch_wave(
-                                    sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + BUF_STG_OFF + fx.Int64(rw) * ROWB,
+                                    (
+                                        mine + BUF_STG_OFF + fx.Int64(((me + 1 + (t + rot) % (WORLD - 1)) % WORLD) * MAX_Q_SLOT + j0 + ri) * ROWB
+                                        if const_expr(direct_push)
+                                        else sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + BUF_STG_OFF + fx.Int64(rw) * ROWB
+                                    ),
                                     tx, ok,
                                 )
                                 for t in range_constexpr(WORLD - 1)
                             ]
-                            sum_f32 = sum4_int8_to_f32(loc, peers, tx, rot, use_e8m0)
-                            s = [sum_f32[n] + rv[n] for n in range_constexpr(8)]
-                            s_list.append(s)
-                            res_pks.append(Vec.from_elements([pk_bf16(s[2 * n], s[2 * n + 1]) for n in range_constexpr(4)], fx.Int32))
+                            if const_expr(hoist_local):
+                                peers_all.append(peers)
+                            else:
+                                sum_f32 = sum4_int8_to_f32(loc, peers, tx, rot, use_e8m0)
+                                s = [sum_f32[n] + rv[n] for n in range_constexpr(8)]
+                                s_list.append(s)
+                                res_pks.append(Vec.from_elements([pk_bf16(s[2 * n], s[2 * n + 1]) for n in range_constexpr(4)], fx.Int32))
+                        if const_expr(hoist_local):
+                            for r in range_constexpr(S):
+                                sum_f32 = sum4_int8_to_f32(locs_h[r], peers_all[r], tx, rot, use_e8m0)
+                                rv = rvs_h[r]
+                                s = [sum_f32[n] + rv[n] for n in range_constexpr(8)]
+                                s_list.append(s)
+                                res_pks.append(Vec.from_elements([pk_bf16(s[2 * n], s[2 * n + 1]) for n in range_constexpr(4)], fx.Int32))
                         ypks = _norm_all(part, s_list, wv)
                         red_qs = []
                         for r in range_constexpr(S):
@@ -236,13 +292,21 @@ def compile_ar_add_rmsnorm_stream_int8(rpw: int = 2, use_e8m0: bool = False, own
                             ri = j * S + r
                             rw = rw0 + ri
                             ok = (j0 + ri < q) & (rw < i32_rows)
-                            xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
-                            loc = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok))
-                            rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
-                            rv = bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok)))
+                            if const_expr(hoist_local):
+                                loc = locs_h[r]
+                                rv = rvs_h[r]
+                            else:
+                                xr = buffer_ops.create_buffer_resource_from_addr(arg_x + fx.Int64(rw) * fx.Int64(i32_sx * 2), num_records_bytes=ROWB)
+                                loc = Vec(buffer_ops.buffer_load(xr, off, vec_width=4, dtype=fx.Int32, mask=ok))
+                                rr = buffer_ops.create_buffer_resource_from_addr(arg_r + fx.Int64(rw) * fx.Int64(i32_sr * 2), num_records_bytes=ROWB)
+                                rv = bf16x8(Vec(buffer_ops.buffer_load(rr, off, vec_width=4, dtype=fx.Int32, mask=ok)))
                             peers = [
                                 int8_b32_fetch_wave(
-                                    sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + BUF_STG_OFF + fx.Int64(rw) * ROWB,
+                                    (
+                                        mine + BUF_STG_OFF + fx.Int64(((me + 1 + (t + rot) % (WORLD - 1)) % WORLD) * MAX_Q_SLOT + j0 + ri) * ROWB
+                                        if const_expr(direct_push)
+                                        else sel4((me + 1 + (t + rot) % (WORLD - 1)) % WORLD, *bs) + BUF_STG_OFF + fx.Int64(rw) * ROWB
+                                    ),
                                     tx, ok,
                                 )
                                 for t in range_constexpr(WORLD - 1)

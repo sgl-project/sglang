@@ -2,6 +2,7 @@
 """Fused INT8-block32 wire codec for TP4 AR+Norm inside existing ROWB=12288B IPC slots.
 V16.3: Uses fast hardware `_rocdl.rcp` for BF16-scale reciprocal (eliminates IEEE fdiv).
 Bit-exact across all 4 TP ranks."""
+import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import rocdl as _rocdl
@@ -13,6 +14,7 @@ from .common import SYS
 
 ROWB = H * 2            # 12288 B existing IPC slot stride (zero reallocation)
 Q_DW = H // 4           # 1536 dwords = 6144 B plane Q
+_SCALE_STRIDE = int(os.getenv("M31_V18_AR_SCALE_STRIDE", "8"))  # 32 = 128B cache-line per wave
 MAGIC_RNE = 12582912.0  # 1.5 * 2^23: single-op RNE + two's complement int8 low byte
 BIAS_I8 = 8388736.0     # 2^23 + 128.0: exact unsigned-shift-safe int8 -> fp32
 SIGN_XOR = -2139062144  # 0x80808080
@@ -86,7 +88,7 @@ def int8_b32_store(bf16_pack, base, tid, mask, use_e8m0: bool = False):
     s_lo = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8) * 4, s16))
     s_hi = fx.Int32(fx.rocdl.ds_bpermute(T.i32, (l8 * 8 + 4) * 4, s16))
     s_dw = (s_lo & 0xFFFF) | (s_hi << 16)
-    buffer_ops.buffer_store(s_dw, rs, Q_DW + vwave * 8 + lane, mask=mask & (lane < 8), cache_modifier=SYS)
+    buffer_ops.buffer_store(s_dw, rs, Q_DW + vwave * _SCALE_STRIDE + lane, mask=mask & (lane < 8), cache_modifier=SYS)
     return q0, q1, scale
 
 
@@ -96,7 +98,7 @@ def int8_b32_fetch_wave(base, tid, mask):
     lane, vwave = tid % 64, tid // 64
     rs = buffer_ops.create_buffer_resource_from_addr(base, num_records_bytes=ROWB)
     qv = Vec(buffer_ops.buffer_load(rs, tid * 2, vec_width=2, dtype=fx.Int32, mask=mask, cache_modifier=SYS))
-    sdw = fx.Int32(buffer_ops.buffer_load(rs, Q_DW + vwave * 8 + lane, vec_width=1, dtype=fx.Int32,
+    sdw = fx.Int32(buffer_ops.buffer_load(rs, Q_DW + vwave * _SCALE_STRIDE + lane, vec_width=1, dtype=fx.Int32,
                                           mask=mask & (lane < 8), cache_modifier=SYS))
     return fx.Int32(qv[0]), fx.Int32(qv[1]), sdw
 

@@ -17,6 +17,7 @@ Synchronization:
     `s_nop`s, 0 AGPRs, 24 KiB unified LDS).
 """
 import functools
+import os
 import torch
 
 import flydsl.compiler as flyc
@@ -181,10 +182,14 @@ def compile_fused_bm32(
     w_cm: int = 2,
     out_cm: int = 1,
     dyn_skip: bool = True,
+    nb_outer: bool = False,
+    wcm_mode: str = "fixed",
 ):
     assert bm in (16, 32) and sh_bm == 32
     ds_tag = "_ds" if (dyn_skip and bm == 32) else ""
-    name = f"m31_moe_fused_bm{bm}_sh{sh_bm}{ds_tag}_p{pf1_r1}{pf1_r2}{pf2_r1}{pf2_r2}_w{w_cm}_o{out_cm}_v162"
+    nb_tag = "_nbo" if nb_outer else ""
+    wm_tag = f"_{wcm_mode}" if wcm_mode != "fixed" else ""
+    name = f"m31_moe_fused_bm{bm}_sh{sh_bm}{ds_tag}{nb_tag}{wm_tag}_p{pf1_r1}{pf1_r2}{pf2_r1}{pf2_r2}_w{w_cm}_o{out_cm}_v18"
     lds_bytes = 24576  # max(par2 24 KiB, D4 16 KiB) -> occ up to 4!
 
     @fx.struct
@@ -286,7 +291,7 @@ def compile_fused_bm32(
             global_atomic_add_agent(ready_base + fx.Int64(1024 + sh_mb) * READY_STRIDE, 1)
 
     # ---------- Class 1: Routed GEMM1 (mr=1 and mr=2, SC1 stores + signal) ----------
-    def _make_routed_g1(active_mr: int, pf: int):
+    def _make_routed_g1(active_mr: int, pf: int, wcm: int = w_cm):
         @flyc.jit
         def run_rg1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows):
             tx = fx.thread_idx.x
@@ -313,7 +318,7 @@ def compile_fused_bm32(
             q16_8 = q16 * 8
 
             def load_step(k_idx):
-                bb = [[buffer_ops.buffer_load(wr, wd[ni][gu], vec_width=4, dtype=fx.Int32, soffset_bytes=k_idx * 1024, cache_modifier=w_cm)
+                bb = [[buffer_ops.buffer_load(wr, wd[ni][gu], vec_width=4, dtype=fx.Int32, soffset_bytes=k_idx * 1024, cache_modifier=wcm)
                        for gu in range_constexpr(2)] for ni in range_constexpr(2)]
                 aa = [buffer_ops.buffer_load(ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=k_idx * 64)
                       for mi in range_constexpr(active_mr)]
@@ -410,8 +415,10 @@ def compile_fused_bm32(
 
         return run_rg1
 
-    run_rg1_r1 = _make_routed_g1(1, pf1_r1)
-    run_rg1_r2 = _make_routed_g1(2, pf1_r2) if bm == 32 else None
+    run_rg1_r1 = _make_routed_g1(1, pf1_r1, w_cm)
+    run_rg1_r2 = _make_routed_g1(2, pf1_r2, w_cm) if bm == 32 else None
+    run_rg1_r1_c0 = _make_routed_g1(1, pf1_r1, 0) if wcm_mode == "cond" else None
+    run_rg1_r2_c0 = _make_routed_g1(2, pf1_r2, 0) if (wcm_mode == "cond" and bm == 32) else None
 
     # ---------- Class 2: Shared GEMM2 (sh_bm=32, nb-major per-XCD L2 reuse, pre-wait W2, 1-barrier D4) ----------
     @flyc.jit
@@ -478,7 +485,7 @@ def compile_fused_bm32(
                 buffer_ops.buffer_store(pk4, out, (token * H + nb * 256 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
 
     # ---------- Class 3: Routed GEMM2 (mr=1 and mr=2, pre-wait W2/S2/WT, 1-barrier D4 -> slots4) ----------
-    def _make_routed_g2(active_mr: int, pf: int):
+    def _make_routed_g2(active_mr: int, pf: int, wcm: int = w_cm):
         @flyc.jit
         def run_rg2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows):
             tx = fx.thread_idx.x
@@ -507,7 +514,7 @@ def compile_fused_bm32(
             w_rows = [[fx.Float32(WT[mb * bm + mi * 16 + q16 * 4 + ii]) for ii in range_constexpr(4)]
                       for mi in range_constexpr(active_mr)]
             bb_ring = [
-                [buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 1024, cache_modifier=w_cm)
+                [buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 1024, cache_modifier=wcm)
                  for j in range_constexpr(4)]
                 for k in range_constexpr(pf)
             ]
@@ -525,7 +532,7 @@ def compile_fused_bm32(
             acc = [[None] * 4 for _ in range(active_mr)]
             for k in range_constexpr(6):
                 if const_expr(k + pf < 6):
-                    bb_ring.append([buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=(k + pf) * 1024, cache_modifier=w_cm)
+                    bb_ring.append([buffer_ops.buffer_load(wr, wd[j], vec_width=4, dtype=fx.Int32, soffset_bytes=(k + pf) * 1024, cache_modifier=wcm)
                                     for j in range_constexpr(4)])
                     aa_ring.append([buffer_ops.buffer_load(ar, ad[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=(k + pf) * 64)
                                     for mi in range_constexpr(active_mr)])
@@ -555,8 +562,10 @@ def compile_fused_bm32(
 
         return run_rg2
 
-    run_rg2_r1 = _make_routed_g2(1, pf2_r1)
-    run_rg2_r2 = _make_routed_g2(2, pf2_r2) if bm == 32 else None
+    run_rg2_r1 = _make_routed_g2(1, pf2_r1, w_cm)
+    run_rg2_r2 = _make_routed_g2(2, pf2_r2, w_cm) if bm == 32 else None
+    run_rg2_r1_c0 = _make_routed_g2(1, pf2_r1, 0) if wcm_mode == "cond" else None
+    run_rg2_r2_c0 = _make_routed_g2(2, pf2_r2, 0) if (wcm_mode == "cond" and bm == 32) else None
 
     @flyc.kernel(name=name, known_block_size=[256, 1, 1])
     def kernel(
@@ -582,11 +591,45 @@ def compile_fused_bm32(
             base_b = total_b // 8
             rem = total_b % 8
             my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
-            mb_local = pos // 24
-            nb = pos % 24
-            if mb_local < my_b:
+            if const_expr(nb_outer):
+                active_c1 = (my_b > 0) & (pos < my_b * 24)
+                safe_b = (my_b > 0).select(my_b, fx.Int32(1))
+                nb = pos // safe_b
+                mb_local = pos - nb * safe_b
+            else:
+                mb_local = pos // 24
+                nb = pos % 24
+                active_c1 = mb_local < my_b
+            if active_c1:
                 mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
-                if const_expr(dyn_skip and bm == 32):
+                if const_expr(wcm_mode == "cond"):
+                    e_cur = fx.Int32(EIDS[mb])
+                    has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, fx.Int32(0))]) == e_cur)
+                    has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
+                    is_multi = has_p | has_n
+                    if const_expr(dyn_skip and bm == 32):
+                        tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
+                        if tok16 < m:
+                            if is_multi:
+                                run_rg1_r2_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        else:
+                            if is_multi:
+                                run_rg1_r1_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    elif const_expr(bm == 32):
+                        if is_multi:
+                            run_rg1_r2_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        else:
+                            run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    else:
+                        if is_multi:
+                            run_rg1_r1_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        else:
+                            run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                elif const_expr(dyn_skip and bm == 32):
                     tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
                     if tok16 < m:
                         run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
@@ -606,11 +649,45 @@ def compile_fused_bm32(
             base_b = total_b // 8
             rem = total_b % 8
             my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
-            mb_local = pos // 24
-            nb = pos % 24
-            if mb_local < my_b:
+            if const_expr(nb_outer):
+                active_c3 = (my_b > 0) & (pos < my_b * 24)
+                safe_b = (my_b > 0).select(my_b, fx.Int32(1))
+                nb = pos // safe_b
+                mb_local = pos - nb * safe_b
+            else:
+                mb_local = pos // 24
+                nb = pos % 24
+                active_c3 = mb_local < my_b
+            if active_c3:
                 mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
-                if const_expr(dyn_skip and bm == 32):
+                if const_expr(wcm_mode == "cond"):
+                    e_cur = fx.Int32(EIDS[mb])
+                    has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, fx.Int32(0))]) == e_cur)
+                    has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
+                    is_multi = has_p | has_n
+                    if const_expr(dyn_skip and bm == 32):
+                        tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
+                        if tok16 < m:
+                            if is_multi:
+                                run_rg2_r2_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        else:
+                            if is_multi:
+                                run_rg2_r1_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    elif const_expr(bm == 32):
+                        if is_multi:
+                            run_rg2_r2_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        else:
+                            run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    else:
+                        if is_multi:
+                            run_rg2_r1_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        else:
+                            run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                elif const_expr(dyn_skip and bm == 32):
                     tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
                     if tok16 < m:
                         run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
@@ -649,7 +726,13 @@ def a4w4_experts_fused(xq, xs, w13, w2, scales, ids, wt, eids, nv, q8, s8, sw, *
     n_sh_mb = (n + 31) // 32
     b_pad = ((rows // bm + 7) // 8) * 8
     ready_ptr = _fused_ready_counters(xq.device).data_ptr()
-    fn = compile_fused_bm32(bm=bm, sh_bm=32, dyn_skip=(bm == 32))
+    _nb_outer = os.getenv("M31_V18_MOE_NB_OUTER", "0") != "0"
+    _wcm_env = os.getenv("M31_V18_MOE_WCM", "2")
+    if _wcm_env == "cond":
+        _w_cm, _wcm_mode = 2, "cond"
+    else:
+        _w_cm, _wcm_mode = int(_wcm_env), "fixed"
+    fn = compile_fused_bm32(bm=bm, sh_bm=32, dyn_skip=(bm == 32), w_cm=_w_cm, nb_outer=_nb_outer, wcm_mode=_wcm_mode)
     _run_compiled(
         fn,
         xq.view(-1), xs.view(torch.uint8).view(-1), w13.view(-1), scales.w13.view(-1), q.view(-1), s.view(-1),

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import os
 from array import array
 from typing import Iterable, List, Optional, Tuple
 
@@ -166,8 +167,27 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         self.logits_processor = LogitsProcessor(text_config)
 
-        # For EAGLE3 support
+        # For EAGLE3 / DSpark support
         self.capture_aux_hidden_states = False
+        self._dspark_target_hidden_projector = None
+        self._dspark_num_context_features = 0
+
+    def set_dspark_target_hidden_projector(self, projector, *, num_context_features: int) -> bool:
+        if os.getenv("M31_V16_PRE_PROJECT_TAPS", "1") == "0":
+            return False
+        self._dspark_target_hidden_projector = projector
+        self._dspark_num_context_features = int(num_context_features)
+        self.model._m31_dspark_projector = projector
+        self.model._m31_dspark_num_features = int(num_context_features)
+        return True
+
+    def should_project_dspark_target_hidden(self, *, forward_mode, capture_hidden_mode) -> bool:
+        return (
+            self._dspark_target_hidden_projector is not None
+            and capture_hidden_mode.is_full()
+            and forward_mode.is_extend()
+            and not forward_mode.is_target_verify()
+        )
 
     @classmethod
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
@@ -324,6 +344,28 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
             hidden_states, aux_hidden_states = hidden_states
+            if (
+                aux_hidden_states is not None
+                and isinstance(aux_hidden_states, torch.Tensor)
+                and self.should_project_dspark_target_hidden(
+                    forward_mode=forward_batch.forward_mode,
+                    capture_hidden_mode=forward_batch.capture_hidden_mode,
+                )
+            ):
+                if self.pp_group.is_last_rank:
+                    self.logits_processor._aux_hidden_states_checked = True
+            elif (
+                aux_hidden_states is not None
+                and isinstance(aux_hidden_states, list)
+                and len(aux_hidden_states) == self._dspark_num_context_features
+                and self.should_project_dspark_target_hidden(
+                    forward_mode=forward_batch.forward_mode,
+                    capture_hidden_mode=forward_batch.capture_hidden_mode,
+                )
+            ):
+                if self.pp_group.is_last_rank:
+                    self.logits_processor._aux_hidden_states_checked = True
+                aux_hidden_states = self._dspark_target_hidden_projector(aux_hidden_states)
 
         if self.pp_group.is_last_rank and not get_embedding:
             return self.logits_processor(
