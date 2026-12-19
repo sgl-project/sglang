@@ -3844,7 +3844,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             on_publish=on_publish,
             pp_proxy_tensors=pp_proxy_tensors,
         )
-        self._detach_from_accept_buffers(result)
         if self._need_mamba_verify_commit:
             # The earlier stages commit their recurrent state at the last
             # accepted step, which they read from the accepted chain.
@@ -3860,21 +3859,21 @@ class DFlashWorkerV2(BaseSpecWorker):
             prefix_lens=result.new_seq_lens,
             prefix_lens_cpu=None,
         )
-        # A view of the block buffer, like the accept buffers above.
+        # A view of the block buffer, like the accept buffers below. Its
+        # column 0 is the bonus, so the chain alone roots the next round.
         result.next_verify_chain = ahead.tokens.reshape(-1).clone()
+        self._detach_from_accept_buffers(result)
         return result
 
     def _detach_from_accept_buffers(self, result: GenerationBatchResult) -> None:
         """Give ``result`` its own copies of what a verify leaves in this
         worker's accept buffers. Those alternate between two rounds, and the
-        pipeline holds a round's result while later rounds run."""
+        pipeline holds a round's result while later rounds run. The next draft
+        input is dropped: the relayed chain carries its bonus token."""
         result.next_token_ids = result.next_token_ids.clone()
         result.accept_lens = result.accept_lens.clone()
         result.new_seq_lens = result.new_seq_lens.clone()
-        result.next_draft_input = self._make_next_draft_input_decode(
-            bonus_tokens=result.next_draft_input.bonus_tokens.clone(),
-            new_seq_lens=result.new_seq_lens,
-        )
+        result.next_draft_input = None
 
     def _relayed_block(
         self, batch: ScheduleBatch, relay: DFlashPPRelayInput

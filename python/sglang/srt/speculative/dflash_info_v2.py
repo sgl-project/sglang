@@ -141,8 +141,16 @@ class DFlashDraftInputV2(SpecInput):
         def needs_cpu_alloc(buf: Optional[torch.Tensor]) -> bool:
             return buf is None or buf.numel() < bs
 
+        target = torch.device(device)
+
         def needs_gpu_alloc(buf: Optional[torch.Tensor]) -> bool:
-            return buf is None or buf.numel() < bs or str(buf.device) != str(device)
+            # "cuda" names the current device, which a buffer reports by index.
+            return (
+                buf is None
+                or buf.numel() < bs
+                or buf.device.type != target.type
+                or (target.index is not None and buf.device.index != target.index)
+            )
 
         def grown_capacity(buf: Optional[torch.Tensor]) -> int:
             current = 0 if buf is None else int(buf.numel())
@@ -369,6 +377,15 @@ def accepted_block_steps(accept_lens: torch.Tensor, block_size: int) -> torch.Te
     )
 
 
+_PREPARE_BUFFERS = (
+    "_prepare_batch_seq_lens_cpu_buf",
+    "_prepare_cur_kv_lens_cpu_buf",
+    "_prepare_nxt_kv_lens_cpu_buf",
+    "_prepare_cur_kv_lens_gpu_buf",
+    "_prepare_nxt_kv_lens_gpu_buf",
+)
+
+
 class DFlashPPRelayInput(PPSpecRelayInput):
     """DFLASH's rows between pipeline-parallel rounds: ``tokens`` is the block
     the last stage drafted, [bs, block_size] with the bonus token in column 0.
@@ -383,15 +400,25 @@ class DFlashPPRelayInput(PPSpecRelayInput):
     # The round's ordinary DFLASH draft input. Preparing the decode builds it,
     # so every stage reserves the same KV slots for the block.
     draft_input: Optional[DFlashDraftInputV2] = None
+    # The last draft input this relay prepared. Its scratch buffers only grow,
+    # and every preparation rewrites them, so the next round reuses them.
+    _buffer_donor: Optional[DFlashDraftInputV2] = None
 
     def prepare_for_decode(self, batch: ScheduleBatch) -> None:
         # draft_worker_common imports this module.
         from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 
-        self.draft_input = make_draft_input_v2(
+        draft_input = make_draft_input_v2(
             bonus_tokens=self.tokens[:, 0].contiguous(), new_seq_lens=batch.seq_lens
         )
-        self.draft_input.prepare_for_decode(batch)
+        donor = self._buffer_donor
+        if donor is not None:
+            # The donor's round has been verified before this one is prepared,
+            # so its copies out of these buffers are done.
+            for name in _PREPARE_BUFFERS:
+                setattr(draft_input, name, getattr(donor, name))
+        draft_input.prepare_for_decode(batch)
+        self.draft_input = self._buffer_donor = draft_input
 
     def filter_batch(
         self, new_indices: torch.Tensor, new_indices_cpu: Optional[List[int]] = None

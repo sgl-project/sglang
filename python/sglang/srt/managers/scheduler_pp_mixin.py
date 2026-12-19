@@ -50,7 +50,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_spec,
+    mamba_track_grid,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -155,6 +161,17 @@ def _pp_snapshot_forward_batch(
         # verify; the relayed commit needs the ones the verify ran with.
         fwd_batch.mamba_track_indices = result.spec_verify_mamba_track_indices
     return fwd_batch
+
+
+def _pp_verify_may_cross_track(fwd_batch: ScheduleBatch) -> bool:
+    """Whether a row of this verify can cross a state-tracking boundary: it
+    accepts at most ``speculative_num_draft_tokens`` tokens past its committed
+    length, read from the forward-time host lengths."""
+    if fwd_batch.mamba_track_indices is None:
+        return False
+    grid = mamba_track_grid(fwd_batch.tree_cache.page_size)
+    reach = get_spec().speculative_num_draft_tokens
+    return bool(((fwd_batch.seq_lens_cpu % grid) + reach >= grid).any())
 
 
 def _pp_exchange_outputs_before_forward(
@@ -1308,7 +1325,10 @@ class SchedulerPPMixin:
             # next round's verify chain.
             tensor_dict["spec_accept_lens"] = result.accept_lens
             tensor_dict["spec_new_seq_lens"] = result.new_seq_lens
-            tensor_dict["spec_bonus_tokens"] = result.next_draft_input.bonus_tokens
+            if result.next_verify_chain is None:
+                # Without a drafted chain the bonus token alone roots the next
+                # round; a chain carries it in column 0.
+                tensor_dict["spec_bonus_tokens"] = result.next_draft_input.bonus_tokens
             if result.accept_index is not None:
                 # Relayed recurrent commits also need chain accept indices.
                 tensor_dict["spec_accept_index"] = result.accept_index
@@ -1802,6 +1822,12 @@ class SchedulerPPMixin:
 
         # The last stage already commits inside run_eagle_verify.
         if not self.pp_group.is_last_rank:
+            if fwd_batch.seq_lens_cpu is not None and not _pp_verify_may_cross_track(
+                fwd_batch
+            ):
+                # Every tracking step would be -1: commit only the working
+                # state, without launching the checkpoint replay.
+                fwd_batch.mamba_track_indices = None
             commit_mamba_states_after_verify(
                 self.tp_worker,
                 fwd_batch,

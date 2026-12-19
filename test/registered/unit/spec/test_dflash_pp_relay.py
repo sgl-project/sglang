@@ -30,6 +30,7 @@ from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
     SchedulerPPMixin,
     _pp_exchange_outputs_before_forward,
     _pp_snapshot_forward_batch,
+    _pp_verify_may_cross_track,
 )
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
@@ -124,6 +125,37 @@ class TestDFlashPPRelayInput(CustomTestCase):
         prepare.assert_called_once_with(batch)
         self.assertEqual(relay.draft_input.bonus_tokens.tolist(), [10, 14])
         self.assertEqual(relay.draft_input.new_seq_lens.tolist(), [5, 30])
+
+    def test_later_rounds_reuse_the_preparation_buffers(self):
+        relay = _relay(["a", "b"])
+        batch = SimpleNamespace(seq_lens=torch.tensor([5, 30]))
+
+        def grow(draft_input, batch):
+            if draft_input._prepare_cur_kv_lens_cpu_buf is None:
+                draft_input._prepare_cur_kv_lens_cpu_buf = torch.empty(32)
+
+        with mock.patch.object(
+            DFlashDraftInputV2, "prepare_for_decode", autospec=True, side_effect=grow
+        ):
+            relay.prepare_for_decode(batch)
+            first = relay.draft_input
+            relay.filter_batch(torch.tensor([1]), [1])
+            relay.prepare_for_decode(SimpleNamespace(seq_lens=torch.tensor([31])))
+        self.assertIsNot(relay.draft_input, first)
+        self.assertIs(
+            relay.draft_input._prepare_cur_kv_lens_cpu_buf,
+            first._prepare_cur_kv_lens_cpu_buf,
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a CUDA device")
+    def test_preparation_buffers_on_the_current_device_are_kept(self):
+        """A reused draft input names its device "cuda"; its buffers report
+        the current device by index and must not be grown again."""
+        draft_input = DFlashDraftInputV2.create_idle_input(torch.device("cuda"))
+        draft_input._ensure_prepare_length_buffers(4, "cuda")
+        first = draft_input._prepare_cur_kv_lens_gpu_buf
+        draft_input._ensure_prepare_length_buffers(4, "cuda")
+        self.assertIs(draft_input._prepare_cur_kv_lens_gpu_buf, first)
 
     def test_block_lies_past_the_committed_lengths(self):
         relay = _relay(["a", "b"])
@@ -273,6 +305,29 @@ class TestSchedulerBlockRelay(CustomTestCase):
         # A prefill round leaves the batch's own slots alone.
         self.assertIsNone(snapshot(GenerationBatchResult()).mamba_track_indices)
 
+    def test_the_relayed_commit_tracks_only_when_a_row_can_cross(self):
+        def may_cross(seq_lens):
+            fwd_batch = SimpleNamespace(
+                mamba_track_indices=torch.tensor([7]),
+                tree_cache=SimpleNamespace(page_size=1),
+                seq_lens_cpu=torch.tensor(seq_lens),
+            )
+            with (
+                mock.patch(
+                    "sglang.srt.managers.scheduler_pp_mixin.mamba_track_grid",
+                    return_value=128,
+                ),
+                mock.patch(
+                    "sglang.srt.managers.scheduler_pp_mixin.get_spec",
+                    return_value=SimpleNamespace(speculative_num_draft_tokens=16),
+                ),
+            ):
+                return _pp_verify_may_cross_track(fwd_batch)
+
+        self.assertFalse(may_cross([64, 100, 128]))
+        self.assertTrue(may_cross([64, 112]))
+        self.assertTrue(may_cross([255]))
+
     def test_a_relayed_block_becomes_the_requests_rows(self):
         scheduler = _scheduler()
         batch = _batch(["b", "a"])
@@ -312,7 +367,8 @@ class TestSchedulerBlockRelay(CustomTestCase):
         )
         tensors = scheduler._pp_prepare_tensor_dict(result, _batch(["a"]))
         self.assertTrue(torch.equal(tensors["spec_next_chain"], torch.arange(BLOCK)))
-        self.assertEqual(tensors["spec_bonus_tokens"].tolist(), [5])
+        # The chain carries the bonus in column 0.
+        self.assertNotIn("spec_bonus_tokens", tensors)
         self.assertNotIn("spec_next_parents", tensors)
         self.assertNotIn("spec_next_top_scores", tensors)
         # The block's draft input has no EAGLE-shaped fields to relay.
@@ -508,8 +564,8 @@ class TestLastStageRound(CustomTestCase):
         self.assertEqual(out.next_token_ids.tolist(), [10, 11, 5, 0])
         self.assertEqual(out.accept_lens.tolist(), [3])
         self.assertEqual(out.new_seq_lens.tolist(), [9])
-        self.assertEqual(out.next_draft_input.bonus_tokens.tolist(), [5])
-        self.assertEqual(out.next_draft_input.new_seq_lens.tolist(), [9])
+        # The chain roots the next round; no separate draft input is kept.
+        self.assertIsNone(out.next_draft_input)
 
     def test_a_copied_embedding_table_needs_no_noise_scale(self):
         # A target whose embedding module scales its rows says how to get the
