@@ -5288,6 +5288,10 @@ class OpenAIServingChat(OpenAIServingBase):
             )
 
         history_tool_calls_cnt = self._get_history_tool_calls_cnt(request)
+        opened_tool_indices = getattr(parser, "_stream_opened_tool_indices", None)
+        if not isinstance(opened_tool_indices, set):
+            opened_tool_indices = set()
+            setattr(parser, "_stream_opened_tool_indices", opened_tool_indices)
         for normal_text, calls in segments:
             # Yield normal text
             if normal_text:
@@ -5322,12 +5326,14 @@ class OpenAIServingChat(OpenAIServingBase):
 
             # Yield tool calls
             for call_item in calls:
-                # Mark that this choice has tool calls
-                has_tool_calls[index] = True
-
-                call_internal = wire.internal_content(
-                    index, call_item.source_text, kind="tool"
-                )
+                if call_item.tool_index < 0:
+                    logger.warning(
+                        "Dropping streaming tool call delta with negative "
+                        "tool_index=%s (name=%r)",
+                        call_item.tool_index,
+                        call_item.name,
+                    )
+                    continue
 
                 # Tool call ID should be generated only once per tool call
                 if call_item.name:
@@ -5336,10 +5342,25 @@ class OpenAIServingChat(OpenAIServingBase):
                         call_item, history_tool_calls_cnt
                     )
                     function_name = call_item.name
+                    opened_tool_indices.add(call_item.tool_index)
                 else:
+                    if call_item.tool_index not in opened_tool_indices:
+                        logger.warning(
+                            "Dropping streaming tool call delta for unopened "
+                            "tool_index=%s with no function name",
+                            call_item.tool_index,
+                        )
+                        continue
                     # Subsequent chunks: null ID and name for argument deltas
                     tool_call_id = None
                     function_name = None
+
+                # Mark that this choice has tool calls
+                has_tool_calls[index] = True
+
+                call_internal = wire.internal_content(
+                    index, call_item.source_text, kind="tool"
+                )
 
                 tool_call = ToolCall(
                     id=tool_call_id,

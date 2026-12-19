@@ -59,6 +59,7 @@ from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
 )
 from sglang.srt.environ import envs
+from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.kimik3_format import TOOLS_CLOSE, TOOLS_OPEN
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -3143,6 +3144,215 @@ class ServingChatTestCase(CustomTestCase):
             self.assertEqual(payload["created"], 123)
             tool_calls = payload["choices"][0]["delta"]["tool_calls"]
             self.assertEqual(tool_calls[0]["id"], "functions.get_weather:1")
+
+    def test_streaming_tool_call_drops_negative_index_and_unopened_nameless_delta(self):
+        """Drop malformed negative-index and unopened nameless streaming tool call deltas."""
+        self.chat.tool_call_parser = "qwen3_coder"
+        req = _user_request(
+            "Weather in Paris?",
+            tools=[
+                {"type": "function", "function": {"name": "get_weather"}},
+                {"type": "function", "function": {"name": "get_time"}},
+            ],
+            stream=True,
+        )
+
+        async def run_batches(batches):
+            with patch(
+                "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+            ) as ParserMock:
+                parser_instance = ParserMock.return_value
+                parser_instance.parse_stream_segments.side_effect = [
+                    [("", batch)] for batch in batches
+                ]
+                parser_dict = {}
+                has_tool_calls = {}
+                emitted = []
+                for batch_idx in range(len(batches)):
+                    gen = self.chat._process_tool_call_stream(
+                        index=0,
+                        delta=f"chunk-{batch_idx}",
+                        parser_dict=parser_dict,
+                        content={"meta_info": {"id": "chatcmpl-guard-test"}},
+                        request=req,
+                        has_tool_calls=has_tool_calls,
+                        created=456,
+                    )
+                    async for line in gen:
+                        emitted.append(json.loads(line[len("data: ") :]))
+                return emitted, has_tool_calls
+
+        loop = get_or_create_event_loop()
+
+        # 1. Negative tool_index (both nameless and named) must be dropped.
+        emitted, has_tool_calls = loop.run_until_complete(
+            run_batches(
+                [
+                    [
+                        ToolCallItem(tool_index=-1, name=None, parameters="{"),
+                        ToolCallItem(tool_index=-1, name=None, parameters="}"),
+                        ToolCallItem(tool_index=-1, name="get_weather", parameters=""),
+                    ]
+                ]
+            )
+        )
+        self.assertEqual(emitted, [])
+        self.assertFalse(has_tool_calls.get(0, False))
+
+        # 2. Unopened non-negative tool_index without a function name must be dropped.
+        emitted, has_tool_calls = loop.run_until_complete(
+            run_batches([[ToolCallItem(tool_index=0, name=None, parameters="{")]])
+        )
+        self.assertEqual(emitted, [])
+        self.assertFalse(has_tool_calls.get(0, False))
+
+        # 3. Malformed deltas before/between valid calls are dropped while valid calls pass through.
+        emitted, has_tool_calls = loop.run_until_complete(
+            run_batches(
+                [
+                    [ToolCallItem(tool_index=-1, name=None, parameters="{")],
+                    [ToolCallItem(tool_index=0, name="get_weather", parameters="")],
+                    [
+                        ToolCallItem(
+                            tool_index=0, name=None, parameters='{"city": "Paris"}'
+                        ),
+                        ToolCallItem(tool_index=2, name=None, parameters="{"),
+                    ],
+                    [ToolCallItem(tool_index=1, name="get_time", parameters="")],
+                    [ToolCallItem(tool_index=1, name=None, parameters="{}")],
+                ]
+            )
+        )
+        self.assertTrue(has_tool_calls.get(0, False))
+        self.assertEqual(len(emitted), 4)
+        deltas = [frame["choices"][0]["delta"]["tool_calls"][0] for frame in emitted]
+        self.assertEqual(deltas[0]["index"], 0)
+        self.assertIsNotNone(deltas[0]["id"])
+        self.assertEqual(deltas[0]["function"]["name"], "get_weather")
+        self.assertEqual(deltas[1]["index"], 0)
+        self.assertIsNone(deltas[1]["id"])
+        self.assertIsNone(deltas[1]["function"]["name"])
+        self.assertEqual(deltas[1]["function"]["arguments"], '{"city": "Paris"}')
+        self.assertEqual(deltas[2]["index"], 1)
+        self.assertIsNotNone(deltas[2]["id"])
+        self.assertEqual(deltas[2]["function"]["name"], "get_time")
+        self.assertEqual(deltas[3]["index"], 1)
+        self.assertIsNone(deltas[3]["id"])
+        self.assertIsNone(deltas[3]["function"]["name"])
+        self.assertEqual(deltas[3]["function"]["arguments"], "{}")
+
+    def test_streaming_dropped_invalid_tool_calls_keep_stop_finish_reason(self):
+        """Dropping all invalid tool call deltas must not flip finish_reason to tool_calls."""
+        self.chat.tool_call_parser = "qwen3_coder"
+        req = _user_request(
+            "Weather in Paris?",
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+            stream=True,
+        )
+
+        async def _mock_generate_only_invalid():
+            yield {
+                "text": "<tool_call></function></tool_call>",
+                "meta_info": {
+                    "id": "chatcmpl-invalid-only",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 3,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop", "matched": None},
+                },
+                "index": 0,
+            }
+
+        async def _mock_generate_valid():
+            yield {
+                "text": (
+                    "<tool_call><function=get_weather>"
+                    "<parameter=city>Paris</parameter>"
+                    "</function></tool_call>"
+                ),
+                "meta_info": {
+                    "id": "chatcmpl-valid-call",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 8,
+                    "cached_tokens": 0,
+                    "finish_reason": {"type": "stop", "matched": None},
+                },
+                "index": 0,
+            }
+
+        # Case 1: Only invalid deltas emitted -> no tool_calls chunks, finish_reason stays "stop".
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+        ) as ParserMock:
+            parser_instance = ParserMock.return_value
+            parser_instance.parse_stream_segments.return_value = [
+                (
+                    "",
+                    [
+                        ToolCallItem(tool_index=-1, name=None, parameters="{"),
+                        ToolCallItem(tool_index=-1, name=None, parameters="}"),
+                        ToolCallItem(tool_index=0, name=None, parameters="{"),
+                    ],
+                )
+            ]
+            parser_instance.detector.incomplete_tool_call_indices = set()
+            parser_instance.detector.prev_tool_call_arr = []
+            self.tm.generate_request = Mock(return_value=_mock_generate_only_invalid())
+            frames = self._parse_chunks(
+                self._run_chat_stream(GenerateReqInput(text="Test prompt"), req)
+            )
+
+        tool_chunks = [
+            f
+            for f in frames
+            if f["choices"] and f["choices"][0]["delta"].get("tool_calls")
+        ]
+        self.assertEqual(tool_chunks, [])
+        finish_reasons = [
+            f["choices"][0]["finish_reason"]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finish_reasons, ["stop"])
+
+        # Case 2: Valid tool call still emits tool_calls chunks and finish_reason == "tool_calls".
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
+        ) as ParserMock:
+            parser_instance = ParserMock.return_value
+            parser_instance.parse_stream_segments.return_value = [
+                (
+                    "",
+                    [
+                        ToolCallItem(tool_index=0, name="get_weather", parameters=""),
+                        ToolCallItem(
+                            tool_index=0, name=None, parameters='{"city": "Paris"}'
+                        ),
+                    ],
+                )
+            ]
+            parser_instance.detector.incomplete_tool_call_indices = set()
+            parser_instance.detector.prev_tool_call_arr = []
+            self.tm.generate_request = Mock(return_value=_mock_generate_valid())
+            frames = self._parse_chunks(
+                self._run_chat_stream(GenerateReqInput(text="Test prompt"), req)
+            )
+
+        tool_chunks = [
+            f["choices"][0]["delta"]["tool_calls"][0]
+            for f in frames
+            if f["choices"] and f["choices"][0]["delta"].get("tool_calls")
+        ]
+        self.assertEqual(len(tool_chunks), 2)
+        self.assertEqual(tool_chunks[0]["index"], 0)
+        self.assertEqual(tool_chunks[0]["function"]["name"], "get_weather")
+        self.assertEqual(tool_chunks[1]["function"]["arguments"], '{"city": "Paris"}')
+        finish_reasons = [
+            f["choices"][0]["finish_reason"]
+            for f in frames
+            if f["choices"] and f["choices"][0]["finish_reason"] is not None
+        ]
+        self.assertEqual(finish_reasons, ["tool_calls"])
 
     def test_tool_call_stream_keeps_generation_order_within_a_delta(self):
         """Text after a call in the same delta is sent after that call."""
