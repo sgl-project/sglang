@@ -6,7 +6,7 @@ import torch
 from sglang.kernels.ops.attention.dsa.shard_q_layout import swap_leading_dims
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 # Shard-Q q (E4M3, 576-wide) and output (bf16, 512-wide) layouts; 12 heads is

@@ -167,4 +167,9 @@ jobs:
               env=build.environment,
               check=True,
           )
+          # Type-check the external Python binding without linking a test binary.
+          subprocess.run(
+              ["cargo", "check", "--manifest-path", str(manifest), "--locked",
+               "--tests", "--features", "python-extension,inspection"],
+              cwd=root / "rust", env=build.environment, check=True)
           EOF
