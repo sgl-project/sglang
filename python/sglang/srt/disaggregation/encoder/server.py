@@ -83,6 +83,7 @@ from sglang.srt.utils.network import (
     get_local_ip_auto,
     get_zmq_socket,
 )
+from sglang.srt.utils.process import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -2503,8 +2504,57 @@ async def _handle_encoder_worker_request(encoder: MMEncoder, request):
         await encoder.encode_request(request, Modality.from_str(request["modality"]))
 
 
+# Matches entrypoints/http_server.py (#55774): cap torch OpenMP threads to the
+# container's effective cgroup CPU quota (and 48 max) so multimodal
+# preprocessing does not oversubscribe cgroup-limited pods and spin-throttle.
+_MAX_ENCODER_INTRA_OP_THREADS = 48
+
+
+def _encoder_intra_op_threads(
+    *, default: int, cpus: int, local_workers: int = 1
+) -> int:
+    per_worker_cpus = max(1, cpus // max(1, local_workers))
+    return min(default, per_worker_cpus, _MAX_ENCODER_INTRA_OP_THREADS)
+
+
+def _local_encoder_worker_count() -> int:
+    parallel = get_parallel()
+    return max(1, parallel.tp_size) * max(1, parallel.dp_size)
+
+
+def limit_encoder_intra_op_threads(local_workers: Optional[int] = None) -> None:
+    """Cap torch's intra-op thread pool in encoder server worker processes.
+
+    Without a cap, torch defaults to one OpenMP thread per host core even in a
+    cgroup-limited container, causing severe CFS throttling during CPU image
+    preprocessing. Respects explicit OMP_NUM_THREADS / MKL_NUM_THREADS.
+    """
+    if "OMP_NUM_THREADS" in os.environ or "MKL_NUM_THREADS" in os.environ:
+        return
+    workers = (
+        max(1, local_workers)
+        if local_workers is not None
+        else _local_encoder_worker_count()
+    )
+    default = torch.get_num_threads()
+    threads = _encoder_intra_op_threads(
+        default=default,
+        cpus=available_cpu_count(),
+        local_workers=workers,
+    )
+    if threads == default:
+        return
+    torch.set_num_threads(threads)
+    logger.info(
+        "Encoder process (local_workers=%d): %d torch intra-op threads.",
+        workers,
+        threads,
+    )
+
+
 def launch_encoder(server_args, schedule_path, dist_init_method, rank):
     publish(server_args, role="encoder")
+    limit_encoder_intra_op_threads(local_workers=get_parallel().tp_size)
     try:
         asyncio.run(run_encoder(server_args, schedule_path, dist_init_method, rank))
     except KeyboardInterrupt:

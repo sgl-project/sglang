@@ -33,6 +33,7 @@ from sglang.srt.disaggregation.encoder.server import (
     MMError,
     await_task_completion_on_cancel,
     launch_encoder,
+    limit_encoder_intra_op_threads,
 )
 from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 from sglang.srt.environ import envs
@@ -1723,6 +1724,7 @@ def launch_dp_worker(
     publish(server_args, role="encoder")
     try:
         configure_logger(server_args, prefix=f" encode_dp_worker[{dp_rank}]")
+        limit_encoder_intra_op_threads(local_workers=get_parallel().num_dp_ranks)
         asyncio.run(
             run_dp_worker(
                 server_args,
@@ -1750,6 +1752,8 @@ def launch_local_runtime(server_args: ServerArgs) -> EncoderRuntime:
             "launch_local_runtime requires a single DP rank; got "
             f"num_dp_ranks={get_parallel().num_dp_ranks}."
         )
+
+    limit_encoder_intra_op_threads(local_workers=get_parallel().tp_size)
 
     # Set up prometheus metrics.
     if get_observability().enable_metrics:
