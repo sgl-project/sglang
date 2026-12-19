@@ -2234,26 +2234,29 @@ class DenoisingStage(PipelineStage):
         """
         Run the denoising loop.
         """
-        ctx = self._prepare_denoising_loop(batch, server_args)
-        init_rollout_env_if_enabled(
-            batch=batch,
-            image_kwargs=ctx.image_kwargs,
-            pos_cond_kwargs=ctx.pos_cond_kwargs,
-            neg_cond_kwargs=ctx.neg_cond_kwargs,
-            guidance=ctx.guidance,
-        )
-        timesteps_cpu = self._run_denoising_loop(ctx, batch, server_args)
+        try:
+            ctx = self._prepare_denoising_loop(batch, server_args)
+            init_rollout_env_if_enabled(
+                batch=batch,
+                image_kwargs=ctx.image_kwargs,
+                pos_cond_kwargs=ctx.pos_cond_kwargs,
+                neg_cond_kwargs=ctx.neg_cond_kwargs,
+                guidance=ctx.guidance,
+            )
+            timesteps_cpu = self._run_denoising_loop(ctx, batch, server_args)
 
-        # collect rollout outputs before finalization gathers or replaces latents
-        finalize_rollout_if_enabled(
-            batch=batch,
-            latents=ctx.latents,
-            num_inference_steps=len(timesteps_cpu),
-            final_timestep=ctx.timesteps.new_zeros(()),
-            pipeline_config=server_args.pipeline_config,
-        )
-        self._finalize_denoising_loop(ctx, batch, server_args)
-        return batch
+            # collect rollout outputs before finalization gathers or replaces latents
+            finalize_rollout_if_enabled(
+                batch=batch,
+                latents=ctx.latents,
+                num_inference_steps=len(timesteps_cpu),
+                final_timestep=ctx.timesteps.new_zeros(()),
+                pipeline_config=server_args.pipeline_config,
+            )
+            self._finalize_denoising_loop(ctx, batch, server_args)
+            return batch
+        finally:
+            batch.extra.pop(DENOISING_LOOP_STATE, None)
 
     def _run_denoising_loop(
         self,
