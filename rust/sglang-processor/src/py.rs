@@ -156,13 +156,58 @@ pub(crate) const MAX_INT_DIGITS: usize = 4300;
 /// which Python keeps, have no Rust `char` and also give `None`. Neither the
 /// scan nor the dump recurses, so nesting costs heap, not stack.
 pub(crate) fn python_json_reencode(text: &str) -> Option<String> {
-    let mut scanner = PyJsonScanner {
-        text,
-        pos: 0,
-        nodes: Vec::new(),
-    };
-    let root = scanner.document()?;
+    let (scanner, root) = PyJsonScanner::parse(text)?;
     Some(scanner.dump(root))
+}
+
+/// Parse JSON for schema validation, using the scanner's nesting and number rules.
+pub(crate) fn python_json_for_validation(text: &str) -> Option<ValidationDocument> {
+    let (scanner, root) = PyJsonScanner::parse(text)?;
+    let mut doc = ValidationDocument {
+        values: vec![Value::Null; scanner.nodes.len()],
+        root,
+    };
+    for (i, node) in scanner.nodes.into_iter().enumerate().rev() {
+        doc.values[i] = match node {
+            Node::Leaf(text) => serde_json::from_str(&text).ok()?,
+            Node::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|child| doc.values[child].take())
+                    .collect(),
+            ),
+            Node::Object(entries, _) => Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, child)| (key, doc.values[child].take()))
+                    .collect(),
+            ),
+        };
+    }
+    Some(doc)
+}
+
+pub(crate) struct ValidationDocument {
+    values: Vec<Value>,
+    root: usize,
+}
+
+impl ValidationDocument {
+    pub(crate) fn root(&self) -> &Value {
+        &self.values[self.root]
+    }
+}
+
+impl Drop for ValidationDocument {
+    fn drop(&mut self) {
+        while let Some(value) = self.values.pop() {
+            match value {
+                Value::Array(children) => self.values.extend(children),
+                Value::Object(fields) => self.values.extend(fields.into_values()),
+                _ => {}
+            }
+        }
+    }
 }
 
 /// `json.dumps(dict(pairs), ensure_ascii=False)` over values already dumped: a
@@ -208,7 +253,17 @@ struct PyJsonScanner<'a> {
     nodes: Vec<Node>,
 }
 
-impl PyJsonScanner<'_> {
+impl<'a> PyJsonScanner<'a> {
+    fn parse(text: &'a str) -> Option<(Self, usize)> {
+        let mut scanner = Self {
+            text,
+            pos: 0,
+            nodes: Vec::new(),
+        };
+        let root = scanner.document()?;
+        Some((scanner, root))
+    }
+
     fn rest(&self) -> &str {
         &self.text[self.pos..]
     }
@@ -504,6 +559,13 @@ mod tests {
                 );
                 assert_eq!(python_json_reencode(&nested(MAX_DEPTH + 1)), None);
                 assert_eq!(python_json_reencode(&nested(1 << 20)), None);
+
+                let arrays = nested(MAX_DEPTH - 1);
+                let object = format!(r#"{{"a":{arrays},"a":0,"b":{arrays}}}"#);
+                let document = python_json_for_validation(&object).unwrap();
+                assert_eq!(document.root()["a"], 0);
+                assert!(document.root()["b"].is_array());
+                assert!(python_json_for_validation(&nested(MAX_DEPTH + 1)).is_none());
             })
             .unwrap()
             .join()
