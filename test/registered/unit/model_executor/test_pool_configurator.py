@@ -101,6 +101,35 @@ class TestDefaultConfigurator(CustomTestCase):
 class TestHybridSWAConfigurator(CustomTestCase):
     """Hybrid SWA: full/swa split, ratio, memory invariant."""
 
+    def test_dspark_hybrid_draft_charges_window_layers_separately(self):
+        from sglang.srt.model_executor import pool_configurator as pool
+
+        draft = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["InklingForConditionalGenerationMTP"]
+            ),
+            full_attention_layer_ids=[2],
+            swa_attention_layer_ids=[0, 1, 3, 4],
+        )
+        kvc = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: True),
+            spec_aux_config=SimpleNamespace(
+                draft_model_config=draft, dflash_draft_num_layers=5
+            ),
+            dflash_draft_loc_space_scale=1,
+        )
+        knob = pool.envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET
+        with (
+            patch.object(pool, "_is_hip", True),
+            patch.object(knob, "get", return_value=True),
+        ):
+            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 2048)
+            kvc.dflash_draft_loc_space_scale = 2
+            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 0)
+            kvc.dflash_draft_loc_space_scale = 1
+            draft.swa_attention_layer_ids = [0, 1, 2, 4]
+            self.assertEqual(pool._dspark_hybrid_draft_swa_cell_size(kvc, 2560), 0)
+
     def _make_swa_runner(
         self,
         full_layers=16,

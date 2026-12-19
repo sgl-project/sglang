@@ -156,6 +156,36 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
 
 
+def _dspark_hybrid_draft_swa_cell_size(kvc: KVCacheConfigurator, cell_size: int) -> int:
+    """Return the window-side bytes for an eligible split-capacity draft pool."""
+    if (
+        not _is_hip
+        or not envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.get()
+        or not kvc.spec_algorithm.is_dspark()
+        or kvc.dflash_draft_loc_space_scale != 1
+    ):
+        return 0
+    aux = kvc.spec_aux_config
+    draft = aux.draft_model_config
+    if draft is None or "InklingForConditionalGenerationMTP" not in (
+        draft.hf_config.architectures or ()
+    ):
+        return 0
+    num_layers = aux.dflash_draft_num_layers or 0
+    full = set(draft.full_attention_layer_ids or ())
+    window = set(draft.swa_attention_layer_ids or ())
+    if (
+        num_layers < 2
+        or not full
+        or not window
+        or full & window
+        or (full | window) != set(range(num_layers))
+        or cell_size % num_layers
+    ):
+        return 0
+    return cell_size // num_layers * len(window)
+
+
 def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     """KV dtype a private EAGLE/MTP draft pool resolves: the target's, unless
     --speculative-draft-kv-cache-dtype gives the draft its own."""
@@ -1177,6 +1207,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._draft_follows_swa:
             self._draft_swa_cell_size = self._draft_cell_size
             self._draft_cell_size = 0
+        elif (
+            self._draft_cell_size
+            and self._full_layers_num
+            and not self._enable_unified_memory
+        ):
+            self._draft_swa_cell_size = _dspark_hybrid_draft_swa_cell_size(
+                kvc, self._draft_cell_size
+            )
+            self._draft_cell_size -= self._draft_swa_cell_size
 
         self._recompute_cell_size()
 
