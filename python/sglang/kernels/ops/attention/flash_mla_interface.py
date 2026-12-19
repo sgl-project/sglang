@@ -17,6 +17,13 @@ import torch
 from flash_mla import fused_norm_rope_attn_rope_cast as _mega
 from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
+try:
+    from flash_mla import flash_mla_sparse_mqa_fp8_fwd as _sparse_mqa_fp8_fwd
+    from flash_mla import flash_mla_sparse_mqa_fwd as _sparse_mqa_fwd
+except ImportError:
+    # Wheels before the SM100 sparse-MQA kernels; the Triton kernels serve instead.
+    _sparse_mqa_fwd = _sparse_mqa_fp8_fwd = None
+
 # 512 fp8 values + 4 fp32 scales; the V4.1 formats have the same size, which is
 # why the tensor-metadata API (it predates V4.1) reads such a cache as V3.2.
 _V32_NO_ROPE_BYTES_PER_TOKEN = 528
@@ -261,3 +268,27 @@ def flash_mla_sparse_fwd_small_heads(
     return flash_mla.flash_mla_sparse_fwd_small_heads(
         q, kv, indices, sm_scale, active_heads, attn_sink, topk_length
     )
+
+
+def has_sparse_mqa() -> bool:
+    """Whether the installed wheel carries the SM100 sparse-MQA kernels behind
+    the functions below."""
+    return _sparse_mqa_fwd is not None and _sparse_mqa_fp8_fwd is not None
+
+
+def flash_mla_sparse_mqa_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """Sparse MQA over bf16 ``[s_kv, 1, 512]`` ``[K | V]`` rows, SM100 only:
+    scores use K, the output sums V. q is ``[s_q, 1..128, 256]`` bf16 and
+    indices ``[s_q, 1, topk]`` int32 (``-1`` masked, topk a multiple of 128).
+    Returns (output, max_logits, lse), the statistics natural-log."""
+    return _sparse_mqa_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)
+
+
+def flash_mla_sparse_mqa_fp8_fwd(
+    q, kv, indices, sm_scale, attn_sink=None, topk_length=None, out=None
+):
+    """``flash_mla_sparse_mqa_fwd`` over uint8 ``[s_kv, 1, 528]`` rows
+    ``[K e4m3 | V e4m3 | 4 fp32 power-of-two scales, one per 128 values]``."""
+    return _sparse_mqa_fp8_fwd(q, kv, indices, sm_scale, attn_sink, topk_length, out)

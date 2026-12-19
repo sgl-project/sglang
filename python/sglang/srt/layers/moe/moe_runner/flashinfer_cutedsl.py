@@ -309,8 +309,9 @@ def ensure_cutedsl_wrapper(
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
 
     ``quant_mode`` defaults to the NVFP4 modes; ``"mxfp8"`` serves MXFP8
-    experts (E4M3 weights with UE8M0 block-32 scales and MXFP8 activations),
-    whose block scales carry the whole dequantization, so no alphas apply.
+    experts (E4M3 weights with UE8M0 block-32 scales and MXFP8 activations) and
+    ``"w4a8"`` MXFP4 experts with MXFP8 activations, whose block scales carry
+    the whole dequantization, so no alphas apply.
 
     The wrapper is created lazily (not in __init__ / create_weights) because
     it depends on final weight shapes and EP configuration.  The wrapper's
@@ -403,7 +404,7 @@ def ensure_cutedsl_wrapper(
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
         )
 
-        if quant_mode == "mxfp8":
+        if quant_mode in ("mxfp8", "w4a8"):
             ones = torch.ones(
                 layer.num_local_experts,
                 dtype=torch.float32,
@@ -528,7 +529,7 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         x_fp4 = hidden_states
         x_sf = None
         per_token_scale = None
-    elif quant_info.quant_mode == "mxfp8":
+    elif quant_info.quant_mode in ("mxfp8", "w4a8"):
         from flashinfer import mxfp8_quantize
 
         seq_len, hidden_size = hidden_states.shape
@@ -546,7 +547,7 @@ def fused_experts_none_to_flashinfer_cutedsl_fp4(
         )
         per_token_scale = None
 
-    if quant_info.quant_mode in ("w4a4", "w4a8"):
+    if quant_info.quant_mode == "w4a4":
         seq_len, hidden_size = hidden_states.shape
         x_fp4 = x_fp4.reshape(seq_len, hidden_size // 2)
         x_sf = x_sf.view(torch.float8_e4m3fn).reshape(
