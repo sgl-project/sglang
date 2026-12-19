@@ -19,6 +19,9 @@ from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec, StateView
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    enable_breakable_cuda_graph,
+)
 from sglang.srt.models.inkling_common.sconv import ShortConvolution
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -697,6 +700,41 @@ class TestInklingCheckpointIndices(CustomTestCase):
             )
             self.scatter(backend, batch, cache)
             torch.testing.assert_close(cache, expected, rtol=0, atol=0)
+
+    def test_breakable_prefill_metadata_keeps_graph_storage(self):
+        # A breakable prefill graph captures the conv kernels between its breaks and
+        # re-runs the eager metadata init before each replay: every tensor those
+        # kernels read must stay at the address the capture recorded.
+        backend, _, _, _ = self.make_backend()
+        backend.mamba_cache_chunk_size = 4
+
+        def prefill(lens):
+            batch = self.batch(torch.zeros(len(lens), dtype=torch.int64, device="cuda"))
+            batch.mamba_track_indices = None
+            batch.mamba_track_mask = None
+            batch.seq_lens = torch.tensor(lens, device="cuda")
+            batch.extend_seq_lens = torch.tensor(lens, device="cuda")
+            batch.extend_prefix_lens = torch.zeros_like(batch.seq_lens)
+            batch.extend_num_tokens = sum(lens)
+            batch.spec_info = None
+            return batch
+
+        def addresses():
+            md = backend.sconv_metadata
+            tensors = [md.query_start_loc, md.has_initial_state, md.track_conv_indices]
+            tensors += md.precomputed.values()
+            return [None if t is None else t.data_ptr() for t in tensors]
+
+        with enable_breakable_cuda_graph():
+            backend.init_forward_metadata(prefill([4]))
+            captured, held = addresses(), backend.sconv_metadata
+            backend.init_forward_metadata(prefill([3, 5]))
+            self.assertEqual(addresses(), captured)
+            del held
+        self.assertEqual(
+            backend.sconv_metadata.precomputed["si"].data_ptr(),
+            backend._graph_bufs["si"].data_ptr(),
+        )
 
     def test_draft_runners_capture_and_replay_checkpoint_destinations(self):
         for multilayer in (False, True):
