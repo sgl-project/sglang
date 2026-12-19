@@ -351,6 +351,11 @@ class Envs:
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
+    # Diffusion Cache-DiT
+    # ===================================================================
+    SGLANG_CACHE_DIT_ADAPTIVE_RDT = EnvBool(False)
+
+    # ===================================================================
     # Model configuration, discovery, and weight loading
     # ===================================================================
     SGLANG_USE_MODELSCOPE = EnvBool(False)
