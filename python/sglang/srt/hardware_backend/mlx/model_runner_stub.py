@@ -13,6 +13,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.hardware_backend.mlx.kv_cache.auxiliary_state import (
     MlxAuxiliaryStateReqToTokenPool,
 )
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_row_width
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -285,6 +286,11 @@ class MlxModelRunnerStub(ModelRunner):
         self.is_hybrid_swa = False
 
         # Create minimal pools
+        # Requests are bounded by the flat KV pool; retain decode headroom.
+        row_width = min(
+            self.model_config.context_len,
+            get_req_to_token_row_width(self.max_total_num_tokens),
+        )
         if mambaish_config(self.model_config) is not None:
             auxiliary_state_size = self._explicit_aux_state_size_per_worker()
             if auxiliary_state_size is None:
@@ -293,7 +299,7 @@ class MlxModelRunnerStub(ModelRunner):
                 )
             self.req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
                 size=self.max_running_requests,
-                row_width=self.model_config.context_len,
+                row_width=row_width,
                 device="cpu",
                 enable_memory_saver=False,
                 auxiliary_state_size=auxiliary_state_size,
@@ -301,7 +307,7 @@ class MlxModelRunnerStub(ModelRunner):
         else:
             self.req_to_token_pool = ReqToTokenPool(
                 size=self.max_running_requests,
-                row_width=self.model_config.context_len,
+                row_width=row_width,
                 device="cpu",
                 enable_memory_saver=False,
             )
