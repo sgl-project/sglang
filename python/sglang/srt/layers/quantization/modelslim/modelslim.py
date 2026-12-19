@@ -61,10 +61,7 @@ def npu_wrapper_rmsnorm_init(func):
     def init(self, hidden_size: int, **extra_args) -> None:
         func(self, hidden_size, **extra_args)
         self.ignore_anti = True
-        if extra_args.get("force_native", False):
-            # ViT fp32 native RMSNorm must stay bias-free.
-            self.bias = None
-        else:
+        if not extra_args.get("force_native", False):
             # The Ascend w8a8_int8 quantization requires adding a bias in rmsnorm
             self.bias = torch.nn.Parameter(
                 torch.zeros(hidden_size), requires_grad=False
@@ -73,7 +70,7 @@ def npu_wrapper_rmsnorm_init(func):
     return init
 
 
-# func refers to RMSNorm.forward_oot
+# func refers to RMSNorm.forward_npu
 def npu_wrapper_rmsnorm_forward(func):
     def _rmsnorm_forward_oot(
         self,

@@ -34,11 +34,11 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (  # noqa
     PrefillCudaGraphRunner,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE  # noqa: E402
-from sglang.srt.models.deepseek_v41_vit import Aligner, ViT  # noqa: E402
 from sglang.srt.models.deepseek_v4 import (  # noqa: E402
     DeepseekV4ForCausalLM,
     _engram_image_token_id,
 )
+from sglang.srt.models.deepseek_v41_vit import Aligner, ViT  # noqa: E402
 from sglang.srt.multimodal.deepseek_v41_image_processing import (  # noqa: E402
     image_token_types,
 )
@@ -221,9 +221,7 @@ class TestDeepseekV4PackedImageFeature(CustomTestCase):
         )
         torch.manual_seed(1426)
         args = _vision_args()
-        self.model = _image_feature_model(
-            ViT(args).eval(), Aligner(args).eval(), args
-        )
+        self.model = _image_feature_model(ViT(args).eval(), Aligner(args).eval(), args)
         with torch.no_grad():
             for module in (self.model.vision, self.model.aligner):
                 for param in module.parameters():
@@ -231,9 +229,7 @@ class TestDeepseekV4PackedImageFeature(CustomTestCase):
 
     def test_packed_spans_match_sequential_single_image_spans(self):
         grids = [(4, 4), (3, 5), (2, 6), (5, 3)]
-        items = [
-            _image_item(torch.randn(h * w, 3, 2, 2), h, w) for h, w in grids
-        ]
+        items = [_image_item(torch.randn(h * w, 3, 2, 2), h, w) for h, w in grids]
         with (
             patch.object(
                 self.model.vision,
@@ -351,9 +347,7 @@ class TestDeepseekV2VisionTopK(CustomTestCase):
         )
         self.moe.gate = lambda hidden_states, forward_batch: self.logits
         self.moe.gate.e_score_correction_bias = torch.zeros(4)
-        self.moe.gate.e_score_correction_bias_vl = torch.tensor(
-            [-2.0, 0.0, 2.0, 1.0]
-        )
+        self.moe.gate.e_score_correction_bias_vl = torch.tensor([-2.0, 0.0, 2.0, 1.0])
         self.enterContext(
             patch(
                 "sglang.srt.models.deepseek_v2.get_global_expert_distribution_recorder",
@@ -368,13 +362,9 @@ class TestDeepseekV2VisionTopK(CustomTestCase):
             )
         )
         self.enterContext(
-            patch(
-                "sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False
-            )
+            patch("sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False)
         )
-        self.enterContext(
-            patch("sglang.srt.models.deepseek_v2._is_hip", False)
-        )
+        self.enterContext(patch("sglang.srt.models.deepseek_v2._is_hip", False))
         self.enterContext(
             patch(
                 "sglang.srt.models.deepseek_v2.envs."
@@ -397,12 +387,8 @@ class TestDeepseekV2VisionTopK(CustomTestCase):
 
     def _assert_matches_vision_topk(self, actual):
         expected = vision_topk(self.moe, self.logits, self.input_ids)
-        self.assertEqual(
-            int((actual.topk_ids != expected.topk_ids).sum()), 0
-        )
-        self.assertEqual(
-            int((actual.topk_weights != expected.topk_weights).sum()), 0
-        )
+        self.assertEqual(int((actual.topk_ids != expected.topk_ids).sum()), 0)
+        self.assertEqual(int((actual.topk_weights != expected.topk_weights).sum()), 0)
 
     def test_forward_deepep_uses_vision_topk(self):
         output = DeepseekV2MoE.forward_deepep(
@@ -441,6 +427,12 @@ class TestDeepseekV2VisionTopK(CustomTestCase):
             DeepseekV2MoE.op_select_experts(self.moe, state)
 
 
+class _ModelSlimRMSNorm(RMSNorm):
+    # Mirror _patch_rmsnorm_with_bias without changing RMSNorm process-wide.
+    __init__ = npu_wrapper_rmsnorm_init(RMSNorm.__init__)
+    forward_npu = npu_wrapper_rmsnorm_forward(RMSNorm.forward_npu)
+
+
 class TestPrefillDsv41AndModelSlimNorm(CustomTestCase):
     def test_runner_model_classification(self):
         expression = _runner_is_dsv41_expression()
@@ -466,33 +458,55 @@ class TestPrefillDsv41AndModelSlimNorm(CustomTestCase):
                 self.assertEqual(actual, expected)
 
     def test_modelslim_norm_bias_and_native_delegation(self):
-        for force_native in (True, False):
-            with self.subTest(force_native=force_native):
-                norm = RMSNorm.__new__(RMSNorm)
-                nn.Module.__init__(norm)
-                wrapped_init = npu_wrapper_rmsnorm_init(RMSNorm.__init__)
-                wrapped_init(
-                    norm,
-                    4,
-                    weight_dtype=torch.float32,
-                    force_native=force_native,
-                )
-                self.assertTrue(norm.ignore_anti)
-                if force_native:
-                    self.assertIsNone(norm.bias)
-                    wrapped_forward = npu_wrapper_rmsnorm_forward(
-                        RMSNorm.forward_native
-                    )
-                    x = torch.tensor([[1.0, -2.0, 3.0, -4.0]])
-                    torch.testing.assert_close(
-                        wrapped_forward(norm, x), norm.forward_native(x)
-                    )
-                else:
-                    self.assertIsInstance(norm.bias, nn.Parameter)
-                    self.assertFalse(norm.bias.requires_grad)
-                    torch.testing.assert_close(
-                        norm.bias, torch.zeros(4, dtype=torch.float32)
-                    )
+        x = torch.tensor([[1.0, -2.0, 3.0, -4.0]])
+        npu = self.enterContext(patch.object(_ModelSlimRMSNorm, "forward_npu"))
+        # The constructor binds forward_native, so install the spy first.
+        with patch.object(
+            _ModelSlimRMSNorm,
+            "forward_native",
+            autospec=True,
+            side_effect=RMSNorm.forward_native,
+        ) as native:
+            norm = _ModelSlimRMSNorm(4, weight_dtype=torch.float32, force_native=True)
+            self.assertTrue(norm.ignore_anti)
+            self.assertFalse(hasattr(norm, "bias"))
+            self.assertEqual(norm._forward_method, norm.forward_native)
+            out = norm(x)
+            native.assert_called_once_with(norm, x)
+            npu.assert_not_called()
+            torch.testing.assert_close(out, RMSNorm.forward_native(norm, x))
+
+    def test_modelslim_norm_bias_free_forward_npu(self):
+        norm = _ModelSlimRMSNorm(4, force_native=True)
+        x = torch.ones(1, 4)
+        residual, post = x * 2, x * 3
+        with patch("sglang.srt.layers.layernorm.npu_norm_ops", create=True) as ops:
+            expected, expected_residual = x * 4, x * 6
+            ops.add_rms_norm.return_value = (expected, None, expected_residual)
+            out, residual_out = norm.forward_npu(x, residual, post)
+            ops.add_rms_norm.assert_called_once()
+            combined, kernel_x, *_ = ops.add_rms_norm.call_args.args
+            torch.testing.assert_close(combined, residual + post)
+            self.assertIs(kernel_x, x)
+            self.assertIs(out, expected)
+            self.assertIs(residual_out, expected_residual)
+
+    def test_modelslim_norm_quantized_bias(self):
+        norm = _ModelSlimRMSNorm(4, weight_dtype=torch.float32, force_native=False)
+        self.assertTrue(norm.ignore_anti)
+        self.assertIsInstance(norm.bias, nn.Parameter)
+        self.assertFalse(norm.bias.requires_grad)
+        torch.testing.assert_close(norm.bias, torch.zeros(4, dtype=torch.float32))
+
+        norm.bias.fill_(2.0)
+        x = torch.ones(1, 4)
+        with patch(
+            "sglang.srt.layers.quantization.modelslim.modelslim.npu_norm_ops",
+            create=True,
+        ) as ops:
+            ops.rms_norm.return_value = (x,)
+            torch.testing.assert_close(norm.forward_npu(x), x + 2.0)
+            ops.rms_norm.assert_called_once()
 
 
 if __name__ == "__main__":

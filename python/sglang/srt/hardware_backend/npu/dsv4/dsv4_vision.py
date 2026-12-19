@@ -30,9 +30,11 @@ def _bicubic_round_pass(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
         return x.expand(-1, -1, -1, size[1]).contiguous()
     if x.shape[-2] == 1 and size[0] != 1 and x.shape[-1] == size[1]:
         return x.expand(-1, -1, size[0], -1).contiguous()
-    return F.interpolate(
-        x, size=size, mode="bicubic", align_corners=False, antialias=True
-    ).round().clamp_(0, 255)
+    return (
+        F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
+        .round()
+        .clamp_(0, 255)
+    )
 
 
 def materialize_image_npu(

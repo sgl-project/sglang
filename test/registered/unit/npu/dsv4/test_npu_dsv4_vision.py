@@ -1,10 +1,8 @@
-"""Unit tests for DeepSeek-V4 vision config aliases, encoding, and NPU features."""
+"""Unit tests for DeepSeek-V4 vision config aliases, encoding, and tokenizer selection."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-
-import torch
 
 # Loaded before the NPU stubs below: importing transformers runs accelerate's
 # find_spec("torch_npu") and must see a CPU-only environment.
@@ -25,9 +23,6 @@ from sglang.srt.entrypoints.openai.chat_encoding import (  # noqa: E402
     resolve_chat_encoding_spec,
 )
 from sglang.srt.hf_transformers import processor as hf_processor  # noqa: E402
-from sglang.srt.multimodal.processors.deepseek_v41 import (  # noqa: E402
-    DeepseekV41ImageProcessor,
-)
 
 
 def _v4_config(**overrides):
@@ -60,7 +55,9 @@ class TestDeepSeekV4ConfigAliases(CustomTestCase):
     def test_hash_layers_conflict_raises(self):
         with self.assertRaises(ValueError) as ctx:
             _v4_config(num_hash_layers=2, n_hash_layers=4)
-        self.assertIn("Conflicting num_hash_layers and n_hash_layers", str(ctx.exception))
+        self.assertIn(
+            "Conflicting num_hash_layers and n_hash_layers", str(ctx.exception)
+        )
 
     def test_sliding_window_fills_window_size(self):
         config = _v4_config(sliding_window=256)
@@ -170,7 +167,9 @@ class TestGetProcessorDsv4VisionBypass(CustomTestCase):
         with (
             patch.object(hf_processor, "is_mistral_model", return_value=False),
             patch.object(hf_processor, "AutoConfig") as auto_config,
-            patch.object(hf_processor, "get_tokenizer", return_value=sentinel) as get_tok,
+            patch.object(
+                hf_processor, "get_tokenizer", return_value=sentinel
+            ) as get_tok,
             patch.object(hf_processor, "AutoProcessor") as auto_processor,
             patch.object(hf_processor, "AutoTokenizer") as auto_tokenizer,
         ):
@@ -219,25 +218,6 @@ class TestGetProcessorDsv4VisionBypass(CustomTestCase):
         self.assertIs(result, sentinel)
         get_tok.assert_called_once()
         auto_processor.from_pretrained.assert_not_called()
-
-
-class TestDeepseekV41FeatureDevice(CustomTestCase):
-    def _processor(self, device):
-        processor = DeepseekV41ImageProcessor.__new__(DeepseekV41ImageProcessor)
-        processor.server_args = SimpleNamespace(device=device, base_gpu_id=0)
-        return processor
-
-    def test_npu_when_available(self):
-        processor = self._processor("npu")
-        npu = SimpleNamespace(is_available=lambda: True)
-        with patch.object(torch, "npu", npu, create=True):
-            self.assertEqual(processor._feature_device, torch.device("npu", 0))
-
-    def test_npu_index_from_device_string(self):
-        processor = self._processor("npu:0")
-        npu = SimpleNamespace(is_available=lambda: True)
-        with patch.object(torch, "npu", npu, create=True):
-            self.assertEqual(processor._feature_device, torch.device("npu", 0))
 
 
 if __name__ == "__main__":

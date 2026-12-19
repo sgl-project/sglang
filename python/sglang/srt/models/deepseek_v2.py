@@ -2376,10 +2376,9 @@ class DeepseekV2MoE(nn.Module):
         if getattr(self, "is_hash", False):
             topk_kwargs["input_ids"] = state.forward_batch.input_ids
 
-        use_vision_topk = (
-            getattr(self.gate, "e_score_correction_bias_vl", None) is not None
-            and not getattr(self, "is_hash", False)
-        )
+        use_vision_topk = getattr(
+            self.gate, "e_score_correction_bias_vl", None
+        ) is not None and not getattr(self, "is_hash", False)
         if use_vision_topk and _is_hip:
             use_vision_topk = _hip_moe.batch_has_images(state.forward_batch)
 

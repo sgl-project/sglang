@@ -5271,9 +5271,7 @@ class DeepseekV4ForCausalLM(
             )
             vit_outs = packed_vit.split([h * w for _, h, w in prepared], dim=0)
         else:
-            vit_outs = [
-                self.vision(prepared[0][0], prepared[0][1], prepared[0][2])
-            ]
+            vit_outs = [self.vision(prepared[0][0], prepared[0][1], prepared[0][2])]
 
         for (_, h, w), vit_out in zip(prepared, vit_outs):
             features = self.aligner(vit_out, h, w)

@@ -93,9 +93,9 @@ class TestDeepSeekV4FlashVisionExp8PMMMU(CustomTestCase):
     def test_multimodal_chat_completion_sanity(self):
         buffer = io.BytesIO()
         Image.new("RGB", (448, 448), color="red").save(buffer, format="PNG")
-        image_url = "data:image/png;base64," + base64.b64encode(
-            buffer.getvalue()
-        ).decode()
+        image_url = (
+            "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        )
         response = requests.post(
             f"{self.base_url}/v1/chat/completions",
             headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"},
