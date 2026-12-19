@@ -196,7 +196,10 @@ class MLPSyncBatchInfo:
     dp_cooperation_info: Optional[DPCooperationInfo] = None
 
     def _get_local_tensor(self, device, dtype=torch.int64) -> torch.Tensor:
-        from sglang.srt.elastic_ep.elastic_ep import departure_pending
+        from sglang.srt.elastic_ep.elastic_ep import (
+            departure_pending,
+            shrink_drain_pending,
+        )
 
         return torch.tensor(
             [
@@ -215,6 +218,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                int(shrink_drain_pending()),
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +244,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                0,  # shrink_drain_pending
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -248,10 +253,15 @@ class MLPSyncBatchInfo:
 
     def finalize_local(self):
         """Populate gather-derived metadata from the sole attention-DP rank."""
-        from sglang.srt.elastic_ep.elastic_ep import departure_observe
+        from sglang.srt.elastic_ep.elastic_ep import (
+            departure_observe,
+            shrink_drain_observe,
+            shrink_drain_pending,
+        )
 
         # Sole rank, so there is no cohort to fall out of step with.
         departure_observe(True)
+        shrink_drain_observe(not shrink_drain_pending())
         self.tp0_info_cpu = self._get_local_tensor(device="cpu").view(1, -1)
         self.global_num_tokens = [self.num_tokens]
         self.global_num_tokens_for_logprob = [self.num_tokens_for_logprob]
@@ -270,7 +280,10 @@ class MLPSyncBatchInfo:
         group: torch.distributed.ProcessGroup,
         use_all_reduce: bool = False,
     ):
-        from sglang.srt.elastic_ep.elastic_ep import departure_observe
+        from sglang.srt.elastic_ep.elastic_ep import (
+            departure_observe,
+            shrink_drain_observe,
+        )
 
         sync_start = time.perf_counter()
         local_info_tensor = self._get_local_tensor(device=device)
@@ -333,6 +346,7 @@ class MLPSyncBatchInfo:
         self.tp0_info_cpu = tp0_info_cpu
         # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
         departure_observe(int(tp0_info_cpu[:, -1].sum()) == 0)
+        shrink_drain_observe(int(global_info_cpu[..., -2].sum()) == 0)
         self.global_num_tokens = tp0_info_cpu[:, 0].tolist()
         self.global_num_tokens_for_logprob = tp0_info_cpu[:, 1].tolist()
         if use_all_reduce:

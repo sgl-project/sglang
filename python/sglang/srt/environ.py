@@ -1707,6 +1707,23 @@ class Envs:
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
+    # Run that reshuffle between forward passes once the shrunk cohort serves, in
+    # chunks of this many layers, rather than inside the shrink's serving pause.
+    SGLANG_ELASTIC_SCALE_REBALANCE_DEFERRED = EnvBool(True)
+    SGLANG_ELASTIC_SCALE_REBALANCE_LAYERS_PER_CHUNK = EnvInt(1)
+    # While retirees drain, move the experts only they hold onto survivor slots, by
+    # p2p between forward passes, so the shrink has none to reload from disk.
+    SGLANG_ELASTIC_SHRINK_PRESTAGE = EnvBool(True)
+    # DRAIN stops waiting for that if it has not started this long after DRAIN
+    # began (an idle cohort steps no forward passes), has made no progress for
+    # STALL_S, or has waited MAX_S in all; the shrink reloads whatever is left.
+    SGLANG_ELASTIC_SHRINK_PRESTAGE_ARM_S = EnvFloat(1.0)
+    SGLANG_ELASTIC_SHRINK_PRESTAGE_STALL_S = EnvFloat(3.0)
+    SGLANG_ELASTIC_SHRINK_PRESTAGE_MAX_S = EnvFloat(30.0)
+    # One layer chunk per forward protects decode under load, but a lightly loaded
+    # cohort steps forwards seconds apart. Once every rank has waited this long for
+    # its last forward, the remaining chunks go in together.
+    SGLANG_ELASTIC_SHRINK_PRESTAGE_SPARSE_GAP_S = EnvFloat(0.5)
 
     # ===================================================================
     # DeepGEMM

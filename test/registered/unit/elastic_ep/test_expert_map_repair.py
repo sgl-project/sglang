@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.elastic_ep.expert_map_repair import (
     local_relabelled_logicals,
+    prestaged_shrink_p2l,
     repair_orphan_logicals,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -54,6 +55,25 @@ class TestRepairOrphanLogicals(CustomTestCase):
             with self.subTest(rows=rows):
                 with self.assertRaisesRegex(RuntimeError, "ep-num-redundant-experts"):
                     repair_orphan_logicals(shrunk_p2l=torch.tensor(rows), num_logical=n)
+
+
+class TestPrestagedShrinkP2l(CustomTestCase):
+    def test_survivor_slots_get_the_shrink_repair_and_retiree_slots_keep_theirs(self):
+        # Two survivors of two slots, one retiree; logicals 2 and 3 live only on the
+        # retiree in layer 0, and layer 1 is already covered.
+        p2l = torch.tensor([[0, 0, 1, 1, 2, 3], [0, 1, 2, 3, 0, 1]])
+        original = p2l.clone()
+        prestaged, layers = prestaged_shrink_p2l(p2l, survivor_slots=4, num_logical=4)
+        self.assertEqual(layers, [0])
+        shrunk = original[:, :4].clone()
+        repair_orphan_logicals(shrunk_p2l=shrunk, num_logical=4)
+        self.assertTrue(torch.equal(prestaged[:, :4], shrunk))
+        self.assertTrue(torch.equal(prestaged[:, 4:], original[:, 4:]))
+        self.assertTrue(torch.equal(p2l, original), "input untouched")
+        survivors = prestaged[:, :4].clone()
+        self.assertEqual(
+            repair_orphan_logicals(shrunk_p2l=survivors, num_logical=4), {}
+        )
 
 
 class TestLocalRelabelledLogicals(CustomTestCase):

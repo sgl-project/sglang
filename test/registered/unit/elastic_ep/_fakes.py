@@ -10,11 +10,19 @@ register_cpu_ci(
 class RecordingDriver:
     """Driver stub: ``on_*`` hooks and ``announce_departure`` only record their name."""
 
-    def __init__(self, *, idle=True, barrier_ready=True, departure_ready=True):
+    def __init__(
+        self,
+        *,
+        idle=True,
+        barrier_ready=True,
+        departure_ready=True,
+        prestage_ready=True,
+    ):
         self.calls = []
         self.idle = idle
         self.barrier_ready = barrier_ready
         self.departure_ready = departure_ready
+        self.prestage_ready = prestage_ready
         self.consumed = []
         self._handle_seq = 0
 
@@ -30,6 +38,10 @@ class RecordingDriver:
     def local_idle(self, sm):
         self.calls.append("local_idle")
         return self.idle
+
+    def prestage_settled(self, sm):
+        self.calls.append("prestage_settled")
+        return self.prestage_ready
 
     def post_drain_barrier(self, sm):
         self.calls.append("post_drain_barrier")

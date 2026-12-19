@@ -19,6 +19,9 @@ from sglang.srt.elastic_ep.elastic_ep import (
     _BARRIER_NS,
     _close_vote_round,
     _StoreBarrier,
+    cohort_vote_keyed_flagged_via_store,
+    cohort_vote_keyed_via_store,
+    cohort_vote_round_via_store,
     cohort_vote_via_store,
     reset_barriers_after_failure,
     share_expert_map_via_store,
@@ -121,6 +124,14 @@ class TestStoreBarrier(StoreBackedTestCase):
             state.consume()
 
 
+class TestPollBackoff(CustomTestCase):
+    def test_starts_fast_and_settles_at_the_cap(self):
+        sleeps = eep._poll_sleeps(0.01)
+        self.assertEqual(
+            [next(sleeps) for _ in range(6)], [0.001, 0.002, 0.004, 0.008, 0.01, 0.01]
+        )
+
+
 class TestCohortVote(StoreBackedTestCase):
     def test_one_no_fails_the_whole_cohort(self):
         """A per-rank bail would strand peers, so the verdict has to be collective."""
@@ -195,6 +206,109 @@ class TestCohortVote(StoreBackedTestCase):
 
         with mock.patch.object(eep, "cohort_vote_via_store", timed_out):
             self.assertFalse(EPLBManager._cohort_accepts(True, 2, "dims"))
+
+    def test_every_caster_of_a_round_gets_its_key(self):
+        def round_keys():
+            results = [None] * 2
+
+            def run(index):
+                results[index] = cohort_vote_round_via_store(
+                    True, 2, tag="keyed", timeout_s=30.0
+                )
+
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+            self.assertEqual(results[0], results[1])
+            self.assertTrue(results[0][0])
+            return results[0][1]
+
+        first = round_keys()
+        self.assertNotEqual(first, round_keys(), "a later round must get a new key")
+
+    def test_a_rank_late_to_an_aborted_keyed_round_reads_the_abort_at_once(self):
+        """A fresh round here would leave the late rank waiting out the timeout alone,
+        as the sequence-numbered vote does once a peer has bumped the epoch."""
+        self.assertIsNone(
+            cohort_vote_keyed_via_store(True, 2, key="k_go1", timeout_s=0.2)
+        )
+        started = time.monotonic()
+        self.assertIsNone(
+            cohort_vote_keyed_via_store(True, 2, key="k_go1", timeout_s=30.0)
+        )
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_reshuffle_reads_a_keyed_abort_as_a_cohort_wide_no(self):
+        from sglang.srt.eplb.eplb_manager import EPLBManager
+
+        with mock.patch.object(
+            eep, "cohort_vote_keyed_via_store", lambda *args, **kwargs: None
+        ):
+            self.assertFalse(
+                EPLBManager._cohort_accepts(True, 2, "go1", round_key="k", timeout_s=1)
+            )
+
+    def test_a_flagged_round_agrees_on_the_flag_in_its_verdict(self):
+        """Every caster reads the go/no-go and whether all raised the flag from the
+        one verdict, so nothing between the vote and acting on it can fail alone."""
+        for index, (oks, flags, expected) in enumerate(
+            (
+                ((True, True), (True, True), (True, True)),
+                ((True, True), (True, False), (True, False)),
+                ((True, False), (True, True), (False, False)),
+            )
+        ):
+            results, errors = [None] * 2, []
+
+            def run(rank):
+                try:
+                    results[rank] = cohort_vote_keyed_flagged_via_store(
+                        oks[rank], flags[rank], 2, key=f"flag{index}", timeout_s=30.0
+                    )
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=run, args=(r,)) for r in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=60)
+            with self.subTest(oks=oks, flags=flags):
+                self.assertEqual(errors, [])
+                self.assertEqual(results, [expected, expected])
+
+    def test_an_unflagged_round_publishes_a_plain_yes(self):
+        results = [None] * 2
+
+        def run(rank):
+            results[rank] = cohort_vote_keyed_via_store(
+                True, 2, key="plain", timeout_s=30.0
+            )
+
+        threads = [threading.Thread(target=run, args=(r,)) for r in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(results, [True, True])
+        self.assertEqual(self._store.get("plain_verdict"), b"yes")
+
+    def test_reshuffle_reads_a_flagged_abort_as_a_cohort_wide_no(self):
+        from sglang.srt.eplb.eplb_manager import EPLBManager
+
+        with mock.patch.object(
+            eep,
+            "cohort_vote_keyed_flagged_via_store",
+            lambda *args, **kwargs: (None, False),
+        ):
+            self.assertEqual(
+                EPLBManager._cohort_verdict(
+                    True, 2, "go1", round_key="k", timeout_s=1, flag=True
+                ),
+                (False, False),
+            )
 
     def _vote_concurrently(self, votes, *, tag):
         results, errors = [None] * len(votes), []

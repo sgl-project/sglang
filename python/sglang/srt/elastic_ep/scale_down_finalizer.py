@@ -105,7 +105,9 @@ def finalize_scale_down(
     scale_ready_barrier(target_size=target_size, log_tag="SURVIVOR")
     # Shrink only: on grow the rejoining rank would take experts before Mooncake
     # settled its links, and the p2p wait hangs uninterruptibly.
-    if eplb is not None and envs.SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE.get():
+    reshuffle = eplb is not None and envs.SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE.get()
+    defer_reshuffle = reshuffle and envs.SGLANG_ELASTIC_SCALE_REBALANCE_DEFERRED.get()
+    if reshuffle and not defer_reshuffle:
         try:
             eplb.reshuffle_for_scale(target_size, logical_count=logical_count)
         except ExpertLayoutDivergence:
@@ -123,6 +125,9 @@ def finalize_scale_down(
     # A kept decode graph still writes the gatherers it was captured against.
     reinit_recorder(keep_gatherers=reuse_graphs)
     rearm_eplb()
+    if defer_reshuffle:
+        # After the rearm, which resets the generator this installs.
+        eplb.defer_reshuffle_for_scale(target_size, logical_count=logical_count)
 
     scale_update = None
     if moe_ep_rank == 0:
