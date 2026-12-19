@@ -141,6 +141,7 @@ class TestAllPPLoras(CustomTestCase):
             memory_budget=SimpleNamespace(has_state_slots=False),
         )
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.inflight_prompt_cache = None
         scheduler.__dict__.update(
             running_mbs=[first, second],
             mbs=[first, second],
