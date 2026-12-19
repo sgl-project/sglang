@@ -91,6 +91,7 @@ def make_model_runner(
     mr.page_size = page_size
     mr.mambaish_config = mambaish_config
     mr.is_hybrid_swa = is_hybrid_swa
+    mr.is_hybrid_swa_compress = False
     mr.sliding_window_size = sliding_window_size
 
     mc = SimpleNamespace()
