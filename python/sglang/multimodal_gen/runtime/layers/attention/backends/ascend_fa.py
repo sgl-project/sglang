@@ -334,6 +334,9 @@ class AscendFAImpl(AttentionImpl):
         self._is_cross_attention = bool(
             extra_impl_args.get("is_cross_attention", False)
         )
+        self.packed_trailing_padding = bool(
+            extra_impl_args.get("packed_trailing_padding", False)
+        )
         if self._quant_scheme is not None:
             self._mxfp8_head_chunk_size = envs.SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE
             self._rot_device: torch.Tensor | None = None
@@ -491,7 +494,6 @@ class AscendFAImpl(AttentionImpl):
                 cu_seqlens_host=cu_seqlens_host,
             )
 
-        del max_seqlen
         if (
             self._quant_scheme == "MXFP8"
             and (metadata is None or metadata.precision is None)
@@ -504,18 +506,39 @@ class AscendFAImpl(AttentionImpl):
             boundaries = _packed_boundaries(
                 cu_seqlens, cu_seqlens_host, query.shape[0], "cu_seqlens"
             )
+            if self.packed_trailing_padding:
+                used = trailing_padding_used_len(query.shape[0], max_seqlen, boundaries)
+                if used is not None:
+                    if used == 0:
+                        return torch.zeros_like(query)
+                    segment = self._forward_mxfp8_tnd(
+                        query[:used],
+                        key[:used],
+                        value[:used],
+                        actual_seq_qlen=[used],
+                        actual_seq_kvlen=[used],
+                    )
+                    if used == query.shape[0]:
+                        return segment
+                    output = torch.zeros_like(query)
+                    output[:used].copy_(segment)
+                    return output
+            seg_lens = [
+                stop - start for start, stop in pairwise(boundaries) if stop > start
+            ]
             actual_seq_lengths = [
                 stop for start, stop in pairwise(boundaries) if stop > start
             ]
             if not actual_seq_lengths:
                 return torch.empty_like(query)
-            return self._forward_mxfp8_tnd(
-                query,
-                key,
-                value,
-                actual_seq_qlen=actual_seq_lengths,
-                actual_seq_kvlen=actual_seq_lengths,
-            )
+            if len(seg_lens) == 1 or all(length % 64 == 0 for length in seg_lens):
+                return self._forward_mxfp8_tnd(
+                    query,
+                    key,
+                    value,
+                    actual_seq_qlen=actual_seq_lengths,
+                    actual_seq_kvlen=actual_seq_lengths,
+                )
 
         if self.causal:
             bounds = (

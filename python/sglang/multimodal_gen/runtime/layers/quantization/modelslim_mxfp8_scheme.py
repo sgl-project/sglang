@@ -83,9 +83,32 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(x, tuple):
+            qx, input_scale = x
+            input_shape = qx.shape
+            qx_2d = qx.reshape(-1, qx.shape[-1])
+            scale_2d = (
+                input_scale
+                if input_scale.ndim == 3
+                else input_scale.reshape(qx_2d.shape[0], -1, 2)
+            )
+            output = npu_matmul_ops.quant_matmul(
+                qx_2d,
+                layer.weight.transpose(0, 1),
+                layer.weight_scale.transpose(0, 1),
+                scale_dtype=torch_npu.float8_e8m0fnu,
+                pertoken_scale=scale_2d,
+                pertoken_scale_dtype=torch_npu.float8_e8m0fnu,
+                bias=bias.to(torch.float32) if bias is not None else None,
+                output_dtype=torch.bfloat16,
+                group_sizes=[1, 1, MXFP8_BLOCK_SIZE],
+            )
+            if len(input_shape) != 2:
+                output = output.reshape(*input_shape[:-1], output.shape[-1])
+            return output
 
         original_dtype = x.dtype
         if original_dtype not in (torch.float16, torch.bfloat16):

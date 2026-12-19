@@ -3334,6 +3334,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             )
         if self.adaln_cache is not None:
             self.adaln_cache.load(self.video_patch_proj.weight.device)
+        if current_platform.is_npu():
+            try:
+                from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_opt import (
+                    maybe_optimize_minimax_h3_dit_npu_arch35,
+                )
+
+                maybe_optimize_minimax_h3_dit_npu_arch35(self)
+            except Exception:
+                logger.warning(
+                    "Failed to apply Ascend arch35 MiniMax-H3 DiT optimizations; "
+                    "using the unmodified DiT path.",
+                    exc_info=True,
+                )
 
     def _time_embedding(self, timesteps: torch.Tensor) -> torch.Tensor:
         if self.adaln_t_table is None:
