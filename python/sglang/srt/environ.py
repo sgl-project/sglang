@@ -1491,6 +1491,12 @@ class Envs:
     # Opt in to fused MHA KV writes. Disabled by default because ScatterPa
     # can increase memory usage during NPU compiled graph capture.
     SGLANG_NPU_USE_SCATTER_PA_KV_CACHE = EnvBool(False)
+    SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A = EnvBool(False)
+    # Local V/O projection also enables narrow query exchange.
+    SGLANG_NPU_DSA_LOCAL_PROJECTION = EnvBool(False)
+    SGLANG_NPU_DSA_RESIDENT_O_LAYERS = EnvInt(0)
+    # A5 gathers inline at 0 or prefetches with two or three buffers.
+    SGLANG_NPU_A5_MEGAMOE_O_STREAM_BUFFERS = EnvInt(2)
     # Use the graph-safe Triton-Ascend kernel for masked speculative KV commits.
     SGLANG_NPU_USE_TRITON_PREFIX_KV_CACHE_STORE = EnvBool(False)
     # Quantize x to int8 in the dispatch operator (vendor alias consumed by the

@@ -746,6 +746,21 @@ class DeepseekV2WeightLoaderMixin:
                         if self.model.start_layer <= layer_id < self.model.end_layer:
                             layer_ids.add(layer_id)
 
+        local_projection = (
+            _is_npu and not is_nextn and envs.SGLANG_NPU_DSA_LOCAL_PROJECTION.get()
+        )
+        narrow_dsa = local_projection or (
+            _is_npu
+            and not is_nextn
+            and envs.SGLANG_NPU_ENABLE_DSA_TOKEN_SHARD_NARROW_A2A.get()
+        )
+        if narrow_dsa:
+            from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+                prepare_dsa_token_shard_weights,
+            )
+
+            layer_ids = sorted(layer_ids)
+
         for layer_id in layer_ids:
             self_attn = (
                 self.model.layers[layer_id].self_attn
@@ -977,6 +992,26 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc.contiguous())
                 self_attn.use_deep_gemm_bmm = True
+
+            if narrow_dsa:
+                prepare_dsa_token_shard_weights(self_attn)
+
+        if local_projection:
+            from sglang.srt.hardware_backend.npu.modules.deepseek_v2_attention_mla_npu import (
+                agree_a3_rank_local_eligibility,
+                prepare_a3_resident_o,
+                prepare_a5_local_output_weights,
+            )
+            from sglang.srt.hardware_backend.npu.utils import (
+                is_npu_arch22,
+                is_npu_arch35,
+            )
+
+            resident = envs.SGLANG_NPU_DSA_RESIDENT_O_LAYERS.get()
+            if is_npu_arch35():
+                prepare_a5_local_output_weights(self.model, resident)
+            elif is_npu_arch22() and agree_a3_rank_local_eligibility(self.model):
+                prepare_a3_resident_o(self.model, resident)
 
     @classmethod
     def generate_weight_name_filter(cls, logical_experts_map: Dict[int, List[int]]):

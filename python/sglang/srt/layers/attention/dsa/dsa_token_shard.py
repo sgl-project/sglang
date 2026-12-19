@@ -221,6 +221,27 @@ def dsa_token_shard_cumulative_key_lens(
     return cached
 
 
+def prepare_dsa_token_shard_weights(attention) -> None:
+    """Replicate BF16 absorbed projections in attention-rank head order."""
+    attention.w_kc_full = attention.w_vc_full = None
+    if getattr(attention, "attn_mqa_for_dsa_token_shard", None) is None:
+        return
+    weights = (attention.w_kc, attention.w_vc)
+    if any(weight is None or weight.dtype != torch.bfloat16 for weight in weights):
+        return
+
+    # Preserve the K projection's transposed batched-matmul layout.
+    k, v = weights
+    group = get_parallel().attn_tp_group
+    k_send = k.transpose(1, 2).contiguous()
+    k_full = k_send.new_empty((k_send.shape[0] * group.world_size, *k_send.shape[1:]))
+    v_full = v.new_empty((v.shape[0] * group.world_size, *v.shape[1:]))
+    group.all_gather_into_tensor(k_full, k_send)
+    group.all_gather_into_tensor(v_full, v.contiguous())
+    attention.w_kc_full = k_full.transpose(1, 2)
+    attention.w_vc_full = v_full
+
+
 def dsa_token_shard_slice(x: torch.Tensor, plan: DsaTokenShardPlan) -> torch.Tensor:
     """This rank's ``plan.rows`` rows, zero-padded at the tail to the row count
     the query has after the all-to-all."""
