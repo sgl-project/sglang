@@ -9,6 +9,7 @@ import torch
 from torch.overrides import TorchFunctionMode
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import ascend_allgather_row_sizes_for_batch
 from sglang.srt.layers.moe.token_dispatcher import ascend_ops as disp
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     AscendOpsDispatcher,
@@ -18,6 +19,8 @@ from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
     _MC2State,
 )
 from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -234,6 +237,49 @@ class TestCombineMc2(CustomTestCase):
         self.assertEqual(call.args[5], "hccl-comm")
         self.assertEqual(call.kwargs["global_bs"], 0)
         self.assertEqual(call.kwargs["comm_quant_mode"], 0)
+
+
+class TestNpuAllGatherRowSizes(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            get_parallel().override(
+                tp_size=8, attn_tp_size=8, attn_dp_size=1, attn_cp_size=1
+            )
+        )
+
+    def test_prefill_matches_the_padded_tp_split(self):
+        for rows in (8192, 11, 3):
+            with self.subTest(rows=rows):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    global_num_tokens_cpu=[rows - 1],
+                    global_num_tokens_padded_cpu=[rows],
+                )
+                sizes = ascend_allgather_row_sizes_for_batch(
+                    batch, use_cp=False, use_tp_attn_a2a_scatter=True
+                )
+                self.assertEqual(
+                    sizes, [len(t) for t in torch.empty(rows).tensor_split(8)]
+                )
+
+    def test_exchange_counts_when_the_split_is_unknown(self):
+        for mode, split, rows in (
+            (ForwardMode.EXTEND, False, [8]),
+            (ForwardMode.EXTEND, None, [8]),
+            (ForwardMode.EXTEND, True, None),
+            (ForwardMode.EXTEND, True, [4, 4]),
+            (ForwardMode.TARGET_VERIFY, True, [8]),
+        ):
+            with self.subTest(mode=mode, split=split, rows=rows):
+                batch = SimpleNamespace(
+                    forward_mode=mode, global_num_tokens_padded_cpu=rows
+                )
+                self.assertIsNone(
+                    ascend_allgather_row_sizes_for_batch(
+                        batch, use_cp=False, use_tp_attn_a2a_scatter=split
+                    )
+                )
 
 
 class TestCombineAllGather(CustomTestCase):
