@@ -54,10 +54,16 @@ class _AttnTpPushComm:
         max_ctas = _MAX_PUSH_CTAS_SM100 if props.major >= 10 else _MAX_PUSH_CTAS
         local_ctas = min(props.multi_processor_count, max_ctas)
         local_fused_ok = False
+        local_gens = {}
         try:
             warmup_attn_tp_push_kernel()
+            local_gens = {
+                kind: torch.zeros((local_ctas,), dtype=torch.int32, device=self.device)
+                for kind in ("gather", "scatter")
+            }
             local_fused_ok = True
         except Exception as exc:
+            local_gens.clear()
             logger.warning(
                 "Attention TP2 fused push kernel unavailable (%s); "
                 "falling back to PyTorch push comm",
@@ -81,6 +87,8 @@ class _AttnTpPushComm:
         else:
             self._fused_available = local_fused_ok
             self.num_ctas = local_ctas
+        if not self._fused_available:
+            local_gens.clear()
 
         buf_shape = (
             (2, max_rows // 2, hidden)
@@ -105,15 +113,12 @@ class _AttnTpPushComm:
                 peer_flags = flag_handle.get_buffer(self.peer, flag_shape, torch.int32)
                 # Ensure both ranks' flag zeroing completes before any peer write.
                 flag_handle.barrier(channel=0)
-                local_gen = torch.zeros(
-                    (self.num_ctas,), dtype=torch.int32, device=self.device
-                )
                 self._fused_slots[kind] = (
                     local,
                     peer,
                     local_flags,
                     peer_flags,
-                    local_gen,
+                    local_gens[kind][: self.num_ctas],
                     flag_handle,
                 )
             else:

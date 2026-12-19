@@ -32,15 +32,16 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
-#include <sgl_kernel/distributed/ptx.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/vec.cuh>
 
-#include <cuda_bf16.h>
+#include <sgl_kernel/distributed/ptx.cuh>
+
 #include <dlpack/dlpack.h>
 
 #include <cstdint>
+#include <cuda_bf16.h>
 
 #ifdef USE_ROCM
 #error "attn_tp_push_comm fused kernel is CUDA-only"
@@ -76,8 +77,7 @@ SGL_DEVICE uint4 bf16x8_add(uint4 a, uint4 b) {
     o2[i] = __hadd2(a2[i], b2[i]);
 #else
     o2[i] = __floats2bfloat162_rn(
-        __bfloat162float(a2[i].x) + __bfloat162float(b2[i].x),
-        __bfloat162float(a2[i].y) + __bfloat162float(b2[i].y));
+        __bfloat162float(a2[i].x) + __bfloat162float(b2[i].x), __bfloat162float(a2[i].y) + __bfloat162float(b2[i].y));
 #endif
   }
   return out;
@@ -183,8 +183,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void attn_tp_push_kernel(
         ptx::st_global_16B(v, dst, dst_off);
         ptx::st_global_16B(v, peer_slot, i);
       } else {
-        const int64_t peer_src_off =
-            peer_full_off + (kContiguous ? i : strided_offset(i, row_vecs, src_stride_vecs));
+        const int64_t peer_src_off = peer_full_off + (kContiguous ? i : strided_offset(i, row_vecs, src_stride_vecs));
         ptx::ld_global_16B(v, src, peer_src_off);
         ptx::st_global_16B(v, peer_slot, i);
       }
@@ -235,13 +234,11 @@ __global__ __launch_bounds__(kBlockSize, 1) void attn_tp_push_kernel(
       uint4 recv;
       ptx::ld_global_16B(recv, local_slot, i);
       if constexpr (kIsAllGather) {
-        const int64_t dst_off =
-            peer_full_off + (kContiguous ? i : strided_offset(i, row_vecs, dst_stride_vecs));
+        const int64_t dst_off = peer_full_off + (kContiguous ? i : strided_offset(i, row_vecs, dst_stride_vecs));
         ptx::st_global_16B(recv, dst, dst_off);
       } else {
         uint4 own;
-        const int64_t own_src_off =
-            own_full_off + (kContiguous ? i : strided_offset(i, row_vecs, src_stride_vecs));
+        const int64_t own_src_off = own_full_off + (kContiguous ? i : strided_offset(i, row_vecs, src_stride_vecs));
         const int64_t dst_off = kContiguous ? i : strided_offset(i, row_vecs, dst_stride_vecs);
         ptx::ld_global_16B(own, src, own_src_off);
         ptx::st_global_16B(bf16x8_add(own, recv), dst, dst_off);
@@ -267,8 +264,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void attn_tp_push_kernel(
         dst[dst_off] = v;
         peer_slot[e] = v;
       } else {
-        const int64_t peer_src_off =
-            peer_full_off + (kContiguous ? e : strided_offset(e, hidden, src_stride0));
+        const int64_t peer_src_off = peer_full_off + (kContiguous ? e : strided_offset(e, hidden, src_stride0));
         peer_slot[e] = src[peer_src_off];
       }
     }
@@ -293,8 +289,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void attn_tp_push_kernel(
         const int64_t dst_off = peer_full_off + (kContiguous ? e : strided_offset(e, hidden, dst_stride0));
         dst[dst_off] = recv;
       } else {
-        const int64_t own_src_off =
-            own_full_off + (kContiguous ? e : strided_offset(e, hidden, src_stride0));
+        const int64_t own_src_off = own_full_off + (kContiguous ? e : strided_offset(e, hidden, src_stride0));
         const int64_t dst_off = kContiguous ? e : strided_offset(e, hidden, dst_stride0);
         dst[dst_off] = bf16_add(src[own_src_off], recv);
       }
@@ -336,7 +331,8 @@ inline void launch_attn_tp_push(
         .with_dtype<bf16_t>()
         .with_device<kDLGPU>(device_)
         .verify(src);
-    RuntimeCheck(full_rows_sym.unwrap() == 2 * shard_rows_sym.unwrap(), "all-gather requires full rows == 2 * shard rows");
+    RuntimeCheck(
+        full_rows_sym.unwrap() == 2 * shard_rows_sym.unwrap(), "all-gather requires full rows == 2 * shard rows");
   } else {
     auto full_rows_sym = SymbolicSize{"full_rows"};
     TensorMatcher({shard_rows_sym, hidden_sym})
@@ -349,7 +345,8 @@ inline void launch_attn_tp_push(
         .with_dtype<bf16_t>()
         .with_device<kDLGPU>(device_)
         .verify(src);
-    RuntimeCheck(full_rows_sym.unwrap() == 2 * shard_rows_sym.unwrap(), "reduce-scatter requires full rows == 2 * shard rows");
+    RuntimeCheck(
+        full_rows_sym.unwrap() == 2 * shard_rows_sym.unwrap(), "reduce-scatter requires full rows == 2 * shard rows");
   }
 
   TensorMatcher({2, max_shard_rows, hidden_sym})
@@ -362,10 +359,7 @@ inline void launch_attn_tp_push(
       .with_device<kDLGPU>(device_)
       .verify(local_flags)
       .verify(peer_flags);
-  TensorMatcher({num_ctas_sym})
-      .with_dtype<int32_t>()
-      .with_device<kDLGPU>(device_)
-      .verify(local_gen);
+  TensorMatcher({num_ctas_sym}).with_dtype<int32_t>().with_device<kDLGPU>(device_).verify(local_gen);
 
   const int64_t shard_rows = shard_rows_sym.unwrap();
   const int64_t hidden = hidden_sym.unwrap();
@@ -387,11 +381,10 @@ inline void launch_attn_tp_push(
         reinterpret_cast<uintptr_t>(local_buf.data_ptr()) | reinterpret_cast<uintptr_t>(peer_buf.data_ptr())) &
        15) == 0;
 
-  const auto kernel = is_aligned_16b
-                          ? (is_contiguous ? attn_tp_push_kernel<kIsAllGather, true, true>
-                                           : attn_tp_push_kernel<kIsAllGather, false, true>)
-                          : (is_contiguous ? attn_tp_push_kernel<kIsAllGather, true, false>
-                                           : attn_tp_push_kernel<kIsAllGather, false, false>);
+  const auto kernel = is_aligned_16b ? (is_contiguous ? attn_tp_push_kernel<kIsAllGather, true, true>
+                                                      : attn_tp_push_kernel<kIsAllGather, false, true>)
+                                     : (is_contiguous ? attn_tp_push_kernel<kIsAllGather, true, false>
+                                                      : attn_tp_push_kernel<kIsAllGather, false, false>);
   LaunchKernel(static_cast<uint32_t>(num_ctas), kBlockSize, device_.unwrap())(
       kernel,
       src.data_ptr(),

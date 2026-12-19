@@ -115,6 +115,62 @@ class TestAttnTpPushComm(CustomTestCase):
         ex.assert_called_once_with("gather", shard)
         self.assertEqual(barriers, [1])
 
+    def test_init_local_gen_failure_falls_back_uniformly(self):
+        class _FakeHandle:
+            def __init__(self, buf):
+                self._buf = buf
+
+            def get_buffer(self, _peer, _shape, _dtype):
+                return self._buf
+
+            def barrier(self, channel=0):
+                pass
+
+        fake_symm_mem = SimpleNamespace(
+            empty=lambda shape, dtype, device: torch.empty(
+                shape, dtype=dtype, device=device
+            ),
+            rendezvous=lambda buf, _group_name: _FakeHandle(buf),
+        )
+        fake_group = SimpleNamespace(
+            rank_in_group=1,
+            device_group=SimpleNamespace(group_name="fake_tp2"),
+        )
+        fake_props = SimpleNamespace(major=9, multi_processor_count=132)
+        all_reduce_inputs = []
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            all_reduce_inputs.append(tensor.tolist())
+            # Simulate peer having [1, 64] while local rank failed with [0, 64].
+            tensor[0] = min(int(tensor[0].item()), 1)
+            tensor[1] = min(int(tensor[1].item()), 64)
+
+        with (
+            patch.dict(
+                "sys.modules",
+                {"torch.distributed._symmetric_memory": fake_symm_mem},
+            ),
+            patch.object(
+                torch.distributed, "_symmetric_memory", fake_symm_mem, create=True
+            ),
+            patch.object(torch.cuda, "get_device_properties", return_value=fake_props),
+            patch.object(attn_tp_push_comm, "warmup_attn_tp_push_kernel"),
+            patch.object(
+                torch, "zeros", side_effect=RuntimeError("simulated local_gen OOM")
+            ),
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(torch.distributed, "all_reduce", side_effect=_fake_all_reduce),
+        ):
+            comm = attn_tp_push_comm._AttnTpPushComm(
+                group=fake_group, max_rows=8, hidden=16, device=torch.device("cpu")
+            )
+
+        self.assertEqual(all_reduce_inputs, [[0, 64]])
+        self.assertFalse(comm._fused_available)
+        self.assertEqual(comm._fused_slots, {})
+        self.assertEqual(set(comm.slots.keys()), {"gather", "scatter"})
+        self.assertEqual(comm.slots["gather"][0].shape, (4, 16))
+
     def test_initialize_clears_stale_comm_and_falls_back_on_error(self):
         get_resources().attn_tp_push_comm = object()
         fake_parallel = SimpleNamespace(

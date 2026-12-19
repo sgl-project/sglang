@@ -334,5 +334,52 @@ def test_one_sided_jit_failure_falls_back_uniformly():
     torch.testing.assert_close(got_rs, _nccl_reduce_scatter(full), rtol=0, atol=0)
 
 
+def test_large_shape_unrolled_path_matches_nccl():
+    """Exercise the 4x-unrolled 16B main loop and tail loop on realistic hidden width."""
+    if not dist.is_initialized():
+        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+        torch.cuda.set_device(device)
+        dist.init_process_group("nccl", device_id=device)
+    rank = dist.get_rank()
+    group = SimpleNamespace(rank_in_group=rank, device_group=dist.group.WORLD)
+    device = torch.device("cuda", torch.cuda.current_device())
+    # shard_rows=257, hidden=6144 -> 1,579,008 bf16 elems (197,376 uint4 vecs):
+    # per_cta_vecs is 3104 (64 CTAs) or 2080 (96 CTAs), hitting both the
+    # 4x-unrolled kStep=2048 main loop and the tail loop on Hopper & Blackwell.
+    hidden = 6144
+    shard_rows = 257
+    large_comm = _AttnTpPushComm(
+        group=group, max_rows=520, hidden=hidden, device=device
+    )
+    assert large_comm._fused_available
+    for step in range(3):
+        gen = torch.Generator(device="cuda").manual_seed(2100 + 10 * step + rank)
+        shard = torch.randn(shard_rows, hidden, generator=gen, device="cuda").bfloat16()
+        full = torch.randn(
+            2 * shard_rows, hidden, generator=gen, device="cuda"
+        ).bfloat16()
+        got_ag = torch.empty_like(full)
+        got_rs = torch.empty_like(shard)
+        large_comm.all_gather_into_tensor(got_ag, shard)
+        large_comm.reduce_scatter_tensor(got_rs, full)
+        ref_ag = torch.empty_like(full)
+        dist.all_gather_into_tensor(ref_ag, shard)
+        ref_rs = torch.empty_like(shard)
+        dist.reduce_scatter_tensor(ref_rs, full)
+        torch.testing.assert_close(got_ag, ref_ag, rtol=0, atol=0)
+        torch.testing.assert_close(got_rs, ref_rs, rtol=0, atol=0)
+
+    # In-place reduce-scatter alias on the unrolled path.
+    gen = torch.Generator(device="cuda").manual_seed(2200 + rank)
+    full_inplace = torch.randn(
+        2 * shard_rows, hidden, generator=gen, device="cuda"
+    ).bfloat16()
+    ref_rs = torch.empty(shard_rows, hidden, dtype=torch.bfloat16, device="cuda")
+    dist.reduce_scatter_tensor(ref_rs, full_inplace)
+    out_alias = full_inplace.tensor_split(2)[rank]
+    large_comm.reduce_scatter_tensor(out_alias, full_inplace)
+    torch.testing.assert_close(out_alias, ref_rs, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     multigpu_pytest_main(__name__, __file__, num_gpus=[2])
