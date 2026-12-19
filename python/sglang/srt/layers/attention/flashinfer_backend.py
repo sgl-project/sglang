@@ -1040,8 +1040,7 @@ class FlashInferAttnBackend(AttentionBackend):
             and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
-            # Host-rebuilt layout only matches full attention (single wrapper);
-            # SWA/cross-attn keep the plain plan().
+            # The two SWA wrappers select their plan per replay below.
             and self.dispatch_reason is None
         ):
             # DFLASH target-verify replays are shape-static per
@@ -2624,9 +2623,35 @@ class FlashInferIndicesUpdaterPrefill:
         num_tokens_per_req = (
             spec_info.num_tokens_per_req if spec_info is not None else None
         )
+        begin_forward = wrapper_paged.begin_forward
+        if (
+            spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and getattr(spec_info, "exact_kv_lens_cpu", None) is not None
+            and spec_info.exact_kv_lens_cpu.device.type == "cpu"
+            and spec_info.exact_kv_lens_cpu.shape == (bs,)
+            and spec_info.ragged_verify_layout is None
+            and num_tokens_per_req == spec_info.draft_token_num
+            and self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW
+            and prefix_lens is seq_lens
+            and not use_ragged
+            and use_custom_mask is None
+            and not multi_item_enabled
+            and wrapper_paged.is_cuda_graph_enabled
+            and getattr(wrapper_paged, "_backend", None) == "fa2"
+            and getattr(wrapper_paged, "_cached_module", None) is not None
+        ):
+            # Choose per replay so capture, padded batches and inexact host
+            # bounds retain plan(). Both wrappers use the same query width.
+            seq_lens_cpu = spec_info.exact_kv_lens_cpu
+            if window is not None:
+                # window_read trims the prefix before DFlash adds the block.
+                seq_lens_cpu = seq_lens_cpu.clamp(
+                    max=window.window_left + num_tokens_per_req
+                )
+            begin_forward = partial(fast_prefill_plan, wrapper_paged)
         uses_fast_prefill = (
-            hasattr(wrapper_paged.begin_forward, "func")
-            and wrapper_paged.begin_forward.func is fast_prefill_plan
+            hasattr(begin_forward, "func") and begin_forward.func is fast_prefill_plan
         )
         if uses_fast_prefill:
             assert seq_lens_cpu is not None, (
@@ -2678,7 +2703,7 @@ class FlashInferIndicesUpdaterPrefill:
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
 
-        wrapper_paged.begin_forward(
+        begin_forward(
             qo_indptr,
             kv_indptr,
             kv_indices,
