@@ -134,6 +134,36 @@ def test_strided_gate_launches_no_copy():
     assert kernels and not any("copy" in k for k in kernels), kernels
 
 
+@torch.inference_mode()
+def test_fla_norm_kernel1_int64_offsets():
+    """Guard D > 512 single-row kernels against int32 i_t * D overflow past 2^31-1."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 14 * (1024**3):
+        pytest.skip("Requires at least 14 GiB free GPU memory")
+
+    from sglang.kernels.ops.attention.fla.fused_norm_gate import layer_norm_gated_fwd
+    from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+
+    T, D = 2097153, 1024  # (T - 1) * D = 2^31 > INT32_MAX
+    x = torch.ones((T, D), dtype=torch.bfloat16, device="cuda")
+
+    y_l2 = l2norm_fwd(x, eps=1e-6)
+    expected_l2 = torch.full((D,), 1.0 / (D**0.5), dtype=torch.bfloat16, device="cuda")
+    torch.testing.assert_close(y_l2[0], expected_l2, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(y_l2[-1], expected_l2, atol=1e-3, rtol=1e-3)
+    del y_l2
+    torch.cuda.empty_cache()
+
+    g = torch.zeros((T, D), dtype=torch.bfloat16, device="cuda")
+    w = torch.ones(D, dtype=torch.bfloat16, device="cuda")
+    y_fg, _, _, _ = layer_norm_gated_fwd(
+        x, g, w, None, activation="sigmoid", eps=1e-6, is_rms_norm=True
+    )
+    expected_fg = torch.full((D,), 0.5, dtype=torch.bfloat16, device="cuda")
+    torch.testing.assert_close(y_fg[0], expected_fg, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(y_fg[-1], expected_fg, atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     import sys
 
