@@ -626,6 +626,12 @@ for _symbol in (
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
 _register("usp_merge_heads", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "diffusion.usp_merge_heads",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.diffusion.layout.usp_relayout_triton:usp_merge_heads_triton",
+)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
 )
