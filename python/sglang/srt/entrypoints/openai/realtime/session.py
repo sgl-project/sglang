@@ -53,6 +53,11 @@ from openai.types.realtime.realtime_conversation_item_user_message import (
 from openai.types.realtime.realtime_error import RealtimeError
 from pydantic import BaseModel, ValidationError
 
+from sglang.srt.entrypoints.openai.g711 import (
+    G711_SAMPLE_RATE,
+    decode_alaw,
+    decode_ulaw,
+)
 from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
 from sglang.srt.entrypoints.openai.realtime.protocol import (
     DEFAULT_INPUT_SAMPLE_RATE,
@@ -130,6 +135,7 @@ class _SessionConfig:
     the session ends; ``configured`` gates audio-frame handling so the
     server doesn't run inference on PCM sent before session.update."""
 
+    input_format: str = "audio/pcm"
     input_sample_rate: int = DEFAULT_INPUT_SAMPLE_RATE
     language: Optional[str] = None
     client_model: Optional[str] = None
@@ -347,40 +353,50 @@ class RealtimeConnection:
             )
             return
 
+        new_format = self.config.input_format  # default: keep current
         new_rate = self.config.input_sample_rate  # default: keep current
         fmt = audio.format
         if fmt is not None:
-            if not isinstance(fmt, AudioPCM):
-                # G.711 (pcmu / pcma): not implemented.
-                await self._send_error(
-                    "not_supported",
-                    f"audio.input.format.type must be 'audio/pcm'; "
-                    f"{fmt.type!r} is not implemented",
-                    param="session.audio.input.format.type",
-                )
-                return
-            if fmt.rate is not None and fmt.rate not in SUPPORTED_INPUT_SAMPLE_RATES:
-                await self._send_error(
-                    "invalid_value",
-                    f"audio.input.format.rate must be one of "
-                    f"{SUPPORTED_INPUT_SAMPLE_RATES}, got {fmt.rate}",
-                    param="session.audio.input.format.rate",
-                )
-                return
-            new_rate = fmt.rate or DEFAULT_INPUT_SAMPLE_RATE
-            # Changing the rate mid-item would leave already-buffered PCM
-            # at the old rate mixed with new audio at the new rate, so
-            # require the client to commit or clear before switching.
-            if new_rate != self.config.input_sample_rate and self.audio.pcm_buffer:
-                await self._send_error(
-                    "invalid_state",
-                    "Cannot change audio.input.format.rate while audio is "
-                    "buffered; commit or clear the current item first.",
-                    param="session.audio.input.format.rate",
-                )
-                return
+            new_format = fmt.type
+            if isinstance(fmt, AudioPCM):
+                if (
+                    fmt.rate is not None
+                    and fmt.rate not in SUPPORTED_INPUT_SAMPLE_RATES
+                ):
+                    await self._send_error(
+                        "invalid_value",
+                        f"audio.input.format.rate must be one of "
+                        f"{SUPPORTED_INPUT_SAMPLE_RATES}, got {fmt.rate}",
+                        param="session.audio.input.format.rate",
+                    )
+                    return
+                new_rate = fmt.rate or DEFAULT_INPUT_SAMPLE_RATE
+            else:
+                # G.711 always carries one 8 kHz sample per encoded byte.
+                new_rate = G711_SAMPLE_RATE
+
+            # Already-buffered audio is model-rate PCM16; changing either
+            # format or input rate would corrupt subsequent resampling.
+            if self.audio.pcm_buffer:
+                if new_format != self.config.input_format:
+                    await self._send_error(
+                        "invalid_state",
+                        "Cannot change audio.input.format.type while audio is "
+                        "buffered; commit or clear the current item first.",
+                        param="session.audio.input.format.type",
+                    )
+                    return
+                if new_rate != self.config.input_sample_rate:
+                    await self._send_error(
+                        "invalid_state",
+                        "Cannot change audio.input.format.rate while audio is "
+                        "buffered; commit or clear the current item first.",
+                        param="session.audio.input.format.rate",
+                    )
+                    return
 
         # Mutation pass — no early returns past this point.
+        self.config.input_format = new_format
         self.config.input_sample_rate = new_rate
         if transcription is not None:
             if "model" in transcription.model_fields_set:
@@ -439,7 +455,11 @@ class RealtimeConnection:
             )
             return False
 
-        if len(data) % _SAMPLE_WIDTH != 0:
+        if self.config.input_format == "audio/pcmu":
+            data = decode_ulaw(data)
+        elif self.config.input_format == "audio/pcma":
+            data = decode_alaw(data)
+        elif len(data) % _SAMPLE_WIDTH != 0:
             await self._send_error(
                 "invalid_audio_format",
                 f"PCM16 frame length must be a multiple of {_SAMPLE_WIDTH} bytes",
@@ -681,7 +701,7 @@ class RealtimeConnection:
                 "audio": {
                     "input": {
                         "format": {
-                            "type": "audio/pcm",
+                            "type": self.config.input_format,
                             "rate": self.config.input_sample_rate,
                         },
                         "transcription": {
