@@ -248,6 +248,7 @@ def _build_resolved_backend(
         )
         _require_dcp_target_verify(model_runner, full)
         attn_backend = attn_backend_wrapper(model_runner, full)
+    _require_dcp_decode(model_runner, attn_backend)
     return attn_backend
 
 
@@ -272,6 +273,44 @@ def _require_dcp_target_verify(
             f"{get_spec().speculative_attention_mode!r}), which does not "
             "implement target verify under decode context parallelism. Use a "
             "backend that does (cutedsl_mla) for the side that verifies."
+        )
+
+
+def _require_dcp_decode(
+    model_runner: ModelRunner, attn_backend: AttentionBackend
+) -> None:
+    """Defense in depth for the arg-resolution DCP-decode guard
+    (arg_groups.attention_hook._check_dcp_decode_capability).
+
+    The startup guard works on resolved backend *strings*; a model whose
+    registry factory substitutes a non-DCP backend under a DCP-capable string
+    (Qwen compressed-QSA always runs QwenSparseAttnBackend, even under
+    --attention-backend triton) slips past it. Re-check the capability off the
+    *instantiated* decode backend so the substitution cannot reach the first
+    forward. MLA carries DCP through the arch path (mla_attention_dcp_size), so
+    only non-MLA backends are gated by supports_dcp_decode; platforms with their
+    own DCP contract (XPU/NPU/ROCm) are excluded like the startup guard.
+    """
+    if (
+        model_runner.is_draft_worker
+        or not get_parallel().dcp_enabled
+        or not get_platform().is_cuda
+    ):
+        return
+    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    if model_runner.model_config.attention_arch == AttentionArch.MLA:
+        return
+    decode_backend = attn_backend.resolve(ForwardMode.DECODE)
+    if not decode_backend.supports_dcp_decode:
+        raise ValueError(
+            "--dcp-size > 1 runs decode on "
+            f"{type(decode_backend).__name__}, which does not implement DCP "
+            "decode (read-id translation, rank-local masked KV write, "
+            "cross-rank merge) while the KV pool is widened by dcp_size. This "
+            "produces silently wrong outputs. Drop --dcp-size or use a backend "
+            "that implements DCP decode (triton for GQA/MHA)."
         )
 
 
