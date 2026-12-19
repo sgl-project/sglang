@@ -51,8 +51,11 @@ def estimate_migration_gain(
 def _static_rank_peak_bound(slots, destinations, sources, ranks):
     # Bound each slot by its step count and by how many assignments its sources
     # send to the destination over the whole window. Exact for a single step.
-    capacity = np.zeros((ranks, slots.shape[1]), dtype=np.int64)
-    np.add.at(capacity, (destinations, np.arange(slots.shape[1])), sources)
+    width = slots.shape[1]
+    capacity = np.zeros((ranks, width), dtype=np.int64)
+    # Linear indices let add.at accumulate repeated destinations in one flat pass.
+    offsets = np.multiply(destinations, width, dtype=np.intp) + np.arange(width)
+    np.add.at(capacity.ravel(), offsets.ravel(), sources.ravel())
     if len(slots) == 1:
         return capacity.sum(1).max(keepdims=True)
     # nonzero returns the active (destination, slot) pairs in rank order.
@@ -62,9 +65,13 @@ def _static_rank_peak_bound(slots, destinations, sources, ranks):
         return np.zeros(len(slots), dtype=np.int64)
     starts = np.r_[0, 1 + np.flatnonzero(destinations[1:] != destinations[:-1])]
     limits = capacity[destinations, columns]
+    # A larger window limit cannot constrain an int32 step. Narrow the limits
+    # once so minimum doesn't promote every step. Rank sums stay in int64.
+    if slots.dtype == np.int32:
+        limits = np.minimum(limits, np.iinfo(np.int32).max).astype(np.int32)
     # A replicated expert can contribute the same slot to multiple ranks.
     # Bound the scratch gather even on long recorder windows.
-    steps = max(1, (64 * 1024) // max(len(columns), slots.shape[1]))
+    steps = max(1, (64 * 1024) // max(len(columns), width))
     peak = np.empty(len(slots), dtype=np.int64)
     for start in range(0, len(slots), steps):
         block = slice(start, start + steps)

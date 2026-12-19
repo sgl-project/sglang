@@ -436,6 +436,20 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         sources.fill(0)
         self.assertFalse(_static_rank_peak_bound(slots, destinations, sources, 4).any())
 
+    def test_static_peak_keeps_wide_window_and_rank_totals(self):
+        from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
+            _static_rank_peak_bound,
+        )
+
+        # Both sources send both slots to rank 1. Each individual count fits
+        # int32, but neither a slot's window total nor a step's rank load does.
+        count = 1 << 30
+        slots = torch.full((2, 2), count, dtype=torch.int32).numpy()
+        destinations = torch.ones((2, 2), dtype=torch.int64).numpy()
+        sources = torch.full((2, 2), count, dtype=torch.int64).numpy()
+        peak = _static_rank_peak_bound(slots, destinations, sources, 2)
+        self.assertEqual(peak.tolist(), [2 * count, 2 * count])
+
 
 class TestAsyncEplbMemory(unittest.TestCase):
     def test_reserve_all_redundant_slots_for_one_expert(self):
