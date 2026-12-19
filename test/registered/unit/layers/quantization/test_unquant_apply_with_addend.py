@@ -251,6 +251,36 @@ class TestLowMAutotuneRankSymmetry(CustomTestCase):
         self.assertTrue(rank0_calls)
         self.assertEqual(rank0_calls, tuning_calls(None))
 
+    def test_cutedsl_bf16_gemm_falls_back_on_non_contiguous_input(self):
+        x_non_contig = torch.randn(2, 64, 16, dtype=torch.bfloat16).transpose(1, 2)
+        weight = torch.randn(32, 64, dtype=torch.bfloat16)
+        calls = []
+
+        def fake_cutedsl(a, w, b):
+            calls.append(a.stride())
+            return F.linear(a, w, b)
+
+        with (
+            patch.object(unquant, "_use_cutedsl_bf16_gemm", lambda m, n, k: True),
+            patch.object(unquant, "_cutedsl_bf16_gemm", fake_cutedsl),
+            patch.object(unquant, "_bf16_low_m_autotune", lambda *a, **kw: None),
+            patch.object(unquant, "_sm120_pdl_gemv_eligible", lambda *a, **kw: False),
+            patch.object(unquant, "_enable_bf16_splitk_gemm", False),
+            patch.object(unquant, "_use_bf16_tiny_gemv", lambda *a, **kw: False),
+            patch.object(unquant, "_use_hopper_bf16_gemv", None),
+        ):
+            out = unquant._bf16_gemm_dispatch_impl(x_non_contig, weight, None)
+            self.assertEqual(calls, [])
+            torch.testing.assert_close(out, F.linear(x_non_contig, weight, None))
+
+            out_contig = unquant._bf16_gemm_dispatch_impl(
+                x_non_contig.contiguous(), weight, None
+            )
+            self.assertEqual(len(calls), 1)
+            torch.testing.assert_close(
+                out_contig, F.linear(x_non_contig.contiguous(), weight, None)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
