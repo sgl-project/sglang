@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.pool_host.base import (
     host_memory_budget_plain_hugetlb,
     shared_host_layout_domains,
 )
+from sglang.srt.mem_cache.pool_host.common import ShmHostTensorAllocator
 from sglang.srt.mem_cache.pool_host.npu_host_memory import get_host_memory_backend
 from sglang.srt.utils import is_npu
 
@@ -84,6 +85,11 @@ class HostPoolGroup:
             return
         for entry in self.entries:
             pool = entry.host_pool
+            # SHM allocators retain the mappings and export their first FD
+            # even after storage is detached. Rebuilding would append new mappings.
+            if isinstance(getattr(pool, "allocator", None), ShmHostTensorAllocator):
+                logger.warning("Keeping HiCache host memory resident with SHM.")
+                return
             if isinstance(pool, HostKVCache) and not hasattr(
                 pool, "_host_memory_released"
             ):

@@ -28,6 +28,7 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqInput,
     ReleaseMemoryOccupationReqOutput,
     ResumeMemoryOccupationReqInput,
+    ResumeMemoryOccupationReqOutput,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,9 @@ class SchedulerCheckpointManager:
         release_memory_occupation: Callable[
             [ReleaseMemoryOccupationReqInput], ReleaseMemoryOccupationReqOutput
         ],
-        resume_memory_occupation: Callable[[ResumeMemoryOccupationReqInput], None],
+        resume_memory_occupation: Callable[
+            [ResumeMemoryOccupationReqInput], ResumeMemoryOccupationReqOutput
+        ],
         all_gather_object: Callable[[Any], List[Any]],
         send_output: Callable[[CheckpointReqOutput, CheckpointReqInput], None],
         pp_rank: Optional[int] = None,
@@ -168,9 +171,11 @@ class SchedulerCheckpointManager:
     def _resume(self) -> Optional[str]:
         logger.info("Restoring from a process checkpoint")
         try:
-            self._resume_memory_occupation(
+            out = self._resume_memory_occupation(
                 ResumeMemoryOccupationReqInput(tags=[GPU_MEMORY_TYPE_KV_CACHE])
             )
+            if not out.success:
+                raise RuntimeError(out.message)
         except Exception as e:
             logger.exception("Failed to resume the KV cache")
             return str(e)

@@ -329,6 +329,9 @@ class NPUModelSlimMXFP8KDynamicVPerChannelHost(MHATokenToKVPoolHost):
     Pages carry K/V and dynamic K scales. Static V scales come from the weights.
     """
 
+    def _host_buffer_attr_names(self) -> tuple[str, ...]:
+        return (*super()._host_buffer_attr_names(), "k_scale_host")
+
     def get_size_per_token(self):
         k_scale_bytes = self.layer_num * self.head_num * (self.head_dim // 32)
         return super().get_size_per_token() + k_scale_bytes
@@ -342,7 +345,7 @@ class NPUModelSlimMXFP8KDynamicVPerChannelHost(MHATokenToKVPoolHost):
             raise NotImplementedError(
                 "ModelSlim MXFP8 HiCache requires page_first_direct."
             )
-        kv_buffer = super().init_kv_buffer()
+        self.kv_buffer = kv_buffer = super().init_kv_buffer()
         self.k_scale_host = ALLOC_MEMORY_FUNCS[self._transfer_device.type](
             (*kv_buffer.shape[1:-1], self.head_dim // 32),
             dtype=torch.uint8,

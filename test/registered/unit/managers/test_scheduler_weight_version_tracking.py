@@ -182,7 +182,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         gather.start()
         self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1)
+        override = get_parallel().override(
+            tp_rank=0, tp_size=1, pp_size=1, attn_dp_enabled=False
+        )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
         cache_patcher = patch(
@@ -197,6 +199,12 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         )
         mode_patcher.start()
         self.addCleanup(mode_patcher.stop)
+        memory_patcher = patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.get_memory",
+            return_value=SimpleNamespace(release_hicache=False),
+        )
+        memory_patcher.start()
+        self.addCleanup(memory_patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -720,6 +728,104 @@ class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
 
 
 class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
+    def test_independent_control_groups_keep_host_pools_resident(self):
+        for pp_size, local_dp in ((2, False), (1, True)):
+            with (
+                self.subTest(pp_size=pp_size, local_dp=local_dp),
+                get_parallel().override(
+                    pp_size=pp_size,
+                    attn_dp_enabled=local_dp,
+                    enable_dp_attention_local_control_broadcast=local_dp,
+                ),
+            ):
+                self._check_device_only_offload()
+
+    def _check_device_only_offload(self):
+        manager = self._manager(Mock(), session=False)
+        manager.memory_saver_adapter = Mock(enabled=False)
+        manager.scheduler = SimpleNamespace(
+            pause_state=SimpleNamespace(paused=False),
+            request_lists=dict,
+            disaggregation_mode=None,
+            tree_cache=Mock(),
+        )
+        updater.get_memory.return_value.release_hicache = True
+        resume = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+        with patch("torch.get_device_module"):
+            with self.assertLogs(updater.logger, level="WARNING"):
+                result = manager.release_memory_occupation(
+                    ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
+                )
+            self.assertTrue(result.success)
+            self.assertTrue(manager.resume_memory_occupation(resume).success)
+            self.assertTrue(manager.resume_memory_occupation(resume).success)
+        self.assertFalse(manager.scheduler.tree_cache.mock_calls)
+        manager.memory_saver_adapter.resume.assert_called_once_with("kv_cache")
+
+    def test_hicache_failure_keeps_device_paused_across_ranks(self):
+        for local_failure in (True, False):
+            with (
+                self.subTest(local_failure=local_failure),
+                patch("torch.get_device_module"),
+            ):
+                manager = self._manager(Mock(), session=False)
+                manager.memory_saver_adapter = Mock(enabled=False)
+                cache = Mock()
+                cache.prepare_resume_memory_occupation.return_value = None
+                manager.scheduler = SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
+                    request_lists=dict,
+                    disaggregation_mode=None,
+                    tree_cache=cache,
+                )
+                updater.get_memory.return_value.release_hicache = True
+                release = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
+                resume = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+                if local_failure:
+                    cache.release_memory_occupation.side_effect = [
+                        RuntimeError("unregister"),
+                        None,
+                    ]
+
+                def gather(value):
+                    if isinstance(value, bool):
+                        return [True, True]
+                    return [value, None if local_failure else "peer unregister failed"]
+
+                with patch.object(
+                    updater, "control_request_all_gather_object", side_effect=gather
+                ):
+                    result = manager.release_memory_occupation(release)
+                self.assertFalse(result.success)
+                self.assertIn("unregister", result.message)
+                self.assertEqual(manager.offload_tags, {"kv_cache"})
+                self.assertTrue(manager.release_memory_occupation(release).success)
+                manager.memory_saver_adapter.pause.assert_called_once_with("kv_cache")
+                self.assertEqual(cache.release_memory_occupation.call_count, 2)
+
+                cache.release_memory_occupation.side_effect = None
+                if local_failure:
+                    cache.resume_memory_occupation.side_effect = [
+                        ValueError("budget"),
+                        None,
+                    ]
+                    result = manager.resume_memory_occupation(resume)
+                else:
+                    with patch.object(
+                        updater,
+                        "control_request_all_gather_object",
+                        side_effect=[[None, None], [None, "peer budget"], [None, None]],
+                    ):
+                        result = manager.resume_memory_occupation(resume)
+                self.assertFalse(result.success)
+                self.assertIn("budget", result.message)
+                self.assertEqual(cache.release_memory_occupation.call_count, 3)
+                manager.memory_saver_adapter.resume.assert_not_called()
+                self.assertEqual(manager.offload_tags, {"kv_cache"})
+                self.assertTrue(manager.resume_memory_occupation(resume).success)
+                manager.memory_saver_adapter.resume.assert_called_once_with("kv_cache")
+                self.assertFalse(manager.offload_tags)
+
     def test_a_failed_release_retries_only_unreleased_tags(self):
         """A tag released before a later tag failed is not released again on retry."""
         manager = self._manager(Mock(), session=False)

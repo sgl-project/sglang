@@ -10,6 +10,7 @@ from sglang.srt.managers.io_struct import (
     CheckpointReqType,
     CheckpointState,
     ReleaseMemoryOccupationReqOutput,
+    ResumeMemoryOccupationReqOutput,
 )
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
@@ -58,13 +59,17 @@ def _manager(*, idle=True, release_error=None, engine_paused=None, calls, **kwar
         calls.append("release")
         return ReleaseMemoryOccupationReqOutput(success=True, message="Success")
 
+    def resume_memory_occupation(req):
+        calls.append("resume_kv")
+        return ResumeMemoryOccupationReqOutput()
+
     return SchedulerCheckpointManager(
         enable_memory_saver=True,
         offload_tags=set(),
         is_engine_paused=lambda: engine_paused is not None and engine_paused[0],
         is_fully_idle=MagicMock(return_value=idle),
         release_memory_occupation=release_memory_occupation,
-        resume_memory_occupation=lambda req: calls.append("resume_kv"),
+        resume_memory_occupation=resume_memory_occupation,
         **kwargs,
     )
 

@@ -309,16 +309,18 @@ class MambaPoolHost(HostKVCache):
                 )
         # Side state keeps its own dtype and its own slot axis (axis 0 of the
         # per-layer view the device pool yields).
-        self.slot_state_buffers = [
-            alloc_func(
-                (self.size,) + tuple(state.shape[1:]),
-                dtype=state.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
+        # Keep earlier allocations reachable if a later side state fails.
+        self.slot_state_buffers = []
+        for state in self.slot_state_device_tensors:
+            self.slot_state_buffers.append(
+                alloc_func(
+                    (self.size,) + tuple(state.shape[1:]),
+                    dtype=state.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
             )
-            for state in self.slot_state_device_tensors
-        ]
         # destroy() unregisters via kv_buffer; without this list the pinned
         # registrations leak past the buffers' mmap. 0-element buffers
         # (conv-only models' temporal state) were never registered.
@@ -365,6 +367,8 @@ class MambaPoolHost(HostKVCache):
 
     @synchronized
     def clear(self):
+        if getattr(self, "_host_memory_released", False):
+            return
         self.free_slots = torch.arange(self.size, dtype=torch.int64)
         self.release_slots = []
         self.num_release_slots = 0

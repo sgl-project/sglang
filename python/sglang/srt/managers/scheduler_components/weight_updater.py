@@ -75,7 +75,11 @@ from sglang.srt.model_executor.runner_utils.pool import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_parallel,
+    is_control_broadcast_local,
+)
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -133,6 +137,32 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     loaded_weights: bool = False
 
 
+def _can_coordinate_hicache() -> bool:
+    # PP stages and locally controlled DP shards handle the request in
+    # different iterations. They cannot sample one budget before allocating.
+    return get_parallel().pp_size == 1 and not is_control_broadcast_local()
+
+
+def _hicache_step(scheduler, operation, budget=None):
+    """Agree on a host-side failure before any rank enters the next collective."""
+    value = error = None
+    try:
+        handler = getattr(scheduler.tree_cache, operation, None)
+        if handler is not None:
+            scope = (
+                host_memory_budget_scope(budget)
+                if budget is not None
+                else nullcontext()
+            )
+            with scope:
+                value = handler()
+    except Exception as exc:
+        logger.exception("HiCache %s failed", operation)
+        error = f"HiCache {operation} failed: {exc}"
+    errors = [e for e in control_request_all_gather_object(error) if e is not None]
+    return value, " | ".join(dict.fromkeys(errors))
+
+
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
@@ -143,6 +173,7 @@ class SchedulerWeightUpdaterManager:
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
     offload_tags: set = field(default_factory=set)
+    _hicache_release_pending: bool = False
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
@@ -578,6 +609,7 @@ class SchedulerWeightUpdaterManager:
             tags = GPU_MEMORY_ALL_TYPES
 
         # Only tags not yet released; each is recorded once its own release succeeds.
+        requested_kv = GPU_MEMORY_TYPE_KV_CACHE in tags
         tags = set(tags) - self.offload_tags
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
@@ -597,15 +629,22 @@ class SchedulerWeightUpdaterManager:
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
-            if scheduler is not None and get_memory().release_hicache:
-                # The HiCache host pool is off the device: free it too, so the
-                # host side of an offloaded engine is not held by KV pages.
-                release_hicache = getattr(
-                    scheduler.tree_cache, "release_memory_occupation", None
-                )
-                if release_hicache is not None:
-                    release_hicache()
             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+            if scheduler is not None and get_memory().release_hicache:
+                self._hicache_release_pending = _can_coordinate_hicache()
+                if not self._hicache_release_pending:
+                    logger.warning(
+                        "Keeping HiCache host memory resident with pipeline parallelism "
+                        "or local DP control broadcast."
+                    )
+
+        # A host offload may fail after device KV is already paused. Retry
+        # only the idempotent host step, including on ranks that succeeded.
+        if requested_kv and self._hicache_release_pending:
+            _, error = _hicache_step(scheduler, "release_memory_occupation")
+            if error:
+                return ReleaseMemoryOccupationReqOutput(success=False, message=error)
+            self._hicache_release_pending = False
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             assert_weight_cache_inactive("release_memory_occupation")
@@ -633,19 +672,32 @@ class SchedulerWeightUpdaterManager:
         if tags is None or len(tags) == 0:
             tags = GPU_MEMORY_ALL_TYPES
 
-        hicache_budget = None
-        if GPU_MEMORY_TYPE_KV_CACHE in tags and get_memory().release_hicache:
-            scheduler = self.scheduler
-            prepare = (
-                getattr(scheduler.tree_cache, "prepare_resume_memory_occupation", None)
-                if scheduler is not None
-                else None
-            )
-            if prepare is not None:
-                hicache_budget = prepare()
-            # Sample on every control rank before any of them allocates. This
-            # precedes tag filtering so an already-resumed rank still joins.
-            control_request_barrier()
+        scheduler = self.scheduler
+        if (
+            GPU_MEMORY_TYPE_KV_CACHE in tags
+            and scheduler is not None
+            and get_memory().release_hicache
+            and _can_coordinate_hicache()
+        ):
+            if self._hicache_release_pending:
+                _, error = _hicache_step(scheduler, "release_memory_occupation")
+                if error:
+                    return ResumeMemoryOccupationReqOutput(success=False, message=error)
+                self._hicache_release_pending = False
+            # The first gather samples the budget on every rank before any
+            # allocation. Rebuild before unpausing device KV so retries are safe.
+            budget, error = _hicache_step(scheduler, "prepare_resume_memory_occupation")
+            if not error:
+                _, error = _hicache_step(scheduler, "resume_memory_occupation", budget)
+                if error:
+                    # Give the next attempt the same per-host budget. A rank
+                    # that already allocated must not hold its share on retry.
+                    _, rollback = _hicache_step(scheduler, "release_memory_occupation")
+                    self._hicache_release_pending = bool(rollback)
+                    if rollback:
+                        error = f"{error} | rollback: {rollback}"
+            if error:
+                return ResumeMemoryOccupationReqOutput(success=False, message=error)
 
         # Only released tags; each is cleared once its own resume succeeds.
         tags = self.offload_tags.intersection(tags)
@@ -673,21 +725,7 @@ class SchedulerWeightUpdaterManager:
                 with torch.inference_mode():
                     for _, runner in self._select_runners():
                         runner.req_to_token_pool.req_to_token[0].zero_()
-            scheduler = self.scheduler
             if scheduler is not None:
-                if get_memory().release_hicache:
-                    # Rebuild the host pool before any transfer can address it.
-                    resume_hicache = getattr(
-                        scheduler.tree_cache, "resume_memory_occupation", None
-                    )
-                    if resume_hicache is not None:
-                        budget_scope = (
-                            host_memory_budget_scope(hicache_budget)
-                            if hicache_budget is not None
-                            else nullcontext()
-                        )
-                        with budget_scope:
-                            resume_hicache()
                 if scheduler.disaggregation_mode == DisaggregationMode.DECODE:
                     queue = getattr(scheduler, "disagg_decode_prealloc_queue", None)
                     if queue is not None:

@@ -730,11 +730,11 @@ class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
         with (
             patch.object(backing, "pin_memory", True),
             patch(implementation + "._is_cuda", True),
-            patch(
-                implementation + "._cuda_host_unregister",
-                side_effect=[RuntimeError("unregister"), None],
-            ) as unregister,
+            patch("torch.cuda.cudart") as cudart,
+            patch("sglang.srt.mem_cache.pool_host.common._munlock_host_buffer"),
         ):
+            unregister = cudart.return_value.cudaHostUnregister
+            unregister.side_effect = [1, 0]
             with self.assertRaisesRegex(RuntimeError, "unregister"):
                 swa.release_memory_occupation()
             self.assertIs(swa._host_page_buffer_view, old_view)

@@ -529,7 +529,7 @@ class HostKVCache(abc.ABC):
         if not is_dummy:
             self._allocate_host_buffer()
         self.lock = threading.RLock()
-        # Offloaded state: the host buffers exist but hold no KV and no capacity.
+        # Flushes must not repopulate free slots while backing storage is absent.
         self._host_memory_released = False
         self.clear()
 
@@ -547,6 +547,8 @@ class HostKVCache(abc.ABC):
 
     def _requested_host_memory_bytes(self) -> int:
         """Host bytes this pool releases when it is offloaded (log/accounting)."""
+        if getattr(self, "_is_dummy", False):
+            return 0
         return sum(self.get_mapping_lengths())
 
     def _check_host_memory_available(self) -> int:
@@ -644,9 +646,9 @@ class HostKVCache(abc.ABC):
             if value is not None and self.pin_memory and (_is_cuda or _is_hip):
                 for tensor in _iter_tensors(value):
                     ptr = tensor.data_ptr()
-                    if ptr and ptr not in seen_ptrs:
+                    if tensor.numel() and ptr and ptr not in seen_ptrs:
                         seen_ptrs.add(ptr)
-                        _cuda_host_unregister(tensor)
+                        _cuda_host_unregister(tensor, strict=True)
             setattr(self, attr, None)
         self.kv_buffer = None
 
@@ -684,8 +686,15 @@ class HostKVCache(abc.ABC):
         """Re-allocate the host pool released by release_memory_occupation()."""
         if not self._host_memory_released:
             return
-        self._check_host_memory_available()
-        self._rebuild_host_buffers()
+        # Non-source MLA and indexer ranks only own slot bookkeeping.
+        if not getattr(self, "_is_dummy", False):
+            self._check_host_memory_available()
+            try:
+                self._rebuild_host_buffers()
+            except Exception:
+                # A later allocation can fail after earlier buffers were pinned.
+                self._release_host_buffers()
+                raise
         self._host_memory_released = False
         self.clear()
         logger.info(
@@ -1000,6 +1009,8 @@ class HostKVCache(abc.ABC):
 
     @synchronized
     def clear(self):
+        if getattr(self, "_host_memory_released", False):
+            return
         self.free_slots = torch.arange(self.logical_size, dtype=torch.int64)
         # Keep freed chunks aside and consume them lazily from alloc() to avoid
         # concatenating a large free-list on every host-pool free.

@@ -341,7 +341,7 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
-        self.ack("release-memory-occupation", &|| {
+        self.memory_operation("release-memory-occupation", &|| {
             ControlRequest::ReleaseMemoryOccupationReqInput(ReleaseMemoryOccupationReqInput::new(
                 Rid::new().to_string(),
                 tags.clone(),
@@ -355,13 +355,27 @@ impl CoreHandle {
         &self,
         tags: Option<Vec<String>>,
     ) -> Result<(), CoreError> {
-        self.ack("resume-memory-occupation", &|| {
+        self.memory_operation("resume-memory-occupation", &|| {
             ControlRequest::ResumeMemoryOccupationReqInput(ResumeMemoryOccupationReqInput::new(
                 Rid::new().to_string(),
                 tags.clone(),
             ))
         })
         .await
+    }
+
+    async fn memory_operation(
+        &self,
+        what: &str,
+        build: &RequestBuilder<'_>,
+    ) -> Result<(), CoreError> {
+        let outcomes = self.control(build).await.decode::<MemoryOutcome>(what)?;
+        for outcome in outcomes {
+            if outcome.success == Some(false) {
+                return Err(CoreError::Internal(outcome.message));
+            }
+        }
+        Ok(())
     }
 
     /// A control operation whose scheduler output carries no fields: done
@@ -732,6 +746,14 @@ pub(crate) struct PdRoleSwitchOutcome {
 /// A scheduler output with no fields of its own (`BaseReq` only).
 #[derive(Debug, serde::Deserialize)]
 struct Ack {}
+
+/// Older schedulers acknowledged resume with a bare BaseReq.
+#[derive(Debug, serde::Deserialize)]
+struct MemoryOutcome {
+    success: Option<bool>,
+    #[serde(default)]
+    message: String,
+}
 
 /// The scheduler's `ProfileReqOutput`.
 #[derive(Debug, serde::Deserialize, PartialEq)]
@@ -1329,6 +1351,28 @@ mod tests {
             });
             outcome.unwrap_or_else(|error| panic!("{tag}: {error}"));
             assert_eq!(value, expected, "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_operations_propagate_scheduler_failures() {
+        let harness = Harness::unbounded(8);
+        for resume in [false, true] {
+            let handle = harness.handle.clone();
+            let call = async {
+                if resume {
+                    handle.resume_memory_occupation(None).await
+                } else {
+                    handle.release_memory_occupation(None).await
+                }
+            };
+            let (result, ()) = tokio::join!(call, async {
+                let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+                let reply = serde_json::json!({"success": false, "message": "host budget"});
+                let bytes = Bytes::from(rmp_serde::to_vec_named(&reply).unwrap());
+                request.sink.try_send(ResponseItem::Control(bytes)).unwrap();
+            });
+            assert!(matches!(result, Err(CoreError::Internal(s)) if s == "host budget"));
         }
     }
 

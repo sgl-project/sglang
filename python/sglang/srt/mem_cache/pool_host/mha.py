@@ -1622,6 +1622,9 @@ class AsymmetricMHATokenToKVPoolHost(MHATokenToKVPoolHost):
             allocator=self.allocator,
             registration_granularity_bytes=self.page_size * self._k_layout_dim(),
         )
+        # A failed V allocation must leave the registered K allocation
+        # reachable by the resume rollback.
+        self.kv_buffer = (k_buffer, None)
         v_buffer = alloc_func(
             v_dims,
             dtype=self.dtype,

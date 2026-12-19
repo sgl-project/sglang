@@ -314,7 +314,7 @@ def _cuda_host_unregister_ranges(
     return failed_ranges
 
 
-def _cuda_host_unregister(buffer: torch.Tensor) -> None:
+def _cuda_host_unregister(buffer: torch.Tensor, *, strict: bool = False) -> None:
     cudart = torch.cuda.cudart()
     registered_ranges = getattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, None)
     if registered_ranges is None:
@@ -326,9 +326,13 @@ def _cuda_host_unregister(buffer: torch.Tensor) -> None:
         return
 
     remaining_ranges = _cuda_host_unregister_ranges(
-        cudart, registered_ranges, operation="host-pool destroy"
+        cudart,
+        registered_ranges,
+        operation="host-pool offload" if strict else "host-pool destroy",
     )
     setattr(buffer, _CUDA_HOST_REGISTERED_RANGES_ATTR, remaining_ranges)
+    if strict and remaining_ranges:
+        raise RuntimeError("Failed to unregister HiCache host memory; retry offload.")
     if not remaining_ranges:
         _munlock_host_buffer(buffer)
 

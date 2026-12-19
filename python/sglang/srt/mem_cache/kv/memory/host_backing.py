@@ -258,8 +258,8 @@ class _SharedPageEnvelopeHostBacking:
     def release_memory_occupation(self, name: str) -> None:
         """Free the shared allocation once every pool sharing it is offloaded.
 
-        A pool that offloads alone only drops out of the released set; the
-        backing stays mapped because its siblings still address it.
+        A pool that offloads alone joins the released set. The backing
+        stays mapped while its siblings still address it.
         """
         with self.lock:
             if self._users - self._released_users != {name} or self.raw is None:
@@ -270,7 +270,7 @@ class _SharedPageEnvelopeHostBacking:
                 for event in events:
                     event.synchronize()
                 if self.pin_memory and (_is_cuda or _is_hip):
-                    _cuda_host_unregister(self.raw)
+                    _cuda_host_unregister(self.raw, strict=True)
                 self.raw = None
                 self.fd = None
                 self._released_users.add(name)

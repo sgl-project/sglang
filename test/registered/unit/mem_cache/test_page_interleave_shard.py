@@ -1836,6 +1836,20 @@ class TestShardedHostSlots(CustomTestCase):
         self.assertEqual(slots.numel(), N * (pool.size - PS))
         self.assertLess(int(pool.placement.local_index(slots).max()), pool.size)
 
+    def test_offloaded_slots_stay_unavailable_across_flush(self):
+        pool = _host_pool(0)
+        self.addCleanup(pool.destroy)
+        capacity = pool.available_size()
+        self.assertIsNotNone(pool.alloc(PS, start_owner=0))
+        pool.release_memory_occupation()
+        self.assertEqual(pool.available_size(), 0)
+        self.assertIsNone(pool.alloc(PS, start_owner=0))
+        pool.clear()
+        self.assertIsNone(pool.alloc(PS, start_owner=0))
+        pool.resume_memory_occupation()
+        self.assertEqual(pool.available_size(), capacity)
+        self.assertIsNotNone(pool.alloc(PS, start_owner=0))
+
     def test_slots_are_mirrored_across_ranks(self):
         """A pure function of the mirrored alloc/free stream: the tree's host
         values agree on every shard rank."""

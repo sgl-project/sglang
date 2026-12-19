@@ -313,13 +313,12 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
             return
 
-        self._initialize_transfer_views(write_back_staging)
-        if (
+        self._use_npu_transfer_bindings = (
             self._native_buffers is not None
             and self._transfer_device.type == "npu"
             and self.layout in ("page_first_kv_split", "layer_first_kv_split")
-        ):
-            self._init_npu_transfer_bindings()
+        )
+        self._post_init_host_buffers()
 
     def _host_buffer_attr_names(self) -> tuple[str, ...]:
         return (
@@ -336,17 +335,12 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             "_npu_pool_bindings",
             "_npu_layer_bindings",
             "_npu_indexer_layer_bindings",
-            "_npu_indexer_backup",
         )
 
     def _post_init_host_buffers(self) -> None:
         # Rebuild the per-layer views and NPU transfer bindings over the new buffers.
         self._initialize_transfer_views(self._write_back_staging)
-        if (
-            self._native_buffers is not None
-            and self._transfer_device.type == "npu"
-            and self.layout in ("page_first_kv_split", "layer_first_kv_split")
-        ):
+        if self._use_npu_transfer_bindings:
             self._init_npu_transfer_bindings()
 
     def _initialize_transfer_views(self, write_back_staging=None) -> None:
