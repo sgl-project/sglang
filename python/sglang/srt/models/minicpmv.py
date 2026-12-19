@@ -480,11 +480,11 @@ class Resampler4_5(BaseResampler):
         if temporal_ids is not None:
             # example: [[-1], [-1], [2, 6, 9]]
             temporal_ids_flatten = list(chain.from_iterable(temporal_ids))
-            max_temporal_size = max(temporal_ids_flatten)
-            if max_temporal_size > -1:
+            max_temporal_id = max(temporal_ids_flatten)
+            if max_temporal_id >= 0:
                 temporal_pos_emb = True
-            if max_temporal_size > self.max_temporal_size:
-                self._adjust_temporal_pos_cache(max_temporal_size, device)
+                # IDs are zero-based, while the cache takes a row count.
+                self._adjust_temporal_pos_cache(max_temporal_id + 1, device)
 
         max_patch_len = patch_len.max().item()
         assert isinstance(max_patch_len, int)
