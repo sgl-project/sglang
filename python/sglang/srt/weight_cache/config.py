@@ -365,13 +365,8 @@ def _raw_only_settings() -> tuple[tuple[str, bool, str], ...]:
     )
 
 
-def snapshot_support(spec: LoadSpec) -> Optional[str]:
-    """None if this load may use a snapshot, else why every rank loads raw.
-
-    Reads launch settings from the runtime context and shares the speculative /
-    elastic-EP / EPLB checks with ``arg_groups/model_path_hook.py`` through
-    ``weight_cache_incompatibility``.
-    """
+def snapshot_incompatibility(spec: LoadSpec) -> Optional[str]:
+    """Launch settings unsupported by any snapshot source, including IPC."""
     moe = get_exec().moe
     reason = weight_cache_incompatibility(
         speculative_algorithm=get_spec().speculative_algorithm,
@@ -382,13 +377,20 @@ def snapshot_support(spec: LoadSpec) -> Optional[str]:
         return reason
     if spec.role == "draft":
         return "a draft loads raw: LoadSpec records the target's MoE backends"
+    for _, active, raw_reason in _raw_only_settings():
+        if active:
+            return raw_reason
+    return None
+
+
+def snapshot_support(spec: LoadSpec) -> Optional[str]:
+    """None if this load may use a snapshot, else why every rank loads raw."""
+    if reason := snapshot_incompatibility(spec):
+        return reason
     if spec.model_class not in _SNAPSHOT_MODEL_CLASSES:
         return f"no snapshot support record for model class {spec.model_class!r}"
     if spec.quant_method not in _SNAPSHOT_QUANT_METHODS:
         return f"no snapshot parity record for quantization {spec.quant_method!r}"
-    for _, active, raw_reason in _raw_only_settings():
-        if active:
-            return raw_reason
     return None
 
 
