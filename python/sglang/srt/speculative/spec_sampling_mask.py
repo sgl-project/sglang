@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
+
 from sglang.kernels.ops.speculative.verify_sampling import (
     SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE,
 )

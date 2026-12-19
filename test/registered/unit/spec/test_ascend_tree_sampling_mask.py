@@ -1,6 +1,9 @@
+import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
+
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
 from sglang.srt.speculative import spec_sampling_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -32,6 +35,11 @@ def test_ascend_tree_sampling_mask_admission(monkeypatch):
     ):
         assert validate(req, eagle) is None
         assert validate(req, SpeculativeAlgorithm.from_string("NEXTN")) is None
+        cfg.enable_multi_layer_eagle = True
+        cfg.speculative_eagle_topk = 2
+        assert "chain drafting" in validate(req, eagle)
+        cfg.speculative_eagle_topk = 1
+        assert validate(req, eagle) is None
         cfg.speculative_use_rejection_sampling = True
         assert "target-only" in validate(req, eagle)
 
@@ -59,3 +67,7 @@ def test_ascend_tree_sampling_mask_uses_committed_rows_and_detects_overflow():
     torch.testing.assert_close(
         output.selected_logprobs[0, :2], torch.tensor([0.75, 0.5]).log()
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
