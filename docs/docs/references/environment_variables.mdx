@@ -322,6 +322,7 @@ SGLang supports various environment variables that can be used to configure its 
 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
+| `SGLANG_GRAMMAR_COMPILE_MAX_WORKERS` | Maximum workers per grammar compilation pool. A positive value overrides automatic sizing. Otherwise, the pool uses `max(1, min(cpu_count // 2, 8))`, with a fallback of one CPU. Automatic sizing ignores container CPU quotas and does not limit backend-internal threads. Lower values can increase latency during bursts of schema compilation. | `0` (automatic) |
 | `SGLANG_GRAMMAR_POLL_INTERVAL` | Poll interval (seconds) for asynchronous grammar compilation. | `0.005` |
 | `SGLANG_GRAMMAR_MAX_POLL_ITERATIONS` | Maximum poll iterations before grammar compilation is treated as stuck. | `10000` |
 
