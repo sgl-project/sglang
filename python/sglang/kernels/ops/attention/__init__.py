@@ -19,6 +19,16 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 if TYPE_CHECKING:
     import torch
 
+for _fn in (
+    "causal_conv1d_update_mps",
+    "causal_conv1d_varlen_mps",
+    "gated_delta_rule_mps",
+):
+    register_op(
+        f"attention.{_fn}", KernelBackend.JIT, spec.MPS_ONLY, module="linear.gdn_mps"
+    )
+del _fn
+
 # (module, public_fn) migrated from layers/attention/triton_ops + model_executor.
 _TRITON_KERNELS = [
     ("decode_attention", "decode_attention_fwd"),
