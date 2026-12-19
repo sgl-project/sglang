@@ -34,6 +34,9 @@ try:
     from sglang.srt import runtime_context as rc
     from sglang.srt.hardware_backend.npu.attention import dcp as _dcp
     from sglang.srt.hardware_backend.npu.attention import dsa_dcp as _dsa_dcp
+    from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+        AscendAttnBackend,
+    )
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
     )
@@ -139,6 +142,17 @@ class _FakeGroup:
 
 class TestNpuDcpLengths(CustomTestCase):
     PAGE_SIZE = 4
+
+    def test_verify_uses_committed_prefix_not_reserved_slots(self):
+        backend = SimpleNamespace(
+            dcp_size=2, dcp_rank=1, speculative_num_draft_tokens=3
+        )
+        # Both requests reserve four pages, but their committed prefixes differ.
+        lens, tables = AscendAttnBackend._get_dsa_dcp_metadata(
+            backend, torch.tensor([7, 10]), torch.arange(8).view(2, 4), is_verify=True
+        )
+        self.assertEqual(lens.tolist(), [4, 4, 5, 5, 6, 6])
+        self.assertEqual(tables.tolist(), [[0, 1]] * 3 + [[2, 3]] * 3)
 
     def test_owner_counts_cover_every_position(self):
         for size in (1, 2, 3, 4, 8):

@@ -174,12 +174,10 @@ class ForwardMetadata:
     fa_layout_q_descale: str = "TND"
 
     # DCP per-request lengths and decode inputs
-    dcp_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_seq_lens: Optional[torch.Tensor] = None
     dcp_block_tables: Optional[torch.Tensor] = None
     dcp_origin_out_cache_loc: Optional[torch.Tensor] = None
     # DCP target-verify inputs, expanded to one row per speculative query.
-    dcp_spec_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
     index_k_prefill_gather_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None
@@ -688,33 +686,35 @@ class AscendAttnBackend(AttentionBackend):
         self,
         kv_lens_cpu: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        is_spec: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build rank-local paged KV metadata for NPU DCP."""
         parallel = get_parallel()
-        if is_spec:
-            local_kv_lens = get_dcp_chain_spec_lens(
-                kv_lens_cpu,
-                self.speculative_num_draft_tokens,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-            )
-        else:
-            local_kv_lens = get_dcp_lens(
-                kv_lens_cpu,
-                parallel.attn_dcp_size,
-                parallel.attn_dcp_rank,
-            ).int()
+        local_kv_lens = get_dcp_lens(
+            kv_lens_cpu,
+            parallel.attn_dcp_size,
+            parallel.attn_dcp_rank,
+        ).int()
         page_stride = self.page_size * parallel.attn_dcp_size
         max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
         block_tables = (
             self.req_to_token[req_pool_indices, :max_len:page_stride] // page_stride
         ).to(torch.int32)
-        if is_spec:
-            block_tables = block_tables.repeat_interleave(
-                self.speculative_num_draft_tokens, dim=0
-            )
         return local_kv_lens, block_tables
+
+    def _get_dsa_dcp_metadata(
+        self, seq_lens: torch.Tensor, block_tables: torch.Tensor, is_verify: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # One DCP cycle spans dcp_size global pages and one local page.
+        pages = (block_tables[:, :: self.dcp_size] // self.dcp_size).int()
+        if is_verify:
+            # Host lengths may include reserved draft slots. Only the committed
+            # device prefix determines which keys each query can see.
+            count = self.speculative_num_draft_tokens
+            lens = get_dcp_chain_spec_lens(
+                seq_lens + count, count, self.dcp_size, self.dcp_rank
+            )
+            return lens, pages.repeat_interleave(count, dim=0)
+        return get_dcp_lens(seq_lens, self.dcp_size, self.dcp_rank).int(), pages
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
@@ -1053,33 +1053,17 @@ class AscendAttnBackend(AttentionBackend):
             self.forward_metadata.dcp_origin_out_cache_loc = (
                 forward_batch.origin_out_cache_loc
             )
-            if forward_batch.forward_mode.is_target_verify():
-                (
-                    self.forward_metadata.dcp_spec_seq_lens_cpu_int,
-                    self.forward_metadata.dcp_spec_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
-                    kv_lens_cpu=self.forward_metadata.seq_lens_cpu_int,
-                    req_pool_indices=forward_batch.req_pool_indices,
-                    is_spec=True,
-                )
-                self.forward_metadata.dcp_spec_seq_lens = (
-                    self.forward_metadata.dcp_spec_seq_lens_cpu_int.to(
-                        device=self.device, dtype=torch.int32
-                    )
-                )
+            metadata = self.forward_metadata
+            is_verify = forward_batch.forward_mode.is_target_verify()
+            lens, pages = self._get_dsa_dcp_metadata(
+                metadata.seq_lens, metadata.block_tables, is_verify
+            )
+            if is_verify:
+                metadata.dcp_spec_seq_lens = lens
+                metadata.dcp_spec_block_tables = pages
             else:
-                (
-                    self.forward_metadata.dcp_seq_lens_cpu_int,
-                    self.forward_metadata.dcp_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
-                    kv_lens_cpu=self.forward_metadata.seq_lens_cpu_int,
-                    req_pool_indices=forward_batch.req_pool_indices,
-                )
-                self.forward_metadata.dcp_seq_lens = (
-                    self.forward_metadata.dcp_seq_lens_cpu_int.to(
-                        device=self.device, dtype=torch.int32
-                    )
-                )
+                metadata.dcp_seq_lens = lens
+                metadata.dcp_block_tables = pages
                 if forward_batch.forward_mode.is_extend_without_speculative():
                     pool = getattr(
                         self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
@@ -1276,10 +1260,9 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.bool,
                 device=self.device,
             )
-        # DCP decode needs its own block_table (different stride: dcp_page_size).
         if self.dsa_dcp_target:
-            dcp_page_size = self.page_size * self.dcp_size
-            max_dcp_seq_pages = (total_context_len + dcp_page_size - 1) // dcp_page_size
+            # Match the stride of block_tables[:, ::dcp_size] at replay.
+            max_dcp_seq_pages = (graph_num_pages + self.dcp_size - 1) // self.dcp_size
             # The captured DSA indexer cache-write operation reads from this fixed
             # buffer. Replay refreshes its allocator-global slot ids before execution.
             self.graph_metadata["dcp_origin_out_cache_loc"] = torch.zeros(
@@ -1605,44 +1588,16 @@ class AscendAttnBackend(AttentionBackend):
                     )
                     buffer[:num_tokens].copy_(origin_out_cache_loc)
                     buffer[num_tokens:].zero_()
-            # DCP decode/speculative paths use rank-local KV lengths and a block
-            # table whose stride is page_size * dcp_world_size. Draft attention
-            # uses the ordinary full-KV metadata above instead.
-            if forward_mode.is_target_verify():
-                (
-                    metadata.dcp_spec_seq_lens_cpu_int,
-                    dcp_spec_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
-                    kv_lens_cpu=attention_kv_lens_cpu,
-                    req_pool_indices=req_pool_indices[:bs],
-                    is_spec=True,
-                )
-                metadata.dcp_spec_seq_lens.copy_(
-                    metadata.dcp_spec_seq_lens_cpu_int.to(
-                        device=metadata.dcp_spec_seq_lens.device
-                    )
-                )
-                dcp_pages = dcp_spec_block_tables.shape[1]
-                metadata.dcp_spec_block_tables[:, :dcp_pages].copy_(
-                    dcp_spec_block_tables
-                )
-                metadata.dcp_spec_block_tables[:, dcp_pages:].fill_(0)
+            is_verify = forward_mode.is_target_verify()
+            lens, pages = self._get_dsa_dcp_metadata(
+                seq_lens[:bs], metadata.block_tables[:bs], is_verify
+            )
+            if is_verify:
+                metadata.dcp_spec_seq_lens.copy_(lens)
+                metadata.dcp_spec_block_tables.copy_(pages)
             else:
-                (
-                    metadata.dcp_seq_lens_cpu_int,
-                    dcp_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
-                    kv_lens_cpu=attention_kv_lens_cpu,
-                    req_pool_indices=req_pool_indices[:bs],
-                )
-                metadata.dcp_seq_lens.copy_(
-                    metadata.dcp_seq_lens_cpu_int.to(
-                        device=metadata.dcp_seq_lens.device
-                    )
-                )
-                dcp_pages = dcp_block_tables.shape[1]
-                metadata.dcp_block_tables[:bs, :dcp_pages].copy_(dcp_block_tables)
-                metadata.dcp_block_tables[:bs, dcp_pages:].fill_(0)
+                metadata.dcp_seq_lens.copy_(lens)
+                metadata.dcp_block_tables.copy_(pages)
         metadata.block_tables[bs:, :].fill_(0)
 
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:

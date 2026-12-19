@@ -46,6 +46,20 @@ with (
 
 
 class TestSparseKVGraphCapacity(CustomTestCase):
+    def test_dsa_dcp_graph_fits_exact_page_cycles(self):
+        backend = AscendAttnBackend.__new__(AscendAttnBackend)
+        backend.device = "cpu"
+        backend.use_fused_sparse_kv = backend.dense_mla_dcp_target = False
+        backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
+        backend.dsa_dcp_target = True
+        backend.max_kv_len, backend.page_size, backend.dcp_size = 512, 128, 2
+        backend.speculative_num_draft_tokens = None
+        backend.init_cuda_graph_state(2, 2)
+        tables = backend.graph_metadata
+        self.assertEqual(
+            tables["dcp_block_tables"].shape, tables["block_tables"][:, ::2].shape
+        )
+
     def test_graph_batch_is_checked_before_graph_state_allocation(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
             BudgetPlan,
@@ -1126,6 +1140,7 @@ class TestDcpExtendMetadata(unittest.TestCase):
         backend.is_hybrid_swa = backend.use_sliding_window_kv_pool = False
         backend.req_to_token = torch.arange(768).reshape(1, -1)
         backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+        backend.token_to_kv_pool = SimpleNamespace(shard_index_k=False)
         metadata = NPUDecodeContextParallelMetadata()
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
