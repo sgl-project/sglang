@@ -297,6 +297,32 @@ class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
             (response.usage.prompt_tokens, response.usage.completion_tokens), (30, 21)
         )
 
+    async def test_citation_keeps_punctuation_that_belongs_to_the_source(self):
+        """Stripping the exclamation mark from a page name cited a different result."""
+        shorter = "https://example.org/Yahoo"
+        cited = shorter + "!"
+
+        class Backend(FakeBackend):
+            async def search(self, query, **kwargs):
+                return {
+                    "results": [
+                        {"url": shorter, "title": "Other page"},
+                        {"url": cited, "title": "Yahoo!"},
+                    ]
+                }
+
+        chat = self._make_chat_serving(Backend())
+        answer = f"See {cited}."
+        self._stub_engine(
+            chat, [_CALL.format("web_search", '{"query":"Yahoo"}'), answer]
+        )
+        response = await chat.handle_request(self._web_request(), None)
+
+        (annotation,) = response.choices[0].message.annotations
+        span = annotation["url_citation"]
+        self.assertEqual((span["url"], span["title"]), (cited, "Yahoo!"))
+        self.assertEqual(answer[span["start_index"] : span["end_index"]], cited)
+
     async def test_the_stream_reports_that_answer_without_the_web_turns(self):
         backend, chat, _, adapted = self._conversation()
         with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(2):
