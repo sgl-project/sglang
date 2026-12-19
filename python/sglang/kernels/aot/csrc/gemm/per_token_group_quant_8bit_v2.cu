@@ -255,7 +255,7 @@ template <
     bool IS_COLUMN_MAJOR = false,
     bool SCALE_UE8M0 = false,
     bool FUSE_SILU_AND_MUL = false,
-    typename scale_packed_t = std::conditional_t<SCALE_UE8M0, uint32_t, float>>
+    typename scale_packed_t = std::conditional_t<SCALE_UE8M0 && IS_COLUMN_MAJOR, uint32_t, float>>
 __global__ void per_token_group_quant_8bit_kernel(
     const T* __restrict__ input,
     DST_DTYPE* __restrict__ output_q,
@@ -268,7 +268,7 @@ __global__ void per_token_group_quant_8bit_kernel(
     const int scale_hidden_stride,
     const int num_tokens_per_expert) {
   using dst_dtype_info = DtypeInfo<DST_DTYPE>;
-  using scale_element_t = std::conditional_t<SCALE_UE8M0, uint8_t, float>;
+  using scale_element_t = std::conditional_t<SCALE_UE8M0 && IS_COLUMN_MAJOR, uint8_t, float>;
   static_assert(sizeof(scale_packed_t) % sizeof(scale_element_t) == 0);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -327,8 +327,8 @@ __global__ void per_token_group_quant_8bit_kernel(
                           hidden_idx_packed * scale_hidden_stride * num_elems_per_pack +
                           token_idx * scale_token_stride * num_elems_per_pack + pack_idx);
         } else {
-          static_assert(!SCALE_UE8M0);
-          scale_output = output_s + offset_num_groups;
+          static_assert(!SCALE_UE8M0 || std::is_same_v<scale_packed_t, float>);
+          scale_output = reinterpret_cast<scale_element_t*>(output_s) + offset_num_groups;
         }
 
         // can speed up if too slow
@@ -366,7 +366,7 @@ __global__ void per_token_group_quant_8bit_kernel(
         float2 y_scale_repeated = {y_scale, y_scale};
 
         if (lane_id == 0) {
-          *scale_output = extract_required_scale_format<SCALE_UE8M0>(y_scale_inv);
+          *scale_output = extract_required_scale_format<SCALE_UE8M0 && IS_COLUMN_MAJOR>(y_scale_inv);
         }
 
         int4 output_buf;
@@ -428,21 +428,91 @@ void sgl_per_token_group_quant_8bit_v2(
 
   TORCH_CHECK(std::abs(LOCAL_ABSMAX_ABS - eps) < 1e-13);
 
+  const bool masked_layout = masked_m.has_value();
+  if (masked_layout) {
+    TORCH_CHECK(
+        input.dim() == 3 && output_q.dim() == 3 && output_s.dim() == 3,
+        "masked_m layout requires 3D input, output_q, and output_s");
+    TORCH_CHECK(output_s.size(0) >= input.size(0), "output_s expert dim too small");
+    TORCH_CHECK(masked_m->dim() >= 1 && masked_m->size(0) >= input.size(0), "masked_m expert dim too small");
+  } else {
+    TORCH_CHECK(
+        input.dim() >= 2 && output_q.dim() == input.dim() && output_s.dim() == input.dim(),
+        "input, output_q, and output_s must have matching rank >= 2");
+  }
+  for (int d = 0; d < input.dim() - 1; ++d) {
+    TORCH_CHECK(input.size(d) == output_q.size(d), "input and output_q must match on leading dim ", d);
+  }
+  TORCH_CHECK(output_q.size(-1) % group_size == 0, "output_q last dim must be divisible by group_size");
+  TORCH_CHECK(
+      input.size(-1) == output_q.size(-1) * (fuse_silu_and_mul ? 2 : 1),
+      "input last dim must match output_q last dim (x2 when fuse_silu_and_mul=True)");
+
   CHECK_EQ(input.numel() % group_size, 0);
   const int num_groups = static_cast<int>(input.numel()) / group_size / (fuse_silu_and_mul ? 2 : 1);
-
-  const bool masked_layout = masked_m.has_value();
-  TORCH_CHECK(output_s.dim() == (masked_layout ? 3 : 2));
-
   const int num_local_experts = masked_layout ? input.size(0) : 1;
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
   auto dst_type = output_q.scalar_type();
 
-  const bool is_column_major = output_s.stride(-2) < output_s.stride(-1);
+  // Packed UE8M0 stores 4 uint8 exponent bytes per int32 word in column-major
+  // layout (token stride == 1, column stride >= num_tokens_per_expert). When
+  // T == 1, a tight column-major [1, G_packed] view has strides (1, 1), so
+  // stride(-2) < stride(-1) is false even though the physical layout is valid
+  // column-major packed int32. Validate physical packed strides explicitly so
+  // T == 1 passes while row-major packed int32 (e.g. [2, 2] with strides (2, 1))
+  // is rejected instead of corrupting adjacent words.
   const int hidden_dim_num_groups = static_cast<int>(output_q.size(-1)) / group_size;
   const int num_tokens_per_expert = static_cast<int>(output_q.size(-2));
+  const bool is_int32_scale = output_s.scalar_type() == at::ScalarType::Int;
+  const bool is_fp32_scale = output_s.scalar_type() == at::ScalarType::Float;
+  TORCH_CHECK(is_int32_scale || is_fp32_scale, "Unsupported output_s dtype: ", output_s.scalar_type());
+  const int expected_scale_cols = is_int32_scale ? ((hidden_dim_num_groups + 3) / 4) : hidden_dim_num_groups;
+
+  bool is_column_major = false;
+  if (is_int32_scale) {
+    TORCH_CHECK(scale_ue8m0, "int32 packed output_s requires scale_ue8m0=True");
+    TORCH_CHECK(
+        num_tokens_per_expert <= 1 || output_s.stride(-2) == 1,
+        "Packed int32 UE8M0 output_s must be column-major with unit token stride");
+    TORCH_CHECK(
+        expected_scale_cols <= 1 || output_s.stride(-1) >= num_tokens_per_expert,
+        "Packed int32 UE8M0 output_s column stride must be >= num_tokens_per_expert");
+    is_column_major = true;
+  } else if (scale_ue8m0) {
+    // Row-major FP32 power-of-two UE8M0 scales (including contiguous singleton [T, 1] views).
+    if (output_s.is_contiguous()) {
+      is_column_major = false;
+    } else {
+      TORCH_CHECK(
+          output_s.stride(-2) >= output_s.stride(-1),
+          "Column-major UE8M0 scales require int32 packed output_s; got float32");
+      is_column_major = false;
+    }
+  } else {
+    is_column_major = output_s.stride(-2) < output_s.stride(-1);
+  }
+
+  if (is_column_major) {
+    if (!masked_layout) {
+      TORCH_CHECK(input.dim() == 2, "Unmasked column-major scales require 2D tensors");
+    }
+    TORCH_CHECK(
+        output_s.size(-2) >= num_tokens_per_expert && output_s.size(-1) >= expected_scale_cols,
+        "output_s shape is too small for output_q");
+  } else {
+    // Row-major kernel indexes output_s flat by offset_num_groups, ignoring row stride.
+    TORCH_CHECK(output_s.is_contiguous(), "Row-major float32 output_s must be contiguous");
+    for (int d = 0; d < input.dim() - 2; ++d) {
+      TORCH_CHECK(output_s.size(d) == output_q.size(d), "output_s batch dim mismatch at dim ", d);
+    }
+    const bool row_tokens_ok = (input.dim() > 2) ? (output_s.size(-2) == num_tokens_per_expert)
+                                                 : (output_s.size(-2) >= num_tokens_per_expert);
+    TORCH_CHECK(
+        row_tokens_ok && output_s.size(-1) == hidden_dim_num_groups,
+        "Row-major output_s token/group shape does not match output_q");
+  }
   const int scale_expert_stride = masked_layout ? static_cast<int>(output_s.stride(0)) : 0;
   const int scale_hidden_stride = static_cast<int>(output_s.stride(-1));
 
@@ -486,22 +556,42 @@ void sgl_per_token_group_quant_8bit_v2(
     CHECK_EQ(dst_dtype_info::MIN, min_8bit);                                                                        \
     CHECK_EQ(dst_dtype_info::MAX, max_8bit);                                                                        \
                                                                                                                     \
-    if (is_column_major) {                                                                                          \
+    if (masked_layout) {                                                                                            \
+      TORCH_CHECK(                                                                                                  \
+          is_column_major && scale_ue8m0,                                                                           \
+          "masked_m layout requires column-major packed UE8M0 scales");                                             \
+      if (fuse_silu_and_mul) {                                                                                      \
+        LAUNCH_KERNEL_INNER(                                                                                        \
+            MaskedLayoutScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);      \
+      } else {                                                                                                      \
+        LAUNCH_KERNEL_INNER(                                                                                        \
+            MaskedLayoutScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, false);     \
+      }                                                                                                             \
+    } else if (is_column_major) {                                                                                   \
       if (scale_ue8m0) {                                                                                            \
         if (fuse_silu_and_mul) {                                                                                    \
-          if (masked_layout) {                                                                                      \
-            LAUNCH_KERNEL_INNER(                                                                                    \
-                MaskedLayoutScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);  \
-          } else {                                                                                                  \
-            LAUNCH_KERNEL_INNER(                                                                                    \
-                NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);         \
-          }                                                                                                         \
+          LAUNCH_KERNEL_INNER(                                                                                      \
+              NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true);           \
         } else {                                                                                                    \
           LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true); \
         }                                                                                                           \
+      } else if (fuse_silu_and_mul) {                                                                               \
+        LAUNCH_KERNEL_INNER(                                                                                        \
+            NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, true, false, true);               \
       } else {                                                                                                      \
         LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, true);            \
       }                                                                                                             \
+    } else if (scale_ue8m0) {                                                                                       \
+      if (fuse_silu_and_mul) {                                                                                      \
+        LAUNCH_KERNEL_INNER(                                                                                        \
+            NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, false, true, true);               \
+      } else {                                                                                                      \
+        LAUNCH_KERNEL_INNER(                                                                                        \
+            NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, false, true, false);              \
+      }                                                                                                             \
+    } else if (fuse_silu_and_mul) {                                                                                 \
+      LAUNCH_KERNEL_INNER(                                                                                          \
+          NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, false, false, true);                \
     } else {                                                                                                        \
       LAUNCH_KERNEL_INNER(NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, float, false);             \
     }                                                                                                               \
