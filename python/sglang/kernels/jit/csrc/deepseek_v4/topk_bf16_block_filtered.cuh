@@ -203,7 +203,8 @@ SGL_DEVICE void radix_select_register_vecs(
     __syncthreads();
   }
 
-  auto const pivot_of = [&](uint32_t const* const hist, uint32_t const k, bool const msb_mode, bool const neg) -> Pivot {
+  auto const pivot_of =
+      [&](uint32_t const* const hist, uint32_t const k, bool const msb_mode, bool const neg) -> Pivot {
     if (warp_id == 0u) find_pivot_warp(hist, k, msb_mode, neg, lane_id, pivot_bin_smem, pivot_remain_smem);
     __syncthreads();
     return {pivot_bin_smem, pivot_remain_smem};
@@ -350,9 +351,10 @@ __global__ __launch_bounds__(256, 4) void amax_bf16_128b_kernel(__grid_constant_
       uint32_t const peer_bits = __shfl_xor_sync(device::warp::kFullMask, my_bits, 1);
       bf16_t const pair_mx = __hmax(mx, bitcast<bf16_t>(static_cast<uint16_t>(peer_bits)));
       // Compact even lanes (0, 2, ..., 30) into lanes 0..15 for one contiguous 32B coalesced store per warp.
-      uint32_t const out_bits =
-          __shfl_sync(device::warp::kFullMask, static_cast<uint32_t>(bitcast<uint16_t>(pair_mx)),
-                      static_cast<int32_t>((lane_id & 15u) * 2u));
+      uint32_t const out_bits = __shfl_sync(
+          device::warp::kFullMask,
+          static_cast<uint32_t>(bitcast<uint16_t>(pair_mx)),
+          static_cast<int32_t>((lane_id & 15u) * 2u));
       uint32_t const blk = ((vec_base + u * kThreads) >> 1u) + warp_id * 16u + lane_id;
       if (lane_id < 16u && blk < nblocks) {
         amax_row[blk] = static_cast<uint16_t>(out_bits);
@@ -880,7 +882,7 @@ __global__ __launch_bounds__(kBlockSize, kOccupancy) void topk_and_publish_from_
     return;
   }
 
-  // Re-use `amax_vecs` registers for gathered token vectors (`num_sel_blocks <= 2048` -> at most 4 vecs/thread).
+  // Reuse `amax_vecs` registers for gathered token vectors (`num_sel_blocks <= 2048` -> at most 4 vecs/thread).
   zero_histograms<kBlockSize>(smem.histogram, tx);
   uint32_t tok_bases[kMaxVecs];
   uint32_t num_my_tok = 0u;

@@ -48,8 +48,12 @@ from sglang.srt.layers.quantization.batch_invariant_quant import (
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
-    accepts_mxfp8_swizzled_input,
+)
+from sglang.srt.layers.quantization.mxfp8_input import accepts_mxfp8_swizzled_input
+from sglang.srt.layers.quantization.mxfp8_input import (
     accepts_mxfp8_swizzled_input as linear_accepts_mxfp8_swizzled_input,
+)
+from sglang.srt.layers.quantization.mxfp8_input import (
     batch_invariant_or_deterministic,
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
@@ -364,7 +368,8 @@ class DSparkAttention(MqaAttentionBase):
         q_method = wq_a.quant_method
         kv_method = wkv.quant_method
         if not (
-            isinstance(q_method, Fp8LinearMethod) and isinstance(kv_method, Fp8LinearMethod)
+            isinstance(q_method, Fp8LinearMethod)
+            and isinstance(kv_method, Fp8LinearMethod)
         ):
             return None
         if not (
@@ -882,12 +887,11 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         latent = self.get_prev_embeddings(prev_tokens)
         shard = self._tp_shard
         if shard is None:
-            if (
-                self._opt_markov_w2_bf16
-                and envs.SGLANG_OPT_DSPARK_BF16_STEP_BIAS.get()
-            ):
+            if self._opt_markov_w2_bf16 and envs.SGLANG_OPT_DSPARK_BF16_STEP_BIAS.get():
                 # Keep the bias in BF16; the step add upcasts it to FP32.
-                return F.linear(latent.to(self.markov_w2.weight.dtype), self.markov_w2.weight), state
+                return F.linear(
+                    latent.to(self.markov_w2.weight.dtype), self.markov_w2.weight
+                ), state
             return self.project_bias(latent), state
         weight_local = self.markov_w2.weight[
             shard.org_vocab_start : shard.org_vocab_end
@@ -1692,17 +1696,22 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if stacked_wkv is not None and wkv_linears:
             stacked_w, stacked_s = stacked_wkv
             kv_method = wkv_linears[0].quant_method
-            if isinstance(kv_method, Fp8LinearMethod) and kv_method.w8a8_mxfp8_linear is not None:
+            if (
+                isinstance(kv_method, Fp8LinearMethod)
+                and kv_method.w8a8_mxfp8_linear is not None
+            ):
                 _tune_weight_layout(
                     stacked_w,
                     stacked_s,
-                    lambda x, _m=kv_method, _w=stacked_w, _s=stacked_s: _m.w8a8_mxfp8_linear(
-                        input=x,
-                        weight=_w,
-                        weight_scale=_s,
-                        input_scale=None,
-                        bias=None,
-                        pin_tactic=pin_tactic,
+                    lambda x, _m=kv_method, _w=stacked_w, _s=stacked_s: (
+                        _m.w8a8_mxfp8_linear(
+                            input=x,
+                            weight=_w,
+                            weight_scale=_s,
+                            input_scale=None,
+                            bias=None,
+                            pin_tactic=pin_tactic,
+                        )
                     ),
                 )
 

@@ -285,7 +285,6 @@ class PagedIndexerMetadata:
                     and group in (5, 6)
                 ):
                     from sglang.kernels.ops.attention.dsv4.paged_mqa_logits_bq6 import (
-                        get_paged_mqa_logits_metadata_bq6,
                         is_sm100_fp4_paged_mqa_bq6_supported,
                     )
 

@@ -43,11 +43,12 @@ SGL_DEVICE uint4 ld_g128_cs(void const* const ptr) {
 
 SGL_DEVICE void st_g128_noalloc(void* const ptr, uint4 const val) {
 #if SGL_ARCH_HOPPER_OR_GREATER
-  asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(ptr),
-               "r"(val.x),
-               "r"(val.y),
-               "r"(val.z),
-               "r"(val.w));
+  asm volatile(
+      "st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(ptr),
+      "r"(val.x),
+      "r"(val.y),
+      "r"(val.z),
+      "r"(val.w));
 #else
   *reinterpret_cast<uint4*>(ptr) = val;
 #endif
@@ -418,8 +419,8 @@ void dispatch_variants(
 }  // namespace engram_gate_sm103
 
 struct EngramGateCombineNormSm103 {
-  static void run(
-      tvm::ffi::TensorView x,
+  static void
+  run(tvm::ffi::TensorView x,
       tvm::ffi::TensorView kv,
       tvm::ffi::TensorView q_weight,
       tvm::ffi::TensorView k_weight,

@@ -29,16 +29,18 @@ NORM_EPS = 1e-6
 
 def _make_inputs(m: int, *, weight_dtype: torch.dtype = torch.bfloat16, seed: int = 0):
     g = torch.Generator(device="cuda").manual_seed(seed + m)
-    x = torch.randn((m, HC_MULT, HIDDEN), device="cuda", dtype=torch.bfloat16, generator=g)
+    x = torch.randn(
+        (m, HC_MULT, HIDDEN), device="cuda", dtype=torch.bfloat16, generator=g
+    )
     kv = torch.randn(
         (m, (HC_MULT + 1) * HIDDEN), device="cuda", dtype=torch.bfloat16, generator=g
     )
-    q_weight = (
-        torch.rand((HC_MULT, HIDDEN), device="cuda", generator=g) + 0.5
-    ).to(weight_dtype)
-    k_weight = (
-        torch.rand((HC_MULT, HIDDEN), device="cuda", generator=g) + 0.5
-    ).to(weight_dtype)
+    q_weight = (torch.rand((HC_MULT, HIDDEN), device="cuda", generator=g) + 0.5).to(
+        weight_dtype
+    )
+    k_weight = (torch.rand((HC_MULT, HIDDEN), device="cuda", generator=g) + 0.5).to(
+        weight_dtype
+    )
     pre = torch.rand((m, HC_MULT), device="cuda", dtype=torch.float32, generator=g)
     norm_weight = (torch.rand((HIDDEN,), device="cuda", generator=g) + 0.5).to(
         torch.bfloat16

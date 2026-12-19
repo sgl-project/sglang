@@ -463,11 +463,7 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
-        if (
-            sampled_fold
-            and target_out is not None
-            and target_out.can_run_cuda_graph
-        ):
+        if sampled_fold and target_out is not None and target_out.can_run_cuda_graph:
             return
         if vp_shard is None or not vp_shard.spans_replicas:
             return
@@ -1132,18 +1128,13 @@ class DsparkVerifyEpilogue:
             committed_engram = self._run_static_branch(
                 out=out,
                 forward_batch=forward_batch,
-                accept_fn=lambda *,
-                candidates,
-                logits,
-                draft_tokens,
-                seq_lens,
-                req_pool_indices,
-                verify_lens,
-                gate: self._accept(
-                    candidates=candidates,
-                    logits=logits,
-                    draft_tokens=draft_tokens,
-                    seq_lens=seq_lens,
+                accept_fn=lambda *, candidates, logits, draft_tokens, seq_lens, req_pool_indices, verify_lens, gate: (
+                    self._accept(
+                        candidates=candidates,
+                        logits=logits,
+                        draft_tokens=draft_tokens,
+                        seq_lens=seq_lens,
+                    )
                 ),
                 gate=self.inject_gate_buf,
             )

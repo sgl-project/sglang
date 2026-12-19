@@ -27,7 +27,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4 import MQALayer, _fp8_wo_a_einsum
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
     interleave_pages,
@@ -493,11 +493,11 @@ class TestDSparkMegaAttention(CustomTestCase):
             flash_mla_with_kvcache,
             get_mla_metadata,
         )
+        from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
+        from sglang.srt.layers.layer_boundary import layer_stack
         from sglang.srt.models.deepseek_v4 import _apply_wo_a_bf16_matmul
-        from sglang.srt.models.deepseek_v4_dspark import (
-            DSparkAttention,
-            DSparkV4CudaStage,
-        )
+        from sglang.srt.models.deepseek_v4_boundary import FinalRead
+        from sglang.srt.models.deepseek_v4_dspark import DSparkV4CudaStage
 
         torch.manual_seed(123)
         device = torch.device("cuda")
@@ -544,8 +544,9 @@ class TestDSparkMegaAttention(CustomTestCase):
         )
 
         wo_a_w = (
-            torch.randn(groups, rank, heads * head_dim // groups, device=device)
-            .to(torch.bfloat16)
+            torch.randn(groups, rank, heads * head_dim // groups, device=device).to(
+                torch.bfloat16
+            )
             * 0.02
         )
         wo_b_w = (
@@ -590,28 +591,52 @@ class TestDSparkMegaAttention(CustomTestCase):
                 )
                 return data, scale
 
-        layer = DSparkAttention.__new__(DSparkAttention)
-        torch.nn.Module.__init__(layer)
-        layer.is_dsv41 = True
-        layer.attn_tp_size = 1
-        layer.n_heads = heads
-        layer.n_local_heads = heads
-        layer.n_local_groups = groups
-        layer.o_lora_rank = rank
-        layer.head_dim = head_dim
+        config = DeepSeekV4Config(
+            architectures=["DeepseekV4ForCausalLM"],
+            model_type="deepseek_v41",
+            quantization_config={},
+            rope_scaling={},
+            compress_ratios=[0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            hidden_size=256,
+            num_attention_heads=heads,
+            q_lora_rank=256,
+            qk_rope_head_dim=rope_dim,
+            o_groups=groups,
+            o_lora_rank=rank,
+            max_position_embeddings=rope_kwargs["seqlen"],
+        )
+        config.head_dim = head_dim
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(attn_tp_rank=0, attn_tp_group=None),
+            patch(
+                "sglang.srt.models.deepseek_v4.deepseek_v2.DeepseekV2MoE",
+                return_value=torch.nn.Identity(),
+            ),
+            layer_stack(final_read=FinalRead()),
+        ):
+            stage = DSparkV4CudaStage(
+                config, layer_id=0, stage_id=0, num_stages=1, num_target_layers=1
+            )
+        layer = stage.self_attn.to(device).requires_grad_(False)
+        with torch.no_grad():
+            layer.attn_sink.copy_(attn_sink)
         layer.mega_wq_b_permuted = True
         layer.mega_cos_sin_cache = cos_sin_cache
         layer.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a_w))
         layer.wo_b = _WoB()
-        layer.attn = SimpleNamespace(layer_id=0)
-        layer._local_attn_sink = lambda _heads=None: attn_sink
 
         for bs in (4, 16):
             sched_meta, _ = get_mla_metadata()
             rows = bs * 5
-            q_raw = torch.randn(
-                rows, heads, head_dim, dtype=torch.bfloat16, device=device
-            ) * 0.25
+            q_raw = (
+                torch.randn(rows, heads, head_dim, dtype=torch.bfloat16, device=device)
+                * 0.25
+            )
             q_packed = pack_query(q_raw, heads)
             pos = (torch.arange(rows, dtype=torch.int32, device=device) % 5) + 120
             base = (
@@ -669,15 +694,12 @@ class TestDSparkMegaAttention(CustomTestCase):
             torch.testing.assert_close(out_buf, eager_out, rtol=0, atol=0)
 
         # Verify DSparkV4CudaStage passes x_quant and enables cross-layer fusion
-        captured = {}
-        stage = DSparkV4CudaStage.__new__(DSparkV4CudaStage)
-        stage.self_attn = lambda p, h, f, *, x_quant=None, defer_all_reduce=False: (
-            captured.update(x_quant=x_quant, defer_all_reduce=defer_all_reduce)
-        )
         sentinel = object()
-        stage._run_boundary_attention("h", "p", "f", sentinel)
-        self.assertIs(captured["x_quant"], sentinel)
-        self.assertTrue(captured["defer_all_reduce"])
+        with patch.object(layer, "forward") as attention:
+            stage._run_boundary_attention("h", "p", "f", sentinel)
+        attention.assert_called_once_with(
+            "p", "h", "f", x_quant=sentinel, defer_all_reduce=True
+        )
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
+from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator, TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -31,7 +31,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_disagg, publish, reset_context
+from sglang.srt.runtime_context import get_context, get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -496,10 +496,21 @@ def _decode_req(receiver):
 
 
 def _metadata_transfer_queue(queue):
-    transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
+    parallel = SimpleNamespace(
+        attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group), tp_rank=0
+    )
+    with (
+        patch("sglang.srt.disaggregation.decode.get_parallel", return_value=parallel),
+        patch("sglang.srt.disaggregation.decode.kv_storage_of"),
+    ):
+        transfer = DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=queue.req_to_metadata_buffer_idx_allocator,
+            metadata_buffers=MagicMock(),
+            scheduler=queue.scheduler,
+            request_retirer=leaving_retirer(),
+            tree_cache=queue.tree_cache,
+        )
     transfer.queue = queue.transfer_queue.queue
-    transfer.gloo_group = queue.gloo_group
-    transfer.scheduler = queue.scheduler
     transfer.enable_staging = queue.transfer_queue.enable_staging
     queue.scheduler.disagg_decode_prealloc_queue = queue
     return transfer
@@ -1257,6 +1268,55 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
 
 
 class TestNonBlockingMetadataPublishStream(CustomTestCase):
+    @staticmethod
+    def _make_queue(publish_stream, forward_stream, event_factory, *, defer_publish):
+        parallel = SimpleNamespace(
+            attn_tp_group=SimpleNamespace(cpu_group=None),
+            attn_tp_rank=0,
+            tp_rank=0,
+            pp_rank=0,
+            pp_size=1,
+        )
+        scheduler = SimpleNamespace(
+            forward_stream=forward_stream,
+            device_module=SimpleNamespace(Event=event_factory),
+            enable_hisparse=False,
+            tp_worker=SimpleNamespace(is_hybrid_swa=False),
+            random_seed=0,
+        )
+        with (
+            get_context().override_server_args(),
+            patch(
+                "sglang.srt.disaggregation.decode.get_parallel", return_value=parallel
+            ),
+            patch.object(DecodePreallocQueue, "_init_kv_manager"),
+            patch.object(torch.cuda, "is_available", return_value=False),
+        ):
+            queue = DecodePreallocQueue(
+                req_to_token_pool=MagicMock(),
+                token_to_kv_pool_allocator=MagicMock(),
+                draft_token_to_kv_pool=None,
+                req_to_metadata_buffer_idx_allocator=ReqToMetadataIdxAllocator(8),
+                metadata_buffers=MagicMock(),
+                scheduler=scheduler,
+                request_retirer=leaving_retirer(),
+                transfer_queue=SimpleNamespace(enable_staging=False),
+                tree_cache=MagicMock(),
+                gpu_id=0,
+                bootstrap_port=0,
+                max_total_num_tokens=32,
+                num_reserved_decode_tokens=0,
+                transfer_backend=TransferBackend.FAKE,
+                draft_kv_ring=None,
+            )
+        queue._defer_publish = defer_publish
+        queue._publish_stream = publish_stream
+        queue._storage = lambda: SimpleNamespace(
+            hold_receive_rows=MagicMock(), move_epoch=lambda: 0
+        )
+        queue._record_receive = MagicMock()
+        return queue
+
     def test_non_blocking_fences_forward_on_publish_stream_not_caller_stream(self):
         """REGRESSION: non-blocking metadata readback must fence forward_stream
         on _publish_stream so the caller (schedule) stream never stalls behind
@@ -1294,21 +1354,9 @@ class TestNonBlockingMetadataPublishStream(CustomTestCase):
         def _fake_empty(shape, *, dtype, pin_memory=False):
             return torch.zeros(shape, dtype=dtype)
 
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._defer_publish = False
-        queue._publish_stream = publish_stream
-        queue._num_published_destinations = 0
-        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(alloc=lambda: 7)
-        queue.transfer_queue = SimpleNamespace(enable_staging=False)
-        queue.scheduler = SimpleNamespace(
-            forward_stream=forward_stream,
-            device_module=SimpleNamespace(Event=_FakeEvent),
+        queue = self._make_queue(
+            publish_stream, forward_stream, _FakeEvent, defer_publish=False
         )
-        queue._storage = lambda: SimpleNamespace(
-            hold_receive_rows=MagicMock(),
-            move_epoch=lambda: 0,
-        )
-        queue._record_receive = MagicMock()
 
         decode_req = DecodeRequest(
             req=FakeReq(rid="r-stream", time_stats=MagicMock()),
@@ -1347,7 +1395,7 @@ class TestNonBlockingMetadataPublishStream(CustomTestCase):
         readback_ready, args, _ = decode_req.pending_metadata
         self.assertIs(readback_ready.recorded_stream, publish_stream)
         self.assertEqual(args[0].tolist(), [0, 2])
-        self.assertEqual(args[1], 7)
+        self.assertEqual(args[1], 0)
         self.assertEqual(args[2][0][0].tolist(), [5, 6])
 
     def test_deferred_publish_skips_redundant_forward_wait(self):
@@ -1378,21 +1426,9 @@ class TestNonBlockingMetadataPublishStream(CustomTestCase):
         def _fake_empty(shape, *, dtype, pin_memory=False):
             return torch.zeros(shape, dtype=dtype)
 
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue._defer_publish = True
-        queue._publish_stream = publish_stream
-        queue._num_published_destinations = 0
-        queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(alloc=lambda: 3)
-        queue.transfer_queue = SimpleNamespace(enable_staging=False)
-        queue.scheduler = SimpleNamespace(
-            forward_stream=forward_stream,
-            device_module=SimpleNamespace(Event=_FakeEvent),
+        queue = self._make_queue(
+            publish_stream, forward_stream, _FakeEvent, defer_publish=True
         )
-        queue._storage = lambda: SimpleNamespace(
-            hold_receive_rows=MagicMock(),
-            move_epoch=lambda: 0,
-        )
-        queue._record_receive = MagicMock()
 
         decode_req = DecodeRequest(
             req=FakeReq(rid="r-defer", time_stats=MagicMock()),

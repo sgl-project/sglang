@@ -55,11 +55,16 @@ struct alignas(32) U32x8 {
 
 SGL_DEVICE U32x8 ldg256(void const* ptr) {
   U32x8 res;
-  asm volatile(
-      "ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(res.v[0]), "=r"(res.v[1]), "=r"(res.v[2]), "=r"(res.v[3]), "=r"(res.v[4]), "=r"(res.v[5]), "=r"(res.v[6]),
-        "=r"(res.v[7])
-      : "l"(ptr));
+  asm volatile("ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+               : "=r"(res.v[0]),
+                 "=r"(res.v[1]),
+                 "=r"(res.v[2]),
+                 "=r"(res.v[3]),
+                 "=r"(res.v[4]),
+                 "=r"(res.v[5]),
+                 "=r"(res.v[6]),
+                 "=r"(res.v[7])
+               : "l"(ptr));
   return res;
 }
 
@@ -720,8 +725,8 @@ template <bool kUsePDL>
 struct FastMegaGateSM103Kernel {
  private:
   template <typename T>
-  static T const* opt_1d_ptr(
-      tvm::ffi::Optional<tvm::ffi::TensorView> const& opt, int64_t const size, host::SymbolicDevice& dev) {
+  static T const*
+  opt_1d_ptr(tvm::ffi::Optional<tvm::ffi::TensorView> const& opt, int64_t const size, host::SymbolicDevice& dev) {
     if (!opt.has_value()) {
       return nullptr;
     }
@@ -835,8 +840,8 @@ struct FastMegaGateSM103Kernel {
   }
 
  public:
-  static void run(
-      tvm::ffi::TensorView const x,
+  static void
+  run(tvm::ffi::TensorView const x,
       tvm::ffi::TensorView const w,
       tvm::ffi::TensorView const logits,
       tvm::ffi::Optional<tvm::ffi::TensorView> const score_barriers,
@@ -872,11 +877,10 @@ struct FastMegaGateSM103Kernel {
     int32_t const num_tokens = static_cast<int32_t>(m_sym.unwrap());
     int32_t const num_experts = static_cast<int32_t>(e_sym.unwrap());
     int32_t const topk = static_cast<int32_t>(k_sym.unwrap());
-    CHECK_HOST(num_experts == static_cast<int32_t>(kNumExperts) ||
-               num_experts == static_cast<int32_t>(kDraftNumExperts))
+    CHECK_HOST(
+        num_experts == static_cast<int32_t>(kNumExperts) || num_experts == static_cast<int32_t>(kDraftNumExperts))
         << "fast_mega_gate_sm103 requires num_experts in {128, 384}, got " << num_experts;
-    CHECK_HOST(topk == 3 || topk == 6 || topk == 8)
-        << "fast_mega_gate_sm103 requires top_k in {3, 6, 8}, got " << topk;
+    CHECK_HOST(topk == 3 || topk == 6 || topk == 8) << "fast_mega_gate_sm103 requires top_k in {3, 6, 8}, got " << topk;
     CHECK_HOST(ep_rank >= 0) << "fast_mega_gate_sm103 requires ep_rank >= 0, got " << ep_rank;
 
     void const* to_phys_ptr = nullptr;
@@ -909,8 +913,7 @@ struct FastMegaGateSM103Kernel {
     auto const topk_weights_ptr = static_cast<float*>(topk_weights.data_ptr());
 
     // Low-M E=384 keeps the verified 1-wave LDG.256 MMA schedule verbatim.
-    if (num_experts == static_cast<int32_t>(kNumExperts) && num_tokens <= kLowMMaxTokens &&
-        (topk == 6 || topk == 8)) {
+    if (num_experts == static_cast<int32_t>(kNumExperts) && num_tokens <= kLowMMaxTokens && (topk == 6 || topk == 8)) {
       TensorMatcher({m_sym, kNumExperts}).with_dtype<fp32_t>().with_device(dev_sym).verify(logits);
 
       auto const launch_mma = [&]<uint32_t kNumWarps, uint32_t kClusterSize, uint32_t kMTiles>() {
@@ -1005,39 +1008,141 @@ struct FastMegaGateSM103Kernel {
       if (num_tokens <= 288) {
         check_ws(48u, 8u);
         launch_fused_umma<48u, 8u, 4u, 8u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       } else if (num_tokens <= 384) {
         check_ws(64u, 8u);
         launch_fused_umma<64u, 7u, 4u, 8u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       } else if (num_tokens <= 512) {
         check_ws(64u, 6u);
         launch_fused_umma<64u, 7u, 4u, 6u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       } else if (num_tokens <= 768) {
         check_ws(128u, 8u);
         launch_fused_umma<128u, 6u, 4u, 8u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       } else if (num_tokens <= 960) {
         check_ws(96u, 5u);
         launch_fused_umma<96u, 7u, 6u, 5u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       } else {
         check_ws(128u, 6u);
         launch_fused_umma<128u, 6u, 4u, 6u, kNumExperts>(
-            device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-            to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-            ep_rank, scale_factor);
+            device,
+            x_ptr,
+            w_ptr,
+            logits_ptr,
+            bar_ptr,
+            bias_ptr,
+            img_bias_ptr,
+            img_mask_ptr,
+            valid_mask_ptr,
+            to_phys_ptr,
+            log_cnt_ptr,
+            topk_idx_ptr,
+            topk_weights_ptr,
+            num_tokens,
+            stride_x,
+            topk,
+            map_stride,
+            map_i64,
+            ep_rank,
+            scale_factor);
       }
       return;
     }
@@ -1046,21 +1151,72 @@ struct FastMegaGateSM103Kernel {
     if (num_tokens <= 256) {
       check_ws(32u, 10u);
       launch_fused_umma<32u, 8u, 4u, 10u, kDraftNumExperts>(
-          device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-          to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-          ep_rank, scale_factor);
+          device,
+          x_ptr,
+          w_ptr,
+          logits_ptr,
+          bar_ptr,
+          bias_ptr,
+          img_bias_ptr,
+          img_mask_ptr,
+          valid_mask_ptr,
+          to_phys_ptr,
+          log_cnt_ptr,
+          topk_idx_ptr,
+          topk_weights_ptr,
+          num_tokens,
+          stride_x,
+          topk,
+          map_stride,
+          map_i64,
+          ep_rank,
+          scale_factor);
     } else if (num_tokens <= 512) {
       check_ws(64u, 10u);
       launch_fused_umma<64u, 7u, 4u, 10u, kDraftNumExperts>(
-          device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-          to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-          ep_rank, scale_factor);
+          device,
+          x_ptr,
+          w_ptr,
+          logits_ptr,
+          bar_ptr,
+          bias_ptr,
+          img_bias_ptr,
+          img_mask_ptr,
+          valid_mask_ptr,
+          to_phys_ptr,
+          log_cnt_ptr,
+          topk_idx_ptr,
+          topk_weights_ptr,
+          num_tokens,
+          stride_x,
+          topk,
+          map_stride,
+          map_i64,
+          ep_rank,
+          scale_factor);
     } else {
       check_ws(128u, 16u);
       launch_fused_umma<128u, 6u, 4u, 16u, kDraftNumExperts>(
-          device, x_ptr, w_ptr, logits_ptr, bar_ptr, bias_ptr, img_bias_ptr, img_mask_ptr, valid_mask_ptr,
-          to_phys_ptr, log_cnt_ptr, topk_idx_ptr, topk_weights_ptr, num_tokens, stride_x, topk, map_stride, map_i64,
-          ep_rank, scale_factor);
+          device,
+          x_ptr,
+          w_ptr,
+          logits_ptr,
+          bar_ptr,
+          bias_ptr,
+          img_bias_ptr,
+          img_mask_ptr,
+          valid_mask_ptr,
+          to_phys_ptr,
+          log_cnt_ptr,
+          topk_idx_ptr,
+          topk_weights_ptr,
+          num_tokens,
+          stride_x,
+          topk,
+          map_stride,
+          map_i64,
+          ep_rank,
+          scale_factor);
     }
   }
 };

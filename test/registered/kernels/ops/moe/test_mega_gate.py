@@ -168,9 +168,7 @@ class TestMegaGate(CustomTestCase):
             to_phys_i64 = to_phys_i32.to(torch.int64)
 
             for tokens in token_counts:
-                with self.subTest(
-                    num_experts=num_experts, top_k=top_k, tokens=tokens
-                ):
+                with self.subTest(num_experts=num_experts, top_k=top_k, tokens=tokens):
                     x_padded = torch.randn(
                         (tokens, 5136), device="cuda", dtype=torch.bfloat16
                     )
@@ -201,17 +199,13 @@ class TestMegaGate(CustomTestCase):
                     ]
                     safe_ids = ref_ids.clamp(min=0)
                     cnt = logical_count[safe_ids].to(torch.int64)
-                    slot = torch.where(
-                        cnt > 1, (ep_rank + tok_idx * 23333) % cnt, 0
-                    )
+                    slot = torch.where(cnt > 1, (ep_rank + tok_idx * 23333) % cnt, 0)
                     ref_phys = to_phys_i64[safe_ids, slot].masked_fill(
                         ~valid_mask[:, None], -1
                     )
 
                     phys_maps = (
-                        (to_phys_i32, to_phys_i64)
-                        if tokens <= 1024
-                        else (to_phys_i32,)
+                        (to_phys_i32, to_phys_i64) if tokens <= 1024 else (to_phys_i32,)
                     )
                     for to_phys in phys_maps:
                         actual = bf16_mega_gate(

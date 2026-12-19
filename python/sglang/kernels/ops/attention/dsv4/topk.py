@@ -181,7 +181,9 @@ def amax_bf16_128b(
     rows, max_len = scores.shape
     num_blocks = (max(max_len, 1) + block_tokens - 1) // block_tokens
     amax_cols = ((num_blocks + 7) // 8) * 8
-    amax_out = torch.empty((rows, amax_cols), dtype=torch.bfloat16, device=scores.device)
+    amax_out = torch.empty(
+        (rows, amax_cols), dtype=torch.bfloat16, device=scores.device
+    )
     if rows == 0 or max_len == 0:
         return amax_out
     _jit_topk_bf16_block_filtered_module().amax_bf16(

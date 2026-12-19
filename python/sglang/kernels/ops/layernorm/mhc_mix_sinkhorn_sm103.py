@@ -39,7 +39,10 @@ def _module():
         cuda_files=["deepseek_v4/mhc_mix_sinkhorn_sm103.cuh"],
         cuda_wrappers=[
             ("run_gemm_tma_and_reduce", "MhcMixSinkhornSm103::run_gemm_tma_and_reduce"),
-            ("run_gemm_umma_and_reduce", "MhcMixSinkhornSm103::run_gemm_umma_and_reduce"),
+            (
+                "run_gemm_umma_and_reduce",
+                "MhcMixSinkhornSm103::run_gemm_umma_and_reduce",
+            ),
         ],
         extra_cuda_cflags=["--use_fast_math"],
         cuda_arch_policy="specific",

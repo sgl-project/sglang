@@ -4653,7 +4653,9 @@ class DeepseekV4Model(nn.Module):
                         image_ids = (
                             input_ids if engram.image_token_id is not None else None
                         )
-                        if state.residual.shape[0] >= 64 and can_use_engram_gate_combine_norm_sm103(
+                        if state.residual.shape[
+                            0
+                        ] >= 64 and can_use_engram_gate_combine_norm_sm103(
                             state.residual,
                             kv,
                             engram.q_weight,
@@ -4663,12 +4665,14 @@ class DeepseekV4Model(nn.Module):
                             gate_basis,
                             input_ids=image_ids,
                         ):
-                            accepts_mxfp8 = (
-                                self.layers[i].self_attn.accepts_mxfp8_swizzled_input()
-                            )
+                            accepts_mxfp8 = self.layers[
+                                i
+                            ].self_attn.accepts_mxfp8_swizzled_input()
                             skip_bf16 = (
                                 accepts_mxfp8
-                                and not self.layers[i].self_attn.needs_bf16_input_with_mxfp8()
+                                and not self.layers[
+                                    i
+                                ].self_attn.needs_bf16_input_with_mxfp8()
                                 and not mhc.is_local_extend(forward_batch)
                                 and not is_in_prefill_graph_scope()
                                 and envs.SGLANG_OPT_MHC_POST_SKIP_DEAD_BF16.get()

@@ -435,9 +435,7 @@ struct TopKBF16Kernel {
   }
 
   static void transform_raw(
-      const tvm::ffi::TensorView scores,
-      const tvm::ffi::TensorView seq_lens,
-      const tvm::ffi::TensorView out_indices) {
+      const tvm::ffi::TensorView scores, const tvm::ffi::TensorView seq_lens, const tvm::ffi::TensorView out_indices) {
     using namespace host;
     using C = TopKBF16Config;
     auto B = SymbolicSize{"batch_size"};
@@ -447,20 +445,9 @@ struct TopKBF16Kernel {
     auto O = SymbolicSize{"out_indices_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
-    TensorMatcher({B, L})
-        .with_strides({S, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .verify(scores);
-    TensorMatcher({B})
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .verify(seq_lens);
-    TensorMatcher({B, K})
-        .with_strides({O, 1})
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .verify(out_indices);
+    TensorMatcher({B, L}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
+    TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(seq_lens);
+    TensorMatcher({B, K}).with_strides({O, 1}).with_dtype<int32_t>().with_device(device_).verify(out_indices);
     CHECK_HOST(L.unwrap() <= C::kMaxSeqLen) << "rows longer than kMaxSeqLen take the streaming top-k";
     CHECK_HOST(S.unwrap() % C::kVecSize == 0) << "score_stride must keep every row vector-aligned";
     uint32_t const topk = static_cast<uint32_t>(K.unwrap());

@@ -92,7 +92,10 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
-@pytest.mark.parametrize(("m", "use_sm103"), [(640, True), (800, True), (1024, True), (2048, True), (2049, False)])
+@pytest.mark.parametrize(
+    ("m", "use_sm103"),
+    [(640, True), (800, True), (1024, True), (2048, True), (2049, False)],
+)
 def test_post_combine_sm103_dispatch(m, use_sm103, monkeypatch):
     from sglang.kernels.ops.layernorm import mhc_post_combine_norm_sm103
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (

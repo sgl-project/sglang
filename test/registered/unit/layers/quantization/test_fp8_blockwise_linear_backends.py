@@ -770,22 +770,42 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
         from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
             commit_kv_proj_fused,
         )
+        from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
         from sglang.srt.environ import envs
         from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
         from sglang.srt.models.deepseek_v4_dspark import (
             DeepseekV4ForCausalLMDSpark,
             DSparkAttention,
         )
+        from sglang.srt.runtime_context import get_context, get_parallel
 
         wq_a = self._ready_layer(256, 256)
         wkv = self._ready_layer(128, 256)
-        attn = DSparkAttention.__new__(DSparkAttention)
-        torch.nn.Module.__init__(attn)
+        config = DeepSeekV4Config(
+            architectures=["DeepseekV4ForCausalLM"],
+            quantization_config={},
+            rope_scaling={},
+            compress_ratios=[0],
+            kv_source_layer_ids=[],
+            index_source_layer_ids=[],
+            engram_layer_ids=[],
+            engram_num_embeddings=[],
+            hidden_size=256,
+            num_attention_heads=1,
+            q_lora_rank=256,
+            qk_nope_head_dim=64,
+            o_groups=1,
+            o_lora_rank=128,
+            max_position_embeddings=128,
+        )
+        config.head_dim = 128
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(attn_tp_rank=0, attn_tp_group=None),
+        ):
+            attn = DSparkAttention(config, layer_id=0)
         attn.wq_a = wq_a
         attn.wkv = wkv
-        attn.q_lora_rank = 256
-        attn._fused_wqkv_cache = None
-        attn._fused_wqkv_checked = False
 
         # Rollback guard disables fused wqkv_a and draft autotune unlocking.
         with envs.SGLANG_OPT_DSV41_DSPARK_MXFP8_AUTOTUNE.override(False):
@@ -815,12 +835,8 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
             ref_q, _ = wq_a(x)
             ref_kv, _ = wkv(x)
             fused_out = attn._run_fused_wqkv(x, fused_buffers)
-            torch.testing.assert_close(
-                fused_out[:, :256], ref_q, atol=1e-2, rtol=1e-2
-            )
-            torch.testing.assert_close(
-                fused_out[:, 256:], ref_kv, atol=1e-2, rtol=1e-2
-            )
+            torch.testing.assert_close(fused_out[:, :256], ref_q, atol=1e-2, rtol=1e-2)
+            torch.testing.assert_close(fused_out[:, 256:], ref_kv, atol=1e-2, rtol=1e-2)
 
             # Pre-quantized Mxfp8SwizzledInput must match separate projections.
             x_q, x_sf = fp8_utils.flashinfer_mxfp8_quantize(

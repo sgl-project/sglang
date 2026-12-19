@@ -287,8 +287,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
     int32_t const warp = tid >> 5;
     device::ptx::bar_cluster_wait_acquire();
     if (lane < kSplit) {
-      uint32_t const dst_addr =
-          device::ptx::mapa_shared(&smem_pool[rank * kWarps + warp], static_cast<uint32_t>(lane));
+      uint32_t const dst_addr = device::ptx::mapa_shared(&smem_pool[rank * kWarps + warp], static_cast<uint32_t>(lane));
       uint32_t const dst_bar = device::ptx::mapa_shared(&smem_bar, static_cast<uint32_t>(lane));
       device::ptx::st_async_4B(dst_addr, warp_sq, dst_bar);
     }
@@ -374,9 +373,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
         uint32_t const t = static_cast<uint32_t>(row);
         uint32_t const m_local = t % bm;
         uint64_t const shared_row =
-            static_cast<uint64_t>(t / bm) * ((bm + 127u) / 128u * 128u) +
-            static_cast<uint64_t>(m_local / 128u) * 128u + static_cast<uint64_t>(m_local % 32u) * 4u +
-            static_cast<uint64_t>((m_local % 128u) / 32u);
+            static_cast<uint64_t>(t / bm) * ((bm + 127u) / 128u * 128u) + static_cast<uint64_t>(m_local / 128u) * 128u +
+            static_cast<uint64_t>(m_local % 32u) * 4u + static_cast<uint64_t>((m_local % 128u) / 32u);
         uint64_t const off = shared_row + static_cast<uint64_t>(g / 4) * p.moe_shared_col_stride;
         *reinterpret_cast<uint32_t*>(p.moe_shared_sf + off * sizeof(int32_t)) = packed_sf;
       }
@@ -413,8 +411,7 @@ void launch_decode(DecodeParams const& p, DLDevice const device) {
     launch.enable_cluster(dim3(static_cast<uint32_t>(kSplit), 1u, 1u));
   }
   launch.enable_pdl(true);
-  launch(
-      mhc_post_combine_norm_sm103_kernel<kThreads, kSplit, kQuant, kMoeQuant, kStMode, kMinBlocks, kWriteOutput>, p);
+  launch(mhc_post_combine_norm_sm103_kernel<kThreads, kSplit, kQuant, kMoeQuant, kStMode, kMinBlocks, kWriteOutput>, p);
 }
 
 template <bool kQuant, bool kMoeQuant, bool kWriteOutput = true>
@@ -478,7 +475,8 @@ struct MhcPostCombineNormSm103 {
       return;
     }
     bool const write_output = output.has_value();
-    RuntimeCheck(write_output || (quant && !moe_x.has_value()), "output can only be omitted for quantized non-MoE decode");
+    RuntimeCheck(
+        write_output || (quant && !moe_x.has_value()), "output can only be omitted for quantized non-MoE decode");
     __nv_bfloat16* output_ptr = nullptr;
     if (write_output) {
       auto const outv = output.value();

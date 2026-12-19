@@ -1844,9 +1844,9 @@ class LogitsProcessor(nn.Module):
         )
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return (
-            self.defer_verify_gather or self.vp_sharded_verify
-        ) and logits.shape[-1] < self.vocab_size
+        return (self.defer_verify_gather or self.vp_sharded_verify) and logits.shape[
+            -1
+        ] < self.vocab_size
 
     def finish_deferred_gather(
         self, logits: torch.Tensor, *, local_rows: Optional[int] = None

@@ -323,11 +323,7 @@ class SparseTableBackend:
             and logits.stride(0) % 8 == 0
             and logits.stride(1) == 1
         )
-        use_fused_amax8 = (
-            can_pub
-            and 16384 < max_len <= 262144
-            and 0 < topk <= 2048
-        )
+        use_fused_amax8 = can_pub and 16384 < max_len <= 262144 and 0 < topk <= 2048
         use_fused_identity_pub = (
             can_pub and max_len <= self.topk_blocks * CANDIDATE_BLOCK_SIZE
         )
@@ -346,7 +342,11 @@ class SparseTableBackend:
                 main_stream = torch.cuda.current_stream()
                 alt_stream.wait_stream(main_stream)
                 blocks.record_stream(alt_stream)
-            with torch.cuda.stream(alt_stream) if alt_stream is not None else nullcontext():
+            with (
+                torch.cuda.stream(alt_stream)
+                if alt_stream is not None
+                else nullcontext()
+            ):
                 schedule = build_sparse_indexer_schedule(
                     blocks,
                     seq_lens,
@@ -457,11 +457,7 @@ class SparseTableBackend:
                 and logits.stride(0) % 8 == 0
                 and logits.stride(1) == 1
             )
-            use_fused_amax8 = (
-                can_pub
-                and 16384 < max_len <= 262144
-                and 0 < topk <= 2048
-            )
+            use_fused_amax8 = can_pub and 16384 < max_len <= 262144 and 0 < topk <= 2048
             use_fused_identity_pub = (
                 can_pub and max_len <= self.topk_blocks * CANDIDATE_BLOCK_SIZE
             )

@@ -79,9 +79,7 @@ def _get_score_barriers(device: torch.device) -> torch.Tensor:
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     buf = _BARRIER_CACHE.get(dev_idx)
     if buf is None:
-        new_buf = torch.zeros(
-            (_SCORE_BARRIER_ELEMS,), dtype=torch.int64, device=device
-        )
+        new_buf = torch.zeros((_SCORE_BARRIER_ELEMS,), dtype=torch.int64, device=device)
         if torch.cuda.is_current_stream_capturing():
             return new_buf
         buf = _BARRIER_CACHE[dev_idx] = new_buf

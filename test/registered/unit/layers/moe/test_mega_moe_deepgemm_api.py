@@ -741,7 +741,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
     def test_sm103_tuning_expected_m_tile_boundaries_and_simt_pull(self):
         import os
 
-        def make_buf(world: int, num_experts: int, num_topk: int, mma_type: str = "fp8xfp4"):
+        def make_buf(
+            world: int, num_experts: int, num_topk: int, mma_type: str = "fp8xfp4"
+        ):
             return SimpleNamespace(
                 group=SimpleNamespace(size=lambda: world),
                 num_experts=num_experts,
@@ -805,7 +807,16 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             ),
             patch.object(mega_moe, "mega_moe_pre_dispatch", MagicMock()),
         ):
-            for world, num_e, topk, num_tok, global_tok, exp_tiles, mock_bm, exp_simt in cases:
+            for (
+                world,
+                num_e,
+                topk,
+                num_tok,
+                global_tok,
+                exp_tiles,
+                mock_bm,
+                exp_simt,
+            ) in cases:
                 buf = make_buf(world, num_e, topk)
                 seen_bm_tiles = []
                 seen_call_env = []
@@ -822,7 +833,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         )
                     )
 
-                self.deep_gemm.get_block_m_for_mega_moe = MagicMock(side_effect=fake_get_bm)
+                self.deep_gemm.get_block_m_for_mega_moe = MagicMock(
+                    side_effect=fake_get_bm
+                )
                 self.deep_gemm.fp8_fp4_mega_moe = MagicMock(side_effect=fake_mega_moe)
 
                 with patch.object(
@@ -831,8 +844,12 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     mega_moe.run_mega_routed_experts(
                         experts,
                         torch.zeros((num_tok, 5120), dtype=torch.bfloat16),
-                        torch.zeros((num_tok, topk), dtype=torch.int32) if num_tok > 0 else None,
-                        torch.ones((num_tok, topk), dtype=torch.float32) if num_tok > 0 else None,
+                        torch.zeros((num_tok, topk), dtype=torch.int32)
+                        if num_tok > 0
+                        else None,
+                        torch.ones((num_tok, topk), dtype=torch.float32)
+                        if num_tok > 0
+                        else None,
                         hidden_size=5120,
                         intermediate_size=2304,
                         top_k=topk,
@@ -862,7 +879,10 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         with (
             patch.dict(
                 os.environ,
-                {"DG_MEGA_MOE_TILES": "2,128,32,32,128,2", "DG_MEGA_MOE_SIMT_PULL": "0"},
+                {
+                    "DG_MEGA_MOE_TILES": "2,128,32,32,128,2",
+                    "DG_MEGA_MOE_SIMT_PULL": "0",
+                },
                 clear=False,
             ),
             patch.object(mega_moe, "_device_sm", 103),
@@ -876,7 +896,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
                 mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
             ):
-                self.assertEqual(os.environ.get("DG_MEGA_MOE_TILES"), "2,128,32,32,128,2")
+                self.assertEqual(
+                    os.environ.get("DG_MEGA_MOE_TILES"), "2,128,32,32,128,2"
+                )
                 self.assertEqual(os.environ.get("DG_MEGA_MOE_SIMT_PULL"), "0")
 
         # Non-SM103, disabled env var, non-fp8xfp4, and invalid hidden stay untouched.
@@ -943,7 +965,9 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         mega_moe._mega_moe_sm103_tiles_scope(buf, 768, None),
                         mega_moe._mega_moe_sm103_simt_pull_scope(buf, 5120, 96),
                     ):
-                        self.assertEqual(os.environ.get("DG_MEGA_MOE_TILES"), "2,96,16,16,128,2")
+                        self.assertEqual(
+                            os.environ.get("DG_MEGA_MOE_TILES"), "2,96,16,16,128,2"
+                        )
                         self.assertEqual(os.environ.get("DG_MEGA_MOE_SIMT_PULL"), "1")
                         raise RuntimeError("boom")
                 self.assertNotIn("DG_MEGA_MOE_TILES", os.environ)

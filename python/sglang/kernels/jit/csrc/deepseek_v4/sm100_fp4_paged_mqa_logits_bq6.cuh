@@ -3,10 +3,11 @@
 #pragma once
 
 #include <sgl_kernel/once.h>
-#include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tensor.h>
-#include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/utils.h>
+
+#include <sgl_kernel/runtime.cuh>
+#include <sgl_kernel/utils.cuh>
 #include <sgl_kernel/warp.cuh>
 
 #include <sgl_kernel/ptx/async.cuh>
@@ -35,32 +36,32 @@ inline constexpr uint32_t kBlockQ = 6u;
 inline constexpr uint32_t kUmmaM = 128u;
 inline constexpr uint32_t kUmmaN = kBlockQ * kNumHeads;  // 192
 inline constexpr uint32_t kNumMathWG = 2u;
-inline constexpr uint32_t kSplitKV = kNumMathWG * kUmmaM;  // 256
+inline constexpr uint32_t kSplitKV = kNumMathWG * kUmmaM;          // 256
 inline constexpr uint32_t kNumPagesPerSplit = kSplitKV / kPageKV;  // 4
 inline constexpr uint32_t kNumQStages = 2u;
 inline constexpr uint32_t kNumKVStages = 10u;
 inline constexpr uint32_t kSplitsPerChunk = kNumKVStages;  // full SMEM+TMEM KV ring reuse if num_q_blocks > 1
 inline constexpr uint32_t kNumTmemStages = kNumMathWG;     // 2
 inline constexpr uint32_t kNumSpecThreads = 128u;
-inline constexpr uint32_t kNumMathThreads = kNumMathWG * 128u;  // 256
+inline constexpr uint32_t kNumMathThreads = kNumMathWG * 128u;              // 256
 inline constexpr uint32_t kNumThreads = kNumSpecThreads + kNumMathThreads;  // 384
 
 inline constexpr uint32_t kUtccpElems = 128u;
 inline constexpr uint32_t kNumSFQ = ((kUmmaN + kUtccpElems - 1u) / kUtccpElems) * kUtccpElems;  // 256
-inline constexpr uint32_t kNumSFKV = kSplitKV;  // 256
-inline constexpr uint32_t kSFQColsPerStage = kNumSFQ / 32u;    // 8
-inline constexpr uint32_t kSFKVColsPerStage = kNumSFKV / 32u;  // 8
+inline constexpr uint32_t kNumSFKV = kSplitKV;                                                  // 256
+inline constexpr uint32_t kSFQColsPerStage = kNumSFQ / 32u;                                     // 8
+inline constexpr uint32_t kSFKVColsPerStage = kNumSFKV / 32u;                                   // 8
 
 // TMEM layout: [0, 384) accum (2 x 192), [384, 400) SF_Q (2 x 8), [400, 480) SF_KV (10 x 8) -> 480 <= 512.
-inline constexpr uint32_t kTmemAccumCols = kUmmaN * kNumTmemStages;  // 384
-inline constexpr uint32_t kTmemSFQCol = kTmemAccumCols;              // 384
+inline constexpr uint32_t kTmemAccumCols = kUmmaN * kNumTmemStages;                     // 384
+inline constexpr uint32_t kTmemSFQCol = kTmemAccumCols;                                 // 384
 inline constexpr uint32_t kTmemSFKVCol = kTmemSFQCol + kNumQStages * kSFQColsPerStage;  // 400
 inline constexpr uint32_t kTmemAllocCols = 512u;
 static_assert(kTmemSFKVCol + kNumKVStages * kSFKVColsPerStage <= kTmemAllocCols);
 
-inline constexpr uint32_t kQStageBytes = kUmmaN * kKeyBytes;      // 12288 B
-inline constexpr uint32_t kKVStageBytes = kSplitKV * kKeyBytes;   // 16384 B
-inline constexpr uint32_t kWeightElemsPerRow = 32u;               // 64B (16B aligned)
+inline constexpr uint32_t kQStageBytes = kUmmaN * kKeyBytes;                                       // 12288 B
+inline constexpr uint32_t kKVStageBytes = kSplitKV * kKeyBytes;                                    // 16384 B
+inline constexpr uint32_t kWeightElemsPerRow = 32u;                                                // 64B (16B aligned)
 inline constexpr uint32_t kWeightStageElems = ((kBlockQ * kWeightElemsPerRow + 63u) / 64u) * 64u;  // 192 -> 256 (512B)
 
 struct alignas(512) SharedStorage {
@@ -110,9 +111,7 @@ SGL_DEVICE void setmaxnreg_dec() {
 
 SGL_DEVICE bf16x2_t cvt_relu_bf16x2_f32(float2 const v) {
   bf16x2_t packed;
-  asm volatile("cvt.rn.relu.bf16x2.f32 %0, %1, %2;"
-               : "=r"(*reinterpret_cast<uint32_t*>(&packed))
-               : "f"(v.y), "f"(v.x));
+  asm volatile("cvt.rn.relu.bf16x2.f32 %0, %1, %2;" : "=r"(*reinterpret_cast<uint32_t*>(&packed)) : "f"(v.y), "f"(v.x));
   return packed;
 }
 
@@ -173,7 +172,8 @@ SGL_DEVICE uint32_t ld_shared_u32(void const* const ptr) {
   return val;
 }
 
-SGL_DEVICE void st_shared_v4_u32(void* const ptr, uint32_t const a, uint32_t const b, uint32_t const c, uint32_t const d) {
+SGL_DEVICE void
+st_shared_v4_u32(void* const ptr, uint32_t const a, uint32_t const b, uint32_t const c, uint32_t const d) {
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(ptx::to_shared(ptr)), "r"(a), "r"(b), "r"(c), "r"(d)
                : "memory");
 }
@@ -214,10 +214,10 @@ struct RequestInfo {
       uint32_t const* const context_lens,
       uint32_t const* const indices) {
     uint32_t const req_id = indices[q_token_idx];
-    uint32_t clen = context_lens[q_token_idx];
+    uint32_t context_len = context_lens[q_token_idx];
     uint32_t q_end = q_token_idx + 1u;
     while (q_end < num_q_tokens_total && indices[q_end] == req_id) {
-      clen = max(clen, context_lens[q_end]);
+      context_len = max(context_len, context_lens[q_end]);
       ++q_end;
     }
     uint32_t const nq = q_end - q_token_idx;
@@ -225,8 +225,8 @@ struct RequestInfo {
         .q_token_start = q_token_idx,
         .num_q_tokens = nq,
         .num_q_blocks = (nq + kBlockQ - 1u) / kBlockQ,
-        .num_kv_splits = (clen + kSplitKV - 1u) / kSplitKV,
-        .num_kv_pages = (clen + kPageKV - 1u) / kPageKV,
+        .num_kv_splits = (context_len + kSplitKV - 1u) / kSplitKV,
+        .num_kv_pages = (context_len + kPageKV - 1u) / kPageKV,
     };
   }
 
@@ -334,7 +334,8 @@ struct Scheduler {
 #pragma unroll
     for (uint32_t p = 0u; p < kNumPagesPerSplit; ++p) {
       uint32_t const src_lane = page_base - cached_page_base + p;
-      page_coords[p] = static_cast<int32_t>(__shfl_sync(0xFFFFFFFFu, cached_page_coord, static_cast<int32_t>(src_lane)));
+      page_coords[p] =
+          static_cast<int32_t>(__shfl_sync(0xFFFFFFFFu, cached_page_coord, static_cast<int32_t>(src_lane)));
     }
   }
 };
@@ -383,10 +384,10 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
   }
 
   extern __shared__ uint32_t smem[];
-  uint32_t* const req_starts = smem;                               // [num_q_tokens_total]
-  uint32_t* const req_work = req_starts + num_q_tokens_total;      // [num_q_tokens_total]
-  uint32_t* const warp_sums = req_work + num_q_tokens_total;       // [kNumWarps]
-  uint32_t* const num_reqs_shared = warp_sums + kNumWarps;         // [1]
+  uint32_t* const req_starts = smem;                           // [num_q_tokens_total]
+  uint32_t* const req_work = req_starts + num_q_tokens_total;  // [num_q_tokens_total]
+  uint32_t* const warp_sums = req_work + num_q_tokens_total;   // [kNumWarps]
+  uint32_t* const num_reqs_shared = warp_sums + kNumWarps;     // [1]
 
   auto const cta_exclusive_sum = [&](uint32_t const val) -> uint32_t {
     uint32_t const w_inc = warp::inclusive_sum(val, lane);
@@ -421,13 +422,13 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
   __syncthreads();
   uint32_t const num_reqs = *num_reqs_shared;
 
-  auto const get_req = [&](uint32_t const r, uint32_t& q_start, uint32_t& nq, uint32_t& clen) {
+  auto const get_req = [&](uint32_t const r, uint32_t& q_start, uint32_t& nq, uint32_t& context_len) {
     q_start = req_starts[r];
     uint32_t const q_end = (r + 1u < num_reqs) ? req_starts[r + 1u] : num_q_tokens_total;
     nq = q_end - q_start;
-    clen = 0u;
+    context_len = 0u;
     for (uint32_t t = q_start; t < q_end; ++t) {
-      clen = max(clen, context_lens[t]);
+      context_len = max(context_len, context_lens[t]);
     }
   };
 
@@ -454,9 +455,9 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
   constexpr uint32_t kOverflowFlag = 0x80000000u;
   bool overflow = false;
   for (uint32_t r = tid; r < num_reqs; r += kNumThreadsMeta) {
-    uint32_t qs = 0u, nq = 0u, clen = 0u;
-    get_req(r, qs, nq, clen);
-    uint64_t const c = static_cast<uint64_t>((clen + kSplitKV - 1u) / kSplitKV) * split_cost(nq);
+    uint32_t qs = 0u, nq = 0u, context_len = 0u;
+    get_req(r, qs, nq, context_len);
+    uint64_t const c = static_cast<uint64_t>((context_len + kSplitKV - 1u) / kSplitKV) * split_cost(nq);
     req_work[r] = static_cast<uint32_t>(c);
     overflow |= (c > 0xFFFFFFFFull);
   }
@@ -471,9 +472,9 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
   bool const use_tok_cost = ((*num_reqs_shared) & kOverflowFlag) != 0u;
   if (use_tok_cost) {
     for (uint32_t r = tid; r < num_reqs; r += kNumThreadsMeta) {
-      uint32_t qs = 0u, nq = 0u, clen = 0u;
-      get_req(r, qs, nq, clen);
-      req_work[r] = ((clen + kSplitKV - 1u) / kSplitKV) * nq;
+      uint32_t qs = 0u, nq = 0u, context_len = 0u;
+      get_req(r, qs, nq, context_len);
+      req_work[r] = ((context_len + kSplitKV - 1u) / kSplitKV) * nq;
     }
     __syncthreads();
     if (num_reqs > 0u) prefix_scan_smem(req_work, num_reqs);
@@ -498,8 +499,8 @@ __global__ __launch_bounds__(kNumThreadsMeta, 1) void sm100_fp4_paged_mqa_logits
     uint32_t kv_split = 0u;
     if (lo < num_reqs) {
       uint32_t const before = (lo == 0u) ? 0u : req_work[lo - 1u];
-      uint32_t nq = 0u, clen = 0u;
-      get_req(lo, q_tok, nq, clen);
+      uint32_t nq = 0u, context_len = 0u;
+      get_req(lo, q_tok, nq, context_len);
       uint32_t const unit = use_tok_cost ? nq : split_cost(nq);
       kv_split = (target - before) / unit;
     }
@@ -558,9 +559,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
 
   PDLWaitPrimary<true>();
 
-  auto const reuses_kv = [](Task const& t) -> bool {
-    return t.kv_shared_with_prev && t.num_kv_splits == kNumKVStages;
-  };
+  auto const reuses_kv = [](Task const& t) -> bool { return t.kv_shared_with_prev && t.num_kv_splits == kNumKVStages; };
 
   auto const produce_kv = [&]<bool kIsSFProducer>() {
     Scheduler sched(sm_idx, params);
@@ -581,7 +580,11 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
         if (warp::elect_one_lane()) {
           ptx::mbar_wait_parity(&smem.empty_q_bar[qs], qp ^ 1u);
           ptx::cp_async_bulk_tensor_2d(
-              smem.smem_sf_q[qs], &params.tmap_sf_q, 0, static_cast<int32_t>(task.q_token_base), &smem.full_sf_q_bar[qs]);
+              smem.smem_sf_q[qs],
+              &params.tmap_sf_q,
+              0,
+              static_cast<int32_t>(task.q_token_base),
+              &smem.full_sf_q_bar[qs]);
           ptx::mbar_arrive_expect_tx(&smem.full_sf_q_bar[qs], kUmmaN * static_cast<uint32_t>(sizeof(uint32_t)));
           ptx::cp_async_bulk_tensor_2d(
               smem.smem_q[qs],
@@ -763,8 +766,10 @@ __global__ __launch_bounds__(kNumThreads, 1) void sm100_fp4_paged_mqa_logits_bq6
             tcgen05::fence_after_thread_sync();
             auto const a_0 = a_stage.advance_bytes(wg * kUmmaM * kKeyBytes);
             auto const a_1 = a_0.advance_bytes(32u);
-            tcgen05::mma_mxf4_ss(tmem_base + wg * kUmmaN, a_0.bits, b_0.bits, idesc_0, tmem_sfa + wg * 4u, tmem_sfb, 0u);
-            tcgen05::mma_mxf4_ss(tmem_base + wg * kUmmaN, a_1.bits, b_1.bits, idesc_1, tmem_sfa + wg * 4u, tmem_sfb, 1u);
+            tcgen05::mma_mxf4_ss(
+                tmem_base + wg * kUmmaN, a_0.bits, b_0.bits, idesc_0, tmem_sfa + wg * 4u, tmem_sfb, 0u);
+            tcgen05::mma_mxf4_ss(
+                tmem_base + wg * kUmmaN, a_1.bits, b_1.bits, idesc_1, tmem_sfa + wg * 4u, tmem_sfb, 1u);
             tcgen05::commit(&smem.full_tmem_bar[wg]);
           }
           tmem_phase ^= 1u;
@@ -946,8 +951,8 @@ struct SM100Fp4PagedMqaBq6Kernel {
             static_cast<uint32_t*>(schedule_meta.data_ptr()));
   }
 
-  static void run(
-      tvm::ffi::TensorView const q_fp4,
+  static void
+  run(tvm::ffi::TensorView const q_fp4,
       tvm::ffi::TensorView const q_sf,
       tvm::ffi::TensorView const kv_cache,
       tvm::ffi::TensorView const weights,
@@ -971,37 +976,21 @@ struct SM100Fp4PagedMqaBq6Kernel {
         .with_device(device_)
         .ensure_alignment(16)
         .verify(q_fp4);
-    TensorMatcher({M, impl::kNumHeads})
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .ensure_alignment(16)
-        .verify(q_sf);
+    TensorMatcher({M, impl::kNumHeads}).with_dtype<int32_t>().with_device(device_).ensure_alignment(16).verify(q_sf);
     TensorMatcher({P, impl::kPageKV, 1, impl::kKeyBytes + 4u})
         .with_strides({-1, static_cast<int64_t>(impl::kKeyBytes + 4u), static_cast<int64_t>(impl::kKeyBytes + 4u), 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
         .verify(kv_cache);
-    TensorMatcher({M, impl::kNumHeads})
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .ensure_alignment(16)
-        .verify(weights);
+    TensorMatcher({M, impl::kNumHeads}).with_dtype<bf16_t>().with_device(device_).ensure_alignment(16).verify(weights);
     TensorMatcher({M}).with_dtype<int32_t>().with_device(device_).verify(context_lens);
-    TensorMatcher({M, -1})
-        .with_strides({BT_S, 1})
-        .with_dtype<int32_t>()
-        .with_device(device_)
-        .verify(block_table);
+    TensorMatcher({M, -1}).with_strides({BT_S, 1}).with_dtype<int32_t>().with_device(device_).verify(block_table);
     TensorMatcher({M}).with_dtype<int32_t>().with_device(device_).verify(indices);
     TensorMatcher({static_cast<int64_t>(num_sms + 1u), 2})
         .with_dtype<int32_t>()
         .with_device(device_)
         .verify(schedule_meta);
-    TensorMatcher({M, -1})
-        .with_strides({LS, 1})
-        .with_dtype<bf16_t>()
-        .with_device(device_)
-        .verify(logits);
+    TensorMatcher({M, -1}).with_strides({LS, 1}).with_dtype<bf16_t>().with_device(device_).verify(logits);
 
     uint32_t const num_q = static_cast<uint32_t>(M.unwrap());
     uint64_t const num_pages = static_cast<uint64_t>(P.unwrap());
@@ -1063,9 +1052,7 @@ struct SM100Fp4PagedMqaBq6Kernel {
       runtime::set_max_dynamic_smem(kernel, kSmemBytes);
       return 0;
     });
-    LaunchKernel(num_sms, impl::kNumThreads, dev, kSmemBytes)
-        .config({.use_pdl = true})
-        .launch(kernel, params);
+    LaunchKernel(num_sms, impl::kNumThreads, dev, kSmemBytes).config({.use_pdl = true}).launch(kernel, params);
   }
 };
 

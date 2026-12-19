@@ -788,7 +788,19 @@ __global__ void __launch_bounds__(kReduceWarps * 32) hc_reduce_sinkhorn_kernel(
       }
     }
     warp_sinkhorn_epilogue(
-        val, base_val, s_pre_raw, s_post_raw, s_comb_raw, pre_out, post_out, comb_out, row, lane, inv_k, rms_eps, hc_eps);
+        val,
+        base_val,
+        s_pre_raw,
+        s_post_raw,
+        s_comb_raw,
+        pre_out,
+        post_out,
+        comb_out,
+        row,
+        lane,
+        inv_k,
+        rms_eps,
+        hc_eps);
   }
 
   device::PDLTriggerSecondary<true>();
@@ -828,7 +840,19 @@ __global__ void __launch_bounds__(kRowsPerBlock * 32) hc_reduce_sinkhorn_warp_ke
       }
     }
     warp_sinkhorn_epilogue(
-        val, base_val, s_pre_raw, s_post_raw, s_comb_raw, pre_out, post_out, comb_out, row, lane, inv_k, rms_eps, hc_eps);
+        val,
+        base_val,
+        s_pre_raw,
+        s_post_raw,
+        s_comb_raw,
+        pre_out,
+        post_out,
+        comb_out,
+        row,
+        lane,
+        inv_k,
+        rms_eps,
+        hc_eps);
   }
 
   device::PDLTriggerSecondary<true>();
@@ -884,8 +908,7 @@ inline void launch_tiled_pair(
 
   constexpr int32_t kRowsPerBlock = 4;
   int32_t const red_blocks = (m + kRowsPerBlock - 1) / kRowsPerBlock;
-  host::LaunchKernel(
-      dim3(static_cast<uint32_t>(red_blocks)), dim3(static_cast<uint32_t>(kRowsPerBlock * 32)), device)
+  host::LaunchKernel(dim3(static_cast<uint32_t>(red_blocks)), dim3(static_cast<uint32_t>(kRowsPerBlock * 32)), device)
       .enable_pdl(true)(
           hc_reduce_sinkhorn_warp_kernel<kSplits, kRowsPerBlock>,
           part_ptr,
@@ -944,8 +967,7 @@ inline void launch_umma_pair(
 
   constexpr int32_t kRowsPerBlock = 4;
   int32_t const red_blocks = (m + kRowsPerBlock - 1) / kRowsPerBlock;
-  host::LaunchKernel(
-      dim3(static_cast<uint32_t>(red_blocks)), dim3(static_cast<uint32_t>(kRowsPerBlock * 32)), device)
+  host::LaunchKernel(dim3(static_cast<uint32_t>(red_blocks)), dim3(static_cast<uint32_t>(kRowsPerBlock * 32)), device)
       .enable_pdl(true)(
           hc_reduce_sinkhorn_warp_kernel<kSplits, kRowsPerBlock>,
           part_ptr,
@@ -1022,12 +1044,22 @@ struct MhcMixSinkhornSm103 {
 
       host::runtime::set_max_dynamic_smem_per_device<hc_gemm_tma_kernel>(device, kMaxSmemBytes);
 
-      LaunchKernel(dim3(static_cast<uint32_t>(kSlices)), dim3(static_cast<uint32_t>(kGemmWarps * 32)), device, smem_bytes)
+      LaunchKernel(
+          dim3(static_cast<uint32_t>(kSlices)), dim3(static_cast<uint32_t>(kGemmWarps * 32)), device, smem_bytes)
           .enable_pdl(true)(hc_gemm_tma_kernel, x_ptr, w_ptr, part_ptr, m);
 
       LaunchKernel(dim3(static_cast<uint32_t>(m)), dim3(static_cast<uint32_t>(kReduceWarps * 32)), device)
           .enable_pdl(true)(
-              hc_reduce_sinkhorn_kernel, part_ptr, scale_ptr, base_ptr, pre_ptr, post_ptr, comb_ptr, inv_k, rms_eps, hc_eps);
+              hc_reduce_sinkhorn_kernel,
+              part_ptr,
+              scale_ptr,
+              base_ptr,
+              pre_ptr,
+              post_ptr,
+              comb_ptr,
+              inv_k,
+              rms_eps,
+              hc_eps);
       return;
     }
 
@@ -1094,20 +1126,72 @@ struct MhcMixSinkhornSm103 {
 
     if (m <= 512) {
       launch_umma_pair<64u, 24u, 4u, 32, false>(
-          device, x.data_ptr(), w_hi.data_ptr(), w_mid.data_ptr(), w_lo.data_ptr(), part_ptr, scale_ptr, base_ptr,
-          pre_ptr, post_ptr, comb_ptr, m, inv_k, rms_eps, hc_eps);
+          device,
+          x.data_ptr(),
+          w_hi.data_ptr(),
+          w_mid.data_ptr(),
+          w_lo.data_ptr(),
+          part_ptr,
+          scale_ptr,
+          base_ptr,
+          pre_ptr,
+          post_ptr,
+          comb_ptr,
+          m,
+          inv_k,
+          rms_eps,
+          hc_eps);
     } else if (m <= 1024) {
       launch_umma_pair<64u, 24u, 4u, 20, true>(
-          device, x.data_ptr(), w_hi.data_ptr(), w_mid.data_ptr(), w_lo.data_ptr(), part_ptr, scale_ptr, base_ptr,
-          pre_ptr, post_ptr, comb_ptr, m, inv_k, rms_eps, hc_eps);
+          device,
+          x.data_ptr(),
+          w_hi.data_ptr(),
+          w_mid.data_ptr(),
+          w_lo.data_ptr(),
+          part_ptr,
+          scale_ptr,
+          base_ptr,
+          pre_ptr,
+          post_ptr,
+          comb_ptr,
+          m,
+          inv_k,
+          rms_eps,
+          hc_eps);
     } else if (m <= 1536) {
       launch_umma_pair<64u, 24u, 4u, 16, false>(
-          device, x.data_ptr(), w_hi.data_ptr(), w_mid.data_ptr(), w_lo.data_ptr(), part_ptr, scale_ptr, base_ptr,
-          pre_ptr, post_ptr, comb_ptr, m, inv_k, rms_eps, hc_eps);
+          device,
+          x.data_ptr(),
+          w_hi.data_ptr(),
+          w_mid.data_ptr(),
+          w_lo.data_ptr(),
+          part_ptr,
+          scale_ptr,
+          base_ptr,
+          pre_ptr,
+          post_ptr,
+          comb_ptr,
+          m,
+          inv_k,
+          rms_eps,
+          hc_eps);
     } else {
       launch_umma_pair<128u, 32u, 4u, 16, false>(
-          device, x.data_ptr(), w_hi.data_ptr(), w_mid.data_ptr(), w_lo.data_ptr(), part_ptr, scale_ptr, base_ptr,
-          pre_ptr, post_ptr, comb_ptr, m, inv_k, rms_eps, hc_eps);
+          device,
+          x.data_ptr(),
+          w_hi.data_ptr(),
+          w_mid.data_ptr(),
+          w_lo.data_ptr(),
+          part_ptr,
+          scale_ptr,
+          base_ptr,
+          pre_ptr,
+          post_ptr,
+          comb_ptr,
+          m,
+          inv_k,
+          rms_eps,
+          hc_eps);
     }
   }
 };

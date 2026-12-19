@@ -557,10 +557,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._vp_verify = self._maybe_build_cross_replica_vp(max_bs=max_bs)
         static_mode = (
             self._verify_planner.mode_value == "static"
-            and (
-                not get_parallel().attn_dp_enabled
-                or self._vp_verify is not None
-            )
+            and (not get_parallel().attn_dp_enabled or self._vp_verify is not None)
             and get_parallel().pp_size == 1
         )
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
@@ -1647,7 +1644,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                     coordination_plan.apply(
                         batch, "target", rank, local_only=target_local_only
                     )
-                vp_spans = self._vp_verify is not None and self._vp_verify.spans_replicas
+                vp_spans = (
+                    self._vp_verify is not None and self._vp_verify.spans_replicas
+                )
                 if vp_spans:
                     vp_fold, _ = self._agree_vp_sampled_fold(
                         batch=batch,
