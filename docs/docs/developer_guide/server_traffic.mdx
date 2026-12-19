@@ -92,6 +92,7 @@ python3 -m sglang.benchmark.server_traffic \
 Select with `--dataset-name`:
 
 - `sharegpt` (default): loads ShareGPT-style pairs; optionally restrict with `--sharegpt-context-len` and override outputs with `--sharegpt-output-len`
+- `custom` reads the first two turns of each conversation from a JSONL file supplied with `--dataset-path`. Each turn can use `content` or `value` for its text.
 - `random`: random text lengths; sampled from ShareGPT token space
 - `random-ids`: random token ids (can lead to gibberish)
 - `image`: generates images and wraps them in chat messages; supports custom resolutions, multiple formats, and different content types
@@ -215,7 +216,7 @@ python3 -m sglang.benchmark.server_traffic \
 - `--profile`: call `/start_profile` and `/stop_profile` (requires server to enable profiling, e.g., `SGLANG_TORCH_PROFILER_DIR`, and an admin key via `SGLANG_ADMIN_API_KEY` or `--admin-api-key`)
 - `--admin-api-key KEY`: the SGLang server's admin key (default: `SGLANG_ADMIN_API_KEY`); required by `--profile`, and sent by `--flush-cache` when given
 - `--lora-name name1 name2 ...`: randomly pick one per request and pass to backend (e.g., `lora_path` for sglang)
-- `--tokenize-prompt`: send integer IDs instead of text (currently supports `--backend sglang` only)
+- `--tokenize-prompt` sends token IDs to the native endpoint (`--backend sglang` only). For `sharegpt` and `custom`, combine it with `--apply-chat-template` in the Python client to send the template's token IDs directly. The client uses those same IDs for `--sharegpt-context-len` filtering.
 
 ### Authentication
 

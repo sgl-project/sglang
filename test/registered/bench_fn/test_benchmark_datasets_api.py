@@ -25,6 +25,7 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
 from transformers import PreTrainedTokenizerFast
 
 from sglang.benchmark.datasets import DATASET_MAPPING, get_dataset
@@ -553,6 +554,46 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         )
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
+
+    def test_turn_pair_token_ids(self):
+        """Re-encoding the rendered template would add an unwanted EOS."""
+        self.tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+            single="$A [EOS]", special_tokens=[("[EOS]", self.tokenizer.eos_token_id)]
+        )
+        self.tokenizer.chat_template = (
+            "{{ bos_token }}{{ messages[0]['content'] }}"
+            "{% if add_generation_prompt %} tok_3{% endif %}"
+        )
+        pair = {"conversations": [{"value": "tok_1 Assistant:"}, {"value": "a b"}]}
+        prompt = "tok_1 tok_2 Assistant:"
+        templated = self.tokenizer.encode(
+            f"[BOS]{prompt} tok_3", add_special_tokens=False
+        )
+        for name in ("sharegpt", "custom"):
+            with self.subTest(dataset=name):
+                path = self.tmpdir_path / name
+                path.write_text(json.dumps([pair] if name == "sharegpt" else pair))
+                args = make_args(
+                    dataset_name=name,
+                    dataset_path=str(path),
+                    prompt_suffix="tok_2 ",
+                    tokenize_prompt=True,
+                )
+                (row,) = get_dataset(args, self.tokenizer)
+                self.assertEqual(row.prompt, self.tokenizer.encode(prompt))
+
+                args.apply_chat_template = True
+                args.sharegpt_context_len = len(templated) + row.output_len
+                (row,) = get_dataset(args, self.tokenizer)
+                self.assertEqual(row.prompt, templated)
+                self.assertEqual(row.prompt_len, len(templated))
+                args.sharegpt_context_len -= 1
+                self.assertEqual(get_dataset(args, self.tokenizer), [])
+
+                args.tokenize_prompt = False
+                args.sharegpt_context_len = None
+                (row,) = get_dataset(args, self.tokenizer)
+                self.assertEqual(row.prompt, f"{prompt} tok_3")
 
     def test_openai_sampler(self):
         dataset_path = self._write_openai_jsonl()
