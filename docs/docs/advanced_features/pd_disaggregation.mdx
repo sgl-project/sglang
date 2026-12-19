@@ -18,7 +18,7 @@ PD Disaggregation resolves these by separating the two stages, enabling tailored
 
 For the design details, please refer to [link](https://docs.google.com/document/d/1rQXJwKd5b9b1aOzLh98mnyMhBMhlxXA5ATZTHoQrwvc/edit?tab=t.0).
 
-The transfer engine is selected with `--disaggregation-transfer-backend`: `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, or `ascend`.
+Select `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, `ascend`, or [`shm`](#single-node-shared-memory) with `--disaggregation-transfer-backend`.
 
 ## Decode allocation policy
 
@@ -125,6 +125,54 @@ Built-in tools (`web_search`, `code_interpreter`) are also unsupported under PD:
 
 Serving-side capability enforcement is tracked in [#39122](https://github.com/sgl-project/sglang/pull/39122). That change introduces opt-in standalone storage with `--enable-response-store`, disallows it under PD, and rejects stateful requests with HTTP 400 before generation. These checks require a serving version containing that change; older versions must not be assumed to reject every unsupported workflow at admission. The HTTP PD router also rejects detached background requests because it does not implement their retrieval/cancel lifecycle.
 
+
+## Single-node shared memory
+
+Use `shm` on a Linux host with NVIDIA CUDA GPUs when you want to transfer KV
+without installing a separate transfer engine. Run both workers as the same
+user with access to the same `/dev/shm` mount. Allow at least 65 MiB of free
+shared memory per decode rank and enough host memory to pin the mapping.
+Separate container mounts of the same size do not share data.
+
+This backend supports TP1 and TP2 BF16 MHA/GQA models with NHD KV layout
+and the default early allocation policy. Use matching models and page sizes.
+Each rank needs an equal share of the KV heads with no replication and a
+head size divisible by 16 bytes. Upgrade both sides together because the
+head-major staging layout uses transport version 2. MLA,
+extra state pools, speculative decoding, pipeline and context parallelism,
+role switching and host KV destinations are unsupported.
+
+Run these commands in separate terminals on a two-GPU host.
+
+```bash Prefill
+CUDA_VISIBLE_DEVICES=0 python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-8B --dtype bfloat16 --port 30000 \
+  --disaggregation-mode prefill --disaggregation-transfer-backend shm
+```
+
+```bash Decode
+CUDA_VISIBLE_DEVICES=1 python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-8B --dtype bfloat16 --port 30001 \
+  --disaggregation-mode decode --disaggregation-transfer-backend shm
+```
+
+Start the [router](#router-integration) with `--model-id Qwen/Qwen3-8B`.
+Decode owns four 16 MiB pinned host slots. Prefill writes packed pages into
+a slot. Decode copies the pages to its GPU and releases the slot after the
+copy completes. Host staging does not change the decode KV allocation policy.
+
+### Different TP sizes on one host
+
+You can choose TP1 or TP2 independently for each role. For one TP2 prefill
+instance and two TP1 decode instances on four GPUs, run the prefill command
+with `CUDA_VISIBLE_DEVICES=0,1` and `--tp-size 2`. Run the decode command
+twice, with GPU 2 on port 30001 and GPU 3 on port 30002. Pass all three
+worker URLs to the router. Each decode instance owns a separate ring.
+
+SHM reuses the common PD staging kernels. Each chunk holds a contiguous range
+for every KV head across all layers. For TP1 to TP2, each
+decode rank receives its own interval. For TP2 to TP1, decode places the
+two incoming intervals into disjoint heads and waits for both ranks.
 
 ## Mooncake
 ### Requirements
