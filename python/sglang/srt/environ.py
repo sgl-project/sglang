@@ -1500,6 +1500,12 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Bit-pack exact FP32 LSE (4 bytes = 2 BF16 slots) onto BF16 attention outputs
+    # in cp_lse_ag_out_rs_mla_npu to halve all-to-all wire volume and avoid FP32
+    # upcast / post-communication permutes on Ascend NPUs.
+    SGLANG_NPU_BITPACK_LSE = EnvBool(False)
+    # Minimum batch_size (tokens) to activate FP32-LSE BF16 bit-packing.
+    SGLANG_NPU_BITPACK_LSE_MIN_BS = EnvInt(64)
 
     # ===================================================================
     # MUSA
