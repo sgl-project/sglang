@@ -183,6 +183,26 @@ class TestServerTrafficReasoningStream(CustomTestCase):
         self.assertGreater(out.ttft, 0.0)
         self.assertEqual(out.output_len, 2)
 
+    def test_interrupted_choice_stays_failed_after_usage_and_done(self):
+        for reason in ("abort", "server_interrupted"):
+            with self.subTest(reason=reason):
+                out = self._run(
+                    [
+                        _make_chunk(content="partial"),
+                        {
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": "stop"},
+                                {"index": 1, "delta": {}, "finish_reason": reason},
+                            ]
+                        },
+                        {"choices": [], "usage": {"completion_tokens": 3}},
+                    ]
+                )
+                self.assertFalse(out.success)
+                self.assertIn(reason, out.error)
+                self.assertEqual(out.generated_text, "partial")
+                self.assertEqual(out.output_len, 3)
+
     def test_usage_only_stream_chunk_does_not_break(self):
         chunks = [
             _make_chunk(reasoning_content="thinking"),
@@ -227,6 +247,25 @@ class TestServerTrafficReasoningNonStream(CustomTestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_interrupted_response_is_excluded_from_throughput(self):
+        response = _make_response(content="partial", completion_tokens=3)
+        response["choices"][0]["finish_reason"] = "server_interrupted"
+        interrupted, _ = self._run(response)
+        complete, _ = self._run(_make_response(content="ok"))
+
+        self.assertIn("server_interrupted", interrupted.error)
+        self.assertEqual(interrupted.generated_text, "partial")
+        metrics, lengths = calculate_metrics(
+            input_requests=None,
+            outputs=[interrupted, complete],
+            dur_s=1.0,
+            tokenizer=_StrictStringTokenizer(),
+            backend="sglang-oai-chat",
+        )
+        self.assertEqual(metrics.completed, 1)
+        self.assertEqual(lengths, [0, 1])
+        self.assertEqual(metrics.output_throughput, 1)
 
     def test_reasoning_only_non_stream_metrics_retokenize_text(self):
         out, request_bodies = self._run(
