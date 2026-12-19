@@ -49,7 +49,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_npu, is_xpu
 
 _is_npu = is_npu()
@@ -189,9 +189,8 @@ class BaiChuanAttention(nn.Module):
             head_end = (tp_rank + 1) * self.num_heads
             alibi_slopes = _get_alibi_slopes(self.total_num_heads)
             alibi_slopes = alibi_slopes[head_start:head_end]
-            self.alibi_slopes = torch.tensor(
-                alibi_slopes,
-                dtype=dtype,
+            self.alibi_slopes = alibi_slopes.to(
+                dtype=torch.float32 if get_platform().is_cuda else dtype,
                 device="npu" if _is_npu else "xpu" if _is_xpu else "cuda",
             )
         else:
@@ -205,6 +204,11 @@ class BaiChuanAttention(nn.Module):
         self.attn_kwargs = {}
         if self.position_embedding == "ALIBI" and _is_npu:
             self.attn_kwargs["slopes"] = self.alibi_slopes
+        elif self.position_embedding == "ALIBI" and get_platform().is_cuda:
+            from sglang.kernels.ops.attention.score_mod import alibi_score_mod
+
+            self.attn_kwargs["score_mod"] = alibi_score_mod
+            self.attn_kwargs["aux_tensors"] = [self.alibi_slopes.view(1, 1, -1)]
 
     def forward(
         self,
