@@ -476,6 +476,7 @@ def _build_metrics_config(ext: ModuleType):
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
         mount_metrics_route=obs.metrics_server_port is None,
+        goodput_slo=obs.goodput_slo,
     )
 
 

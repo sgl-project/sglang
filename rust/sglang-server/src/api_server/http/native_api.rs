@@ -3314,6 +3314,7 @@ mod tests {
                     bucket_prompt_tokens: None,
                     bucket_generation_tokens: None,
                     mount_metrics_route: true,
+                    goodput_slo: None,
                 }),
                 preferred_sampling_params: Some(crate::message::config::PreferredSamplingParams(
                     serde_json::json!({"top_k": 7}),

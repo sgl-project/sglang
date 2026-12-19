@@ -865,6 +865,8 @@ pub struct MetricsConfig {
     /// serves `/metrics` from the Python parent while Rust listeners keep flushing
     /// frontend samples into `multiproc_dir`.
     pub mount_metrics_route: bool,
+    /// `--goodput-slo`: request latency thresholds in milliseconds.
+    pub goodput_slo: Option<BTreeMap<String, f64>>,
 }
 
 #[pyo3::pymethods]
@@ -880,6 +882,7 @@ impl MetricsConfig {
         bucket_prompt_tokens,
         bucket_generation_tokens,
         mount_metrics_route = true,
+        goodput_slo = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -892,6 +895,7 @@ impl MetricsConfig {
         bucket_prompt_tokens: Option<Vec<f64>>,
         bucket_generation_tokens: Option<Vec<f64>>,
         mount_metrics_route: bool,
+        goodput_slo: Option<BTreeMap<String, f64>>,
     ) -> Self {
         Self {
             multiproc_dir,
@@ -903,6 +907,7 @@ impl MetricsConfig {
             bucket_prompt_tokens,
             bucket_generation_tokens,
             mount_metrics_route,
+            goodput_slo,
         }
     }
 }
@@ -935,6 +940,7 @@ impl MetricsConfig {
             bucket_prompt_tokens: None,
             bucket_generation_tokens: None,
             mount_metrics_route: true,
+            goodput_slo: None,
         }
     }
 }
