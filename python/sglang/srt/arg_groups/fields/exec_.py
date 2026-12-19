@@ -1094,7 +1094,13 @@ class ExecMoe(msgspec.Struct):
     ] = None
     init_expert_location: A[str, "Initial location of EP experts."] = "trivial"
     enable_eplb: A[bool, "Enable EPLB algorithm"] = False
-    eplb_algorithm: A[str, "Chosen EPLB algorithm"] = "auto"
+    eplb_algorithm: A[
+        str,
+        "EPLB algorithm. Experimental online policies for DeepSeek V4.1 decode "
+        "and dedicated DeepEP v2 prefill (two-node DP2 x TP8 or DP8 x TP2 with EP16) "
+        "are covariance (GEMM blocks), covariance_token (token counts) and "
+        "covariance_recent (time-weighted token and block shares).",
+    ] = "auto"
     eplb_rebalance_num_iterations: A[
         int, "Number of iterations to automatically trigger a EPLB re-balance."
     ] = 1000

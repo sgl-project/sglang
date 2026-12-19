@@ -159,6 +159,20 @@ def _flatten_state(state: HcState):
     return leaves, has_pre, rebuild
 
 
+@contextmanager
+def _preserve_counts(counts: Optional[torch.Tensor]):
+    # Capture warms every missing bucket eagerly. Keep counts from the
+    # earlier layers, discard warmup writes, then count the live replay once.
+    if counts is None:
+        yield
+        return
+    saved = counts.clone()
+    try:
+        yield
+    finally:
+        counts.copy_(saved)
+
+
 class DecoderReplayTail:
     def __init__(
         self,
@@ -214,6 +228,17 @@ class DecoderReplayTail:
             )
         )
 
+    def _replay_counts(self, batch: ForwardBatch) -> Optional[torch.Tensor]:
+        if not (
+            _is_cuda
+            and batch.is_extend_in_batch
+            and get_parallel().attn_dp_size > 1
+            and self.moe_a2a_backend.is_megamoe()
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        ):
+            return None
+        return get_global_expert_distribution_recorder().decoder_tail_counts()
+
     def plan(
         self,
         tail: Optional[LateLayerTail],
@@ -248,7 +273,12 @@ class DecoderReplayTail:
             tail_in_graph
             or get_is_capture_mode()
             or is_unified_kv_triton()
-            or get_global_expert_distribution_recorder().recording
+            or (
+                get_global_expert_distribution_recorder().recording_for_batch(
+                    forward_batch
+                )
+                and self._replay_counts(forward_batch) is None
+            )
             or not self.runner.warm
             or (tail is not None and tail.cp_metadata is not None)
             or not self._can_capture_moe_bound(forward_batch)
@@ -395,8 +425,12 @@ class DecoderReplayTail:
             finally:
                 exit_late_layer_dp(batch, saved)
 
+        counts = self._replay_counts(forward_batch)
         outputs = self.runner.run(
-            key=(capture_dspark, has_pre, layout, gather_ids),
+            # Retain the actual storage owner and never replay onto a stale
+            # gatherer after the recorder changes.
+            key=(capture_dspark, has_pre, layout, gather_ids, counts),
+            capture_scope=lambda: _preserve_counts(counts),
             live=live,
             forward_batch=forward_batch,
             body=body,

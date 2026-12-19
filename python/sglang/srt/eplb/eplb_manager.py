@@ -11,6 +11,7 @@ from torch import nn
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
 from sglang.srt.elastic_ep.errors import ElasticLayoutFatal
 from sglang.srt.environ import envs
+from sglang.srt.eplb import COVARIANCE_ALGORITHMS
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
@@ -73,13 +74,27 @@ class EPLBManager:
             f"[EPLBManager] system started, will rebalance per {self._rebalance_num_iterations} iterations."
         )
 
-        self._main_generator = self._entrypoint()
+        self._covariance = None
+        if get_exec().moe.eplb_algorithm in COVARIANCE_ALGORITHMS:
+            from sglang.srt.eplb.covariance_runtime import CovarianceRuntime
 
-    def on_forward_pass_end(self):
+            self._covariance = CovarianceRuntime.from_config(
+                model_config, get_exec().moe, get_parallel()
+            )
+        self.reset_generator()
+
+    def on_forward_pass_end(self, *, is_extend_in_batch=False):
+        if self._covariance is not None:
+            self._covariance.report_ready()
+            if bool(is_extend_in_batch) != self._covariance.prefill:
+                return
         next(self._main_generator)
 
     def reset_generator(self):
         self._main_generator = self._entrypoint()
+        if self._covariance is not None:
+            # Count the first eligible forward in the first observation window.
+            next(self._main_generator)
 
     def disable_rebalance(self, reason: str):
         self._rebalance_disabled_reason = reason
@@ -120,6 +135,14 @@ class EPLBManager:
             or elastic_state.scale_phase
             not in ("serving_expanded", "serving_shrunk", "failed")
         ):
+            return
+
+        if self._covariance is not None:
+            yield from self._covariance.rebalance(
+                get_global_expert_distribution_recorder(),
+                get_global_expert_location_metadata(),
+                self._get_model().routed_experts_weights_of_layer,
+            )
             return
 
         logger.info("[EPLBManager] rebalance start")
