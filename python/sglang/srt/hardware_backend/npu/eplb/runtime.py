@@ -233,6 +233,10 @@ class NpuEplbRuntime:
         self.stage_seconds = self.install_enqueue_seconds = 0.0
         self.interleaved_layers = 0
 
+    def initialize_worker(self) -> None:
+        # Planning and staging share one thread for the lifetime of the runtime.
+        self.device_module.set_device(self.device)
+
     def planner(self, window: RecordedWindow):
         self.stage_seconds = self.install_enqueue_seconds = 0.0
         self.interleaved_layers = 0
@@ -292,7 +296,6 @@ class NpuEplbRuntime:
 
     def _copy_window_to_host(self, window: RecordedWindow) -> RecordedWindow:
         assert window.slot_counts is not None
-        self.device_module.set_device(self.device)
         with self.device_module.stream(self._migration_stream):
             self._migration_stream.wait_event(self._owner_ready)
             return window.map_counts(torch.Tensor.cpu)
@@ -326,7 +329,6 @@ class NpuEplbRuntime:
                 static_dispatch = replica_table[..., 0]
         # Pageable H2D blocks the worker on the current stream. Keep the plan
         # pinned until the asynchronous routing copies have drained.
-        self.device_module.set_device(self.device)
         pinned = _RoutingTensors(
             physical_to_logical=placement.physical_to_logical,
             logical_to_physical=host_replica_table,
@@ -367,7 +369,6 @@ class NpuEplbRuntime:
         self, layer: int, submitted: Future[None] | None = None
     ) -> WeightWriteback:
         """Run on the migration worker. The forward thread owns the writeback."""
-        self.device_module.set_device(self.device)
         start = time.perf_counter()
         routing = self._routing_plan
         assert routing is not None

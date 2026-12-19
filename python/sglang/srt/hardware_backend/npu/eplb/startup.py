@@ -137,6 +137,7 @@ def create_npu_async_eplb(
     world_size = dist.get_world_size()
     cpu_timeout = timedelta(seconds=90)
     control_group = dist.new_group(backend="gloo", timeout=cpu_timeout)
+    coordinator = None
     local_error = None
     # Every rank participates in the setup vote, even if a local allocation fails.
     try:
@@ -234,21 +235,26 @@ def create_npu_async_eplb(
             "initial_layout": hashlib.sha256(initial_layout.numpy().tobytes()).digest(),
             **{f"placement.{key}": value for key, value in asdict(spec).items()},
         }
+        coordinator = AsyncEplbCoordinator(control, runtime)
+        coordinator.initialize_worker()
         local_setup = (signature, sorted(runtime.narrowed_replica_layers))
     except Exception as exc:
         local_error = exc
         local_setup = f"{type(exc).__name__}: {exc}"
     peer_setups = [None] * world_size
-    dist.all_gather_object(peer_setups, local_setup, group=control_group)
     try:
+        dist.all_gather_object(peer_setups, local_setup, group=control_group)
         narrowed_layers = _check_startup_agreement(peer_setups, local_error)
-    except (RuntimeError, ValueError):
+        assert coordinator is not None
+        runtime.narrowed_replica_layers.update(narrowed_layers)
+        runtime.open_transport(
+            cpu_timeout, hccl_timeout, hccl_options, tp_probe, warmup_buffers
+        )
+    except Exception:
+        if coordinator is not None:
+            coordinator.shutdown_worker()
         dist.destroy_process_group(control_group)
         raise
-    runtime.narrowed_replica_layers.update(narrowed_layers)
-    runtime.open_transport(
-        cpu_timeout, hccl_timeout, hccl_options, tp_probe, warmup_buffers
-    )
     del tp_probe, warmup_buffers
     torch.npu.empty_cache()
     if warm_tp:
@@ -271,4 +277,4 @@ def create_npu_async_eplb(
         runtime.staging_rows,
         runtime.use_all_to_all,
     )
-    return AsyncEplbCoordinator(control, runtime)
+    return coordinator

@@ -58,6 +58,8 @@ class Runtime(Protocol):
     world_size: int
     order_submissions: bool
 
+    def initialize_worker(self) -> None: ...
+
     def prepare(self, placement: Any) -> tuple[int, ...]: ...
 
     def record_source_ready(self) -> None: ...
@@ -108,6 +110,13 @@ class AsyncEplbCoordinator:
         self._pending_submission: (
             tuple[Future[None], Future[WeightWriteback]] | None
         ) = None
+
+    def initialize_worker(self) -> None:
+        # Start the sole worker and bind its device before the startup vote.
+        self._executor.submit(self.runtime.initialize_worker).result()
+
+    def shutdown_worker(self) -> None:
+        self._executor.shutdown(wait=True)
 
     def _enter_phase(
         self,
@@ -396,7 +405,7 @@ class AsyncEplbCoordinator:
             self._control.close()
         except Exception as error:
             self._fatal("EPLB transport close failed", error)
-        self._executor.shutdown(wait=True)
+        self.shutdown_worker()
         self._closed = True
 
     def reset(self) -> None:

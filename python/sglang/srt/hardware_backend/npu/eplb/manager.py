@@ -261,6 +261,11 @@ class AsyncEplbRecorder(_ExpertDistributionRecorderReal):
     def before_layer_install(self, layer):
         self._accumulator.before_layer_install(layer)
 
+    def reset_after_migration(self) -> None:
+        # Discard samples recorded while experts were moving. Per-pass
+        # gatherers are already reset before the next recorded forward.
+        self._accumulator.reset()
+
     def mark_statistics_group_warmed(self):
         # NPU startup already warmed TP and emptied the allocator cache.
         self._accumulator._first_dump = False
@@ -447,7 +452,7 @@ class NpuAsyncEPLBManager(EPLBManager):
         # The snapshot already started a fresh window. It is still valid if the
         # planner chose no migrations or failed before the first install.
         if coordinator.layers_installed:
-            recorder._reset()
+            recorder.reset_after_migration()
         runtime = coordinator.runtime
         logger.info(
             "Async EPLB epoch=%d layers=%d elapsed=%.3fs control_wait=%.6fs "

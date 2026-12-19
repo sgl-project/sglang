@@ -5,7 +5,7 @@ import unittest
 import weakref
 from concurrent.futures import Future, wait
 from functools import partial
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1020,6 +1020,36 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
             )
         )
 
+    def test_migration_discards_window_and_skips_redundant_gatherer_reset(self):
+        from sglang.srt.eplb import expert_distribution
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        recorder = object.__new__(manager.AsyncEplbRecorder)
+        acc = object.__new__(manager._AsyncStatAccumulator)
+        acc._enable = False
+        acc._pending_buffer = None
+        acc._previous_layouts = [(0, 1, torch.tensor([0, 1]))]
+        acc.window_samples = 1
+        buffer = manager._CircularBuffer((1, 2), 1, torch.int32, "cpu")
+        buffer.append(torch.ones(1, 2, dtype=torch.int32))
+        acc._global_physical_count_of_buffered_step = buffer
+        recorder._accumulator = acc
+        recorder._recording = True
+        gatherer = Mock()
+        recorder._single_pass_gatherers = {"main": gatherer}
+
+        recorder.reset_after_migration()
+        self.assertEqual(acc.window_samples, 0)
+        self.assertFalse(acc._previous_layouts)
+        self.assertFalse(buffer.get_all().any())
+        with patch.object(
+            expert_distribution, "should_record_forward_pass", side_effect=[False, True]
+        ):
+            recorder._on_forward_pass_start(None)
+            gatherer.reset.assert_not_called()
+            recorder._on_forward_pass_start(None)
+            gatherer.reset.assert_called_once_with()
+
     def test_manual_reset_preserves_counts_awaiting_snapshot_vote(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
@@ -1324,12 +1354,24 @@ class TestAsyncEplbPlanExchange(unittest.TestCase):
 
 
 class TestAsyncEplbCoordinator(unittest.TestCase):
+    def test_device_is_bound_on_the_worker_before_the_first_plan(self):
+        threads = []
+        runtime = Mock()
+        runtime.initialize_worker.side_effect = lambda: threads.append(get_ident())
+        c = coordinator.AsyncEplbCoordinator(Mock(), runtime)
+        self.addCleanup(c.shutdown_worker)
+        c.initialize_worker()
+        self.assertNotEqual(threads[0], get_ident())
+        c.start(get_ident)
+        c._future.result(timeout=2)
+        runtime.prepare.assert_called_once_with(threads[0])
+
     def _staging(self):
         control = Mock()
         control.vote.return_value = (True, False)
         runtime = Mock(world_size=2)
         c = coordinator.AsyncEplbCoordinator(control, runtime)
-        self.addCleanup(c._executor.shutdown)
+        self.addCleanup(c.shutdown_worker)
         c.epoch = 4
         c._layers = (7,)
         c._enter_phase(coordinator.Phase.STAGING, 7)
@@ -1339,7 +1381,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
 
     def test_snapshot_agreement_uses_next_gather_or_falls_back(self):
         c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
-        self.addCleanup(c._executor.shutdown)
+        self.addCleanup(c.shutdown_worker)
         self.assertFalse(c.defer_snapshot_vote(True, False))
         c.observe_dp_votes([list(c.dp_vote())] * 2)
         for ready, failed in [(True, False), (False, False), (False, True)]:
@@ -1370,7 +1412,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         for extend in (False, True):
             with self.subTest(extend=extend):
                 c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
-                self.addCleanup(c._executor.shutdown)
+                self.addCleanup(c.shutdown_worker)
                 mgr = object.__new__(manager.NpuAsyncEPLBManager)
                 mgr._async_coordinator = c
                 mgr._rebalance_disabled_reason = None
@@ -1431,7 +1473,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
 
     def test_unwritten_gather_row_is_invalid_at_epoch_zero(self):
         c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
-        self.addCleanup(c._executor.shutdown)
+        self.addCleanup(c.shutdown_worker)
         with patch.object(coordinator, "_FAILED_OWNERS", []):
             with self.assertRaises(coordinator.UnsafeRebalanceFailure):
                 c.observe_dp_votes([list(c.dp_vote()), [0] * 5])
@@ -1678,7 +1720,7 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
             runtime.synchronize.assert_called_once()
         finally:
             release.set()
-            eplb._executor.shutdown(wait=True)
+            eplb.shutdown_worker()
 
 
 class TestAsyncEplbStartup(unittest.TestCase):
@@ -1781,17 +1823,17 @@ class TestAsyncEplbStartup(unittest.TestCase):
             ),
         ):
             model = SimpleNamespace(routed_experts_weights_of_layer={})
-            for failed_rank, mismatch in (
-                (0, None),
-                (1, None),
-                (None, "placement.collect_active_sources"),
-                (None, "use_all_to_all"),
+            for failed_rank, mismatch, failed_op in (
+                (0, None, allocate),
+                (0, None, transport.initialize_worker),
+                (1, None, None),
+                (None, "placement.collect_active_sources", None),
+                (None, "use_all_to_all", None),
             ):
-                with self.subTest(failed_rank=failed_rank, mismatch=mismatch):
-                    allocate.reset_mock()
-                    allocate.side_effect = (
-                        RuntimeError(failure) if failed_rank == 0 else None
-                    )
+                with self.subTest(rank=failed_rank, mismatch=mismatch, op=failed_op):
+                    transport.reset_mock(side_effect=True)
+                    if failed_op is not None:
+                        failed_op.side_effect = RuntimeError(failure)
                     allocate.return_value = (None, None)
                     startup.dist.new_group.reset_mock()
                     startup.dist.destroy_process_group.reset_mock()
