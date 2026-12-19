@@ -4,7 +4,11 @@ from unittest.mock import patch
 
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policies.bounded_lpm import BOUNDED_LPM_WINDOW_SIZE
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_PREFIX_REFRESH_INTERVAL,
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -69,6 +73,37 @@ class TestBoundedLPMV2(CustomTestCase):
         next(candidates)  # this candidate does not fit; admission stops here
         candidates.close()
         self.assertFalse(self.p.allows_admission(q[W]))
+
+    def test_fallback_stops_reading_when_the_window_is_full(self):
+        q = self.ordered(make_requests(200))
+        waiting = iter(q)
+        candidates = self.p.admission_candidates(waiting)
+        self.p.mark_admission_skipped(next(candidates))
+        self.assertEqual(list(candidates), q[1 : 2 * W])
+        self.assertIs(next(waiting), q[2 * W])
+
+    def test_tail_refresh_cap_cadence_and_draining_batch(self):
+        q = make_requests(W + WAITING_QUEUE_PREFIX_MATCH_MAX + 8)
+        expected = list(reversed(q[W : W + WAITING_QUEUE_PREFIX_MATCH_MAX]))
+        with (
+            patch(
+                "sglang.srt.managers.schedule_policies.planner.touch_waiting_prefix"
+            ) as touch,
+            patch.object(
+                self.p, "_compute_prefix_matches", return_value=set()
+            ) as match,
+        ):
+            self.assertEqual(self.ordered(q), q)
+            self.assertEqual([call.args[0] for call in touch.call_args_list], expected)
+            touch.reset_mock()
+            for _ in range(WAITING_PREFIX_REFRESH_INTERVAL - 1):
+                self.ordered(q)
+            touch.assert_not_called()
+            self.p.retire_waiting_members(q[: W - 4])
+            remaining = q[W - 4 :]
+            self.assertEqual(self.ordered(remaining), remaining)
+            self.assertEqual([call.args[0] for call in touch.call_args_list], expected)
+            self.assertEqual(match.call_args.args[0], q[W - 4 : W])
 
     def test_ready_member_precedes_next_batch_and_resets_skip_state(self):
         q = self.ordered(make_requests(130))
