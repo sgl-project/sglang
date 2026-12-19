@@ -4,13 +4,18 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers import linear
+from sglang.srt.layers import logits_processor as lp_module
+from sglang.srt.layers import vocab_parallel_embedding
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
     LogitsProcessor,
     LogitsProcessorOutput,
 )
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils import capture_mode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -229,6 +234,254 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+
+def _draft_head(*, rank, tp_size=4, vocab=30, added=0):
+    """A tp-sharded lm_head: ``vocab`` padded to 8 columns per rank."""
+    parallel = SimpleNamespace(tp_size=tp_size, tp_rank=rank, tp_group=None)
+    with (
+        mock.patch.object(
+            vocab_parallel_embedding, "get_parallel", return_value=parallel
+        ),
+        mock.patch.object(linear, "get_parallel", return_value=parallel),
+    ):
+        return VocabParallelEmbedding(
+            vocab + added, 2, org_num_embeddings=vocab, padding_size=8 * tp_size
+        )
+
+
+def _draft_lp(
+    *, cls=LogitsProcessor, vocab=30, valid_vocab_size=None, dp_attn=True, softcap=None
+):
+    with published_topology():
+        lp = cls(SimpleNamespace(vocab_size=vocab, final_logit_softcapping=softcap))
+    lp.valid_vocab_size = valid_vocab_size
+    lp.do_tensor_parallel_all_gather_dp_attn = dp_attn
+    return lp
+
+
+class TestDraftVocabLayout(CustomTestCase):
+    def _layout(self, lp, head, tp_size=4):
+        with mock.patch.object(
+            lp_module, "get_parallel", return_value=SimpleNamespace(tp_size=tp_size)
+        ):
+            return lp.draft_vocab_layout(head)
+
+    def test_slices_follow_the_stock_gather_columns(self):
+        # (rank, vocab, valid_vocab_size) -> (start, valid): 8 columns per rank.
+        cases = (
+            ((0, 30, None), (0, 8)),
+            ((3, 30, None), (24, 6)),  # short last shard
+            ((3, 30, 27), (24, 3)),  # valid_vocab_size cuts the last shard
+            ((3, 20, None), (24, 0)),  # rank past the vocabulary
+        )
+        for (rank, vocab, valid_vocab_size), (start, valid) in cases:
+            with self.subTest(rank=rank, vocab=vocab, valid=valid_vocab_size):
+                layout = self._layout(
+                    _draft_lp(vocab=vocab, valid_vocab_size=valid_vocab_size),
+                    _draft_head(rank=rank, vocab=vocab),
+                )
+                self.assertEqual(layout.kind, "vocab")
+                self.assertEqual(layout.group, "tp")
+                self.assertEqual(layout.valid_vocab_size, valid_vocab_size)
+                self.assertEqual(
+                    layout.vocab,
+                    VocabSlice(start=start, valid=valid, vocab_size=vocab),
+                )
+
+    def test_other_heads_keep_the_stock_gather(self):
+        class _CustomLP(LogitsProcessor):
+            def _get_logits(self, *args, **kwargs):
+                return super()._get_logits(*args, **kwargs)
+
+        custom = _draft_lp(cls=_CustomLP)
+        vp = _draft_lp()
+        vp._lm_head_vp_group = vp_group = object()
+        vp_head = _draft_head(rank=0)
+        vp_head.tp_group = vp_group
+        cases = (
+            ("not a vocab-parallel head", _draft_lp(), SimpleNamespace(), 4),
+            (
+                "no DP attention gather",
+                _draft_lp(dp_attn=False),
+                _draft_head(rank=0),
+                4,
+            ),
+            ("overridden _get_logits", custom, _draft_head(rank=0), 4),
+            ("lm-head VP subgroup", vp, vp_head, 4),
+            ("head not sharded over tp", _draft_lp(), _draft_head(rank=0), 8),
+            ("added vocab", _draft_lp(), _draft_head(rank=0, added=4), 4),
+            ("softcap", _draft_lp(softcap=30.0), _draft_head(rank=0), 4),
+            ("float32 index limit", _draft_lp(vocab=2**24), _draft_head(rank=0), 4),
+        )
+        for reason, lp, head, tp_size in cases:
+            with self.subTest(reason=reason):
+                self.assertIsNone(self._layout(lp, head, tp_size=tp_size))
+        self.assertIsNotNone(
+            self._layout(_draft_lp(vocab=2**24 - 1), _draft_head(rank=0))
+        )
+
+    def test_layout_only_in_captured_draft_modes(self):
+        lp = _draft_lp()
+        layout = self._layout(lp, _draft_head(rank=1))
+        lp._draft_vocab_layout = layout
+        for mode in ForwardMode:
+            for captured in (False, True):
+                with (
+                    self.subTest(mode=mode.name, captured=captured),
+                    mock.patch.object(
+                        capture_mode, "get_is_capture_mode", return_value=captured
+                    ),
+                ):
+                    got = lp._active_draft_vocab_layout(
+                        LogitsMetadata(forward_mode=mode)
+                    )
+                    if captured and mode in (
+                        ForwardMode.DECODE,
+                        ForwardMode.DRAFT_EXTEND_V2,
+                    ):
+                        self.assertIs(got, layout)
+                    else:
+                        self.assertIsNone(got)
+
+    def test_captured_draft_logits_bypass_gather_after_projection_and_scale(self):
+        class _StockGather(Exception):
+            pass
+
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16), logit_scale=2.0)
+            lp.do_tensor_parallel_all_gather = True
+            lp.use_attn_tp_group = True
+            lp._draft_vocab_layout = LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
+            )
+            logits = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+            for mode in ForwardMode:
+                for captured in (False, True):
+                    meta = LogitsMetadata(forward_mode=mode)
+                    with (
+                        self.subTest(mode=mode.name, captured=captured),
+                        mock.patch.object(
+                            capture_mode, "get_is_capture_mode", return_value=captured
+                        ),
+                        mock.patch.object(
+                            lp,
+                            "_gather_dp_attn_hidden_states",
+                            side_effect=lambda h, m: (h, h),
+                        ) as gather_hidden,
+                        mock.patch.object(
+                            lp,
+                            "_compute_lm_head",
+                            side_effect=lambda *a, **k: logits.clone(),
+                        ) as project,
+                        mock.patch.object(
+                            lp, "_can_gather_softcap_fused", return_value=False
+                        ),
+                        mock.patch.object(
+                            lp, "_gather_attn_tp_logits", side_effect=_StockGather
+                        ),
+                    ):
+                        if captured and mode in (
+                            ForwardMode.DECODE,
+                            ForwardMode.DRAFT_EXTEND_V2,
+                        ):
+                            got = lp._get_logits(
+                                torch.zeros((4, 12)), SimpleNamespace(), meta
+                            )
+                            self.assertIsInstance(got, torch.Tensor)
+                            torch.testing.assert_close(got, logits * 2.0)
+                        else:
+                            with self.assertRaises(_StockGather):
+                                lp._get_logits(
+                                    torch.zeros((4, 12)), SimpleNamespace(), meta
+                                )
+                        gather_hidden.assert_called_once()
+                        project.assert_called_once()
+
+    def test_forward_attaches_the_captured_draft_layout(self):
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+            lp.do_tensor_parallel_all_gather = True
+            lp.use_attn_tp_group = True
+            layout = LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
+            )
+            lp._draft_vocab_layout = layout
+            for mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):
+                for captured in (False, True):
+                    shard, full = torch.ones((2, 8)), torch.full((2, 16), 2.0)
+                    with (
+                        self.subTest(mode=mode.name, captured=captured),
+                        mock.patch.object(
+                            capture_mode, "get_is_capture_mode", return_value=captured
+                        ),
+                        mock.patch.object(
+                            lp,
+                            "_gather_dp_attn_hidden_states",
+                            side_effect=lambda h, m: (h, h),
+                        ),
+                        mock.patch.object(
+                            lp, "_compute_lm_head", return_value=shard
+                        ) as project,
+                        mock.patch.object(
+                            lp, "_can_gather_softcap_fused", return_value=False
+                        ),
+                        mock.patch.object(
+                            lp, "_gather_attn_tp_logits", return_value=full
+                        ) as gather_logits,
+                    ):
+                        out = lp(
+                            torch.zeros(2, dtype=torch.long),
+                            torch.zeros((2, 3)),
+                            None,
+                            LogitsMetadata(forward_mode=mode),
+                        )
+                    project.assert_called_once()
+                    if captured:
+                        gather_logits.assert_not_called()
+                    else:
+                        gather_logits.assert_called_once()
+                    torch.testing.assert_close(
+                        out.next_token_logits, shard if captured else full
+                    )
+                    self.assertIs(
+                        out.next_token_logits_layout, layout if captured else None
+                    )
+
+    def test_get_logits_override_after_install_keeps_full_layout(self):
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+            lp._draft_vocab_layout = LogitsLayout(
+                kind="vocab",
+                group="tp",
+                vocab=VocabSlice(start=0, valid=8, vocab_size=16),
+            )
+            full = torch.ones((2, 16))
+            for mode in (ForwardMode.DECODE, ForwardMode.DRAFT_EXTEND_V2):
+                meta = LogitsMetadata(forward_mode=mode)
+                with (
+                    self.subTest(mode=mode.name),
+                    mock.patch.object(
+                        capture_mode, "get_is_capture_mode", return_value=True
+                    ),
+                    mock.patch.object(
+                        lp, "_get_logits", return_value=full
+                    ) as get_logits,
+                ):
+                    self.assertIsNone(lp._active_draft_vocab_layout(meta))
+                    out = lp(
+                        torch.zeros(2, dtype=torch.long),
+                        torch.zeros((2, 3)),
+                        None,
+                        meta,
+                    )
+                get_logits.assert_called_once()
+                self.assertIs(out.next_token_logits, full)
+                self.assertIsNone(out.next_token_logits_layout)
 
 
 if __name__ == "__main__":
