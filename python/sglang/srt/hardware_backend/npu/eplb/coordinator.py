@@ -175,6 +175,10 @@ class AsyncEplbCoordinator:
         if self.phase == Phase.IDLE:
             return self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0
         layer = self._vote_layer
+        # The scheduler can gather many times between forwards. A completed
+        # future stays ready until poll consumes this unanimous vote.
+        if self._dp_ready == (True, False):
+            return self.epoch, self.phase, layer, 1, 0
         ready = self.active and self._local_ready(layer)
         return self.epoch, self.phase, layer, int(ready), int(self._error is not None)
 
@@ -191,6 +195,10 @@ class AsyncEplbCoordinator:
                 self._fatal(mismatch, None)
             return
         expected = (self.epoch, self.phase, self._vote_layer)
+        if self._dp_ready == (True, False) and rows.count([*expected, 1, 0]) == len(
+            rows
+        ):
+            return
         all_ready, any_error = True, False
         for epoch, phase, layer, ready, error in rows:
             if (epoch, phase, layer) != expected:

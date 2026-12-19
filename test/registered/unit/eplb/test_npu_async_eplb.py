@@ -1096,6 +1096,18 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertFalse(c.has_dp_vote)
         c.runtime.install.assert_not_called()
 
+    def test_repeated_ready_votes_still_check_peers_before_install(self):
+        c = self._staging()
+        local = list(c.dp_vote())
+        c.observe_dp_votes([local, local])
+        with patch.object(c, "_local_ready") as check:
+            self.assertEqual(list(c.dp_vote()), local)
+            c.observe_dp_votes([local, local])
+            check.assert_not_called()
+        c.observe_dp_votes([local, [*local[:3], 0, 0]])
+        self.assertFalse(c.poll())
+        c.runtime.install.assert_not_called()
+
     def test_scheduler_rejects_partial_groups_drift_and_failed_staging(self):
         failed = []
         with patch.object(coordinator, "_FAILED_OWNERS", failed):
