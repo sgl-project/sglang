@@ -3,6 +3,7 @@ post of the DeepSeek-V4 decode batches."""
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -62,3 +63,41 @@ def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
     from sglang.kernels.ops.moe.smallm_router_gfx950 import glm_moe_topk_output
 
     return glm_moe_topk_output(moe, hidden_states)
+
+
+# SGLANG_FMOE_DSR1_L64=1 turns this on; unset or 0 keeps the current path.
+_FMOE_DSR1_L64 = os.environ.get("SGLANG_FMOE_DSR1_L64", "0") == "1"
+
+
+def fmoe_dsr1_l64_output(moe, hidden_states: torch.Tensor) -> Optional[torch.Tensor]:
+    if not _FMOE_DSR1_L64:
+        return None
+    from sglang.kernels.ops.moe import fmoe_dsr1_l64_gfx942 as l64
+
+    gate, experts = moe.gate, moe.experts
+    w1, w2 = experts.w13_weight, experts.w2_weight
+    bias = gate.e_score_correction_bias
+    if (
+        bias is None
+        or bias.dim() != 1
+        or gate.weight.dtype != torch.bfloat16
+        or not l64.supported(
+            hidden_states,
+            hidden_states.new_empty(hidden_states.shape[0], gate.weight.shape[0]),
+            w1,
+            w2,
+        )
+    ):
+        return None
+    # The kernels read the bias as fp32. Convert on every call: a cached copy would go
+    # stale inside captured graphs when the weights are updated in place.
+    return l64.fmoe_dsr1_l64(
+        hidden_states,
+        gate(hidden_states),
+        bias.float(),
+        w1,
+        w2,
+        experts.w13_weight_scale_inv,
+        experts.w2_weight_scale_inv,
+        moe.routed_scaling_factor,
+    )
