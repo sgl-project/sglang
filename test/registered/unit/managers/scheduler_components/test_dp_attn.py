@@ -139,6 +139,31 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         self.assertFalse(info.any_health_check)
         self.assertTrue(torch.equal(info.tp0_info_cpu, rows[::2]))
 
+    def test_single_rank_dp_groups_share_flag_reductions(self):
+        info = self._eplb_info(tp_size=1)
+        rows = info._get_local_tensor("cpu").repeat(2, 1)
+        rows[:, -1] = 0
+        rows[1, [14, -1]] = 1
+        active = torch.ones(2, dtype=torch.int32)
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(active_ranks_cpu=active)
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+            patch("sglang.srt.elastic_ep.elastic_ep.departure_observe") as observe,
+        ):
+            info.all_gather(device="cpu", group=object())
+            self.assertTrue(info.any_full_gc_vote)
+            observe.assert_called_with(False)
+            active[1] = 0
+            info.all_gather(device="cpu", group=object())
+            self.assertFalse(info.any_full_gc_vote)
+            observe.assert_called_with(True)
+
     def test_missing_or_masked_rank_cannot_cast_an_idle_eplb_vote(self):
         info = self._eplb_info(tp_size=1)
         info.num_tokens = 5

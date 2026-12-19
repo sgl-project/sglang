@@ -347,8 +347,8 @@ class MLPSyncBatchInfo:
         leaders = info[:, 0, :]
         minima = leaders.min(axis=0)
         maxima = leaders.max(axis=0)
-        # Post-normalisation, so a stale retired row cannot hold the cohort in DRAIN.
-        departure_observe(int(leaders[:, -1].sum()) == 0)
+        # The last column is a boolean. A retired row has already been cleared.
+        departure_observe(not maxima[-1])
         self.global_num_tokens = leaders[:, 0].tolist()
         self.global_num_tokens_for_logprob = leaders[:, 1].tolist()
         if use_all_reduce:
@@ -365,8 +365,10 @@ class MLPSyncBatchInfo:
         self.any_health_check = bool(maxima[9])
         self.global_attention_pairs = leaders[:, 10].tolist()
         self.any_shutting_down = bool(maxima[11])
-        # Every rank's vote, not only each DP group's leading rank's.
-        self.any_full_gc_vote = bool(info[..., 14].max())
+        # Reuse the leader reduction when it already covers every rank.
+        self.any_full_gc_vote = bool(
+            maxima[14] if ranks_per_dp == 1 else info[..., 14].max()
+        )
         if self.eplb_vote:
             # The last column is reserved for departure_pending.
             first = info_width - 1 - len(self.eplb_vote)

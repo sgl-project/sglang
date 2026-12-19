@@ -109,9 +109,15 @@ class AsyncEplbCoordinator:
 
     def _enter_idle(self) -> None:
         self.phase = Phase.IDLE
-        # The wire fields stay constant until the next snapshot. Keep both
-        # the outgoing tuple and the row format returned by tolist().
-        self._idle_vote = (self.epoch, Phase.IDLE, ControlPoint.NO_LAYER, 0, 0)
+        # Match the plain integers returned by tolist() so idle polls
+        # don't compare IntEnum objects for every rank.
+        self._idle_vote = (
+            self.epoch,
+            self.phase.value,
+            ControlPoint.NO_LAYER.value,
+            0,
+            0,
+        )
         self._idle_row = list(self._idle_vote)
 
     @property
