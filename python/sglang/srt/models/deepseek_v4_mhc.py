@@ -339,11 +339,9 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
-    return decode_like and (
-        not get_platform().is_sm90
-        or x.shape[0] == 1
-        or (forward_batch.forward_mode.is_decode() and 1 < x.shape[0] <= 64)
-    )
+    # Hopper keeps large batches on one stream; small decode and verify batches
+    # leave enough idle SMs for the stats beside the sublayer body.
+    return decode_like and (not get_platform().is_sm90 or 0 < x.shape[0] <= 128)
 
 
 def mix_stats(
@@ -839,7 +837,7 @@ def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
         # SM80 runs the kernel with one CTA per row (no clusters).
-        and (get_platform().is_blackwell or get_platform().device_sm == 80)
+        and (get_platform().is_blackwell or get_platform().device_sm in (80, 90))
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
