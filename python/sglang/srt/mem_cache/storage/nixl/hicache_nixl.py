@@ -696,10 +696,7 @@ class HiCacheNixl(HiCacheStorage):
             key_strs, host_buffers, key_multiplier = self._get_hybrid_zero_copy_buffers(
                 transfer, ctx
             )
-            page_offsets = [
-                host_indices[i * page_size].item() for i in range(len(keys))
-            ]
-            return host_pool, key_strs, host_buffers, page_offsets, key_multiplier
+            return host_pool, key_strs, host_buffers, [], key_multiplier
 
         if len(keys) > STORAGE_BATCH_SIZE:
             logger.error(

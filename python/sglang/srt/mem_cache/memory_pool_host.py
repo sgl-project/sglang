@@ -81,7 +81,9 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    alloc_padded_pages,
     get_allocator_from_storage,
+    get_storage_page_align,
     make_kernel_ptr_table,
 )
 from sglang.srt.mem_cache.pool_host.hisparse import HiSparseHostPoolMixin
@@ -285,6 +287,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.page_size = slot_page_size
         self.size = num_host_pages * slot_page_size
         self.layout = layout
+        self.storage_page_align = get_storage_page_align(layout, allocator_type)
         self.size_per_token = item_bytes
         self.start_layer = 0
         self.end_layer = self.layer_num
@@ -296,7 +299,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         if layout == "layer_first":
             mapping_lengths = [num_host_pages * self.item_bytes] * self.layer_num
         else:
-            mapping_lengths = [num_host_pages * self.layer_num * self.item_bytes]
+            mapping_lengths = [num_host_pages * self.page_stride_bytes]
         allocation_bytes, available_bytes = host_memory_preflight(
             mapping_lengths,
             allocator=self.allocator,
@@ -341,14 +344,34 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 registration_granularity_bytes=self.layer_num * self.item_bytes,
             )
         elif self.layout == "page_first_direct":
-            self.kv_buffer = alloc_func(
-                (num_host_pages, self.layer_num, 1, self.item_bytes),
-                dtype=self.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-                registration_granularity_bytes=self.layer_num * self.item_bytes,
-            )
+            if self.page_stride_bytes != self.page_bytes:
+                logger.info(
+                    "V4 paged pool '%s': page stride %d bytes for %d-byte pages "
+                    "(%.2f GB of padding) for the storage backend.",
+                    self.pool_name,
+                    self.page_stride_bytes,
+                    self.page_bytes,
+                    num_host_pages * (self.page_stride_bytes - self.page_bytes) / 1e9,
+                )
+                self.kv_buffer = alloc_padded_pages(
+                    alloc_func,
+                    (self.layer_num, 1, self.item_bytes),
+                    num_host_pages,
+                    self.page_stride_bytes,
+                    self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
+            else:
+                self.kv_buffer = alloc_func(
+                    (num_host_pages, self.layer_num, 1, self.item_bytes),
+                    dtype=self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                    registration_granularity_bytes=self.layer_num * self.item_bytes,
+                )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
 
@@ -381,6 +404,15 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.can_use_write_back_jit = False
         self._init_write_back_staging_buffers()
         self.clear()
+
+    @property
+    def page_bytes(self) -> int:
+        return self.layer_num * self.item_bytes * self.dtype.itemsize
+
+    @property
+    def page_stride_bytes(self) -> int:
+        align = self.storage_page_align
+        return -(-self.page_bytes // align) * align
 
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
@@ -780,19 +812,17 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             element_size = self.item_bytes * self.dtype.itemsize
             return ptr_list, [element_size] * len(ptr_list)
         if self.layout in ["page_first", "page_first_direct"]:
-            page_bytes = self.layer_num * self.item_bytes * self.dtype.itemsize
             for row in rows:
                 ptr_list.append(self.kv_buffer[int(row)].data_ptr())
-            return ptr_list, [page_bytes] * len(ptr_list)
+            return ptr_list, [self.page_bytes] * len(ptr_list)
         raise ValueError(f"Unsupported layout: {self.layout}")
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:
         if self.layout not in ["page_first", "page_first_direct"]:
             return False
-        page_bytes = self.layer_num * self.item_bytes * self.dtype.itemsize
         return (
             self.kv_buffer.data_ptr() % page_size_bytes == 0
-            and page_bytes % page_size_bytes == 0
+            and self.kv_buffer.stride(0) * self.dtype.itemsize % page_size_bytes == 0
         )
 
 
