@@ -5581,11 +5581,6 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
-            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
-
             # Pooling mode and full input embeddings are batch-wide. A resumed
             # chunk already in can_run_list sets the same constraints.
             if adder.can_run_list and (
@@ -5594,6 +5589,10 @@ class Scheduler(
                 or (req.input_embeds is not None)
                 != (adder.can_run_list[0].input_embeds is not None)
             ):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
+            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue

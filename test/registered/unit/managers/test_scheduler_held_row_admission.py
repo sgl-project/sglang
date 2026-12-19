@@ -42,6 +42,7 @@ class _Req:
         bidir_prefix_len=-1,
     ):
         self.rid = rid
+        self.lora_id = rid
         self.origin_input_ids = [0] * input_len
         self.output_ids = []
         self.full_untruncated_fill_ids = self.origin_input_ids
@@ -184,6 +185,18 @@ class TestHeldRowAdmission(CustomTestCase):
                     final_chunk=first,
                     waiting=[second, third],
                 )
+                s.enable_lora = True
+                s.lora_drainer = None
+                s.enable_lora_overlap_loading = True
+                adapter_loads = set()
+
+                def try_overlap_load_lora(lora_id, running_loras):
+                    adapter_loads.add(lora_id)
+                    return True
+
+                s.lora_overlap_loader = SimpleNamespace(
+                    try_overlap_load_lora=try_overlap_load_lora
+                )
                 if not resumed:
                     move(items=[first], dst=s.waiting_queue, at=0)
 
@@ -206,6 +219,9 @@ class TestHeldRowAdmission(CustomTestCase):
                     built.exception.args, (["first", "third"], not first_embeds)
                 )
                 self.assertEqual(list(s.waiting_queue), [second])
+                self.assertEqual(
+                    adapter_loads, {"third"} if resumed else {"first", "third"}
+                )
 
 
 if __name__ == "__main__":
