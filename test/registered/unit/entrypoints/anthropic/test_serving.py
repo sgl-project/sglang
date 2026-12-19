@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -8,8 +9,9 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()  # must precede imports that may pull in sgl_kernel
 
+import anthropic.types as sdk  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
-from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.responses import JSONResponse, StreamingResponse  # noqa: E402
 from jinja2 import Environment  # noqa: E402
 
 from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
@@ -22,6 +24,8 @@ from sglang.srt.entrypoints.openai.protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
+from sglang.srt.entrypoints.search.base import SearchClientError  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.parser.template_detection import (  # noqa: E402
     detect_inline_system_support,
 )
@@ -33,6 +37,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 class _FakeOpenAIServingChat:
     native_reasoning_history = False
     native_tool_loading = False
+    web_search_backend = None
 
     def __init__(self, stream_lines=None, chat_template=None):
         self.stream_lines = stream_lines or []
@@ -64,6 +69,7 @@ class _FakeNonStreamingErrorOpenAI:
 
     supports_inline_system = False
     native_tool_loading = False
+    web_search_backend = None
 
     def __init__(self, status_code=400, body=None, content=None, exception=None):
         self._status_code = status_code
@@ -97,6 +103,50 @@ class _FakeNonStreamingErrorOpenAI:
         )
 
 
+class _FakeWebSearchChat(_FakeNonStreamingErrorOpenAI):
+    """Answers each web tool turn from ``turns`` (an exception is raised the way
+    the engine raises it) and doubles as the configured SearchClient."""
+
+    def __init__(self, turns, *, configured=True, kimi_ids=False):
+        super().__init__()
+        self._turns = list(turns)
+        self._kimi_ids = kimi_ids
+        self.web_search_backend = self if configured else None
+        self.web_calls: list[str] = []
+        self.turns_run: list[tuple[bool, int]] = []
+        self.turn_messages: list[list] = []
+
+    def _reject_web_search_request(self, chat_request, raw_request):
+        return None if self.web_search_backend else JSONResponse({}, status_code=400)
+
+    def _visible_web_tool_call_id(self, request):
+        """Kimi-K2 numbers a call over the history; others keep the parser's id."""
+        if not self._kimi_ids:
+            return None
+        return lambda position, name: f"functions.{name}:{position}"
+
+    async def _web_turn(self, request, raw_request, *, adapted_request, **turn):
+        self.turns_run.append((turn["allow_builtins"], turn["tokens"].remaining_tokens))
+        self.turn_messages.append(list(turn["messages"]))
+        return adapted_request, request
+
+    async def _chat_completion_response(self, adapted, processed, raw_request):
+        turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
+
+    async def search(self, query, **kwargs):
+        if query == "rate-limited":
+            raise SearchClientError("rate limited", status_code=429)
+        self.web_calls.append(query)
+        return {"results": [{"title": "Docs", "url": DOC_URL}]}
+
+    async def contents(self, urls):
+        self.web_calls.append(urls[0])
+        return {"results": [{"url": urls[0], "title": "Docs", "text": "Page body."}]}
+
+
 def _chunk(delta=None, *, finish_reason=None, usage=None):
     choices = []
     if delta is not None:
@@ -128,6 +178,27 @@ def _chat_response(message, *, usage, finish_reason="stop", **metadata):
             ],
             "usage": usage,
         }
+    )
+
+
+DOC_URL = "https://docs.sglang.io/web-search"
+_WEB_TOOLS = [
+    {"type": "web_search_20250305", "name": "web_search"},
+    {"type": "web_fetch_20250910", "name": "web_fetch"},
+]
+_OVERLOADED = HTTPException(status_code=503, detail="The server is overloaded")
+
+
+def _web_turn(*calls, content=None, prompt=10):
+    """A turn making the ``(name, arguments)`` calls, else answering."""
+    tool_calls = [
+        {"id": str(i), "function": {"name": name, "arguments": json.dumps(args)}}
+        for i, (name, args) in enumerate(calls)
+    ]
+    return _chat_response(
+        {"role": "assistant", "content": content, "tool_calls": tool_calls},
+        usage={"prompt_tokens": prompt, "completion_tokens": 5},
+        finish_reason="tool_calls" if calls else "stop",
     )
 
 
@@ -246,6 +317,26 @@ class TestAnthropicServing(unittest.TestCase):
         if tools is not None:
             overrides["tools"] = tools
         return self._anthropic_request(**overrides)
+
+    def _web_messages(self, turns, *, configured=True, kimi_ids=False, **overrides):
+        """/v1/messages with the built-in web tools answered from ``turns``: the
+        fake chat, the response, and its JSON body or SSE event payloads."""
+        chat = _FakeWebSearchChat(turns, configured=configured, kimi_ids=kimi_ids)
+        request = self._anthropic_request(**{"tools": _WEB_TOOLS, **overrides})
+        raw = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+
+        async def run():
+            response = await AnthropicServing(chat).handle_messages(request, raw)
+            if not isinstance(response, StreamingResponse):
+                return response, json.loads(response.body)
+            return response, [
+                json.loads(line[len("data: ") :])
+                async for chunk in response.body_iterator
+                for line in chunk.splitlines()
+                if line.startswith("data: ")
+            ]
+
+        return (chat, *asyncio.run(run()))
 
     def test_messages_preserves_pd_rendezvous_through_native_conversion(self):
         """PD routers inject bootstrap fields into /v1/messages bodies; dropping
@@ -393,7 +484,7 @@ class TestAnthropicServing(unittest.TestCase):
             },
         )
 
-        anthropic_response = self._serving()._convert_response(response)
+        anthropic_response = self._serving()._convert_response(response, rid="rid-test")
 
         self.assertEqual(anthropic_response.usage.input_tokens, 6)
         self.assertEqual(anthropic_response.usage.output_tokens, 2)
@@ -691,7 +782,9 @@ class TestAnthropicServing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tool_addition"):
             self._serving()._convert_to_chat_completion_request(request)
 
-    def test_builtin_web_search_tool_without_schema_is_skipped(self):
+    def test_builtin_web_search_tool_is_declared_to_the_model(self):
+        """The server runs web_search itself, so the model is offered the
+        built-in tool rather than the schema-less Anthropic declaration."""
         request = AnthropicMessagesRequest.model_validate(
             {
                 "model": "test-model",
@@ -704,8 +797,11 @@ class TestAnthropicServing(unittest.TestCase):
 
         chat_request = self._serving()._convert_to_chat_completion_request(request)
 
-        self.assertIsNone(chat_request.tools)
-        self.assertEqual(chat_request.tool_choice, "none")
+        self.assertEqual(
+            [tool.function.name for tool in chat_request.tools], ["web_search"]
+        )
+        self.assertEqual(chat_request.tool_choice, "auto")
+        self.assertIsNotNone(chat_request._web_tools)
 
     def test_custom_tool_without_description_matches_openai_path(self):
         """A tool sent without a description converts with none, as
@@ -903,7 +999,7 @@ class TestAnthropicServing(unittest.TestCase):
             },
             usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
         )
-        anthropic_response = self._serving()._convert_response(response)
+        anthropic_response = self._serving()._convert_response(response, rid="rid-test")
         # thinking block first, then text block
         self.assertEqual(anthropic_response.content[0].type, "thinking")
         self.assertEqual(anthropic_response.content[0].thinking, "2 + 2 = 4")
@@ -1262,11 +1358,12 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(types[-1], "message_stop")
 
     def test_server_tool_only_with_tool_choice_any_raises_400(self):
-        """A request with only server-side tools cannot honor tool_choice=any."""
+        """A request whose only tool the backend cannot run (unlike web_search,
+        which the server runs itself) cannot honor tool_choice=any."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
-            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            tools=[{"type": "computer_20250124", "name": "computer"}],
             tool_choice={"type": "any"},
         )
         with self.assertRaises(ValueError) as ctx:
@@ -1403,7 +1500,7 @@ class TestAnthropicServing(unittest.TestCase):
             created=0,
         )
         serving = self._serving()
-        anthropic_response = serving._convert_response(response)
+        anthropic_response = serving._convert_response(response, rid="rid-test")
         self.assertEqual(len(anthropic_response.content), 1)
         self.assertEqual(anthropic_response.content[0].type, "text")
         self.assertEqual(anthropic_response.content[0].text, "")
@@ -1738,7 +1835,7 @@ class TestAnthropicServing(unittest.TestCase):
         with self.assertLogs(
             "sglang.srt.entrypoints.anthropic.serving", level=logging.WARNING
         ) as log:
-            anthropic_response = serving._convert_response(response)
+            anthropic_response = serving._convert_response(response, rid="rid-test")
         self.assertEqual(anthropic_response.stop_reason, "end_turn")
         self.assertTrue(
             any("content_filter" in rec for rec in log.output),
@@ -1802,6 +1899,142 @@ class TestAnthropicServing(unittest.TestCase):
             ct = AnthropicCountTokensRequest(model="m", messages=msgs)
             res = asyncio.run(srv.handle_count_tokens(ct, object()))
             self.assertEqual(res.status_code, 200)
+
+    def test_web_tools_run_between_turns_as_server_blocks(self):
+        """Each call the server runs is a server_tool_use plus its result block,
+        on either path, and the usage sums every turn."""
+        turns = [
+            _web_turn(("web_search", {"query": "sglang"})),
+            _web_turn(("web_fetch", {"url": DOC_URL}), prompt=20),
+            _web_turn(content="Grounded answer.", prompt=30),
+        ]
+        kinds = ["server_tool_use", "web_search_tool_result", "server_tool_use"]
+        kinds += ["web_fetch_tool_result", "text"]
+        chat, _, body = self._web_messages(turns, stream=False)
+        # The official SDK must parse it: encrypted_content, the error code enum.
+        sdk.Message.model_validate(body)
+        blocks = body["content"]
+        self.assertEqual([block["type"] for block in blocks], kinds)
+        self.assertEqual(
+            blocks[3]["content"]["content"]["source"]["data"], "Page body."
+        )
+        self.assertEqual(chat.web_calls, ["sglang", DOC_URL])
+        self.assertEqual(body["usage"], {"input_tokens": 60, "output_tokens": 15})
+        # Each turn renders the one before it: the model reads the server's own
+        # call and its result back out of the prompt, not out of the blocks.
+        assistant, result = chat.turn_messages[1][-2:]
+        self.assertEqual(assistant.tool_calls[0].function.name, "web_search")
+        self.assertIn(DOC_URL, result.content)
+
+        # The caller replays the blocks it was sent; the server's own work is
+        # already in no prompt but this request's, so it is dropped on the way in.
+        replay = self._serving()._convert_to_chat_completion_request(
+            self._anthropic_request(
+                stream=False,
+                tools=_WEB_TOOLS,
+                messages=[
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": blocks},
+                    {"role": "user", "content": "and now?"},
+                ],
+            )
+        )
+        self.assertEqual(
+            [msg.content for msg in replay.messages if msg.role == "assistant"],
+            ["Grounded answer."],
+        )
+
+        _, _, events = self._web_messages(turns)
+        self.assertEqual(
+            [e["content_block"]["type"] for e in events if "content_block" in e], kinds
+        )
+        # A call opens empty and its arguments arrive as one input_json delta.
+        self.assertEqual(events[1]["content_block"]["input"], {})
+        self.assertEqual(events[2]["delta"]["partial_json"], '{"query": "sglang"}')
+        # message_start saw only the first turn, so the totals every client reads
+        # off the stream are the ones message_delta carries.
+        self.assertEqual(events[-2]["usage"], body["usage"])
+
+    def test_web_tool_budgets_are_spent_before_dispatch(self):
+        """A tool spends only its own max_uses, a failed call among them; the
+        operator cap bounds their sum, and the turn after it is spent runs no
+        web tool, so a stray call there ends the answer rather than awaiting one."""
+        searches = [("web_search", {"query": q}) for q in ("a", "rate-limited", "b")]
+        fetch = _web_turn(("web_fetch", {"url": DOC_URL}))
+        tools = [{**tool, "max_uses": 2} for tool in _WEB_TOOLS]
+        with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(3):
+            chat, _, body = self._web_messages(
+                [_web_turn(*searches), fetch, fetch], tools=tools, stream=False
+            )
+        self.assertEqual(chat.web_calls, ["a", DOC_URL])
+        self.assertEqual(chat.turns_run, [(True, 16), (True, 11), (False, 6)])
+        results = [block["content"] for block in body["content"][1::2]]
+        self.assertEqual(results[1]["error_code"], "too_many_requests")
+        self.assertEqual(results[2]["error_code"], "max_uses_exceeded")
+        self.assertEqual(body["stop_reason"], "end_turn")
+
+    def test_a_web_call_the_server_will_not_run_is_reported_not_dropped(self):
+        """A turn that also calls a client tool hands the caller that call and
+        reports the web call it never ran; disable_parallel_tool_use runs one
+        call per turn, and a turn the engine cut short keeps its own reason."""
+        weather = {
+            "name": "get_weather",
+            "description": "Weather",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+        mixed = _web_turn(("web_search", {"query": "a"}), ("get_weather", {}))
+        chat, _, body = self._web_messages(
+            [mixed], tools=_WEB_TOOLS + [weather], stream=False, kimi_ids=True
+        )
+        sdk.Message.model_validate(body)
+        self.assertEqual(
+            [block["type"] for block in body["content"]],
+            ["server_tool_use", "web_search_tool_result", "tool_use"],
+        )
+        self.assertEqual(body["content"][1]["content"]["error_code"], "unavailable")
+        self.assertEqual((chat.web_calls, body["stop_reason"]), ([], "tool_use"))
+        # The replayed history holds no web turn, so the id is numbered over it.
+        self.assertEqual(body["content"][2]["id"], "functions.get_weather:0")
+
+        cut_short = _web_turn(("get_weather", {}))
+        cut_short.choices[0].finish_reason = "length"
+        _, _, body = self._web_messages(
+            [cut_short], tools=_WEB_TOOLS + [weather], stream=False
+        )
+        self.assertEqual(body["stop_reason"], "max_tokens")
+
+        searches = [("web_search", {"query": q}) for q in ("a", "b")]
+        chat, _, body = self._web_messages(
+            [_web_turn(*searches), _web_turn(content="Answer.")],
+            stream=False,
+            tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        )
+        self.assertEqual(chat.web_calls, ["a"])
+        self.assertEqual(body["content"][3]["content"]["error_code"], "unavailable")
+
+    def test_web_tool_failures_keep_their_status_and_log_no_arguments(self):
+        # A web_fetch URL may be signed, so a malformed call logs no arguments.
+        turns = [_web_turn(("web_fetch", "https://host/p?sig=s")), _web_turn()]
+        with self.assertLogs(level=logging.WARNING) as logs:
+            _, _, body = self._web_messages(turns, stream=False)
+        self.assertEqual(body["content"][0]["input"], {})
+        self.assertNotIn("host/p", "".join(logs.output))
+        self.assertIn("rid=", "".join(logs.output))
+
+        # A full queue is 503 on either path; once streaming it is an error event.
+        error = {"type": "overloaded_error", "message": "Internal server error"}
+        for stream in (False, True):
+            _, response, body = self._web_messages([_OVERLOADED], stream=stream)
+            self.assertEqual((response.status_code, body["error"]), (503, error))
+        search = _web_turn(("web_search", {"query": "a"}))
+        _, _, events = self._web_messages([search, _OVERLOADED])
+        self.assertEqual(
+            [events[-2]["error"], events[-1]["type"]], [error, "message_stop"]
+        )
+
+        # A server with no search provider rejects the request before any turn.
+        _, response, _ = self._web_messages([], configured=False, stream=False)
+        self.assertEqual(response.status_code, 400)
 
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
