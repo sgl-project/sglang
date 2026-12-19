@@ -7,6 +7,7 @@ SM90 / SM100 / SM120.
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -198,6 +199,55 @@ class TestFp8BlockwiseLinearBackends(_LinearBackendCheck):
 
     def test_deep_gemm(self):
         self._run("deep_gemm")
+
+    @unittest.skipUnless(
+        get_device_sm() in (90, 100, 103), "CUDA Triton block-FP8 UE8M0 regression"
+    )
+    def test_triton_ue8m0_activation_scales(self):
+        torch.manual_seed(7)
+        weight = torch.eye(128, device="cuda").to(torch.float8_e4m3fn)
+        # Power-of-two weight scaling keeps the identity reference exact.
+        weight_scale = torch.full((1, 1), 2.0, device="cuda")
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            activation_scheme="dynamic",
+            weight_block_size=[128, 128],
+            scale_fmt="ue8m0",
+        )
+        deep_gemm_available = fp8_utils.deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        backends = [Fp8GemmRunnerBackend.TRITON]
+        # With DeepGEMM disabled, Hopper auto selects Triton. Blackwell auto
+        # prefers FlashInfer, while explicit Triton still takes this path.
+        if get_device_sm() == 90:
+            backends.append(Fp8GemmRunnerBackend.AUTO)
+
+        for backend in backends:
+            with (
+                mock.patch.object(fp8_utils, "FP8_GEMM_RUNNER_BACKEND", backend),
+                mock.patch.object(
+                    fp8_utils.deep_gemm_wrapper,
+                    "ENABLE_JIT_DEEPGEMM",
+                    deep_gemm_available and not backend.is_auto(),
+                ),
+            ):
+                layer = _make_linear(config, 128, 128)
+                load_linear_weights(layer, weight=weight, weight_scale_inv=weight_scale)
+                layer.quant_method.process_weights_after_loading(layer)
+                with self.subTest(backend=backend):
+                    linear = layer.quant_method.w8a8_block_fp8_linear
+                    self.assertIsInstance(linear, partial)
+                    self.assertIs(linear.func, fp8_utils.triton_w8a8_block_fp8_linear)
+                    self.assertEqual(linear.keywords, {"act_scale_ue8m0": True})
+                for m in (3, 32):
+                    with self.subTest(backend=backend, m=m):
+                        x = torch.randn(m, 128, device="cuda", dtype=torch.bfloat16)
+                        x_fp32 = x.float()
+                        amax = x_fp32.abs().amax(dim=1, keepdim=True).clamp_min(1e-10)
+                        scale = (amax / FP8_MAX).log2().ceil().exp2()
+                        q = (x_fp32 / scale).to(torch.float8_e4m3fn)
+                        expected = (q.float() * scale * weight_scale).to(x.dtype)
+                        actual, _ = layer(x)
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @unittest.skipUnless(
         get_device_sm() in (100, 103), "Packed block-FP8 scales on SM100"
