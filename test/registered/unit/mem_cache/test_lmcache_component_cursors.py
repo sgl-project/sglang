@@ -46,6 +46,7 @@ def cache_class():
     metadata.LMCachePendingStore = mock.Mock()
     connector = ModuleType("lmcache.integration.sglang.unified_lmcache_mp_connector")
     connector.UnifiedLMCacheMPConnector = mock.Mock()
+    connector.pack_token_prefix = mock.Mock()
     with mock.patch.dict(
         sys.modules, {metadata.__name__: metadata, connector.__name__: connector}
     ):
