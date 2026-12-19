@@ -1500,6 +1500,12 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Fuse DCP sparse index remapping into an Ascend Triton kernel followed by
+    # native descending FP32 sort (aclnnSort), replacing the multi-op PyTorch
+    # argsort/int64/gather chain. Valid local indices are compacted before -1
+    # padding in descending local-position order (permutation-invariant for
+    # sparse attention).
+    SGLANG_NPU_FAST_DCP_REMAP = EnvBool(False)
 
     # ===================================================================
     # MUSA
