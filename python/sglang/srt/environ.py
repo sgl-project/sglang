@@ -2973,6 +2973,9 @@ class Envs:
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
+    # Opt-in 0-bit-diff SM89+ CUDA fused SwiGLU and block-128 FP8 quantization
+    # for MoE down-projection inputs with 128-aligned intermediate width.
+    SGLANG_FUSED_SWIGLU_FP8_QUANT = EnvBool(False)
 
     # ===================================================================
     # Plugin system
