@@ -34,7 +34,7 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
     BreakableCudaGraphBackend,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -405,6 +405,22 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertIs(static_batch.input_candidate_selectors, selectors)
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
+    def test_breakable_static_batch_carries_bidir_blocks_and_req_pool_indices_cpu(self):
+        with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
+            backend = BreakableCudaGraphBackend(
+                SimpleNamespace(model_runner=None, device_module=None)
+            )
+        runner = _load_batch_runner(backend)
+        bidir_blocks = [(2, 3)]
+        forward_batch = _three_token_extend(
+            runner, bidir_blocks=bidir_blocks, req_pool_indices_cpu=[7]
+        )
+
+        static_batch, _ = runner.load_batch(forward_batch)
+
+        self.assertEqual(static_batch.bidir_blocks, bidir_blocks)
+        self.assertEqual(static_batch.req_pool_indices_cpu, [7])
+
     def test_prefix_chunk_capacity_is_aggregate_and_can_be_overridden(self):
         graph_config = SimpleNamespace(
             prefill=SimpleNamespace(full_prefill_prefix_chunk_tokens=None, max_bs=8)
@@ -724,8 +740,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             extend_prefix_lens_cpu=[0],
             bidir_blocks=[(2, 4)],
         )
-        self.assertFalse(runner.can_run_graph(batch))
-        batch.bidir_blocks = None
+        # Breakable (piecewise) prefill graphs keep full-attention layers eager
+        # and replay bidir_blocks batches.
         self.assertTrue(runner.can_run_graph(batch))
 
         schedule_batch = SimpleNamespace(
@@ -741,7 +757,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             has_bidir_reqs=True,
             decoding_reqs=None,
         )
-        self.assertFalse(
+        self.assertTrue(
             _local_prefill_cuda_graph_vote(
                 local_batch=schedule_batch,
                 num_tokens=4,
@@ -752,15 +768,39 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 model_config=None,
             )
         )
+
+        # Full and tc_piecewise prefill graphs must stay eager for bidir_blocks.
+        for backend_name in (Backend.FULL, Backend.TC_PIECEWISE):
+            with self.subTest(backend=backend_name):
+                runner.prefill_backend_name = backend_name
+                runner._is_full_backend = backend_name == Backend.FULL
+                batch.bidir_blocks = [(2, 4)]
+                self.assertFalse(runner.can_run_graph(batch))
+                self.assertFalse(
+                    _local_prefill_cuda_graph_vote(
+                        local_batch=schedule_batch,
+                        num_tokens=4,
+                        prefill_graph_runner=runner,
+                        coordinated_prefill=True,
+                        breakable_prefill=False,
+                        spec_algorithm=None,
+                        model_config=None,
+                    )
+                )
+                batch.bidir_blocks = None
+                self.assertTrue(runner.can_run_graph(batch))
+
         schedule_batch.reqs = [SimpleNamespace(bidir_prefix_len=-1)]
         schedule_batch.has_bidir_reqs = False
+        runner.prefill_backend_name = Backend.FULL
+        runner._is_full_backend = True
         self.assertTrue(
             _local_prefill_cuda_graph_vote(
                 local_batch=schedule_batch,
                 num_tokens=4,
                 prefill_graph_runner=runner,
                 coordinated_prefill=True,
-                breakable_prefill=True,
+                breakable_prefill=False,
                 spec_algorithm=None,
                 model_config=None,
             )
