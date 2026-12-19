@@ -95,8 +95,9 @@ __global__ void __launch_bounds__(THREADS_PER_THREAD_BLOCK) LogitsBitmaskKernel(
   const int batch_idx = (indices == nullptr) ? blockIdx.y : indices[blockIdx.y];
 
   const int block_offset = blockIdx.x * THREADS_PER_THREAD_BLOCK * kBitsPerThread;
-  T* logits_gmem_ptr = logits + batch_idx * logits_stride + block_offset;
-  const int32_t* bitmask_gmem_ptr = bitmask + batch_idx * bitmask_stride + block_offset / BITS_PER_BLOCK;
+  T* logits_gmem_ptr = logits + static_cast<int64_t>(batch_idx) * logits_stride + block_offset;
+  const int32_t* bitmask_gmem_ptr =
+      bitmask + static_cast<int64_t>(batch_idx) * bitmask_stride + block_offset / BITS_PER_BLOCK;
   const int bitmask_inner_idx = threadIdx.x % (BITS_PER_BLOCK / kAlignment);
   T logits_reg[kAlignment];
 
