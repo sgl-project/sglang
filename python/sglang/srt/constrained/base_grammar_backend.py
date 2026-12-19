@@ -16,6 +16,7 @@
 import json
 import logging
 import time
+import typing
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -30,6 +31,9 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.server_args import ServerArgs
+
+if typing.TYPE_CHECKING:
+    from sglang.srt.speculative.gaad_planner import GrammarDraft
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +86,24 @@ class BaseGrammarObject:
         """Accept all of ``tokens`` if the grammar allows them; otherwise leave the
         state untouched and return False. Backends that cannot probe return False."""
         return False
+
+    def can_plan_draft(self) -> bool:
+        """Check the committed state before copying model drafts to the host."""
+        return False
+
+    def plan_draft(
+        self,
+        *,
+        target_vocab_size: int,
+        max_draft_tokens: int,
+        remaining_tokens: int,
+        draft_tokens: Sequence[int] = (),
+    ) -> Optional["GrammarDraft"]:
+        """Propose target IDs without committing them. The target verifies each ID.
+
+        None keeps the supplied draft. An empty draft discards it.
+        """
+        return None
 
     def is_terminated(self):
         return False
