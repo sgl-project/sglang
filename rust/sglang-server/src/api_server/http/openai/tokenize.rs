@@ -333,6 +333,7 @@ mod tests {
                 .unwrap(),
             ),
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         })
     }

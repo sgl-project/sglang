@@ -47,6 +47,14 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of running requests.",
     ] = None
+    max_running_requests_cap: A[
+        Optional[int],
+        "A lower cap on the running requests, e.g. to meet a latency SLO. Like "
+        "--max-running-requests it is global and split across the attention-DP "
+        "ranks, while memory stays sized by --max-running-requests. It can be "
+        "changed at runtime through /set_internal_state, where null lifts it. "
+        "None means no extra cap. Not supported with pipeline parallelism.",
+    ] = None
     # Recorded by the cache hook from the raw input: a value resolved for the model
     # (DeepSeek-V4's default) leaves it False.
     _max_running_requests_explicitly_set: A[
@@ -116,7 +124,6 @@ class Schedule(msgspec.Struct):
                 "fcfs",
                 "dfs-weight",
                 "lof",
-                "priority",
                 "routing-key",
                 "hrrn",
                 "shortest-prefill-first",
@@ -134,27 +141,11 @@ class Schedule(msgspec.Struct):
     ] = 10.0
     enable_uniboost_gamma_ada: A[
         bool,
-        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
+        "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it. Incompatible with --enable-priority-scheduling.",
     ] = False
-    shortest_prefill_boundary_halving_chunks: A[
-        float,
-        "With --schedule-policy shortest-prefill-first, scale the order and the prefill batches with the backlog B: the uncached waiting tokens plus the continuing chunk's remainder. Requests with at least boundary = chunk * 2 ** (-max(0, B - decay_start) / (halving_chunks * chunk)) uncached tokens go in arrival order after the shorter ones and never join a continuing chunk, so they are not passed indefinitely; the --shortest-prefill-budget-* token budget caps each prefill batch. In units of the chunked prefill size per DP attention rank, so the policy keeps its shape when the chunk size changes. Requires chunked prefill. 0 disables.",
-    ] = 0.0
-    shortest_prefill_boundary_decay_start_chunks: A[
-        Optional[float],
-        "With --shortest-prefill-boundary-halving-chunks, the backlog, in chunks, up to which the class boundary stays at the chunked prefill size; beyond it the boundary halves every halving_chunks. 0 halves from an empty queue. Unset: 2 * halving_chunks.",
-    ] = None
-    shortest_prefill_budget_min_ratio: A[
-        Optional[float],
-        "With --shortest-prefill-boundary-halving-chunks, cap each prefill batch at budget = min_ratio * chunk * 2 ** (B / (doubling_chunks * chunk)) prefill tokens, rounded down to the page and the chunk alignment; no cap once the budget reaches the chunked prefill size. Small batches on a short queue lower time to first token. A fraction of the chunked prefill size per DP attention rank, at most 1. 0 disables the budget. Unset: 1/8.",
-    ] = None
-    shortest_prefill_budget_doubling_chunks: A[
-        Optional[float],
-        "With the --shortest-prefill-budget-min-ratio budget, the backlog, in chunks, over which the budget doubles. Unset: halving_chunks.",
-    ] = None
     enable_priority_scheduling: A[
         bool,
-        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof and lpm.",
+        "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default. Supported with --schedule-policy fcfs, lof, lpm, shortest-prefill-first, and uniboost.",
     ] = False
     disable_priority_preemption: A[
         bool,
@@ -365,8 +356,10 @@ class Schedule(msgspec.Struct):
             "up, so they are admitted in one batch instead of one at a time. "
             "Useful when each admission is disproportionately expensive, e.g. "
             "speculative decoding with a separate draft prefill pass. An "
-            "explicit value always wins, capped by max-running-requests "
-            "(1 disables). When unset, DFlash workloads auto-enable the "
+            "explicit value always wins, but 1, or a value at or above a DP "
+            "rank's running-request limit (its share of --max-running-requests, "
+            "lowered by --max-running-requests-cap), disables it. When unset, "
+            "DFlash workloads auto-enable the "
             "formula; other workloads stay disabled. Not supported with "
             "pipeline parallelism."
         ),
