@@ -3866,7 +3866,9 @@ def _snapshot_before_change(
         previous_layerwise_offload_enabled=enabled.pop(),
         previous_layerwise_configured=configured,
         pinned_host_changed=(
-            configured and candidate.target_layerwise_pinned_layers != previous_pinned
+            candidate.target_layerwise_pinned_layers != previous_pinned
+            if configured
+            else any(candidate.target_layerwise_pinned_layers)
         ),
     )
 
@@ -4029,9 +4031,12 @@ def rollback_residency_changes(
                 raise RuntimeError("lost layerwise offload capability")
             if not module.layerwise_offload_managers:
                 continue
-            module.release_layerwise_pins_outside(
-                adjustment.previous_layerwise_pinned_layers or ()
-            )
+            previous_pins = adjustment.previous_layerwise_pinned_layers
+            if not adjustment.previous_layerwise_configured:
+                # Lazy groups had no pins before apply. Release them before
+                # another component reclaims the same shared pin budget.
+                previous_pins = tuple(() for _ in module.layerwise_offload_managers)
+            module.release_layerwise_pins_outside(previous_pins)
         except Exception as e:
             errors.append(f"{adjustment.component_name}: {describe_error(e)}")
     if pinning_changes:

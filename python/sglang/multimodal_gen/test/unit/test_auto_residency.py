@@ -4228,6 +4228,48 @@ class TestApplyAndRollback:
         _rollback(_StubResidencyArgs(), modules, applied)
         assert events == ["target:unpin", "flush", "source:pin"]
 
+    def test_rollback_unpins_lazy_owner_before_restoring_device_growth(
+        self, monkeypatch
+    ):
+        events, source, target = _handoff_managers(monkeypatch)
+        source._pinned_layers = (0,)
+        lazy = _FakeLazyLayerwiseDit(num_layers=1)
+
+        def configure(*args, **kwargs):
+            lazy.layerwise_offload_managers = [target]
+
+        monkeypatch.setattr(lazy, "configure_layerwise_offload", configure)
+        args = _StubResidencyArgs(source.pin_budget)
+        args.set_auto_residency_mode("target", RESIDENT)
+        modules = {"source": _FakeLayerwiseDit([source]), "target": lazy}
+        applied = _apply(
+            args,
+            modules,
+            _target(
+                "source",
+                layers=(0,),
+                pinned=((),),
+                pinned_host_delta_bytes=-64,
+                device_transition_delta_bytes=64,
+            ),
+            _target(
+                "target",
+                mode=RESIDENT,
+                target=LAYERWISE_OFFLOAD,
+                layers=(0,),
+                pinned=((0,),),
+                pinned_host_delta_bytes=64,
+            ),
+        )
+        assert target.pinned_layer_indices() == (0,)
+        events.clear()
+
+        _rollback(args, modules, applied)
+        assert events[:3] == ["target:unpin", "flush", "source:pin"]
+        assert source.pinned_layer_indices() == (0,)
+        assert lazy.layerwise_offload_managers == []
+        assert args.residency_mode("target") == RESIDENT
+
     def test_vram_handoff_releases_before_materializing(self, monkeypatch):
         events, source, target = _handoff_managers(monkeypatch)
         modules = {
