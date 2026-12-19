@@ -44,11 +44,13 @@ def silu_clamp_and_mul(
     d = two_d // 2
     if out is not None:
         if out.ndim != 2 or out.shape != (rows, d):
-            raise ValueError(
-                f"Expected out shape {(rows, d)}, got {tuple(out.shape)}"
-            )
+            raise ValueError(f"Expected out shape {(rows, d)}, got {tuple(out.shape)}")
         if out.stride(-1) != 1:
             raise ValueError(f"Expected out.stride(-1) == 1, got {out.stride(-1)}")
+        if rows > 1 and out.stride(0) < d:
+            raise ValueError(
+                f"Expected non-overlapping rows in out, got stride(0)={out.stride(0)} < {d}"
+            )
         if out.dtype != x.dtype or out.device != x.device:
             raise ValueError(
                 f"Expected out dtype/device {(x.dtype, x.device)}, "
@@ -158,10 +160,10 @@ def apply_head_sigmoid_gate(
     if gate.stride(-1) != 1:
         raise ValueError(f"Expected gate.stride(-1) == 1, got {gate.stride(-1)}")
     if gate.device != x_2d.device:
-        raise ValueError(
-            f"Expected gate device {x_2d.device}, got {gate.device}"
-        )
-    out = torch.empty((rows, num_heads * head_dim), dtype=x_2d.dtype, device=x_2d.device)
+        raise ValueError(f"Expected gate device {x_2d.device}, got {gate.device}")
+    out = torch.empty(
+        (rows, num_heads * head_dim), dtype=x_2d.dtype, device=x_2d.device
+    )
     if rows == 0:
         return out
     block_d = triton.next_power_of_2(head_dim)

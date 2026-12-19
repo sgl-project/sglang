@@ -63,6 +63,10 @@ def test_non_contiguous_inputs_are_rejected():
         silu_clamp_and_mul(x, 7.0, out=buf[:, ::2])
     assert torch.all(buf[:, 1::2] == 3.0)
 
+    overlap = torch.empty((1, 8), device="cuda", dtype=torch.bfloat16).expand(4, 8)
+    with pytest.raises(ValueError, match="non-overlapping"):
+        silu_clamp_and_mul(x, 7.0, out=overlap)
+
     attn_out = torch.randn((4, 8 * 192), device="cuda", dtype=torch.bfloat16)
     gate = torch.randn((4, 16), device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="stride"):
