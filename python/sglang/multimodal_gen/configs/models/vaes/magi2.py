@@ -177,6 +177,8 @@ class Magi2TurboVAEConfig(VAEConfig):
         default_factory=Magi2TurboVAEArchConfig
     )
     load_encoder: bool = False
+    # Opt in to distributing the decoder's native temporal windows.
+    use_parallel_decode: bool = False
     # The sliding window already bounds decode memory; tiling would blend twice.
     use_tiling: bool = False
     use_temporal_tiling: bool = False
