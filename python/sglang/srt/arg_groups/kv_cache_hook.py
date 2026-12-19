@@ -228,6 +228,50 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def _check_sm100_native_nvfp4_pd(
+    server_args: Any, speculative_algorithm: Optional[str]
+) -> None:
+    from sglang.srt.configs.model_config import is_minimax_sparse
+
+    # PD ships the native scales of one dense MHA pool per stage. Draft, hybrid
+    # and pipeline pools, and the decode retraction backups, do not carry them.
+    cfg = resolving_view(server_args)
+    model_config = model_config_of(server_args)
+    if (
+        speculative_algorithm not in (None, "NGRAM")
+        or cfg.pp_size > 1
+        or cfg.enable_pd_role_switch
+        or model_config.is_hybrid_swa
+        or mambaish_config(model_config) is not None
+        or is_minimax_sparse(model_config.hf_config)
+    ):
+        raise ValueError(
+            "SM100 native NVFP4 with PD disaggregation supports only dense MHA "
+            "models without pipeline parallelism, a draft model or PD role "
+            "switching."
+        )
+    if cfg.disaggregation_mode != "decode":
+        return
+    if cfg.disaggregation_decode_enable_offload_kvcache or (
+        cfg.disaggregation_decode_retraction_backup not in (None, "none")
+    ):
+        raise ValueError(
+            "SM100 native NVFP4 PD decode does not support decode KV offload or "
+            "a retraction backup; use --disaggregation-decode-retraction-backup "
+            "none."
+        )
+    if cfg.disaggregation_decode_retraction_backup is None:
+        logger.warning(
+            "SM100 native NVFP4 PD decode keeps no retraction backup; a "
+            "retracted request is aborted for the client to retry."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_kv4_compatibility",
+            disaggregation_decode_retraction_backup="none",
+        )
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
@@ -381,11 +425,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 speculative_attention_mode="decode",
             )
         if uses_sm100_trtllm_nvfp4 and cfg.disaggregation_mode != "null":
-            raise ValueError(
-                "SM100 native NVFP4 with trtllm_mha does not yet support PD "
-                "disaggregation because its physical block-scale layout is not "
-                "implemented by the KV transfer path."
-            )
+            _check_sm100_native_nvfp4_pd(server_args, speculative_algorithm)
         if uses_sm100_trtllm_nvfp4 and (
             cfg.enable_hierarchical_cache or cfg.enable_lmcache
         ):

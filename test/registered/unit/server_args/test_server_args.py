@@ -1947,11 +1947,56 @@ class TestKV4Compatibility(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "host pools"):
                     handle_kv4_compatibility(args)
 
+    @staticmethod
+    def _make_nvfp4_pd_args(
+        *, is_hybrid_swa=False, arch="Qwen3ForCausalLM", **overrides
+    ):
+        args = TestKV4Compatibility._make_nvfp4_args(**overrides)
+        args._model_config = SimpleNamespace(
+            is_hybrid_swa=is_hybrid_swa,
+            hf_config=SimpleNamespace(architectures=[arch]),
+        )
+        return args
+
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
-    def test_sm100_native_nvfp4_rejects_pd_disaggregation(self):
-        args = self._make_nvfp4_args(disaggregation_mode="decode")
-        with self.assertRaisesRegex(ValueError, "PD disaggregation"):
-            handle_kv4_compatibility(args)
+    @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=None)
+    def test_sm100_native_nvfp4_pd_decode_keeps_no_retraction_backup(self, _):
+        """Both retraction backups restore KV without its NVFP4 scales."""
+        prefill = self._make_nvfp4_pd_args(disaggregation_mode="prefill")
+        handle_kv4_compatibility(prefill)
+        decode = self._make_nvfp4_pd_args(disaggregation_mode="decode")
+        handle_kv4_compatibility(decode)
+        self.assertEqual(
+            resolution_result(decode, "disaggregation_decode_retraction_backup"),
+            "none",
+        )
+        for backup in ("cpu_tensor", "host_pool"):
+            with self.subTest(backup=backup):
+                args = self._make_nvfp4_pd_args(
+                    disaggregation_mode="decode",
+                    disaggregation_decode_retraction_backup=backup,
+                )
+                with self.assertRaisesRegex(ValueError, "retraction backup"):
+                    handle_kv4_compatibility(args)
+
+    @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
+    @patch("sglang.srt.arg_groups.kv_cache_hook.mambaish_config", return_value=None)
+    def test_sm100_native_nvfp4_pd_rejects_pools_without_shipped_scales(self, _):
+        """Draft, hybrid-SWA, sparse MiniMax and pipeline-stage pools do not ship
+        their scales, and a role-switching prefill can become a decode server."""
+        for name, overrides in (
+            ("eagle3", dict(speculative_algorithm="EAGLE3")),
+            ("hybrid_swa", dict(is_hybrid_swa=True)),
+            ("minimax_sparse", dict(arch="MiniMaxM3SparseForCausalLM")),
+            ("pp2", dict(pp_size=2)),
+            ("role_switch", dict(enable_pd_role_switch=True)),
+        ):
+            with self.subTest(name):
+                args = self._make_nvfp4_pd_args(
+                    disaggregation_mode="prefill", **overrides
+                )
+                with self.assertRaisesRegex(ValueError, "dense MHA"):
+                    handle_kv4_compatibility(args)
 
     @override_platform(is_cuda=True, is_sm100=True, is_sm120=False)
     def test_nvfp4_rejects_unified_memory(self):
