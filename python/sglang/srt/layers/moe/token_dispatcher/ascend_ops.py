@@ -38,6 +38,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import AscendOpsConfig, DispatcherOutputDtype
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
@@ -330,9 +331,14 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     # Decode (MC2 low latency)
 
+    draft_mc2_capacity: Optional[int] = None
+
     def _dispatch_low_latency(self, hidden_states, topk_weights, topk_ids):
         num_tokens = hidden_states.shape[0]
-        pad_bs = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        pad_bs = (
+            self.draft_mc2_capacity
+            or envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+        )
         if pad_bs and num_tokens > pad_bs:
             raise ValueError(
                 f"ascend_ops decode got {num_tokens} tokens on this rank but "
@@ -442,8 +448,10 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens: int,
         padded_bs: int,
     ):
-        """Copy a possibly shorter batch into reusable padded buffers."""
+        """Isolate draft graph buckets: replay does not update the host's filled count."""
         key = (padded_bs, hidden_states.shape[1], topk_ids.shape[1])
+        if self.draft_mc2_capacity is not None and get_is_capture_mode():
+            key += (num_tokens,)
         bufs = self._pad_buffers.get(key)
         if bufs is None:
             bufs = (
