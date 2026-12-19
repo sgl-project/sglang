@@ -4,6 +4,7 @@ import pickle
 import threading
 import unittest
 from array import array
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -29,6 +30,7 @@ from sglang.srt.managers.io_struct import (
     BeamSearchOutput,
     ConfigureLoggingReq,
     RequestOutputStats,
+    TokenizerWorkerRegistrationReq,
 )
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiDetokenizerRouter,
@@ -193,17 +195,124 @@ async def _cancel_loop_tasks():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@contextmanager
+def _tokenizer_router(receive, kill, *, enable_metrics):
+    port_args = SimpleNamespace(
+        tokenizer_ipc_name="tokenizer-replies",
+        scheduler_input_ipc_name="to-scheduler",
+        tokenizer_worker_ipc_name="from-worker",
+        instance_id="test",
+    )
+    with (
+        patch.multiple(
+            multi_tokenizer_mixin,
+            get_observability=MagicMock(
+                return_value=SimpleNamespace(
+                    enable_trace=False, enable_metrics=enable_metrics
+                )
+            ),
+            get_zmq_socket=lambda context, socket_type, endpoint, bind: endpoint,
+            zmq_reader_owner=lambda caller: False,
+            start_disagg_service=lambda: None,
+            async_sock_recv=receive,
+            kill_process_tree=kill,
+            SocketMapping=MagicMock(),
+            get_parallel=MagicMock(),
+            get_serving=MagicMock(return_value=SimpleNamespace(tokenizer_worker_num=2)),
+            PushedToRanks=MagicMock(),
+            UnsentToRanks=MagicMock(),
+        ),
+        patch.object(multi_tokenizer_mixin.zmq.asyncio, "Context"),
+        # The handler exits the router thread after the kill.
+        patch.object(multi_tokenizer_mixin.sys, "exit"),
+    ):
+        router = MultiTokenizerRouter(MagicMock(), port_args)
+        try:
+            yield router
+        finally:
+            asyncio.run_coroutine_threadsafe(_cancel_loop_tasks(), router._loop).result(
+                timeout=5
+            )
+            router._loop.call_soon_threadsafe(router._loop.stop)
+            router._thread.join(timeout=5)
+            router._loop.close()
+
+
 class TestMultiTokenizerMixin(CustomTestCase):
+    def test_router_processing_excludes_receive_wait(self):
+        async def route(histogram):
+            now = 0
+
+            async def receive(socket):
+                nonlocal now
+                now += 10
+                if now > 30:
+                    raise asyncio.CancelledError
+                return now
+
+            with (
+                patch.object(multi_tokenizer_mixin, "async_sock_recv", receive),
+                patch.object(multi_tokenizer_mixin, "perf_counter", lambda: now),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                async for message in multi_tokenizer_mixin._router_messages(
+                    None, histogram
+                ):
+                    now += 1
+                    if message == 10:
+                        continue
+                    now += 1
+
+        observations = []
+        asyncio.run(route(SimpleNamespace(observe=observations.append)))
+        self.assertEqual(observations, [1, 2])
+
+    def test_router_message_counts_by_direction(self):
+        from prometheus_client import REGISTRY
+
+        def count(direction):
+            return (
+                REGISTRY.get_sample_value(
+                    "sglang:tokenizer_router_processing_seconds_count",
+                    {"direction": direction},
+                )
+                or 0
+            )
+
+        for enabled in (True, False):
+            with self.subTest(enable_metrics=enabled):
+                messages = {
+                    "from-worker": [
+                        TokenizerWorkerRegistrationReq(worker_ipc_name="a"),
+                        TokenizerWorkerRegistrationReq(worker_ipc_name="b"),
+                    ],
+                    "tokenizer-replies": [AbortReq(rid="r", http_worker_ipc="a")],
+                }
+                ready = asyncio.Event()
+                drained = threading.Event()
+
+                async def receive(socket):
+                    await ready.wait()
+                    if messages[socket]:
+                        return messages[socket].pop()
+                    del messages[socket]
+                    if not messages:
+                        drained.set()
+                    await asyncio.Event().wait()
+
+                forward, backward = count("forward"), count("backward")
+                with _tokenizer_router(
+                    receive, MagicMock(), enable_metrics=enabled
+                ) as router:
+                    router._loop.call_soon_threadsafe(ready.set)
+                    self.assertTrue(drained.wait(timeout=5))
+                self.assertEqual(count("forward") - forward, 2 if enabled else 0)
+                self.assertEqual(count("backward") - backward, 1 if enabled else 0)
+
     def test_tokenizer_router_loop_failure_kills_the_server(self):
         """A failure in either router loop takes the whole server down; it must
         not leave a live server that no longer forwards requests or outputs."""
-        port_args = SimpleNamespace(
-            tokenizer_ipc_name="from-detokenizer",
-            scheduler_input_ipc_name="to-scheduler",
-            tokenizer_worker_ipc_name="from-worker",
-            instance_id="test",
-        )
-        for failing_socket in ("from-worker", "from-detokenizer"):
+        for failing_socket in ("from-worker", "tokenizer-replies"):
             with self.subTest(failing_socket=failing_socket):
                 killed = threading.Event()
                 kill_calls = []
@@ -217,38 +326,8 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         raise RuntimeError("recv failed")
                     await asyncio.Event().wait()
 
-                with (
-                    patch.multiple(
-                        multi_tokenizer_mixin,
-                        get_observability=MagicMock(
-                            return_value=SimpleNamespace(enable_trace=False)
-                        ),
-                        get_zmq_socket=lambda context, socket_type, endpoint, bind: (
-                            endpoint
-                        ),
-                        zmq_reader_owner=lambda caller: False,
-                        start_disagg_service=lambda: None,
-                        async_sock_recv=fake_recv,
-                        kill_process_tree=fake_kill,
-                        get_parallel=MagicMock(),
-                        get_serving=MagicMock(
-                            return_value=SimpleNamespace(tokenizer_worker_num=2)
-                        ),
-                        PushedToRanks=MagicMock(),
-                        UnsentToRanks=MagicMock(),
-                    ),
-                    # The handler exits the router thread after the kill.
-                    patch.object(multi_tokenizer_mixin.sys, "exit"),
-                ):
-                    router = MultiTokenizerRouter(MagicMock(), port_args)
-                    try:
-                        self.assertTrue(killed.wait(timeout=5))
-                    finally:
-                        asyncio.run_coroutine_threadsafe(
-                            _cancel_loop_tasks(), router._loop
-                        ).result(timeout=5)
-                        router._loop.call_soon_threadsafe(router._loop.stop)
-                        router._thread.join(timeout=5)
+                with _tokenizer_router(fake_recv, fake_kill, enable_metrics=False):
+                    self.assertTrue(killed.wait(timeout=5))
 
                 self.assertEqual(kill_calls, [(os.getpid(), True)])
 
