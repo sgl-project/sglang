@@ -11,8 +11,10 @@ from transformers import PretrainedConfig
 
 from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
+    configure_minimax_m3_dspark,
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.model_loader.loader import post_load_weights
 from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
@@ -22,7 +24,7 @@ from sglang.srt.models.minimax_m3 import (
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
 from sglang.srt.models.minimax_vl_common import MiniMaxVLVisionModel
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
-from sglang.srt.runtime_context import get_parallel, override_platform
+from sglang.srt.runtime_context import get_context, get_parallel, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -70,6 +72,18 @@ def draft_config():
             "quantization_config": {"quant_method": "minimax_m3_nvfp4"},
             "text_config": {
                 "model_type": "",
+                "vocab_size": 64,
+                "hidden_size": 32,
+                "head_dim": 8,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "rotary_dim": 8,
+                "rope_theta": 10000,
+                "max_position_embeddings": 128,
+                "sliding_window": 16,
+                "rms_norm_eps": 1e-6,
+                "use_gemma_norm": True,
+                "hidden_act": "silu",
                 "num_hidden_layers": 2,
                 "dflash_config": {
                     "num_hidden_layers": 2,
@@ -163,6 +177,20 @@ class TestMiniMaxM31Rocm(CustomTestCase):
         self.assertEqual(
             model.load_weights(fc + shards), {"fc.weight", "attn.qkv_proj.weight"}
         )
+
+
+class TestMiniMaxM31DSparkDraft(CustomTestCase):
+    def test_draft_runs_the_hook_of_loaders_that_skip_load_weights(self):
+        """Dummy and pre-sharded loads fill the parameters themselves, then call
+        post_load_weights; the draft raised there and the server never started."""
+        config = configure_minimax_m3_dspark(draft_config())
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(tp_size=1, attn_tp_size=1, attn_tp_rank=0),
+            torch.device("meta"),
+        ):
+            model = DSparkMiniMaxDraftModel(config)
+        post_load_weights(model)
 
 
 class CaptureLayer(nn.Module):
