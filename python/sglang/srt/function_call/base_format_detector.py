@@ -60,6 +60,9 @@ class BaseFormatDetector(ABC):
         self.eot_token = ""
         self.tool_call_separator = ", "
 
+    def observe_output_ids(self, token_ids: Optional[List[int]]) -> None:
+        """Record newly generated output token IDs before parsing their text."""
+
     def _get_tool_indices(self, tools: List[Tool]) -> Dict[str, int]:
         """
         Get a mapping of tool names to their indices in the tools list.

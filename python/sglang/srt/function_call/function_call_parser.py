@@ -178,6 +178,24 @@ class FunctionCallParser:
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
         self._required_tool_parser = detector.get_required_tool_parser(tool_choice)
         self.detector = self._required_tool_parser or detector
+        self._seen_output_ids = 0
+
+    def observe_stream_output_ids(
+        self,
+        output_ids: Optional[Sequence[int]],
+        *,
+        cumulative: bool = False,
+    ) -> None:
+        """Feed output token IDs for the next streaming chunk."""
+        if not output_ids:
+            return
+        if cumulative:
+            new_ids = list(output_ids[self._seen_output_ids :])
+            self._seen_output_ids = len(output_ids)
+        else:
+            new_ids = list(output_ids)
+        if new_ids:
+            self.detector.observe_output_ids(new_ids)
 
     def owns_tool_format(self) -> bool:
         return (
@@ -202,7 +220,11 @@ class FunctionCallParser:
         return self.detector.has_tool_call(text)
 
     def parse_non_stream(
-        self, full_text: str, *, preserve_incomplete: bool = False
+        self,
+        full_text: str,
+        *,
+        preserve_incomplete: bool = False,
+        output_ids: Optional[Sequence[int]] = None,
     ) -> Tuple[str, list[ToolCallItem]]:
         """
         One-time parsing of the full text to extract tool calls.
@@ -211,6 +233,8 @@ class FunctionCallParser:
             full_text: The complete text to parse
             preserve_incomplete: Keep a call that a response-template parser
                 recognized but the text cut off, as streaming does
+            output_ids: Optional generated token IDs for detectors that gate
+                control tokens by token ID
 
         Returns:
             A tuple containing:
@@ -219,6 +243,8 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return full_text, []
+        if output_ids is not None:
+            self.detector.observe_output_ids(list(output_ids))
         if preserve_incomplete and isinstance(
             self.detector, ResponseTemplateToolDetector
         ):
@@ -248,6 +274,8 @@ class FunctionCallParser:
         finished: bool = False,
         finish_reason: Optional[dict] = None,
         stop_token_ids: Optional[Sequence[int]] = None,
+        output_ids: Optional[Sequence[int]] = None,
+        cumulative_output_ids: bool = False,
     ) -> list[Tuple[str, list[ToolCallItem]]]:
         """Parse a streamed chunk into (normal_text, calls) segments.
 
@@ -256,6 +284,8 @@ class FunctionCallParser:
         """
         if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
+        if output_ids is not None:
+            self.observe_stream_output_ids(output_ids, cumulative=cumulative_output_ids)
         results = self.detector.parse_streaming_segments(chunk_text, self.tools)
         if finished:
             results.extend(self.detector.finish_streaming_segments(self.tools))
@@ -265,7 +295,13 @@ class FunctionCallParser:
                 )
         return [(result.normal_text, result.calls) for result in results]
 
-    def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
+    def parse_stream_chunk(
+        self,
+        chunk_text: str,
+        *,
+        output_ids: Optional[Sequence[int]] = None,
+        cumulative_output_ids: bool = False,
+    ) -> Tuple[str, list[ToolCallItem]]:
         """
         Streaming incremental parsing of chunks of text as they arrive.
 
@@ -274,6 +310,10 @@ class FunctionCallParser:
 
         Args:
             chunk_text: The new chunk of text to parse
+            output_ids: Optional generated token IDs for this chunk (or
+                cumulative sequence when ``cumulative_output_ids=True``)
+            cumulative_output_ids: Whether ``output_ids`` contains all IDs
+                generated so far rather than only the new chunk's IDs
 
         Returns:
             A tuple containing:
@@ -281,7 +321,11 @@ class FunctionCallParser:
             - A list of tool calls parsed from the chunk
         """
         normal_text, calls = "", []
-        for text, segment_calls in self.parse_stream_segments(chunk_text):
+        for text, segment_calls in self.parse_stream_segments(
+            chunk_text,
+            output_ids=output_ids,
+            cumulative_output_ids=cumulative_output_ids,
+        ):
             normal_text += text
             calls.extend(segment_calls)
         return normal_text, calls

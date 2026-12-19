@@ -1447,5 +1447,337 @@ def test_auto_tool_choice_without_strict_tools_installs_no_grammar():
     assert parser.detector.parses_required_natively()
 
 
+class _FakeQwen4Tokenizer:
+    """Minimal tokenizer mirroring Qwen4's control tokens vs ordinary BPE pieces."""
+
+    TOOL_CALL_OPEN_ID = 248058
+    TOOL_CALL_CLOSE_ID = 248059
+    THINK_END_ID = 248069
+
+    def __init__(self, *, include_open: bool = True, include_close: bool = True):
+        self._id_to_piece: dict[int, str | bytes] = {
+            self.TOOL_CALL_OPEN_ID: "<tool_call>",
+            self.TOOL_CALL_CLOSE_ID: "</tool_call>",
+            self.THINK_END_ID: "</think>",
+            1: "<",
+            2: "tool",
+            3: "_call",
+            4: ">",
+            5: "</",
+            6: "Here is an example:\n```xml\n",
+            7: "\n<function=ping>\n</function>\n",
+            8: "\n```\n",
+            9: "\n<function=test_fn>\n<parameter=s>\nhello\n</parameter>\n</function>\n",
+            10: "\n<function=write_file>\n<parameter=path>\ndoc.md\n</parameter>\n"
+            "<parameter=content>\nExample:\n",
+            11: "\n</parameter>\n</function>\n",
+            12: "Let me think about ",
+            13: " first.",
+            14: "a",
+            15: b"\xe4\xb8",  # first 2 bytes of UTF-8 '中'
+            16: b"\xad",  # final byte of UTF-8 '中'
+            17: "b",
+            18: "\n<function=ping>",
+            19: "Done.",
+        }
+        self._special: dict[str, int] = {"</think>": self.THINK_END_ID}
+        if include_open:
+            self._special["<tool_call>"] = self.TOOL_CALL_OPEN_ID
+        if include_close:
+            self._special["</tool_call>"] = self.TOOL_CALL_CLOSE_ID
+
+    def convert_tokens_to_ids(self, token: str):
+        return self._special.get(token)
+
+    def convert_ids_to_tokens(self, token_id: int):
+        piece = self._id_to_piece.get(token_id)
+        return piece if isinstance(piece, str) else None
+
+    def decode(
+        self,
+        token_ids: list[int],
+        skip_special_tokens: bool = False,
+        spaces_between_special_tokens: bool = False,
+    ) -> str:
+        del spaces_between_special_tokens
+        buf = bytearray()
+        for tid in token_ids:
+            if skip_special_tokens and tid in (
+                self.TOOL_CALL_OPEN_ID,
+                self.TOOL_CALL_CLOSE_ID,
+                self.THINK_END_ID,
+            ):
+                continue
+            piece = self._id_to_piece[tid]
+            if isinstance(piece, bytes):
+                buf.extend(piece)
+            else:
+                buf.extend(piece.encode("utf-8"))
+        return buf.decode("utf-8", errors="replace")
+
+
+def _stream_with_ids(
+    tokenizer: _FakeQwen4Tokenizer,
+    token_ids: list[int],
+    cuts: list[int],
+    *,
+    cumulative: bool = False,
+    tools: list[Tool] = TOOLS,
+    strip_reasoning: bool = False,
+):
+    parser = FunctionCallParser(tools, "qwen4", tokenizer=tokenizer)
+    seen: list[int] = []
+    emitted_text = ""
+    in_reasoning = strip_reasoning
+    normal_text, names, arguments = "", {}, {}
+    for a, b in zip([0, *cuts], [*cuts, len(token_ids)]):
+        chunk_ids = token_ids[a:b]
+        seen.extend(chunk_ids)
+        full_text = tokenizer.decode(seen)
+        # Mimic incremental detokenizer holding back trailing replacement chars.
+        if full_text.endswith("\ufffd"):
+            delta = ""
+        else:
+            delta = full_text[len(emitted_text) :]
+            emitted_text = full_text
+        if in_reasoning:
+            if "</think>" in delta:
+                _, _, delta = delta.partition("</think>")
+                in_reasoning = False
+            else:
+                delta = ""
+        chunk_text, calls = parser.parse_stream_chunk(
+            delta,
+            output_ids=list(seen) if cumulative else chunk_ids,
+            cumulative_output_ids=cumulative,
+        )
+        normal_text += chunk_text
+        for call in calls:
+            names.setdefault(call.tool_index, call.name)
+            arguments[call.tool_index] = (
+                arguments.get(call.tool_index, "") + call.parameters
+            )
+    end_text, end_calls = parser.parse_stream_end()
+    normal_text += end_text
+    for call in end_calls:
+        names.setdefault(call.tool_index, call.name)
+        arguments[call.tool_index] = (
+            arguments.get(call.tool_index, "") + call.parameters
+        )
+    return (
+        normal_text,
+        [(names[index], _arguments(arguments[index])) for index in sorted(arguments)],
+        _dropped(parser),
+    )
+
+
+def test_quoted_tool_call_ignored_when_output_ids_provided():
+    """Ordinary BPE tokens spelling <tool_call> stay normal text; only the
+    control token ID opens (and closes) a real tool call across all chunkings."""
+    tok = _FakeQwen4Tokenizer()
+    spelled_open = [1, 2, 3, 4]
+    spelled_close = [5, 2, 3, 4]
+
+    # Negative control: without output_ids, legacy string matching parses the
+    # quoted example as a real call (reproduces #57895).
+    quoted_only_ids = [6, *spelled_open, 7, *spelled_close, 8]
+    quoted_only_text = tok.decode(quoted_only_ids)
+    assert _non_stream(quoted_only_text) == (
+        "Here is an example:\n```xml\n\n```\n",
+        [("ping", {})],
+        None,
+    )
+
+    cases = [
+        # Quoted <tool_call> in fenced block: stays prose, zero calls.
+        (quoted_only_ids, quoted_only_text, [], None),
+        # Real control-token <tool_call> is parsed normally.
+        (
+            [tok.TOOL_CALL_OPEN_ID, 9, tok.TOOL_CALL_CLOSE_ID],
+            "",
+            [("test_fn", {"s": "hello"})],
+            None,
+        ),
+        # Quoted <tool_call> followed by real <tool_call>.
+        (
+            [
+                6,
+                *spelled_open,
+                7,
+                *spelled_close,
+                8,
+                tok.TOOL_CALL_OPEN_ID,
+                9,
+                tok.TOOL_CALL_CLOSE_ID,
+            ],
+            quoted_only_text,
+            [("test_fn", {"s": "hello"})],
+            None,
+        ),
+        # Spelled <tool_call> immediately adjacent to real <tool_call>.
+        (
+            [*spelled_open, tok.TOOL_CALL_OPEN_ID, 7, tok.TOOL_CALL_CLOSE_ID],
+            "<tool_call>",
+            [("ping", {})],
+            None,
+        ),
+        # Quoted full call (including spelled </function>\n</tool_call>) inside
+        # a real call's parameter value does not prematurely close the real call.
+        (
+            [
+                tok.TOOL_CALL_OPEN_ID,
+                10,
+                *spelled_open,
+                7,
+                *spelled_close,
+                11,
+                tok.TOOL_CALL_CLOSE_ID,
+            ],
+            "",
+            [
+                (
+                    "write_file",
+                    {
+                        "path": "doc.md",
+                        "content": "Example:\n<tool_call>\n<function=ping>\n</function>\n</tool_call>",
+                    },
+                )
+            ],
+            None,
+        ),
+        # Multi-byte UTF-8 character straddling chunk boundary before real call.
+        (
+            [14, 15, 16, tok.TOOL_CALL_OPEN_ID, 7, tok.TOOL_CALL_CLOSE_ID, 17],
+            "a中b",
+            [("ping", {})],
+            None,
+        ),
+        # Multi-byte UTF-8 character before quoted call.
+        (
+            [14, 15, 16, *spelled_open, 7, *spelled_close, 17],
+            "a中<tool_call>\n<function=ping>\n</function>\n</tool_call>b",
+            [],
+            None,
+        ),
+        # Truncated quoted <tool_call> at end of output is prose, not incomplete.
+        (
+            [*spelled_open, 18],
+            "<tool_call>\n<function=ping>",
+            [],
+            None,
+        ),
+        # Truncated real control <tool_call> at end of output is incomplete.
+        (
+            [tok.TOOL_CALL_OPEN_ID, 18],
+            "",
+            [],
+            INCOMPLETE,
+        ),
+    ]
+
+    for token_ids, expected_text, expected_calls, expected_error in cases:
+        full_text = tok.decode(token_ids)
+        parser = FunctionCallParser(TOOLS, "qwen4", tokenizer=tok)
+        normal_text, calls = parser.parse_non_stream(full_text, output_ids=token_ids)
+        assert (
+            normal_text,
+            [(c.name, _arguments(c.parameters)) for c in calls],
+            _dropped(parser),
+        ) == (expected_text, expected_calls, expected_error)
+
+        chunkings = [
+            [],
+            list(range(1, len(token_ids))),
+            list(range(2, len(token_ids), 2)),
+            *([cut] for cut in range(1, len(token_ids))),
+        ]
+        for cumulative in (False, True):
+            for cuts in chunkings:
+                assert _stream_with_ids(
+                    tok, token_ids, cuts, cumulative=cumulative
+                ) == (expected_text, expected_calls, expected_error)
+
+
+def test_control_token_gating_with_stripped_reasoning_prefix():
+    """When reasoning_parser strips <think>...</think> before tool parsing,
+    output_ids still include the reasoning tokens and alignment stays exact."""
+    tok = _FakeQwen4Tokenizer()
+    spelled_open = [1, 2, 3, 4]
+    spelled_close = [5, 2, 3, 4]
+
+    # Reasoning mentions <tool_call> (even a control token), then answer has
+    # a quoted example followed by a real tool call.
+    token_ids = [
+        12,
+        *spelled_open,
+        tok.TOOL_CALL_OPEN_ID,
+        13,
+        tok.THINK_END_ID,
+        6,
+        *spelled_open,
+        7,
+        *spelled_close,
+        8,
+        tok.TOOL_CALL_OPEN_ID,
+        9,
+        tok.TOOL_CALL_CLOSE_ID,
+    ]
+    full_text = tok.decode(token_ids)
+    _, _, answer_text = full_text.partition("</think>")
+    expected_text = tok.decode([6, *spelled_open, 7, *spelled_close, 8])
+    expected_calls = [("test_fn", {"s": "hello"})]
+
+    parser = FunctionCallParser(TOOLS, "qwen4", tokenizer=tok)
+    normal_text, calls = parser.parse_non_stream(answer_text, output_ids=token_ids)
+    assert (
+        normal_text,
+        [(c.name, _arguments(c.parameters)) for c in calls],
+        _dropped(parser),
+    ) == (expected_text, expected_calls, None)
+
+    for cumulative in (False, True):
+        for cuts in ([], list(range(1, len(token_ids))), [4, 5, 10]):
+            assert _stream_with_ids(
+                tok, token_ids, cuts, cumulative=cumulative, strip_reasoning=True
+            ) == (expected_text, expected_calls, None)
+
+
+def test_spelled_tool_call_streams_without_holdback():
+    """With output_ids, ordinary pieces spelling <tool_call> emit immediately."""
+    tok = _FakeQwen4Tokenizer()
+    parser = FunctionCallParser(TOOLS, "qwen4", tokenizer=tok)
+    assert parser.parse_stream_chunk("<", output_ids=[1]) == ("<", [])
+    assert parser.parse_stream_chunk("tool", output_ids=[2]) == ("tool", [])
+    assert parser.parse_stream_chunk("_call", output_ids=[3]) == ("_call", [])
+    assert parser.parse_stream_chunk(">", output_ids=[4]) == (">", [])
+    assert parser.parse_stream_chunk(
+        "\n<function=ping>\n</function>\n", output_ids=[7]
+    ) == ("\n<function=ping>\n</function>\n", [])
+    assert parser.parse_stream_end() == ("", [])
+
+
+def test_control_token_gating_falls_back_gracefully():
+    """Without control token IDs in the tokenizer or on mismatched text,
+    Qwen4Detector falls back to legacy string matching without error."""
+    tok_no_special = _FakeQwen4Tokenizer(include_open=False, include_close=False)
+    spelled_ids = [1, 2, 3, 4, 7, 5, 2, 3, 4]
+    text = tok_no_special.decode(spelled_ids)
+    parser = FunctionCallParser(TOOLS, "qwen4", tokenizer=tok_no_special)
+    normal_text, calls = parser.parse_non_stream(text, output_ids=spelled_ids)
+    assert (normal_text, [(c.name, _arguments(c.parameters)) for c in calls]) == (
+        "",
+        [("ping", {})],
+    )
+
+    # Mismatched output_ids vs text falls back to string matching cleanly.
+    tok = _FakeQwen4Tokenizer()
+    parser = FunctionCallParser(TOOLS, "qwen4", tokenizer=tok)
+    normal_text, calls = parser.parse_non_stream(text, output_ids=[19])
+    assert (normal_text, [(c.name, _arguments(c.parameters)) for c in calls]) == (
+        "",
+        [("ping", {})],
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

@@ -1735,6 +1735,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    output_ids=output_ids,
                     finish_reason=finish_reason,
                 )
             )
@@ -1754,6 +1755,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        output_ids: Optional[list[int]] = None,
         finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
         """The reasoning, content and calls, and the indices of calls the
@@ -1815,7 +1817,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             if should_try_native and parser.has_tool_call(content):
                 try:
                     content, calls = parser.parse_non_stream(
-                        content, preserve_incomplete=True
+                        content, preserve_incomplete=True, output_ids=output_ids
                     )
                     parser.raise_for_unparsed_call(finish_reason)
                     incomplete_calls = _incomplete_tool_call_indices(parser)
@@ -3722,6 +3724,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                         generated = "".join(generated_parts) if incremental else text
                         delta = self._settle_response_template_stop(
                             delta, finish_reason, request, generated
+                        )
+                    if isinstance(tool_parser, FunctionCallParser):
+                        tool_parser.observe_stream_output_ids(
+                            chunk.get("output_ids"), cumulative=not incremental
                         )
                     if not delta and finish_reason is None:
                         continue
