@@ -286,8 +286,10 @@ def force_prefill_selection(
     selection = torch.where(selection < plan.compress_lens[rows, None], selection, -1)
     inputs.out_raw_indices[:, :topk].index_copy_(0, rows, selection)
     if inputs.out_page_indices is not None:
-        columns = plan.request_starts[rows, None] + selection.clamp_min(0)
-        slots = torch.where(selection >= 0, inputs.k_slots[columns], -1)
+        # A padded pick reads column 0: its request may start past the last column.
+        picked = selection >= 0
+        columns = torch.where(picked, plan.request_starts[rows, None] + selection, 0)
+        slots = torch.where(picked, inputs.k_slots[columns], -1)
         inputs.out_page_indices[:, :topk].index_copy_(0, rows, slots.to(torch.int32))
 
 

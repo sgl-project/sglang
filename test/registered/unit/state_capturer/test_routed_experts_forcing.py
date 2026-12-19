@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -21,7 +22,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.state_capturer import indexer_topk
+from sglang.srt.state_capturer import indexer_topk, routed_experts_forcing
 from sglang.srt.state_capturer.base import BaseTopkCapturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     REFUSED_DISABLED,
@@ -599,7 +600,13 @@ class TestIndexerForcing(CustomTestCase):
         )
         self.assertEqual(batch.forced_rows.tolist(), list(range(9)))
         self.assertIsNone(batch.indexer)
-        with forcing_forward(batch, device="cpu"):
+        sent = engine.selection(torch.arange(9), version=0)
+        group = SimpleNamespace(broadcast=lambda topk, src: topk.copy_(sent))
+        two_ranks = SimpleNamespace(attn_tp_size=2, attn_tp_group=group)
+        with (
+            patch.object(routed_experts_forcing, "get_parallel", lambda: two_ranks),
+            forcing_forward(batch, device="cpu"),
+        ):
             forced = get_forward().routed_experts_forced
             for layer in LAYOUT.moe_layer_ids:
                 ids, weights, logits = engine.gate(torch.arange(10), layer)
@@ -614,10 +621,16 @@ class TestIndexerForcing(CustomTestCase):
             for slot in range(INDEX_LAYERS):
                 rows, topk = forced.indexer_topk(slot)
                 self.assertEqual(rows.tolist(), list(range(9)))
-                self.assertEqual(topk.shape, (9, INDEX_TOPK))
+                self.assertTrue(torch.equal(topk, sent[:, slot]))
         engine.extend(turn1, 0, 10)
         turn1.output_ids.append(98)
         engine.finish(turn1)
+        self.assertEqual(self.held_files(), [])
+
+    def test_no_rows_hold_no_file(self):
+        engine = self.engine()
+        none = torch.empty(0, dtype=torch.int64)
+        self.assertIsNone(engine.forcing._hold_indexer_rows(none))
         self.assertEqual(self.held_files(), [])
 
     def test_unforced_index_layer_fails_the_forward(self):

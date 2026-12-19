@@ -254,6 +254,9 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
         conflicts.append("two- or single-batch overlap")
     if cfg.disaggregation_mode != "null":
         conflicts.append("PD disaggregation")
+    if cfg.enable_encoder_swa_bounded_replay:
+        # It prepends replayed rows to an extend, which the forced rows do not follow.
+        conflicts.append("encoder SWA bounded replay")
     if cfg.true_on_policy_contract is not None:
         # Some models (e.g. Qwen3-MoE) then pick experts with torch.topk, outside select_experts.
         conflicts.append("a true-on-policy contract")

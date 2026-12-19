@@ -29,19 +29,23 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 UNFORCED = 9
 
 
-def _inputs(*, ratio=1, pages=True, req_rows=True):
-    """Two requests of 6 and 5 tokens extend their last 4 and 3 positions."""
-    seq_lens, rows_per_request = [6, 5], [4, 3]
+def _inputs(*, ratio=1, pages=True, req_rows=True, second=(5, 3)):
+    """Two requests extend their last positions: 4 of 6 tokens, and by default 3
+    of 5 tokens."""
+    seq_lens, rows_per_request = [6, second[0]], [4, second[1]]
     columns = sum(n // ratio for n in seq_lens)
+    positions = [
+        p for n, rows in zip(seq_lens, rows_per_request) for p in range(n - rows, n)
+    ]
     return PrefillInputs(
         indexer=None,
         layer_id=3,
         compress_ratio=ratio,
         freqs_cis=None,
-        x=torch.zeros((7, 1)),
+        x=torch.zeros((len(positions), 1)),
         q_lora=None,
-        positions=torch.tensor([2, 3, 4, 5, 2, 3, 4]),
-        req_rows=torch.tensor([0, 0, 0, 0, 1, 1, 1]) if req_rows else None,
+        positions=torch.tensor(positions),
+        req_rows=(torch.tensor([0] * 4 + [1] * second[1]) if req_rows else None),
         req_pool_indices=torch.tensor([0, 1]),
         k_slots=100 + 3 * torch.arange(columns),
         index_plans={},
@@ -49,9 +53,11 @@ def _inputs(*, ratio=1, pages=True, req_rows=True):
         seq_lens_cpu=seq_lens,
         rows_per_request=rows_per_request,
         rows_per_request_device=torch.tensor(rows_per_request, dtype=torch.int32),
-        out_raw_indices=torch.full((7, 4), UNFORCED, dtype=torch.int32),
+        out_raw_indices=torch.full((len(positions), 4), UNFORCED, dtype=torch.int32),
         out_page_indices=(
-            torch.full((7, 4), UNFORCED, dtype=torch.int32) if pages else None
+            torch.full((len(positions), 4), UNFORCED, dtype=torch.int32)
+            if pages
+            else None
         ),
     )
 
@@ -83,6 +89,17 @@ class TestForcePrefillSelection(CustomTestCase):
         force_prefill_selection(inputs, rows, selection)
         self.assertEqual(inputs.out_raw_indices[0].tolist(), [0, -1, -1, -1])
         self.assertEqual(inputs.out_raw_indices[3].tolist(), [2, 0, 1, -1])
+
+    def test_padded_picks_of_a_request_without_columns_read_no_slot(self):
+        """At ratio 2 a one-token request sees no position, and its columns start
+        past the batch's last one."""
+        inputs = _inputs(ratio=2, second=(1, 1))
+        rows = torch.tensor([3, 4])  # request 0 at position 5, request 1 at position 0
+        selection = torch.tensor([[2, 0, -1, -1], [-1] * 4], dtype=torch.int32)
+        force_prefill_selection(inputs, rows, selection)
+        self.assertEqual(inputs.out_page_indices[3].tolist(), [106, 100, -1, -1])
+        self.assertEqual(inputs.out_page_indices[4].tolist(), [-1] * 4)
+        self.assertEqual(inputs.out_raw_indices[4].tolist(), [-1] * 4)
 
     def test_backend_forces_the_layer_at_its_capture_slot(self):
         backend = object.__new__(DeepseekV4AttnBackend)

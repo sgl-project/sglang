@@ -259,9 +259,13 @@ class RoutedExpertsForcing:
     def _hold_indexer_rows(self, slots: torch.Tensor) -> Optional[FileRows]:
         """The captured indexer rows of ``slots`` in a file of their own; None
         where they are not forced or this rank keeps none."""
-        if self.indexer is None or not self.indexer.has_host_cache:
+        if (
+            self.indexer is None
+            or not self.indexer.has_host_cache
+            or slots.numel() == 0
+        ):
             return None
-        return self.indexer.hold(slots)
+        return self.indexer.hold(slots.to("cpu", torch.int64))
 
     def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request computed past its held rows.
@@ -311,13 +315,12 @@ class RoutedExpertsForcing:
         try:
             if req.routed_experts is None:
                 raise ValueError("no routed experts were collected")
-            slots = req_to_token[
-                req.kv.req_pool_idx, state.force_len : len(tokens) - 1
-            ].to("cpu", torch.int64)
             own = RouteSegment(
                 start=state.force_len,
                 routes=self.layout.narrow(np.asarray(req.routed_experts)),
-                indexer=self._hold_indexer_rows(slots),
+                indexer=self._hold_indexer_rows(
+                    req_to_token[req.kv.req_pool_idx, state.force_len : len(tokens) - 1]
+                ),
             )
             rows = state.held.truncated(state.force_len).extended(own)
             if self.store.commit(

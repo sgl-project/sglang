@@ -357,9 +357,9 @@ class TestHeldRoutesStore(CustomTestCase):
             del admission, rows, cut
             gc.collect()
             # "b" went with its last reference; its two kept rows are in a copy.
-            a, copy, c = sorted(os.listdir(directory))
+            a, c, copy = sorted(os.listdir(directory))
             self.assertEqual((a, c), ("a", "c"))
-            self.assertRegex(copy, r"^b\.\d+$")
+            self.assertRegex(copy, r"^copy\d+\.rows$")
             kept = store.admit("s", token_ids=tokens, force_len=11).rows
             np.testing.assert_array_equal(
                 np.concatenate([np.asarray(s.indexer) for s in kept.segments]).ravel(),
@@ -368,6 +368,15 @@ class TestHeldRoutesStore(CustomTestCase):
             del kept, store
             gc.collect()
             self.assertEqual(os.listdir(directory), [])
+
+            # A copy that is cut again is copied to a name of its own, not a longer one.
+            rows = indexer_rows("d", 0, 8)
+            for n in range(7, 0, -1):
+                rows = rows[:n].owning()
+                self.assertRegex(os.path.basename(rows.span[0]), r"^copy\d+\.rows$")
+                gc.collect()
+                self.assertEqual(len(os.listdir(directory)), 1)
+            np.testing.assert_array_equal(np.asarray(rows).ravel(), np.arange(4))
 
 
 class TestForcingBatch(CustomTestCase):

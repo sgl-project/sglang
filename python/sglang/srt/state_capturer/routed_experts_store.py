@@ -88,7 +88,9 @@ class FileRows:
         """These rows in a file of their own, next to the one they are a view of."""
         if self.base is None:
             return self
-        path = f"{self._file.path}.{next(_FILE_COPIES)}"
+        path = os.path.join(
+            os.path.dirname(self._file.path), f"copy{next(_FILE_COPIES)}.rows"
+        )
         return FileRows(_RowsFile.write(path, np.asarray(self)), 0, len(self))
 
     def __len__(self) -> int:

@@ -4822,7 +4822,6 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
         self._check(tp_size=2, ep_size=2)
         # With attention TP 1, an all-to-all backend still routes whole batches.
         self._check(moe_a2a_backend="deepep")
-        # Indexer rows are held and returned across retracts, not forced.
         self._check(enable_return_indexer_topk=True)
         self._check(enable_routed_experts_forcing=False, dp_size=2)
 
@@ -4845,6 +4844,10 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
             ("speculative decoding", {"speculative_algorithm": "EAGLE"}),
             ("batch overlap", {"enable_single_batch_overlap": True}),
             ("PD disaggregation", {"disaggregation_mode": "prefill"}),
+            (
+                "encoder SWA bounded replay",
+                {"enable_encoder_swa_bounded_replay": True},
+            ),
             ("true-on-policy contract", {"true_on_policy_contract": "fsdp"}),
             (split, {"tp_size": 2, "moe_a2a_backend": "deepep"}),
             (split, {"tp_size": 2, "enable_attn_tp_input_scattered": True}),
