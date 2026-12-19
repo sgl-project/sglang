@@ -70,7 +70,10 @@ def _check_fp8_transformer(server_args: ServerArgs, path: str) -> None:
 
     # The same lookup picks the Base or Turbo sampling defaults.
     model_info = get_model_info(
-        server_args.model_path, server_args.backend, server_args.model_id
+        server_args.model_path,
+        server_args.backend,
+        server_args.model_id,
+        revision=getattr(server_args, "revision", None),
     )
     if (
         model_info is None

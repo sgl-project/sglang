@@ -57,7 +57,10 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
-from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.static_kv_storage import (
+    has_per_token_kv_scales,
+    kv_storage_of,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multimodal.cache.prefix_identity import (
@@ -144,6 +147,7 @@ def prepare_hicache_staging(
                     layout=memory.hicache_mem_layout,
                     use_mla=is_mla,
                     draft_layer_num=len(packed_drafts),
+                    buffer_info=info,
                 ).page_unified_layout
                 assert geometry is not None
                 layer_num = geometry.layer_num
@@ -299,6 +303,9 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
                     and full_tokens_per_layer > 0
                 )
             )
+            # The MHA host pool rejects the TOKEN scale layout (FP4), so those
+            # pools use the cpu_tensor backup.
+            and not has_per_token_kv_scales(kv_cache)
         )
         schedule = get_schedule()
         priority_preemption = (
@@ -395,16 +402,12 @@ def validate_decode_radix_cache(
             "device-resident cache and is incompatible with "
             "--enable-hierarchical-cache."
         )
-    # DeepSeek-V4 qualifies only on the unified KV layout (bf16 or fp8 rows): its
-    # SWA ring and c128 state are request-scoped and always transferred whole, so
-    # the tree shares only the compressed full-attention pages.
     if getattr(model_config, "is_compressed_kv_arch", False) and not getattr(
-        token_to_kv_pool, "_unified_kv", False
+        token_to_kv_pool, "supports_decode_radix_cache", False
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache with DeepSeek-V4 "
-            "requires the unified KV layout "
-            "(SGLANG_HACK_FLASHMLA_BACKEND=unified_kv_triton)."
+            "requires a KV layout that supports sharing prefix pages."
         )
     if model_config.is_hybrid_swa_compress:
         raise ValueError(
@@ -605,7 +608,8 @@ def build_kv_cache(
         tree_cache.validate_retraction_host_capacity()
 
     embedding_cache_size = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
-    init_mm_embedding_cache(embedding_cache_size * 1024 * 1024)
+    host_cache_size = envs.SGLANG_VLM_HOST_CACHE_SIZE_MB.get()
+    init_mm_embedding_cache(embedding_cache_size << 20, host_cache_size << 20)
 
     return KVCacheBuildResult(
         is_hybrid_swa=is_hybrid_swa,

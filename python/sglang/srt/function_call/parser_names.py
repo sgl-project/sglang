@@ -17,6 +17,7 @@ TOOL_CALL_PARSER_NAMES = [
     "deepseekv4",
     "deepseekv41",
     "dots",
+    "ergo",
     "ernie55",
     "glm",
     "glm47",
@@ -58,4 +59,5 @@ TOOL_CALL_PARSER_NAMES = [
     "iquest_q1",
     "response_template",
     "xing4_0",
+    "zyphra_xml",
 ]
