@@ -792,6 +792,17 @@ def get_num_indexer_layers(config) -> int:
     return getattr(config, "num_indexer_layers", 0)
 
 
+def get_indexer_capture_shape(hf_text_config, device: str) -> Optional[tuple[int, int]]:
+    """Return the layer count and width only for a wired indexer producer."""
+    if device not in ("cuda", "npu"):
+        return None
+    layers = get_num_indexer_layers(hf_text_config)
+    width = _hf_attr(hf_text_config, "index_topk")
+    if layers <= 0 or width is None or width <= 0:
+        return None
+    return layers, width
+
+
 class ModelConfig:
     def __init__(
         self,

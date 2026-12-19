@@ -391,6 +391,66 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def check_indexer_topk_capture_compat(cfg: Any, hf_text_config: Any) -> None:
+    """Refuse the layouts where indexer top-k capture would return wrong rows."""
+    from sglang.srt.configs.model_config import get_indexer_capture_shape
+
+    if get_indexer_capture_shape(hf_text_config, cfg.device) is None:
+        return
+    unsupported = [
+        f"{layout} ({reason})"
+        for layout, on, reason in (
+            (
+                "pipeline parallelism",
+                cfg.pp_size > 1,
+                "each stage captures only its own layers",
+            ),
+            (
+                "context parallelism",
+                cfg.attn_cp_size > 1,
+                "each rank captures only its own token shard",
+            ),
+            (
+                "--enable-two-batch-overlap",
+                cfg.enable_two_batch_overlap,
+                "both half-batches write the same capture rows",
+            ),
+            (
+                "PD disaggregation",
+                cfg.disaggregation_mode != "null",
+                "the decode server receives the prompt's KV without running its indexer",
+            ),
+            (
+                "--enable-hierarchical-cache",
+                cfg.enable_hierarchical_cache,
+                "a prefix loaded back from the host tier lands in slots that hold "
+                "another request's rows",
+            ),
+            (
+                "--enable-unified-cache-external-linker",
+                cfg.enable_unified_cache_external_linker,
+                "external KV transfers omit the captured indexer rows",
+            ),
+            (
+                "--enable-lmcache",
+                cfg.enable_lmcache,
+                "LMCache restores KV without the captured indexer rows",
+            ),
+            (
+                "FlexKV",
+                cfg.enable_flexkv or cfg.radix_cache_backend == "flexkv",
+                "FlexKV restores KV without the captured indexer rows",
+            ),
+        )
+        if on
+    ]
+    if unsupported:
+        raise ValueError(
+            "--enable-return-indexer-topk is not supported with "
+            f"{'; '.join(unsupported)}."
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -450,6 +510,13 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+    if cfg.enable_return_indexer_topk and cfg.model_path.lower() not in (
+        "none",
+        "dummy",
+    ):
+        check_indexer_topk_capture_compat(
+            cfg, model_config_of(server_args).hf_text_config
+        )
 
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (
