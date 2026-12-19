@@ -7936,6 +7936,18 @@ class Scheduler(
         return self._run_lora_update(self.tp_worker.unload_lora_adapter, recv_req)
 
     def _run_lora_update(self, update: Callable, recv_req) -> LoRAUpdateOutput:
+        pp_group = getattr(self, "pp_group", None)
+        is_first_pp_rank = getattr(pp_group, "is_first_rank", True)
+        is_last_pp_rank = getattr(pp_group, "is_last_rank", True)
+        if not is_first_pp_rank:
+            first_stage_ok = self._pp_recv_stage0_verdict()
+            if not first_stage_ok:
+                # The first stage already failed and replied; skip the update on
+                # later stages instead of crashing or mutating adapter state.
+                if not is_last_pp_rank:
+                    self._pp_send_stage0_verdict(False)
+                return LoRAUpdateOutput(success=False)
+
         try:
             result = update(recv_req)
         except Exception as e:
@@ -7945,16 +7957,20 @@ class Scheduler(
         results = control_request_all_gather_object(result)
         failed = [r for r in results if not r.success]
         if not failed:
+            if not is_last_pp_rank:
+                self._pp_send_stage0_verdict(True)
             return result
         error_message = " | ".join(
             dict.fromkeys(r.error_message for r in failed if r.error_message)
         )
-        if not self.pp_group.is_first_rank:
-            # Only the first stage replies, so a later stage's failure would go
-            # unreported; stop the server instead.
+        if not is_first_pp_rank:
+            # The first stage already succeeded and replied, so a later stage's
+            # failure would go unreported; stop the server instead.
             raise RuntimeError(
                 f"{type(recv_req).__name__} failed on a later PP stage: {error_message}"
             )
+        if not is_last_pp_rank:
+            self._pp_send_stage0_verdict(False)
         loaded_adapters = {}
         for r in results:
             loaded_adapters.update(r.loaded_adapters or {})

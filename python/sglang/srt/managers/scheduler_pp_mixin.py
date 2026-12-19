@@ -1378,6 +1378,19 @@ class SchedulerPPMixin:
             self.send_control_output(verdict, recv_req)
         self._pp_reqs_awaiting_verdict = ()
 
+    def _pp_recv_stage0_verdict(self: Scheduler) -> bool:
+        """Receive whether the first PP stage succeeded on a one-way control op."""
+        (first_stage_ok,) = self._pp_recv_pyobj_from_prev_stage(tag=_VERDICT_TAG)
+        return first_stage_ok
+
+    def _pp_send_stage0_verdict(self: Scheduler, first_stage_ok: bool) -> None:
+        """Forward the first PP stage's outcome to the next stage without blocking."""
+        self._pp_verdict_send_work += self._pp_send_pyobj_to_next_stage(
+            [first_stage_ok],
+            async_send=True,
+            tag=_VERDICT_TAG,
+        )
+
     def _pp_recv_pyobj_from_prev_stage(self: Scheduler, tag: int = 0):
         if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
             dp_offset = (
