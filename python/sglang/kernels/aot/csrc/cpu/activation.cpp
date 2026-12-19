@@ -103,6 +103,8 @@ at::Tensor silu_and_mul_cpu(at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return at::empty(sizes, input.options());
   int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
 
@@ -124,6 +126,8 @@ at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return at::empty(sizes, input.options());
   int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
   const float sqrt_2_div_pi = std::sqrt(2.f / M_PI);
@@ -155,6 +159,8 @@ at::Tensor gelu_and_mul_cpu(const at::Tensor& input) {
   int64_t last_dim = input.ndimension() - 1;
   int64_t d = sizes[last_dim] / 2;
   sizes[last_dim] = d;
+  // Keep ahead of the division below: input.size(-1) is 0 for an empty last dim.
+  if (input.numel() == 0) return at::empty(sizes, input.options());
   int64_t num_tokens = input.numel() / input.size(-1);
   at::Tensor out = at::empty(sizes, input.options());
 

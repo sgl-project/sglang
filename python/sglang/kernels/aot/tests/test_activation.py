@@ -37,5 +37,16 @@ def test_fused_gelu_mul(dim, batch_size, seq_len):
     torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize(
+    "op",
+    [sgl_kernel.silu_and_mul, sgl_kernel.gelu_tanh_and_mul, sgl_kernel.gelu_and_mul],
+)
+def test_zero_size_last_dim(op):
+    """A zero-size last dim returns an empty output instead of killing the process."""
+    x = torch.randn(8, 0, dtype=torch.float16, device="cuda")
+    y = op(x)
+    assert y.shape == x.shape and y.dtype == x.dtype
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
