@@ -1,16 +1,26 @@
-"""ROCm part of the inkling override declarations: the gfx950 and MegaMoE guards.
+"""ROCm part of the inkling override declarations: the arch and MegaMoE guards.
 inkling calls it on HIP; it is pure Python and never imports aiter."""
 
 from typing import Any
 
-from sglang.srt.runtime_context import get_platform
+import torch
 
 
 def validate(cfg: Any) -> None:
     """The Inkling2 checks of ROCm."""
-    # its kernels are sized and tuned for gfx950
-    if not get_platform().is_gfx95:
-        raise ValueError("Inkling2 on ROCm requires gfx950 (MI350X / MI355X)")
+    # Tuned for gfx950. gfx942 runs the software expert tiles (the gfx950-only
+    # Gluon / v_cvt_scalef32 paths are gated off there), sized for its 64 KB LDS.
+    # Every visible GPU, so any placement (base GPU, DP replicas, encoder, Ray) is
+    # covered; a node mixing in other ROCm GPUs is refused.
+    archs = [
+        torch.cuda.get_device_properties(i).gcnArchName
+        for i in range(torch.cuda.device_count())
+    ]
+    if not all("gfx95" in arch or "gfx942" in arch for arch in archs):
+        raise ValueError(
+            "Inkling2 on ROCm requires gfx950 (MI350X / MI355X) or "
+            "gfx942 (MI300X / MI325X)"
+        )
     if "megamoe" in (cfg.moe_a2a_backend, cfg.moe_runner_backend):
         raise ValueError(
             "Inkling2's MegaMoE runs DeepGEMM kernels over CUDA symmetric "
