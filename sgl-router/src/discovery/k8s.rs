@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use futures::{Stream, StreamExt};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointSlice};
 use kube::{api::Api, runtime::watcher, Client};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::mpsc;
 
 mod peers;
@@ -87,6 +87,62 @@ fn version_group(es: &EndpointSlice, label: Option<&str>) -> Option<String> {
     (!group.is_empty()).then(|| group.clone())
 }
 
+/// The slice port that carries the worker API, plus a warning when the choice
+/// is a guess or impossible.
+///
+/// The EndpointSlice controller sorts `ports` by a hash of each port, not in
+/// Service spec order, so with several ports `ports[0]` can be any of them.
+///
+/// - `port_name` set: the port of that name. A slice with exactly one port
+///   uses it whatever its name (there is nothing to choose between), and a
+///   slice with no ports uses `30000`, as without a name. Otherwise
+///   `None`: the slice registers no workers rather than guessing.
+/// - `port_name` unset: `ports[0]`, defaulting to `30000` if absent, with a
+///   warning when the slice has more than one port.
+fn worker_port(es: &EndpointSlice, port_name: Option<&str>) -> (Option<i32>, Option<String>) {
+    let ports = es.ports.as_deref().unwrap_or_default();
+    let listed = || {
+        ports
+            .iter()
+            .map(|p| {
+                let number = p.port.map_or_else(|| "?".to_string(), |n| n.to_string());
+                format!("{}={number}", p.name.as_deref().unwrap_or("<unnamed>"))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let Some(name) = port_name else {
+        let port = ports.first().and_then(|p| p.port).unwrap_or(30000);
+        let warning = (ports.len() > 1).then(|| {
+            format!(
+                "EndpointSlice has several ports ({}); using the first, {port}, which is \
+                 not necessarily the first in the Service; set --service-discovery-port-name",
+                listed()
+            )
+        });
+        return (Some(port), warning);
+    };
+    let named = ports
+        .iter()
+        .find(|p| p.name.as_deref() == Some(name))
+        .and_then(|p| p.port);
+    let port = match (named, ports) {
+        (Some(port), _) => Some(port),
+        (None, [only]) => only.port,
+        // No ports at all: the same 30000 default as without a name.
+        (None, []) => Some(30000),
+        _ => None,
+    };
+    let warning = port.is_none().then(|| {
+        format!(
+            "EndpointSlice has no usable port named {name:?} (ports: {}); its endpoints \
+             are not registered",
+            listed()
+        )
+    });
+    (port, warning)
+}
+
 /// Convert an `EndpointSlice` into a list of [`WorkerSpec`]s with the
 /// supplied [`WorkerMode`].
 ///
@@ -94,8 +150,8 @@ fn version_group(es: &EndpointSlice, label: Option<&str>) -> Option<String> {
 /// Per the EndpointSlice API spec, `conditions.ready = None` (absent) means
 /// the endpoint should be considered ready.
 ///
-/// The worker URL is `http://<addr>:<port>` where port comes from
-/// `EndpointSlice.ports[0].port`, defaulting to `30000` if absent.
+/// The worker URL is `http://<addr>:<port>`; see [`worker_port`] for how the
+/// port is chosen.
 ///
 /// The [`WorkerId`] is `{ns}/{uid}` where `uid` is the pod's K8s UID
 /// from `endpoint.target_ref.uid`. Pod UIDs are globally unique per
@@ -110,13 +166,14 @@ fn version_group(es: &EndpointSlice, label: Option<&str>) -> Option<String> {
 /// `model_ids` is intentionally left empty — model membership is resolved
 /// by the worker manager via `/server_info` introspection after the
 /// `Added` event is emitted.
-fn extract_workers(es: &EndpointSlice, mode: WorkerMode) -> Vec<WorkerSpec> {
-    let port = es
-        .ports
-        .as_ref()
-        .and_then(|p| p.first())
-        .and_then(|p| p.port)
-        .unwrap_or(30000);
+fn extract_workers(
+    es: &EndpointSlice,
+    mode: WorkerMode,
+    port_name: Option<&str>,
+) -> Vec<WorkerSpec> {
+    let Some(port) = worker_port(es, port_name).0 else {
+        return Vec::new();
+    };
 
     let ns = es.metadata.namespace.as_deref().unwrap_or("");
     let slice_name = es.metadata.name.as_deref().unwrap_or("");
@@ -287,23 +344,45 @@ async fn process_events<S>(
     tx: mpsc::Sender<DiscoveryEvent>,
     mode: K8sDiscoveryMode,
     version_group_label: Option<String>,
+    port_name: Option<String>,
 ) where
     S: Stream<Item = Result<watcher::Event<EndpointSlice>, watcher::Error>> + Unpin,
 {
     let mut per_slice: HashMap<String, HashMap<WorkerId, WorkerSpec>> = HashMap::new();
     let mut prev_union: HashMap<WorkerId, WorkerSpec> = HashMap::new();
     let mut init_buffer: Option<HashMap<String, HashMap<WorkerId, WorkerSpec>>> = None;
+    let mut warned: HashSet<String> = HashSet::new();
 
     fn workers_for_slice(
         es: &EndpointSlice,
         mode: &K8sDiscoveryMode,
         version_group_label: Option<&str>,
+        port_name: Option<&str>,
+        warned: &mut HashSet<String>,
     ) -> HashMap<WorkerId, WorkerSpec> {
         let Some(wm) = classify_mode(es, mode) else {
             return HashMap::new();
         };
+        // Warn once per slice, and only when it has endpoints to register: the
+        // controller's placeholder slice has neither endpoints nor ports.
+        let key = slice_key(es);
+        match worker_port(es, port_name).1 {
+            Some(warning) if es.endpoints.iter().any(endpoint_ready) => {
+                if warned.insert(key) {
+                    tracing::warn!(
+                        slice = es.metadata.name.as_deref().unwrap_or(""),
+                        namespace = es.metadata.namespace.as_deref().unwrap_or(""),
+                        "{warning}"
+                    );
+                }
+            }
+            Some(_) => {}
+            None => {
+                warned.remove(&key);
+            }
+        }
         let group = version_group(es, version_group_label);
-        extract_workers(es, wm)
+        extract_workers(es, wm, port_name)
             .into_iter()
             .map(|mut w| {
                 w.version_group = group.clone();
@@ -320,7 +399,13 @@ async fn process_events<S>(
             }
             Ok(watcher::Event::InitApply(es)) => {
                 let key = slice_key(&es);
-                let workers = workers_for_slice(&es, &mode, version_group_label.as_deref());
+                let workers = workers_for_slice(
+                    &es,
+                    &mode,
+                    version_group_label.as_deref(),
+                    port_name.as_deref(),
+                    &mut warned,
+                );
                 if let Some(buf) = init_buffer.as_mut() {
                     buf.insert(key, workers);
                     Ok(())
@@ -333,6 +418,8 @@ async fn process_events<S>(
             Ok(watcher::Event::InitDone) => {
                 if let Some(buf) = init_buffer.take() {
                     per_slice = buf;
+                    // Slices gone during a watch gap never sent `Delete`.
+                    warned.retain(|key| per_slice.contains_key(key));
                     emit_diff(&tx, &per_slice, &mut prev_union).await
                 } else {
                     Ok(())
@@ -340,12 +427,19 @@ async fn process_events<S>(
             }
             Ok(watcher::Event::Apply(es)) => {
                 let key = slice_key(&es);
-                let workers = workers_for_slice(&es, &mode, version_group_label.as_deref());
+                let workers = workers_for_slice(
+                    &es,
+                    &mode,
+                    version_group_label.as_deref(),
+                    port_name.as_deref(),
+                    &mut warned,
+                );
                 per_slice.insert(key, workers);
                 emit_diff(&tx, &per_slice, &mut prev_union).await
             }
             Ok(watcher::Event::Delete(es)) => {
                 let key = slice_key(&es);
+                warned.remove(&key);
                 per_slice.remove(&key);
                 emit_diff(&tx, &per_slice, &mut prev_union).await
             }
@@ -407,6 +501,7 @@ pub async fn spawn(
         mode,
         peer_selector: _,
         version_group_label,
+        port_name,
     } = cfg;
 
     let api = endpoint_slice_api(&namespace)
@@ -437,6 +532,7 @@ pub async fn spawn(
         K8sDiscoveryMode::Plain { label_selector } => tracing::info!(
             namespace = %namespace_display,
             label_selector = %label_selector,
+            port_name = %port_name.as_deref().unwrap_or("<first>"),
             "k8s discovery starting (plain mode); a wrong namespace or selector matches zero EndpointSlices"
         ),
         K8sDiscoveryMode::PdDisaggregation {
@@ -447,6 +543,7 @@ pub async fn spawn(
             prefill_selector = %prefill_selector,
             decode_selector = %decode_selector,
             version_group_label = version_group_label.as_deref().unwrap_or("<none>"),
+            port_name = %port_name.as_deref().unwrap_or("<first>"),
             "k8s discovery starting (PD mode); a wrong namespace or selector matches zero EndpointSlices"
         ),
     }
@@ -454,7 +551,7 @@ pub async fn spawn(
     let handle = tokio::spawn(async move {
         let stream = watcher(api, watcher_cfg);
         tokio::pin!(stream);
-        process_events(stream, tx, mode, version_group_label).await;
+        process_events(stream, tx, mode, version_group_label, port_name).await;
     });
     Ok(handle)
 }
@@ -593,7 +690,7 @@ mod tests {
     #[test]
     fn extract_workers_emits_workers_with_supplied_mode_and_empty_model_ids() {
         let s = make_slice(&["10.0.0.1"], 30000, true);
-        let ws = extract_workers(&s, WorkerMode::Plain);
+        let ws = extract_workers(&s, WorkerMode::Plain, None);
         assert_eq!(ws.len(), 1);
         assert_eq!(ws[0].mode, WorkerMode::Plain);
         assert_eq!(ws[0].url, "http://10.0.0.1:30000");
@@ -604,9 +701,9 @@ mod tests {
         );
 
         // The mode argument flows through unchanged.
-        let ws = extract_workers(&s, WorkerMode::Prefill);
+        let ws = extract_workers(&s, WorkerMode::Prefill, None);
         assert_eq!(ws[0].mode, WorkerMode::Prefill);
-        let ws = extract_workers(&s, WorkerMode::Decode);
+        let ws = extract_workers(&s, WorkerMode::Decode, None);
         assert_eq!(ws[0].mode, WorkerMode::Decode);
     }
 
@@ -614,15 +711,139 @@ mod tests {
     fn brackets_ipv6_worker_addresses() {
         let mut slice = make_slice(&["2001:db8::1"], 30000, true);
         slice.address_type = "IPv6".into();
-        let workers = extract_workers(&slice, WorkerMode::Plain);
+        let workers = extract_workers(&slice, WorkerMode::Plain, None);
         assert_eq!(workers[0].url, "http://[2001:db8::1]:30000");
         assert!(url::Url::parse(&workers[0].url).is_ok());
+    }
+
+    /// A slice whose ports list `metrics` (8002) before `http` (8001).
+    fn metrics_first_slice() -> EndpointSlice {
+        let mut s = make_slice(&["10.0.0.1"], 8002, true);
+        s.ports = Some(vec![
+            EndpointPort {
+                name: Some("metrics".into()),
+                port: Some(8002),
+                ..Default::default()
+            },
+            EndpointPort {
+                name: Some("http".into()),
+                port: Some(8001),
+                ..Default::default()
+            },
+        ]);
+        s
+    }
+
+    #[test]
+    fn without_a_port_name_the_first_slice_port_is_used() {
+        let ws = extract_workers(&metrics_first_slice(), WorkerMode::Plain, None);
+        assert_eq!(ws[0].url, "http://10.0.0.1:8002");
+    }
+
+    #[test]
+    fn a_port_name_picks_that_port_when_it_is_not_first() {
+        let ws = extract_workers(&metrics_first_slice(), WorkerMode::Plain, Some("http"));
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].url, "http://10.0.0.1:8001");
+        assert_eq!(ws[0].id.0, "testns/test-slice/10.0.0.1:8001");
+    }
+
+    #[test]
+    fn a_port_name_missing_from_the_slice_registers_no_workers() {
+        let ws = extract_workers(&metrics_first_slice(), WorkerMode::Plain, Some("grpc"));
+        assert!(ws.is_empty(), "must not fall back to another port");
+        let (port, warning) = worker_port(&metrics_first_slice(), Some("grpc"));
+        assert_eq!(port, None);
+        let warning = warning.expect("a missing name warns");
+        assert!(warning.contains("metrics=8002, http=8001"), "{warning}");
+    }
+
+    #[test]
+    fn a_port_name_on_a_single_port_slice_uses_that_port_whatever_its_name() {
+        // e.g. a decode Service with one unnamed port next to a multi-port
+        // prefill Service: one flag must serve both.
+        let s = make_slice(&["10.0.0.1"], 30000, true);
+        let ws = extract_workers(&s, WorkerMode::Decode, Some("http"));
+        assert_eq!(ws[0].url, "http://10.0.0.1:30000");
+        assert_eq!(worker_port(&s, Some("http")).1, None);
+    }
+
+    #[test]
+    fn a_port_name_on_a_slice_without_ports_keeps_the_default() {
+        let mut s = make_slice(&["10.0.0.1"], 30000, true);
+        s.ports = None;
+        assert_eq!(worker_port(&s, Some("http")), (Some(30000), None));
+    }
+
+    #[test]
+    fn without_a_port_name_only_a_multi_port_slice_warns() {
+        assert_eq!(
+            worker_port(&make_slice(&["10.0.0.1"], 30000, true), None).1,
+            None
+        );
+        let warning = worker_port(&metrics_first_slice(), None)
+            .1
+            .expect("several ports and no name warns");
+        assert!(
+            warning.contains("--service-discovery-port-name"),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_events_threads_the_port_name_in_pd_mode() {
+        // Prefill: metrics sorted first, `http` second. Decode: one unnamed port.
+        let mut prefill = with_uid(
+            make_slice_with_labels(
+                &["10.0.0.1"],
+                8002,
+                true,
+                &[("app", "sglang"), ("role", "prefill")],
+            ),
+            "u-p",
+        );
+        prefill.ports = metrics_first_slice().ports;
+        let decode = with_uid(
+            make_slice_with_labels(
+                &["10.0.0.2"],
+                30000,
+                true,
+                &[("app", "sglang"), ("role", "decode"), ("group", "g1")],
+            ),
+            "u-d",
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        process_events(
+            futures::stream::iter(vec![
+                Ok(watcher::Event::Apply(prefill)),
+                Ok(watcher::Event::Apply(decode)),
+            ]),
+            tx,
+            pd_mode(),
+            Some("group".into()),
+            Some("http".into()),
+        )
+        .await;
+        let mut urls = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let DiscoveryEvent::Added(w) = e {
+                urls.push((w.url, w.version_group));
+            }
+        }
+        urls.sort();
+        assert_eq!(
+            urls,
+            vec![
+                ("http://10.0.0.1:8001".to_string(), None),
+                ("http://10.0.0.2:30000".to_string(), Some("g1".to_string())),
+            ]
+        );
     }
 
     #[test]
     fn skips_not_ready_endpoints() {
         let s = make_slice(&["10.0.0.1"], 30000, false);
-        assert!(extract_workers(&s, WorkerMode::Plain).is_empty());
+        assert!(extract_workers(&s, WorkerMode::Plain, None).is_empty());
     }
 
     /// `conditions.ready = None` must default to ready=true per EndpointSlice
@@ -631,7 +852,7 @@ mod tests {
     fn is_ready_none_defaults_to_ready() {
         let mut s = make_slice(&["10.0.0.1"], 30000, false /* overridden below */);
         s.endpoints[0].conditions.as_mut().unwrap().ready = None;
-        let ws = extract_workers(&s, WorkerMode::Plain);
+        let ws = extract_workers(&s, WorkerMode::Plain, None);
         assert_eq!(
             ws.len(),
             1,
@@ -646,7 +867,7 @@ mod tests {
         let mut s = make_slice(&["10.0.0.1"], 30000, true);
         s.metadata.namespace = Some("prod".to_string());
         s.metadata.name = Some("svc-abc-xyz".to_string());
-        let ws = extract_workers(&s, WorkerMode::Plain);
+        let ws = extract_workers(&s, WorkerMode::Plain, None);
         assert_eq!(ws[0].id.0, "prod/svc-abc-xyz/10.0.0.1:30000");
     }
 
@@ -656,7 +877,7 @@ mod tests {
     fn worker_id_handles_missing_namespace() {
         // make_slice_ns with empty ns leaves metadata.namespace = None.
         let s = make_slice_ns(&["10.0.0.1"], 30000, true, "", "my-slice");
-        let ws = extract_workers(&s, WorkerMode::Plain);
+        let ws = extract_workers(&s, WorkerMode::Plain, None);
         assert!(
             ws[0].id.0.contains("10.0.0.1:30000"),
             "id must contain addr:port"
@@ -701,7 +922,7 @@ mod tests {
         ];
         let (tx, mut rx) = mpsc::channel(16);
         let stream = futures::stream::iter(events);
-        process_events(stream, tx, plain_mode(), None).await;
+        process_events(stream, tx, plain_mode(), None, None).await;
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             out.push(e);
@@ -729,7 +950,7 @@ mod tests {
             Ok(watcher::Event::InitDone),
         ];
         let (tx, mut rx) = mpsc::channel(16);
-        process_events(futures::stream::iter(events), tx, plain_mode(), None).await;
+        process_events(futures::stream::iter(events), tx, plain_mode(), None, None).await;
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             out.push(e);
@@ -763,7 +984,7 @@ mod tests {
         }));
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
-        let handle = tokio::spawn(process_events(events, tx, plain_mode(), None));
+        let handle = tokio::spawn(process_events(events, tx, plain_mode(), None, None));
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("process_events must exit promptly when consumer drops")
@@ -782,7 +1003,7 @@ mod tests {
             Ok(watcher::Event::Apply(s)),
         ];
         let (tx, mut rx) = mpsc::channel(16);
-        process_events(futures::stream::iter(events), tx, plain_mode(), None).await;
+        process_events(futures::stream::iter(events), tx, plain_mode(), None, None).await;
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             out.push(e);
@@ -828,7 +1049,7 @@ mod tests {
             Ok(watcher::Event::Apply(unrelated_slice)),
         ];
         let (tx, mut rx) = mpsc::channel(16);
-        process_events(futures::stream::iter(events), tx, pd_mode(), None).await;
+        process_events(futures::stream::iter(events), tx, pd_mode(), None, None).await;
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
             out.push(e);
@@ -869,7 +1090,7 @@ mod tests {
         });
         let (tx, mut rx) = mpsc::channel(16);
         let label = Some("sglang.ai/version-group".into());
-        process_events(futures::stream::iter(events), tx, pd_mode(), label).await;
+        process_events(futures::stream::iter(events), tx, pd_mode(), label, None).await;
         let mut groups = Vec::new();
         while let Ok(DiscoveryEvent::Added(spec)) = rx.try_recv() {
             groups.push((spec.url, spec.version_group));
@@ -1040,7 +1261,7 @@ mod tests {
         ];
         let producer = tokio::spawn(async move {
             let stream = futures::stream::iter(events);
-            process_events(stream, dtx, pd_mode(), None).await;
+            process_events(stream, dtx, pd_mode(), None, None).await;
         });
 
         // Poll the registry until all four workers are present with
@@ -1159,6 +1380,7 @@ mod tests {
             tx,
             plain_mode(),
             None,
+            None,
         )
         .await;
         let mut events = Vec::new();
@@ -1238,6 +1460,7 @@ mod tests {
             tx,
             plain_mode(),
             None,
+            None,
         )
         .await;
         let mut group = EngineGroup::new(Arc::new(PowerOfTwoPolicy::new(
@@ -1255,6 +1478,7 @@ mod tests {
         let mut foreign = extract_workers(
             &slice("foreign", "foreign", "elsewhere", "short"),
             Stage::Plain,
+            None,
         )
         .remove(0);
         foreign.model_ids = vec![model.clone()];
@@ -1385,7 +1609,7 @@ mod tests {
         // Drive the ready=true slice through the real discovery processor.
         let producer = tokio::spawn(async move {
             let stream = futures::stream::iter(vec![Ok(watcher::Event::Apply(slice))]);
-            process_events(stream, dtx, plain_mode(), None).await;
+            process_events(stream, dtx, plain_mode(), None, None).await;
         });
 
         // No target_ref on the endpoint => id falls back to ns/slice/addr:port.

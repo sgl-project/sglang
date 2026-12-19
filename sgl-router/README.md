@@ -245,6 +245,15 @@ sgl-router --model-id qwen3 --policy cache_aware \
   --selector app=engines-qwen3
 ```
 
+Each worker URL uses the first port of its EndpointSlice. The EndpointSlice
+controller orders ports by hash, not as the Service lists them, so when a worker
+Service exposes more than one port, pass `--service-discovery-port-name <name>`
+(the Service port's `name`). The router then uses the port of that name; a slice
+with a single port uses it whatever its name, and a slice with several ports but
+none of that name registers no workers and logs a warning. The same flag applies
+to prefill and decode slices. Without the flag, a multi-port slice logs a
+warning once.
+
 Kubernetes discovery, P/D engines with session affinity:
 
 ```bash

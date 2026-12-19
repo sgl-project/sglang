@@ -279,6 +279,15 @@ pub struct DiscoveryArgs {
     #[arg(long)]
     pub service_discovery_namespace: Option<String>,
 
+    /// Name of the Service port that carries the worker API, e.g. `http`.
+    /// A slice with a single port uses it whatever its name; a slice with
+    /// several ports and none of this name registers no workers. Unset takes
+    /// the first port of each EndpointSlice (30000 if it has none); the
+    /// EndpointSlice controller orders ports by hash, so set this when a
+    /// worker Service has more than one port.
+    #[arg(long)]
+    pub service_discovery_port_name: Option<String>,
+
     /// Plain-mode label selector terms, AND-joined; Kubernetes selector grammar.
     /// Mutually exclusive with --prefill-selector and --decode-selector.
     #[arg(long, num_args = 1..)]
@@ -851,12 +860,14 @@ impl DiscoveryArgs {
             (true, false) => {
                 ensure!(
                     self.service_discovery_namespace.is_none()
+                        && self.service_discovery_port_name.is_none()
                         && self.selector.is_empty()
                         && self.prefill_selector.is_empty()
                         && self.decode_selector.is_empty()
                         && self.pd_version_group_label.is_none(),
-                    "--service-discovery-namespace / --selector / --prefill-selector / \
-                         --decode-selector / --pd-version-group-label require --service-discovery"
+                    "--service-discovery-namespace / --service-discovery-port-name / --selector / \
+                         --prefill-selector / --decode-selector / --pd-version-group-label \
+                         require --service-discovery"
                 );
                 // Peer replicas are found through EndpointSlices too, so with
                 // any other backend the flag would be accepted and then
@@ -896,11 +907,26 @@ impl DiscoveryArgs {
                     "--kv-peer-selector must not be empty: an empty selector matches \
                      every EndpointSlice in the watched namespace"
                 );
+                if let Some(name) = &self.service_discovery_port_name {
+                    // All digits is a legal name but almost certainly a port number.
+                    ensure!(
+                        !name.is_empty() && !name.bytes().all(|b| b.is_ascii_digit()),
+                        "--service-discovery-port-name takes a port name (the Service \
+                         port's `name`), not a number"
+                    );
+                    ensure!(
+                        is_port_name(name),
+                        "--service-discovery-port-name {name:?} is not a valid Service port \
+                         name (a DNS-1123 label: up to 63 lowercase letters, digits and '-', \
+                         starting and ending with a letter or digit)"
+                    );
+                }
                 DiscoveryBackend::K8s(K8sDiscoveryConfig {
                     namespace: self.service_discovery_namespace.unwrap_or_default(),
                     mode,
                     peer_selector: self.kv_peer_selector,
                     version_group_label,
+                    port_name: self.service_discovery_port_name,
                 })
             }
         };
@@ -1336,6 +1362,16 @@ fn load_bucket_config<T: serde::de::DeserializeOwned>(path: &str) -> Result<T> {
         .map_err(|error| anyhow!("--bucket-config cannot read {path:?}: {error}"))?;
     serde_json::from_str(&raw)
         .map_err(|error| anyhow!("--bucket-config {path:?} is not valid JSON: {error}"))
+}
+
+/// A DNS-1123 label, the format Kubernetes enforces for a Service port `name`.
+fn is_port_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
 }
 
 fn join_selector(terms: &[String]) -> Option<String> {
@@ -2153,6 +2189,89 @@ mod tests {
             discovery.version_group_label.as_deref(),
             Some("sglang.ai/version-group")
         );
+    }
+
+    #[test]
+    fn service_discovery_port_name_reaches_k8s_config() {
+        let config = into_config_owned(with_model(&[
+            "--service-discovery",
+            "--selector",
+            "app=sglang",
+            "--service-discovery-port-name",
+            "http",
+        ]))
+        .unwrap();
+        let DiscoveryBackend::K8s(discovery) = config.discovery else {
+            panic!("expected k8s")
+        };
+        assert_eq!(discovery.port_name.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn accepts_a_long_service_port_name() {
+        // Service port names are DNS-1123 labels, so longer than 15 is fine.
+        let config = into_config_owned(with_model(&[
+            "--service-discovery",
+            "--selector",
+            "app=sglang",
+            "--service-discovery-port-name",
+            "sglang-http-server",
+        ]))
+        .unwrap();
+        let DiscoveryBackend::K8s(discovery) = config.discovery else {
+            panic!("expected k8s")
+        };
+        assert_eq!(discovery.port_name.as_deref(), Some("sglang-http-server"));
+    }
+
+    #[test]
+    fn rejects_a_bad_service_discovery_port_name() {
+        for (args, expected) in [
+            (
+                vec![
+                    "--worker-urls",
+                    "http://x:30000",
+                    "--service-discovery-port-name",
+                    "http",
+                ],
+                "require --service-discovery",
+            ),
+            (
+                vec![
+                    "--service-discovery",
+                    "--selector",
+                    "app=sglang",
+                    "--service-discovery-port-name",
+                    "30000",
+                ],
+                "not a number",
+            ),
+            (
+                vec![
+                    "--service-discovery",
+                    "--selector",
+                    "app=sglang",
+                    "--service-discovery-port-name",
+                    " http",
+                ],
+                "not a valid Service port name",
+            ),
+            (
+                vec![
+                    "--service-discovery",
+                    "--selector",
+                    "app=sglang",
+                    "--service-discovery-port-name",
+                    "HTTP",
+                ],
+                "not a valid Service port name",
+            ),
+        ] {
+            let err = into_config_owned(with_model(&args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "args={args:?} got: {err}");
+        }
     }
 
     #[test]

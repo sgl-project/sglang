@@ -941,6 +941,9 @@ pub struct K8sDiscoveryConfig {
     /// EndpointSlice label key whose value is a worker's PD version group.
     /// Set only in PD mode.
     pub version_group_label: Option<String>,
+    /// Name of the EndpointSlice port that carries the worker API (the
+    /// Service port name). `None` takes the slice's first port.
+    pub port_name: Option<String>,
 }
 
 /// Validated selector mode. Plain selectors run server-side; PD selectors
