@@ -67,11 +67,15 @@ def supported(x, logits, w1, w2):
 def _fns(dev, co):
     h, m = _hip(), ctypes.c_void_p()
     with torch.cuda.device(dev):
-        assert h.hipModuleLoad(ctypes.byref(m), os.path.join(_D, co).encode()) == 0
+        rc = h.hipModuleLoad(ctypes.byref(m), os.path.join(_D, co).encode())
+        if rc != 0:
+            raise RuntimeError(f"hipModuleLoad({co}) failed: {rc}")
         out = []
         for n in ("fm_routezc4", "fm_s1P4id", "fm_s2E14d", "fm_s2F"):
             f = ctypes.c_void_p()
-            assert h.hipModuleGetFunction(ctypes.byref(f), m, n.encode()) == 0
+            rc = h.hipModuleGetFunction(ctypes.byref(f), m, n.encode())
+            if rc != 0:
+                raise RuntimeError(f"hipModuleGetFunction({n}) failed: {rc}")
             out.append(f)
     return m, tuple(out)
 
@@ -119,12 +123,11 @@ def _launch(fn, grid, block, args, stream):
     arr = (ctypes.c_void_p * len(vals))(
         *[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in vals]
     )
-    assert (
-        _hip().hipModuleLaunchKernel(
-            fn, grid, 1, 1, block, 1, 1, 0, ctypes.c_void_p(stream), arr, None
-        )
-        == 0
+    rc = _hip().hipModuleLaunchKernel(
+        fn, grid, 1, 1, block, 1, 1, 0, ctypes.c_void_p(stream), arr, None
     )
+    if rc != 0:
+        raise RuntimeError(f"hipModuleLaunchKernel failed: {rc}")
 
 
 def fmoe_dsr1_l64(
