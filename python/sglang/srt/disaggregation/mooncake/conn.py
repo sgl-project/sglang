@@ -227,6 +227,32 @@ class _DcpIndexK(msgspec.Struct, frozen=True):
     page_bytes: int
 
 
+def dcp_replicated_index_k_pages(
+    src_pages: npt.NDArray[np.int32],
+    dst_pages: npt.NDArray[np.int32],
+    *,
+    src_page_offset: int,
+    num_kv_tokens: int,
+    physical_page_size: int,
+    dcp_size: int,
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Prefill index-K pages and the decode pages they fill when the decode
+    replicates index-K over its widened slots.
+
+    A decode virtual page spans ``dcp_size`` index-K pages of the prefill's
+    size, so every prefill page maps whole onto one of them and the copy keeps
+    whatever layout the page holds (AITER preshuffles its keys).
+    """
+    num_pages = -(-num_kv_tokens // physical_page_size)
+    local = src_page_offset + np.arange(num_pages, dtype=np.int64)
+    src = np.asarray(src_pages, dtype=np.int64)[:num_pages]
+    dst = (
+        np.asarray(dst_pages, dtype=np.int64)[local // dcp_size] * dcp_size
+        + local % dcp_size
+    )
+    return src, dst
+
+
 def _dcp_draft_slice_copies(
     slices: Sequence[_DcpDraftSlice],
     *,
@@ -1864,6 +1890,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        dsa_index_k_replicated: bool = False,
     ) -> int:
         physical_page_size = self.kv_args.page_size
 
@@ -1908,18 +1935,54 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
         )
+        index_k_copies: List[_DcpEntryCopy] = []
+        if dsa_index_k is not None and dsa_index_k_replicated and num_kv_tokens:
+            # Every decode rank scores all of index-K, so each one gets every
+            # token, not only the ones it owns.
+            units = contiguous_units(
+                *dcp_replicated_index_k_pages(
+                    prefill_kv_indices,
+                    dst_kv_indices,
+                    src_page_offset=src_page_offset,
+                    num_kv_tokens=num_kv_tokens,
+                    physical_page_size=physical_page_size,
+                    dcp_size=dst_dcp_size,
+                )
+            )
+            index_k_copies = [
+                _DcpEntryCopy(
+                    src=src,
+                    src_offset=0,
+                    dst=dst,
+                    dst_offset=0,
+                    token_bytes=dsa_index_k.page_bytes,
+                    units=units,
+                )
+                for src, dst in zip(dsa_index_k.src_keys, dsa_index_k.dst_keys)
+            ]
         if plan.empty():
-            return 0
+            if not index_k_copies:
+                return 0
+            return self._transfer_copies(
+                mooncake_session_id, [c.to_copy() for c in index_k_copies]
+            )
 
-        entry_copies = self._dcp_target_copies(
-            plan=plan,
-            pack_buffer=pack_buffer,
-            src_ptrs=src_kv_ptrs[:num_target],
-            token_bytes=dcp_token_item_lens[:num_target],
-            src_keys=src_keys[:num_target],
-            dst_keys=dst_keys[:num_target],
+        entry_copies = (
+            self._dcp_target_copies(
+                plan=plan,
+                pack_buffer=pack_buffer,
+                src_ptrs=src_kv_ptrs[:num_target],
+                token_bytes=dcp_token_item_lens[:num_target],
+                src_keys=src_keys[:num_target],
+                dst_keys=dst_keys[:num_target],
+            )
+            + index_k_copies
         )
-        if dsa_index_k is not None and plan.target_src_token_indices.size:
+        if (
+            dsa_index_k is not None
+            and not dsa_index_k_replicated
+            and plan.target_src_token_indices.size
+        ):
             entry_copies += self._dsa_index_k_dcp_copies(
                 dsa_index_k,
                 plan.target_src_token_indices,
@@ -3621,8 +3684,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             if len(chunked_dst_kv_indice) < len(
                                 kv_chunk.prefill_kv_indices
                             ):
-                                logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                logger.error(
+                                    "dst/src index mismatch for room %s: "
+                                    "len(chunked_dst_kv_indice) = %s, "
+                                    "len(kv_chunk.prefill_kv_indices) = %s. "
+                                    "Truncating the source writes the wrong rows "
+                                    "into decode's slots.",
+                                    req.room,
+                                    len(chunked_dst_kv_indice),
+                                    len(kv_chunk.prefill_kv_indices),
                                 )
                                 kv_chunk.prefill_kv_indices = (
                                     kv_chunk.prefill_kv_indices[
@@ -3691,6 +3761,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     dsa_index_k=self.dsa_index_k_dcp_entries(
                                         target_rank_registration_info
                                     ),
+                                    dsa_index_k_replicated=target_rank_registration_info.dst_dsa_index_k_replicated,
                                 )
                                 if ret != 0:
                                     break
@@ -4439,6 +4510,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_draft_rows_dcp_collapsed=self.kv_args.draft_rows_dcp_collapsed,
             num_draft_entries=self.kv_args.num_draft_entries,
             dst_needs_full_draft_kv=self.decode_enable_radix_cache,
+            dst_dsa_index_k_replicated=self.kv_args.dsa_index_k_replicated,
             staging_base_ptr=staging_base_ptr,
             staging_total_size=staging_total_size,
             staging=StagingRegisterInfo(

@@ -789,6 +789,9 @@ class CommonKVManager(BaseKVManager):
             record = self.send_record(room)
             if record.held is None:
                 record.held = []
+            # Held while Bootstrapping means it was built before decode's
+            # transfer info, i.e. against a zero prefix.
+            kv_chunk.built_before_transfer_info = True
             kv_chunk.send_record = record
             record.held.append(kv_chunk)
             # Counted before the bootstrap thread can queue it.
@@ -811,8 +814,43 @@ class CommonKVManager(BaseKVManager):
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
+            decode_prefix_len = self.req_to_decode_prefix_len.get(room, 0)
             for kv_chunk in held:
+                self._rebase_held_chunk(kv_chunk, decode_prefix_len)
                 self._queue_transfer_chunk(kv_chunk)
+
+    def _rebase_held_chunk(
+        self, kv_chunk: TransferKVChunk, decode_prefix_len: int
+    ) -> None:
+        """Drop the prefix decode already holds from a send built before its
+        transfer info arrived.
+
+        Such a send starts at token 0, because the builder cannot yet know the
+        prefix (`send_kv_on_transfer_info` passes decode_prefix_len=0). The
+        receiver indexes its own `dst_kv_indices`, which covers the suffix only,
+        positionally by `index_slice`, so queueing the send unchanged writes the
+        prefix rows into the suffix slots. init_sender would have skipped the
+        prefix; do it here instead.
+        """
+        if decode_prefix_len <= 0 or not kv_chunk.built_before_transfer_info:
+            return
+        page_size = self.kv_args.page_size or 1
+        if decode_prefix_len % page_size:
+            raise ValueError(
+                f"decode prefix of {decode_prefix_len} tokens is not a multiple "
+                f"of the {page_size}-token page; it must land on a page boundary"
+            )
+        if kv_chunk.index_slice.start:
+            raise ValueError(
+                "a held send that is not the room's first cannot be re-based: "
+                f"index_slice starts at {kv_chunk.index_slice.start}"
+            )
+        drop = decode_prefix_len // page_size
+        kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices[drop:]
+        kv_chunk.index_slice = slice(0, len(kv_chunk.prefill_kv_indices))
+        if kv_chunk.num_kv_tokens is not None:
+            kv_chunk.num_kv_tokens = max(kv_chunk.num_kv_tokens - decode_prefix_len, 0)
+        kv_chunk.built_before_transfer_info = False
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1

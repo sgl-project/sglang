@@ -99,6 +99,7 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         draft_rows_dcp_collapsed=info.dst_draft_rows_dcp_collapsed,
         num_draft_entries=info.num_draft_entries,
         needs_full_draft_kv=info.dst_needs_full_draft_kv,
+        dsa_index_k_replicated=info.dst_dsa_index_k_replicated,
         staging_total_size=info.staging_total_size,
         staging_slot_layer_ids=(
             list(info.staging.slot_layer_ids) if info.staging is not None else []
@@ -145,6 +146,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
         num_draft_entries=register.num_draft_entries,
         dst_needs_full_draft_kv=register.needs_full_draft_kv,
+        dst_dsa_index_k_replicated=register.dsa_index_k_replicated,
         staging=staging,
     )
 

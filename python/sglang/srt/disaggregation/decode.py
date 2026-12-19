@@ -96,7 +96,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens, dsa_shards_index_k
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
@@ -512,6 +512,8 @@ class DecodeRequest:
     # When a page move first saw this rank's receive fail (`time.monotonic()`);
     # the release timeout of a later hold starts there.
     receive_failed_at: Optional[float] = None
+    # Preallocation passes that refused this request while later ones were let past it.
+    prealloc_refusals: int = 0
 
     # HiCache Status
     prefix_match: Optional[DecodePrefixMatch] = None
@@ -714,6 +716,17 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return self._uses_swa_tail_prealloc() or windows_share_owner_memory(
             self.token_to_kv_pool_allocator
         )
+
+    def _may_pass_refused_request(self, decode_req: DecodeRequest) -> bool:
+        """Whether later requests may still be preallocated past this one, which does not
+        fit: for its first SGLANG_DECODE_PREALLOC_HOL_PASSES refusals, after which admission
+        stops behind it again so freed KV accumulates for it. Counted in passes, not time,
+        so every TP rank decides alike."""
+        limit = envs.SGLANG_DECODE_PREALLOC_HOL_PASSES.get()
+        if limit <= 0:
+            return False
+        decode_req.prealloc_refusals += 1
+        return decode_req.prealloc_refusals <= limit
 
     def _required_admission_tokens(
         self, req: Req, allocated_tokens: int, prefix_len: int, retractable_tokens: int
@@ -1104,6 +1117,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
+        )
+        # NPU decodes lay out a DCP index-K by their own page-interleaved rule.
+        kv_args.dsa_index_k_replicated = (
+            not _is_npu
+            and get_parallel().attn_dcp_size > 1
+            and StateType.DSA in (kv_args.state_types or [])
+            and not dsa_shards_index_k()
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -2066,6 +2086,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if prefix_match is not None and prefix_match.l1_prefix_len > 0:
                     self.tree_cache.unlock(decode_req.req.lock)
                     decode_req.req.lock = None
+                if self._may_pass_refused_request(decode_req):
+                    continue
                 break
 
             # Admission includes evictable pages; allocation needs them physically

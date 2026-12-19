@@ -10,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+from sglang.srt.environ import envs
 from sglang.srt.utils import device_stream_context
 
 logger = logging.getLogger(__name__)
@@ -72,12 +73,21 @@ def try_pack_dcp_src(
         return None
 
     pack = pack_buffer.buffer.narrow(0, pack_offset_bytes, required)
-    row_indices = torch.as_tensor(
-        src_token_indices, device=pack.device, dtype=torch.int64
-    )
     gather_stream = pack_buffer.get_gather_stream()
-    gather_stream.wait_stream(pack_buffer.producer_stream())
+    skip_producer_wait = envs.SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT.get()
+    if not skip_producer_wait:
+        # The worker thread's current stream is the legacy default stream, whose
+        # event waits for every blocking stream's queued work, i.e. the running
+        # prefill forward. TransferKVChunk.wait_event already orders the gather.
+        gather_stream.wait_stream(pack_buffer.producer_stream())
+        row_indices = torch.as_tensor(
+            src_token_indices, device=pack.device, dtype=torch.int64
+        )
     with device_stream_context(gather_stream):
+        if skip_producer_wait:
+            row_indices = torch.as_tensor(
+                src_token_indices, device=pack.device, dtype=torch.int64
+            )
         if pack.device.type == "npu":
             pack_buffer.pack_rows(
                 kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens

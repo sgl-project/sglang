@@ -19,7 +19,11 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.buffers import group_units
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
+from sglang.srt.disaggregation.mooncake.conn import (
+    MooncakeKVManager,
+    MooncakeKVSender,
+    dcp_replicated_index_k_pages,
+)
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
@@ -1157,6 +1161,166 @@ class TestMooncakeDcpPackWindows(CustomTestCase):
         self.assertEqual(manager.request_status[1], KVPoll.Failed)
         manager.maybe_send_extra.assert_not_called()
         manager.send_aux.assert_not_called()
+
+
+class TestDcpDsaIndexKTransfer(CustomTestCase):
+    """A GLM-5.x DCP decode scores the whole index-K on every rank, so the
+    prefill sends every page to every rank instead of the rank's own tokens."""
+
+    PAGE = 64
+    DCP = 4
+
+    def _pages(self, *, src_page_offset, num_kv_tokens, src_pages, dst_pages):
+        return dcp_replicated_index_k_pages(
+            np.array(src_pages, dtype=np.int32),
+            np.array(dst_pages, dtype=np.int32),
+            src_page_offset=src_page_offset,
+            num_kv_tokens=num_kv_tokens,
+            physical_page_size=self.PAGE,
+            dcp_size=self.DCP,
+        )
+
+    def test_replicated_index_k_gets_every_page(self):
+        """Prefill page j lands on decode page dst[j // dcp] * dcp + j % dcp:
+        a decode virtual page spans dcp pages of the prefill's size."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=8 * self.PAGE,
+            src_pages=range(100, 108),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(100, 108))
+        np.testing.assert_array_equal(dst, [40, 41, 42, 43, 80, 81, 82, 83])
+
+    def test_a_chunk_starting_mid_page_keeps_its_offset(self):
+        """src_page_offset is the chunk's first page within the request, so a
+        chunk that starts inside a decode virtual page stays aligned to it."""
+        src, dst = self._pages(
+            src_page_offset=2,
+            num_kv_tokens=4 * self.PAGE,
+            src_pages=range(200, 204),
+            dst_pages=[10, 20],
+        )
+
+        np.testing.assert_array_equal(src, np.arange(200, 204))
+        np.testing.assert_array_equal(dst, [42, 43, 80, 81])
+
+    def test_a_partial_page_still_transfers_whole(self):
+        """AITER preshuffles keys inside a page, so a chunk shorter than a page
+        still moves the whole page."""
+        src, dst = self._pages(
+            src_page_offset=0,
+            num_kv_tokens=2,
+            src_pages=[100, 101],
+            dst_pages=[10],
+        )
+
+        np.testing.assert_array_equal(src, [100])
+        np.testing.assert_array_equal(dst, [40])
+
+
+class TestHeldSendRebase(CustomTestCase):
+    """A pp1 prefill under prefill_complete builds a parked request's last send
+    while the room is still Bootstrapping, so it starts at token 0. The prefix
+    decode already holds has to come off before the send is queued."""
+
+    @staticmethod
+    def _make_manager(page_size):
+        queued = []
+        manager = SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            request_status={},
+            transfer_infos={},
+            req_to_decode_prefix_len={},
+            kv_args=SimpleNamespace(page_size=page_size),
+            _send_records={},
+            _status_lock=Lock(),
+            note_send_enqueued=MagicMock(),
+        )
+        manager.check_status = lambda room: manager.request_status[room]
+        manager._queue_transfer_chunk = queued.append
+        for name in (
+            "send_record",
+            "_hold_until_transfer_info",
+            "_queue_held_sends",
+            "_rebase_held_chunk",
+        ):
+            setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
+        return manager, queued
+
+    @staticmethod
+    def _chunk(room, pages, page_size):
+        pages = list(pages)
+        return TransferKVChunk(
+            room=room,
+            prefill_kv_indices=np.array(pages, dtype=np.int32),
+            index_slice=slice(0, len(pages)),
+            is_last_chunk=True,
+            prefill_aux_index=0,
+            state_indices=None,
+            num_kv_tokens=len(pages) * page_size,
+        )
+
+    def _hold_then_release(self, page_size, prefix_tokens, pages):
+        manager, queued = self._make_manager(page_size)
+        room = 7
+        manager.request_status[room] = KVPoll.Bootstrapping
+        chunk = self._chunk(room, pages, page_size)
+
+        self.assertTrue(manager._hold_until_transfer_info(chunk))
+        self.assertEqual(queued, [], "a Bootstrapping room queues nothing yet")
+
+        manager.transfer_infos[room] = {"decode": object()}
+        manager.req_to_decode_prefix_len[room] = prefix_tokens
+        manager.request_status[room] = KVPoll.WaitingForInput
+        manager._queue_held_sends(room)
+        return queued
+
+    def test_the_prefix_decode_holds_comes_off_the_held_send(self):
+        page_size = 64
+        (sent,) = self._hold_then_release(
+            page_size, prefix_tokens=4 * page_size, pages=range(100, 108)
+        )
+
+        # Decode's dst_kv_indices covers the suffix only and is indexed
+        # positionally, so the send must start at the suffix too.
+        np.testing.assert_array_equal(sent.prefill_kv_indices, np.arange(104, 108))
+        self.assertEqual(sent.index_slice, slice(0, 4))
+        self.assertEqual(sent.num_kv_tokens, 4 * page_size)
+
+    def test_it_works_with_one_token_pages(self):
+        (sent,) = self._hold_then_release(1, prefix_tokens=3, pages=range(100, 108))
+
+        np.testing.assert_array_equal(sent.prefill_kv_indices, np.arange(103, 108))
+        self.assertEqual(sent.index_slice, slice(0, 5))
+        self.assertEqual(sent.num_kv_tokens, 5)
+
+    def test_a_decode_without_a_prefix_is_untouched(self):
+        (sent,) = self._hold_then_release(64, prefix_tokens=0, pages=range(100, 108))
+
+        np.testing.assert_array_equal(sent.prefill_kv_indices, np.arange(100, 108))
+        self.assertEqual(sent.index_slice, slice(0, 8))
+
+    def test_a_send_built_after_the_transfer_info_is_untouched(self):
+        """Only a send held while Bootstrapping was built against a zero
+        prefix; one built later already skipped it in init_sender."""
+        manager, _ = self._make_manager(64)
+        chunk = self._chunk(7, range(100, 108), 64)
+
+        manager._rebase_held_chunk(chunk, 4 * 64)
+
+        np.testing.assert_array_equal(chunk.prefill_kv_indices, np.arange(100, 108))
+
+    def test_a_prefix_off_a_page_boundary_raises(self):
+        """The decode's prefix is page aligned; anything else would cut the
+        send mid-page and write the wrong rows."""
+        manager, _ = self._make_manager(64)
+        chunk = self._chunk(7, range(100, 108), 64)
+        chunk.built_before_transfer_info = True
+
+        with self.assertRaisesRegex(ValueError, "page boundary"):
+            manager._rebase_held_chunk(chunk, 100)
 
 
 if __name__ == "__main__":

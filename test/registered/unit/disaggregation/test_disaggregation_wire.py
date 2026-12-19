@@ -3294,7 +3294,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
     """The decode's registration carries its draft-entry count so a PP>1
     prefill stage without a draft runner can locate the device-only suffix."""
 
-    def _manager(self, num_draft_entries):
+    def _manager(self, num_draft_entries, dsa_index_k_replicated=False):
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
             kv_data_ptrs=[0x1000, 0x2000],
@@ -3309,6 +3309,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             kv_item_lens=[64, 64],
             num_draft_entries=num_draft_entries,
             draft_rows_dcp_collapsed=False,
+            dsa_index_k_replicated=dsa_index_k_replicated,
         )
         manager.attn_tp_size = 1
         manager.dcp_size = 1
@@ -3329,6 +3330,32 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+
+    def test_registration_carries_index_k_replicated(self):
+        """A GLM-5.x DCP decode keeps the whole index-K on every rank, so it
+        says so and the prefill sends whole pages instead of owned tokens."""
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+        sharding = self._manager(0)
+
+        self.assertTrue(
+            mooncake_legacy.parse_register(
+                replicating.build_receiver_registration_message()
+            ).dst_dsa_index_k_replicated
+        )
+        sharding_msg = sharding.build_receiver_registration_message()
+        self.assertFalse(
+            mooncake_legacy.parse_register(sharding_msg).dst_dsa_index_k_replicated
+        )
+
+    def test_a_decode_predating_the_field_parses_as_token_sharding(self):
+        """The frame is appended, so an older peer's shorter message still
+        parses, and to the layout it used before."""
+        msg = self._manager(0, dsa_index_k_replicated=True)
+        older = msg.build_receiver_registration_message()[:24]
+
+        self.assertFalse(
+            mooncake_legacy.parse_register(older).dst_dsa_index_k_replicated
+        )
 
 
 class TestMooncakePPStaging(unittest.TestCase):

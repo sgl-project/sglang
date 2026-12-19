@@ -2274,8 +2274,10 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        Under prefill_complete decode holds no prefix, and startup admits no
-        write-through prefill cache, so finalize's second checkpoint is not needed."""
+        Startup admits no write-through prefill cache, so finalize's second
+        checkpoint is not needed. The prefix decode holds is not known yet, so
+        this builds from token 0 and the KV manager re-bases the send against
+        the transfer info's decode_prefix_len before queueing it."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
         req.kv_sent_on_transfer_info = True

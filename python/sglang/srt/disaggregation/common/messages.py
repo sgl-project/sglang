@@ -202,6 +202,8 @@ class WireRegister(_Message):
     draft_rows_dcp_collapsed: bool = False
     num_draft_entries: Optional[int] = None
     needs_full_draft_kv: bool = True
+    # A DCP decode whose DSA index-K holds every widened slot on every rank.
+    dsa_index_k_replicated: bool = False
     staging_total_size: int = 0
     staging_slot_layer_ids: List[int] = []
 
