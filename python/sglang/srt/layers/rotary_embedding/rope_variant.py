@@ -28,13 +28,11 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device,
     is_gfx1250_supported,
-    is_hip,
     is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -394,8 +392,6 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self._aiter_cos_sin = None
         if _use_aiter_rope_gfx1250 and not self._force_native:
             self._forward_method = self._forward_aiter_cached
-        elif _is_hip:
-            self._forward_method = self.forward_native
 
     def set_lerope_alpha(self, lerope_alpha: torch.Tensor) -> None:
         """Update in place so existing cache references see the LeRoPE frequencies."""
@@ -409,7 +405,19 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self.cos_sin_cache.copy_(
                 self._compute_cos_sin_cache(num_positions=self.cos_sin_cache.shape[0])
             )
-        self._aiter_cos_sin = None
+            # CUDA graphs captured earlier read the cast copies, so refresh them in place.
+            cast = self._cos_sin_cache_cast
+            if cast is not None and cast[0] is self.cos_sin_cache:
+                cast[1].copy_(self.cos_sin_cache)
+            else:
+                self._cos_sin_cache_cast = None
+            cached = self._aiter_cos_sin
+            if cached is not None and cached[0] is self.cos_sin_cache:
+                cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
+                cached[1].copy_(cos.reshape(cached[1].shape))
+                cached[2].copy_(sin.reshape(cached[2].shape))
+            else:
+                self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]
