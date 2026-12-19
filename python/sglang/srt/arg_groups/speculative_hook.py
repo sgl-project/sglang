@@ -1351,6 +1351,7 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     reason = draft_kv_ring_unsupported_reason(
         lambda: _load_draft_hf_config(cfg),
         draft_backend=cfg.speculative_draft_attention_backend,
+        page_size=cfg.page_size,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(
@@ -1581,6 +1582,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "HYV4ForCausalLM",
         # Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
         "Qwen4ExpForConditionalGeneration",
+        # Jina-OCR ships its FastMTP head inside the target checkpoint.
+        "JinaOCRForCausalLM",
     ]:
         if cfg.speculative_draft_model_path is None:
             declare_resolution(
