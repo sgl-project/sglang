@@ -2269,8 +2269,27 @@ def _dllm_overlap_disable(view: Any) -> dict:
         return {}
     if view.disable_overlap_schedule:
         return {}
+    from sglang.srt.dllm.algorithm import get_algorithm_cls
+    from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+
+    algorithm = get_algorithm_cls(view.dllm_algorithm)
+    supports_overlap = (
+        callable(getattr(algorithm, "run_overlap", None))
+        if algorithm.requires_separate_context_encoding
+        else issubclass(algorithm, DeviceStepAlgorithm)
+    )
+    if (
+        supports_overlap
+        and view.dllm_fdfo
+        and view.device == "cuda"
+        and get_platform().is_cuda
+        and view.speculative_algorithm is None
+        and not attn_dp_enabled_of(view)
+    ):
+        return {}
     logger.warning(
-        "Overlap schedule is disabled because of using diffusion LLM inference"
+        "Disabling overlap scheduling for the current dLLM configuration (%s)",
+        view.dllm_algorithm,
     )
     return {"disable_overlap_schedule": True}
 

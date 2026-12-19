@@ -1,4 +1,4 @@
-"""Prefill batches keep supplied embeddings separate from token IDs."""
+"""Prefill admission groups requests by input format and multi-item scoring mode."""
 
 import unittest
 from types import SimpleNamespace
@@ -174,27 +174,47 @@ class TestHeldRowAdmission(CustomTestCase):
                 first = request("first", first_embeds)
                 second = request("second", not first_embeds)
                 third = request("third", first_embeds)
-                s = self._scheduler([], first, [second, third])
-                if not resumed:
-                    move(items=[first], dst=s.waiting_queue, at=0)
+                self._assert_separate_batches(first, second, third, resumed=resumed)
 
-                def capture(can_run_list, *_args, **_kwargs):
-                    raise _BatchBuilt([r.rid for r in can_run_list])
+    def test_mis_delimiters_required_on_all_or_no_prefill_rows(self):
+        for first_mis in (True, False):
+            with self.subTest(first_mis=first_mis):
+                first = _Req(holds_row=False, rid="first", input_len=4)
+                second = _Req(holds_row=False, rid="second", input_len=4)
+                third = _Req(holds_row=False, rid="third", input_len=4)
+                first.multi_item_delimiter_indices = [1, 3] if first_mis else None
+                second.multi_item_delimiter_indices = None if first_mis else [1, 3]
+                third.multi_item_delimiter_indices = first.multi_item_delimiter_indices
+                self._assert_separate_batches(first, second, third, enable_mis=True)
 
-                with (
-                    get_context().override_server_args(
-                        pp_max_micro_batch_size=NUM_ROWS
-                    ),
-                    patch.object(ScheduleBatch, "init_new", side_effect=capture),
-                    patch("sglang.srt.managers.scheduler.set_time_batch"),
-                ):
-                    with self.assertRaises(_BatchBuilt) as built:
-                        s._get_new_batch_prefill_raw(
-                            prefill_delayer_single_pass=None,
-                            running_batch=ScheduleBatch(reqs=[]),
-                        )
-                self.assertEqual(built.exception.args[0], ["first", "third"])
-                self.assertEqual(list(s.waiting_queue), [second])
+    def _assert_separate_batches(
+        self, first, second, third, *, enable_mis=False, resumed=False
+    ):
+        s = self._scheduler(
+            running=[],
+            final_chunk=first,
+            waiting=[second, third],
+        )
+        if not resumed:
+            move(items=[first], dst=s.waiting_queue, at=0)
+
+        def capture(can_run_list, *_args, **_kwargs):
+            raise _BatchBuilt([r.rid for r in can_run_list])
+
+        with (
+            get_context().override_server_args(
+                pp_max_micro_batch_size=NUM_ROWS, enable_mis=enable_mis
+            ),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=[]),
+                )
+        self.assertEqual(built.exception.args[0], ["first", "third"])
+        self.assertEqual(list(s.waiting_queue), [second])
 
 
 if __name__ == "__main__":
