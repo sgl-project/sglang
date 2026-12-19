@@ -74,28 +74,9 @@ class RobertaEmbedding(nn.Module):
         input_shape = input_ids.size()
         inputs_embeds = self.word_embeddings(input_ids)
 
-        # Adapted from vllm: https://github.com/vllm-project/vllm/commit/4a18fd14ba4a349291c798a16bf62fa8a9af0b6b/vllm/model_executor/models/roberta.py
-
-        pos_list = []
-        token_list = []
-        offset = 0
-        for seq_len in seq_lens:
-            pos_list.append(position_ids[offset : offset + seq_len])
-            token_list.append(input_ids[offset : offset + seq_len])
-            offset += seq_len
-
-        new_pos_list = []
-        for positions, tokens in zip(pos_list, token_list):
-            # Verify assumption that incoming position are
-            # always a sequence from 0 to N.
-            expected_pos = torch.arange(
-                positions.size()[0], dtype=torch.long, device=inputs_embeds.device
-            )
-            assert torch.equal(positions, expected_pos)
-            new_pos_list.append(
-                create_position_ids_from_input_ids(tokens, self.padding_idx)
-            )
-        position_ids = torch.cat(new_pos_list)
+        position_ids = _packed_position_ids(
+            input_ids, seq_lens, position_ids, self.padding_idx
+        )
 
         # Position embeddings.
         position_embeddings = self.position_embeddings(position_ids)
@@ -189,14 +170,18 @@ class XLMRobertaBaseModel(nn.Module):
 
 
 # Adapted from transformers
-def create_position_ids_from_input_ids(
-    input_ids, padding_idx, past_key_values_length=0
-):
-    mask = input_ids.ne(padding_idx).int()
-    incremental_indices = (
-        torch.cumsum(mask, dim=0).type_as(mask) + past_key_values_length
-    ) * mask
-    return incremental_indices.long() + padding_idx
+def _packed_position_ids(input_ids, seq_lens, positions, padding_idx):
+    flat_positions = torch.arange(input_ids.numel(), device=input_ids.device)
+    ends = seq_lens.cumsum(0)
+    rows = torch.searchsorted(ends[:-1], flat_positions, right=True)
+    starts = (ends - seq_lens).index_select(0, rows)
+    assert torch.equal(positions, flat_positions - starts)
+
+    # Count non-padding tokens since each sequence start. Padding may occur
+    # inside a sequence as well as on either end.
+    mask = input_ids.ne(padding_idx)
+    counts = torch.nn.functional.pad(mask.cumsum(0), (1, 0))
+    return (counts[1:] - counts.index_select(0, starts)) * mask + padding_idx
 
 
 class XLMRobertaModel(nn.Module):
