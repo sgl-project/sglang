@@ -1300,6 +1300,20 @@ class TestBaseFormatDetector(unittest.TestCase):
             results += self.detector.parse_streaming_segments("", self.tools)
         self.assertEqual([r.normal_text for r in results], ["<tool_call>{", ""])
 
+    def test_non_object_entry_keeps_the_valid_calls_beside_it(self):
+        """A non-object entry in a tool-call array used to raise AttributeError,
+        so every call in that array was lost, the well-formed ones included."""
+        for junk in ("junk", 1, None, [], True):
+            with self.subTest(junk=junk):
+                calls = self.detector.parse_base_json(
+                    [{"name": "get_weather", "arguments": {"city": "Paris"}}, junk],
+                    self.tools,
+                )
+                self.assertEqual(
+                    [(c.name, c.parameters) for c in calls],
+                    [("get_weather", '{"city": "Paris"}')],
+                )
+
 
 class TestLlama32Detector(unittest.TestCase):
     def setUp(self):
