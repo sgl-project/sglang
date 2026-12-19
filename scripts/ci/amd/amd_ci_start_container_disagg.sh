@@ -313,9 +313,13 @@ add_mount_if_exists "libmnl" "libmnl.so*"
 echo "Mount args: $MOUNT_ARGS"
 
 echo "Launching container: ci_sglang"
+# No --privileged (it also grants CAP_SYS_ADMIN and a writable /sys). The
+# --device flags expose the kfd/dri/RDMA nodes; IPC_LOCK + memlock=-1 cover RDMA
+# memory registration. Same set as the spur path in scripts/ci/slurm/launch_mi355x.sh.
 docker run -dt --user root \
   --device=/dev/kfd \
   --device=/dev/dri \
+  --device=/dev/infiniband \
   ${DEVICE_FLAG} \
   -v "${GITHUB_WORKSPACE:-$PWD}:/sglang-checkout" \
   -v /sys/class/infiniband:/sys/class/infiniband:ro \
@@ -325,7 +329,6 @@ docker run -dt --user root \
   -v /usr/lib/x86_64-linux-gnu/libibverbs:/usr/lib/x86_64-linux-gnu/libibverbs:ro \
   $MOUNT_ARGS \
   $CACHE_VOLUME \
-  --privileged \
   --network=host \
   --ipc=host \
   --ulimit memlock=-1 \
@@ -333,6 +336,7 @@ docker run -dt --user root \
   --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --group-add video \
+  --group-add render \
   --group-add rdma \
   --shm-size 32g \
   -e HF_TOKEN="${HF_TOKEN:-}" \
