@@ -23,6 +23,59 @@ from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
 )
 
 
+@pytest.fixture(autouse=True)
+def use_default_video_encoder():
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(False):
+        yield
+
+
+@pytest.mark.parametrize("use_pyav", [False, True])
+@pytest.mark.parametrize("with_audio", [False, True])
+def test_video_encoder_selection(tmp_path, monkeypatch, use_pyav, with_audio):
+    from sglang.multimodal_gen.runtime.postprocess import pyav_video_encoder
+
+    calls = []
+
+    class FakeWavFile:
+        @staticmethod
+        def write(*_args, **_kwargs):
+            pass
+
+    def pyav_save(*_args, **kwargs):
+        calls.append(("pyav", kwargs))
+
+    def ffmpeg_save(*_args, **kwargs):
+        calls.append(("ffmpeg", kwargs))
+
+    monkeypatch.setattr(pyav_video_encoder, "save_video_pyav", pyav_save)
+    monkeypatch.setattr(x264, "save_video_ffmpeg", ffmpeg_save)
+    monkeypatch.setattr(output_utils, "scipy_wavfile", FakeWavFile)
+    materialized = MaterializedOutput(
+        sample=None,
+        frames=[_rgb_frame()],
+        audio=np.zeros((320, 2), dtype=np.float32) if with_audio else None,
+        fps=24,
+    )
+    with output_utils.runtime_envs.SGLANG_USE_PYAV_VIDEO_ENCODER.override(use_pyav):
+        save_materialized_output(
+            materialized,
+            DataType.VIDEO,
+            str(tmp_path / "clip.mp4"),
+            audio_sample_rate=32000,
+            x264_preset="ultrafast",
+        )
+
+    assert len(calls) == 1
+    backend, kwargs = calls[0]
+    assert backend == ("pyav" if use_pyav else "ffmpeg")
+    assert kwargs["x264_preset"] == "ultrafast"
+    if use_pyav:
+        assert (kwargs["audio"] is not None) == with_audio
+        assert kwargs["audio_sample_rate"] == (32000 if with_audio else None)
+    else:
+        assert ("audio_path" in kwargs) == with_audio
+
+
 def _rgb_frame() -> np.ndarray:
     return np.array(
         [
