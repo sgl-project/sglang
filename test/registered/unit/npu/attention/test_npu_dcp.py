@@ -145,14 +145,18 @@ class TestNpuDcpLengths(CustomTestCase):
 
     def test_verify_uses_committed_prefix_not_reserved_slots(self):
         backend = SimpleNamespace(
-            dcp_size=2, dcp_rank=1, speculative_num_draft_tokens=3
+            page_size=4,
+            max_kv_len=16,
+            req_to_token=torch.arange(32).view(2, 16),
+            speculative_num_draft_tokens=3,
         )
-        # Both requests reserve four pages, but their committed prefixes differ.
-        lens, tables = AscendAttnBackend._get_dsa_dcp_metadata(
-            backend, torch.tensor([7, 10]), torch.arange(8).view(2, 4), is_verify=True
-        )
-        self.assertEqual(lens.tolist(), [4, 4, 5, 5, 6, 6])
-        self.assertEqual(tables.tolist(), [[0, 1]] * 3 + [[2, 3]] * 3)
+        with rc.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=1):
+            for bound in (torch.tensor([16, 16]), None):
+                lens, tables = AscendAttnBackend._get_kv_lens_and_block_tables(
+                    backend, bound, torch.arange(2), verify_prefix=torch.tensor([7, 10])
+                )
+                self.assertEqual(lens.tolist(), [4, 4, 5, 5, 6, 6])
+                self.assertEqual(tables.tolist(), [[0, 1]] * 3 + [[2, 3]] * 3)
 
     def test_owner_counts_cover_every_position(self):
         for size in (1, 2, 3, 4, 8):

@@ -74,8 +74,8 @@ def forward_dcp_sparse_attention(
     )
     num_heads = q_nope.shape[1]
     if fp8_attention is None:
-        # The paged SGL kernel with LSE accepts 1–64 or 128 heads even on
-        # arch35. Kimi K3.1 gathers 96 when DCP spans the attention TP group.
+        # The BF16 kernel accepts 1–64 or 128 MLA query heads. Kimi K3.1
+        # gathers 96 heads when the DCP group spans its attention TP group.
         if 64 < num_heads < 128:
             padding = (0, 0, 0, 128 - num_heads)
             q_nope = F.pad(q_nope, padding)
