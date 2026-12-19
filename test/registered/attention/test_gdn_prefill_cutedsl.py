@@ -283,6 +283,175 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
     assert torch.equal(pool[untouched], pool_before[untouched])
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_padded_cuda_graph_replay(state_dtype: torch.dtype):
+    """Padded GDNPrefillGraphMetadata tables capture cleanly in a CUDA graph,
+    replay with different active sequence counts/lengths, leave padded output
+    rows zero and pool slot 0 untouched, and return valid chunk states h."""
+    from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+        GDNPrefillGraphMetadata,
+    )
+
+    torch.manual_seed(23)
+    bucket_tokens = 256
+    max_seqs_cap = 16
+    num_k_heads, num_v_heads = 4, 8
+    head_k_dim, head_v_dim = 128, 128
+    dtype = torch.bfloat16
+    num_slots = 32
+
+    meta = GDNPrefillGraphMetadata.allocate(
+        num_tokens=bucket_tokens,
+        max_seqs_cap=max_seqs_cap,
+        track=False,
+        cache_index_dtype=torch.int32,
+        device=torch.device("cuda"),
+    )
+
+    q_buf = torch.zeros(
+        1, bucket_tokens, num_k_heads, head_k_dim, device="cuda", dtype=dtype
+    )
+    k_buf = torch.zeros_like(q_buf)
+    v_buf = torch.zeros(
+        1, bucket_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    g_buf = torch.zeros(
+        1, bucket_tokens, num_v_heads, device="cuda", dtype=torch.float32
+    )
+    beta_buf = torch.zeros_like(g_buf)
+    out_buf = torch.zeros(
+        bucket_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    pool = (
+        torch.randn(
+            num_slots,
+            num_v_heads,
+            head_v_dim,
+            head_k_dim,
+            device="cuda",
+            dtype=state_dtype,
+        )
+        * 0.05
+    )
+
+    def _fill_batch(seq_lens: list[int], slots: list[int]):
+        total = sum(seq_lens)
+        q_raw = F.normalize(
+            torch.randn(1, total, num_k_heads, head_k_dim, device="cuda"),
+            p=2,
+            dim=-1,
+        ).to(dtype)
+        k_raw = F.normalize(
+            torch.randn(1, total, num_k_heads, head_k_dim, device="cuda"),
+            p=2,
+            dim=-1,
+        ).to(dtype)
+        v_raw = torch.randn(
+            1, total, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+        )
+        g_raw = -torch.rand(1, total, num_v_heads, device="cuda") * 0.5
+        beta_raw = torch.rand(1, total, num_v_heads, device="cuda")
+        q_buf.zero_()
+        k_buf.zero_()
+        v_buf.zero_()
+        g_buf.zero_()
+        beta_buf.zero_()
+        q_buf[:, :total] = q_raw
+        k_buf[:, :total] = k_raw
+        v_buf[:, :total] = v_raw
+        g_buf[:, :total] = g_raw
+        beta_buf[:, :total] = beta_raw
+        slots_t = torch.tensor(slots, device="cuda", dtype=torch.int32)
+        prefix_t = torch.ones(len(seq_lens), device="cuda", dtype=torch.int32)
+        meta.fill(
+            extend_seq_lens=seq_lens,
+            cache_indices=slots_t,
+            extend_prefix_lens=prefix_t,
+            track_rows=None,
+        )
+        return q_raw, k_raw, v_raw, g_raw, beta_raw, slots_t
+
+    # Warmup & capture with 2 sequences (padded tail = 14 empty seqs with PAD_SLOT_ID).
+    _fill_batch([32, 64], [3, 7])
+    out_buf.zero_()
+    _, _, h_cap = chunk_gated_delta_rule_cutedsl(
+        q=q_buf,
+        k=k_buf,
+        v=v_buf,
+        g=g_buf,
+        beta=beta_buf,
+        initial_state=pool,
+        cu_seqlens=meta.cu_seqlens,
+        chunk_indices=meta.chunk_indices,
+        chunk_offsets=meta.chunk_offsets,
+        core_attn_out=out_buf,
+        initial_state_indices=meta.cache_indices,
+        return_chunk_states=True,
+    )
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_buf.zero_()
+        g_out, _, g_h = chunk_gated_delta_rule_cutedsl(
+            q=q_buf,
+            k=k_buf,
+            v=v_buf,
+            g=g_buf,
+            beta=beta_buf,
+            initial_state=pool,
+            cu_seqlens=meta.cu_seqlens,
+            chunk_indices=meta.chunk_indices,
+            chunk_offsets=meta.chunk_offsets,
+            core_attn_out=out_buf,
+            initial_state_indices=meta.cache_indices,
+            return_chunk_states=True,
+        )
+    torch.cuda.synchronize()
+
+    # Replay with a different batch (3 seqs, non-multiple of 64, slot 0 NOT used).
+    pool_ref = pool.clone()
+    pool_before = pool.clone()
+    replay_lens = [25, 70, 17]
+    replay_slots = [5, 12, 29]
+    q_raw, k_raw, v_raw, g_raw, beta_raw, slots_t = _fill_batch(
+        replay_lens, replay_slots
+    )
+    total = sum(replay_lens)
+
+    graph.replay()
+    torch.cuda.synchronize()
+
+    # Eager reference on the exact unpadded tensors.
+    cu_ref = torch.tensor([0, 25, 95, 112], device="cuda", dtype=torch.int32)
+    ci_ref, co_ref = prepare_metadata_cutedsl(cu_ref, total)
+    o_ref, _, h_ref = chunk_gated_delta_rule_cutedsl(
+        q=q_raw,
+        k=k_raw,
+        v=v_raw,
+        g=g_raw,
+        beta=beta_raw,
+        initial_state=pool_ref,
+        cu_seqlens=cu_ref,
+        chunk_indices=ci_ref,
+        chunk_offsets=co_ref,
+        initial_state_indices=slots_t,
+        return_chunk_states=True,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(g_out[:, :total], o_ref)
+    assert torch.count_nonzero(g_out[:, total:]).item() == 0
+    assert torch.equal(pool[slots_t.long()], pool_ref[slots_t.long()])
+    # Slot 0 and all non-participating slots must be untouched!
+    untouched = torch.ones(num_slots, dtype=torch.bool, device="cuda")
+    untouched[slots_t.long()] = False
+    assert torch.equal(pool[untouched], pool_before[untouched])
+    # Returned chunk-boundary states h match eager on all active chunks.
+    active_chunks = int(co_ref[-1].item())
+    assert torch.equal(g_h[:, :active_chunks], h_ref[:, :active_chunks])
+
+
 if __name__ == "__main__":
     import sys
 

@@ -19,7 +19,6 @@ from sglang.kernels.ops.attention.cutedsl_gdn import (
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.layers.attention.linear.kernels.state_pool_io import state_pool_indices
 from sglang.srt.layers.attention.linear.selection import (
     cutedsl_gdn_prefill_supported,
 )
@@ -120,6 +119,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        chunk_indices: Optional[torch.Tensor] = None,
+        chunk_offsets: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> tuple:
         head_k_dim = k.shape[-1]
@@ -137,16 +138,21 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
 
         cu_seqlens = query_start_loc.to(torch.int32)
 
-        # Pool state I/O is fused into the h kernel's TMA load/store: pass the
-        # pool + per-seq slots and the kernel reads h0/writes ht in place at
-        # those rows (no gather/scatter kernels, no [N, Hv, V, K] intermediates).
-        ssm_cache_indices = state_pool_indices(cache_indices, dtype=torch.int32)
+        # Preserve PAD_SLOT_ID (-1) for padded CUDA-graph rows so Sm100ChunkHKernel
+        # exits early instead of reading/writing pool slot 0.
+        ssm_cache_indices = cache_indices.to(torch.int32)
 
-        chunk_indices, chunk_offsets = self._prepare_meta_fn(
-            cu_seqlens, total_seq_len, chunk_size=64
-        )
+        in_graph = chunk_indices is not None and chunk_offsets is not None
+        if not in_graph:
+            chunk_indices, chunk_offsets = self._prepare_meta_fn(
+                cu_seqlens, total_seq_len, chunk_size=64
+            )
+        # Inside CUDA-graph replay, padded rows past the batch are not written by
+        # o_cutedsl; zero-init matches Triton chunk_fwd_o's zero-tail contract.
+        core_attn_out = torch.zeros_like(v_in[0]) if in_graph else None
+        need_h = in_graph or bool(kwargs.get("needs_track_state", False))
 
-        output, _ = self._extend_fn(
+        res = self._extend_fn(
             q=q_norm,
             k=k_norm,
             v=v_in,
@@ -156,12 +162,19 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
             cu_seqlens=cu_seqlens,
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
+            core_attn_out=core_attn_out,
             initial_state_indices=ssm_cache_indices,
+            return_chunk_states=need_h,
         )
+        if need_h:
+            output, _, h = res
+        else:
+            output, _ = res
+            h = None
 
         # Match Triton extend interface: (output, last_recurrent_state, h).
         # The kernel already wrote state back into the pool in place.
-        return output, None, None
+        return output, None, h
 
     def target_verify(self, *args, **kwargs):
         raise NotImplementedError("CuteDSLGDNKernel does not support target_verify")

@@ -156,7 +156,8 @@ def chunk_gated_delta_rule_cutedsl(
     chunk_offsets: torch.Tensor,
     core_attn_out: torch.Tensor | None = None,
     initial_state_indices: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Run the GDN chunk CuteDSL prefill kernels.
 
     Args:
@@ -261,6 +262,8 @@ def chunk_gated_delta_rule_cutedsl(
         scale,
         num_sms=num_sms,
     )
+    if return_chunk_states:
+        return output.unsqueeze(0), final_state, h.unsqueeze(0)
     return output.unsqueeze(0), final_state
 
 
