@@ -1541,7 +1541,12 @@ def get_nvidia_driver_version_str() -> str | None:
         )
         version_str = result.stdout.strip().split("\n")[0].strip()
         return version_str if version_str else None
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
+    except (
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        FileNotFoundError,
+        ValueError,
+    ):
         return None
 
 

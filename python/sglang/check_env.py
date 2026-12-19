@@ -70,7 +70,9 @@ def _device_info(backend, label, *, with_capability=False):
 
 def _topology(vendor: str, command: list[str]) -> dict:
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=True)
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=True, timeout=10
+        )
         return {f"{vendor} Topology": "\n" + result.stdout}
     except (subprocess.SubprocessError, OSError):
         return {}
@@ -193,7 +195,7 @@ class GPUEnv(BaseEnv):
 
         if CUDA_HOME and os.path.isdir(CUDA_HOME):
             cuda_info.update(self._get_nvcc_info())
-            cuda_info.update(self._get_cuda_driver_version())
+        cuda_info.update(self._get_cuda_driver_version())
 
         return cuda_info
 
