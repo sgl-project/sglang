@@ -52,6 +52,9 @@ if is_cuda() or is_hip():
     )
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    causal_conv1d_fn_triton = causal_conv1d_fn
+    causal_conv1d_update_triton = causal_conv1d_update
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -452,6 +455,8 @@ class MambaMixer2(torch.nn.Module):
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
         intermediate_state_indices: Optional[torch.Tensor] = None,
+        conv_state: Optional[torch.Tensor] = None,
+        verify_causal_conv: Optional[Callable[..., torch.Tensor]] = None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -462,7 +467,8 @@ class MambaMixer2(torch.nn.Module):
         # modes; they are computed at top-level model forward since they
         # stay the same and reused for all mamba layers in the same iteration
         state_indices_tensor = metadata.mamba_cache_indices
-        conv_state = layer_cache.conv[0]
+        if conv_state is None:
+            conv_state = layer_cache.conv[0]
         ssm_state = layer_cache.temporal
         intermediate_states = None
         track_states = None
@@ -651,9 +657,6 @@ class MambaMixer2(torch.nn.Module):
 
             # 2. Convolution sequence transformation
             if is_target_verify:
-                assert use_triton_causal_conv, (
-                    "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
-                )
                 assert isinstance(layer_cache, MambaPool.SpeculativeState), (
                     "layer_cache must be SpeculativeState for speculative decoding"
                 )
@@ -666,6 +669,19 @@ class MambaMixer2(torch.nn.Module):
                         device=state_indices_tensor_d.device,
                     )
 
+            if is_target_verify and verify_causal_conv is not None:
+                hidden_states_B_C_d = verify_causal_conv(
+                    hidden_states_B_C_d,
+                    layer_cache.conv[0],
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    metadata,
+                )
+            elif is_target_verify:
+                assert use_triton_causal_conv, (
+                    "Speculative decoding requires use_triton_causal_conv=True for intermediate state support"
+                )
                 # Reshape for batch processing
                 hidden_states_B_C_d_reshaped = hidden_states_B_C_d.view(
                     num_decodes, draft_token_num, -1

@@ -1434,7 +1434,9 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
-        self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
+        self.conv_states_shape = self._mixer_conv_state(
+            self.state_pool.mamba_cache.conv[0]
+        ).shape
 
         if get_exec().mamba.enable_mamba_extra_buffer:
             assert self.conv_states_shape[-1] < self.mamba_chunk_size, (
@@ -1443,6 +1445,12 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             assert get_exec().mamba.mamba_track_interval >= self.mamba_chunk_size, (
                 f"mamba_track_interval ({get_exec().mamba.mamba_track_interval}) must be >= mamba_chunk_size ({self.mamba_chunk_size})"
             )
+
+    def _get_verify_causal_conv(self, mixer: MambaMixer2):
+        return None
+
+    def _mixer_conv_state(self, conv_state: torch.Tensor) -> torch.Tensor:
+        return conv_state
 
     def init_forward_metadata_out_graph(
         self,
@@ -1520,6 +1528,8 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
             mup_vector=mup_vector,
             use_triton_causal_conv=use_triton_causal_conv,
             intermediate_state_indices=intermediate_state_indices,
+            conv_state=self._mixer_conv_state(layer_cache.conv[0]),
+            verify_causal_conv=self._get_verify_causal_conv(mixer),
         )
 
         if forward_batch.mamba_track_mask is not None:

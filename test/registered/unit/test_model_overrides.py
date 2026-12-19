@@ -2585,6 +2585,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                 )
 
             platform = dict(
+                is_npu=False,
                 is_cuda=True,
                 is_hip=False,
                 is_sm90=True,

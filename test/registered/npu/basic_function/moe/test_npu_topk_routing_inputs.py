@@ -1,6 +1,7 @@
-"""NPU routing coverage requiring the registered MoE operator API."""
+"""NPU MoE routing, Nemotron expert scaling and non-gated ReLU² activation."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -41,6 +42,100 @@ def _placement(num_layers=1):
         ep_size=1,
         logical_to_rank_dispatch_physical_map=logical_to_physical,
     )
+
+
+@unittest.skipUnless(
+    hasattr(torch, "npu") and torch.npu.is_available(), "Ascend NPU required"
+)
+class TestNemotronRouting(CustomTestCase):
+    def test_bf16_routed_scale_applied_once(self):
+        from sglang.srt.models import nemotron_h
+
+        config = SimpleNamespace(
+            routed_scaling_factor=5.0,
+            n_routed_experts=512,
+            n_shared_experts=0,
+            num_experts_per_tok=22,
+            hidden_size=128,
+            moe_intermediate_size=128,
+            mlp_hidden_act="relu2",
+            topk_group=1,
+            n_group=1,
+            norm_topk_prob=True,
+        )
+        experts = SimpleNamespace(
+            should_fuse_routed_scaling_factor_in_topk=False,
+            runner_backend=None,
+            routing_method_type=None,
+        )
+        context = get_context().override_server_args()
+        context.install()
+        self.addCleanup(context.restore)
+        initialize_moe_config()
+        # Keep the real model's TopK construction and Ascend gating kernel.
+        with (
+            patch.object(nemotron_h, "get_parallel"),
+            patch.object(nemotron_h, "ReplicatedLinear"),
+            patch.object(nemotron_h, "get_moe_impl_class") as impl,
+            get_model().override(
+                shared_experts=SharedExpertsConfig(num_fused_shared_experts=0)
+            ),
+        ):
+            impl.return_value.return_value = experts
+            layer = nemotron_h.NemotronHMoE(config, layer_idx=0)
+        layer.topk.topk_config.correction_bias = torch.zeros(512, device="npu")
+        hidden = torch.ones((2, 128), dtype=torch.bfloat16, device="npu")
+        logits = torch.linspace(-2, 2, 512, device="npu").repeat(2, 1)
+        result = fused_topk_npu(hidden, logits, layer.topk.topk_config, layer_id=0)
+        scores = logits.cpu().sigmoid().topk(22).values
+        expected = scores / scores.sum(dim=-1, keepdim=True) * 5.0
+        torch.testing.assert_close(
+            result.topk_weights.cpu().sort(descending=True).values, expected
+        )
+
+
+@unittest.skipUnless(
+    hasattr(torch, "npu") and torch.npu.is_available(), "Ascend NPU required"
+)
+class TestNPURelu2(CustomTestCase):
+    def test_runner_selects_relu2_for_each_transport(self):
+        from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
+        from sglang.srt.layers.moe.moe_runner import ascend
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        config = MoeRunnerConfig(
+            activation="relu2",
+            is_gated=False,
+            layer=SimpleNamespace(w13_kernel=object(), w2_kernel=object()),
+        )
+        for transport in ("none", "deepep", "ascend_ops"):
+            backend = SimpleNamespace(
+                is_deepep=lambda: transport == "deepep",
+                is_ascend_ops=lambda: transport == "ascend_ops",
+            )
+            with (
+                self.subTest(transport=transport),
+                patch.object(ascend, "get_moe_a2a_backend", return_value=backend),
+            ):
+                self.assertIsInstance(
+                    ascend.AscendRunnerCore(config).activation, NPURelu2
+                )
+
+    def test_preserves_expert_width(self):
+        from sgl_kernel_npu.operators import activation
+
+        from sglang.srt.hardware_backend.npu.moe.activation import NPURelu2
+
+        row = torch.tensor([-2, -1, 0, 1, 2, 3, 4], dtype=torch.bfloat16)
+        hidden = row.repeat(2, 48).npu()
+        with patch.object(activation, "relu2", wraps=activation.relu2) as relu2:
+            actual, scale = NPURelu2()._apply_activation(hidden)
+        relu2.assert_called_once_with(hidden)
+        self.assertEqual(actual.shape, (2, 336))
+        self.assertEqual(actual.dtype, hidden.dtype)
+        self.assertIsNone(scale)
+        expected = torch.tensor([0, 0, 0, 1, 4, 9, 16], dtype=row.dtype)
+        torch.testing.assert_close(actual.cpu(), expected.repeat(2, 48))
 
 
 class TestNPURoutingInputs(CustomTestCase):
