@@ -312,6 +312,7 @@ class ServerArgs(DisaggServerArgsMixin):
     performance_mode: str = "auto"
     base_gpu_id: int = 0
     gpu_ids: list[int] | None = None
+    enable_topology_aware_placement: bool = field(default=False, kw_only=True)
     # i-th entry: NUMA node of the worker on local GPU i; None auto-detects
     numa_node: list[int] | None = None
     # cross-node: num_gpus is the total world size across all nodes; each
@@ -2703,6 +2704,18 @@ class ServerArgs(DisaggServerArgsMixin):
             ),
         )
         parser.add_argument(
+            "--enable-topology-aware-placement",
+            action=StoreBoolean,
+            default=ServerArgs.enable_topology_aware_placement,
+            help=(
+                "Map ranks to visible GPUs by NVLink/PCIe locality, prioritizing "
+                "TP, SP, PP, then CFG. Requires a single NVIDIA node without "
+                "disaggregation or explicit GPU assignments. Topology discovery "
+                "requires NVML. Only the search for non-uniform link priorities "
+                "is limited to 8 GPUs."
+            ),
+        )
+        parser.add_argument(
             "--tp-size",
             type=int,
             default=None,
@@ -4531,6 +4544,21 @@ class ServerArgs(DisaggServerArgsMixin):
         return self.component_direct_gpu_weight_loading.get(component_name, False)
 
     def _validate_parallelism(self):
+        if self.enable_topology_aware_placement and (
+            not current_platform.is_cuda()
+            or self.nnodes != 1
+            or self.num_gpus < 1
+            or self.disagg_role != RoleType.MONOLITHIC
+            or self.disagg_mode
+            or self.stage_deployment is not None
+            or self.gpu_ids is not None
+            or self.base_gpu_id
+        ):
+            raise ValueError(
+                "--enable-topology-aware-placement requires a single node with "
+                "at least one NVIDIA GPU, without disaggregation or explicit GPU assignments"
+            )
+
         if self.kv_gather_degree < 1:
             raise ValueError("kv_gather_degree must be >= 1")
         if self.kv_gather_degree > 1 and self.sp_degree != self.kv_gather_degree:
@@ -4615,6 +4643,15 @@ class ServerArgs(DisaggServerArgsMixin):
         num_gpus_per_group = self.dp_size * self.tp_size * self.pp_size
         if self.enable_cfg_parallel:
             num_gpus_per_group *= self.cfg_parallel_degree
+
+        if self.enable_topology_aware_placement:
+            dit_parallel_size = num_gpus_per_group * self.sp_degree
+            if self.num_gpus < dit_parallel_size:
+                raise ValueError(
+                    "--enable-topology-aware-placement requires at least "
+                    f"{dit_parallel_size} GPUs for TP x SP x PP x CFG x DP, "
+                    f"got {self.num_gpus}"
+                )
 
         if self.num_gpus % num_gpus_per_group != 0:
             raise ValueError(

@@ -370,7 +370,7 @@ class RankGenerator(object):
         pp: int,
         cfg: int,
         dp: int,
-        order: str,
+        order: str = "tp-sp-pp-cfg-dp",
         rank_offset: int = 0,
     ) -> None:
         self.tp = tp
