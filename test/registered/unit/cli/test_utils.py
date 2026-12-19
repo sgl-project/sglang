@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import subprocess
 import tempfile
@@ -12,7 +13,13 @@ from huggingface_hub.errors import (
     GatedRepoError,
 )
 
-from sglang.cli.utils import get_git_commit_hash, get_is_diffusion_model
+from sglang.cli.utils import (
+    get_git_commit_hash,
+    get_is_diffusion_model,
+    get_model_path,
+    get_pipeline_class_name,
+    try_get_model_path,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -55,6 +62,66 @@ class TestDiffusionModelDetection(CustomTestCase):
 
         self.assertTrue(get_is_diffusion_model("test/gated-diffusion-model"))
         mock_hf_api.return_value.model_info.assert_called_once()
+
+
+class TestModelPathConfigFallback(CustomTestCase):
+    def _write_config(self, suffix, content):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=suffix, delete=False
+        ) as config_file:
+            config_file.write(content)
+            config_path = config_file.name
+        self.addCleanup(os.unlink, config_path)
+        return config_path
+
+    def test_model_path_from_json_config(self):
+        config_path = self._write_config(
+            ".json", json.dumps({"model_path": "json-model"})
+        )
+
+        self.assertEqual(try_get_model_path(["--config", config_path]), "json-model")
+        self.assertEqual(get_model_path(["--config", config_path]), "json-model")
+
+    def test_model_path_from_yaml_config_equals_form(self):
+        config_path = self._write_config(
+            ".yaml", "model_path: yaml-model\nprompt: hello\n"
+        )
+
+        self.assertEqual(
+            try_get_model_path([f"--config={config_path}"]), "yaml-model"
+        )
+
+    def test_explicit_model_path_overrides_config(self):
+        config_path = self._write_config(
+            ".json", json.dumps({"model_path": "config-model"})
+        )
+
+        self.assertEqual(
+            try_get_model_path(
+                ["--config", config_path, "--model-path", "cli-model"]
+            ),
+            "cli-model",
+        )
+        self.assertEqual(
+            try_get_model_path(
+                ["--model=cli-model", f"--config={config_path}"]
+            ),
+            "cli-model",
+        )
+
+    def test_malformed_yaml_config_is_ignored(self):
+        config_path = self._write_config(".yaml", "model_path: [unterminated\n")
+
+        self.assertIsNone(try_get_model_path(["--config", config_path]))
+
+    def test_pipeline_class_name_from_config(self):
+        config_path = self._write_config(
+            ".json", json.dumps({"pipeline_class_name": "TestPipeline"})
+        )
+
+        self.assertEqual(
+            get_pipeline_class_name(["--config", config_path]), "TestPipeline"
+        )
 
 
 class TestGitCommitHash(CustomTestCase):
