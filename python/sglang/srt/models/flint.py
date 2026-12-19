@@ -140,7 +140,9 @@ class FlintSparseMoeBlock(Qwen3MoeSparseMoeBlock):
         self, hidden_states: torch.Tensor, forward_batch: Optional[ForwardBatch]
     ) -> torch.Tensor:
         current_stream = torch.cuda.current_stream()
-        inplace = self.experts.moe_runner_config.inplace
+        inplace = getattr(
+            getattr(self.experts, "moe_runner_config", None), "inplace", True
+        )
         if inplace:
             shared_input = hidden_states.clone()
         self.alt_stream.wait_stream(current_stream)
