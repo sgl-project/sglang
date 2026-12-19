@@ -48,18 +48,38 @@ def _rows():
         }
 
 
-def supported(x, logits, w1, w2):
-    M = x.shape[0]
+def supported(x, gate_weight, bias, w1, w2, w1_scale, w2_scale):
+    M, dev = x.shape[0], x.device
+    fp8, f32 = torch.float8_e4m3fnuz, torch.float32
+    want = (
+        (x, (M, H), torch.bfloat16),
+        (gate_weight, (E - 1, H), torch.bfloat16),
+        (w1, (E, 2 * I, H), fp8),
+        (w2, (E, H, I), fp8),
+        (w1_scale, (E, 2 * I // 128, H // 128), f32),
+        (w2_scale, (E, H // 128, I // 128), f32),
+    )
     return (
-        (M, x.shape[1], w2.shape[2], w1.shape[0], TOPK) in _rows()
-        and logits.shape == (M, E - 1)
-        and x.dtype == torch.bfloat16
-        and logits.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and logits.is_contiguous()
-        and w1.dtype == torch.float8_e4m3fnuz
+        (M, H, I, E, TOPK) in _rows()
+        and bias is not None
+        and bias.shape == (E - 1,)
+        and bias.device == dev
+        and all(
+            t.shape == s and t.dtype == d and t.device == dev and t.is_contiguous()
+            for t, s, d in want
+        )
         and getattr(w1, "is_shuffled", False)
         and getattr(w2, "is_shuffled", False)
+    )
+
+
+def logits_ok(x, logits):
+    return (
+        isinstance(logits, torch.Tensor)
+        and logits.shape == (x.shape[0], E - 1)
+        and logits.dtype == torch.bfloat16
+        and logits.device == x.device
+        and logits.is_contiguous()
     )
 
 
@@ -81,7 +101,7 @@ def _fns(dev, co):
 
 
 @functools.cache
-def _ws(dev, M):
+def _ws(dev, M, stream):
     z = functools.partial(torch.zeros, device=dev)
     i32, f32 = torch.int32, torch.float32
     return {
@@ -104,7 +124,7 @@ def _ws(dev, M):
 
 
 @functools.cache
-def _shared(dev):
+def _shared(dev, stream):
     return {
         "y": torch.zeros(128 * TOPK * H, dtype=torch.float32, device=dev),
         "sinv": torch.zeros(128 * TOPK, dtype=torch.int32, device=dev),
@@ -115,9 +135,11 @@ def _shared(dev):
 
 def _launch(fn, grid, block, args, stream):
     vals = [
-        ctypes.c_void_p(a.data_ptr())
-        if isinstance(a, torch.Tensor)
-        else (ctypes.c_float(a) if isinstance(a, float) else ctypes.c_int(a))
+        (
+            ctypes.c_void_p(a.data_ptr())
+            if isinstance(a, torch.Tensor)
+            else (ctypes.c_float(a) if isinstance(a, float) else ctypes.c_int(a))
+        )
         for a in args
     ]
     arr = (ctypes.c_void_p * len(vals))(
@@ -146,10 +168,10 @@ def fmoe_dsr1_l64(
     M, dev = x.shape[0], x.device
     r = _rows()[(M, x.shape[1], w2.shape[2], w1.shape[0], TOPK)]
     _, (frt, fs1, fs2, fsf) = _fns(dev.index, r["co_name"])
-    B, S = _ws(dev.index, M), _shared(dev.index)
+    s = torch.cuda.current_stream(dev).cuda_stream
+    B, S = _ws(dev.index, M, s), _shared(dev.index, s)
     if out is None:
         out = torch.empty(M, H, dtype=torch.bfloat16, device=dev)
-    s = torch.cuda.current_stream(dev).cuda_stream
     nt = (M + 3) // 4
     _launch(
         frt,
