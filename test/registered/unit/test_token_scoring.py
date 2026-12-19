@@ -327,6 +327,23 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(manager.requests, [])
 
+    async def test_softmax_rejects_undefined_label_distribution(self):
+        for enable_mis in (False, True):
+            with self.subTest(enable_mis=enable_mis):
+                manager = ScoringManager(enable_mis=enable_mis)
+                kwargs = dict(query=[4], items=[[5]], label_token_ids=[1, 3])
+                manager.logits[3] = -torch.inf
+                result = await manager.score_request(**kwargs, apply_softmax=True)
+                self.assertEqual(result.scores, [[1.0, 0.0]])
+
+                manager.logits[1] = -torch.inf
+                result = await manager.score_request(**kwargs, apply_softmax=False)
+                self.assertEqual(result.scores, [[0.0, 0.0]])
+                for value in (-torch.inf, torch.nan):
+                    manager.logits[1] = value
+                    with self.assertRaisesRegex(RuntimeError, "label logprobs"):
+                        await manager.score_request(**kwargs, apply_softmax=True)
+
     async def test_small_temperature_is_finite(self):
         for enable_mis in (False, True):
             for generation in (False, True):

@@ -1272,6 +1272,11 @@ class TokenizerManagerScoreMixin:
                 math.exp((score - maximum) / temperature) for score in score_list
             ]
             denominator = sum(weights)
+            # All -inf labels give -inf - (-inf), which would serialize as null scores.
+            if not math.isfinite(denominator):
+                raise RuntimeError(
+                    "Cannot normalize label logprobs into probabilities."
+                )
             score_list = [weight / denominator for weight in weights]
         else:
             # Convert logprobs to probabilities if not using softmax
