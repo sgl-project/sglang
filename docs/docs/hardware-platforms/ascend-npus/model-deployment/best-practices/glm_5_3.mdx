@@ -7,20 +7,20 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for GLM-5.3 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [GLM-5.3 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count within one deployment instance; in PD disaggregation, each role (prefill or decode) has its own `--tp-size`, and the Cards column sums both roles; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count for that instance; see [Cards, dies, and parallelism](/docs/hardware-platforms/ascend-npus/reference/glossary#cards-dies-and-parallelism) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| GLM-5.3 | A3 Series Products | 32 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | W8A8 INT8 | [Optimal Configuration](#glm-5-3-w8a8-1p1d-32p-in128k-out1k-prefix90-20ms) |
+| GLM-5.3 | A3 Series Products | 32 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | W8A8 INT8 | [Optimal Configuration](#glm-5-3-w8a8-1p1d-32cards-in128k-out1k-prefix90-20ms) |
 
 ## Optimal Configuration
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### GLM-5.3 W8A8 1P1D 32P IN128K OUT1K PREFIX90 20ms
+### GLM-5.3 W8A8 1P1D 32Cards IN128K OUT1K PREFIX90 20ms
 
 **Model**: GLM-5.3
 
@@ -208,7 +208,7 @@ sgl-router \
 
 #### Benchmark
 
-The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 32` client parallelism); the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
+The measured run used AISBench's prefix-cache mode; the command below is the equivalent `server_traffic` `generated-shared-prefix` reproduction with a 90% shared prefix:
 
 -`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
 -`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
