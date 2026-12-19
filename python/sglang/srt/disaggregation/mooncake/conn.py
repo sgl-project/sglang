@@ -64,7 +64,6 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
-    contiguous_runs,
     contiguous_units,
     dcp_pack_windows,
     run_on_device,
@@ -1401,19 +1400,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ``dst_device_data_indices``.
         """
 
-        # Scattered pages yield one run per page, so list grouping causes GC churn.
         def units_for(index_slice: slice) -> tuple:
-            def to_units(src_indices, dst_indices) -> npt.NDArray[np.uint64]:
-                runs = contiguous_runs(src_indices, dst_indices)
-                return np.stack(runs, axis=1).astype(np.uint64)
-
             # Host and device buffers may use different destination page spaces.
-            kv_units = to_units(
+            kv_units = contiguous_units(
                 prefill_data_indices[index_slice], dst_data_indices[index_slice]
             )
             device_kv_units = None
             if dst_device_data_indices is not None:
-                device_kv_units = to_units(
+                device_kv_units = contiguous_units(
                     prefill_data_indices[index_slice],
                     dst_device_data_indices[index_slice],
                 )
