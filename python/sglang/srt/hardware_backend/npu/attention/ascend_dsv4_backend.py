@@ -28,6 +28,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv41PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -3437,11 +3438,30 @@ class DeepseekV4AscendAttnBackend(
         Positions resolve through the paged block table; graph replay owns
         the destination buffers.
         """
+        swa_window = self._dsv4_sliding_window_size
+        width = _dspark_sparse_width(swa_window, block_size)
+        if (
+            self._is_dspark_draft_worker
+            and self._dsv4_is_v41_model
+            and type(swa_window) is int
+            and type(block_size) is int
+            and swa_window >= 0
+            and block_size > 0
+            and width <= 512
+            and seq_lens.ndim == 1
+            and seq_lens.dtype in (torch.int32, torch.int64)
+            and seq_lens.is_contiguous()
+            and seq_lens.numel() * block_size * width < 2**31
+        ):
+            build_window = get_dsv41_fused_op(
+                seq_lens.device.type, "speculative", "build_draft_window"
+            )
+            if build_window is not None:
+                return build_window(seq_lens, swa_window, block_size)
+
         seq_lens = seq_lens.to(torch.int32)
         bs = int(seq_lens.shape[0])
         device = seq_lens.device
-        swa_window = self._dsv4_sliding_window_size
-        width = _dspark_sparse_width(swa_window, block_size)
         context_lens = seq_lens.clamp(max=swa_window)
 
         positions = torch.full((bs, width), -1, dtype=torch.int32, device=device)
