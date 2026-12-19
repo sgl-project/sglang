@@ -54,6 +54,7 @@ impl From<ChunkEvent> for CoreOutput {
             prompt_tokens,
             cached_tokens,
             reasoning_tokens,
+            spec_verify_ct: _,
             text,
             completion_tokens,
             stop_token_trimmed,
@@ -285,6 +286,8 @@ pub(crate) enum HealthStatus {
     Healthy,
     NotReady,
     Stalled,
+    /// A runtime thread died of a panic; no probe was sent.
+    ThreadPanicked,
     /// A graceful drain has begun; no probe was sent.
     Draining,
 }
@@ -572,11 +575,18 @@ fn finish_reason(reason: &FinishReason) -> api::FinishReason {
                 position: stop.position,
             }),
         }),
-        FinishReason::Known(FinishKind::Abort(abort)) => Kind::Abort(Box::new(api::FinishAbort {
-            message: abort.message.clone(),
-            status_code: abort.status_code.map(u32::from),
-            err_type: abort.err_type.clone(),
-        })),
+        FinishReason::Known(FinishKind::Abort(abort)) if abort.extra.is_empty() => {
+            Kind::Abort(Box::new(api::FinishAbort {
+                message: abort.message.clone(),
+                status_code: abort.status_code.map(u32::from),
+                err_type: abort.err_type.clone(),
+            }))
+        }
+        // The schema's abort has no other keys: written as the scheduler sent
+        // it, less the `error_frame` a stream ends on.
+        FinishReason::Known(FinishKind::Abort(_)) => {
+            Kind::Unknown(serde_json::to_string(reason).unwrap_or_default())
+        }
         // The passthrough arm keeps the raw map as JSON text, the proto's own
         // encoding for a `type` this build does not know.
         FinishReason::Unknown(fields) => {
@@ -929,6 +939,49 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             serde_json::json!({"type": "novel", "detail": 3})
+        );
+    }
+
+    /// An abort maps to the schema's abort only without other keys, which
+    /// `FinishAbort` cannot carry; with them it is the passthrough arm's JSON
+    /// text, other keys kept and `error_frame` left out.
+    #[test]
+    fn abort_with_other_keys_passes_through_as_json_text() {
+        let abort = serde_json::json!({
+            "type": "abort",
+            "message": "backend lost",
+            "status_code": null,
+            "err_type": "media",
+        });
+        let mut with_frame = abort.clone();
+        with_frame["error_frame"] = serde_json::json!({"message": "unsanitized"});
+        let reason: FinishReason = serde_json::from_value(with_frame).unwrap();
+        assert_eq!(
+            finish_reason(&reason).kind,
+            Some(api::finish_reason::Kind::Abort(Box::new(
+                api::FinishAbort {
+                    message: Some("backend lost".into()),
+                    status_code: None,
+                    err_type: Some("media".into()),
+                }
+            )))
+        );
+
+        let mut with_keys = abort.clone();
+        with_keys["origin"] = "backend-1".into();
+        with_keys["error_frame"] = serde_json::json!({"message": "unsanitized"});
+        let reason: FinishReason = serde_json::from_value(with_keys).unwrap();
+        let api::FinishReason {
+            kind: Some(api::finish_reason::Kind::Unknown(text)),
+        } = finish_reason(&reason)
+        else {
+            panic!("an abort with other keys takes the passthrough arm");
+        };
+        let mut expected = abort;
+        expected["origin"] = "backend-1".into();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            expected
         );
     }
 }

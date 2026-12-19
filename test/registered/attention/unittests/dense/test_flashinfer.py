@@ -10,6 +10,7 @@ from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest import dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
     DenseAttentionCase,
     build_dense_attention_fixture,
@@ -32,8 +33,8 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=18, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=39, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=33, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(
@@ -46,243 +47,17 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
     HIDDEN_SIZE = 256
 
     CASES = make_dense_cases("flashinfer")
-    CUDA_GRAPH_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_gqa_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_mqa_decode_bsz1",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
+    CUDA_GRAPH_CASES = dense_cases.decode_cases("flashinfer")
+    SPLIT_OP_CASES = dense_cases.split_op_cases("flashinfer")
+    SPEC_VERIFY_CASES = dense_cases.verify_cases("flashinfer")
+    SPEC_VERIFY_CUDA_GRAPH_CASES = dense_cases.verify_cases(
+        "flashinfer", cuda_graph=True
     )
-    SPLIT_OP_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_split_op_mha_extend_ragged_page_boundary",
-                backend="flashinfer",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(0, 8, 16),
-                extend_lens=(15, 8, 1),
-            ),
-            32,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_split_op_gqa_extend_cross_page_boundary",
-                backend="flashinfer",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                num_kv_heads=2,
-                page_size=16,
-                prefix_lens=(15,),
-                extend_lens=(2,),
-            ),
-            4,
-        ),
-    )
-    SPEC_VERIFY_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_eagle_verify_tree",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_frozen_kv_mtp_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_dflash_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_ngram_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    SPEC_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_eagle_verify_tree",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_dflash_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_cuda_graph_ngram_verify_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    EAGLE_DRAFT_RUNNER_CASES = (
-        (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_cuda_graph_chain",
-                backend="flashinfer",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-            ),
-            1,
-            3,
-        ),
-        (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_cuda_graph_tree",
-                backend="flashinfer",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=1,
-                prefix_lens=(4, 7),
-            ),
-            2,
-            4,
-        ),
-    )
+    EAGLE_DRAFT_RUNNER_CASES = dense_cases.eagle_draft_cases("flashinfer")
     FROZEN_KV_MTP_RUNNER_CASES = (
-        DenseAttentionCase(
-            name="runner_frozen_kv_mtp_decode_cuda_graph_chain",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
+        dense_cases.decode(
+            "flashinfer",
+            "runner_frozen_kv_mtp_decode_cuda_graph_chain",
             prefix_lens=(4, 7),
         ),
     )
@@ -426,27 +201,7 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
     # Re-runs a representative extend + decode under non-tidy
     # (req_to_token, out_cache_loc) mappings to catch backend bugs in
     # page-table derivation that the default contiguous layout hides.
-    LAYOUT_ROBUSTNESS_CASES = (
-        DenseAttentionCase(
-            name="layout_extend_two_request_ragged",
-            backend="flashinfer",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(8, 16),
-            extend_lens=(8, 16),
-        ),
-        DenseAttentionCase(
-            name="layout_decode_page_boundary",
-            backend="flashinfer",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=12,
-            num_kv_heads=12,
-            page_size=16,
-            prefix_lens=(15, 16, 17),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = dense_cases.layout_cases("flashinfer")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

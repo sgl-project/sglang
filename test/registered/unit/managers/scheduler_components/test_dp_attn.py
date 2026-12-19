@@ -25,11 +25,74 @@ from sglang.srt.model_executor.cuda_graph_config import Backend  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
-register_cpu_ci(est_time=61, suite="base-a-test-cpu")
+register_cpu_ci(est_time=76, suite="base-a-test-cpu")
 
 # The TP group's two process groups, told apart by identity.
 _DEVICE_GROUP = object()
 _CPU_GROUP = object()
+
+
+class TestDPAttnSchedulerMetadata(CustomTestCase):
+    def test_short_and_long_replicas_both_admit_decode_graph(self):
+        """A short row must not disable graph admission on another replica."""
+        long_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, seq_lens_cpu=torch.tensor([4096])
+        )
+        short_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, seq_lens_cpu=torch.tensor([128])
+        )
+        votes = [
+            dp_attn._local_decode_cuda_graph_vote(
+                local_batch=batch, disable_cuda_graph=False
+            )
+            for batch in (long_batch, short_batch)
+        ]
+        infos = [
+            dp_attn.MLPSyncBatchInfo(
+                num_dp_ranks=2,
+                tp_size=1,
+                cp_size=1,
+                num_tokens=1,
+                num_tokens_for_logprob=1,
+                can_run_decode_cuda_graph=vote,
+                can_run_draft_cuda_graph=True,
+                can_run_prefill_cuda_graph=False,
+                is_extend_in_batch=False,
+                local_can_run_tbo=True,
+                local_forward_mode=ForwardMode.DECODE.value,
+            )
+            for vote in votes
+        ]
+        rows = torch.stack([info._get_local_tensor("cpu") for info in infos])
+        with (
+            dp_attn.get_parallel().override(
+                tp_group=SimpleNamespace(
+                    active_ranks_cpu=torch.ones(2, dtype=torch.int64)
+                )
+            ),
+            patch.object(
+                dp_attn,
+                "exchange_sync_rows",
+                side_effect=lambda output, local, group: output.copy_(rows.flatten()),
+            ),
+        ):
+            for info in infos:
+                info.all_gather(device="cpu", group=object())
+                self.assertTrue(info.can_run_decode_cuda_graph)
+                self.assertEqual(info.global_num_tokens, [1, 1])
+        self.assertEqual(votes, [True, True])
+        self.assertTrue(
+            dp_attn._local_decode_cuda_graph_vote(
+                local_batch=None, disable_cuda_graph=False
+            )
+        )
+
+    def test_skip_all_gather_policy(self):
+        with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False):
+            self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=1))
+            self.assertFalse(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=2))
+        with envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(True):
+            self.assertTrue(dp_attn.should_skip_scheduler_all_gather(num_dp_ranks=2))
 
 
 class TestDPBalanceStats(CustomTestCase):
@@ -320,6 +383,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             prefix_lens=[1, 1],
             return_logprob=False,
             batch_size=lambda: 2,
+            reqs=[],
+            has_bidir_reqs=False,
         )
         vote = dp_attn._local_prefill_cuda_graph_vote(
             local_batch=batch,
@@ -347,7 +412,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         runner._captured_attn_metadata_max_bs = 2
         runner.prefer_eager_mixed_prefill = False
         runner.prefill_backend_name = Backend.BREAKABLE
-        runner.has_mha_companion_layers = False
+        runner._captured_mha_companion = False
         runner._has_uncapturable_chunked_prefix.return_value = False
         runner.max_num_tokens = 64
         runner.capture_num_tokens = [64]
@@ -366,6 +431,8 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                 prefix_lens=[0] * batch_size,
                 return_logprob=False,
                 batch_size=lambda: batch_size,
+                reqs=[],
+                has_bidir_reqs=False,
             )
             return dp_attn._local_prefill_cuda_graph_vote(
                 local_batch=batch,
@@ -382,6 +449,84 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             with self.subTest(mode=mode):
                 self.assertTrue(vote(mode, batch_size=2))
                 self.assertFalse(vote(mode, batch_size=3))
+
+    def test_decode_vote_judges_the_converted_prefix(self):
+        """A runner whose captured breaks went through the MHA companion
+        replays only prefix-free batches. The vote used to judge a decode batch
+        with no prefix, so this rank voted to replay and, once converted to a
+        prefix-carrying extend, ran eager at forward time while its peers
+        replayed. Other runners never read the prefix, so the vote does not
+        build it on their scheduler hot path."""
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+        runner = Mock(spec=runner_cls)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._backend_vote_prefill_cuda_graph = None
+        runner._is_full_backend = False
+        runner._captured_attn_metadata_max_bs = None
+        runner.prefer_eager_mixed_prefill = False
+        runner._has_uncapturable_chunked_prefix.return_value = False
+        runner.capture_hidden_mode = None
+        runner.max_num_tokens = 64
+        runner.capture_num_tokens = [2, 64]
+        runner._pad_to_bucket = runner_cls._pad_to_bucket
+        runner.can_replay_locally.side_effect = lambda **kwargs: (
+            runner_cls.can_replay_locally(self=runner, **kwargs)
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=lambda: 2,
+            return_logprob=False,
+            has_grammar=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(beam_group=None), SimpleNamespace(beam_group=None)],
+            decode_to_extend_prefix_lens=Mock(return_value=[4, 6]),
+        )
+
+        def vote(companion):
+            runner._captured_mha_companion = companion
+            runner.captured_mha_companion = companion
+            with (
+                patch.object(
+                    dp_attn,
+                    "get_moe_a2a_backend",
+                    return_value=Mock(is_none=lambda: True),
+                ),
+                patch.object(dp_attn, "uses_ssm_state", return_value=False),
+                patch.object(
+                    dp_attn,
+                    "get_memory",
+                    return_value=SimpleNamespace(enable_hisparse=False),
+                ),
+                patch.object(
+                    dp_attn,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        overlap=SimpleNamespace(enable_two_batch_overlap=False)
+                    ),
+                ),
+                patch.object(dp_attn, "get_cp_strategy", return_value=None),
+            ):
+                return dp_attn._local_prefill_cuda_graph_vote(
+                    local_batch=batch,
+                    num_tokens=2,
+                    prefill_graph_runner=runner,
+                    coordinated_prefill=True,
+                    breakable_prefill=True,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    model_config=object(),
+                )
+
+        self.assertFalse(vote(companion=True))
+        self.assertEqual(
+            runner.can_replay_locally.call_args.kwargs["prefix_lens"], [4, 6]
+        )
+        batch.decode_to_extend_prefix_lens.reset_mock()
+        self.assertTrue(vote(companion=False))
+        batch.decode_to_extend_prefix_lens.assert_not_called()
+        self.assertIsNone(runner.can_replay_locally.call_args.kwargs["prefix_lens"])
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two
@@ -506,7 +651,6 @@ class TestDPStepCounter(CustomTestCase):
             tree_cache=None,
             offload_tags=set(),
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             get_require_mlp_sync=lambda: True,
         )
@@ -592,7 +736,9 @@ class TestDPStepCounter(CustomTestCase):
             patch.object(
                 dp_attn,
                 "get_schedule",
-                return_value=SimpleNamespace(disable_overlap_schedule=True),
+                return_value=SimpleNamespace(
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
+                ),
             ),
             patch.object(
                 dp_attn.SchedulerDPAttnAdapter,

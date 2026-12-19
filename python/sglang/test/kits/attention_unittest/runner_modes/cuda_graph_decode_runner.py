@@ -85,11 +85,6 @@ from ..attention_methods.gdn_attention import (
     GDN_RTOL,
     GDNAttentionCase,
     _clone_gdn_cache,
-)
-from ..attention_methods.gdn_attention import (
-    _make_forward_batch as _make_gdn_forward_batch,
-)
-from ..attention_methods.gdn_attention import (
     _restore_gdn_cache,
     build_gdn_attention_fixture,
     expected_gdn_output_from_inputs,
@@ -117,11 +112,6 @@ from ..attention_methods.kda_attention import (
     KDA_GRAPH_RTOL,
     KDAAttentionCase,
     _clone_kda_cache,
-)
-from ..attention_methods.kda_attention import (
-    _make_forward_batch as _make_kda_forward_batch,
-)
-from ..attention_methods.kda_attention import (
     _restore_kda_cache,
     build_kda_attention_fixture,
     expected_kda_output_from_inputs,
@@ -150,11 +140,6 @@ from ..attention_methods.lightning_attention import (
     LIGHTNING_GRAPH_RTOL,
     LightningAttentionCase,
     _clone_lightning_cache,
-)
-from ..attention_methods.lightning_attention import (
-    _make_forward_batch as _make_lightning_forward_batch,
-)
-from ..attention_methods.lightning_attention import (
     _restore_lightning_cache,
     build_lightning_attention_fixture,
     expected_lightning_output_from_inputs,
@@ -166,6 +151,7 @@ from ..attention_methods.lightning_attention import (
     run_lightning_fixture_eager,
     run_lightning_forward,
 )
+from ..attention_methods.linear_fixture import make_linear_forward_batch
 from ..attention_methods.mamba2_attention import DEFAULT_DEVICE as MAMBA2_DEFAULT_DEVICE
 from ..attention_methods.mamba2_attention import DEFAULT_DTYPE as MAMBA2_DEFAULT_DTYPE
 from ..attention_methods.mamba2_attention import (
@@ -640,7 +626,7 @@ def run_gdn_cuda_graph_decode_case(
     adapter = CudaGraphDecodeAdapter(
         build_fixture=build_gdn_attention_fixture,
         make_case=make_gdn_case_with_prefix_lens,
-        make_forward_batch=_make_gdn_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=gdn_fixture_inputs,
         make_capture_inputs=make_gdn_random_inputs,
         make_replay_inputs=make_gdn_replay_inputs,
@@ -692,7 +678,7 @@ def run_kda_cuda_graph_decode_case(
     adapter = CudaGraphDecodeAdapter(
         build_fixture=build_kda_attention_fixture,
         make_case=make_kda_case_with_prefix_lens,
-        make_forward_batch=_make_kda_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=kda_fixture_inputs,
         make_capture_inputs=make_kda_random_inputs,
         make_replay_inputs=make_kda_replay_inputs,
@@ -744,7 +730,7 @@ def run_lightning_cuda_graph_decode_case(
     adapter = CudaGraphDecodeAdapter(
         build_fixture=build_lightning_attention_fixture,
         make_case=make_lightning_case_with_prefix_lens,
-        make_forward_batch=_make_lightning_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=lightning_fixture_inputs,
         make_capture_inputs=make_lightning_random_inputs,
         make_replay_inputs=make_lightning_replay_inputs,

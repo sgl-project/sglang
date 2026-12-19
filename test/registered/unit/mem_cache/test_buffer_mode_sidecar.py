@@ -43,7 +43,7 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 # The pool schema one rank holding only the KV host pool reduces a hit query
 # over: the host pools some rank registers.
@@ -644,7 +644,7 @@ class TestBufferModeSidecar(unittest.TestCase):
                 pipeline.write_staged_tokens_ = 0
                 pipeline._kv_shard_host_pool = lambda: None
                 pipeline.host_allocation_units = lambda host_indices, transfers: 2
-                pipeline._release_queued_span = lambda intent: None
+                pipeline._release_queued_span = lambda intent, *, staged: None
                 intent = SimpleNamespace(snapshot=snapshot, pool=pool)
 
                 self.assertTrue(

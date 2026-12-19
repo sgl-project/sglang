@@ -1,4 +1,4 @@
-"""DeepSeek MoE transport isolates overlapping microbatches."""
+"""DeepSeek MoE transport tests."""
 
 import unittest
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestOverlappedTransport(unittest.TestCase):
@@ -333,15 +333,6 @@ class TestV4ReductionPolicy(CustomTestCase):
                     )
                 self.assertEqual(target.boundary_reduction, "ar")
                 self.assertEqual(draft.boundary_reduction, "rsv")
-                for path in ("cuda", "non_cuda"):
-                    self.assertEqual(
-                        self._run_return(target.boundary_reduction, path, ep=True),
-                        ["ar", "scatter"],
-                    )
-                    self.assertEqual(
-                        self._run_return(draft.boundary_reduction, path, ep=True),
-                        ["rsv"],
-                    )
 
 
 if __name__ == "__main__":

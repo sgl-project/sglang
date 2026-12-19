@@ -21,7 +21,7 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def make_pool(free, *, lazy=False, extra_buffer=True, track_buffer_size=2):
@@ -244,7 +244,8 @@ class TestMambaCapacity(unittest.TestCase):
         queue._update_handshake_waiters = MagicMock()
         queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
         queue._uses_swa_reservation = MagicMock(return_value=False)
-        queue._allocatable_token_budgets = MagicMock(return_value=4096)
+        queue._admits_on_prefill_budget = MagicMock(return_value=False)
+        queue._admission_budget = MagicMock()
         queue._hicache_pending_restore_tokens = MagicMock(return_value=0)
         queue._match_prefix_and_lock = MagicMock()
         queue._pre_alloc = MagicMock()
@@ -252,7 +253,8 @@ class TestMambaCapacity(unittest.TestCase):
         with patch(
             "sglang.srt.disaggregation.decode.get_disagg",
             return_value=SimpleNamespace(
-                disaggregation_decode_host_receive_threshold=1
+                disaggregation_decode_host_receive_threshold=1,
+                disaggregation_decode_enable_radix_cache=False,
             ),
         ):
             self.assertEqual(
