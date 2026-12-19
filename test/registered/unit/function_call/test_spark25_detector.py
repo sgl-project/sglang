@@ -92,6 +92,23 @@ class TestSpark25DetectorDetectAndParse(CustomTestCase):
         )
         self.assertEqual(json.loads(result.calls[1].parameters), {})
 
+    def test_nonfinite_arguments_fall_back_to_original_text(self):
+        """Non-finite scalars and nested values must not leak into argument JSON."""
+        for key, raw in [
+            ("ratio", "NaN"),
+            ("ratio", "-Infinity"),
+            ("ratio", "1e999"),
+            ("count", "Infinity"),
+            ("items", "[1, -1e999]"),
+            ("metadata", '{"samples":[NaN]}'),
+        ]:
+            with self.subTest(key=key, raw=raw):
+                text = _xml("set_state", [(key, raw), ("active", "1")])
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), {key: raw, "active": True}
+                )
+
     def test_malformed_block_is_text_and_unknown_tool_honors_policy(self):
         malformed = "x<tool_call></tool_call>y"
         result = self.detector.detect_and_parse(malformed, self.tools)
@@ -133,6 +150,20 @@ class TestSpark25DetectorDetectAndParse(CustomTestCase):
 class TestSpark25DetectorStreaming(CustomTestCase):
     def setUp(self):
         self.tools = _tools()
+
+    def test_streaming_overflow_preserves_sibling_values_and_history(self):
+        """An overflowing number used to reach both the stream and history as Infinity."""
+        detector = Spark25Detector()
+        text = _xml("set_state", [("ratio", "1e999"), ("items", "[1e2, 0.25]")])
+        calls = []
+        for char in text:
+            calls.extend(detector.parse_streaming_increment(char, self.tools).calls)
+
+        expected = {"ratio": "1e999", "items": [100.0, 0.25]}
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].parameters), expected)
+        self.assertEqual(detector.prev_tool_call_arr[0]["arguments"], expected)
+        self.assertEqual(detector.streamed_args_for_tool, [calls[0].parameters])
 
     def test_streaming_character_chunks_match_nonstream_result(self):
         text = (
