@@ -167,5 +167,43 @@ class TestDeclinedFusedAllReduceNorm(CustomTestCase):
             torch.testing.assert_close(residual_out, residual_before + x * PEERS)
 
 
+class TestJitRMSNormArchGate(CustomTestCase):
+    def test_jit_rmsnorm_arch_gate_matches_tuned_families_only(self):
+        """The JIT rmsnorm family is enabled strictly on tuned CUDA archs (SM89, SM90,
+        SM10x); untested CUDA archs (SM75, SM80, SM120, SM130) and non-CUDA stay off."""
+        from sglang.srt.utils import device as device_utils
+
+        cases = [
+            (True, 75, "12.8", False),
+            (True, 80, "12.8", False),
+            (True, 89, "12.8", True),
+            (True, 90, "12.8", True),
+            (True, 100, "12.8", True),
+            (True, 103, "12.8", True),
+            (True, 120, "12.8", False),
+            (True, 130, "12.8", False),
+            (False, 90, "12.8", False),
+            (False, 89, None, False),
+        ]
+        for cuda_ok, sm, cuda_ver, expected in cases:
+            with self.subTest(cuda=cuda_ok, sm=sm, cuda_ver=cuda_ver):
+                device_utils.is_sm90_supported.cache_clear()
+                device_utils.is_sm100_supported.cache_clear()
+                try:
+                    with (
+                        patch.object(device_utils, "is_cuda", return_value=cuda_ok),
+                        patch.object(layernorm, "is_cuda", return_value=cuda_ok),
+                        patch.object(device_utils, "get_device_sm", return_value=sm),
+                        patch.object(layernorm, "get_device_sm", return_value=sm),
+                        patch.object(torch.version, "cuda", cuda_ver),
+                    ):
+                        self.assertEqual(
+                            layernorm._is_jit_rmsnorm_arch_supported(), expected
+                        )
+                finally:
+                    device_utils.is_sm90_supported.cache_clear()
+                    device_utils.is_sm100_supported.cache_clear()
+
+
 if __name__ == "__main__":
     unittest.main()
