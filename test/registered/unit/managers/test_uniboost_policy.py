@@ -329,14 +329,14 @@ class TestUniboostWithPriority(UniboostTestBase):
         chunked.full_untruncated_fill_ids = list(range(30000))
         chunked.prefix_len = 0
         with patch.object(PrefillAdder, "_replay_len", return_value=0):
-            limit = self.make_policy().chunked_req_limit(
+            limit = self.make_policy().next_chunk_tokens(
                 chunked,
                 [self.make_req("low_short", 1000, priority=0)],
                 8192,
                 16,
                 processed_tokens=0,
             )
-        self.assertIsNone(limit)
+        self.assertEqual(limit, 8192)
 
     def test_decode_server_does_not_match(self):
         """A PD decode server sorts by priority only; matching would overwrite
