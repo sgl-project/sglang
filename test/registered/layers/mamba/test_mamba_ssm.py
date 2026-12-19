@@ -100,6 +100,8 @@ def selective_state_update_ref(
         (True, False, False, True),
         (False, False, True, False),
         (True, True, True, True),
+        (True, True, True, False),
+        (False, False, False, False),
     ],
 )
 def test_selective_state_update_optional_inputs(
