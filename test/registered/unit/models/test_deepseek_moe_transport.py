@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.layer_boundary import exit as boundary_exit
 from sglang.srt.layers.layer_boundary.layout import Layout, SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 from sglang.srt.layers.layer_boundary.row_transport import TransportRows
@@ -195,7 +196,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(moe_transport, "get_is_extend_in_batch", return_value=False),
             patch.object(dp_attention, "is_dp_gatherv_active", return_value=variable),
             patch.object(
-                moe_transport, "should_use_dp_reduce_scatterv", return_value=ep
+                boundary_exit, "should_use_dp_reduce_scatterv", return_value=ep
             ),
             patch.object(ops, "get_dp_global_num_tokens", return_value=[2, 2]),
             patch.object(

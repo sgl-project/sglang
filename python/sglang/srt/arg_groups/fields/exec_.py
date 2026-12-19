@@ -903,7 +903,9 @@ class ExecComm(msgspec.Struct):
             "reduce-scatter respectively; rs+rsv permits both (RSv first). "
             "Unsupported paths fall back to ar. The option applies to the FFN "
             "stages of decoders built with stage boundaries and DeepSeek-V4 "
-            "synchronous MoE DP returns. Auto resolves the model default; V4 "
+            "synchronous MoE DP returns. Nemotron Shortcut's MoE blocks follow it "
+            "too: rs, rsv and rs+rsv gather only the routed input and "
+            "reduce-scatter the routed latent. Auto resolves the model default; V4 "
             "preserves SGLANG_DP_USE_REDUCE_SCATTER defaults. Other models ignore "
             "it. Required attention, MoE and TBO collectives and all-reduce "
             "fusion are unaffected.",

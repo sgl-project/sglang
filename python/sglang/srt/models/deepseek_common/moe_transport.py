@@ -20,7 +20,7 @@ from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer_len,
     get_tbo_persistent_buffer,
 )
-from sglang.srt.layers.layer_boundary.exit import select_dp_return
+from sglang.srt.layers.layer_boundary.exit import select_moe_dp_return
 from sglang.srt.layers.layer_boundary.ops import (
     attn_cp_interleave_reduce_scatter,
     dp_gather,
@@ -31,7 +31,6 @@ from sglang.srt.layers.layer_boundary.row_transport import ComputeTransport
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_ascend_ops_config,
-    should_use_dp_reduce_scatterv,
 )
 from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     gather_routed_mxfp8,
@@ -145,16 +144,8 @@ class MoeRowTransport(ComputeTransport):
         # attention DP; a reduce-scatter completes its sum on the way, so the
         # MoE leaves the sum to the return. The equal-chunk reduce-scatter is
         # opt-in here and requires one attention rank per DP shard.
-        parallel = get_parallel()
         dp_return = (
-            select_dp_return(
-                forward_batch,
-                may_reduce_scatter=boundary_reduction in ("rs", "rs+rsv")
-                and parallel.tp_size == parallel.attn_dp_size,
-                may_reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv"),
-                reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv")
-                and should_use_dp_reduce_scatterv(),
-            )
+            select_moe_dp_return(forward_batch, boundary_reduction)
             if _use_tp_moe_gather
             else None
         )

@@ -3279,7 +3279,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
 
 ### FFN boundary reduction
 
-Use `--boundary-reduction` to choose which optional FFN output reductions may combine the sum with token redistribution. The selected policy applies to the dense and MoE FFN stages of decoders built with independently constructed stage boundaries (`declare_ffn` / `append_stages`; see [Layer boundaries](/docs/developer_guide/layer_boundary)), and to synchronous MoE attention-DP returns in DeepSeek-V4 and V4.1, including their NextN and DSpark drafts. Other models keep their built-in FFN output communication and ignore this option.
+Use `--boundary-reduction` to choose which optional FFN output reductions may combine the sum with token redistribution. The selected policy applies to the dense and MoE FFN stages of decoders built with independently constructed stage boundaries (`declare_ffn` / `append_stages`; see [Layer boundaries](/docs/developer_guide/layer_boundary)), and to synchronous MoE attention-DP returns in DeepSeek-V4 and V4.1, including their NextN and DSpark drafts, and to the MoE blocks of Nemotron Shortcut under attention DP (`auto` keeps its all-reduce path; `rs`, `rsv` and `rs+rsv` gather only the routed input, reduce-scatter the routed latent, and run the latent output projection and shared expert on each rank's own rows). Other models keep their built-in FFN output communication and ignore this option.
 
 | Value | Behavior |
 | --- | --- |
