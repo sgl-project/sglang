@@ -667,8 +667,29 @@ def assign_extend_cache_locs_uniform_func(
         )
         return out_cache_loc
 
-    # NPU / CPU platforms: fall back to the end_offset-tensor path.
     assert full_v2p is None, "fused write translation requires a Triton device"
+    if (
+        _is_npu
+        and anchor_out is not None
+        and _get_oot_speculative_cache_locs_fn() is None
+    ):
+        from sglang.srt.hardware_backend.npu.dsv4.verify_inputs import (
+            try_uniform_verify_window,
+        )
+
+        slots = try_uniform_verify_window(
+            req_pool_indices,
+            req_to_token,
+            start_offset,
+            anchor_src,
+            positions_out,
+            anchor_out,
+            batch_size,
+            draft_token_num,
+        )
+        if slots is not None:
+            return slots
+
     if positions_out is not None:
         positions_out.copy_(
             start_offset.to(torch.int64).view(-1, 1)
