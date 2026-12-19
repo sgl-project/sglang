@@ -9,7 +9,6 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.layers.attention.dsa.dsa_indexer as dsa_indexer
-import sglang.srt.layers.attention.dsa.indexer_prologue_hip as prologue_hip
 from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     fp4_paged_mqa_logits,
     fp4_ragged_mqa_logits,
@@ -18,7 +17,7 @@ from sglang.kernels.ops.attention.dsa.fp4_index_hip import (
     stage_fp4_index_k_rows,
     store_fp4_index_k,
 )
-from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
+from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
@@ -170,9 +169,8 @@ class TestNoPEPrologueHip(CustomTestCase):
         backend = SimpleNamespace(
             token_to_kv_pool=pool, get_indexer_metadata=lambda *_: object()
         )
-        spy = patch.object(
-            prologue_hip, "indexer_q_quant_head_gate", wraps=indexer_q_quant_head_gate
-        )
+        prologue = indexer.rocm_nope_prologue
+        spy = patch.object(prologue, "forward", wraps=prologue.forward)
         generic = patch.object(indexer, "rocm_nope_prologue", None)
         with forward_context(ForwardContext(attn_backend=backend)), spy as fused:
             with (
@@ -206,6 +204,37 @@ class TestNoPEPrologueHip(CustomTestCase):
         loc = torch.randperm(ROWS * dcp_size, device="cuda", generator=gen)
         loc = loc[:num_tokens]
         self._check_same(indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size)
+
+    def test_fused_front_matches_generic_path(self):
+        """The monokernel's one-launch index-K norm + store and q quant / head gate
+        (indexer_front; this rank's rows under a DCP8-sharded index-K) returns and
+        stores what the generic path does."""
+        num_tokens = 48
+        for dcp_size in (1, 8):
+            with self.subTest(dcp_size=dcp_size):
+                gen = torch.Generator(device="cuda").manual_seed(3)
+                indexer = _kimi_k31_indexer()
+                indexer.prepare_merged_k_gate()
+                indexer.rocm_nope_prologue.mono_k_norm = True
+                # the fused store takes fp32 LayerNorm params, as K3.1 loads them
+                indexer.k_norm.float().dtype = torch.float32
+                x = torch.randn(num_tokens, HIDDEN, device="cuda", generator=gen)
+                x = x.bfloat16()
+                q_lora = torch.randn(num_tokens, Q_LORA, device="cuda", generator=gen)
+                q_lora = q_lora.bfloat16()
+                loc = torch.randperm(ROWS * dcp_size, device="cuda", generator=gen)
+                loc = loc[:num_tokens]
+                loc[::7] = -1  # padded tokens write nothing
+                front = patch.object(
+                    dsa_indexer_hip,
+                    "store_index_k_prenorm_and_q_gate",
+                    wraps=dsa_indexer_hip.store_index_k_prenorm_and_q_gate,
+                )
+                with front as fused_front:
+                    self._check_same(
+                        indexer, ForwardMode.TARGET_VERIFY, x, q_lora, loc, dcp_size
+                    )
+                self.assertTrue(fused_front.called, "indexer_front did not run")
 
     def _check_same(self, indexer, mode, x, q_lora, loc, dcp_size):
         rank = dcp_size - 1
