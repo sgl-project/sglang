@@ -175,6 +175,61 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
+        self.step_costs = cfg.get("step_costs")
+        if self.step_costs is not None:
+            self._pending_step = None
+            self._pending_count = 0
+            if (
+                not isinstance(self.step_costs, dict)
+                or set(self.step_costs) != {str(s) for s in candidates}
+                or 0 in candidates
+                or any(
+                    type(v) not in (float, int) or not math.isfinite(v) or v <= 0
+                    for v in self.step_costs.values()
+                )
+            ):
+                raise ValueError(
+                    "step_costs requires one finite positive cost per positive candidate step"
+                )
+
+    def _select_by_cost(self) -> bool:
+        """Estimate tokens per unit time from the censored acceptance length."""
+        old = self.current_steps
+
+        def accepted(p, steps):
+            return sum(p**i for i in range(1, steps + 1))
+
+        # A chain accepts its first i drafts with probability p**i. Invert
+        # E[min(accepted, old)] without treating a full chain as a rejection.
+        lo, hi = 0.0, 1.0
+        for _ in range(12):
+            mid = (lo + hi) / 2
+            if accepted(mid, old) < self.ema_accept_len:
+                lo = mid
+            else:
+                hi = mid
+        p = (lo + hi) / 2
+
+        def rate(steps):
+            # Every verify emits one target token in addition to its drafts.
+            return (1 + accepted(p, steps)) / self.step_costs[str(steps)]
+
+        best = max(self.candidate_steps, key=rate)
+        if rate(best) <= 1.05 * rate(old):
+            self._pending_count = 0
+            return False
+        # Isolated bursts of accepted drafts otherwise cause repeated graph
+        # swaps, especially for small batches where the estimate is noisy.
+        if self._pending_step != best:
+            self._pending_step = best
+            self._pending_count = 0
+        self._pending_count += 1
+        if self._pending_count < 3:
+            return False
+        self._pending_count = 0
+        # Preserve the inferred acceptance probability across a width change.
+        self.ema_accept_len = accepted(p, best)
+        return self._apply_target_steps(old, best)
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
@@ -204,6 +259,8 @@ class AdaptiveStepSlot:
 
     def _recompute_params(self) -> bool:
         """Recompute steps from EMA. Returns True if params changed."""
+        if self.step_costs is not None:
+            return self._select_by_cost()
         old_steps = self.current_steps
         current_idx = self.candidate_steps.index(old_steps)
         old_idx = current_idx

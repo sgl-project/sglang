@@ -268,3 +268,25 @@ Uses wider ladders with ceiling rule to cap speculation at high BS. Best for mod
 ### Custom per-model config
 
 For the best performance, benchmark your specific model across batch sizes with different static `num_steps` values, then build a per-BS config that matches each range's optimal step. A well-tuned per-model config might outperform the generic presets above.
+
+## Optional cost-aware selection for MoE
+
+Expert traffic can make a wider verification pass expensive even when the draft acceptance rate is high.
+To account for this, supply a measured iteration cost for each positive candidate in a batch-size slot.
+For example, the following illustrative costs (milliseconds per draft and verify cycle, including draft extension) penalize a wider tree more at large batches.
+
+```json
+{
+  "1": {"candidate_steps": [1, 3], "step_costs": {"1": 8.7, "3": 10.9}},
+  "32": {"candidate_steps": [1, 3], "step_costs": {"1": 22, "3": 36}}
+}
+```
+
+Use the same device, model, batch size and workload when measuring each candidate in a slot. Only ratios matter.
+Each cost must be finite and positive. Omit zero-step candidates from cost-aware slots because they supply no draft acceptance observations.
+
+The policy estimates a constant per-token acceptance probability from the moving average of accepted drafts and the current chain length.
+It scores each chain by expected tokens emitted per unit time, including the target bonus token.
+A switch requires the same candidate to win by more than 5% at three consecutive update intervals. This replaces the acceptance thresholds and ceiling for that slot.
+Warmup and update intervals still apply. Slots without `step_costs` keep the existing policy.
+Recalibrate when routing patterns or serving hardware change.
