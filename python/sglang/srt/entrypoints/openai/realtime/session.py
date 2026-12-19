@@ -367,7 +367,10 @@ class RealtimeConnection:
                     param="session.audio.input.format.rate",
                 )
                 return
-            new_rate = fmt.rate or DEFAULT_INPUT_SAMPLE_RATE
+            # Like the transcription fields, a rate the update leaves out
+            # keeps its current value; only an explicit null means the default.
+            if "rate" in fmt.model_fields_set:
+                new_rate = fmt.rate or DEFAULT_INPUT_SAMPLE_RATE
             # Changing the rate mid-item would leave already-buffered PCM
             # at the old rate mixed with new audio at the new rate, so
             # require the client to commit or clear before switching.
