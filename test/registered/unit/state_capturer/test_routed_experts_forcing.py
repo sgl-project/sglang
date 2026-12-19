@@ -438,6 +438,20 @@ class TestCreate(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "softmax gates with a correction"):
                 create({}, bias)
 
+    def test_holds_rows_in_the_forcing_dir(self):
+        capturer = SimpleNamespace(
+            topk_size=2, host_cache=SimpleNamespace(buffer=torch.zeros((8, 4, 2)))
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with published_topology(routed_experts_forcing_dir=directory):
+                forcing = RoutedExpertsForcing.create(
+                    model=torch.nn.ModuleList([TopK(top_k=2, layer_id=1)]),
+                    capturer=capturer,
+                    expert_location=SimpleNamespace(num_logical_experts=16),
+                )
+            rows = np.zeros((1, 1, 2), dtype=np.uint8)
+            self.assertIsInstance(forcing.store.keep(rows), FileRows)
+
 
 class TestForcedRouting(CustomTestCase):
     def test_forced_weights_are_the_gates_own_for_its_choice(self):

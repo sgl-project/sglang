@@ -267,6 +267,10 @@ class TestHeldRoutesStore(CustomTestCase):
             def num_files():
                 return len(os.listdir(os.path.join(directory, own)))
 
+            # Two-byte ids, as for more than 256 experts, read from a row offset.
+            wide = np.arange(300, 330, dtype=np.int16).reshape(5, 2, 3)
+            np.testing.assert_array_equal(np.asarray(store.keep(wide)[2:4]), wide[2:4])
+            self.assertEqual(num_files(), 0)
             first = store.admit("s", token_ids=range(11), force_len=0)
             store.commit("s", token_ids=range(11), rows=_held(6, 4), admission=first)
             self.assertEqual(num_files(), 2)
