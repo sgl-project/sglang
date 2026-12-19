@@ -372,7 +372,7 @@ class TestAllocationIntegration(CustomTestCase):
         queue.token_to_kv_pool_allocator = SimpleNamespace(
             pools_share_memory=False, window_pool_names=lambda: ()
         )
-        queue._allocatable_token_budgets = Mock(return_value=100000)
+        queue._admission_budget = Mock()
         queue._hicache_pending_restore_tokens = Mock(return_value=0)
         queue.scheduler = SimpleNamespace(
             running_batch=SimpleNamespace(reqs=[]),
@@ -596,6 +596,7 @@ class TestAllocationIntegration(CustomTestCase):
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler._pp_pd_local_result_on = False
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.transfer_backend = TransferBackend.MOONCAKE
         scheduler.tree_cache = Mock()

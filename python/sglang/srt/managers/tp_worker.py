@@ -52,6 +52,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -600,7 +601,12 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
-        single_token_read = is_nemotron_decision(self.model_config.hf_config)
+        is_beam_classifier = set(self.model_config.hf_config.architectures or ()) == {
+            "BeamForTokenClassification"
+        }
+        single_token_read = (
+            is_nemotron_decision(self.model_config.hf_config) or is_beam_classifier
+        )
         kv_page_overhead = 1
         if single_token_read and isinstance(allocator, BaseTokenToKVPoolAllocator):
             kv_page_overhead = allocator.page_size * kv_shard_size
@@ -616,6 +622,20 @@ class TpModelWorker(BaseTpWorker):
             single_token_read=single_token_read,
             kv_page_overhead=kv_page_overhead,
         )
+        if (
+            is_beam_classifier
+            and isinstance(allocator, SWATokenToKVPoolAllocator)
+            and not allocator.swa_req_ring
+        ):
+            swa_capacity = allocator.size_swa * kv_shard_size
+            swa_page_size = allocator.page_size * kv_shard_size
+            if is_cp_sharded_padded():
+                swa_capacity = from_cp_sharded(swa_capacity)
+                swa_page_size = from_cp_sharded(swa_page_size)
+            swa_input_limit = (
+                (swa_capacity - 1) // swa_page_size
+            ) * swa_page_size - swa_page_size
+            max_req_input_len = min(max_req_input_len, swa_input_limit)
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "
             f"context_len={self.model_config.context_len} and "
