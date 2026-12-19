@@ -185,6 +185,7 @@ class MLPSyncBatchInfo:
     # Extra fields only for fixed-world async EPLB, before departure_pending.
     eplb_vote: tuple[int, ...] = ()
     eplb_votes: Optional[list[list[int]]] = field(default=None, init=False)
+    eplb_reduced_from: Optional[int] = field(default=None, init=False)
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
@@ -372,7 +373,13 @@ class MLPSyncBatchInfo:
         if self.eplb_vote:
             # The last column is reserved for departure_pending.
             first = info_width - 1 - len(self.eplb_vote)
-            self.eplb_votes = info.reshape(-1, info_width)[:, first:-1].tolist()
+            if ranks_per_dp == 1:
+                # The leader reductions cover every voter. Min and max preserve
+                # boundary agreement, unanimous readiness and any failure.
+                self.eplb_votes = [minima[first:-1].tolist(), maxima[first:-1].tolist()]
+                self.eplb_reduced_from = num_ranks
+            else:
+                self.eplb_votes = info.reshape(-1, info_width)[:, first:-1].tolist()
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(leaders[:, 5].tolist())
@@ -868,7 +875,9 @@ def prepare_mlp_sync_batch_raw(
 
     if eplb is not None:
         assert mlp_sync_info.eplb_votes is not None
-        eplb.observe_dp_votes(mlp_sync_info.eplb_votes)
+        eplb.observe_dp_votes(
+            mlp_sync_info.eplb_votes, reduced_from=mlp_sync_info.eplb_reduced_from
+        )
     metadata_ready = mlp_sync_info.tp0_info_cpu is not None
     if shutdown_vote is not None and metadata_ready:
         shutdown_vote.any = mlp_sync_info.any_shutting_down

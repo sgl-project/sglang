@@ -220,12 +220,18 @@ class AsyncEplbCoordinator:
         ready = self.active and self._local_ready(layer)
         return self.epoch, self.phase, layer, int(ready), int(self._error is not None)
 
-    def observe_dp_votes(self, rows: list[list[int]]) -> None:
-        """Use all TP rows, including idle DP ranks. A new gather supersedes an idle tick."""
+    def observe_dp_votes(
+        self, rows: list[list[int]], *, reduced_from: int | None = None
+    ) -> None:
+        """Consume all TP votes or their column extrema, including idle ranks."""
         if not self._uses_dp_sync:
             self._uses_dp_sync = True
         mismatch = "EPLB ranks reached different DP sync boundaries"
-        if len(rows) != self.runtime.world_size:
+        if reduced_from is None:
+            reduced_from = len(rows)
+        elif len(rows) != 2:
+            self._fatal(mismatch, None)
+        if reduced_from != self.runtime.world_size:
             self._fatal(mismatch, None)
         if self.phase is Phase.IDLE or self._dp_ready == (True, False):
             if rows.count(self._stable_row) == len(rows):

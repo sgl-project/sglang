@@ -1457,6 +1457,26 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         self.assertFalse(c.poll())
         c.runtime.install.assert_not_called()
 
+    def test_reduced_votes_require_both_extrema_and_the_full_group(self):
+        c = self._staging()
+        c.runtime.world_size = 8
+        ready = list(c.dp_vote())
+        pending = [*ready[:3], 0, 0]
+        c.observe_dp_votes([pending, ready], reduced_from=8)
+        self.assertFalse(c.poll())
+        c.runtime.install.assert_not_called()
+        c.observe_dp_votes([ready, ready], reduced_from=8)
+        self.assertTrue(c.poll())
+        c.runtime.install.assert_called_once()
+
+        with patch.object(coordinator, "_FAILED_OWNERS", []):
+            for voters, rows in ((7, 2), (8, 1), (8, 3)):
+                c = self._staging()
+                c.runtime.world_size = 8
+                with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                    c.observe_dp_votes([list(c.dp_vote())] * rows, reduced_from=voters)
+                c.runtime.install.assert_not_called()
+
     def test_scheduler_rejects_partial_groups_drift_and_failed_staging(self):
         failed = []
         with patch.object(coordinator, "_FAILED_OWNERS", failed):

@@ -130,6 +130,7 @@ class TestDPAttnSchedulerMetadata(CustomTestCase):
         ):
             info.all_gather(device="cpu", group=object())
         self.assertEqual(info.eplb_votes, [[3, 2, 7, 1, 0]] * 3 + [[3, 2, 7, 0, 1]])
+        self.assertIsNone(info.eplb_reduced_from)
         self.assertTrue(info.any_full_gc_vote)
         self.assertEqual(info.global_num_tokens, [0, 5])
         self.assertEqual(info.global_attention_pairs, [0, 42])
@@ -1002,6 +1003,7 @@ def _exchange_worker(rank, world, port, out_q):
                         info.tp0_info_cpu[:, 12].tolist(),
                         info.tp0_info_cpu[:, 13].tolist(),
                         info.eplb_votes,
+                        info.eplb_reduced_from,
                     )
                 )
     finally:
@@ -1047,9 +1049,9 @@ class TestSyncRowExchangeGloo(CustomTestCase):
         for sub in _EXCHANGE_WORLDS:
             for round_idx in range(_EXCHANGE_ROUNDS):
                 for rank in range(sub):
-                    same, tokens, pairs, graph, stop, drain, step_ids, votes = results[
-                        (sub, round_idx, rank)
-                    ]
+                    same, tokens, pairs, graph, stop, drain, step_ids, votes, voters = (
+                        results[(sub, round_idx, rank)]
+                    )
                     self.assertTrue(
                         same, f"world {sub} round {round_idx} rank {rank} differs"
                     )
@@ -1064,11 +1066,12 @@ class TestSyncRowExchangeGloo(CustomTestCase):
                     # One rank's ShutdownReq reaches every rank in the same step.
                     self.assertEqual(stop, round_idx == _EXCHANGE_ROUNDS - 1)
                     expected = (
-                        [[round_idx, 2, 7, int(r != sub - 1), 0] for r in range(sub)]
+                        [[round_idx, 2, 7, ready, 0] for ready in (0, 1)]
                         if round_idx % 2
                         else None
                     )
                     self.assertEqual(votes, expected)
+                    self.assertEqual(voters, sub if round_idx % 2 else None)
                     # Every rank's drain state, one row per DP rank.
                     self.assertEqual(drain, [(r + round_idx) % 8 for r in range(sub)])
                     # Every rank's last step id, likewise.
