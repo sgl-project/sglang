@@ -1125,16 +1125,24 @@ class Scheduler(
                     detector.get_think_implicit_end_tokens()
                     if isinstance(detector, BaseReasoningFormatDetector)
                     else (
-                        (detector.tool_start_token,)
+                        ((detector.tool_start_token, False),)
                         if detector.tool_start_token
                         else ()
                     )
                 )
-                implicit_end_sequences = []
-                for marker in implicit_end_tokens:
+                lookahead_id = self.model_config.think_end_lookahead_id
+                seen_implicit: set[tuple[int, ...]] = set()
+                implicit_end_sequences: list[tuple[list[int], bool]] = []
+                for marker, skip_in_stop in implicit_end_tokens:
                     encoded = self.tokenizer.encode(marker, add_special_tokens=False)
-                    if encoded and encoded not in implicit_end_sequences:
-                        implicit_end_sequences.append(encoded)
+                    if not encoded or (
+                        lookahead_id is not None and encoded == [lookahead_id]
+                    ):
+                        continue
+                    key = tuple(encoded)
+                    if key not in seen_implicit:
+                        seen_implicit.add(key)
+                        implicit_end_sequences.append((encoded, skip_in_stop))
                 if implicit_end_sequences:
                     self.model_config.think_implicit_end_ids = implicit_end_sequences
             else:

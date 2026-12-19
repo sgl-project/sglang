@@ -1298,6 +1298,10 @@ pub struct GenerateRequest {
     /// its receive address there. Requires unexpanded input_ids and a rid.
     #[prost(string, optional, tag = "41")]
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
+    /// Single-source initial reasoning boundary ("closed" | "open" | "self_opened")
+    /// kept separate from `require_reasoning` (grammar gate).
+    #[prost(string, optional, tag = "42")]
+    pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.

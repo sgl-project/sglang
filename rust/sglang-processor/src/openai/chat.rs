@@ -562,20 +562,21 @@ pub fn lower_chat(
         _ => None,
     };
 
-    let require_reasoning = match (parser, previous_content.as_deref()) {
-        (Some(config), Some(prev)) => config.continuation_in_reasoning(prev, thinking),
-        _ => thinking,
-    };
-
     let mut lowered = generate_body(
-        &request,
-        &kwargs,
-        model,
-        prompt_ids,
-        require_reasoning,
-        headers,
-        settings,
+        &request, &kwargs, model, prompt_ids, thinking, headers, settings,
     )?;
+    if request.ignore_stop_in_reasoning
+        && let (Some(config), Some(prev)) = (parser, previous_content.as_deref())
+    {
+        lowered.initial_reasoning_state = Some(
+            if config.continuation_in_reasoning(prev, thinking) {
+                "open"
+            } else {
+                "closed"
+            }
+            .to_owned(),
+        );
+    }
     lowered.custom_labels = labels;
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered
         .sampling_params
@@ -1998,5 +1999,66 @@ mod tests {
             .filter_map(|event| serde_json::from_str::<Value>(event.strip_prefix("data: ")?).ok())
             .find_map(|chunk| chunk.get("usage").filter(|u| !u.is_null()).cloned())
             .expect("usage chunk")
+    }
+
+    #[test]
+    fn continuation_keeps_grammar_gate_separate_from_initial_reasoning_state() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("qwen3".into()),
+            ..Default::default()
+        };
+        let model = ChatModel::default();
+        // enable_thinking=false + literal <think> in continued prefix must NOT flip
+        // require_reasoning (grammar gate) to true, whether or not ignore_stop_in_reasoning is set.
+        for ignore_stop in [false, true] {
+            let body = json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "literal <think>"}
+                ],
+                "continue_final_message": true,
+                "chat_template_kwargs": {"enable_thinking": false},
+                "regex": "[0-9]+",
+                "ignore_stop_in_reasoning": ignore_stop,
+            });
+            let (lowered, _) = lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &settings,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .unwrap();
+            assert_eq!(lowered.require_reasoning, Some(false));
+            assert_eq!(
+                lowered.initial_reasoning_state.as_deref(),
+                ignore_stop.then_some("open")
+            );
+        }
+        // enable_thinking=true + closed continuation keeps require_reasoning=true (grammar gate)
+        // and sets initial_reasoning_state="closed" when ignore_stop_in_reasoning=true.
+        let closed_body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<think>done</think>Answer:"}
+            ],
+            "continue_final_message": true,
+            "chat_template_kwargs": {"enable_thinking": true},
+            "ignore_stop_in_reasoning": true,
+        });
+        let (lowered, _) = lower_chat(
+            &serde_json::to_vec(&closed_body).unwrap(),
+            &OpenAiHeaders::default(),
+            &settings,
+            &model,
+            |_: &Value| Some(vec![1]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lowered.require_reasoning, Some(true));
+        assert_eq!(lowered.initial_reasoning_state.as_deref(), Some("closed"));
     }
 }

@@ -306,11 +306,16 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.trim_suffix_len, 0)
 
     def test_multi_implicit_end_and_default_path_skips_implicit_matcher(self):
-        # Multi-sequence implicit exits (e.g. Kimi K3 tools + response opener).
-        response_open_ids = [10, 11]
+        # Multi-sequence implicit exits (e.g. Kimi K3 tools + hidden response opener).
+        # Hidden response opener (skip_in_stop=True) must NOT trip a stop matching
+        # inside the opener itself AND must NOT count as reasoning tokens.
+        response_open_ids = [10, STOP_ID, 11]
         cfg = _make_model_config(
             think_end_ids=[THINK_END_ID],
-            think_implicit_end_ids=[[TOOL_CALL_ID], response_open_ids],
+            think_implicit_end_ids=[
+                ([TOOL_CALL_ID], False),
+                (response_open_ids, True),
+            ],
         )
         req = _make_req(
             [],
@@ -319,10 +324,20 @@ class TestStopStrSpeculative(unittest.TestCase):
             require_reasoning=True,
             initial_reasoning_state=InitialReasoningState.OPEN,
         )
-        for t in [STOP_ID, 10, 11, STOP_ID]:
+        # 1 reasoning token (STOP_ID inside thinking), then 3-token hidden response
+        # opener containing STOP_ID, then visible token 12: must NOT stop yet.
+        for t in [STOP_ID, 10, STOP_ID, 11, 12]:
             req.output_ids.append(t)
             update_req_reasoning_tokens(req, t, cfg)
             req.update_finish_state(1)
+            self.assertFalse(req.finished())
+        self.assertEqual(req.reasoning_tokens, 1)
+        self.assertEqual(req._reasoning_end_idx, 4)
+
+        # Next visible STOP_ID after the hidden opener DOES fire.
+        req.output_ids.append(STOP_ID)
+        update_req_reasoning_tokens(req, STOP_ID, cfg)
+        req.update_finish_state(1)
         self.assertTrue(req.finished())
         self.assertEqual(req.reasoning_tokens, 1)
 

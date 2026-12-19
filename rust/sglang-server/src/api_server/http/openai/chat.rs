@@ -315,16 +315,20 @@ async fn chat_completions(
         previous_content,
         ..Default::default()
     };
-    let require_reasoning = match (
+    let require_reasoning = reasoning_options.force_reasoning == Some(true);
+    let initial_reasoning_state = match (
         reasoning_parser.as_deref(),
         reasoning_options.previous_content.as_deref(),
     ) {
-        (Some(parser), Some(prev)) => sglang_processor::continuation_in_reasoning(
-            parser,
-            prev,
-            reasoning_options.force_reasoning == Some(true),
+        (Some(parser), Some(prev)) => Some(
+            if sglang_processor::continuation_in_reasoning(parser, prev, require_reasoning) {
+                "open"
+            } else {
+                "closed"
+            }
+            .to_owned(),
         ),
-        _ => reasoning_options.force_reasoning == Some(true),
+        _ => None,
     };
     let mut prompt = Some(Box::new(rendered));
     for index in 0..choices_per_prompt {
@@ -354,6 +358,7 @@ async fn chat_completions(
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
             require_reasoning,
+            initial_reasoning_state: initial_reasoning_state.clone(),
             mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),

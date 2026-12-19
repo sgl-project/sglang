@@ -159,9 +159,14 @@ class BaseReasoningFormatDetector:
         """Start tag the model emits itself when it chooses to think unforced; None if it never does."""
         return None
 
-    def get_think_implicit_end_tokens(self) -> tuple[str, ...]:
-        """Markers that implicitly close reasoning without emitting think_end_token."""
-        return (self.tool_start_token,) if self.tool_start_token else ()
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        """Markers that implicitly close reasoning without emitting think_end_token.
+
+        Each entry is ``(marker, skip_in_stop_search)`` where ``skip_in_stop_search``
+        is True for hidden channel wrappers stripped from visible output (so stop
+        matching resumes after the marker rather than matching inside it).
+        """
+        return ((self.tool_start_token, False),) if self.tool_start_token else ()
 
     def get_answer_frame(self) -> Optional[AnswerFrame]:
         return None
@@ -968,8 +973,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
 
-    def get_think_implicit_end_tokens(self) -> tuple[str, ...]:
-        return (TOOLS_OPEN, RESPONSE_OPEN)
+    def get_think_implicit_end_tokens(self) -> tuple[tuple[str, bool], ...]:
+        return ((TOOLS_OPEN, False), (RESPONSE_OPEN, True))
 
     def _clean_content(self, text: str) -> str:
         tools_idx = text.find(TOOLS_OPEN)

@@ -228,21 +228,13 @@ def update_req_reasoning_tokens(
 
     lookahead_id = model_config.think_end_lookahead_id
     implicit_end_ids = None
-    sp = req.sampling_params
     if (
-        sp.ignore_stop_in_reasoning
-        and (sp.stop_strs or sp.stop_regex_strs)
+        req._think_implicit_end_matchers is None
         and model_config.think_implicit_end_ids
+        and req.sampling_params.ignore_stop_in_reasoning
+        and (req.sampling_params.stop_strs or req.sampling_params.stop_regex_strs)
     ):
-        raw_implicit = model_config.think_implicit_end_ids
-        sequences = [raw_implicit] if isinstance(raw_implicit[0], int) else raw_implicit
-        filtered = [
-            seq
-            for seq in sequences
-            if seq and not (lookahead_id is not None and seq == [lookahead_id])
-        ]
-        if filtered:
-            implicit_end_ids = filtered
+        implicit_end_ids = model_config.think_implicit_end_ids
 
     if state == InitialReasoningState.SELF_OPENED:
         think_start_ids = (

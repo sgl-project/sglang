@@ -459,7 +459,9 @@ class Req(ReqDllmMixin):
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
-        self._think_implicit_end_matchers: Optional[List[TokenSequenceMatcher]] = None
+        self._think_implicit_end_matchers: Optional[
+            Tuple[Tuple[TokenSequenceMatcher, bool], ...]
+        ] = None
         self._think_implicit_end_match_lens: Optional[List[int]] = None
         self._think_start_match_len = 0
 
@@ -1849,15 +1851,29 @@ class Req(ReqDllmMixin):
                 return
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
         if think_implicit_end_ids and self._think_implicit_end_matchers is None:
-            sequences = (
-                [think_implicit_end_ids]
+            raw_specs = (
+                [(think_implicit_end_ids, False)]
                 if isinstance(think_implicit_end_ids[0], int)
-                else think_implicit_end_ids
+                else [
+                    spec
+                    if isinstance(spec, tuple)
+                    and len(spec) == 2
+                    and isinstance(spec[1], bool)
+                    else (spec, False)
+                    for spec in think_implicit_end_ids
+                ]
             )
-            matchers = [TokenSequenceMatcher(seq) for seq in sequences if seq]
-            if matchers:
-                self._think_implicit_end_matchers = matchers
-                self._think_implicit_end_match_lens = [0] * len(matchers)
+            matchers = tuple(
+                (TokenSequenceMatcher(seq), skip_in_stop)
+                for seq, skip_in_stop in raw_specs
+                if seq
+                and not (
+                    think_end_lookahead_id is not None
+                    and seq == [think_end_lookahead_id]
+                )
+            )
+            self._think_implicit_end_matchers = matchers
+            self._think_implicit_end_match_lens = [0] * len(matchers)
 
         matched = self._think_end_match_len
         implicit_matchers = self._think_implicit_end_matchers
@@ -1875,14 +1891,21 @@ class Req(ReqDllmMixin):
                 self.reasoning_tokens = end_idx
                 self.mark_reasoning_over(end_idx)
                 return
-            if implicit_matchers is not None:
-                for idx, matcher in enumerate(implicit_matchers):
+            if implicit_matchers:
+                for idx, (matcher, skip_in_stop) in enumerate(implicit_matchers):
                     m_len = matcher.advance(implicit_lens[idx], token)
                     implicit_lens[idx] = m_len
                     if m_len == len(matcher):
-                        end_idx = max(0, base_tokens + position + 1 - len(matcher))
-                        self.reasoning_tokens = end_idx
-                        self.mark_reasoning_over(end_idx)
+                        before_marker = max(
+                            0, base_tokens + position + 1 - len(matcher)
+                        )
+                        self.reasoning_tokens = before_marker
+                        stop_start = (
+                            base_tokens + position + 1
+                            if skip_in_stop
+                            else before_marker
+                        )
+                        self.mark_reasoning_over(stop_start)
                         return
 
         self._think_end_match_len = matched

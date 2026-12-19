@@ -110,12 +110,6 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         RustServer.IGNORED_BY_DESIGN,
         f"Read only by the InternVL {_NO_RUST_PIPELINE}.",
     ),
-    "initial_reasoning_state": (
-        RustServer.KNOWN_GAP,
-        "Single-source 3-state reasoning boundary ('closed' | 'open' | "
-        "'self_opened') computed by Python serving ingress; Rust derives "
-        "open reasoning via require_reasoning.",
-    ),
     "input_embeds": (
         RustServer.REFUSED,
         "A body carrying only embeddings fails the text-or-input_ids check.",
