@@ -529,6 +529,10 @@ def _enable_register_for_capturing() -> bool:
     data. Copy-in uses one pre-registered address per rank across every graph,
     so independently selected graph variants remain compatible.
     """
+    if envs.SGLANG_ROCM_CUSTOM_AR_CAPTURE_COPY.get():
+        logger.info("[AR] Using copy-in buffers for custom all-reduce capture")
+        return False
+
     if envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get():
         return False
 

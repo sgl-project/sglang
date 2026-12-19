@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Mega-Stack V6 Neon FlyDSL sparse decode adapter (single-chunk frozen + multi-chunk hardened fused)."""
+import os
+import torch
+from . import m31_sparse_frozen as fast
+
+_ENABLE = os.getenv("M31_V1_SPARSE", "1") != "0"
+_ENABLE_MULTI = os.getenv("M31_V5B_SPARSE_MULTI", "1") != "0"
+_CLAMP16 = os.getenv("M31_V5B_SPARSE_MULTI_CLAMP16", "1") != "0"
+_S2_384 = os.getenv("M31_V17_SPARSE_S2_384", "0") != "0"
+_CACHE = None    # (orig_lens, orig_ids, lens_i32, ids_i32) during a single graph capture
+_SCRATCH = None  # ((n, splits, device), (part, cnt)) reused across all 60 layers of one capture
+
+
+def reset_cache():
+    global _CACHE, _SCRATCH
+    _CACHE = None
+    _SCRATCH = None
+
+
+def _int32_meta(lens, ids):
+    global _CACHE
+    if torch.cuda.is_current_stream_capturing():
+        if _CACHE is not None and _CACHE[0] is lens and _CACHE[1] is ids:
+            return _CACHE[2], _CACHE[3]
+        li = lens if (lens.dtype == torch.int32 and lens.is_contiguous()) else lens.int().contiguous()
+        ii = ids if (ids.dtype == torch.int32 and ids.is_contiguous()) else ids.int().contiguous()
+        _CACHE = (lens, ids, li, ii)
+        return li, ii
+    li = lens if (lens.dtype == torch.int32 and lens.is_contiguous()) else lens.int().contiguous()
+    ii = ids if (ids.dtype == torch.int32 and ids.is_contiguous()) else ids.int().contiguous()
+    return li, ii
+
+
+def try_launch(q, k_cache, v_cache, req_to_token, seq_lens, slot_ids, block_size,
+               topk_idx, sm_scale, v_scale, out_quant, num_topk_chunks):
+    global _SCRATCH
+    if not _ENABLE:
+        return None
+    if num_topk_chunks != 1:
+        if not _ENABLE_MULTI:
+            return None
+        if num_topk_chunks not in (2, 4, 8) and not (_CLAMP16 and num_topk_chunks == 16):
+            return None
+    n = q.shape[0]
+    if not (
+        fast.is_contiguous_slab(k_cache, v_cache)
+        and fast.can_use_neon_sparse_decode(q, k_cache, v_cache, topk_idx, block_size, out_quant)
+        and req_to_token.dtype == topk_idx.dtype == torch.int32
+        and req_to_token.stride(1) == 1
+        and topk_idx.shape[:2] == (1, n)
+        and seq_lens.numel() == slot_ids.numel() == n
+        and seq_lens.dtype in (torch.int32, torch.int64)
+        and slot_ids.dtype in (torch.int32, torch.int64)
+        and req_to_token.device == q.device == topk_idx.device == seq_lens.device == slot_ids.device
+    ):
+        return None
+    li, ii = _int32_meta(seq_lens, slot_ids)
+    if num_topk_chunks == 1 and not (_S2_384 and _ENABLE_MULTI and n in (256, 384)):
+        return fast.flash_decode_nvfp4_neon(
+            q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx, sm_scale, v_scale, out_quant
+        )
+    from . import m31_sparse_fused as fused
+    splits = 2 if num_topk_chunks == 1 else min(8, num_topk_chunks)
+    sb = None
+    if torch.cuda.is_current_stream_capturing():
+        key = (n, splits, q.device)
+        if _SCRATCH is None or _SCRATCH[0] != key:
+            _SCRATCH = (key, fused.alloc_fused_scratch(n, splits, q.device))
+        sb = _SCRATCH[1]
+    return fused.flash_decode_nvfp4_fused(
+        q, k_cache, v_cache, req_to_token, li, ii, block_size, topk_idx,
+        sm_scale, v_scale, out_quant, scratch_bufs=sb, splits=splits,
+    )

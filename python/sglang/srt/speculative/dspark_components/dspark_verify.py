@@ -4,6 +4,7 @@ import logging
 from typing import Optional
 
 import msgspec
+import os
 import torch
 
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
@@ -185,6 +186,50 @@ class TargetVerifyExecutor:
         )
         self._simulated_bonus_seed: Optional[int] = None
 
+        self._local_graph = None
+
+    def init_local_verify_graph(self, device, shard) -> None:
+        """Warm optional, single-stream owner graphs before the first request."""
+        from sglang.srt.distributed.device_communicators.vocab_gather import (
+            NcclVocabGather,
+        )
+
+        from sglang.srt.utils.invariants import InvariantCheckLevel, resolve_level
+
+        if not (
+            _BATCH_SHARDED_VERIFY
+            and self._block_verification
+            and self._local_graph is None
+            and self.gamma in (3, 7)
+            and self.verify_num_draft_tokens == self.gamma + 1
+            and shard is not None
+            and shard.width == 50016
+            and isinstance(shard.gather, NcclVocabGather)
+            and shard.gather.group.world_size == 4
+            and not torch.cuda.is_current_stream_capturing()
+            and resolve_level() == InvariantCheckLevel.OFF
+            and not envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get()
+            and getattr(
+                torch.cuda.get_device_properties(device), "gcnArchName", ""
+            ).split(":")[0]
+            == "gfx950"
+        ):
+            return
+
+        from sglang.srt.speculative.dspark_components.batch_sharded_verify_graph import (
+            LocalVerifyGraphs,
+        )
+
+        from sglang.srt.speculative.dflash_utils import preallocate_akr_top_p_workspace
+        max_bs = min(128, max(64, int(os.getenv("M31_VERIFY_MAX_BS", "128"))))
+        preallocate_akr_top_p_workspace(((max_bs + 3) // 4) * (self.gamma + 1), device)
+        graph = LocalVerifyGraphs(device, _check_draft_probs, gamma=self.gamma, min_bs=4, max_bs=max_bs)
+        graph.capture()
+        self._local_graph = graph
+        logger.info(
+            "Captured %s TP4 DSpark local verification graphs", len(graph.graphs)
+        )
+
     def accept_and_finalize(
         self,
         *,
@@ -221,6 +266,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            local_graph=self._local_graph,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -1109,7 +1155,12 @@ def sample_simulated_bonus(
             draft_token_num=1,
             bs=bs,
         ).view(bs, -1)
-        bonus = torch.multinomial(probs, num_samples=1)
+        if torch.cuda.is_current_stream_capturing():
+            bonus = torch.multinomial(probs, num_samples=1)
+        else:
+            _gen = torch.Generator(device=probs.device)
+            _gen.manual_seed((int(seed) * 1000003 + 1) & 0x7FFFFFFF)
+            bonus = torch.multinomial(probs, num_samples=1, generator=_gen)
     else:
         bonus = simulated_bonus_sample_graph(
             target_logits=target_logits,
@@ -1208,6 +1259,7 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    local_graph=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1235,6 +1287,7 @@ def accept_draft_tokens(
     ):
         return accept_batch_sharded(
             check_probs=_check_draft_probs,
+            local_graph=local_graph,
             candidates=candidates,
             target_logits=target_logits,
             draft_block=draft_block,

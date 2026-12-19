@@ -155,6 +155,8 @@ def _m31_quark_gfx950_overrides(cfg: Any, overrides: dict) -> None:
     draft_kv = cfg.speculative_draft_kv_cache_dtype
     if cfg.speculative_algorithm == "DSPARK" and draft_kv in (None, "auto"):
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
+    if cfg.speculative_algorithm == "DSPARK" and not envs.SGLANG_SPEC_TP_SYNC.is_set():
+        envs.SGLANG_SPEC_TP_SYNC.set("rng")
     _m31_gfx950_all_reduce(cfg)
 
 

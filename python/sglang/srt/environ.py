@@ -646,6 +646,12 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    # Native MXFP8 DSpark draft and five-layer context KV on gfx950 TP4.
+    SGLANG_MINIMAX_M3_AMD_MXFP8_DRAFT = EnvBool(False)
+    # Keep the grouped M3.1 DSpark prefix QK and PV in BF16 over E4M3 KV.
+    SGLANG_MINIMAX_M3_AMD_DRAFT_BF16_DOT = EnvBool(False)
+    # Round live draft K/V like the E4M3 cache before grouped attention.
+    SGLANG_MINIMAX_M3_AMD_DRAFT_LIVE_FP8 = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -2731,6 +2737,10 @@ class Envs:
     # MiniMax TP4 sampled block verification. Each rank verifies a slice of
     # requests. Also requires the fixed-layout target softmax below.
     SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY = EnvBool(False)
+    # Overlap TP4 draft exchange with local target top-p. Eager verification only.
+    SGLANG_ROCM_DSPARK_OVERLAP_VERIFY = EnvBool(False)
+    # Capture TP4 rank-local sampled verification for 32–64 requests.
+    SGLANG_ROCM_DSPARK_LOCAL_VERIFY_GRAPH = EnvBool(False)
     # Dense speculative verification for large vocabularies. Fixed reduction
     # geometry keeps top-p stable when verification is split into sub-batches.
     SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX = EnvBool(False)
@@ -2803,23 +2813,55 @@ class Envs:
     # Opt-in decode indexer context partitioning (gfx950 TP4, SM90 TP4/TP8). Keeps
     # the index cache replicated; gathers Q and exchanges local top-k candidates.
     SGLANG_MINIMAX_M3_INDEXER_CP = EnvBool(False)
+    # gfx950: exact bitonic top-16 in the NVFP4 four-row verify indexer.
+    SGLANG_MINIMAX_M3_AMD_WAVE_TOPK = EnvBool(False)
+    # Reuse WAVE_TOPK's sorted split lists in the rank and IPC merges.
+    SGLANG_MINIMAX_M3_AMD_WAVE_TOPK_MERGE = EnvBool(False)
+    # E4M3 Q and dequantized K, ties favor larger IDs in four-row wave top-k.
+    SGLANG_MINIMAX_M3_AMD_WAVE_TOPK_FP8 = EnvBool(False)
     # gfx95: lightning-indexer K cache in fp8_e4m3fn (bf16 q x fp8 k in the scorers);
     # main attention K/V keep kv_cache_dtype.
     SGLANG_OPT_MINIMAX_M3_FP8_INDEX_CACHE = EnvBool(True)
     # Run the sparse prefill main attention through AITER's Gluon paged attention
     # instead of the Triton kernel. Unsupported cases fall back to Triton.
     SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL = EnvBool(True)
+    # M3.1 NVFP4 sparse prefill on gfx950, FP16 QK/PV and BF16 output.
+    SGLANG_MINIMAX_M3_AMD_PREFILL_FP16_DOT = EnvBool(False)
     # gfx950 M3.1 main K/V and index K. Auto packs only native NVFP4
     # checkpoints with DSPARK. Set nvfp4 to pack the Quark MXFP4 export
     # with DSPARK too, or fp8 to keep the e4m3 layout on both exports.
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
+    # Target NVFP4 only. Rotate normalized Q/K in FP32 and round once on output.
+    SGLANG_MINIMAX_M3_AMD_AKR_NORM_ROPE = EnvBool(False)
+    # gfx950 TP4 target attention all-reduce + add + Gemma norm.
+    SGLANG_MINIMAX_M3_AMD_AKR_POST_NORM = EnvBool(False)
+    SGLANG_MINIMAX_M3_AMD_AKR_FFN_NORM = EnvBool(False)
     # TP4 MiniMax M3.1 Quark on gfx950. Requires the optional amd-kernels package.
     SGLANG_MINIMAX_M3_AMD_MOE = EnvBool(False)
+    # Preserve MXFP8 for the TP4 target QKV + index projection on gfx950.
+    SGLANG_MINIMAX_M3_AMD_MXFP8_QKV = EnvBool(False)
+    # Quark MXFP4 TP4 on gfx950, opt-in eager prefill only.
+    SGLANG_MINIMAX_M3_AMD_SP_PREFILL = EnvBool(False)
+    SGLANG_MINIMAX_M3_AMD_SP_SDMA = EnvBool(False)
+    SGLANG_MINIMAX_M3_AMD_SP_TORCH_HIP = EnvBool(False)
+    # Use pre-registered staging buffers if direct graph IPC registration fails.
+    SGLANG_ROCM_CUSTOM_AR_CAPTURE_COPY = EnvBool(False)
+    # Vote for AITER staging during prefill graph capture only.
+    SGLANG_ROCM_CUSTOM_AR_PREFILL_COPY = EnvBool(False)
     # Extra 586 MiB per rank for the shared target / DSpark BF16 projection.
     SGLANG_MINIMAX_M3_AMD_LM_HEAD = EnvBool(False)
+    # Native [1,32] MXFP8 on TP4 gfx950. Independent of QKV and SP.
+    SGLANG_MINIMAX_M3_AMD_MXFP8_O = EnvBool(False)
+    # Gluon NVFP4 decode and merge emit the local O projection's MXFP8 input.
+    SGLANG_MINIMAX_M3_AMD_MXFP8_O_FUSE = EnvBool(False)
+    SGLANG_MINIMAX_M3_AMD_MXFP8_DENSE = EnvBool(False)
+    # TP4 target-only fused SwiGLU-OAI and MXFP8 down-projection input.
+    SGLANG_MINIMAX_M3_AMD_MXFP8_SWIGLU = EnvBool(False)
     # Optional amd-kernels FP8 index scores over NVFP4 pages during linear verify.
     # Rounding keys and queries to E4M3 can change which pages are selected.
     SGLANG_MINIMAX_M3_AMD_FP8_INDEX = EnvBool(False)
+    # TP4 score push on replicated NVFP4 index pages. Requires indexer CP.
+    SGLANG_MINIMAX_M3_AMD_FP8_INDEX_CP = EnvBool(False)
     # Apply the same optional E4M3 scoring to prompt chunks independently.
     SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX = EnvBool(False)
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured

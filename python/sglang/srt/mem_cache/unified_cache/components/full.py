@@ -194,7 +194,7 @@ class FullComponent(TreeComponent):
         self._evict_device_request_cnt = request_cnt
         self._evict_device_last_node = None
         self._evict_device_heap = [
-            (self.session_ref_eviction_strategy(n), n)
+            (self.session_ref_eviction_strategy(n), n.id, n)
             for n in self.tree_core.evictable_device_leaves
         ]
         heapq.heapify(self._evict_device_heap)
@@ -215,11 +215,11 @@ class FullComponent(TreeComponent):
         ):
             heapq.heappush(
                 self._evict_device_heap,
-                (self.session_ref_eviction_strategy(lv.parent), lv.parent),
+                (self.session_ref_eviction_strategy(lv.parent), lv.parent.id, lv.parent),
             )
         self._evict_device_last_node = None
         while tracker[ct] < self._evict_device_request_cnt and self._evict_device_heap:
-            _, x = heapq.heappop(self._evict_device_heap)
+            _, _, x = heapq.heappop(self._evict_device_heap)
             if not self.tree_core._is_device_walk_candidate(x):
                 continue
             self._evict_device_last_node = x
@@ -235,7 +235,7 @@ class FullComponent(TreeComponent):
         if self._host_eviction_heap is not None:
             heapq.heappush(
                 self._host_eviction_heap,
-                (self.session_ref_eviction_strategy(node), node),
+                (self.session_ref_eviction_strategy(node), node.id, node),
             )
 
     def drive_host_eviction(
@@ -252,7 +252,7 @@ class FullComponent(TreeComponent):
             return
         if self._host_eviction_heap is None:
             self._host_eviction_heap = [
-                (self.session_ref_eviction_strategy(n), n)
+                (self.session_ref_eviction_strategy(n), n.id, n)
                 for n in self.tree_core.evictable_host_leaves
             ]
             heapq.heapify(self._host_eviction_heap)
@@ -260,7 +260,7 @@ class FullComponent(TreeComponent):
         ct = self.component_type
         try:
             while tracker[ct] < num_tokens and heap:
-                _, x = heapq.heappop(heap)
+                _, _, x = heapq.heappop(heap)
                 if x not in self.tree_core.evictable_host_leaves:
                     continue
                 self.tree_core._evict_host_leaf(

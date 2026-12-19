@@ -63,6 +63,7 @@ def _verify_window_combine_stage2(
     BLOCK_SPLITS: tl.constexpr,
     KV_GROUP_NUM: tl.constexpr,
     HAS_KV_HEADS: tl.constexpr,
+    LIVE_FP8: tl.constexpr = False,
 ):
     """_verify_mla_combine_stage2 for a windowed, non-causal draft block, ROWS rows per program.
 
@@ -141,12 +142,20 @@ def _verify_window_combine_stage2(
             mask=mask_l[:, None] & mask_dv[None, :],
             other=0.0,
         ).to(tl.float32)
+        if LIVE_FP8:
+            # AKR inserts the live K/V into its unit-scale E4M3 KV cache first.
+            # Widening E4M3 or BF16 to FP32 is exact. Keep FP32 accumulation.
+            ke = tl.clamp(ke, -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
+            ve = tl.clamp(ve, -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
         qk = tl.sum(q[:, None, :] * ke[None, :, :], 2) * sm_scale
         vis = mask_l[None, :] & mask_r[:, None]
         qk = tl.where(vis, qk, float("-inf"))
         m_d = tl.max(qk, 1)
         pd = tl.exp(qk - m_d[:, None])
         denom_d = tl.sum(pd, 1)
+        if LIVE_FP8:
+            # The online softmax denominator uses FP32 probabilities.
+            pd = pd.to(tl.bfloat16).to(tl.float32)
         o_draft = tl.sum(pd[:, :, None] * ve[None, :, :], 1) / denom_d[:, None]
         lse_draft = m_d + tl.log(denom_d)
 
@@ -188,6 +197,7 @@ class WindowedVerifyMLA(VerifyMLA):
         kv_indptr,
         sm_scale,
         is_causal=True,
+        live_fp8=False,
     ):
         rows = _combine_rows(bs)
         _verify_window_combine_stage2[(bs, self.h_q, triton.cdiv(self.l_pad, rows))](
@@ -226,6 +236,7 @@ class WindowedVerifyMLA(VerifyMLA):
             BLOCK_SPLITS=MAX_N_SPLITS,
             KV_GROUP_NUM=self.kv_group_num,
             HAS_KV_HEADS=self.has_kv_heads,
+            LIVE_FP8=live_fp8,
             num_warps=4,
             num_stages=1,
         )

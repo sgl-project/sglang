@@ -12,11 +12,44 @@ score(h,i,t) = q_nope[i,h] · c_KV[t]  +  q_pe[i,h] · k_pe[t]      # 512 dot + 
 out(h,i)     = Σ_t softmax_t · c_KV[t]                            # V = c_KV
 """
 
+import functools
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.verify_splitkv import _AMD_LAUNCH_KWARGS
+from sglang.srt.environ import envs
+
+
+@functools.cache
+def _report_m31_live_fp8():
+    logging.getLogger(__name__).info("M3.1 draft live E4M3 KV and BF16 probability operands")
+
+
+def _m31_live_fp8(
+    op, q, k, v, k_buffer, v_buffer, is_causal, sliding_window_size, k_scale, v_scale
+):
+    # Only the M3.1 grouped noncausal draft with unit FP8 scales.
+    return (
+        not is_causal
+        and sliding_window_size == 4095
+        and op.h_q == op.kv_group_num == 16
+        and op.head_dim == op.v_head_dim == 128
+        and op.l_pad <= 8
+        and q.dtype == k.dtype == v.dtype == torch.bfloat16
+        and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+        and k_scale == v_scale == 1.0
+        and envs.SGLANG_MINIMAX_M3_AMD_DRAFT_BF16_DOT.get()
+        and envs.SGLANG_MINIMAX_M3_AMD_DRAFT_LIVE_FP8.get()
+    )
+
+
+@functools.cache
+def _report_m31_draft_bf16():
+    logging.getLogger(__name__).info("M3.1 draft window prefix uses BF16 QK/PV over E4M3 KV")
+
 
 MAX_N_SPLITS = 32  # Grid split dim upper bound
 TARGET_PROGRAMS = 512  # Target total stage-1 programs
@@ -93,6 +126,7 @@ def _verify_mla_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLIDING_WINDOW_SIZE: tl.constexpr,
+    BF16_DOT: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     head_block = tl.program_id(1)
@@ -146,7 +180,9 @@ def _verify_mla_prefix_stage1(
             Q + q_row[:, None] + offs_dn[None, :],
             mask=row_mask[:, None] & (offs_dn[None, :] < NOPE_DIM),
             other=0.0,
-        ).to(K_Buffer.dtype.element_ty)
+        ).to(tl.bfloat16 if BF16_DOT else K_Buffer.dtype.element_ty)
+        if BF16_DOT:
+            tl.static_assert(PE_DIM == 0)
         if PE_DIM > 0:
             q_pe = tl.load(
                 Q + q_row[:, None] + (NOPE_DIM + offs_dp)[None, :],
@@ -177,6 +213,8 @@ def _verify_mla_prefix_stage1(
                 mask=(offs_dn[:, None] < NOPE_DIM) & n_mask[None, :],
                 other=0.0,
             )
+            if BF16_DOT:
+                k_nope = k_nope.to(tl.bfloat16)
             qk = tl.dot(q_nope, k_nope)
             if PE_DIM > 0:
                 k_pe = tl.load(
@@ -212,6 +250,8 @@ def _verify_mla_prefix_stage1(
                 re_scale = tl.exp(e_max - n_e_max)
                 p = tl.exp(qk - n_e_max[:, None])
             acc *= re_scale[:, None]
+            if BF16_DOT:
+                v = v.to(tl.bfloat16)
             acc += tl.dot(p.to(v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
             e_max = n_e_max
@@ -476,6 +516,16 @@ class VerifyMLA:
         sliding_window_size=-1,
     ):
         grid = (bs, self.n_head_blocks, num_splits)
+        m31_bf16 = (
+            sliding_window_size > 0
+            and self.h_q == self.kv_group_num == 16
+            and self.head_dim == self.v_head_dim == 128
+            and q_extend.dtype == torch.bfloat16
+            and k_buffer.dtype == v_buffer.dtype == torch.float8_e4m3fn
+            and envs.SGLANG_MINIMAX_M3_AMD_DRAFT_BF16_DOT.get()
+        )
+        if m31_bf16:
+            _report_m31_draft_bf16()
         _verify_mla_prefix_stage1[grid](
             q_extend,
             k_buffer,
@@ -515,6 +565,7 @@ class VerifyMLA:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             SLIDING_WINDOW_SIZE=sliding_window_size,
+            BF16_DOT=m31_bf16,
             num_warps=self.num_warps,
             num_stages=self.prefix_num_stages,
             **_AMD_LAUNCH_KWARGS,
@@ -598,21 +649,39 @@ class VerifyMLA:
             )
         bs = qo_indptr.shape[0] - 1
         # One split count for both stages (they must agree on the active count).
-        num_splits = self._num_splits(bs)
-        self._run_prefix_kernel(
-            bs,
-            num_splits,
-            q_extend,
-            k_buffer,
-            v_buffer,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-            sm_scale,
-            k_scale,
-            v_scale,
-            sliding_window_size=sliding_window_size,
-        )
+        from sglang.kernels.ops.attention import m31_prefix_live
+        if m31_prefix_live._SPLIT1 and m31_prefix_live.can_run(
+            self, bs, q_extend, k_buffer, v_buffer, qo_indptr, kv_indptr, kv_indices,
+            k_scale, v_scale, sliding_window_size,
+        ):
+            num_splits = max(1, min(MAX_N_SPLITS, TARGET_PROGRAMS // max(1, bs)))
+        else:
+            num_splits = self._num_splits(bs)
+        if not m31_prefix_live.try_run_prefix(
+            self, bs, num_splits, q_extend, k_buffer, v_buffer,
+            qo_indptr, kv_indptr, kv_indices, sm_scale, k_scale, v_scale, sliding_window_size,
+        ):
+            self._run_prefix_kernel(
+                bs,
+                num_splits,
+                q_extend,
+                k_buffer,
+                v_buffer,
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                sm_scale,
+                k_scale,
+                v_scale,
+                sliding_window_size=sliding_window_size,
+            )
+        combine_kwargs = {}
+        if _m31_live_fp8(
+            self, q_extend, k_extend, v_extend, k_buffer, v_buffer,
+            is_causal, sliding_window_size, k_scale, v_scale,
+        ):
+            _report_m31_live_fp8()
+            combine_kwargs["live_fp8"] = True
         self._run_combine_kernel(
             bs,
             num_splits,
@@ -624,6 +693,7 @@ class VerifyMLA:
             kv_indptr,
             sm_scale,
             is_causal=is_causal,
+            **combine_kwargs,
         )
         return o_out
 

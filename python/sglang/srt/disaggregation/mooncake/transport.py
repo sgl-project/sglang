@@ -129,14 +129,23 @@ class MooncakeTransport(Transport):
         ]
         dst_addrs = [np.uint64(remote.bases[c.dst]) + c.ranges[:, 1] for c in copies]
         lengths = [c.ranges[:, 2] for c in copies]
-        ret = self._engine.batch_transfer_sync(
-            remote.session_id,
-            np.concatenate(src_addrs).tolist(),
-            np.concatenate(dst_addrs).tolist(),
-            np.concatenate(lengths).tolist(),
-            # Decode waits on every PD write, so all of them ride the foreground lane.
-            TransferIntent.FOREGROUND,
-        )
+        if hasattr(self._engine, "batch_transfer_sync_np"):
+            ret = self._engine.batch_transfer_sync_np(
+                remote.session_id,
+                np.concatenate(src_addrs).astype(np.uint64, copy=False),
+                np.concatenate(dst_addrs).astype(np.uint64, copy=False),
+                np.concatenate(lengths).astype(np.uint64, copy=False),
+                TransferIntent.FOREGROUND,
+            )
+        else:
+            ret = self._engine.batch_transfer_sync(
+                remote.session_id,
+                np.concatenate(src_addrs).tolist(),
+                np.concatenate(dst_addrs).tolist(),
+                np.concatenate(lengths).tolist(),
+                # Decode waits on every PD write, so all of them ride the foreground lane.
+                TransferIntent.FOREGROUND,
+            )
         if ret == 0:
             return [MooncakeHandle(Result(Status.DONE))]
         # A timeout can return -1 while the batch still accesses memory.

@@ -1,4 +1,5 @@
 import logging
+from sglang.srt.speculative.dspark_components import m31_owner_logits
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
@@ -587,6 +588,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
         self._bind_runtime()
+        self._m31_owner_logits = m31_owner_logits.enable(self, get_parallel(), envs)
 
     def _publish_draft_weight_update_restriction(self):
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -756,10 +758,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.attn_backend,
             "update_mamba_state_after_mtp_verify",
         )
+        if self._hosts_draft:
+            m31_owner_logits.setup_comm(self)
 
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
+        m31_owner_logits.reset_comm_counters()
         capture_decode_cuda_graph = self._decode_graph_allowed
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
@@ -790,9 +795,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
+            if capture_decode_cuda_graph:
+                m31_owner_logits.setup_draft_markov(self)
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
             )
+            if capture_decode_cuda_graph:
+                m31_owner_logits.reset_draft_comm_counters()
+
+        if (
+            capture_decode_cuda_graph
+            and envs.SGLANG_ROCM_DSPARK_LOCAL_VERIFY_GRAPH.get()
+            and self._sharded_accept
+            and self._verify_planner.mode_value == "static"
+        ):
+            self._verify_executor.init_local_verify_graph(
+                self.device, self.draft_model.markov_head.vocab_shard
+            )
+            m31_owner_logits.setup_comm(self)
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -1258,6 +1278,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
+        owner_logits = self._m31_owner_logits and m31_owner_logits.route(
+            self, logits_output, bs=bs, batch=batch, info=sampling_info, draft=draft_block,
+            ids=verify_ids_2d, layout=layout, folded=folded_accept, compact=run_compact,
+            sim_info=simulate_bonus_sampling_info, host_tree=host_tree,
+        )
         target_logits, info = verify.adjust(
             logits_output,
             host_tree=host_tree,
@@ -1270,19 +1295,26 @@ class DSparkWorkerV2(BaseSpecWorker):
         if folded_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not facts.edits_logits
-        accept = self._verify_executor.accept_and_finalize(
-            folded_accept=folded_accept,
-            bs=bs,
-            verify_ids_2d=verify_ids_2d,
-            target_logits=target_logits,
-            draft_block=draft_block,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            layout=layout,
-            prefix_lens=prefix_lens,
-            draft_tokens=draft_tokens,
-            simulate_bonus_sampling_info=simulate_bonus_sampling_info,
-        )
+        if owner_logits:
+            accept = m31_owner_logits.finalize(
+                self, bs=bs, ids=verify_ids_2d, target=target_logits,
+                draft=draft_block, info=sampling_info, prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+            )
+        else:
+            accept = self._verify_executor.accept_and_finalize(
+                folded_accept=folded_accept,
+                bs=bs,
+                verify_ids_2d=verify_ids_2d,
+                target_logits=target_logits,
+                draft_block=draft_block,
+                sampling_info=sampling_info,
+                draft_input=draft_input,
+                layout=layout,
+                prefix_lens=prefix_lens,
+                draft_tokens=draft_tokens,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(

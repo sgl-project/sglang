@@ -316,6 +316,45 @@ def _attend(
 
 
 @gluon.jit
+def _store_mxfp8_o(x, codes, scales, row, TILED: gl.constexpr, W: gl.constexpr):
+    """One TP4 BF16 row, 16 heads of 128 channels, to 64 MXFP8 groups.
+
+    Use the same BF16 rounding point as the unquantized attention.  Use
+    exactly W warps for both the decode (4) and merge (8 or 16) launches.
+    """
+    gl.static_assert(W == 4 or W == 8 or W == 16)
+    layout: gl.constexpr = gl.BlockedLayout(
+        [1, 32 // W], [64 // W, W], [W, 1], [1, 0]
+    )
+    x = gl.convert_layout(gl.reshape(x, [64, 32]), layout)
+    group = gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
+    col = gl.arange(0, 32, layout=gl.SliceLayout(0, layout))
+    # For BF16 magnitudes amax / 448 rounds its log2 upward exactly when
+    # the mantissa is above 96/128. Keep byte zero for zero groups.
+    mx = gl.max(gl.abs(x.to(gl.float32)), axis=1)
+    bits = mx.to(gl.int32, bitcast=True) >> 16
+    exponent = gl.maximum(0, ((bits + 31) >> 7) - 8)
+    inverse = ((254 - exponent) << 23).to(gl.float32, bitcast=True)
+    val = x.to(gl.float32) * inverse[:, None]
+    if TILED:
+        base = (row // 16) * 32768 + (row % 16) * 16
+        off = base + group[:, None] * 512 + (col[None, :] // 16) * 256 + col[None, :] % 16
+    else:
+        off = row * 2048 + group[:, None] * 32 + col[None, :]
+    # AITER UE8M0 scales in [M/32, 8, 4, 16, 2, 2] order.
+    so = (
+        (row // 32) * 2048
+        + (group // 8) * 256
+        + (group % 4) * 64
+        + (row % 16) * 4
+        + ((group // 4) % 2) * 2
+        + (row // 16) % 2
+    )
+    gl.store(codes + off, val.to(gl.float8e4nv))
+    gl.store(scales + so, exponent.to(gl.uint8))
+
+
+@gluon.jit
 def _store_merged(
     o_ptr,
     lse_ptr,
@@ -360,6 +399,9 @@ def _store_merged(
         )
         lh = gl.arange(0, H, layout=m.type.layout)
         gl.store(lse_ptr + lse_base + lh * stride_l_h, lse)
+    elif OUT_QUANT >= 3:
+        # TP4 has a single KV head. scale_base carries the logical row.
+        _store_mxfp8_o(o, q8_ptr, scale_ptr, scale_base, OUT_QUANT == 4, W)
     else:
         # A single top-k chunk: O is final and only the o_proj reads it.
         q8_ptrs = q8_ptr + q8_base + oh[:, None] * D + od[None, :]
@@ -625,13 +667,16 @@ def _merge_quant_kernel(
     w = gl.exp(gl.convert_layout(lse, w_l) - lse_max[:, None]) / w_sum[:, None]
     x = gl.sum(o.to(gl.float32) * w[:, :, None], axis=1)
     x = x.to(o_ptr.dtype.element_ty).to(gl.float32)
-    oh = gl.arange(0, H, layout=gl.SliceLayout(1, x.type.layout))
-    od = gl.arange(0, D, layout=gl.SliceLayout(0, x.type.layout))
-    q8_ptrs = q8_ptr + pid_b * stride_q8_b + oh[:, None] * D + od[None, :]
-    scale_offs = pid_b * stride_s_b
-    if OUT_QUANT == 2:
-        scale_offs = scale_offs + oh * stride_s_h
-    store_fp8_out(x, q8_ptrs, scale_ptr, scale_offs, OUT_QUANT)
+    if OUT_QUANT >= 3:
+        _store_mxfp8_o(x, q8_ptr, scale_ptr, pid_b, OUT_QUANT == 4, num_warps)
+    else:
+        oh = gl.arange(0, H, layout=gl.SliceLayout(1, x.type.layout))
+        od = gl.arange(0, D, layout=gl.SliceLayout(0, x.type.layout))
+        q8_ptrs = q8_ptr + pid_b * stride_q8_b + oh[:, None] * D + od[None, :]
+        scale_offs = pid_b * stride_s_b
+        if OUT_QUANT == 2:
+            scale_offs = scale_offs + oh * stride_s_h
+        store_fp8_out(x, q8_ptrs, scale_ptr, scale_offs, OUT_QUANT)
 
 
 def can_use_nvfp4_decode_gfx950(
@@ -672,6 +717,13 @@ def _o_proj_input(
     batch_size: int, num_q_heads: int, head_dim: int, mode: int, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor, int, int]:
     """FP8 O and its scale for OUT_QUANT ``mode``, with the scale's (head, row) strides."""
+    if mode >= 3:
+        from amd_kernels.gemm.mxfp8_common import gemm
+
+        codes, scales, tile = gemm.prequant_buffers(batch_size, 6144, 2048, device)
+        if not tile:
+            codes = codes[:batch_size]
+        return codes.view(torch.float8_e4m3fn), scales, 0, 1
     q8 = torch.empty(
         batch_size, num_q_heads * head_dim, dtype=torch.float8_e4m3fn, device=device
     )
@@ -698,14 +750,19 @@ def flash_decode_nvfp4_gfx950(
     sm_scale: float,
     v_scale: float,
     out_quant: str = "",
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+) -> Union[
+    torch.Tensor,
+    Tuple[torch.Tensor, torch.Tensor],
+    Tuple[torch.Tensor, torch.Tensor, int],
+]:
     """``flash_decode_with_gqa_share_sparse`` on an NVFP4 cache.
 
     Requires ``can_use_nvfp4_decode_gfx950``. ``out_quant`` is the o_proj's
     ``fp8_input_quant_format``; when this kernel (one top-k chunk) or the chunk merge
     (2-8 chunks, one KV head) leaves O final, O comes back already quantized for the
     o_proj as ``(fp8 [batch_size, num_q_heads * 128], scale)``, the bytes of the
-    separate quant.
+    separate quant. For "mxfp8_o" the result carries the O projection's
+    (codes, UE8M0 scales, logical rows), including any padded tile storage.
     """
     triton.set_allocator(robust_allocator)
     batch_size, num_q_heads, head_dim = q.shape
@@ -720,7 +777,26 @@ def flash_decode_nvfp4_gfx950(
         quant_mode = 1
     elif out_quant == "fp8":
         quant_mode = 2
+    elif (
+        out_quant == "mxfp8_o"
+        and num_kv_heads == 1
+        and num_q_heads == 16
+        and head_dim == 128
+        and q.dtype == torch.bfloat16
+        and num_topk_chunks <= 8
+    ):
+        from amd_kernels.gemm.mxfp8_common import gemm
+
+        quant_mode = 4 if gemm.prequant_code_tile_rows(batch_size, 6144, 2048) else 3
     out_quant_mode = quant_mode if num_topk_chunks == 1 else 0
+    if num_topk_chunks in (1, 2, 4, 8, 16):
+        from . import m31_sparse_adapter
+        _neon_res = m31_sparse_adapter.try_launch(
+            q, k_cache, v_cache, req_to_token, seq_lens, slot_ids,
+            block_size, topk_idx, sm_scale, v_scale, out_quant, num_topk_chunks,
+        )
+        if _neon_res is not None:
+            return _neon_res
     # With 16 chunks the merge's quant is slower than the merge plus the separate quant.
     merge_quant_mode = (
         quant_mode if 1 < num_topk_chunks <= 8 and num_kv_heads == 1 else 0
@@ -800,6 +876,8 @@ def flash_decode_nvfp4_gfx950(
         num_warps=_WARPS,
     )
     if out_quant_mode:
+        if out_quant_mode >= 3:
+            return q8, scale, batch_size
         return q8, scale if out_quant_mode == 1 else scale.t()
     if num_topk_chunks == 1:
         return o_partial[0]
@@ -828,6 +906,8 @@ def flash_decode_nvfp4_gfx950(
             # Measured on MI350X at 4-16 requests x 8 draft rows.
             num_warps=8 if num_topk_chunks == 2 else 16,
         )
+        if merge_quant_mode >= 3:
+            return q8, scale, batch_size
         return q8, scale if merge_quant_mode == 1 else scale.t()
     _merge_topk_attn_out_kernel[(batch_size, num_q_heads)](
         o_partial,

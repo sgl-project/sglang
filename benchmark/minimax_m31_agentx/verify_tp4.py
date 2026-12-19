@@ -2,8 +2,12 @@
 
 Run with --standalone --nproc-per-node=4. This compares the full-batch and
 request-sharded paths with identical draft logits, candidates and RNG states.
+Add --overlap to check both sharded variants against the full verifier and
+time the serial and dual-stream sharded variants against each other.
+Use --local-graph instead to time serial versus captured rank-local verification.
 """
 
+import argparse
 import os
 import statistics
 from datetime import timedelta
@@ -16,7 +20,7 @@ from sglang.srt.distributed.device_communicators.vocab_gather import NcclVocabGa
 from sglang.srt.environ import envs
 from sglang.srt.layers import sampling_renorm
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.srt.speculative.dspark_components import dspark_verify
+from sglang.srt.speculative.dspark_components import batch_sharded_verify, dspark_verify
 from sglang.srt.speculative.dspark_components.batch_sharded_verify import (
     supports_batch_sharded_verify,
 )
@@ -48,7 +52,7 @@ class Group:
         dist.broadcast(x, src=src)
 
 
-def probe(bs, gamma, group, device):
+def probe(bs, gamma, group, device, *, overlap=False, graph=None):
     width = VOCAB // group.world_size
     rank = group.rank_in_group
     shard = SimpleNamespace(
@@ -83,7 +87,10 @@ def probe(bs, gamma, group, device):
         bs=bs, gamma=gamma, draft_block=block, sampling_info=info
     )
 
-    def run(sharded):
+    compare_split = overlap or graph is not None
+
+    def run(sharded, concurrent=False):
+        batch_sharded_verify._OVERLAP_VERIFY = overlap and concurrent
         dspark_verify._BATCH_SHARDED_VERIFY = sharded
         return dspark_verify.accept_draft_tokens(
             candidates=ids,
@@ -94,6 +101,7 @@ def probe(bs, gamma, group, device):
             gamma=gamma,
             verify_num_draft_tokens=gamma + 1,
             block_verification=True,
+            local_graph=graph if concurrent else None,
         )
 
     for seed in (37, 87, 1234):
@@ -102,40 +110,93 @@ def probe(bs, gamma, group, device):
         for tensor in before:
             dist.broadcast(tensor, src=0)
         rng_after = torch.cuda.get_rng_state()
-        torch.cuda.manual_seed(seed + rank)
-        with patch.object(
-            dspark_verify,
-            "accept_batch_sharded",
-            wraps=dspark_verify.accept_batch_sharded,
-        ) as dispatched:
-            after = run(True)
-            dispatched.assert_called_once()
-        assert torch.equal(rng_after, torch.cuda.get_rng_state())
-        for a, b in zip(before, after):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        for concurrent in (False, True) if compare_split else (False,):
+            torch.cuda.manual_seed(seed + rank)
+            with (
+                patch.object(
+                    dspark_verify,
+                    "accept_batch_sharded",
+                    wraps=dspark_verify.accept_batch_sharded,
+                ) as dispatched,
+                patch.object(
+                    batch_sharded_verify,
+                    "_target_stream",
+                    wraps=batch_sharded_verify._target_stream,
+                ) as stream,
+            ):
+                if graph is None:
+                    after = run(True, concurrent)
+                else:
+                    with patch.object(graph, "replay", wraps=graph.replay) as replay:
+                        after = run(True, concurrent)
+                        if concurrent and graph.min_bs <= bs <= graph.max_bs:
+                            replay.assert_called_once()
+                        else:
+                            replay.assert_not_called()
+                dispatched.assert_called_once()
+                if (
+                    overlap
+                    and concurrent
+                    and batch_sharded_verify._overlap_shape(bs, gamma)
+                ):
+                    stream.assert_called_once()
+                else:
+                    stream.assert_not_called()
+            assert torch.equal(rng_after, torch.cuda.get_rng_state())
+            for a, b in zip(before, after):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
+    if overlap and not batch_sharded_verify._overlap_shape(bs, gamma):
+        if rank == 0:
+            print(f"bs={bs} gamma={gamma} parity=pass overlap_fallback", flush=True)
+        return
+    if graph is not None and not graph.min_bs <= bs <= graph.max_bs:
+        if rank == 0:
+            print(f"bs={bs} gamma={gamma} parity=pass graph_fallback", flush=True)
+        return
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     elapsed = [[], []]
+    arms = (
+        ((True, False), (True, True))
+        if compare_split
+        else ((False, False), (True, False))
+    )
     for i in range(6):
-        for sharded in (bool(i % 2), not bool(i % 2)):
-            run(sharded)
+        for arm in [0, 1] if i % 2 == 0 else [1, 0]:
+            run(*arms[arm])
             dist.barrier()
             start.record()
             for _ in range(8):
-                run(sharded)
+                run(*arms[arm])
             end.record()
             end.synchronize()
             t = torch.tensor([start.elapsed_time(end) / 8], device=device)
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
-            elapsed[sharded].append(t.item())
+            elapsed[arm].append(t.item())
     if rank == 0:
         a, b = map(statistics.median, elapsed)
+        labels = ("split_ms", "overlap_ms") if overlap else ("full_ms", "split_ms")
+        if graph is not None:
+            labels = ("split_ms", "graph_ms")
         print(
-            f"bs={bs} gamma={gamma} parity=pass full_ms={a:.4f} split_ms={b:.4f} ratio={b / a:.3f}",
+            f"bs={bs} gamma={gamma} parity=pass {labels[0]}={a:.4f} "
+            f"{labels[1]}={b:.4f} ratio={b / a:.3f}",
             flush=True,
         )
+        if compare_split:
+            print(
+                f"bs={bs} gamma={gamma} per_round_ms "
+                f"split={[round(t, 4) for t in elapsed[0]]} "
+                f"{labels[1]}={[round(t, 4) for t in elapsed[1]]}",
+                flush=True,
+            )
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--overlap", action="store_true")
+    mode.add_argument("--local-graph", action="store_true")
+    args = parser.parse_args()
     rank = int(os.environ["LOCAL_RANK"])
     assert torch.version.hip is not None and int(os.environ["WORLD_SIZE"]) == 4
     device = torch.device("cuda", rank)
@@ -148,8 +209,9 @@ def main():
             envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX.override(True),
             patch.object(sampling_renorm, "renorm_deterministic", return_value=True),
             patch.object(dspark_verify, "_BATCH_SHARDED_VERIFY", False),
+            patch.object(batch_sharded_verify, "_OVERLAP_VERIFY", False),
         ):
-            for bs, gamma in [
+            shapes = [
                 (32, 3),
                 (33, 3),
                 (40, 3),
@@ -161,8 +223,30 @@ def main():
                 (16, 7),
                 (19, 7),
                 (64, 7),
-            ]:
-                probe(bs, gamma, Group(rank), device)
+            ]
+            if args.overlap:
+                shapes += [(n, 3) for n in (49, 126, 128, 144, 160, 176)]
+            if args.local_graph:
+                from sglang.srt.speculative.dspark_components.batch_sharded_verify_graph import (
+                    LocalVerifyGraphs,
+                )
+
+                before = torch.cuda.memory_reserved()
+                graph = LocalVerifyGraphs(device, dspark_verify._check_draft_probs)
+                graph.capture()
+                if rank == 0:
+                    print(
+                        "graphs",
+                        len(graph.graphs),
+                        "capture_reserved_delta",
+                        torch.cuda.memory_reserved() - before,
+                        flush=True,
+                    )
+                for bs in range(32, 66):
+                    probe(bs, 3, Group(rank), device, graph=graph)
+            else:
+                for bs, gamma in shapes:
+                    probe(bs, gamma, Group(rank), device, overlap=args.overlap)
     finally:
         dist.destroy_process_group()
 

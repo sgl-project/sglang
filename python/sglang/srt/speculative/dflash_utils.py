@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from numbers import Integral
 from typing import Any, List, Optional, Tuple
 
+import os
 import torch
 import torch.nn.functional as F
 
@@ -1330,26 +1331,49 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
+        _used_akr_top_p = False
         if (
             torch.version.hip is not None
+            and need_top_p
             and not need_top_k
-            and next_token_logits.shape[-1] >= 65536
-            and envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX.get()
+            and not sampling_info.facts.need_min_p
+            and next_token_logits.dtype == torch.float32
+            and next_token_logits.shape[-1] == 200064
+            and sampling_info.request_filtered_rows is None
+            and os.getenv("M31_V1_AKR_TOP_P", "1") != "0"
         ):
+            from amd_kernels.sampling.top_p_mask_f32_v200064 import top_p_mask, top_p_blocker
             from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
+            if top_p_blocker(200064, float("-inf")) is None:
+                scaled = next_token_logits / expanded_temperature
+                p_rows = torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0).to(torch.float32).contiguous()
+                _n = scaled.shape[0]
+                _buf = _get_top_p_buf(_n, scaled.device) if _n > 64 else None
+                top_p_mask(scaled, p_rows, buffer=_buf)
+                ones = _get_ones_vec(_n, scaled.device)
+                target_probs = temperature_softmax(scaled, ones, batch_invariant=True)
+                _used_akr_top_p = True
+        if not _used_akr_top_p:
+            if (
+                torch.version.hip is not None
+                and not need_top_k
+                and next_token_logits.shape[-1] >= 65536
+                and envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX.get()
+            ):
+                from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
 
-            target_probs = temperature_softmax(
-                next_token_logits, expanded_temperature, batch_invariant=True
-            )
-        else:
-            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
-        if need_top_p:
-            target_probs = request_top_p_renorm(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-                sampling_info,
-                _dflash_top_p_renorm_prob,
-            )
+                target_probs = temperature_softmax(
+                    next_token_logits, expanded_temperature, batch_invariant=True
+                )
+            else:
+                target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+            if need_top_p:
+                target_probs = request_top_p_renorm(
+                    target_probs,
+                    torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,
@@ -1390,3 +1414,60 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
 
 def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
     return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))
+
+
+_AKR_TOP_P_BUF: dict = {}
+_AKR_ONES_VEC: dict = {}
+
+
+def preallocate_akr_top_p_workspace(max_rows: int, device: torch.device) -> None:
+    """Warm up AKR top_p_mask (split + >64 rows) and allocate persistent buffers outside graph capture."""
+    if torch.version.hip is None or os.getenv("M31_V1_AKR_TOP_P", "1") == "0":
+        return
+    from amd_kernels.sampling.top_p_mask_f32_v200064 import (
+        rows_grid,
+        top_p_blocker,
+        warmup_top_p_mask,
+    )
+    if top_p_blocker(200064, float("-inf")) is not None:
+        return
+    warmup_top_p_mask(torch.device(device))
+    dev = torch.device(device)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = torch.device("cuda", dev_idx)
+    need_rows = max(max_rows, 512)
+    cur1 = _AKR_ONES_VEC.get(key)
+    if cur1 is None or cur1.shape[0] < need_rows:
+        _AKR_ONES_VEC[key] = torch.ones((need_rows, 1), dtype=torch.float32, device=key)
+    need_grid = rows_grid(need_rows, dev_idx)
+    curb = _AKR_TOP_P_BUF.get(key)
+    if curb is None or curb.shape[0] < need_grid:
+        _AKR_TOP_P_BUF[key] = torch.empty((need_grid, 200064), dtype=torch.float32, device=key)
+
+
+def _get_top_p_buf(n_rows: int, device: torch.device):
+    from amd_kernels.sampling.top_p_mask_f32_v200064 import rows_grid
+    dev = torch.device(device)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = torch.device("cuda", dev_idx)
+    need_grid = rows_grid(n_rows, dev_idx)
+    cur = _AKR_TOP_P_BUF.get(key)
+    if cur is None or cur.shape[0] < need_grid:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"Missing preallocated AKR top_p_mask rows buffer for {n_rows} rows (grid={need_grid})")
+        cur = torch.empty((rows_grid(max(n_rows, 512), dev_idx), 200064), dtype=torch.float32, device=key)
+        _AKR_TOP_P_BUF[key] = cur
+    return cur[:need_grid]
+
+
+def _get_ones_vec(n_rows: int, device: torch.device):
+    dev = torch.device(device)
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = torch.device("cuda", dev_idx)
+    cur = _AKR_ONES_VEC.get(key)
+    if cur is None or cur.shape[0] < n_rows:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(f"Missing preallocated AKR top_p_mask ones vector for {n_rows} rows")
+        cur = torch.ones((max(n_rows, 512), 1), dtype=torch.float32, device=key)
+        _AKR_ONES_VEC[key] = cur
+    return cur[:n_rows]

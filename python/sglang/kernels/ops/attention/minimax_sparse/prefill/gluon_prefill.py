@@ -18,10 +18,12 @@ position-ordered page range rounded up to whole sparse blocks.
 from __future__ import annotations
 
 import functools
+import logging
 from itertools import accumulate
 from types import ModuleType
 from typing import Optional, Union
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -37,6 +39,7 @@ from sglang.srt.layers.attention.aiter_utils import (
     get_recommended_splits,
     pa_decode_gluon,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import async_h2d
 
 try:
@@ -62,6 +65,13 @@ _MAX_SCRATCH_PAGES = (512 * 1024 * 1024) // (_PAGE_ELEMS * 2)
 
 # One partition keeps a request's reduction order the same in every forward.
 _BATCH_INVARIANT_PART_NUM = 1
+
+
+@functools.cache
+def _report_fp16_dot(pair: bool):
+    logging.getLogger(__name__).info(
+        "M3.1 NVFP4 sparse prefill uses FP16 QK/PV via %s", "pair" if pair else "AITER"
+    )
 
 
 def _max_part_num(num_seqs: int) -> int:
@@ -297,7 +307,7 @@ def _build_gluon_sparse_bt_prefill_kernel(
     tl.store(sparse_ctx_ptr + pid_n, ctx_len)
 
 
-_META_CACHE: Optional[tuple] = None
+_META_CACHE: dict = {}
 
 _BT_OUT_CACHE: Optional[tuple] = None
 
@@ -317,14 +327,11 @@ def _build_gluon_prefill_meta(
     total_q: int,
 ):
     global _META_CACHE, _BT_OUT_CACHE
-    if _META_CACHE is not None:
-        (k_cu, k_prefix, k_seq, k_total_q), cached = _META_CACHE
-        if (
-            k_cu is cu_seqlens
-            and k_prefix is prefix_lens
-            and k_seq is seq_lens
-            and k_total_q == total_q
-        ):
+    _mkey = (id(cu_seqlens), id(prefix_lens), id(seq_lens), total_q)
+    _hit = _META_CACHE.get(_mkey)
+    if _hit is not None:
+        (k_cu, k_prefix, k_seq), cached = _hit
+        if k_cu is cu_seqlens and k_prefix is prefix_lens and k_seq is seq_lens:
             return cached
 
     device = cu_seqlens.device
@@ -356,7 +363,9 @@ def _build_gluon_prefill_meta(
 
     meta = (req_id, abs_pos, page_start, page_req, page_pos, total_pages)
     _BT_OUT_CACHE = None  # new forward: no block table can be valid anymore
-    _META_CACHE = ((cu_seqlens, prefix_lens, seq_lens, total_q), meta)
+    if len(_META_CACHE) >= 8:
+        _META_CACHE.clear()
+    _META_CACHE[_mkey] = ((cu_seqlens, prefix_lens, seq_lens), meta)
     return meta
 
 
@@ -551,9 +560,39 @@ def _gluon_sparse_prefill_group(
         key_scale = _kv_scale_tensor(k_scale, q.device)
         value_scale = _kv_scale_tensor(v_scale, q.device)
 
-    # The pair kernel reads bf16 scratch; the decode kernel widens an fp8 one per tile.
+    # Pair mode reads 16-bit scratch. Decode can widen an FP8 pool per tile.
     pair = _pair_prefill_module(q, k_cache)
+    fp16_dot = (
+        nvfp4
+        and q.dtype == torch.bfloat16
+        and q.shape[1:] == (16, 128)
+        and envs.SGLANG_MINIMAX_M3_AMD_PREFILL_FP16_DOT.get()
+    )
     scratch_dtype = q.dtype if pair is not None or nvfp4 else k_cache.dtype
+    if fp16_dot:
+        # The gather casts exact E2M1 x E4M3 products to its output type.
+        scratch_dtype = torch.float16
+        _report_fp16_dot(pair is not None)
+    if (
+        os.getenv("M31_V3_PREFILL_PACKED", "1") != "0"
+        and 1024 <= total_q <= 32768 and batch >= 1 and seq_lens_cpu.device.type == "cpu"
+        and nvfp4 and fp16_dot and pair is not None and not out_quant
+        and block_size_k == 128 and sm_scale == 128 ** -0.5
+        and _unit_or_none(k_scale) and _unit_or_none(v_scale)
+        and topk_idx.shape == (1, total_q, 16) and topk_idx.dtype == torch.int32
+        and topk_idx.stride(2) == 1 and topk_idx.stride(1) == 16
+        and req_pool_indices.numel() == batch and req_to_token.ndim == 2
+        and req_to_token.stride(1) == 1 and 0 < total_pages <= 65536 and total_pages % 2 == 0
+        and all(t.dtype in (torch.int32, torch.int64) and t.is_contiguous()
+                for t in (seq_lens, req_pool_indices, page_req, page_pos))
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from . import m31_batch_packed
+        _m31_v3_packed_log(total_q, batch)
+        return m31_batch_packed.forward(
+            q, k_cache, v_cache, topk_idx, req_to_token, req_pool_indices, seq_lens,
+            (req_id, abs_pos, page_start, page_req, page_pos, total_pages), sm_scale,
+        )
     # Gather the current layer's prefix and current chunk into SHUFFLE 5D views.
     k_cache, v_cache = _gather_context_to_shuffle(
         k_cache,
@@ -586,6 +625,10 @@ def _gluon_sparse_prefill_group(
         topk_idx, req_id, abs_pos, page_start, block_size_k
     )
 
+    # Keep the existing small-batch AITER path and its partition policy.
+    # Its query, scratch, intermediate buffers and output have one dtype.
+    if fp16_dot:
+        q = q.to(torch.float16)
     out = torch.empty_like(q)
     num_seqs = total_q
     ctx_part = 256
@@ -618,7 +661,7 @@ def _gluon_sparse_prefill_group(
         sliding_window=0,
         ps=True,
     )
-    return out
+    return out.to(torch.bfloat16) if fp16_dot else out
 
 
 def gluon_sparse_prefill(
@@ -673,6 +716,8 @@ def gluon_sparse_prefill(
             seq_lens_cpu=seq_lens_cpu,
             out_quant=out_quant,
         )
+    from . import m31_batch_packed
+    m31_batch_packed.clear_pack_out()
     out = torch.empty_like(q)
     start = row = 0
     while start < len(pages):
@@ -696,3 +741,8 @@ def gluon_sparse_prefill(
         )
         start, row = end, row + rows
     return out
+
+
+@functools.lru_cache(maxsize=64)
+def _m31_v3_packed_log(n: int, b: int):
+    logging.getLogger(__name__).info("M31_V3_PREFILL_PACKED active rows=%d batch=%d", n, b)

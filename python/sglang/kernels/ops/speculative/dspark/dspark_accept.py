@@ -182,6 +182,7 @@ def _accept_sampling_core(
     block_verification: bool,
     uniform_samples: Optional[torch.Tensor],
     uniform_samples_final: Optional[torch.Tensor],
+    prepared_target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -237,7 +238,11 @@ def _accept_sampling_core(
         return correct_len, cap_trim_lens, accept_index, predicts
     # HIP's softmax_temp_triton splits rows dynamically by num_rows, so keep ROCm
     # top-p on build_speculative_verify_target_probs for row-split bitwise parity.
-    if plain or (
+    if prepared_target_probs is not None:
+        # The HIP TP4 path can prepare its owned rows in parallel with
+        # receiving draft logits. Reuse exactly the same rejection sampler.
+        target_probs = prepared_target_probs
+    elif plain or (
         not is_hip()
         and not sampling_info.facts.need_top_k
         and not sampling_info.facts.need_min_p
@@ -404,6 +409,7 @@ def accept_sampling_triton(
     block_verification: bool = False,
     uniform_samples: Optional[torch.Tensor] = None,
     uniform_samples_final: Optional[torch.Tensor] = None,
+    prepared_target_probs: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
         candidates=candidates,
@@ -417,6 +423,7 @@ def accept_sampling_triton(
         block_verification=block_verification,
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
+        prepared_target_probs=prepared_target_probs,
     )
     bonus = gather_two_level_bonus_triton(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
@@ -639,6 +646,11 @@ def _softmax_temp_write_kernel(
         tl.store(out_base + offs, tl.exp(x - row_max) / sum_exp, mask=vmask)
 
 
+def softmax_temp_split_count(rows: int) -> int:
+    """Draft reduction geometry before rounding chunks to whole blocks."""
+    return max(1, min(64, triton.cdiv(1024, rows)))
+
+
 def softmax_temp_triton(
     *,
     logits: torch.Tensor,
@@ -674,7 +686,7 @@ def softmax_temp_triton(
     # Request-sharded verification uses the original batch's split count.
     # Changing it can change rounding at the rejection boundary.
     split_rows = num_rows if reduction_rows is None else reduction_rows
-    num_splits = max(1, min(64, triton.cdiv(1024, split_rows)))
+    num_splits = softmax_temp_split_count(split_rows)
     chunk = triton.cdiv(triton.cdiv(vocab, num_splits), BLOCK_V) * BLOCK_V
     num_splits = triton.cdiv(vocab, chunk)
     stats = torch.empty(

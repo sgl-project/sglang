@@ -533,6 +533,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
+        vg = getattr(self, "_m31_vocab_gather", None)
+        if vg is not None and input_.is_cuda and input_.dtype in (torch.int32, torch.int64):
+            return vg(input_.reshape(-1).contiguous()).view(*input_.shape, self.embedding_dim)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Fused MiniMax-M3 per-head Gemma Q/K RMSNorm + partial RoPE for ROCm."""
 
+import functools
+import logging
 from typing import Optional, Tuple, Union
 
 import numpy as np
@@ -12,7 +14,14 @@ from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import (
     Nvfp4Cache,
     nvfp4_f32_to_e2m1,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
+
+
+@functools.cache
+def _report_akr_norm_rope():
+    logging.getLogger(__name__).info("M3.1 NVFP4 target uses AKR FP32 norm and BF16 trig RoPE")
+
 
 
 @triton.jit
@@ -438,7 +447,7 @@ def _chunk_pair_sum_of_squares(
 @triton.jit
 def _gemma_norm(x, rstd, weight, norm_dtype: tl.constexpr):
     normed = x.to(tl.float32) * rstd * (1.0 + weight.to(tl.float32))
-    # Match the unfused path: GemmaRMSNorm writes bf16/fp16 that RoPE then reads.
+    # The AKR NVFP4 route passes fp32 here. Other routes round before RoPE.
     return normed.to(norm_dtype).to(tl.float32)
 
 
@@ -457,6 +466,7 @@ def _norm_rope_heads(
     HEADS: tl.constexpr,
     HEADS_P2: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    AKR_NORM_ROPE: tl.constexpr = False,
 ):
     heads = tl.arange(0, HEADS_P2)[None, :, None, None, None]
     mask = row_mask[:, None, None, None, None] & (heads < HEADS)
@@ -484,12 +494,18 @@ def _norm_rope_heads(
         + _chunk_pair_sum_of_squares(d, d_other, BLOCK_T, HEADS_P2)
     )
     rstd = tl.rsqrt(tl.max(sum_sq, axis=2) / 128 + eps)[:, :, None, None, None]
-    a = _gemma_norm(a, rstd, w_a, norm_dtype)
-    b = _gemma_norm(b, rstd, w_b, norm_dtype)
-    c = _gemma_norm(c, rstd, w_c, norm_dtype)
-    d = _gemma_norm(d, rstd, w_d, norm_dtype)
-    # Returns fp32 normed and neox-rotated quarters of [BLOCK_T, HEADS_P2] heads.
-    a, b = a * cos - b * sin, b * cos + a * sin
+    pre_dtype: tl.constexpr = tl.float32 if AKR_NORM_ROPE else norm_dtype
+    a = _gemma_norm(a, rstd, w_a, pre_dtype)
+    b = _gemma_norm(b, rstd, w_b, pre_dtype)
+    c = _gemma_norm(c, rstd, w_c, pre_dtype)
+    d = _gemma_norm(d, rstd, w_d, pre_dtype)
+    if AKR_NORM_ROPE:
+        # AKR uses a BF16 trig table. Leave SGLang's shared FP32 table intact.
+        cos = cos.to(tl.bfloat16).to(tl.float32)
+        sin = sin.to(tl.bfloat16).to(tl.float32)
+        a, b = tl.fma(a, cos, -(b * sin)), tl.fma(b, cos, a * sin)
+    else:
+        a, b = a * cos - b * sin, b * cos + a * sin
     return a, b, c, d, mask
 
 
@@ -589,6 +605,7 @@ def _q_block(
     HEADS: tl.constexpr,
     HEADS_P2: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    AKR_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -606,6 +623,7 @@ def _q_block(
         HEADS,
         HEADS_P2,
         BLOCK_T,
+        AKR_NORM_ROPE=AKR_NORM_ROPE,
     )
     heads = tl.arange(0, HEADS_P2)[None, :, None, None, None]
     out_row = out_ptr + rows[:, None, None, None, None] * (HEADS * 128) + heads * 128
@@ -662,6 +680,7 @@ def _kv_block(
     V_SCALED: tl.constexpr,
     NVFP4: tl.constexpr,
     NV_PAGE: tl.constexpr,
+    AKR_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -689,6 +708,7 @@ def _kv_block(
         HEADS,
         HEADS_P2,
         BLOCK_T,
+        AKR_NORM_ROPE=AKR_NORM_ROPE,
     )
     a = a.to(norm_dtype)
     b = b.to(norm_dtype)
@@ -789,6 +809,7 @@ def _idx_k_block(
     BLOCK_T: tl.constexpr,
     NVFP4: tl.constexpr,
     NV_PAGE: tl.constexpr,
+    AKR_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -807,6 +828,7 @@ def _idx_k_block(
         1,
         1,
         BLOCK_T,
+        AKR_NORM_ROPE=AKR_NORM_ROPE,
     )
     out_row = out_ptr + rows[:, None, None, None, None] * 128
     _store_quarters(
@@ -1137,6 +1159,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
     HEAD_ROWS: tl.constexpr,
     NVFP4: tl.constexpr = False,
     NV_PAGE: tl.constexpr = 1,
+    AKR_NORM_ROPE: tl.constexpr = False,
 ):
     # Per HEAD_ROWS-token block: Q_HEADS_P2 Q, K_HEADS_P2 K+V, IDX_Q_HEADS_P2 index-Q
     # and one index-K program, each over HEAD_ROWS (token, head) rows.
@@ -1160,6 +1183,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             q_heads,
             Q_HEADS_P2,
             HEAD_ROWS // Q_HEADS_P2,
+            AKR_NORM_ROPE=AKR_NORM_ROPE,
         )
     elif part < Q_HEADS_P2 + K_HEADS_P2:
         _kv_block(
@@ -1203,6 +1227,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             V_SCALED,
             NVFP4,
             NV_PAGE,
+            AKR_NORM_ROPE=AKR_NORM_ROPE,
         )
     elif part < Q_HEADS_P2 + K_HEADS_P2 + IDX_Q_HEADS_P2:
         _q_block(
@@ -1220,6 +1245,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             idx_q_heads,
             IDX_Q_HEADS_P2,
             HEAD_ROWS // IDX_Q_HEADS_P2,
+            AKR_NORM_ROPE=AKR_NORM_ROPE,
         )
     else:
         _idx_k_block(
@@ -1246,6 +1272,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             HEAD_ROWS,
             NVFP4,
             NV_PAGE,
+            AKR_NORM_ROPE=AKR_NORM_ROPE,
         )
 
 
@@ -1422,6 +1449,13 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     num_warps = max(head_rows // 16, 4 if num_tokens <= 256 else 1)
     programs_per_block = q_heads_p2 + k_heads_p2 + idx_q_heads_p2 + 1
 
+    akr_norm_rope = (
+        nvfp4
+        and q.dtype == torch.bfloat16
+        and envs.SGLANG_MINIMAX_M3_AMD_AKR_NORM_ROPE.get()
+    )
+    if akr_norm_rope:
+        _report_akr_norm_rope()
     _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel[
         (triton.cdiv(num_tokens, head_rows) * programs_per_block,)
     ](
@@ -1471,6 +1505,7 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
         HEAD_ROWS=head_rows,
         NVFP4=nvfp4,
         NV_PAGE=nv_page,
+        AKR_NORM_ROPE=akr_norm_rope,
         num_warps=num_warps,
         # Contraction would change the roundings; the fma calls above are explicit.
         enable_fp_fusion=False,

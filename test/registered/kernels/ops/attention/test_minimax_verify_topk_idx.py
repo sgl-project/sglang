@@ -405,7 +405,16 @@ def test_fused_verify_indexer_on_nvfp4_matches_score_topk(
     out = torch.full(
         (1, len(prefixes) * num_draft, TOPK), -7, dtype=torch.int32, device=DEVICE
     )
-    fused = verify_topk_idx(**kwargs, topk_idx_out=out)
+    with envs.SGLANG_MINIMAX_M3_AMD_WAVE_TOPK.override(False):
+        fused = verify_topk_idx(**kwargs, topk_idx_out=out)
+    if num_draft == 4:
+        for merge in (False, True):
+            with (
+                envs.SGLANG_MINIMAX_M3_AMD_WAVE_TOPK.override(True),
+                envs.SGLANG_MINIMAX_M3_AMD_WAVE_TOPK_MERGE.override(merge),
+            ):
+                wave = verify_topk_idx(**kwargs)
+            assert torch.equal(wave, fused)
     monkeypatch.setattr(verify_module, "_use_fused_verify_topk", lambda *a, **kw: False)
     two_pass = verify_topk_idx(**kwargs)
     assert fused.data_ptr() == out.data_ptr()

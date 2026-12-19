@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--language-model-only] [--extra-decode-graphs] [--agentx-speed]' >&2
+    echo 'Usage: bash launch_tp4.sh {1|2|4|8|32|64|72|80|96} MODEL_DIRECTORY [--language-model-only] [--extra-decode-graphs] [--agentx-speed]' >&2
     exit 2
 }
 (( $# >= 2 )) || usage
@@ -40,7 +40,34 @@ args=(
     --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2048
     --fp8-gemm-backend aiter --enable-metrics --watchdog-timeout 3600
 )
-case "$1" in
+profile=$1
+# Retain the monokernel C1 launcher for the original plugin environment.
+if [[ $profile == 1 && ${M31_QUARK_TP4:-0} == 1 ]]; then profile=quark1; fi
+case "$profile" in
+    quark1|2|4|8|32)
+        (( extra_graphs == 0 )) || usage
+        max_requests=$((2 * $1))
+        export RAYON_NUM_THREADS=8
+        unset SGLANG_RENDERED_PROMPT_CACHE_TOKENS SGLANG_MINIMAX_M3_AMD_LM_HEAD
+        if [[ ${SGLANG_MINIMAX_M3_AMD_FP8_INDEX_CP:-0} == 1 ]]; then
+            export SGLANG_MINIMAX_M3_INDEXER_CP=1
+            unset SGLANG_MINIMAX_M3_AMD_FP8_INDEX
+        else
+            unset SGLANG_MINIMAX_M3_INDEXER_CP
+            export SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1
+        fi
+        args+=(
+            --language-model-only --mem-fraction-static 0.85
+            --speculative-dspark-block-size 7 --speculative-draft-kv-cache-dtype fp8_e4m3
+            --cuda-graph-max-bs-decode "$max_requests" --max-running-requests "$max_requests"
+            --tokenizer-worker-num 8
+        )
+        if [[ $1 == 32 ]]; then
+            export HSA_USERPTR_FOR_PAGED_MEM=0
+            args+=(--enable-hierarchical-cache --hicache-size 240 --hicache-write-policy write_back)
+        fi
+        acceptance=4.04
+        ;;
     1)
         (( extra_graphs == 0 )) || usage
         unset SGLANG_MINIMAX_M3_INDEXER_CP
@@ -63,7 +90,8 @@ PY
         )
         acceptance=4.04
         ;;
-    96)
+    64|72|80|96)
+        max_requests=$((2 * $1))
         unset SGLANG_MINIMAX_M3_AMD_LM_HEAD SGLANG_MINIMAX_M3_AMD_FP8_INDEX
         unset SGLANG_RENDERED_PROMPT_CACHE_TOKENS
         if (( text_only )); then
@@ -74,18 +102,18 @@ PY
         args+=(
             --mem-fraction-static 0.89 --speculative-dspark-block-size 3
             --speculative-draft-kv-cache-dtype fp8_e4m3 --tokenizer-worker-num 8
-            --cuda-graph-max-bs-decode 192 --max-running-requests 192
-            --schedule-policy shortest-prefill-first --prefill-decode-interval 1
+            --cuda-graph-max-bs-decode "$max_requests" --max-running-requests "$max_requests"
+            --schedule-policy shortest-prefill-first --prefill-decode-interval "${PREFILL_DECODE_INTERVAL:-1}"
             --enable-hierarchical-cache --hicache-size 240
             --hicache-write-policy write_back
         )
         if (( extra_graphs )); then
             # Keep all existing static DSpark sizes. Capture the common
             # 16-24 batches exactly and use steps of four from 32 to 112.
-            args+=(
-                --cuda-graph-bs-decode
-                {1..8} {10..16..2} {17..24} {26..32..2} {36..112..4} {120..192..8}
-            )
+            args+=(--cuda-graph-bs-decode {1..8} {10..16..2} {17..24} {26..32..2} {36..112..4})
+            for (( size=120; size<=max_requests; size+=8 )); do
+                args+=("$size")
+            done
         fi
         acceptance=2.88
         ;;

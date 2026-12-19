@@ -5,6 +5,7 @@ import functools
 from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
+import os
 import torch
 
 from sglang.kernels.ops.speculative.dspark.draft_params import (
@@ -269,6 +270,7 @@ def _draft_step(
     sharded_accept: bool,
     sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
     last_step: bool,
+    cached=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
@@ -314,7 +316,10 @@ def _draft_step(
         if sharded_accept and activation is None
         else None
     )
-    if folded is None:
+    if cached is not None and step:
+        fold = None
+        bias = torch.nn.functional.linear(cached[1], markov_head.markov_w2.weight[markov_head._w2_rows])
+    elif folded is None:
         fold = None
         bias, state = markov_head.step_bias(
             prev_tokens, hidden_states=hidden_states, state=state
@@ -353,6 +358,7 @@ def _draft_step(
         softcap=markov_head.step_softcap,
         vocab_limit=markov_head.step_vocab_limit,
         **({} if fold is None else {"fold": fold}),
+        **({"next_embedding": cached} if cached is not None and not last_step else {}),
         **sharded,
     )
     return tokens, state
@@ -382,6 +388,28 @@ def draft_markov_block(
             dtype=markov_head.step_logits_dtype(base_logits.dtype),
             device=base_logits.device,
         )
+    cached = None
+    if os.getenv("M31_V14_MARKOV_FUSE_EMBED", "1") != "0" and bs >= 1:
+        from sglang.srt.models.dspark import VanillaMarkov
+        if (
+            type(markov_head) is VanillaMarkov
+            and not greedy_draft
+            and sharded_accept
+            and torch.version.hip is not None
+            and base_logits.is_cuda
+            and gamma >= 2
+            and base_logits.shape[-1] == 50016
+            and markov_head._w2_rows is not None
+            and markov_head.vocab_shard is not None
+            and markov_head.vocab_shard.width == 50016
+            and not tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT)
+            and markov_head.step_logits_activation is None
+            and markov_head.markov_w1.weight.shape == (200064, 256)
+            and markov_head.markov_w1.weight.is_contiguous()
+            and markov_head.markov_w1.weight.dtype == torch.bfloat16
+        ):
+            table = markov_head.markov_w1.weight
+            cached = (table, table.new_empty((bs, 256)))
     state = markov_head.init_state(draft_hidden)
     prev_tokens = anchor_tokens.long()
     draft_tokens = []
@@ -421,6 +449,7 @@ def draft_markov_block(
             sharded_accept=sharded_accept,
             sm120_fold=sm120_fold,
             last_step=step == gamma - 1,
+            cached=cached,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -613,6 +642,8 @@ class DraftBlockProposer:
             if draft_sampler.verify_ids is not None:
                 verify_ids = draft_sampler.verify_ids[:bs]
         else:
+            from sglang.srt.speculative.dspark_components import m31_owner_logits as _m31_ol
+            _m31_ol.note_draft_graph_bs(None)
             with self._base_logits_context():
                 base_logits, confidence_features = self.draft_model.compute_base_logits(
                     fwd.raw_hidden

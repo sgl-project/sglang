@@ -81,6 +81,32 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         # A host seq_lens copy makes the overlap scheduler sync each step; linear
         # decode and verify read it only for an eager step's KV bound.
         self.needs_cpu_seq_lens = not self._linear_verify
+        self._amd_index_pool = None
+        if envs.SGLANG_MINIMAX_M3_AMD_FP8_INDEX_CP.get():
+            if (
+                self.indexer_cp is None
+                or not self._linear_verify
+                or not self._use_grouped_verify_indexer
+                or not self.kv_is_nvfp4
+                or self.index_cache_enabled
+                or self.kv_pool.main_pool.head_num != 1
+                or self.page_size != 128
+                or self.topk_blocks != 16
+                or self.hisparse_coordinator is not None
+                or is_tbo_enabled()
+            ):
+                raise ValueError(
+                    "M3.1 AKR decode CP requires TP4 indexer CP, NVFP4 and "
+                    "linear verification without top-k reuse, TBO or HiSparse"
+                )
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
+                IndexPool,
+            )
+
+            self._amd_index_pool = IndexPool(
+                self.indexer_cp.group, self.max_kv_len, self.speculative_num_draft_tokens
+            )
+            self._amd_index_pool.warmup()
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
@@ -126,6 +152,20 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
 
     def _init_linear_verify_metadata(self, forward_batch: ForwardBatch):
         super()._init_linear_verify_metadata(forward_batch)
+        pool = getattr(self, "_amd_index_pool", None)
+        if pool is not None and forward_batch.seq_lens.numel():
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
+                IndexStep,
+            )
+
+            self._verify_indexer = IndexStep(
+                pool,
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                self._linear_verify_meta.seq_lens,
+                self._max_seqlen_k,
+            )
+            return
         if (
             self._use_grouped_verify_indexer
             and self.kv_is_nvfp4
@@ -204,6 +244,14 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     def _resolve_extend_meta(self, forward_batch: ForwardBatch):
         metadata = super()._resolve_extend_meta(forward_batch)
         self._prefill_indexer = None
+        ext_cpu = forward_batch.extend_seq_lens_cpu
+        seq_cpu = getattr(forward_batch, 'seq_lens_cpu', None)
+        max_q = int(max(ext_cpu)) if ext_cpu else self._max_seqlen_q
+        max_k = (
+            int(seq_cpu.max().item())
+            if seq_cpu is not None and seq_cpu.numel() > 0
+            else self._max_seqlen_k
+        )
         if (
             self.kv_is_nvfp4
             and envs.SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX.get()
@@ -216,9 +264,9 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             and self.score_type == "max"
             and self.topk_blocks == 16
             and self.block_size_k == self.page_size == 128
-            and 4096 < self._max_seqlen_k <= 8192 * 128
-            and forward_batch.extend_seq_lens_cpu is not None
-            and 0 < (rows := sum(forward_batch.extend_seq_lens_cpu)) <= 32768
+            and 4096 < max_k <= 8192 * 128
+            and ext_cpu is not None
+            and 0 < (rows := sum(ext_cpu)) <= 32768
         ):
             from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
                 AmdFp8PrefillIndexer,
@@ -229,8 +277,8 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
                 forward_batch.req_pool_indices,
                 *metadata,
                 rows,
-                self._max_seqlen_q,
-                self._max_seqlen_k,
+                max_q,
+                max_k,
             )
         return metadata
 

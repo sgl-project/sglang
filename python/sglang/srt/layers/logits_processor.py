@@ -120,7 +120,7 @@ def minimax_gfx950_lm_head(
     if (
         packed is None
         or hidden.ndim != 2
-        or not 0 < hidden.shape[0] <= 16
+        or not 0 < hidden.shape[0] <= 2048
         or hidden.shape[1] != 6144
         or hidden.dtype != torch.bfloat16
         or hidden.device != packed.device
@@ -1605,6 +1605,28 @@ class LogitsProcessor(nn.Module):
             and logits_metadata.forward_mode.is_target_verify()
         ):
             logits = self.verify_lm_head(hidden_states)
+        if (
+            logits is None
+            and getattr(self, "_m31_owner_logits", False)
+            and embedding_bias is None
+            and logits_metadata.forward_mode.is_target_verify()
+            and self._m31_owner_min_rows <= hidden_states.shape[0] <= self._m31_owner_max_rows
+            and self.logit_scale in (None, 1.0)
+            and self.valid_vocab_limit == 200064
+            and self.final_logit_softcapping is None
+            and not self.use_fp32_lm_head
+            and not self.use_fp32_lm_head_output
+            and self.rl_on_policy_target is None
+            and not (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+            and not should_apply_lm_head_quant_method(lm_head, getattr(lm_head, "quant_method", None))
+        ):
+            _m = hidden_states.shape[0]
+            _st = self._m31_owner_stride
+            _bs = _m // _st
+            if _m == _bs * _st and (13 <= _bs <= 128 or _bs in (4, 8, 12)):
+                from sglang.srt.speculative.dspark_components import m31_owner_logits
+
+                logits = m31_owner_logits.publish_target_lm_head(hidden_states, lm_head, _st)
         if logits is None:
             if keeps_lm_head_dtype:
                 logits_buffer = self._borrow_logits_buffer_storage(
@@ -1621,6 +1643,17 @@ class LogitsProcessor(nn.Module):
             _trace_e2e_logits("post_lm_head_sync_returned")
 
         apply_logit_scale(logits, self.logit_scale)
+
+        if (
+            getattr(self, "_m31_owner_logits", False)
+            and logits_metadata.forward_mode.is_target_verify()
+            and self._m31_owner_min_rows <= logits.shape[0] <= self._m31_owner_max_rows
+            and logits.ndim == 2 and logits.shape[1] == 50016
+            and logits.dtype == torch.bfloat16 and logits.is_contiguous()
+            and logits.is_cuda and self.valid_vocab_limit == 200064
+            and self.final_logit_softcapping is None
+        ):
+            return logits
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
@@ -1750,7 +1783,7 @@ class LogitsProcessor(nn.Module):
         )
 
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
-        return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
+        return (self.defer_verify_gather or getattr(self, "_m31_owner_logits", False)) and logits.shape[-1] < self.vocab_size
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
         if self.final_logit_softcapping:

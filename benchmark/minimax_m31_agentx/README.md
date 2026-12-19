@@ -72,6 +72,25 @@ python -m sglang.launch_server "${common[@]}" \
     --hicache-size 240 --hicache-write-policy write_back
 ```
 
+### Screen the middle of the throughput curve
+
+The high-concurrency launcher also accepts 64, 72 and 80. Use the same
+concurrency in AgentX. Each profile sets both admission and the maximum
+decode graph batch size to twice the requested concurrency. Other settings
+match the 96-session launch, including the 240 GB per-rank host cache.
+Use a text-only dataset for the following example.
+
+```bash
+bash benchmark/minimax_m31_agentx/launch_tp4.sh 72 "$MODEL" --language-model-only
+```
+
+For a scheduling comparison, set `PREFILL_DECODE_INTERVAL=6` on the
+second launch and keep the default of 1 on the first. Track TTFT and long
+prefills alongside full-response interactivity. For a separate verifier
+comparison, set `SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY=1` and leave
+the interval unchanged. Keep native acceptance for correctness. Append
+`--agentx-speed` only for the speed protocol described below.
+
 ### Measure text-only tokenization
 
 For a text-only AgentX trace, compare the 96-session launch above with the following variant. The one-session launch already sets `--language-model-only`.
@@ -94,9 +113,9 @@ For a separate experiment, run the 96-session profile with extra graph sizes for
 bash benchmark/minimax_m31_agentx/launch_tp4.sh 96 "$MODEL" --extra-decode-graphs
 ```
 
-A batch uses the smallest captured size that fits. For example, 73 requests normally replay a graph for 80. This variant selects 76. It retains all 43 default sizes through 192 and adds 17, 19, 21, 23, 36, 68, 76, 84, 92, 100 and 108. The one-session profile already captures both possible batch sizes.
+A batch uses the smallest captured size that fits. For example, 73 requests normally replay a graph for 80. This variant selects 76. It retains all 43 default sizes through 192 and adds 17, 19, 21, 23, 36, 68, 76, 84, 92, 100 and 108. At 64, 72 and 80 sessions the extra graph list stops at twice the requested concurrency. The one-session profile already captures both possible batch sizes.
 
-Check that both graph capture logs show 54 sizes and that memory use leaves room for prefill and KV. Compare with the original 96-session launch using the same tokenization mode and cache settings. Report padded rows, peak memory, capture time, and the full AgentX metrics. Extra shapes can increase initialization cost and memory use. Fewer padded rows do not guarantee faster kernels.
+At 96 sessions check that both graph capture logs show 54 sizes and that memory use leaves room for prefill and KV. Compare with the original 96-session launch using the same tokenization mode and cache settings. Report padded rows, peak memory, capture time, and the full AgentX metrics. Extra shapes can increase initialization cost and memory use. Fewer padded rows do not guarantee faster kernels.
 
 ## Compare prefill graph sizes at a fixed prefix length
 
@@ -160,6 +179,14 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 \
 ```
 
 The probe checks exact decisions, trim lengths and RNG advancement across three seeds per shape, then reports median GPU time using the slowest rank. Uneven batches exercise the padded exchange. Run the end-to-end comparison separately with identical served weights, cache policy and sampling parameters.
+
+To measure rank-local graph replay, append `--local-graph` to the probe. This checks every batch from 32 through 64 requests against the original, including the serial fallback outside the capture range, and times the sharded path with and without graph replay. The benchmark includes input copies, both full-batch random draws and all three TP exchanges.
+
+For the serving experiment set `SGLANG_ROCM_DSPARK_LOCAL_VERIFY_GRAPH=1` with batch sharding and split softmax enabled. On gfx950 the static TP4 three-draft path captures six graphs for 32–64 requests, sharing a scratch pool. Each graph preserves the original draft-softmax reduction order for its batch sizes. Look for `Captured 6 TP4 DSpark local verification graphs` at startup and `Replaying TP4 DSpark local verification graph` during sampled decode. Other layouts and nested captures use the existing path. Record reserved memory, graph dispatch, exact acceptance and paired end-to-end timings.
+
+For a separate comparison, add `--overlap` to the probe command. It checks both sharded variants against the original and times the serial and concurrent variants in alternating order. Each measurement includes the wait for the slower of the two streams. The report includes six rounds per shape.
+
+To test the same change in a server, keep batch sharding and split softmax on and set `SGLANG_ROCM_DSPARK_OVERLAP_VERIFY=1` on every rank. For 127–192 requests at three drafts, eager verification prepares the owned target rows on a second stream during the draft exchange and normalization. Graph capture keeps the serial path. Confirm `DSpark TP4 target top-p overlaps draft exchange and softmax` appears in the log. Compare the GPU timelines for the local target and draft probabilities, then check the paired AgentX latencies and memory usage before adopting it.
 
 On four MI355X GPUs, the probe at `dadaee52` gave the following median times for the verifier alone. All 11 tested shapes matched the original decisions and RNG advancement on all three seeds. The speedup depends on how much time a real request spends in the verifier.
 

@@ -7,6 +7,7 @@ minimax_m3_hip_moe."""
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+import os
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
@@ -109,12 +110,30 @@ def sparse_qk_index_norm_rope_cache(
     layer_id = attn.attn.layer_id
     idx_q_fp8 = False
     if nvfp4_pool:
-        if forward_batch.forward_mode.is_target_verify() and attn.num_idx_heads == 1:
+        if attn.num_idx_heads == 1:
             backend = get_forward_context().attn_backend.sparse
-            idx_q_fp8 = (
-                getattr(backend, "_verify_indexer", None) is not None
-                and not backend.use_dense_sparse_decode
-            )
+            if forward_batch.forward_mode.is_target_verify():
+                idx_q_fp8 = (
+                    getattr(backend, "_verify_indexer", None) is not None
+                    and not backend.use_dense_sparse_decode
+                )
+            elif forward_batch.forward_mode.is_extend():
+                _ext = forward_batch.extend_seq_lens_cpu
+                _seq = getattr(forward_batch, "seq_lens_cpu", None)
+                _max_k = (
+                    int(_seq.max().item())
+                    if _seq is not None and _seq.numel() > 0
+                    else getattr(backend, "_max_seqlen_k", 0)
+                )
+                idx_q_fp8 = (
+                    getattr(backend, "kv_is_nvfp4", False)
+                    and not getattr(backend, "index_cache_enabled", True)
+                    and not getattr(backend, "fp8_attn_gemm", True)
+                    and getattr(backend, "hisparse_coordinator", None) is None
+                    and 4096 < _max_k <= 8192 * 128
+                    and _ext is not None
+                    and 0 < sum(_ext) <= 32768
+                )
         k_cache, v_cache, idx_k_cache = nvfp4_layer_caches(kv_pool, layer_id)
     else:
         k_cache, v_cache = kv_pool.get_kv_buffer(layer_id)
@@ -233,7 +252,9 @@ class Gfx950NormQuant:
 
     def attn_quant_format(self, num_tokens: int) -> str:
         proj = self.layer.self_attn._fused_qkv_index
-        return "" if proj is None else fp8_input_quant_format(proj.weight, num_tokens)
+        if proj is None or getattr(proj, "_m31_akr_mxfp8", False):
+            return ""
+        return fp8_input_quant_format(proj.weight, num_tokens)
 
     def _ffn_gate_up(self):
         layer = self.layer
@@ -332,4 +353,11 @@ def o_proj_input_quant_format(o_proj, forward_batch, num_tokens: int) -> str:
     ):
         # attention re-pads only a bf16 output to the MLP-sync padded rows
         return ""
+    if (
+        getattr(o_proj, "_m31_mxfp8_decode", False)
+        # Small tile merges cost more than a separate MXFP8 quantizer on gfx950.
+        and num_tokens >= int(os.getenv("M31_V5B_MXFP8_O_MIN_ROWS", "32"))
+        and (mode.is_decode() or mode.is_target_verify())
+    ):
+        return "mxfp8_o"
     return fp8_input_quant_format(o_proj.weight, num_tokens)

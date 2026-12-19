@@ -268,6 +268,8 @@ class HiCacheFastFile(HiCacheFile):
             )
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
+        if os.getenv("M31_FAST_FILE_DIRECT_IO", "0") == "0":
+            return False
         if (
             not self._vector_io_supported
             or host_pool.layout not in self._DIRECT_IO_LAYOUTS
@@ -522,7 +524,12 @@ class HiCacheFastFile(HiCacheFile):
     def _staged_read_page(
         self, pool_name: str, key: str, host_pool: HostKVCache, page_offset: int
     ) -> tuple[bool, int]:
-        target = host_pool.get_dummy_flat_data_page()
+        _pb = getattr(host_pool, "page_bytes", None)
+        if isinstance(_pb, int) and _pb > 0:
+            target = torch.empty(_pb, dtype=host_pool.dtype, device="cpu", pin_memory=False)
+        else:
+            _tmp = host_pool.get_dummy_flat_data_page()
+            target = torch.empty(_tmp.shape, dtype=_tmp.dtype, device="cpu", pin_memory=False) if _tmp.is_pinned() else _tmp
         storage_key = self._log_key(pool_name, key)
         if not self._read_page_buffers(
             storage_key, [self._tensor_buffer(target, writable=True)]
@@ -535,6 +542,12 @@ class HiCacheFastFile(HiCacheFile):
         self, pool_name: str, key: str, host_pool: HostKVCache, page_offset: int
     ) -> tuple[bool, int]:
         data_page = host_pool.get_data_page(page_offset, flat=True)
+        if data_page.is_pinned() or not data_page.is_contiguous():
+            data_page = data_page.contiguous().clone()
+            if data_page.is_pinned():
+                buf = torch.empty(data_page.shape, dtype=data_page.dtype, device="cpu", pin_memory=False)
+                buf.copy_(data_page)
+                data_page = buf
         return self._write_page_buffers(
             self._log_key(pool_name, key),
             [self._tensor_buffer(data_page, writable=False)],

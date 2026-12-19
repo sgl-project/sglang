@@ -253,6 +253,36 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
+@contextmanager
+def _custom_ar_graph_capture(ca_comm):
+    """Vote for AITER copy-in on prefill only, outside its capture window."""
+    if ca_comm is None:
+        yield
+        return
+    # The AITER setter only changes the local opt-out vote. Do not override
+    # the constructor request, bypass capture() or re-decide per pointer.
+    # AITER still exchanges votes on every rank before registering buffers.
+    scoped = (
+        envs.SGLANG_ROCM_CUSTOM_AR_PREFILL_COPY.get()
+        and is_hip()
+        and get_flags().dp.capturing_prefill_graph
+        and getattr(ca_comm, "_register_for_capturing_requested", False)
+        and callable(getattr(ca_comm, "_agree_capture_path", None))
+        and not getattr(ca_comm, "_register_for_capturing_opt_out", True)
+    )
+    if scoped:
+        ca_comm.enable_register_for_capturing = False
+        logger.info("[AR] Requesting AITER copy-in for prefill graph capture")
+    try:
+        with ca_comm.capture():
+            yield
+    finally:
+        if scoped:
+            # Withdraw only this vote. The setter respects the constructor
+            # and the next capture rechecks the live allocator and all ranks.
+            ca_comm.enable_register_for_capturing = True
+
+
 def _aiter_capture_registered(ca_comm) -> bool:
     # Copy-in whenever the communicator was built for it: ranks may replay
     # different graphs (see custom_all_reduce._enable_register_for_capturing).
@@ -746,7 +776,7 @@ class GroupCoordinator:
         # We don't need the context of custom quick allreduce because the ipc access
         # is already collected in init() and we can capture the quick allreduce directly.
         ca_comm = self.ca_comm
-        maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
+        maybe_ca_context = _custom_ar_graph_capture(ca_comm)
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream

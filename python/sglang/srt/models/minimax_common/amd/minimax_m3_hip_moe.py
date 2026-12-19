@@ -93,6 +93,8 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
         if reason is not None:
             raise ValueError(f"Unsupported M3.1 MoE weights: {reason}")
         packed = [x.detach().view(torch.uint8) for x in weights]
+        if self.layer_id == 3:
+            logger.info("M3.1 routed gate weights before packing: %s", self.gate.weight.dtype)
         shared = kernels.SharedWeights.from_row_major(*packed[4:])
         self._mxfp4_weights = kernels.MoeWeights.from_row_major(
             self.gate.weight.detach().float(),

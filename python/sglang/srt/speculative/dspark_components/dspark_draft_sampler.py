@@ -234,6 +234,20 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
+        from sglang.srt.speculative.dspark_components import m31_owner_logits as _m31_ol
+        if _m31_ol.can_run_draft_markov(bs, self.gamma, self.greedy_draft, self.sharded_accept):
+            draft_tokens = _m31_ol.run_draft_markov(
+                model_hidden,
+                self.model.lm_head,
+                self.markov_head,
+                anchor,
+                self.params.step_temperatures[:bs],
+                self._noise,
+                bs,
+                self.gamma,
+                self.out,
+            )
+            return draft_tokens, model_hidden
         # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
         # LM-head gather stays within attention TP via the layout resolved once
         # in target scope. Standalone callers leave base_logits_layout as None.

@@ -64,7 +64,8 @@ class ShortestPrefillFirstRanker(BaseRanker):
                 tier,
                 r.rid in temporary_deprioritized,
                 rank,
-                r.time_stats.wait_queue_entry_time,
+                r.arrival_processed_tokens,
+                r.rid,
             )
 
         waiting_queue.sort(key=key)

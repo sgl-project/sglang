@@ -352,9 +352,15 @@ def init_mooncake_transfer_engine(
             ),
             gpu_id=gpu_id,
         )
+    elif backend == "xgmi":
+        from sglang.srt.distributed.device_communicators.xgmi_transfer_engine import (
+            XgmiTransferEngine,
+        )
+
+        _mooncake_transfer_engine = XgmiTransferEngine(gpu_id=gpu_id)
     else:
         raise ValueError(
-            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te' or 'tent', got {backend!r}"
+            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te', 'tent', or 'xgmi', got {backend!r}"
         )
     return _mooncake_transfer_engine
 

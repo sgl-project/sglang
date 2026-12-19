@@ -648,6 +648,7 @@ class MarkovSampleStep:
         key: int,
         offset: torch.Tensor,
         step: int,
+        next_embedding=None,
         step_dtype: torch.dtype,
         vocab_start: int = 0,
         gather: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
@@ -715,6 +716,18 @@ class MarkovSampleStep:
         parts = gathered.shape[1] // 2
         world = gathered.shape[0] // rows
         result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
+        if next_embedding is not None:
+            table, latent = next_embedding
+            if (
+                parts == 50
+                and world == 4
+                and table.shape == (200064, 256)
+                and latent.shape == (rows, 256)
+            ):
+                _markov_sample_finish_embed_kernel[(rows,)](
+                    gathered, result, table, latent, rows, parts, world, 256, num_warps=4
+                )
+                return result
         _markov_sample_finish_kernel[(rows,)](
             gathered,
             result,
@@ -833,3 +846,38 @@ class MarkovSampleStep:
         maximum = finite.amax(dim=-1, keepdim=True)
         wins = torch.where(has_nan, nan, valid & (finite == maximum))
         return torch.where(wins, indices, _NO_INDEX.value).amin(dim=-1)
+
+
+@triton.jit
+def _markov_sample_finish_embed_kernel(
+    P,
+    OUT,
+    TABLE,
+    LATENT,
+    BS,
+    PARTS: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    i = tl.arange(0, BLOCK)
+    valid = i < PARTS * WORLD
+    rank, part = i // PARTS, i % PARTS
+    offset = ((rank * BS + row) * PARTS + part) * 2
+    value = tl.load(P + offset, valid, -float("inf"))
+    idx = tl.load(P + offset + 1, valid, 0).to(tl.int32, bitcast=True)
+    # The NVLink push transport changes +0 to -0 as its Lamport sentinel.
+    # Indices are nonnegative int32 bits, so strip that sign bit to recover ID 0.
+    idx &= _NO_INDEX
+    valid &= idx != _NO_INDEX
+    nan = valid & (value != value)
+    has_nan = tl.sum(nan.to(tl.int32), 0) > 0
+    maximum = tl.max(tl.where(valid & ~nan, value, -float("inf")), 0)
+    wins = tl.where(has_nan, nan, valid & (value == maximum))
+    result = tl.min(tl.where(wins, idx, _NO_INDEX), 0)
+    tl.store(OUT + row, result.to(tl.int64))
+    col = tl.arange(0, 256)
+    ok = (result >= 0) & (result < 200064)
+    safe = tl.where(ok, result, 0)
+    latent = tl.load(TABLE + safe * 256 + col)
+    tl.store(LATENT + row * 256 + col, latent)

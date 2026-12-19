@@ -1372,7 +1372,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 profile_context as prof,
             ):
                 self.stream = graph_capture_context.stream
-                with self.backend.capture_session(self.stream):
+                post_norm = getattr(
+                    self.model_runner.model,
+                    "_m31_post_norm_capture",
+                    contextlib.nullcontext,
+                )
+                with self.backend.capture_session(self.stream), post_norm():
                     self._capture_one_stream()
 
         if self.enable_profile_cuda_graph:
@@ -1578,6 +1583,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     run_once,
                     post_warmup_hook,
                 )
+                from sglang.kernels.ops.attention.minimax_sparse.decode import m31_sparse_adapter
+                m31_sparse_adapter.reset_cache()
                 self._precapture_metadata_glue(
                     attn_backend=attn_backend,
                     forward_batch=forward_batch,
@@ -2122,6 +2129,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            if not self.ragged_verify_mode:
+                from sglang.srt.speculative.dspark_components import m31_owner_logits as _m31_ol
+                if self.model_runner.is_draft_worker:
+                    _m31_ol.note_draft_graph_bs(self._replay_graph_key.size)
+                else:
+                    _m31_ol.note_target_graph_bs(self._replay_graph_key.size)
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:

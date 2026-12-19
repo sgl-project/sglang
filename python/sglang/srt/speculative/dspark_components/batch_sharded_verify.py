@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -25,6 +26,26 @@ def _note_dispatch():
     logging.getLogger(__name__).info(
         "DSpark sampled block verification split by request across four ranks"
     )
+
+
+_OVERLAP_VERIFY = (
+    torch.version.hip is not None and envs.SGLANG_ROCM_DSPARK_OVERLAP_VERIFY.get()
+)
+
+
+def _overlap_shape(bs: int, gamma: int) -> bool:
+    # The extra stream and events outweighed overlap at smaller batches on
+    # MI355X. Only expose the large-batch region to this optional path.
+    return gamma == 3 and 127 <= bs <= 192
+
+
+@functools.cache
+def _target_stream(current: torch.cuda.Stream) -> torch.cuda.Stream:
+    # A side stream per execution stream keeps independent workers isolated.
+    logging.getLogger(__name__).info(
+        "DSpark TP4 target top-p overlaps draft exchange and softmax"
+    )
+    return torch.cuda.Stream(device=current.device)
 
 
 def exchange_draft_logits(
@@ -80,8 +101,7 @@ def supports_batch_sharded_verify(
     if (
         # At 24 x 3 rows, the saved normalization work only just pays
         # for the extra collectives on MI355X. Leave small batches alone.
-        bs < 16
-        or bs * gamma < 96
+        not (bs >= 13 or (bs in (4, 8, 12) and gamma == 7))
         or gamma not in (3, 7)
         or not facts.need_top_p
         or facts.need_top_k
@@ -117,9 +137,10 @@ def accept_batch_sharded(
     draft_input,
     gamma,
     check_probs,
+    local_graph=None,
 ):
     from sglang.kernels.ops.speculative.dspark.dspark_accept import (
-        AcceptSampling,
+        accept_sampling_triton,
         softmax_temp_triton,
     )
 
@@ -130,7 +151,63 @@ def accept_batch_sharded(
     start = group.rank_in_group * rows
     stop = min(start + rows, bs)
     owned = slice(start, stop)
+    stride = gamma + 1
+    local_target = target_logits[start * stride : stop * stride]
+    if local_graph is not None and local_graph.can_run(
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_block=draft_block,
+        sampling_info=sampling_info,
+        gamma=gamma,
+    ):
+        logits = exchange_draft_logits(group, draft_block.corrected_logits, rows)
+        accept, final = _accept_coins(group, bs, gamma, logits.device)
+        lengths, bonus = local_graph.replay(
+            bs=bs,
+            candidates=candidates[owned],
+            target_logits=local_target,
+            draft_logits=logits,
+            draft_temperatures=draft_block.temperatures[owned],
+            temperatures=sampling_info.temperatures[owned],
+            top_ps=sampling_info.top_ps[owned],
+            accept=accept[owned],
+            final=final[owned],
+        )
+        return _gather_decisions(group, bs, rows, lengths, bonus)
+
+    local_info = replace(
+        sampling_info,
+        temperatures=sampling_info.temperatures[owned],
+        top_ps=sampling_info.top_ps[owned],
+    )
+
+    # Start the transfer on the original stream. Fork *before* the exchange
+    # since target logits and sampling parameters are already ready here.
+    overlap = (
+        _OVERLAP_VERIFY
+        and _overlap_shape(bs, gamma)
+        and not torch.cuda.is_current_stream_capturing()
+    )
+    if overlap:
+        current = torch.cuda.current_stream(target_logits.device)
+        side = _target_stream(current)
+        side.wait_stream(current)
     logits = exchange_draft_logits(group, draft_block.corrected_logits, rows)
+    prepared_target_probs = None
+    if overlap:
+        from sglang.srt.speculative.dflash_utils import (
+            build_speculative_verify_target_probs,
+        )
+
+        with torch.cuda.stream(side):
+            prepared_target_probs = build_speculative_verify_target_probs(
+                next_token_logits=local_target,
+                sampling_info=local_info,
+                draft_token_num=stride,
+                bs=stop - start,
+                max_top_k=draft_input.max_top_k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+            )
     draft_probs = softmax_temp_triton(
         logits=logits,
         temperatures=draft_block.temperatures[owned],
@@ -138,15 +215,15 @@ def accept_batch_sharded(
         reduction_rows=bs * gamma,
     ).view(stop - start, gamma, -1)
     accept, final = _accept_coins(group, bs, gamma, logits.device)
-    local_info = replace(
-        sampling_info,
-        temperatures=sampling_info.temperatures[owned],
-        top_ps=sampling_info.top_ps[owned],
-    )
-    stride = gamma + 1
-    lengths, bonus, _ = AcceptSampling.execute(
+    if overlap:
+        current.wait_stream(side)
+        # The result was allocated on the side stream, but its final read
+        # is on the caller stream. Prevent early allocator reuse.
+        prepared_target_probs.record_stream(current)
+    lengths, bonus, _ = accept_sampling_triton(
         candidates=candidates[owned],
-        target_logits=target_logits[start * stride : stop * stride],
+        target_logits=local_target,
+        prepared_target_probs=prepared_target_probs,
         draft_probs=check_probs(draft_probs),
         sampling_info=local_info,
         draft_input=draft_input,

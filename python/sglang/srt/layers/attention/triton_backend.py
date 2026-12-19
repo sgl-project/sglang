@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os as _v9_os
 import sys
+_V9_SKIP_TEMP_DRAFT_KV = _v9_os.getenv("M31_V9_SKIP_TEMP_DRAFT_KV", "1") != "0"
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple
@@ -852,7 +854,28 @@ class TritonAttnBackend(AttentionBackend):
             )
         return spec_info.num_tokens_per_req
 
-    def _update_target_verify_buffers(
+    def _update_target_verify_buffers(self, plan, bs, seq_lens, spec_info, req_pool_indices):
+        name = IdSpaceKind.FULL.value
+        _ntpr = self._target_verify_num_tokens_per_req(spec_info)
+        if (
+            self.is_gfx950_m31_draft
+            and self.verify_reads_window_kv_only
+            and self.is_draft_runner
+            and self.dcp_size == 1
+            and self.mla_dcp_window_verify is None
+            and 1 <= bs <= 128
+            and _ntpr in (3, 7)
+            and (spec_info is None or spec_info.custom_mask is None)
+            and not self.runner_ids.reads_are_translated
+            and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
+            and self.token_to_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None
+            and self.window_lengths == {name: 4095}
+        ):
+            from sglang.srt.layers.attention.m31_window_live import run
+            return run(self, plan, bs, seq_lens, spec_info, req_pool_indices, name, _ntpr)
+        return self._m31_stock_verify_buffers(plan, bs, seq_lens, spec_info, req_pool_indices)
+
+    def _m31_stock_verify_buffers(
         self,
         plan: IterationIds,
         bs: int,
@@ -1985,6 +2008,7 @@ class TritonAttnBackend(AttentionBackend):
             else None
         )
 
+        _v9_deferred_kv = None
         if k is None and v is None:
             cache_loc = forward_batch.out_cache_loc
             sub_pool = self.kv_layers.route(layer.layer_id).sub_pool
@@ -2021,17 +2045,37 @@ class TritonAttnBackend(AttentionBackend):
                         v,
                     )
                 else:
-                    keep = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, k)
-                    self._set_kv_buffer(
-                        forward_batch,
-                        layer,
-                        loc_info,
-                        # cloned to protect k,v from in-place mutation in set_kv_buffer
-                        k if keep else k.clone(),
-                        v if keep else v.clone(),
-                        layer.k_scale,
-                        layer.v_scale,
+                    _v9_skip_temp_kv = (
+                        _V9_SKIP_TEMP_DRAFT_KV
+                        and self.is_gfx950_m31_draft
+                        and forward_batch.forward_mode.is_target_verify()
+                        and self.verify_reads_window_kv_only
+                        and self.use_verify_shared_kv
+                        and not self.enable_deterministic
+                        and not self.use_verify_gfx115
+                        and self.verify_mla_draft_fwd is None
+                        and not (
+                            self._use_dflash_draft_verify
+                            and self.token_to_kv_pool.dtype in (torch.bfloat16, torch.float16)
+                        )
+                        and self.forward_metadata.custom_mask is None
+                        and score_mod is None
                     )
+                    if _v9_skip_temp_kv:
+                        _v9_deferred_kv = (loc_info, k, v)
+                    else:
+                        _v9_deferred_kv = None
+                        keep = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, k)
+                        self._set_kv_buffer(
+                            forward_batch,
+                            layer,
+                            loc_info,
+                            # cloned to protect k,v from in-place mutation in set_kv_buffer
+                            k if keep else k.clone(),
+                            v if keep else v.clone(),
+                            layer.k_scale,
+                            layer.v_scale,
+                        )
 
         logits_soft_cap = logit_capping_mod(layer.logit_capping_method, layer.logit_cap)
 
@@ -2268,6 +2312,15 @@ class TritonAttnBackend(AttentionBackend):
         ):
             return o
 
+        if _v9_deferred_kv is not None:
+            _loc_d, _kd, _vd = _v9_deferred_kv
+            _keep_d = self.is_gfx950_m31_draft and _hip.stores_kv_as_given(self, _kd)
+            self._set_kv_buffer(
+                forward_batch, layer, _loc_d,
+                _kd if _keep_d else _kd.clone(),
+                _vd if _keep_d else _vd.clone(),
+                layer.k_scale, layer.v_scale,
+            )
         if _is_hip and _hip.takes_rel_extend(self, rel_bias, sinks, layer):
             o = _hip.forward_rel_extend(
                 self,

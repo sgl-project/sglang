@@ -9,6 +9,7 @@ import unittest
 import torch
 import torch.distributed as dist
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.srt.utils.network import get_open_port
 from sglang.test.ci.ci_register import register_amd_ci
@@ -23,7 +24,7 @@ SM_SCALE, K_SCALE = 0.07, 0.5
 CALLS = 5
 # (requests, draft rows, tied pages, init blocks, local blocks): init != local so a
 # swapped argument shows; the second case also has rows shorter than top-k
-CASES = ((64, 8, False, 2, 1), (17, 4, True, 0, 1))
+CASES = ((64, 8, False, 2, 1), (17, 4, True, 0, 1), (40, 4, False, 2, 1))
 
 
 def _nvfp4_verify_inputs(prefixes, num_draft, seed, tied_pages=False):
@@ -128,11 +129,15 @@ def _run_exchange(rank: int, port: int) -> None:
             ]
             q_heads = torch.empty_like(q.permute(1, 0, 2).contiguous())
 
-            def exchange_call():
-                return cp_verify_exchange(
-                    q_heads, cache, table, lengths, max_len, slots, num_draft,
-                    BLOCK, TOPK, init, local, SM_SCALE * K_SCALE, exchange,
-                )  # fmt: skip
+            def exchange_call(wave=False, merge=False):
+                with (
+                    envs.SGLANG_MINIMAX_M3_AMD_WAVE_TOPK.override(wave),
+                    envs.SGLANG_MINIMAX_M3_AMD_WAVE_TOPK_MERGE.override(merge),
+                ):
+                    return cp_verify_exchange(
+                        q_heads, cache, table, lengths, max_len, slots, num_draft,
+                        BLOCK, TOPK, init, local, SM_SCALE * K_SCALE, exchange,
+                    )  # fmt: skip
 
             # seed 1 starts two calls short of the counters' wrap at 510
             if seed == 1:
@@ -150,14 +155,22 @@ def _run_exchange(rank: int, port: int) -> None:
                     f"rank {rank} reqs {num_reqs} call {call}: "
                     f"{(out != native).sum()} IDs differ"
                 )
-            if seed == 0:
+                if num_draft == 4:
+                    for merge in (False, True):
+                        wave = exchange_call(wave=True, merge=merge)
+                        assert torch.equal(wave, native), (
+                            f"wave rank {rank} reqs {num_reqs} merge {merge} call {call}: "
+                            f"{(wave != native).sum()} IDs differ"
+                        )
+            if not tied:
                 graph = torch.cuda.CUDAGraph()
                 stream = torch.cuda.Stream()
                 with torch.cuda.stream(stream):
-                    exchange_call()
+                    candidate = num_draft == 4
+                    exchange_call(wave=candidate, merge=candidate)
                     torch.cuda.synchronize()
                     with torch.cuda.graph(graph, stream=stream):
-                        replayed = exchange_call()
+                        replayed = exchange_call(wave=candidate, merge=candidate)
                 for replay, (query, native) in enumerate(zip(queries, natives)):
                     q_heads.copy_(query.permute(1, 0, 2))
                     graph.replay()

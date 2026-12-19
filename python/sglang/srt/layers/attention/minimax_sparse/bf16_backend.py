@@ -160,7 +160,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         # getattr covers replay views lacking extend_seq_lens_cpu and TARGET_VERIFY.
         self._msa_dec_meta = None
         # Per-forward cache of the layer-invariant prefill seqblock trio.
-        self._prefill_seqblock_meta = None
+        self._prefill_seqblock_meta = {}
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if extend_lens is not None:
             self._max_seqlen_q = int(max(extend_lens))
@@ -321,20 +321,33 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             layer.layer_id, disable_value
         )
 
-        cached = self._prefill_seqblock_meta
+        if not isinstance(self._prefill_seqblock_meta, dict):
+            self._prefill_seqblock_meta = {}
+        fb_key = id(forward_batch)
+        cached = self._prefill_seqblock_meta.get(fb_key)
         if cached is None or cached[0] is not forward_batch:
             cu_seqlens, seq_lens, prefix_lens = self._resolve_extend_meta(forward_batch)
+            ext_cpu = forward_batch.extend_seq_lens_cpu
+            seq_cpu = getattr(forward_batch, 'seq_lens_cpu', None)
+            max_q = int(max(ext_cpu)) if ext_cpu else self._max_seqlen_q
+            max_k = (
+                int(seq_cpu.max().item())
+                if seq_cpu is not None and seq_cpu.numel() > 0
+                else self._max_seqlen_k
+            )
             from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
                 get_cu_seqblocks,
             )
 
             cu_seqblocks_q, max_seqblock_q, all_seqblock_q, _, _, _ = get_cu_seqblocks(
                 cu_seqlens,
-                self._max_seqlen_q,
+                max_q,
                 self.block_size_q,
                 self.block_size_k,
-                forward_batch.extend_seq_lens_cpu,
+                ext_cpu,
             )
+            if len(self._prefill_seqblock_meta) >= 8:
+                self._prefill_seqblock_meta.clear()
             cached = (
                 forward_batch,
                 cu_seqlens,
@@ -343,8 +356,11 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 cu_seqblocks_q,
                 max_seqblock_q,
                 all_seqblock_q,
+                max_q,
+                max_k,
+                getattr(self, '_prefill_indexer', None),
             )
-            self._prefill_seqblock_meta = cached
+            self._prefill_seqblock_meta[fb_key] = cached
         (
             _,
             cu_seqlens,
@@ -353,7 +369,11 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             cu_seqblocks_q,
             max_seqblock_q,
             all_seqblock_q,
+            max_q,
+            max_k,
+            cached_indexer,
         ) = cached
+        self._prefill_indexer = cached_indexer
 
         # DP attention pads q beyond real tokens; trim (CPU list avoids a sync).
         if forward_batch.extend_seq_lens_cpu is not None:
@@ -389,6 +409,8 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
                 idx_q, idx_k_cache, self.init_blocks, self.local_blocks
             )
 
+        if cached_topk_idx is None and idx_q.dtype == torch.float8_e4m3fn:
+            idx_q = idx_q.to(torch.bfloat16)
         result = minimax_sparse_prefill(
             q,
             k_cache,
@@ -403,8 +425,8 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             cu_seqlens,
             seq_lens,
             prefix_lens,
-            self._max_seqlen_q,
-            self._max_seqlen_k,
+            max_q,
+            max_k,
             self.block_size_q,
             self.block_size_k,
             self.topk_blocks,

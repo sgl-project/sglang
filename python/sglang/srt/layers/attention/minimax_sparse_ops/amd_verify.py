@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional gfx950 index scoring for the MiniMax M3.1 prefill and linear verify steps."""
 
+import functools
+import logging
+
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
@@ -23,6 +26,11 @@ def _index_pages(cache: Nvfp4Cache) -> torch.Tensor:
 def _page_table(req_to_token, request_ids, max_seqlen):
     slots = req_to_token[request_ids.long(), :max_seqlen:128]
     return torch.div(slots, 128, rounding_mode="floor").to(torch.int32).contiguous()
+
+
+@functools.cache
+def _report_fp8_dispatch():
+    logging.getLogger(__name__).info("M3.1 consuming FP8 prefill index queries and NVFP4 pages")
 
 
 class AmdFp8VerifyIndexer:
@@ -131,6 +139,11 @@ class AmdFp8PrefillIndexer:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
+        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import score_width
+        self.score = (
+            torch.empty((1, num_rows, score_width(max_seq_len)), dtype=torch.float32, device=req_to_token.device)
+            if num_rows > 0 else None
+        )
 
     def __call__(
         self, q: torch.Tensor, cache: Nvfp4Cache, init_blocks: int, local_blocks: int
@@ -139,11 +152,13 @@ class AmdFp8PrefillIndexer:
             index_prefill_top16,
         )
 
+        _report_fp8_dispatch()
         # Return logical ids for the native sparse attention. Keep the
         # potentially large score buffer local to this layer.
         out = torch.empty((1, q.size(0), 16), dtype=torch.int32, device=q.device)
+        q_fp8 = q if (q.dtype == torch.float8_e4m3fn and q.is_contiguous()) else q.to(torch.float8_e4m3fn).contiguous()
         return index_prefill_top16(
-            q.to(torch.float8_e4m3fn).contiguous(),
+            q_fp8,
             _index_pages(cache),
             self.table,
             self.cu_seqlens,
@@ -154,4 +169,5 @@ class AmdFp8PrefillIndexer:
             max_query_len=self.max_query_len,
             max_seq_len=self.max_seq_len,
             num_valid_pages=self.num_valid_pages,
+            score=self.score,
         )
