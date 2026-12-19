@@ -1,5 +1,6 @@
 """Keep automatic B200 projection dispatch inside the validated TP8 envelope."""
 
+import ctypes
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -7,6 +8,9 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.kernels.ops.communication import muse_spark_all_gather as gather
+from sglang.kernels.ops.communication import (
+    muse_spark_all_gather_norm_residual as ag_norm,
+)
 from sglang.srt.distributed.device_communicators.symm_workspace import (
     WorkspaceLease,
 )
@@ -91,6 +95,81 @@ class TestMuseSparkProjectionSupport(CustomTestCase):
             self.assertFalse(supported())
         with patch.object(self.comm.request, "push_slot_bytes", 16 * 8192 * 2 - 1):
             self.assertFalse(supported())
+
+
+class TestMuseSparkPublishedSlice(CustomTestCase):
+    def test_publish_plane_reads_the_phase_from_the_epoch_high_half(self):
+        """The kernel's EpochCounter keeps the phase in bit 0 of the high 32-bit half
+        of a little-endian int64; a producer publishing early must read that word."""
+        epoch = torch.tensor([(5 << 32) | 3], dtype=torch.int64)
+        slot_bytes = 384 * 4096 * 2
+        lease = SimpleNamespace(
+            rank=3,
+            world_size=8,
+            data=SimpleNamespace(
+                push_mc=0x7F0000000000,
+                push_slots=[torch.empty(2, slot_bytes, dtype=torch.uint8)] * 8,
+            ),
+            control=SimpleNamespace(epoch=epoch),
+        )
+        plane = ag_norm.publish_plane(lease)
+        word = ctypes.c_uint32.from_address(plane.phase_word_ptr).value
+        self.assertEqual(word & 1, 1)
+        self.assertEqual(plane.half_bytes, slot_bytes * 8)
+        self.assertEqual((plane.multicast_ptr, plane.rank), (0x7F0000000000, 3))
+        lease.data.push_mc = None
+        self.assertIsNone(ag_norm.publish_plane(lease))
+
+    def test_published_slice_rejects_cluster_launches(self):
+        """A published slot is filled per row by one CTA; a cluster launch would read
+        rows its CTA never waited for, so it must fail before any launch."""
+        stream = torch.empty(32, 4096)
+        local = torch.empty(32, 512, dtype=torch.bfloat16)
+        comm = Mock(spec=WorkspaceLease)
+        with (
+            patch.object(ag_norm, "_jit_module") as module,
+            patch.object(
+                ag_norm,
+                "all_gather_norm_residual_launch_config",
+                return_value=(2, 256, True),
+            ),
+        ):
+            for early in (False, True):
+                with self.subTest(early=early):
+                    with self.assertRaises(ValueError):
+                        ag_norm.all_gather_norm_residual_published(
+                            comm, local, stream, 1e-6, 1e-6, early=early
+                        )
+                    with self.assertRaises(ValueError):
+                        ag_norm.prepare_all_gather_norm_residual_published(
+                            comm, 32, 4096, early=early
+                        )
+            module.assert_not_called()
+
+    def test_published_slice_launches_like_the_pushing_kernel(self):
+        """The published variant must launch the CTA width the pushing kernel uses for
+        the same rows (the gathered bytes and the norm reduction depend on it)."""
+        stream = torch.empty(128, 8192)
+        local = torch.empty(128, 1024, dtype=torch.bfloat16)
+        comm = Mock(spec=WorkspaceLease)
+        comm.world_size = 8
+        config = (1, 1024, True)
+        with (
+            patch.object(ag_norm, "_jit_module") as module,
+            patch.object(
+                ag_norm, "all_gather_norm_residual_launch_config", return_value=config
+            ),
+        ):
+            for early, value in ((False, 1), (True, 2)):
+                module.reset_mock()
+                ag_norm.all_gather_norm_residual_published(
+                    comm, local, stream, 1e-6, 1e-6, early=early
+                )
+                ag_norm.all_gather_norm_residual(comm, local, stream, 1e-6, 1e-6)
+                published, pushing = module.call_args_list
+                self.assertEqual(published.args[:6], pushing.args)
+                self.assertEqual(published.args[2], config)
+                self.assertEqual(published.args[6], value)
 
 
 if __name__ == "__main__":
