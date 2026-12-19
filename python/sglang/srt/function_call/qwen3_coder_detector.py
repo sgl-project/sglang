@@ -11,6 +11,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
+    _parse_finite_float,
     convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
@@ -147,7 +148,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 maybe_convert = (
                     False if "." in param_value or "e" in param_value.lower() else True
                 )
-                param_value: float = float(param_value)
+                param_value: float = _parse_finite_float(param_value)
                 if maybe_convert and param_value.is_integer():
                     param_value = int(param_value)
             except Exception:
