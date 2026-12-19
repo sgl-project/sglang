@@ -201,6 +201,27 @@ def _paged_kv(module, backend, md, forward_batch):
     )
 
 
+def prebuild_verify_attention(modules) -> int:
+    """The verify kernel state the first DFlash verify forward builds (see
+    verify_sm90.prebuild), for the fused attention ``modules``; returns their count."""
+    fused = [m for m in modules if getattr(m, "_fused_attn", False)]
+    if fused:
+        verify_sm90.prebuild(
+            torch.device("cuda", torch.cuda.current_device()),
+            sorted({m._fused_cfg["rope_theta"] for m in fused if m._fused_sliding}),
+        )
+    return len(fused)
+
+
+def prebuild_prefill_attention(modules) -> int:
+    """The extend kernel state the first eager prefill attention builds (see
+    extend_sm90.prebuild), for the fused attention ``modules``; returns their count."""
+    fused = [m for m in modules if getattr(m, "_fused_attn", False)]
+    if fused:
+        extend_sm90.prebuild(torch.device("cuda", torch.cuda.current_device()))
+    return len(fused)
+
+
 def _run_verify_attention(module, qkv, forward_batch) -> Optional[torch.Tensor]:
     backend, md = _fa3_metadata(module)
     if md is None:

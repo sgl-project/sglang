@@ -140,6 +140,12 @@ def _copy_output_to_buffer(output: Any, output_buffer: Any) -> Optional[Any]:
     return None
 
 
+def _forward_without_logits_layout(forward_fn: Callable[[], Any]) -> Any:
+    from sglang.srt.layers.logits_processor import without_logits_layout
+
+    return without_logits_layout(forward_fn())
+
+
 class FullCudaGraphBackend(BaseGraphBackend):
     """One torch.cuda.CUDAGraph per shape; attention metadata is
     captured inside the graph. Memory-saver-aware.
@@ -191,12 +197,14 @@ class FullCudaGraphBackend(BaseGraphBackend):
             # LOAD restores it. None: Foundry fell back, capture natively.
             persisted = foundry.capture_one(
                 shape_key=shape_key,
-                forward_fn=forward_fn,
+                forward_fn=partial(_forward_without_logits_layout, forward_fn),
                 pool=self._pool,
                 stream=self._capture_stream,
             )
             if persisted is not None:
-                self._graphs[shape_key], self._outputs[shape_key] = persisted
+                graph, output = persisted
+                self._graphs[shape_key] = graph
+                self._outputs[shape_key] = self._with_logits_layout(output)
                 # Restored kernels read the same dummy-batch tensors as captured ones.
                 self._capture_inputs[shape_key] = capture_inputs
                 return
@@ -277,6 +285,18 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._outputs[shape_key] = out
         # Captured kernels can read tensors owned only by the dummy batch.
         self._capture_inputs[shape_key] = capture_inputs
+
+    def _with_logits_layout(self, output: Any) -> Any:
+        from sglang.srt.layers.logits_processor import (
+            LogitsProcessorOutput,
+            restore_deferred_logits_layout,
+        )
+
+        if not isinstance(output, LogitsProcessorOutput):
+            return output
+        return restore_deferred_logits_layout(
+            model=self._cuda_graph_runner.model_runner.model, output=output
+        )
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs

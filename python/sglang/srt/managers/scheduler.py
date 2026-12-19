@@ -406,6 +406,9 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.model_runner_components.capture_state import (
+    prepare_first_request_state,
+)
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -1370,6 +1373,20 @@ class Scheduler(
                 model_runner.prewarm_sampling()
             else:
                 self.draft_worker.prewarm_sampling()
+            prepare_first_request_state(
+                model=model_runner.model,
+                dtype=model_runner.dtype,
+                draft_runners=(
+                    self.draft_worker._draft_model_runners()
+                    if self.draft_worker is not None
+                    else ()
+                ),
+                draft_parallel_layout=(
+                    self.draft_worker.draft_parallel_layout
+                    if self.draft_worker is not None
+                    else None
+                ),
+            )
             if model_runner.token_to_kv_pool.post_capture_active:
                 measure_post_capture_transient(self)
         if model_runner.token_to_kv_pool.post_capture_active:
