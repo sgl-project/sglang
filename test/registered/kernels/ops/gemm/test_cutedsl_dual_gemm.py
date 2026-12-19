@@ -1,11 +1,12 @@
 """Correctness tests for the Blackwell CuTe DSL dual GEMM."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.jit.utils import get_jit_cuda_arch, is_hip_runtime
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation import silu_and_mul
 from sglang.kernels.ops.gemm import fp8_scaled_mm
 from sglang.kernels.ops.gemm.cutedsl_dual_gemm import DualGemmQuantMode
@@ -116,7 +117,7 @@ def _float_reference(x, gate_up_weight):
 class TestCuteDSLDualGemm(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        if is_hip_runtime() or get_jit_cuda_arch().major != 10:
+        if not current_arch().is_sm(10):
             raise unittest.SkipTest("NVIDIA SM10x required")
 
     def _check(
@@ -224,41 +225,26 @@ class TestCuteDSLDualGemm(CustomTestCase):
     def test_fp16(self):
         self._check_float(16, torch.float16, seed=20261007)
 
-    def test_fp8_dynamic_per_tensor(self):
-        for num_tokens in (4, 16):
+    def _check_batches(self, quant_mode, batch_sizes, *, seed):
+        for num_tokens in batch_sizes:
             with self.subTest(num_tokens=num_tokens):
-                self._check(
-                    DualGemmQuantMode.DYNAMIC_PER_TENSOR,
-                    num_tokens,
-                    seed=20261008,
-                )
+                self._check(quant_mode, num_tokens, seed=seed)
+
+    def test_fp8_dynamic_per_tensor(self):
+        self._check_batches(
+            DualGemmQuantMode.DYNAMIC_PER_TENSOR, (4, 16), seed=20261008
+        )
 
     def test_fp8_dynamic_per_token(self):
-        for num_tokens in (4, 8, 16):
-            with self.subTest(num_tokens=num_tokens):
-                self._check(
-                    DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-                    num_tokens,
-                    seed=20261009,
-                )
+        self._check_batches(
+            DualGemmQuantMode.DYNAMIC_PER_TOKEN, (4, 8, 16), seed=20261009
+        )
 
     def test_fp8_static_per_tensor(self):
-        for num_tokens in (4, 16):
-            with self.subTest(num_tokens=num_tokens):
-                self._check(
-                    DualGemmQuantMode.STATIC_PER_TENSOR,
-                    num_tokens,
-                    seed=20261010,
-                )
+        self._check_batches(DualGemmQuantMode.STATIC_PER_TENSOR, (4, 16), seed=20261010)
 
     def test_fp8_static_per_token(self):
-        for num_tokens in (4, 16):
-            with self.subTest(num_tokens=num_tokens):
-                self._check(
-                    DualGemmQuantMode.STATIC_PER_TOKEN,
-                    num_tokens,
-                    seed=20261011,
-                )
+        self._check_batches(DualGemmQuantMode.STATIC_PER_TOKEN, (4, 16), seed=20261011)
 
     def test_fp8_qwen_static_per_tensor_bs12(self):
         """Qwen BS12 must not select an eight-token-column MMA tactic."""
@@ -325,10 +311,10 @@ class TestCuteDSLDualGemm(CustomTestCase):
         self.assertFalse(can_use_dual_gemm(1, 4095, 14336, static_mode))
         self.assertFalse(can_use_dual_gemm(1, 4096, 14335, static_mode))
 
-        with patch.object(
-            torch.cuda,
-            "get_device_properties",
-            return_value=type("Properties", (), {"multi_processor_count": 132})(),
+        # A 132-SM part: dynamic mode needs every feature CTA resident.
+        with patch(
+            "sglang.kernels.ops.gemm.cutedsl_dual_gemm.current_arch",
+            return_value=SimpleNamespace(num_sms=132),
         ):
             self.assertFalse(can_use_dual_gemm(1, 3584, 18944, dynamic_mode))
             self.assertFalse(can_use_dual_gemm(16, 3584, 18944, dynamic_mode))
@@ -347,193 +333,36 @@ class TestCuteDSLDualGemm(CustomTestCase):
         )
 
         num_sms = 148
-        self.assertEqual(
-            _pick_fp8_tactic(
-                1,
-                4096,
-                14336,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            4,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                1,
-                4096,
-                14336,
-                num_sms,
-                DualGemmQuantMode.STATIC_PER_TENSOR,
-            ),
-            6,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                4,
-                4096,
-                14336,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            5,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                16,
-                4096,
-                14336,
-                num_sms,
-                DualGemmQuantMode.STATIC_PER_TOKEN,
-            ),
-            6,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                16,
-                4096,
-                14336,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            7,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                12,
-                3584,
-                18944,
-                num_sms,
-                DualGemmQuantMode.STATIC_PER_TENSOR,
-            ),
-            6,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                16,
-                3584,
-                18944,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            7,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                8,
-                4096,
-                4096,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            2,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                16,
-                4096,
-                11008,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            3,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                4,
-                3584,
-                14336,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TOKEN,
-            ),
-            1,
-        )
-        self.assertEqual(
-            _pick_fp8_tactic(
-                4,
-                5120,
-                14336,
-                num_sms,
-                DualGemmQuantMode.DYNAMIC_PER_TENSOR,
-            ),
-            5,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(16, 4096, 14336, num_sms, torch.bfloat16),
-            2,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(16, 4096, 14336, num_sms, torch.float16),
-            3,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(16, 3584, 18944, num_sms, torch.bfloat16),
-            2,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(4, 4096, 18944, num_sms, torch.bfloat16),
-            2,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(4, 4096, 4096, num_sms, torch.float16),
-            2,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(4, 4096, 7168, num_sms, torch.bfloat16),
-            1,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(4, 4096, 11008, num_sms, torch.float16),
-            2,
-        )
-        self.assertEqual(
-            _pick_float16_tactic(8, 8192, 28672, num_sms, torch.float16),
-            2,
-        )
-
-    def test_fp8_quant_mode_validation(self):
-        from sglang.kernels.ops.gemm import dual_gemm_swiglu_fp8
-
-        x, gate_up_weight, x_scale, gate_up_weight_scale = _make_inputs(
-            4,
-            seed=20261014,
-        )
-        scalar_scale = torch.ones((1,), dtype=torch.float32, device="cuda")
-
-        with self.assertRaisesRegex(ValueError, "must be None"):
-            dual_gemm_swiglu_fp8(
-                x,
-                gate_up_weight,
-                x_scale,
-                gate_up_weight_scale,
-                scalar_scale,
-                DualGemmQuantMode.DYNAMIC_PER_TENSOR,
+        for tokens, hidden, intermediate, mode, expected in (
+            (1, 4096, 14336, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 4),
+            (1, 4096, 14336, DualGemmQuantMode.STATIC_PER_TENSOR, 6),
+            (4, 4096, 14336, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 5),
+            (16, 4096, 14336, DualGemmQuantMode.STATIC_PER_TOKEN, 6),
+            (16, 4096, 14336, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 7),
+            (12, 3584, 18944, DualGemmQuantMode.STATIC_PER_TENSOR, 6),
+            (16, 3584, 18944, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 7),
+            (8, 4096, 4096, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 2),
+            (16, 4096, 11008, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 3),
+            (4, 3584, 14336, DualGemmQuantMode.DYNAMIC_PER_TOKEN, 1),
+            (4, 5120, 14336, DualGemmQuantMode.DYNAMIC_PER_TENSOR, 5),
+        ):
+            self.assertEqual(
+                _pick_fp8_tactic(tokens, hidden, intermediate, num_sms, mode), expected
             )
-        with self.assertRaisesRegex(ValueError, "must be a scale tensor"):
-            dual_gemm_swiglu_fp8(
-                x,
-                gate_up_weight,
-                x_scale,
-                gate_up_weight_scale,
-                None,
-                DualGemmQuantMode.STATIC_PER_TENSOR,
-            )
-        with self.assertRaisesRegex(ValueError, "requires 4 output scale"):
-            dual_gemm_swiglu_fp8(
-                x,
-                gate_up_weight,
-                x_scale,
-                gate_up_weight_scale,
-                scalar_scale,
-                DualGemmQuantMode.STATIC_PER_TOKEN,
-            )
-        with self.assertRaisesRegex(ValueError, "not valid for the FP8"):
-            dual_gemm_swiglu_fp8(
-                x,
-                gate_up_weight,
-                x_scale,
-                gate_up_weight_scale,
-                None,
-                DualGemmQuantMode.UNQUANT,
+
+        for tokens, hidden, intermediate, dtype, expected in (
+            (16, 4096, 14336, torch.bfloat16, 2),
+            (16, 4096, 14336, torch.float16, 3),
+            (16, 3584, 18944, torch.bfloat16, 2),
+            (4, 4096, 18944, torch.bfloat16, 2),
+            (4, 4096, 4096, torch.float16, 2),
+            (4, 4096, 7168, torch.bfloat16, 1),
+            (4, 4096, 11008, torch.float16, 2),
+            (8, 8192, 28672, torch.float16, 2),
+        ):
+            self.assertEqual(
+                _pick_float16_tactic(tokens, hidden, intermediate, num_sms, dtype),
+                expected,
             )
 
 

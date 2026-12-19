@@ -16,8 +16,8 @@ import msgspec
 from sglang.srt.arg_groups.arg_utils import (
     A,
     Arg,
+    json_list_type,
 )
-from sglang.srt.utils.common import json_list_type
 
 
 def _positive_int(value: str) -> int:
@@ -31,7 +31,6 @@ class Observability(msgspec.Struct):
     """Namespace ``observability``."""
 
     _NS_PATH = "observability"
-
     # -------------------------------------------------------------------------
     # Logging, metrics, and tracing
     # -------------------------------------------------------------------------
@@ -69,6 +68,10 @@ class Observability(msgspec.Struct):
             type_parser=_positive_int,
         ),
     ] = None
+    log_schedule_decisions: A[
+        bool,
+        "Log the outcome of every prefill pass that evaluates the waiting queue: picked vs left in queue, running and preempted counts, KV free/evictable tokens, and the picked rids (first 16). Logged on attention TP/CP rank 0 only. Passes that return early (e.g. running batch full, no free request slots) are not logged, and a pass that picks nothing is logged only when its counters differ from the previous empty pass. Verbose, so off by default.",
+    ] = False
     uvicorn_access_log_exclude_prefixes: A[
         List[str],
         Arg(
@@ -80,14 +83,12 @@ class Observability(msgspec.Struct):
         Optional[str],
         "Folder path to dump requests from the last 5 min before a crash (if any). If not specified, crash dumping is disabled.",
     ] = None
-    show_time_cost: A[bool, "Show time cost of custom marks."] = False
     enable_metrics: A[bool, "Enable log prometheus metrics."] = False
-    smg_http_sidecar_port: A[
+    metrics_server_port: A[
         Optional[int],
-        Arg(
-            help="Port for the HTTP sidecar server in legacy SMG gRPC mode (--smg-grpc-mode). Serves Prometheus metrics and profiling endpoints. Defaults to --port + 1. Not used in HTTP mode.",
-            aliases=["--grpc-http-sidecar-port"],
-        ),
+        "Dedicated HTTP port for serving Prometheus /metrics. When set (with "
+        "--enable-metrics), /metrics is served only on this port and not on the "
+        "main API port. Unset by default (serves /metrics on --port).",
     ] = None
     enable_mfu_metrics: A[
         bool,
@@ -157,7 +158,7 @@ class Observability(msgspec.Struct):
     ] = False
     kv_events_config: A[
         Optional[str],
-        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port.",
+        "Config in json format for NVIDIA dynamo KV event publishing. Publishing will be enabled if this flag is used. Runtime-load publishing for load-aware routers is a separate opt-in; see --load-publish-endpoint. Set replay_endpoint (e.g. tcp://*:5558) to let routers re-fetch dropped batches; /server_info advertises its port. With the zmq publisher, the Rust server also streams the same batches on --grpc-port (sglang.api.v1.KvEvents).",
     ] = None
     load_publish_endpoint: A[
         Optional[str],
@@ -178,7 +179,7 @@ class Observability(msgspec.Struct):
     enable_trace: A[bool, "Enable opentelemetry trace"] = False
     trace_modules: A[
         str,
-        "Select the components to trace. Available options are 'request' and 'mooncake'. Format: <module1 name>,<module2 name>,...",
+        "Select the components to trace. Available options are 'request', 'mooncake', and 'hicache'. Format: <module1 name>,<module2 name>,...",
     ] = "request"
     otlp_traces_endpoint: A[
         str,

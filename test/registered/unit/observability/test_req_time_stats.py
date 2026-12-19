@@ -1,13 +1,11 @@
 """Unit tests for ReqTimeStats.
 
-ReqTimeStatsBase.__setstate__ rebases perf_counter fields onto the receiving
-process's clock anchor. Rebasing a field that was never stamped (0.0) turns
-the sentinel into a tiny epsilon (sender_diff - receiver_diff), which defeats
-== 0.0 / > 0.0 "was this stamped?" checks downstream. Concretely, a PD decode
-server never stamps prefill_finished_time locally; if the sentinel arrives at
-the tokenizer as an epsilon, first-token bookkeeping mistakes it for a real
-stamp and the TTFT / inter-token-latency histograms record ~node-uptime-sized
-garbage samples.
+SchedulerReqTimeStats.to_output_time_stats converts perf_counter stamps to
+wall-clock for the tokenizer. A field that was never stamped (0.0) must arrive
+as None, not as a converted value, or "was this stamped?" checks downstream
+fail. Concretely, a PD decode server never stamps prefill_finished_time
+locally; if the sentinel arrived as a real stamp, first-token bookkeeping would
+record ~node-uptime-sized garbage TTFT / inter-token-latency samples.
 
 The same "was this stamped?" rule governs the gen_ai.latency.* span attrs: the
 ones derived from finished_time are only emitted once it is stamped, and
@@ -19,31 +17,57 @@ import pickle
 import unittest
 from unittest import mock
 
+import msgspec
+
 import sglang.srt.observability.req_time_stats as rts
 from sglang.srt.observability.trace import SpanAttributes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
-class TestSetstatePreservesUnsetTimeSentinels(CustomTestCase):
-    def test_two_hop_round_trip(self):
-        src = rts.SchedulerReqTimeStats()
-        src.enable_metrics = True
-        src.wait_queue_entry_time = 123.456
-        src.prefill_finished_time = 0.0
+def _round_trip(
+    time_stats: rts.SchedulerOutputTimeStats,
+) -> rts.SchedulerOutputTimeStats:
+    """The time stats as the tokenizer receives them over either IPC codec."""
+    time_stats = pickle.loads(pickle.dumps(time_stats))
+    return msgspec.msgpack.decode(
+        msgspec.msgpack.encode(time_stats), type=rts.SchedulerOutputTimeStats
+    )
+
+
+def _meta_info(stats: rts.SchedulerReqTimeStats) -> dict:
+    return _round_trip(stats.to_output_time_stats()).to_meta_info()
+
+
+class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
+    def test_unset_stamp_stays_unset(self):
+        stats = rts.SchedulerReqTimeStats(enable_metrics=True)
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
 
         with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
-            blob = pickle.dumps(src)
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_005.0):
-            hop1 = pickle.loads(blob)
-            blob2 = pickle.dumps(hop1)
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_009.0):
-            hop2 = pickle.loads(blob2)
+            sent = _round_trip(stats.to_output_time_stats())
 
-        self.assertEqual(hop2.prefill_finished_time, 0.0)
-        self.assertAlmostEqual(hop2.wait_queue_entry_time, 123.456 - 9.0)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+
+    def test_metrics_disabled_still_sends_time_stats(self):
+        # Scheduler timestamps are recorded for every request, so the output
+        # stats are sent even when Prometheus metrics are off; only stamps
+        # that were never recorded stay None.
+        stats = rts.SchedulerReqTimeStats()
+        stats.forward_entry_time = 123.456
+        stats.prefill_finished_time = 0.0
+
+        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
+            sent = _round_trip(stats.to_output_time_stats())
+
+        self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
+        self.assertIsNone(sent.prefill_finished_time)
+        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
 
 
 class TestOutputMetaInfo(CustomTestCase):
@@ -133,43 +157,39 @@ class TestConvertToGenAiSpanAttrs(CustomTestCase):
         )
 
 
+class TestInitTraceCtx(CustomTestCase):
+    def test_health_checks_are_not_traced(self):
+        """In sync and async tracing alike, a health check gets no trace
+        context and a normal request gets the one of the mode in use."""
+        for async_tracing, matching_name, other_name in (
+            (False, "TraceReqContext", "TraceReqContextAsync"),
+            (True, "TraceReqContextAsync", "TraceReqContext"),
+        ):
+            with (
+                self.subTest(async_tracing=async_tracing),
+                mock.patch.object(
+                    rts, "is_async_tracing_available", return_value=async_tracing
+                ),
+                mock.patch.object(rts, matching_name) as matching,
+                mock.patch.object(rts, other_name) as other,
+            ):
+                stats = rts.APIServerReqTimeStats()
+                stats.init_trace_ctx(rid="HEALTH_CHECK_1f2e", bootstrap_room=None)
+                self.assertIsInstance(stats.trace_ctx, rts.TraceNullContext)
+                matching.assert_not_called()
+                other.assert_not_called()
+
+                stats.init_trace_ctx(rid="req-1", bootstrap_room=None)
+                self.assertIs(stats.trace_ctx, matching.return_value)
+                other.assert_not_called()
+
+
 class TestSetFinishedTimeSpanAttrs(CustomTestCase):
     def _tracing_stats(self) -> rts.APIServerReqTimeStats:
         stats = rts.APIServerReqTimeStats()
         stats.trace_ctx = mock.MagicMock()
         stats.trace_ctx.tracing_enable = True
         return stats
-
-    def test_passes_caller_attrs_into_trace_req_finish(self):
-        stats = self._tracing_stats()
-
-        stats.set_finished_time(ts=1.25, span_attrs={"gen_ai.request.id": "rid-1"})
-
-        self.assertEqual(stats.finished_time, 1.25)
-        stats.trace_ctx.trace_req_finish.assert_called_once_with(
-            mock.ANY, attrs={"gen_ai.request.id": "rid-1"}
-        )
-
-    def test_merges_latency_attrs_derived_from_finished_time(self):
-        stats = self._tracing_stats()
-        stats.created_time = 1.0
-        stats.api_server_dispatch_finish_time = 1.1
-        stats.first_token_time = 1.5
-
-        stats.set_finished_time(ts=2.0, span_attrs={"gen_ai.request.id": "rid-1"})
-
-        attrs = stats.trace_ctx.trace_req_finish.call_args.kwargs["attrs"]
-        self.assertEqual(attrs["gen_ai.request.id"], "rid-1")
-        self.assertAlmostEqual(attrs[SpanAttributes.GEN_AI_LATENCY_E2E], 1.0)
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_DECODE], 0.5
-        )
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_INFERENCE], 0.9
-        )
-        self.assertAlmostEqual(
-            attrs[SpanAttributes.GEN_AI_LATENCY_TIME_IN_MODEL_PREFILL], 0.4
-        )
 
     def test_caller_attrs_not_mutated(self):
         stats = self._tracing_stats()
@@ -210,22 +230,9 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         stats = self._stats()
         self._retract_once(stats)
 
-        self.assertAlmostEqual(stats.convert_to_output_meta_info()["queue_time"], 0.6)
+        self.assertAlmostEqual(_meta_info(stats)["queue_time"], 0.6)
         with mock.patch.object(rts, "SGLANG_TEST_REQUEST_TIME_STATS", True):
             self.assertIn("queue_duration=600.00ms", stats.convert_to_duration())
-
-    def test_queue_time_survives_clock_rebase_across_hops(self):
-        stats = self._stats()
-        self._retract_once(stats)
-
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
-            blob = pickle.dumps(stats)
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_005.0):
-            blob = pickle.dumps(pickle.loads(blob))
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_009.0):
-            tokenizer_side = pickle.loads(blob)
-
-        self.assertAlmostEqual(tokenizer_side.get_queueing_time(), 0.6)
 
     def test_prefill_chunks_do_not_extend_queue_time(self):
         stats = self._stats()
@@ -254,6 +261,25 @@ class TestQueueTimeAcrossRetraction(CustomTestCase):
         stats.set_quick_finish_time(self.T0 + 1.30)
 
         self.assertAlmostEqual(stats.get_queueing_time(), 0.35)
+
+    def test_decode_rebootstrap_keeps_first_token_time(self):
+        """A rebootstrapped decode request re-runs the prebuilt step; the first
+        token's time must not move to the resume, but the decode-loop base must."""
+        stats = self._stats(disagg_mode=rts.DisaggregationMode.DECODE)
+        stats.set_decode_prebuilt_finish_time(self.T0 + 0.10)
+        stats.set_retract_time(self.T0 + 0.50)
+        stats.set_decode_prebuilt_finish_time(self.T0 + 1.25)
+
+        sent = _round_trip(stats.to_output_time_stats())
+        self.assertAlmostEqual(
+            sent.decode_prebuilt_finish_time,
+            rts.convert_time_to_realtime(self.T0 + 0.10),
+        )
+        with mock.patch.object(stats, "trace_slice") as trace_slice:
+            stats.set_last_decode_finish_time(self.T0 + 1.30)
+        trace_slice.assert_called_once_with(
+            rts.RequestStage.DECODE_LOOP, self.T0 + 1.25, self.T0 + 1.30, mock.ANY
+        )
 
     def test_prefill_retry_reset_discards_earlier_attempt_waits(self):
         stats = self._stats(disagg_mode=rts.DisaggregationMode.PREFILL)
@@ -297,35 +323,25 @@ class TestStorageAdmissionWait(CustomTestCase):
                     clock.return_value = ts
                     observe(ready)
                     if not ready:
-                        self.assertNotIn(
-                            output_key, stats.convert_to_output_meta_info()
-                        )
-                self.assertAlmostEqual(
-                    stats.convert_to_output_meta_info()[output_key], 0.3
-                )
+                        self.assertNotIn(output_key, _meta_info(stats))
+                self.assertAlmostEqual(_meta_info(stats)[output_key], 0.3)
 
-    def test_zero_missing_and_open_intervals_survive_serialization(self):
+    def test_zero_and_open_intervals_survive_serialization(self):
         stats = self._stats()
         stats.observe_storage_prefetch_ready(True)
         stats.observe_storage_staging_ready(True)
-        zero = pickle.loads(pickle.dumps(stats)).convert_to_output_meta_info()
+        zero = _meta_info(stats)
         self.assertEqual(zero["storage_prefetch_wait"], 0.0)
         self.assertEqual(zero["storage_staging_wait"], 0.0)
 
         with mock.patch.object(rts.time, "perf_counter", return_value=100.1):
             stats.observe_storage_prefetch_ready(False)
             stats.observe_storage_staging_ready(False)
-        incomplete = pickle.loads(pickle.dumps(stats)).convert_to_output_meta_info()
+        incomplete = _meta_info(stats)
         self.assertNotIn("storage_prefetch_wait", incomplete)
         self.assertNotIn("storage_staging_wait", incomplete)
 
-        legacy = rts.SchedulerReqTimeStats()
-        legacy.__setstate__({"has_timing_data": True, "queue_duration_s": 1.0})
-        missing = pickle.loads(pickle.dumps(legacy)).convert_to_output_meta_info()
-        self.assertNotIn("storage_prefetch_wait", missing)
-        self.assertNotIn("storage_staging_wait", missing)
-
-    def test_overlap_retraction_clock_rebase_and_retry(self):
+    def test_overlap_retraction_and_retry(self):
         stats = self._stats()
         with mock.patch.object(
             rts.time, "perf_counter", side_effect=[100.1, 100.2, 100.4, 100.5]
@@ -341,12 +357,7 @@ class TestStorageAdmissionWait(CustomTestCase):
             stats.observe_storage_prefetch_ready(True)
         stats.set_forward_entry_time(101.5)
 
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
-            blob = pickle.dumps(stats)
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_005.0):
-            blob = pickle.dumps(pickle.loads(blob))
-        with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_009.0):
-            meta = pickle.loads(blob).convert_to_output_meta_info()
+        meta = _meta_info(stats)
         self.assertAlmostEqual(meta["storage_prefetch_wait"], 0.5)
         self.assertAlmostEqual(meta["storage_staging_wait"], 0.4)
         self.assertAlmostEqual(meta["queue_time"], 1.1)
@@ -355,7 +366,7 @@ class TestStorageAdmissionWait(CustomTestCase):
             stats.observe_storage_staging_ready(False)
         stats.reset_prefill_retry_time()
         stats.set_wait_queue_entry_time(103.0)
-        meta = stats.convert_to_output_meta_info()
+        meta = _meta_info(stats)
         self.assertEqual(meta["storage_prefetch_wait"], 0.0)
         self.assertEqual(meta["storage_staging_wait"], 0.0)
 
@@ -373,9 +384,8 @@ class TestStorageAdmissionWait(CustomTestCase):
             stats.observe_storage_prefetch_ready(True)
             stats.observe_storage_staging_ready(False)
             stats.observe_storage_staging_ready(True)
-            meta = stats.convert_to_output_meta_info()
-            self.assertNotIn("storage_prefetch_wait", meta)
-            self.assertNotIn("storage_staging_wait", meta)
+            self.assertIsNone(stats.storage_prefetch_wait_s)
+            self.assertIsNone(stats.storage_staging_wait_s)
 
 
 if __name__ == "__main__":

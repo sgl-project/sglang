@@ -1,4 +1,5 @@
 pub mod cli;
+mod gateway_flags;
 pub mod sampling;
 pub mod types;
 pub use cli::Cli;
@@ -65,6 +66,9 @@ impl Config {
             self.proxy.initial_backoff_ms <= self.proxy.max_backoff_ms,
             "--retry-initial-backoff-ms must not exceed --retry-max-backoff-ms"
         );
+        if self.proxy.mm_prefetch.enabled {
+            validate_mm_prefetch(&self.proxy.mm_prefetch)?;
+        }
         ensure!(
             self.server.shutdown_drain_secs <= MAX_SHUTDOWN_DRAIN_SECS,
             "shutdown_drain_secs must be at most {MAX_SHUTDOWN_DRAIN_SECS} (got {}); \
@@ -129,6 +133,27 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn validate_mm_prefetch(config: &MmPrefetchConfig) -> Result<()> {
+    for (flag, value) in [
+        ("--mm-prefetch-timeout-secs", config.timeout_secs),
+        ("--mm-prefetch-max-image-bytes", config.max_image_bytes),
+        ("--mm-prefetch-max-request-bytes", config.max_request_bytes),
+        ("--mm-prefetch-max-images", config.max_images as u64),
+        ("--mm-prefetch-concurrency", config.concurrency as u64),
+        (
+            "--mm-prefetch-global-concurrency",
+            config.global_concurrency as u64,
+        ),
+        (
+            "--mm-prefetch-total-timeout-secs",
+            config.total_timeout_secs,
+        ),
+    ] {
+        ensure!(value > 0, "{flag} must be greater than zero");
+    }
+    Ok(())
 }
 
 fn validate_bucket_config(bucket_config: &BucketConfig) -> Result<()> {
@@ -255,6 +280,7 @@ mod tests {
             server: ServerConfig::default(),
             observability: ObservabilityConfig::default(),
             model: ModelConfig {
+                aliases: Vec::new(),
                 id: model_id.into(),
                 tokenizer_path: Some("/tmp/tok.json".into()),
                 disable_input_ids_forwarding: false,
@@ -263,6 +289,7 @@ mod tests {
                 decode_policy: DecodePolicyKind::PowerOfTwo,
                 dp_aware: false,
                 dp_rank_policy: Default::default(),
+                decode_dp_rank_policy: None,
                 bucket_config: None,
                 reorg_buckets: None,
                 reorg_admission: Default::default(),

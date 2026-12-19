@@ -37,11 +37,6 @@ def trailing_padding_used_len(
 class AttentionBackend(ABC):
     """Abstract class for attention backends."""
 
-    # For some attention backends, we allocate an output tensor before
-    # calling the custom op. When piecewise cudagraph is enabled, this
-    # makes sure the output tensor is allocated inside the cudagraph.
-    accept_output_buffer: bool = False
-
     @staticmethod
     @abstractmethod
     def get_enum() -> AttentionBackendEnum:
@@ -72,11 +67,6 @@ class AttentionBackend(ABC):
 
     @staticmethod
     @abstractmethod
-    def get_metadata_cls() -> type["AttentionMetadata"]:
-        raise NotImplementedError
-
-    @staticmethod
-    @abstractmethod
     def get_builder_cls() -> type["AttentionMetadataBuilder"]:
         return None
 
@@ -102,6 +92,46 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     ) -> AttentionMetadata:
         """Build attention metadata with on-device tensors."""
         raise NotImplementedError
+
+
+class UlyssesQKVFormat(ABC):
+    """The format an attention consumer takes its Ulysses-exchanged Q/K/V in.
+
+    A quantized kernel converts Q/K/V to its own operands right after the input
+    all-to-all. When that conversion can run on each rank's sequence shard and
+    give the same bytes, the exchange can carry the converted operands instead
+    of BF16. Contract: ``attend`` over the exchanged ``encode`` records returns
+    the bytes the impl's ``forward`` returns on the BF16 exchange. An
+    ``encode`` that needs statistics of the whole sequence (a max, which any
+    reduction order gives exactly) reduces them over ``group`` itself.
+    """
+
+    # bytes of one (token, head) record
+    record_bytes: int
+
+    @abstractmethod
+    def encode(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        """Write the [B, S_local, H, D] shards into ``out``.
+
+        ``out`` is uint8 [world, B * S_local, H / world, record_bytes]: block p
+        holds the heads rank p attends over.
+        """
+
+    @abstractmethod
+    def attend(self, received: torch.Tensor) -> torch.Tensor:
+        """Attend over uint8 [B, S, H / world, record_bytes] received records.
+
+        Returns the [B, S, H / world, D] output ``forward`` would return.
+        """
+
+    def exchange_output(self, output: torch.Tensor) -> torch.Tensor | None:
+        """Return ``attend``'s output to the sequence shards, [B, S / world, H, D].
+
+        None takes the BF16 output all-to-all.
+        """
+        return None
 
 
 class AttentionImpl(ABC, Generic[T]):
@@ -156,6 +186,33 @@ class AttentionImpl(ABC, Generic[T]):
         attn_metadata: T,
     ) -> torch.Tensor:
         raise NotImplementedError
+
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: T,
+    ) -> bool:
+        """Write what ``forward`` returns into ``out`` (any token stride), or with
+        ``out=None`` only answer; False, having written nothing, when this
+        backend cannot serve these inputs that way."""
+        return False
+
+    def ulysses_qkv_format(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        group,
+    ) -> UlyssesQKVFormat | None:
+        """The format to exchange these [B, S_local, H, D] shards in, or None for BF16.
+
+        Called on every rank with rank-consistent shapes; the answer must agree
+        across ``group``, since a format's ``encode`` may enter collectives.
+        """
+        return None
 
     def forward_varlen(
         self,

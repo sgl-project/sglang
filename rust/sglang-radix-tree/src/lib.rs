@@ -16,12 +16,35 @@
     clippy::useless_conversion
 )]
 
+mod cache_action;
 mod components;
 mod node;
 #[cfg(feature = "python-extension")]
-mod python_bindings;
+#[doc(hidden)]
+pub mod python_bindings;
 #[cfg(test)]
 #[path = "tests/test_utils.rs"]
 pub(crate) mod test_utils;
 mod unified_lru_list;
 mod unified_tree_core;
+
+#[cfg(feature = "python-extension")]
+#[doc(hidden)]
+pub use pyo3;
+
+pub use cache_action::{
+    BackupKV, CacheAction, CacheActions, FreeDeviceKV, RecoverSwaWithLockedFull,
+};
+pub use components::{
+    ComponentSet, ComponentType, FULL, Family, FullComponent, SWA, SwaComponent, TreeComponent,
+};
+pub use node::{
+    ChildKeyType, KeyNamespaceRef, Node, NodeAccessError, NodeId, NodeIdx_ as NodeIdx,
+    TreeCoreRuntimeError,
+};
+pub use unified_tree_core::{
+    CacheInitParams, CacheTransferPhase, DecLockRefParams, EvictLayer, EvictionStepResult,
+    IncLockRefResult, InsertCommitParams, InsertParams, InsertResult, InsertStepResult,
+    LRURefreshPhase, MatchPrefixParams, MatchResult, PoolTransfer, PoolTransferResult,
+    UnifiedTreeCore,
+};

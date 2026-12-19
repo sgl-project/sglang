@@ -1,9 +1,8 @@
 import os
 import unittest
-from types import SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
@@ -15,7 +14,7 @@ from sglang.test.test_utils import (
 
 QWEN3_8B_MODEL_PATH = "Qwen/Qwen3-8B"
 
-register_cuda_ci(est_time=125, stage="base-c", runner_config="4-gpu-gb300")
+register_cuda_ci(est_time=95, stage="base-c", runner_config="4-gpu-gb300")
 
 # Keep rendezvous ports below the ephemeral range on the 4-GPU GB300 runner.
 NCCL_PORT_BASE = DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 120
@@ -49,6 +48,7 @@ class TestDisaggregationMooncakeAARCH64Accuracy(PDDisaggregationServerBase):
     def start_prefill(cls):
         prefill_args = [
             "--trust-remote-code",
+            "--disable-flashinfer-autotune",
             "--disaggregation-mode",
             "prefill",
             "--disaggregation-bootstrap-port",
@@ -70,6 +70,7 @@ class TestDisaggregationMooncakeAARCH64Accuracy(PDDisaggregationServerBase):
     def start_decode(cls):
         decode_args = [
             "--trust-remote-code",
+            "--disable-flashinfer-autotune",
             "--disaggregation-mode",
             "decode",
             "--disaggregation-bootstrap-port",
@@ -90,15 +91,7 @@ class TestDisaggregationMooncakeAARCH64Accuracy(PDDisaggregationServerBase):
         )
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"Evaluation metrics: {metrics}")
 

@@ -14,13 +14,15 @@ offload -- goes through the regular transformer load path.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.quantization import ONLINE_QUANTIZATIONS
 from sglang.multimodal_gen.runtime.loader.fsdp_load import maybe_load_fsdp_model
 from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
     comfy_quant_key_filter,
@@ -75,13 +77,20 @@ class ComfyUICheckpointSpec:
     quant_markers: Callable[[list[str]], dict[str, dict[str, Any]]] | None = None
     # Drops checkpoint keys that are not DiT weights (e.g. all-in-one files).
     checkpoint_key_filter: Callable[[str], bool] | None = None
+    # convert_weights for GGUF files, whose quantized tensors arrive packed:
+    # it may only split, reorder or concatenate whole rows.
+    gguf_convert_weights: Callable[[WeightIterator, Any], WeightIterator] | None = None
+    # Matches a tensor name that only this naming uses, so a GGUF passed with
+    # --transformer-weights-path to the native pipeline is read with this spec.
+    gguf_name_pattern: str | None = None
 
-
-# Methods whose no-arg config quantizes BF16 weights after loading.
-_ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8"})
 
 _SPEC_REGISTRY: dict[str, ComfyUICheckpointSpec] = {}
-_SPECS_DISCOVERED = False
+
+
+# Per-layer comfy_quant formats verified on the H3 single-file path: Comfy-Org's
+# int8_convrot and fp8_scaled files. Their w6a8_int8 file has no SGLD kernel.
+_H3_SERIALIZED_FORMATS = frozenset({"int8_tensorwise", "float8_e4m3fn"})
 
 
 def register_comfyui_checkpoint(
@@ -90,33 +99,45 @@ def register_comfyui_checkpoint(
     _SPEC_REGISTRY[pipeline_name] = spec
 
 
-def _discover_checkpoint_specs() -> None:
-    global _SPECS_DISCOVERED
-    if _SPECS_DISCOVERED:
-        return
-    _SPECS_DISCOVERED = True
-    from sglang.multimodal_gen.runtime.loader.comfyui_checkpoints import (  # noqa: F401
-        flux,
-        minimax_h3,
-        qwen_image,
-        qwen_image21,
-        zimage,
-    )
-
-
 def get_comfyui_checkpoint_spec(pipeline_name: str) -> ComfyUICheckpointSpec | None:
-    _discover_checkpoint_specs()
     return _SPEC_REGISTRY.get(pipeline_name)
 
 
 def get_registered_comfyui_pipeline_names() -> list[str]:
-    _discover_checkpoint_specs()
     return sorted(_SPEC_REGISTRY)
 
 
+def find_gguf_naming_spec(
+    dit_cls_name: str, tensor_names: Iterable[str]
+) -> ComfyUICheckpointSpec | None:
+    """Return the spec whose naming a GGUF for ``dit_cls_name`` uses, if any."""
+    candidates = [
+        spec
+        for spec in _SPEC_REGISTRY.values()
+        if spec.dit_cls_name == dit_cls_name and spec.gguf_name_pattern
+    ]
+    if not candidates:
+        return None
+    names = list(tensor_names)
+    for spec in candidates:
+        pattern = re.compile(spec.gguf_name_pattern)
+        if any(pattern.search(name) for name in names):
+            return spec
+    return None
+
+
+def effective_param_names_mapping(
+    spec: ComfyUICheckpointSpec, config_mapping: dict | None
+) -> dict:
+    mapping = dict(spec.param_names_mapping)
+    if spec.inherit_config_mapping:
+        mapping = {**(config_mapping or {}), **mapping}
+    return mapping
+
+
 def is_comfyui_single_file(model_path: str) -> bool:
-    """ComfyUI ships DiTs as one safetensors file with no model_index.json."""
-    return os.path.isfile(model_path) and model_path.endswith(".safetensors")
+    """ComfyUI ships DiTs as one safetensors or GGUF file with no model_index.json."""
+    return os.path.isfile(model_path) and model_path.endswith((".safetensors", ".gguf"))
 
 
 def _load_comfyui_gguf_transformer(
@@ -130,8 +151,8 @@ def _load_comfyui_gguf_transformer(
 ):
     from sglang.multimodal_gen.runtime.layers.quantization.gguf import GGUFConfig
     from sglang.multimodal_gen.runtime.loader.gguf_weights import (
-        gguf_weights_iterator,
-        read_gguf_tensor_meta,
+        build_gguf_runtime_layout,
+        gguf_runtime_weights,
     )
     from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
         validate_minimax_h3_checkpoint_variant,
@@ -146,7 +167,14 @@ def _load_comfyui_gguf_transformer(
             [gguf_file], str(server_args.model_variant or "fl2va")
         )
 
-    tensor_meta = read_gguf_tensor_meta(gguf_file)
+    # Quant lookup and weight loading must both see runtime names.
+    layout = build_gguf_runtime_layout(
+        gguf_file,
+        mapping,
+        convert=spec.gguf_convert_weights,
+        convert_context=dit_config,
+    )
+    tensor_meta = layout.tensor_meta
     curve = tensor_meta.get("adaln_t_table")
     if curve is not None:
         if curve.is_quantized or len(curve.logical_shape) != 2:
@@ -188,7 +216,7 @@ def _load_comfyui_gguf_transformer(
             reduce_dtype=torch.float32,
             output_dtype=None,
             strict=False,
-            weights_iterator=gguf_weights_iterator(gguf_file, tensor_meta),
+            weights_iterator=gguf_runtime_weights(layout, quant_config.selected),
         )
     finally:
         model_cls.param_names_mapping = original_mapping
@@ -206,11 +234,11 @@ def _resolve_online_quant_spec(
         resolve_transformer_quant_load_spec,
     )
 
-    if server_args.quantization not in _ONLINE_QUANTIZATIONS:
+    if server_args.quantization not in ONLINE_QUANTIZATIONS:
         raise ValueError(
             f"--quantization {server_args.quantization} needs a pre-quantized "
             "checkpoint; a BF16 ComfyUI file can only be quantized online with "
-            f"one of {sorted(_ONLINE_QUANTIZATIONS)}"
+            f"one of {sorted(ONLINE_QUANTIZATIONS)}"
         )
     return resolve_transformer_quant_load_spec(
         hf_config={},
@@ -266,12 +294,9 @@ def load_comfyui_transformer(
 
     model_path = pipeline.model_path
     dit_config = spec.build_dit_config(server_args)
-    mapping = dict(spec.param_names_mapping)
-    if spec.inherit_config_mapping:
-        mapping = {
-            **(dit_config.arch_config.param_names_mapping or {}),
-            **mapping,
-        }
+    mapping = effective_param_names_mapping(
+        spec, dit_config.arch_config.param_names_mapping
+    )
     dit_config.arch_config.param_names_mapping = mapping
 
     model_cls, _ = ModelRegistry.resolve_model_cls(spec.dit_cls_name)
@@ -283,6 +308,9 @@ def load_comfyui_transformer(
     )
 
     gguf_file = resolve_transformer_gguf_to_load(server_args, "transformer")
+    if gguf_file is None and model_path.endswith(".gguf"):
+        # A GGUF unet picked in ComfyUI is the model path itself.
+        gguf_file = model_path
     if gguf_file is not None:
         model = _load_comfyui_gguf_transformer(
             model_cls=model_cls,
@@ -317,12 +345,14 @@ def load_comfyui_transformer(
                     [model_path]
                 )
             if layer_markers:
-                if not spec.quant_markers and any(
-                    marker.get("format") != "int8_tensorwise"
-                    for marker in layer_markers.values()
-                ):
+                unsupported = {
+                    str(marker.get("format")) for marker in layer_markers.values()
+                } - _H3_SERIALIZED_FORMATS
+                if not spec.quant_markers and unsupported:
                     raise ValueError(
-                        "ComfyUI H3 integrated mode currently supports serialized INT8 ConvRot quantization"
+                        "ComfyUI H3 integrated mode supports serialized "
+                        f"{', '.join(sorted(_H3_SERIALIZED_FORMATS))} layers, not "
+                        f"{', '.join(sorted(unsupported))}"
                     )
                 if (
                     server_args.quantization is not None

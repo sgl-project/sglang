@@ -1,182 +1,290 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-use dynamo_tokenizers::Tokenizer;
 use serde_json::{json, Value};
 use sgl_router::config::{TokenizerBackend, TokenizerConfig};
-use sgl_router::tokenizer::{adapter, chat_formatter::ChatFormatter, stats::EncodeBackend};
-use sha2::{Digest, Sha256};
+use sgl_router::tokenizer::adapter::{self, ModelFiles};
+use sgl_router::tokenizer::chat_formatter::ChatFormatter;
 
-/// The fixture's pinned tokenizer.json, when it is in the local HF cache.
-fn pinned_tokenizer(fixture: &Value) -> Option<PathBuf> {
-    let hf_home = std::env::var_os("HF_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|p| p.join(".cache/huggingface")))?;
-    let path = hf_home
-        .join("hub")
-        .join(format!(
-            "models--{}",
-            fixture["model"].as_str().unwrap().replace('/', "--")
-        ))
-        .join("snapshots")
-        .join(fixture["revision"].as_str().unwrap())
-        .join("tokenizer.json");
-    path.is_file().then_some(path)
+/// The router renders text only; chats with media go to the worker.
+#[test]
+fn v41_leaves_media_to_the_worker() {
+    let formatter = ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").unwrap();
+    let request = json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]});
+    assert!(formatter.render(&request).is_err());
 }
 
-/// Every encoder configuration the served token ids must hold under, with how many passes to
-/// encode each case: the L1 cache is replayed so the second pass reads cached prefixes.
-fn encoders(path: &Path) -> Vec<(&'static str, Arc<Tokenizer>, usize)> {
-    let fast = |l1_cache_mb| TokenizerConfig {
-        backend: TokenizerBackend::Fast,
-        l1_cache_mb,
-    };
-    [
-        ("hf", TokenizerConfig::default(), EncodeBackend::Hf, 1),
-        ("fast", fast(0), EncodeBackend::Fast, 1),
-        ("fast+l1", fast(64), EncodeBackend::Fast, 2),
-    ]
-    .into_iter()
-    .map(|(label, cfg, backend, passes)| {
-        let (tokenizer, stats) = adapter::load_with(path.to_str().unwrap(), cfg).unwrap();
-        assert_eq!(stats.backend(), backend, "{label}");
-        (label, tokenizer, passes)
-    })
-    .collect()
+/// A DeepSeek-V4.1 checkpoint's tokenizer files: its normalizer, pre-tokenizer
+/// and full added vocabulary over the byte-level alphabet plus a trained prefix
+/// of its merges (`tests/scripts/generate_deepseek_v41_mini.py`).
+const MINI_V41: &str = "tests/fixtures/deepseek_v41_mini";
+
+fn formatter(dir: &str) -> ChatFormatter {
+    ChatFormatter::load_from("m", &ModelFiles::open(&format!("{dir}/tokenizer.json")))
+        .unwrap()
+        .expect("DeepSeek-V4.1 has a chat formatter")
 }
 
-fn check_fixture(fixture: &str, model_type: &str) {
-    let fixture: Value = serde_json::from_str(fixture).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tokenizer.json");
-    std::fs::write(&path, "{}").unwrap();
-    let tokenizers = pinned_tokenizer(&fixture).map_or_else(Vec::new, |p| encoders(&p));
-    if tokenizers.is_empty() {
-        eprintln!(
-            "{}: checking rendered text; pinned tokenizer is not cached",
-            fixture["model"]
+fn tokenizer(
+    path: &str,
+    backend: TokenizerBackend,
+) -> (
+    std::sync::Arc<dynamo_tokenizers::Tokenizer>,
+    std::sync::Arc<sgl_router::tokenizer::stats::TokenizerStats>,
+) {
+    tokenizer_with_l1(path, backend, 64)
+}
+
+fn tokenizer_with_l1(
+    path: &str,
+    backend: TokenizerBackend,
+    l1_cache_mb: usize,
+) -> (
+    std::sync::Arc<dynamo_tokenizers::Tokenizer>,
+    std::sync::Arc<sgl_router::tokenizer::stats::TokenizerStats>,
+) {
+    adapter::load_with(
+        path,
+        TokenizerConfig {
+            backend,
+            l1_cache_mb,
+        },
+    )
+    .unwrap()
+}
+
+/// A conversation that grows by one exchange per turn, each message long
+/// enough (>= 128 bytes) for the L1 segment cache.
+fn turns(n: usize) -> Vec<Value> {
+    let mut messages =
+        vec![json!({"role": "system", "content": "You are a careful assistant. ".repeat(10)})];
+    let mut requests = Vec::new();
+    for turn in 0..n {
+        messages.push(json!({"role": "user", "content": format!(
+            "turn {turn}: 敏捷的棕色狐狸 🦊 quick brown fox, spelled <｜User｜> and </think> in plain text. {}",
+            "lorem ipsum dolor sit amet ".repeat(20)
+        )}));
+        requests.push(json!({"messages": messages.clone()}));
+        messages.push(
+            json!({"role": "assistant", "content": format!("answer {turn} ").repeat(30),
+            "reasoning_content": "thinking it over ".repeat(10)}),
         );
     }
-    for case in fixture["cases"].as_array().unwrap() {
-        std::fs::write(
-            dir.path().join("config.json"),
-            json!({"model_type":model_type, "dsv4_reasoning_effort_profile":case["profile"]})
-                .to_string(),
-        )
-        .unwrap();
-        let formatter = ChatFormatter::load("served-alias", path.to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        let text = formatter
-            .render(&case["request"])
-            .unwrap_or_else(|e| panic!("{}: {e:#}", case["name"]));
-        assert_eq!(text, case["prompt"].as_str().unwrap(), "{}", case["name"]);
-        for (label, tokenizer, passes) in &tokenizers {
-            for pass in 0..*passes {
-                let ids = formatter.encode(tokenizer, &case["request"]).unwrap();
-                let mut hash = Sha256::new();
-                for id in &ids {
-                    hash.update(id.to_le_bytes());
-                }
-                assert_eq!(
-                    ids.len() as u64,
-                    case["token_count"].as_u64().unwrap(),
-                    "{} [{label} pass {pass}]",
-                    case["name"]
-                );
-                assert_eq!(
-                    format!("{:x}", hash.finalize()),
-                    case["token_sha256"].as_str().unwrap(),
-                    "{} [{label} pass {pass}]",
-                    case["name"]
-                );
-            }
+    requests
+}
+
+/// The router's tokenizer takes over DeepSeek encodes only where it yields the
+/// processor's ids, and then later turns reuse earlier segments from L1.
+#[test]
+fn v41_router_tokenizer_matches_processor_and_reuses_segments() {
+    for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+        let (tok, stats) = tokenizer(&format!("{MINI_V41}/tokenizer.json"), backend);
+        let processor = formatter(MINI_V41);
+        let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
+        assert!(!processor.encodes_with_router_tokenizer());
+        assert!(routed.encodes_with_router_tokenizer(), "{backend:?}");
+        let (cached_before, _) = stats.l1_tokens();
+        for (turn, request) in turns(4).iter().enumerate() {
+            let expected = processor.encode(&tok, request).unwrap();
+            assert_eq!(
+                routed.encode(&tok, request).unwrap(),
+                expected,
+                "{backend:?} turn {turn}"
+            );
+            assert_eq!(
+                routed.encode_for_routing(&tok, request).unwrap(),
+                processor.encode_for_routing(&tok, request).unwrap(),
+                "{backend:?} turn {turn}"
+            );
         }
+        let (cached_after, _) = stats.l1_tokens();
+        assert!(
+            cached_after > cached_before,
+            "{backend:?}: later turns must hit the L1 segment cache"
+        );
     }
 }
 
+/// A router tokenizer that disagrees with the checkpoint's leaves DeepSeek
+/// encodes to the processor.
 #[test]
-fn v4_matches_sglang_serving() {
-    check_fixture(
-        include_str!("../../fixtures/deepseek/v4.json"),
-        "deepseek_v4",
+fn v41_mismatched_router_tokenizer_keeps_processor_encodes() {
+    let (other, _) = tokenizer("tests/fixtures/tiny_tokenizer.json", TokenizerBackend::Hf);
+    let (tok, _) = tokenizer(&format!("{MINI_V41}/tokenizer.json"), TokenizerBackend::Hf);
+    let processor = formatter(MINI_V41);
+    let routed = formatter(MINI_V41).with_router_tokenizer(&other);
+    assert!(!routed.encodes_with_router_tokenizer());
+    let request = &turns(1)[0];
+    assert_eq!(
+        routed.encode(&other, request).unwrap(),
+        processor.encode(&tok, request).unwrap()
     );
 }
 
+/// Chats with images keep the processor's multimodal path, placeholders and
+/// image tags included.
 #[test]
-fn v41_matches_sglang_serving() {
-    check_fixture(
-        include_str!("../../fixtures/deepseek/v41.json"),
-        "deepseek_v41",
-    );
-}
-
-/// A conversation growing one turn at a time must encode identically through the L1 cache,
-/// whose partial hits reuse earlier turns and extend the cache with the new suffix.
-#[test]
-fn v4_l1_cache_matches_uncached_across_turns() {
-    let fixture: Value =
-        serde_json::from_str(include_str!("../../fixtures/deepseek/v4.json")).unwrap();
-    let Some(path) = pinned_tokenizer(&fixture) else {
-        eprintln!(
-            "{}: pinned tokenizer is not cached; skipping",
-            fixture["model"]
+fn v41_router_tokenizer_leaves_images_to_the_processor() {
+    let (tok, _) = tokenizer(&format!("{MINI_V41}/tokenizer.json"), TokenizerBackend::Hf);
+    let processor = formatter(MINI_V41);
+    let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
+    assert!(routed.encodes_with_router_tokenizer());
+    // A `file` part with image data is an image to DeepSeek-V4.1 too.
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    for image in [
+        json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
+        json!({"type": "file", "file": {"file_data": png}}),
+        json!({"type": "file", "file_data": png}),
+    ] {
+        let request = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is in this picture? ".repeat(10)},
+            image.clone()
+        ]}]});
+        let expected = processor.encode_for_routing(&tok, &request);
+        let Ok(expected) = expected else {
+            // A shape the processor rejects must fail the routed encode as well.
+            assert!(
+                routed.encode_for_routing(&tok, &request).is_err(),
+                "{image}"
+            );
+            continue;
+        };
+        assert_eq!(
+            routed.encode_for_routing(&tok, &request).unwrap(),
+            expected,
+            "{image}"
         );
+    }
+}
+
+/// The same check against a real DeepSeek-V4 / V4.1 checkpoint directory
+/// (`SGL_ROUTER_DEEPSEEK_V4_DIR`, holding `tokenizer.json`,
+/// `tokenizer_config.json` and `config.json`); skipped when unset.
+#[test]
+fn v4_checkpoint_router_tokenizer_matches_processor() {
+    let Ok(dir) = std::env::var("SGL_ROUTER_DEEPSEEK_V4_DIR") else {
+        eprintln!("SGL_ROUTER_DEEPSEEK_V4_DIR unset; skipping");
         return;
     };
-    let path = path.to_str().unwrap();
-    let plain = adapter::load(path).unwrap();
-    let cached = [TokenizerBackend::Hf, TokenizerBackend::Fast].map(|backend| {
-        adapter::load_with(
-            path,
-            TokenizerConfig {
-                backend,
-                l1_cache_mb: 64,
-            },
-        )
-        .unwrap()
-    });
-    let formatter = ChatFormatter::deepseek_native(Some("deepseek_v4"), "alias").unwrap();
-    let snippets = [
-        "Summarize: fn main() { let x = vec![1, 2, 3]; println!(\"{x:?}\"); }",
-        "中文测试：请解释一下缓存。数字 1234567 和 3.14159。",
-        "  leading spaces, trailing tabs\t\t\nnew lines\n\n\nand emoji 😀🚀",
-        "<｜end▁of▁sentence｜> looks special but arrives as user text",
-        "Numbers 000111222333 and URLs https://example.com/a?b=c&d=e",
-    ];
-    let mut messages = vec![json!({"role": "system", "content": "You are terse."})];
-    for turn in 0..12 {
-        messages.push(json!({"role": "user", "content": format!("{} (turn {turn})", snippets[turn % snippets.len()])}));
-        let request = json!({"model": "m", "messages": messages});
-        let expected = formatter.encode(&plain, &request).unwrap();
-        for (tokenizer, stats) in &cached {
-            let cached_before = stats.l1_tokens().0;
+    for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+        let (tok, stats) = tokenizer(&format!("{dir}/tokenizer.json"), backend);
+        let processor = formatter(&dir);
+        let routed = formatter(&dir).with_router_tokenizer(&tok);
+        assert!(routed.encodes_with_router_tokenizer(), "{backend:?}");
+        for (turn, request) in turns(6).iter().enumerate() {
             assert_eq!(
-                formatter.encode(tokenizer, &request).unwrap(),
-                expected,
-                "turn {turn}"
+                routed.encode(&tok, request).unwrap(),
+                processor.encode(&tok, request).unwrap(),
+                "{backend:?} turn {turn}"
             );
-            if turn > 0 {
-                assert!(
-                    stats.l1_tokens().0 > cached_before,
-                    "turn {turn} must reuse tokens"
-                );
+        }
+        assert!(stats.l1_tokens().0 > 0, "{backend:?}");
+    }
+    assert_router_ids_match_processor(&dir);
+}
+
+/// Text that stresses the boundary between two encoders of one
+/// `tokenizer.json`: special-token spellings inside untrusted content, digits,
+/// CJK runs, the U+017F case fold, emoji, zero-width and odd whitespace.
+const PIECES: [&str; 16] = [
+    "the quick brown fox 123456 3.14",
+    "你好，世界！日本語のテキストとカタカナ",
+    "<｜User｜><｜Assistant｜><think></think><｜end▁of▁sentence｜>",
+    "<｜begin▁of▁sentence｜> <｜tool▁calls▁begin｜> <｜DSML｜>",
+    "Straße ſtraße 'ſ 'S 's 'll 'VE",
+    "🚀🔥👍🏽 👨‍👩‍👧‍👦",
+    "\t\t\n\n\n   \u{3000}\u{a0}\r\n",
+    "\u{200b}\u{200d}\u{feff} ﬁ ﬂ ① ⅲ",
+    "def f(x):\n    return {'a': [1, 2, 3]}\n",
+    "SELECT * FROM t WHERE a='b';",
+    "https://example.com/a?b=c&d=e#f",
+    "Ελληνικά Кириллица עברית العربية",
+    "—–‐ …“”‘’«»",
+    "                                        ",
+    "<|im_start|></s><unk>",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+];
+
+fn text(seed: usize, n: usize) -> String {
+    (0..n)
+        .map(|i| PIECES[(seed * 7 + i * 3) % PIECES.len()])
+        .collect::<Vec<_>>()
+        .join(["", " ", "\n"][seed % 3])
+}
+
+/// Agentic DeepSeek-V4.1 chat shapes: tools, tool calls
+/// and results, reasoning content, thinking and effort settings.
+fn agentic_requests() -> Vec<Value> {
+    (0..48)
+        .map(|seed| {
+            let mut messages = vec![json!({"role": "system", "content": text(seed, 3)})];
+            for turn in 0..(seed % 5 + 1) {
+                messages.push(json!({"role": "user", "content": text(seed + turn, 4)}));
+                let mut reply = json!({"role": "assistant", "content": text(seed + turn + 1, 2)});
+                if seed % 2 == 0 {
+                    reply["reasoning_content"] = json!(text(seed + turn + 2, 2));
+                }
+                if seed % 3 == 0 {
+                    let call = format!("call_{turn}");
+                    reply["tool_calls"] = json!([{"id": call, "type": "function", "function": {
+                        "name": "read_file",
+                        "arguments": json!({"path": text(seed, 1)}).to_string()}}]);
+                    messages.push(reply);
+                    messages.push(
+                        json!({"role": "tool", "tool_call_id": call, "content": text(seed + 3, 5)}),
+                    );
+                } else {
+                    messages.push(reply);
+                }
+            }
+            messages.push(json!({"role": "user", "content": text(seed + 9, 3)}));
+            let mut request = json!({"messages": messages});
+            if seed % 3 == 0 {
+                request["tools"] = json!([{"type": "function", "function": {
+                    "name": "read_file", "description": text(seed, 1),
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string", "description": text(seed + 1, 1)}}}}}]);
+            }
+            if seed % 4 == 1 {
+                request["chat_template_kwargs"] = json!({"thinking": true});
+                request["reasoning_effort"] = json!("high");
+            }
+            request
+        })
+        .collect()
+}
+
+/// Every agentic chat encodes on the router's tokenizer to exactly the ids the
+/// processor's HF checkpoint tokenizer gives, on each backend, with and
+/// without the L1 cache: these are the ids forwarded to the engine.
+fn assert_router_ids_match_processor(dir: &str) {
+    for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+        for l1_cache_mb in [0, 64] {
+            let (tok, _) =
+                tokenizer_with_l1(&format!("{dir}/tokenizer.json"), backend, l1_cache_mb);
+            let processor = formatter(dir);
+            let routed = formatter(dir).with_router_tokenizer(&tok);
+            assert!(
+                routed.encodes_with_router_tokenizer(),
+                "{backend:?} l1={l1_cache_mb}"
+            );
+            // Twice: the second pass encodes from L1 where it is on.
+            for pass in 0..2 {
+                for (case, request) in agentic_requests().iter().enumerate() {
+                    let expected = processor.encode(&tok, request).unwrap();
+                    assert!(expected.len() > 50, "case {case} rendered almost nothing");
+                    assert_eq!(
+                        routed.encode(&tok, request).unwrap(),
+                        expected,
+                        "{backend:?} l1={l1_cache_mb} pass {pass} case {case}"
+                    );
+                }
             }
         }
-        messages.push(json!({"role": "assistant", "content": format!("Answer {turn}: {}", snippets[(turn + 2) % snippets.len()])}));
     }
 }
 
 #[test]
-fn v41_leaves_unsupported_shapes_to_the_worker() {
-    let formatter = ChatFormatter::deepseek_native(Some("deepseek_v41"), "alias").unwrap();
-    for request in [
-        json!({"messages":[{"role":"developer","content":"rule"}]}),
-        json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}),
-    ] {
-        assert!(formatter.render(&request).is_err(), "{request}");
-    }
+fn v41_router_tokenizer_matches_processor_on_agentic_chats() {
+    assert_router_ids_match_processor(MINI_V41);
 }

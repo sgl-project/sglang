@@ -1,4 +1,3 @@
-import logging
 import math
 from functools import lru_cache
 from typing import Optional
@@ -7,21 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-logger = logging.getLogger(__name__)
-
 # This module is imported during model-registry discovery. Keep it free of
 # TileLang imports so discovery does not load TileLang's native CUDA stubs.
-
-FP8 = "float8_e4m3"
-BF16 = "bfloat16"
-FP32 = "float32"
-INT32 = "int32"
-
-
-def _yarn_get_mscale(scale: float = 1.0, mscale: float = 1.0) -> float:
-    if scale <= 1:
-        return 1.0
-    return 0.1 * mscale * math.log(scale) + 1.0
 
 
 @lru_cache(2)
@@ -272,7 +258,6 @@ def apply_rotary_emb_flat_kernel(
 
 # Use the batched / contiguous-load rope kernels (faster, coalesced) instead of the
 # per-token kernel. Default OFF; DeepseekV4 enables it via set_batched_rope(True).
-# The env var SGLANG_ROPE_BATCHED=1 still works as an override.
 _USE_BATCHED_ROPE: bool = False
 
 
@@ -288,14 +273,17 @@ def apply_rotary_emb_triton(
     inverse: bool = False,
 ) -> torch.Tensor:
 
-    if _USE_BATCHED_ROPE:
-        is_3d = x.ndim == 3
-        if is_3d:
-            batch_size, n_heads, rope_dim = x.shape
-        else:
-            batch_size, rope_dim = x.shape
-            n_heads = 1
-        freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    batched = _USE_BATCHED_ROPE
+    is_3d = x.ndim == 3
+    if is_3d:
+        batch_size, n_heads, rope_dim = x.shape
+    else:
+        batch_size, rope_dim = x.shape
+        n_heads = 1
+
+    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+
+    if batched:
         if positions is not None:
             assert positions.shape == (batch_size,)
         else:
@@ -354,61 +342,35 @@ def apply_rotary_emb_triton(
         )
         return x
 
-    is_3d = x.ndim == 3
-
-    if is_3d:
-        batch_size, n_heads, rope_dim = x.shape
-    else:
-        batch_size, rope_dim = x.shape
-        n_heads = 1
-
-    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
-
     BLOCK_SIZE = 128
 
     num_blocks_dim = triton.cdiv(rope_dim // 2, BLOCK_SIZE)
-    grid = (batch_size, n_heads if is_3d else 1, num_blocks_dim)
+    grid = (batch_size, n_heads, num_blocks_dim)
 
     if positions is not None:
         assert positions.shape == (batch_size,), (
             f"positions shape {positions.shape} != ({batch_size},)"
-        )
-
-        apply_rotary_emb_triton_kernel[grid](
-            x,
-            freqs_real,
-            positions,
-            rope_dim,
-            x.stride(0),
-            x.stride(1) if is_3d else 0,
-            x.stride(-1),
-            freqs_real.stride(0),
-            freqs_real.stride(1),
-            USE_POS=True,
-            IS_INVERSE=inverse,
-            IS_3D=is_3d,
-            BLOCK_SIZE=BLOCK_SIZE,
         )
     else:
         assert freqs_real.shape[0] == batch_size, (
             f"freqs_cis batch size {freqs_real.shape[0]} != x batch size {batch_size}"
         )
 
-        apply_rotary_emb_triton_kernel[grid](
-            x,
-            freqs_real,
-            None,
-            rope_dim,
-            x.stride(0),
-            x.stride(1) if is_3d else 0,
-            x.stride(-1),
-            freqs_real.stride(0),
-            freqs_real.stride(1),
-            USE_POS=False,
-            IS_INVERSE=inverse,
-            IS_3D=is_3d,
-            BLOCK_SIZE=BLOCK_SIZE,
-        )
+    apply_rotary_emb_triton_kernel[grid](
+        x,
+        freqs_real,
+        positions,
+        rope_dim,
+        x.stride(0),
+        x.stride(1) if is_3d else 0,
+        x.stride(-1),
+        freqs_real.stride(0),
+        freqs_real.stride(1),
+        USE_POS=positions is not None,
+        IS_INVERSE=inverse,
+        IS_3D=is_3d,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
 
     return x
 

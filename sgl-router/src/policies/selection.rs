@@ -947,7 +947,10 @@ mod tests {
                 best_prefix_blocks: matches.iter().map(|(_, blocks)| *blocks).max().unwrap_or(0),
             },
             query_blocks,
+            pending_winners: Vec::new(),
             block_hashes: None,
+            media_hashes: None,
+            media_winners: Vec::new(),
         }
     }
 
@@ -1533,6 +1536,7 @@ mod tests {
                         total_prefill_uncached_tokens: 0,
                         total_prefill_busy_us: 0,
                     }),
+                    telemetry: None,
                 };
                 table.set(&worker.url, dp_rank, load, now);
             }

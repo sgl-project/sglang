@@ -27,6 +27,7 @@ logger = init_logger(__name__)
 
 class AttentionBackendEnum(enum.Enum):
     FA2 = enum.auto()
+    FLASHINFER_FA2 = enum.auto()
     FA = enum.auto()
     SLIDING_TILE_ATTN = enum.auto()
     TORCH_SDPA = enum.auto()
@@ -42,9 +43,11 @@ class AttentionBackendEnum(enum.Enum):
     VMOBA_ATTN = enum.auto()
     AITER = enum.auto()
     AITER_SAGE = enum.auto()
+    AITER_QUANT = enum.auto()
     SLA_ATTN = enum.auto()
     SAGE_SLA_ATTN = enum.auto()
     LASER_ATTN = enum.auto()
+    ASCEND_SPARSE_ATTN = enum.auto()
     BLOCK_SPARSE_ATTN = enum.auto()
     RAIN_FUSION_ATTN = enum.auto()
     SOL_ATTN = enum.auto()
@@ -52,6 +55,7 @@ class AttentionBackendEnum(enum.Enum):
     CUBE_SPARSE_ATTN = enum.auto()
     FP8_FA_SM120 = enum.auto()
     NO_ATTENTION = enum.auto()
+    AMX_ATTN = enum.auto()
 
     def __str__(self):
         return self.name.lower()
@@ -71,6 +75,7 @@ class AttentionBackendEnum(enum.Enum):
             AttentionBackendEnum.LASER_ATTN,
             AttentionBackendEnum.BLOCK_SPARSE_ATTN,
             AttentionBackendEnum.RAIN_FUSION_ATTN,
+            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
             AttentionBackendEnum.SOL_ATTN,
             AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
             AttentionBackendEnum.CUBE_SPARSE_ATTN,
@@ -475,6 +480,12 @@ class Platform:
         Return the available memory in GiB.
         """
         raise NotImplementedError
+
+    @classmethod
+    def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
+        """Return the available memory in GiB, read without creating a device
+        context where the platform can; otherwise as get_available_gpu_memory."""
+        return cls.get_available_gpu_memory(device_id=device_id, empty_cache=False)
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:

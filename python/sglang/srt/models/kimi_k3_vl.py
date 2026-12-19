@@ -36,10 +36,11 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.models.kimi_vl_moonvit import tpool_patch_merger
 from sglang.srt.multimodal.mm_utils import concat_or_single
 from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import get_bool_env_var, is_hip, print_info_once
+from sglang.srt.utils import is_hip, print_info_once
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.ops.triton.conv.conv2d import conv2d as aiter_conv2d
@@ -198,9 +199,9 @@ class Learnable2DInterpPosEmbDividedFixed(nn.Module):
         self.weight = nn.Parameter(torch.empty(height, width, dim))
         self.register_buffer(
             "time_weight",
-            torch.from_numpy(get_1d_sincos_pos_embed(dim, num_frames))
-            .float()
-            .unsqueeze(1),
+            torch.tensor(
+                get_1d_sincos_pos_embed(dim, num_frames), dtype=torch.float32
+            ).unsqueeze(1),
             persistent=False,
         )
 
@@ -425,15 +426,13 @@ class MoonViTEncoderLayer(nn.Module):
             implementation_backends = ()
         else:
             implementation_backends = (attention_backend,)
-        self.attention_backend_impls = nn.ModuleDict(
-            {
-                backend: QKV_BACKEND_IMPL[backend](
-                    use_data_parallel=True,
-                    workspace_buffer=attention_workspace,
-                )
-                for backend in implementation_backends
-            }
-        )
+        self.attention_backend_impls: dict[str, nn.Module] = {
+            backend: QKV_BACKEND_IMPL[backend](
+                use_data_parallel=True,
+                workspace_buffer=attention_workspace,
+            )
+            for backend in implementation_backends
+        }
 
     def _attention(
         self,
