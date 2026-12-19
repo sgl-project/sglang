@@ -39,6 +39,7 @@ _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
 _GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_BACKEND = "sglang.srt.layers.attention.linear.gdn_backend"
 DRAFT_TOKENS = 8
 
 
@@ -243,6 +244,9 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
         is_draft_worker=False,
         dflash=False,
         speculative=True,
+        mixed_chunk=True,
+        streaming_session=False,
+        mlp_sync=False,
     ):
         state_type = MambaPool.SpeculativeState if speculative else MambaPool.State
         pool.mamba_cache = state_type.__new__(state_type)
@@ -253,6 +257,17 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 "sglang.srt.speculative.spec_utils.gdn_ring_commit_leaves_history",
                 return_value=leaves_history,
             ),
+            patch(
+                f"{_GDN_BACKEND}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=mixed_chunk),
+            ),
+            patch(
+                f"{_GDN_BACKEND}.get_serving",
+                return_value=SimpleNamespace(
+                    enable_streaming_session=streaming_session
+                ),
+            ),
+            patch(f"{_GDN_BACKEND}.require_mlp_sync", return_value=mlp_sync),
             patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
         ):
             self._backend(pool, is_draft_worker, dflash)._fold_pending_spec_ring(
@@ -273,6 +288,20 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 )
                 self.assertEqual(kwargs["replay_indices"].tolist(), [12, 15, 13, 17])
                 self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
+
+    def test_skips_only_where_no_extend_row_can_have_decoded(self):
+        """Mixed chunking and streaming sessions bring decoded rows into an
+        extend; without either, one rank extends only fresh prefills."""
+        off = dict(mixed_chunk=False, streaming_session=False)
+        self._fold(_gdn_pool(), **off).assert_not_called()
+        for name, overrides in (
+            ("mixed_chunk", dict(off, mixed_chunk=True)),
+            ("streaming_session", dict(off, streaming_session=True)),
+            # MLP-sync padding can relabel batches across ranks.
+            ("mlp_sync", dict(off, mlp_sync=True)),
+        ):
+            with self.subTest(enabled=name):
+                self._fold(_gdn_pool(), **overrides).assert_called_once()
 
     def test_padding_rows_are_not_folded(self):
         fold = self._fold(_gdn_pool(), self._batch(real_bs=2))

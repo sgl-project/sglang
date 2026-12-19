@@ -59,6 +59,7 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.dp_attention import require_mlp_sync
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
@@ -68,6 +69,8 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
+    get_schedule,
+    get_serving,
     mamba_cache_chunk_size,
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
@@ -1076,6 +1079,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             return
         # DFlash and DSpark fold every commit.
         if self.is_draft_worker or self._model_runner.spec_algorithm.is_dflash_family():
+            return
+        # Only mixed chunking and streaming sessions bring a row with ring history
+        # into an extend. Without them, and without MLP-sync padding relabeling
+        # batches across ranks, every extend row is a fresh prefill. A feature
+        # that reuses decoded rows in an extend must be added here.
+        if (
+            not get_schedule().enable_mixed_chunk
+            and not get_serving().enable_streaming_session
+            and not require_mlp_sync()
+        ):
             return
         from sglang.srt.speculative.spec_utils import gdn_ring_commit_leaves_history
 
