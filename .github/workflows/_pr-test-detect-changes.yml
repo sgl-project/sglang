@@ -26,8 +26,12 @@ on:
         value: ${{ jobs.detect.outputs.diffusion_kernel_only }}
       multimodal_gen:
         value: ${{ jobs.detect.outputs.multimodal_gen }}
+      multimodal_gen_gpu:
+        value: ${{ jobs.detect.outputs.multimodal_gen_gpu }}
       multimodal_gen_server:
         value: ${{ jobs.detect.outputs.multimodal_gen_server }}
+      diffusion_metrics_only:
+        value: ${{ jobs.detect.outputs.diffusion_metrics_only }}
       diffusion_sm103:
         value: ${{ jobs.detect.outputs.diffusion_sm103 }}
       processor:
@@ -51,8 +55,11 @@ jobs:
       sgl_kernel: ${{ steps.filter.outputs.sgl_kernel }}
       jit_kernel: ${{ steps.filter.outputs.jit_kernel || steps.run-mode.outputs.run_all_tests }}
       multimodal_gen: ${{ steps.filter.outputs.multimodal_gen || steps.run-mode.outputs.run_all_tests }}
+      multimodal_gen_gpu: ${{ steps.filter.outputs.multimodal_gen_gpu || steps.run-mode.outputs.run_all_tests }}
+      diffusion_metrics_only: ${{ steps.scope.outputs.diffusion_metrics_only }}
       multimodal_gen_server: >-
-        ${{ (steps.scope.outputs.diffusion_kernel_only != 'true' || steps.filter.outputs.diffusion_kernel_source == 'true') &&
+        ${{ steps.scope.outputs.diffusion_metrics_only != 'true' &&
+            (steps.scope.outputs.diffusion_kernel_only != 'true' || steps.filter.outputs.diffusion_kernel_source == 'true') &&
             steps.filter.outputs.multimodal_gen_server || steps.run-mode.outputs.run_all_tests }}
       diffusion_sm103: ${{ steps.filter.outputs.diffusion_sm103 || steps.run-mode.outputs.run_all_tests }}
       processor: ${{ steps.filter.outputs.processor || steps.run-mode.outputs.run_all_tests }}
@@ -125,8 +132,13 @@ jobs:
               - "python/sglang/media_input/**/!(*.md)"
               - "python/sglang/kernels/ops/mm/**/!(*.md)"
               # Shared media not yet moved into media_input; drop each entry with its move.
-              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing}.py"
+              - "python/sglang/srt/multimodal/{__init__,audio_from_video,media_budget,media_io,qwen_vl_media_processing,serving_preprocessing}.py"
               - "python/sglang/srt/utils/{nvjpeg_decoder,video_decoder}.py"
+            # srt models and attention layers multimodal_gen imports, with the ones they import;
+            # test_srt_model_imports.py keeps this list in step with those imports.
+            diffusion_srt_models: &diffusion_srt_models
+              - "python/sglang/srt/models/{clip,hunyuan,qwen2,qwen2_5_vl,qwen3,qwen3_vl,siglip,siglip2,utils}.py"
+              - "python/sglang/srt/layers/attention/{measured_choice,merge_state,vision,vision_auto,vision_utils}.py"
             main_package:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-*.yml"
@@ -187,7 +199,11 @@ jobs:
               - ".github/workflows/_pr-test-simulator-gpu.yml"
               - "benchmark/simulator/**/!(*.md)"
               - "tools/sglang-simulator/**/!(*.md)"
-            multimodal_gen:
+            # LLaDA's text encoder uses SRT Req and ScheduleBatch. Other observability
+            # changes (e.g. tracing and HTTP metrics) still need the server suites.
+            diffusion_metrics:
+              - "python/sglang/srt/observability/{metrics_collector,req_time_stats,utils}.py"
+            multimodal_gen_gpu: &multimodal_gen_gpu
               - ".github/actions/**"
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/_pr-test-check-changes.yml"
@@ -203,10 +219,16 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
-              - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
               - *cli_source
+            multimodal_gen:
+              - *multimodal_gen_gpu
+              - "test/registered/unit/diffusion/**"
             # the server suites do not import agent skills or the ComfyUI plugin
             multimodal_gen_server:
               - ".github/actions/**"
@@ -230,8 +252,11 @@ jobs:
               - "python/sglang/srt/model_executor/runner_backend_utils/breakable_cuda_graph/**"
               - "python/sglang/srt/observability/**"
               - *shared_media
+              - *diffusion_srt_models
+              - "python/sglang/srt/layers/{activation,aux_hidden_states,layernorm,linear,radix_attention,vocab_parallel_embedding}.py"
+              - "python/sglang/srt/layers/{layer_boundary,rotary_embedding}/**"
+              - "python/sglang/srt/model_executor/prefill_only.py"
               - *diffusion_kernel_paths
-              - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
               - *cli_source
             diffusion_sm103:
@@ -259,14 +284,17 @@ jobs:
               - "python/sglang/kernels/aot/**/!(*.md|THIRDPARTYNOTICES.txt|LICENSE)"
 
       # paths-filter counts both sides of renames and reads the current PR on reruns
-      - name: Scope kernel suite to diffusion
+      - name: Scope diffusion and kernel suites
         id: scope
         if: >-
           github.event_name == 'pull_request_target' && !inputs.git_ref &&
-          steps.filter.outputs.diffusion_kernel_paths == 'true' &&
-          steps.filter.outputs.shared_diffusion_kernel == 'false' &&
-          steps.filter.outputs.diffusion_kernel_paths_count == steps.filter.outputs.all_paths_count
+          ((steps.filter.outputs.diffusion_kernel_paths == 'true' &&
+            steps.filter.outputs.shared_diffusion_kernel == 'false' &&
+            steps.filter.outputs.diffusion_kernel_paths_count == steps.filter.outputs.all_paths_count) ||
+           (github.base_ref == 'main' && steps.filter.outputs.diffusion_metrics == 'true' &&
+            steps.filter.outputs.diffusion_metrics_count == steps.filter.outputs.multimodal_gen_gpu_count))
         env:
+          METRICS: ${{ steps.filter.outputs.diffusion_metrics }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -276,5 +304,9 @@ jobs:
           if gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
             jq -e --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
               '.base.sha == $base and .head.sha == $head and (.changed_files > 0 and .changed_files < 3000)' >/dev/null; then
-            echo "diffusion_kernel_only=true" >> "$GITHUB_OUTPUT"
+            if [[ "$METRICS" == true ]]; then
+              echo "diffusion_metrics_only=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "diffusion_kernel_only=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
