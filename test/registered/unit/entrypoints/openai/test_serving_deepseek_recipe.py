@@ -234,6 +234,40 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_reasoning_gate_starts_where_the_prompt_ends(self):
+        """With thinking on, a prompt that already closed the thinking block must not
+        leave the scheduler waiting for `</think>`: it would never apply the grammar
+        and would count the whole answer as reasoning tokens."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        user = {"role": "user", "content": "hi"}
+        answer = {"role": "assistant", "content": "Hello"}
+        thought = {"role": "assistant", "content": "", "reasoning_content": "Hmm"}
+        for name, expected, fields in (
+            ("new turn", True, {"messages": [user]}),
+            ("action task", True, {"messages": [user], "task": "action"}),
+            ("title task", False, {"messages": [user], "task": "title"}),
+            (
+                "continued answer",
+                False,
+                {"messages": [user, answer], "continue_final_message": True},
+            ),
+            (
+                "continued reasoning",
+                True,
+                {"messages": [user, thought], "continue_final_message": True},
+            ),
+            ("resent answer", True, {"messages": [user, answer]}),
+        ):
+            with self.subTest(name):
+                generated, _ = chat._convert_to_internal_request(
+                    ChatCompletionRequest(
+                        chat_template_kwargs={"thinking": True}, **fields
+                    )
+                )
+                self.assertEqual(generated.require_reasoning, expected)
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
