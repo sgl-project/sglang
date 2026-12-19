@@ -8,6 +8,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
+from sglang.srt.hardware_backend.npu.dsv4.eplb import try_dsv41_dynamic_eplb_map
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -150,7 +151,8 @@ def _finalize_topk_npu(
 ):
     # The gates returned routed-only columns; append shared columns here.
     num_shared = topk_config.num_shared_topk_slots
-    if routing_simulation_enabled():
+    simulate = routing_simulation_enabled()
+    if simulate:
         # Benchmark-only override: rewrite the router's pick with a balanced
         # round-robin/uniform assignment before the logical->physical remap.
         # The gates emit routed-only columns here, so only those ids are
@@ -168,13 +170,37 @@ def _finalize_topk_npu(
 
     # 1) Recorder / capturer only see routed experts.
     capture_routed_experts_if_allowed(topk_config, layer_id, topk_ids)
+    recorder = get_global_expert_distribution_recorder()
 
     # 2) EPLB remaps routed experts only (shared ids live outside its table).
     # LPLB's solver also takes routed ids, without the shared columns.
-    log2phy_prob = solve_lplb_prob(topk_ids, expert_location_dispatch_info, layer_id)
-    routed_ids = topk_ids_logical_to_physical(
-        topk_ids, expert_location_dispatch_info, log2phy_prob
-    )
+    fused = None
+    if (
+        not simulate
+        and not num_shared
+        and expert_location_dispatch_info is not None
+        and expert_location_dispatch_info.ep_dispatch_algorithm == "dynamic"
+        and topk_config.scoring_func == "sqrtsoftplus"
+        and topk_config.sqrtsoftplus_log1p
+    ):
+        fused = try_dsv41_dynamic_eplb_map(
+            topk_ids,
+            topk_weights,
+            expert_location_dispatch_info,
+            num_token_non_padded,
+            recorder,
+        )
+    if fused is None:
+        log2phy_prob = solve_lplb_prob(
+            topk_ids, expert_location_dispatch_info, layer_id
+        )
+        routed_ids = topk_ids_logical_to_physical(
+            topk_ids, expert_location_dispatch_info, log2phy_prob
+        )
+    else:
+        routed_ids, topk_weights, recorded = fused
+        if recorded:
+            return StandardTopKOutput(topk_weights, routed_ids, router_logits)
 
     # 3) Append shared columns according to the shared-slot layout.
     if num_shared:
@@ -216,12 +242,13 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    if fused is None:
+        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
     if num_token_non_padded is not None:
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1
         )
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
+    recorder.on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
