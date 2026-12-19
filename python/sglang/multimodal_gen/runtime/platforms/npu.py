@@ -172,6 +172,32 @@ class NPUPlatformBase(Platform):
                     "Manual installation from source is required. See https://github.com/sgl-project/sgl-kernel-npu."
                 ) from e
 
+        elif selected_backend == AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            try:
+                from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (  # noqa: F401
+                    HybridWindowAttentionH3Backend,
+                )
+            except Exception as e:
+                logger.error("Failed to import the VDN-H3 window backend: %s", str(e))
+                raise ImportError(
+                    "hybrid_window_attn_h3 (VDN-H3) could not be imported on NPU."
+                ) from e
+
+            logger.info("Using VDN-H3 hybrid window attention backend.")
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3.HybridWindowAttentionH3Backend"
+
+        elif selected_backend not in (None, AttentionBackendEnum.TORCH_SDPA):
+            # Falling back silently would keep the server up while quietly
+            # dropping the requested kernel's semantics: a model whose
+            # attention is not plain dense softmax (VDN-H3's window, the
+            # sparse backends) would produce wrong output at full speed.
+            raise ValueError(
+                f"attention backend {selected_backend.name.lower()} is not "
+                "implemented on NPU. Supported: fa, ascend_sparse_attn, "
+                "laser_attn, block_sparse_attn, rain_fusion_attn, "
+                "hybrid_window_attn_h3, torch_sdpa."
+            )
+
         logger.info("Using Torch SDPA backend.")
         return (
             "sglang.multimodal_gen.runtime.layers.attention.backends.sdpa.SDPABackend"

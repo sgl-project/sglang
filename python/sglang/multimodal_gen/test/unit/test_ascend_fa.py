@@ -439,6 +439,30 @@ def test_fa_selection_loads_sdk_only_for_quantization(
     )
 
 
+def test_npu_resolves_the_vdn_window_backend(monkeypatch):
+    """VDN-H3's window runs on fused_infer_attention_varlen, so NPU serves it
+    rather than falling through."""
+    name = (
+        "sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3"
+    )
+    stub = ModuleType(name)
+    stub.HybridWindowAttentionH3Backend = object
+    monkeypatch.setitem(sys.modules, name, stub)
+    backend = NPUPlatformBase.get_attn_backend_cls_str(
+        AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3, 128, torch.bfloat16
+    )
+    assert backend.endswith("HybridWindowAttentionH3Backend")
+
+
+def test_npu_rejects_a_backend_it_does_not_implement():
+    """Falling back to SDPA would drop the requested kernel's semantics and
+    keep serving: a windowed or sparse model would be wrong at full speed."""
+    with pytest.raises(ValueError, match="not implemented on NPU"):
+        NPUPlatformBase.get_attn_backend_cls_str(
+            AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3, 128, torch.bfloat16
+        )
+
+
 def test_invalid_adapter_layout_or_head_size(adapter):
     _, provider, build = adapter
     impl = build()

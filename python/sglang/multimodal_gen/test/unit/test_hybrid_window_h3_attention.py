@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import math
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,9 +15,14 @@ import torch
 from sglang.multimodal_gen.configs.models.dits.minimax_h3_vdn import (
     VDNHybridAttentionArchConfig,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends import (
+    hybrid_window_attn_h3 as window_backend,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_h3 import (
     HybridWindowAttentionH3Impl,
     HybridWindowAttentionH3MetadataBuilder,
+    _attn_varlen,
+    _DecomposedPlan,
     window_mask_frames,
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
@@ -491,6 +498,109 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
 
     assert dense_mock.call_args.kwargs["cu_seqlens_host"] == aligned_bounds
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
+
+
+# --- NPU -------------------------------------------------------------------
+# The legs run on whichever varlen kernel the platform has. NPU takes its
+# segment lengths as python ints, so the plan carries them on the host beside
+# the device tensors; these run anywhere, no NPU needed.
+
+
+def test_pass_lengths_are_mirrored_on_the_host() -> None:
+    """The NPU leg reads the host copy, so it must equal the device tensor.
+    Keys outnumber queries in every pass, which is why both are needed: each
+    chunk's queries attend to a gathered [globals | window | anchors] set."""
+    plan = _DecomposedPlan(_layout(), _hybrid(), torch.device("cpu"))
+    assert plan.dense_cu_q_host == tuple(plan.dense_cu_q.tolist())
+    assert plan.dense_cu_k_host == tuple(plan.dense_cu_k.tolist())
+    assert plan.passes
+    for window in plan.passes:
+        assert window.cu_q_host == tuple(window.cu_q.tolist())
+        assert window.cu_k_host == tuple(window.cu_k.tolist())
+        q_lens = [b - a for a, b in zip(window.cu_q_host, window.cu_q_host[1:])]
+        k_lens = [b - a for a, b in zip(window.cu_k_host, window.cu_k_host[1:])]
+        assert all(k > q for q, k in zip(q_lens, k_lens))
+
+
+@pytest.fixture
+def ascend_kernel(monkeypatch):
+    """Stand in for the Ascend op and capture its arguments."""
+    kernel = Mock(side_effect=lambda q, *args, **kwargs: torch.zeros_like(q))
+    monkeypatch.setattr(
+        window_backend,
+        "_ascend_fa",
+        lambda: SimpleNamespace(fused_infer_attention_varlen=kernel),
+    )
+    return kernel
+
+
+def test_ascend_leg_passes_both_length_sets(ascend_kernel) -> None:
+    rows = torch.zeros(8, 2, HEAD_DIM)
+    _attn_varlen(
+        rows,
+        rows,
+        rows,
+        cu_q=torch.tensor([0, 3, 8], dtype=torch.int32),
+        cu_k=torch.tensor([0, 9, 20], dtype=torch.int32),
+        cu_q_host=(0, 3, 8),
+        cu_k_host=(0, 9, 20),
+        max_q=5,
+        max_k=11,
+        scale=0.125,
+        use_ascend=True,
+    )
+    options = ascend_kernel.call_args.kwargs
+    assert options["cu_seqlens_q_host"] == (0, 3, 8)
+    assert options["cu_seqlens_k_host"] == (0, 9, 20)
+    assert options["softmax_scale"] == 0.125
+
+
+def test_ascend_leg_writes_through_to_out(ascend_kernel) -> None:
+    """The contiguous-query path hands the leg a destination slice, and the
+    Ascend op has no out= parameter."""
+    rows = torch.zeros(4, 2, HEAD_DIM)
+    out = torch.ones(4, 2, HEAD_DIM)
+    returned = _attn_varlen(
+        rows,
+        rows,
+        rows,
+        cu_q=torch.tensor([0, 4], dtype=torch.int32),
+        cu_k=torch.tensor([0, 4], dtype=torch.int32),
+        cu_q_host=(0, 4),
+        cu_k_host=(0, 4),
+        max_q=4,
+        max_k=4,
+        scale=0.1,
+        use_ascend=True,
+        out=out,
+    )
+    assert returned.data_ptr() == out.data_ptr()
+    assert torch.equal(out, torch.zeros_like(out))
+
+
+def test_platform_is_resolved_once_per_layer(monkeypatch) -> None:
+    """is_npu() queries the device, so it must not run per attention leg."""
+    calls = []
+    monkeypatch.setattr(
+        window_backend,
+        "_ascend_fa",
+        lambda: SimpleNamespace(AscendFAImpl=lambda **kwargs: object()),
+    )
+    monkeypatch.setattr(
+        window_backend.current_platform,
+        "is_npu",
+        lambda: calls.append(1) or True,
+        raising=False,
+    )
+    impl = HybridWindowAttentionH3Impl(
+        num_heads=HEADS,
+        head_size=HEAD_DIM,
+        causal=False,
+        softmax_scale=HEAD_DIM**-0.5,
+        prefix="blocks.0.attn",
+    )
+    assert impl._use_ascend is True
+    assert len(calls) == 1
 
 
 if __name__ == "__main__":

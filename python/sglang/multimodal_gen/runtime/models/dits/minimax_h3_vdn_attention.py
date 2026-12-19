@@ -52,17 +52,25 @@ _BF16_DTYPE = torch.bfloat16
 
 # one side stream per process and device: under Ulysses the linear readout and
 # its a2a run on it while FA4 holds the current stream
-_LINEAR_STREAMS: dict[int, torch.cuda.Stream] = {}
+_LINEAR_STREAMS: dict[tuple[str, int], Any] = {}
 
 
-def _linear_branch_stream(device: torch.device) -> torch.cuda.Stream:
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _LINEAR_STREAMS.get(index)
+def _stream_module(device: torch.device):
+    """``torch.cuda`` or ``torch.npu``: both expose Stream, current_stream,
+    stream and current_device with the same signatures."""
+    return torch.npu if device.type == "npu" else torch.cuda
+
+
+def _linear_branch_stream(device: torch.device):
+    module = _stream_module(device)
+    index = device.index if device.index is not None else module.current_device()
+    key = (device.type, index)
+    stream = _LINEAR_STREAMS.get(key)
     if stream is None:
         # high priority: the readout's small kernels fill the SM slots FA4's
         # persistent CTAs leave at their tails
-        stream = torch.cuda.Stream(device=device, priority=-1)
-        _LINEAR_STREAMS[index] = stream
+        stream = module.Stream(device=device, priority=-1)
+        _LINEAR_STREAMS[key] = stream
     return stream
 
 
@@ -523,12 +531,13 @@ def _vdn_ulysses_hybrid_core(
     # the linear readout and its a2a run on the side stream while FA4 (issued
     # first) holds the current one; both read the exchanged q/k/v, frame sums and
     # gate, so the side stream waits for them and the current stream joins before the merge
-    main_stream = torch.cuda.current_stream(q.device)
+    stream_module = _stream_module(q.device)
+    main_stream = stream_module.current_stream(q.device)
     side_stream = _linear_branch_stream(q.device)
     side_stream.wait_stream(main_stream)
     softmax_out = softmax()
     softmax_work, softmax_recv = a2a_back(softmax_out, role="vdn_out0")
-    with torch.cuda.stream(side_stream):
+    with stream_module.stream(side_stream):
         linear_work, linear_recv = a2a_back(linear_branch(), role="vdn_out1")
     main_stream.wait_stream(side_stream)
     softmax_work.wait()
