@@ -1,5 +1,5 @@
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import Dict, Optional, Union
 
 from sglang_simulator.spec.data_type import DataType
@@ -9,6 +9,17 @@ _all_accs_: Dict[str, "AcceleratorInfo"] = {}
 _acc_alias: Dict[str, str] = {}
 
 logger = get_logger("sgl_simulator")
+
+# The fields an unregistered accelerator takes from its config, omitted ones as None.
+_CONFIG_FIELDS = (
+    "name",
+    "vendor",
+    "hbm_capacity_gb",
+    "hbm_bandwidth_gb",
+    "inter_node_bandwidth_gb",
+    "intra_node_bandwidth_gb",
+    "tflops",
+)
 
 
 @dataclass
@@ -84,9 +95,48 @@ class AcceleratorInfo:
         return _all_accs_
 
     @classmethod
-    def from_config(cls, config: Dict):
-        hw_info = cls.find_by_hw_name(config["name"])
-        return cls(**config) if hw_info is None else hw_info
+    def from_config(cls, config: Dict) -> "AcceleratorInfo":
+        """Build the accelerator named in ``config``.
+
+        A registered name starts from a copy of its profile, and every other
+        non-null field in ``config`` overrides that copy, so a variant such as
+        the 141 GB H20 needs only ``hbm_capacity_gb``. ``tflops`` must then be
+        a mapping from data type to TFLOPS; its entries merge per data type,
+        and a null entry keeps the profile's value. The registered profile is
+        never shared with or changed by the result.
+
+        An unregistered name builds the accelerator from ``config`` alone, as
+        before. An omitted field stays ``None`` rather than taking a made-up
+        default: KV transfer, for one, then requires an explicit bandwidth
+        instead of assuming the nominal inter-node bandwidth.
+
+        A field that ``AcceleratorInfo`` does not define raises ``ValueError``
+        for any name, so a misspelled field is not silently ignored.
+        """
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(config) - known)
+        if unknown:
+            raise ValueError(
+                f"Unknown accelerator fields {unknown}; expected a subset of "
+                f"{sorted(known)}"
+            )
+        hw_info = cls.find_by_hw_name(config.get("name"))
+        if hw_info is None:
+            return cls(**{key: config.get(key) for key in _CONFIG_FIELDS})
+        overrides = {k: v for k, v in config.items() if v is not None}
+        overrides.pop("name", None)
+        if "tflops" in overrides:
+            tflops = overrides["tflops"]
+            if not isinstance(tflops, dict):
+                raise ValueError(
+                    "accelerator.tflops must map data types to TFLOPS, "
+                    f"got {type(tflops).__name__}: {tflops!r}"
+                )
+            set_tflops = {k: v for k, v in tflops.items() if v is not None}
+            overrides["tflops"] = {**hw_info.tflops, **set_tflops}
+        # Copy deeply: ``tflops`` and ``device_alias`` are the registry's own
+        # objects for a canonical name, and the result must not alias them.
+        return replace(deepcopy(hw_info), **overrides)
 
     def __eq__(self, value):
         if isinstance(value, str):
