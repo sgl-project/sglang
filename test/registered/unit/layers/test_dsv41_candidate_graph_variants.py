@@ -86,6 +86,47 @@ class TestVerifyCandidateGraph(CustomTestCase):
                 )
             )
 
+    def test_decode_keeps_the_indexer_when_its_topk_is_captured(self):
+        """A variant that selects every position skips the indexer and so captures
+        no top-k rows for its layers."""
+        config = SimpleNamespace(
+            model_type="deepseek_v41",
+            candidate_source_layer_id=1,
+            candidate_topk_blocks=128,
+            candidate_block_size=128,
+            compress_ratios=[1, 2],
+            index_topk=512,
+        )
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=config),
+            device="cuda",
+            gpu_id=0,
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: False),
+            is_draft_worker=False,
+        )
+        expected = {
+            False: (
+                ("candidate_all", 512),
+                ("candidate_c2_all", 1024),
+                ("candidate_unfiltered", 16384),
+            ),
+            True: (("candidate_unfiltered", 16384),),
+        }
+        for capture, graph_limits in expected.items():
+            features = SimpleNamespace(enable_return_indexer_topk=capture)
+            with (
+                patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+                patch("sglang.srt.utils.is_hip", return_value=False),
+                patch(
+                    "sglang.srt.runtime_context.get_exec",
+                    return_value=SimpleNamespace(features=features),
+                ),
+            ):
+                variants = create_dsv41_candidate_graph_variants(
+                    runner, ForwardMode.DECODE
+                )
+            self.assertEqual(variants.graph_limits, graph_limits)
+
 
 if __name__ == "__main__":
     unittest.main()

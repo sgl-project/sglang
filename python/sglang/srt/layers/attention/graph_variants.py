@@ -142,6 +142,7 @@ def create_dsv41_candidate_graph_variants(
     import torch
 
     from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.runtime_context import get_exec
     from sglang.srt.utils import is_gfx95_supported, is_hip
 
     text_config = model_runner.model_config.hf_text_config
@@ -170,7 +171,14 @@ def create_dsv41_candidate_graph_variants(
     topk = text_config.index_topk
     variants = []
     # Verify needs per-query causal top-k, so it always keeps candidate filtering.
-    if topk > 0 and ratios and not dspark_target_verify:
+    # A variant that selects every position skips the indexer, and with it the
+    # top-k capture of its layers, which would return another forward's rows.
+    if (
+        topk > 0
+        and ratios
+        and not dspark_target_verify
+        and not get_exec().features.enable_return_indexer_topk
+    ):
         variants.append(("candidate_all", topk * min(ratios)))
         if ratios == {1, 2}:
             variants.append(("candidate_c2_all", topk * 2))
