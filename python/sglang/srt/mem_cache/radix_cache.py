@@ -243,40 +243,62 @@ class RadixKey:
             raise ValueError("RadixKey operations require matching bigram modes")
         if offset < 0 or offset > len(other):
             raise IndexError(f"RadixKey offset out of range: {offset}")
+
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
-        n = min(self._raw_len(), other._raw_len() - offset)
+        raw_n = min(self._raw_len(), other._raw_len() - offset)
         if self.media_identity.boundaries or other.media_identity.boundaries:
-            n = self.media_identity.common_prefix(other.media_identity, offset, n)
+            raw_n = self.media_identity.common_prefix(
+                other.media_identity, offset, raw_n
+            )
+        # A bigram row i spans raw tokens [i, i + 2), so rows [lo, hi) compare raw
+        # [lo, hi + 1); the shared boundary token keeps a page from matching early.
+        extra = 1 if self.is_bigram else 0
+        n = raw_n - extra
+        if n <= 0:
+            return 0
 
-        # Exponential search for the first diverging token: gallop in doubling
-        # windows (one C-level slice compare each), then binary-search the window
-        # holding the divergence -- no per-token Python loop on long shared prefixes.
-        matched_tokens = n
+        # Exponential search: gallop in doubling windows (one C-level slice
+        # compare each), then binary-search the window holding the divergence.
+        if page_size == 1:
+            # Find the first diverging raw token; r matching raw tokens give
+            # r - 1 matching bigram rows. Skips the page loop's multiplies.
+            lo = 0
+            step = 1
+            while lo < raw_n:
+                hi = lo + step if lo + step < raw_n else raw_n
+                if t0[lo:hi] != t1[offset + lo : offset + hi]:
+                    while hi - lo > 1:
+                        mid = (lo + hi) // 2
+                        if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                            lo = mid
+                        else:
+                            hi = mid
+                    return lo - extra if lo else 0
+                lo = hi
+                step *= 2
+            return n
+
+        num_pages = n // page_size
         lo = 0
         step = 1
-        while lo < n:
-            hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+        while lo < num_pages:
+            hi = lo + step if lo + step < num_pages else num_pages
+            lo_tok = lo * page_size
+            hi_tok = hi * page_size + extra
+            if t0[lo_tok:hi_tok] != t1[offset + lo_tok : offset + hi_tok]:
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                    mid_tok = mid * page_size + extra
+                    if t0[lo_tok:mid_tok] == t1[offset + lo_tok : offset + mid_tok]:
                         lo = mid
+                        lo_tok = mid * page_size
                     else:
                         hi = mid
-                matched_tokens = lo
-                break
+                return lo * page_size
             lo = hi
             step *= 2
-
-        if self.is_bigram:
-            matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))
-            return (matched // page_size) * page_size if page_size > 1 else matched
-
-        matched_tokens = min(matched_tokens, len(self), len(other) - offset)
-        if page_size == 1:
-            return matched_tokens
-        return (matched_tokens // page_size) * page_size
+        return num_pages * page_size
 
     def child_key(self, page_size: int = 1):
         """Hashable dict-key for the first ``page_size`` logical units, namespaced by ``extra_key``."""

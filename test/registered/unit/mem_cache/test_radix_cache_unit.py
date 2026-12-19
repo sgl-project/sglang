@@ -310,6 +310,70 @@ class TestRadixKey(unittest.TestCase):
         long_b[70] = -1
         self._assert_match(long_a, long_b, 64, 64, is_bigram=True)
 
+    @staticmethod
+    def _reference_match_at(key_a, key_b, offset, page_size):
+        """Per-unit oracle: compare logical units one by one, then round down."""
+        units_a = list(key_a)
+        units_b = list(key_b)[offset:]
+        n = 0
+        while n < min(len(units_a), len(units_b)) and units_a[n] == units_b[n]:
+            n += 1
+        return n // page_size * page_size
+
+    def test_match_bigram_page_boundary_token(self):
+        """A diverging boundary token breaks the page that ends on it."""
+        for page_size in (1, 2, 4, 16):
+            base = list(range(3 * page_size + 1))
+            for div in range(len(base)):
+                b = base[:]
+                b[div] = -1
+                # div raw tokens match -> div - 1 bigrams match.
+                expected = max(0, div - 1) // page_size * page_size
+                with self.subTest(page_size=page_size, div=div):
+                    self._assert_match(base, b, page_size, expected, is_bigram=True)
+
+    def test_match_at_matches_reference_on_random_inputs(self):
+        """match_at equals the per-unit oracle for random keys, limits and offsets."""
+        rng = random.Random(47914)
+        for _ in range(4000):
+            is_bigram = rng.random() < 0.5
+            page_size = rng.choice((1, 2, 3, 4, 16, 64))
+            vocab = rng.choice((2, 4, 1000))
+            len_a = rng.randrange(0, 300)
+            tokens_a = [rng.randrange(vocab) for _ in range(len_a)]
+            # Share a random prefix so deep matches and page edges get coverage.
+            shared = rng.randrange(0, len_a + 1)
+            prefix_b = [rng.randrange(vocab) for _ in range(rng.randrange(0, 70))]
+            tail_b = [rng.randrange(vocab) for _ in range(rng.randrange(0, 300))]
+            tokens_b = prefix_b + tokens_a[:shared] + tail_b
+
+            def make(tokens):
+                limit = None
+                if rng.random() < 0.3:
+                    limit = rng.randrange(0, len(tokens) + 5)
+                return RadixKey(array("q", tokens), is_bigram=is_bigram, limit=limit)
+
+            key_a, key_b = make(tokens_a), make(tokens_b)
+            offset = (
+                len(prefix_b)
+                if rng.random() < 0.5 and len(prefix_b) <= len(key_b)
+                else rng.randrange(0, len(key_b) + 1)
+            )
+            expected = self._reference_match_at(key_a, key_b, offset, page_size)
+            with self.subTest(
+                is_bigram=is_bigram,
+                page_size=page_size,
+                tokens_a=tokens_a,
+                tokens_b=tokens_b,
+                limit_a=key_a.limit,
+                limit_b=key_b.limit,
+                offset=offset,
+            ):
+                self.assertEqual(
+                    key_a.match_at(key_b, offset=offset, page_size=page_size),
+                    expected,
+                )
+
 
 class TestTreeNode(unittest.TestCase):
     """Test cases for TreeNode class."""
