@@ -4,6 +4,7 @@ import os
 import unittest
 import weakref
 from concurrent.futures import Future, wait
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -904,6 +905,40 @@ class TestAsyncEplbTransport(unittest.TestCase):
 
 
 class TestAsyncEplbSnapshot(unittest.TestCase):
+    @staticmethod
+    def _snapshot(accumulator, spec, needed, vote, group, *, enough_samples):
+        pending = accumulator.prepare_rebalance_snapshot(
+            spec, needed, vote, group, enough_samples=enough_samples
+        )
+        if pending is None:
+            return None
+        return pending.finish(
+            *vote(
+                coordinator.ControlPoint.SNAPSHOT_PREPARE, pending.ready, pending.failed
+            )
+        )
+
+    def test_manual_reset_preserves_counts_awaiting_snapshot_vote(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator._enable = False
+        accumulator._previous_layouts = []
+        buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
+        buffer.append(torch.ones(1, 4, dtype=torch.int32))
+        accumulator._global_physical_count_of_buffered_step = buffer
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        with patch.multiple(manager.dist, get_rank=Mock(return_value=0), reduce=Mock()):
+            pending = accumulator.prepare_rebalance_snapshot(
+                spec, lambda _: True, Mock(), object(), enough_samples=True
+            )
+            accumulator.reset()
+            self.assertFalse(
+                accumulator._global_physical_count_of_buffered_step.get_all().any()
+            )
+            snapshot = pending.finish(True, False)
+            self.assertTrue((snapshot.slot_counts == 1).all())
+
     def test_snapshot_group_does_not_replace_live_metrics_group(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
@@ -931,7 +966,8 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 reduce=Mock(),
             ),
         ):
-            snapshot = accumulator.take_rebalance_snapshot(
+            snapshot = self._snapshot(
+                accumulator,
                 spec,
                 lambda _: True,
                 vote,
@@ -993,7 +1029,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
             patch.multiple(manager.dist, get_rank=Mock(return_value=1), reduce=Mock()),
         ):
             config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 1.0
-            take = accumulator.take_rebalance_snapshot
+            take = partial(self._snapshot, accumulator)
             self.assertIsNone(take(*args, enough_samples=True))
             self.assertEqual(accumulator._history.mean(), {2: 0.5})
             self.assertFalse(accumulator._reset_server_log_history)
@@ -1028,7 +1064,8 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 all_reduce=Mock(),
                 reduce=Mock(),
             ):
-                snapshot = accumulator.take_rebalance_snapshot(
+                snapshot = self._snapshot(
+                    accumulator,
                     spec,
                     None,
                     Mock(return_value=(True, False)),
@@ -1071,7 +1108,8 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     ):
                         config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 0.9
                         self.assertIsNone(
-                            accumulator.take_rebalance_snapshot(
+                            self._snapshot(
+                                accumulator,
                                 spec,
                                 lambda _: True,
                                 vote,
@@ -1113,7 +1151,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     all_reduce=Mock(),
                 ):
                     args = (spec, lambda _: True, vote, object())
-                    take = accumulator.take_rebalance_snapshot
+                    take = partial(self._snapshot, accumulator)
                     if reset_failed:
                         with self.assertRaises(coordinator.UnsafeRebalanceFailure):
                             take(*args, enough_samples=True)
@@ -1196,6 +1234,66 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c._future = Future()
         c._future.set_result(Mock())
         return c
+
+    def test_snapshot_agreement_uses_next_gather_or_falls_back(self):
+        c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
+        self.addCleanup(c._executor.shutdown)
+        self.assertFalse(c.defer_snapshot_vote(True, False))
+        c.observe_dp_votes([list(c.dp_vote())] * 2)
+        for ready, failed in [(True, False), (False, False), (False, True)]:
+            self.assertTrue(c.defer_snapshot_vote(True, False))
+            local = list(c.dp_vote())
+            peer = [*local[:3], int(ready), int(failed)]
+            c.observe_dp_votes([local, peer])
+            c.observe_dp_votes([local, peer])
+            self.assertEqual(c.snapshot_vote(True, False), (ready, failed))
+            self.assertFalse(c.has_dp_vote)
+            self.assertEqual(c.phase, coordinator.Phase.IDLE)
+        c._control.vote.assert_not_called()
+        self.assertTrue(c.defer_snapshot_vote(False, True))
+        self.assertEqual(c.dp_vote()[-2:], (0, 1))
+        c._control.vote.return_value = (False, True)
+        self.assertEqual(c.snapshot_vote(False, True), (False, True))
+        c._control.vote.assert_called_once_with(
+            c.epoch,
+            coordinator.Phase.IDLE,
+            coordinator.ControlPoint.SNAPSHOT_PREPARE,
+            False,
+            True,
+        )
+
+    def test_finish_snapshot_before_decode_and_extend(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        for extend in (False, True):
+            with self.subTest(extend=extend):
+                c = coordinator.AsyncEplbCoordinator(Mock(), Mock(world_size=2))
+                self.addCleanup(c._executor.shutdown)
+                mgr = object.__new__(manager.NpuAsyncEPLBManager)
+                mgr._async_coordinator = c
+                mgr._rebalance_disabled_reason = None
+                mgr._rebalance_num_iterations = 1
+                mgr._main_generator = mgr._entrypoint()
+                finish = Mock(return_value=None)
+                with patch.object(
+                    manager, "get_global_expert_distribution_recorder"
+                ) as get:
+                    prepare = get.return_value.prepare_snapshot
+                    prepare.return_value = manager._PreparedSnapshot(
+                        True, False, finish
+                    )
+                    c.observe_dp_votes([list(c.dp_vote())] * 2)
+                    mgr._advanced_before_forward = False
+                    mgr.on_forward_pass_end()
+                    mgr.on_forward_pass_end()
+                    finish.assert_not_called()
+                    local = list(c.dp_vote())
+                    c.observe_dp_votes([local, [*local[:3], 0, 0]])
+                    mgr.on_forward_pass_start(is_extend_in_batch=extend)
+                    finish.assert_called_once_with(False, False)
+                    mgr.on_forward_pass_end()
+                    prepare.assert_called_once()
+                    c._control.vote.assert_not_called()
 
     def test_release_writeback_before_submitting_the_next_layer(self):
         c = self._staging()

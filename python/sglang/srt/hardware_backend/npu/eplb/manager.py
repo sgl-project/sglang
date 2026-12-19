@@ -4,6 +4,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -36,11 +37,18 @@ logger = logging.getLogger(__name__)
 SnapshotVote = Callable[[ControlPoint, bool, bool], tuple[bool, bool]]
 
 
+class _PreparedSnapshot(NamedTuple):
+    ready: bool
+    failed: bool
+    finish: Callable[[bool, bool], RecordedWindow | None]
+
+
 class _AsyncStatAccumulator(_StatAccumulator):
     """Keep the routing row used by samples recorded before a layer moves."""
 
     def __init__(self, metadata, rank):
         super().__init__(metadata, rank)
+        self._pending_buffer: _CircularBuffer | None = None
         self.window_samples = 0
         self._previous_layouts: list[tuple[int, int, torch.Tensor]] = []
 
@@ -55,6 +63,11 @@ class _AsyncStatAccumulator(_StatAccumulator):
             self._previous_layouts.append((layer, self.window_samples, old_row.clone()))
 
     def reset(self):
+        # A manual reset may run between snapshot preparation and the next
+        # forward. Clear the new buffer, never the counts held by the vote.
+        if self._pending_buffer is not None:
+            self._global_physical_count_of_buffered_step = self._pending_buffer
+            self._pending_buffer = None
         super().reset()
         self.window_samples = 0
         self._previous_layouts.clear()
@@ -114,7 +127,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
             active_sources = counts.amax(dim=-1).gt(0).to(torch.int32)
         return RecordedWindow(slot_counts, source_totals, active_sources), local_totals
 
-    def take_rebalance_snapshot(
+    def prepare_rebalance_snapshot(
         self,
         spec: PlanningSpec,
         rebalance_needed: Callable[[float], bool],
@@ -122,8 +135,8 @@ class _AsyncStatAccumulator(_StatAccumulator):
         group: dist.ProcessGroup,
         *,
         enough_samples: bool,
-    ) -> RecordedWindow | None:
-        """Return a consumed window on all ranks, or None to skip the plan."""
+    ) -> _PreparedSnapshot | None:
+        """Prepare local buffers before agreeing whether to reduce counts."""
         if self._enable and not math.isclose(
             get_exec().moe.eplb_min_rebalancing_utilization_threshold, 1.0
         ):
@@ -156,46 +169,47 @@ class _AsyncStatAccumulator(_StatAccumulator):
                 if self._enable:
                     history = _DequeCollection(maxlens=self.window_sizes)
                 window, local_totals = self._prepare_snapshot(counts, spec, rank, group)
+                self._pending_buffer = fresh
         except Exception:
             logger.exception("Async EPLB could not prepare a recorder snapshot")
             prepare_failed = True
-        # Preparation only reads the local window. Combine readiness and
-        # allocation status before any rank mutates counts or enters HCCL.
-        ready, any_prepare_failed = vote(
-            ControlPoint.SNAPSHOT_PREPARE, window is not None, prepare_failed
-        )
-        if any_prepare_failed:
-            self._discard_snapshot(vote)
-            return None
 
-        if not ready:
-            return None
-        assert window is not None
-        # Failures inside device collectives propagate to the serving worker.
-        if window.source_totals is not None:
-            if local_totals is not None:
-                all_gather_single(window.source_totals, local_totals, group=group)
+        def finish(ready: bool, any_prepare_failed: bool) -> RecordedWindow | None:
+            self._pending_buffer = None
+            if any_prepare_failed:
+                self._discard_snapshot(vote)
+                return None
+
+            if not ready:
+                return None
+            assert window is not None
+            # Failures inside device collectives propagate to the serving worker.
+            if window.source_totals is not None:
+                if local_totals is not None:
+                    all_gather_single(window.source_totals, local_totals, group=group)
+                else:
+                    dist.reduce(window.source_totals, dst=0, group=group)
+            if window.active_sources is not None:
+                dist.reduce(window.active_sources, dst=0, group=group)
+            # Only the planner reads the result, but HCCL AllReduce has higher
+            # bandwidth for large windows on Ascend 950 EP8. All ranks use the
+            # same recorder shape, independent of the number of local tokens.
+            if counts.nbytes > 8 * 1024 * 1024:
+                dist.all_reduce(counts, group=group)
             else:
-                dist.reduce(window.source_totals, dst=0, group=group)
-        if window.active_sources is not None:
-            dist.reduce(window.active_sources, dst=0, group=group)
-        # Only the planner reads the result, but HCCL AllReduce has higher
-        # bandwidth for large windows on Ascend 950 EP8. All ranks use the
-        # same recorder shape, independent of the number of local tokens.
-        if counts.nbytes > 8 * 1024 * 1024:
-            dist.all_reduce(counts, group=group)
-        else:
-            dist.reduce(counts, dst=0, group=group)
+                dist.reduce(counts, dst=0, group=group)
 
-        # The planner owns the old buffer until its host copy finishes.
-        # Publication only swaps ready objects. No fallible copy or device
-        # reset remains after the collectives, so no completion vote is needed.
-        self._global_physical_count_of_buffered_step = fresh
-        self.window_samples = 0
-        if self._enable:
-            self._history = history
-            self._reset_server_log_history = True
-        return window if rank == 0 else RecordedWindow()
+            # The planner owns the old buffer until its host copy finishes.
+            # Publication only swaps ready objects. No fallible copy or device
+            # reset remains after the collectives, so no completion vote is needed.
+            self._global_physical_count_of_buffered_step = fresh
+            self.window_samples = 0
+            if self._enable:
+                self._history = history
+                self._reset_server_log_history = True
+            return window if rank == 0 else RecordedWindow()
+
+        return _PreparedSnapshot(window is not None, prepare_failed, finish)
 
     def _logical_counts(self, physical_counts):
         logical = super()._logical_counts(physical_counts)
@@ -251,11 +265,11 @@ class AsyncEplbRecorder(_ExpertDistributionRecorderReal):
         # NPU startup already warmed TP and emptied the allocator cache.
         self._accumulator._first_dump = False
 
-    def snapshot_for_rebalance(self, spec, rebalance_needed, vote, group):
-        with record_function("npu_eplb.snapshot"):
+    def prepare_snapshot(self, spec, rebalance_needed, vote, group):
+        with record_function("npu_eplb.snapshot.prepare"):
             # Per-pass gatherers reset at the next forward. The accumulator
             # owns the recorder window and clears it after taking a snapshot.
-            return self._accumulator.take_rebalance_snapshot(
+            return self._accumulator.prepare_rebalance_snapshot(
                 spec,
                 rebalance_needed,
                 vote,
@@ -325,6 +339,12 @@ class NpuAsyncEPLBManager(EPLBManager):
         coordinator = self._async_coordinator
         if coordinator.phase is Phase.IDLE:
             return
+        if coordinator.phase is Phase.SNAPSHOT:
+            # Finish the vote before this forward can overwrite a sample,
+            # even for extend or a forward that skipped the scheduler gather.
+            self._advanced_before_forward = True
+            next(self._main_generator)
+            return
         self._advanced_before_forward = (
             coordinator.has_dp_vote and not is_extend_in_batch
         )
@@ -391,13 +411,27 @@ class NpuAsyncEPLBManager(EPLBManager):
             )
         recorder = get_global_expert_distribution_recorder()
         start = time.perf_counter()
-        snapshot = recorder.snapshot_for_rebalance(
+        pending = recorder.prepare_snapshot(
             coordinator.runtime.spec,
             self._check_rebalance_needed,
             coordinator.vote,
             coordinator.runtime.snapshot_group,
         )
-        snapshot_seconds = time.perf_counter() - start
+        if pending is None:
+            return
+        # Keep the recorder frozen until the next forward. Time the two
+        # callbacks separately so idle scheduler time is not charged to EPLB.
+        scheduler_interval = 0.0
+        if coordinator.defer_snapshot_vote(pending.ready, pending.failed):
+            pause = time.perf_counter()
+            yield
+            scheduler_interval = time.perf_counter() - pause
+        with record_function("npu_eplb.snapshot.commit"):
+            snapshot = pending.finish(
+                *coordinator.snapshot_vote(pending.ready, pending.failed)
+            )
+        del pending
+        snapshot_seconds = time.perf_counter() - start - scheduler_interval
         if snapshot is None:
             return
         coordinator.start(coordinator.runtime.planner(snapshot))

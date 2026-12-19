@@ -18,6 +18,7 @@ class Phase(IntEnum):
     STAGING = 2
     DISABLED = 3
     FAILED = 4
+    SNAPSHOT = 5
 
 
 class ControlPoint(IntEnum):
@@ -101,19 +102,35 @@ class AsyncEplbCoordinator:
         self._deadline = 0.0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="eplb")
         self._closed = False
+        self._uses_dp_sync = False
         # One scheduler decision, consumed only by the next forward poll.
         self._dp_ready: tuple[bool, bool] | None = None
         self._pending_submission: (
             tuple[Future[None], Future[WeightWriteback]] | None
         ) = None
 
-    def _enter_phase(self, phase: Phase, layer: int = ControlPoint.NO_LAYER) -> None:
+    def _enter_phase(
+        self,
+        phase: Phase,
+        layer: int = ControlPoint.NO_LAYER,
+        *,
+        ready: bool | None = None,
+        failed: bool = False,
+    ) -> None:
         self.phase = phase
         self._vote_layer = layer
         # Between forwards the scheduler may gather many times. Idle ranks
         # and unanimously ready ranks repeat the same vote until poll().
         # Cache plain integers to match the rows returned by tolist().
-        self._stable_vote = (self.epoch, phase.value, int(layer), int(self.active), 0)
+        if ready is None:
+            ready = self.active
+        self._stable_vote = (
+            self.epoch,
+            phase.value,
+            int(layer),
+            int(ready),
+            int(failed),
+        )
         self._stable_row = list(self._stable_vote)
 
     @property
@@ -173,9 +190,31 @@ class AsyncEplbCoordinator:
     def has_dp_vote(self) -> bool:
         return self._dp_ready is not None
 
+    def defer_snapshot_vote(self, ready: bool, failed: bool) -> bool:
+        """Use the next scheduler gather when this group participates in DP sync."""
+        if not self._uses_dp_sync:
+            return False
+        self._enter_phase(
+            Phase.SNAPSHOT, ControlPoint.SNAPSHOT_PREPARE, ready=ready, failed=failed
+        )
+        return True
+
+    def snapshot_vote(self, ready: bool, failed: bool) -> tuple[bool, bool]:
+        """Consume a scheduler vote, falling back to Gloo if no gather ran."""
+        if self.phase is Phase.SNAPSHOT:
+            result, self._dp_ready = self._dp_ready, None
+            self._enter_phase(Phase.IDLE)
+            if result is not None:
+                return result
+        return self.vote(ControlPoint.SNAPSHOT_PREPARE, ready, failed)
+
     def dp_vote(self) -> tuple[int, ...]:
         """Snapshot readiness before the scheduler launches the next forward."""
-        if self.phase is Phase.IDLE or self._dp_ready == (True, False):
+        if (
+            self.phase is Phase.IDLE
+            or self._dp_ready == (True, False)
+            or self.phase is Phase.SNAPSHOT
+        ):
             return self._stable_vote
         layer = self._vote_layer
         ready = self.active and self._local_ready(layer)
@@ -183,6 +222,8 @@ class AsyncEplbCoordinator:
 
     def observe_dp_votes(self, rows: list[list[int]]) -> None:
         """Use all TP rows, including idle DP ranks. A new gather supersedes an idle tick."""
+        if not self._uses_dp_sync:
+            self._uses_dp_sync = True
         mismatch = "EPLB ranks reached different DP sync boundaries"
         if len(rows) != self.runtime.world_size:
             self._fatal(mismatch, None)
@@ -198,7 +239,7 @@ class AsyncEplbCoordinator:
                 self._fatal(mismatch, None)
             all_ready = all_ready and ready
             any_error = any_error or error
-        if self.active:
+        if self.active or self.phase is Phase.SNAPSHOT:
             self._dp_ready = (bool(all_ready), bool(any_error))
 
     def _all_ranks_ready(self, layer: int) -> bool:
