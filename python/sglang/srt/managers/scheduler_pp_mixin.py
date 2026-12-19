@@ -254,6 +254,7 @@ class SchedulerPPMixin:
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
+                self._dp_max_decoding_bs_mb_id = mb_id
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
@@ -622,6 +623,7 @@ class SchedulerPPMixin:
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
+                self._dp_max_decoding_bs_mb_id = mb_id
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
@@ -762,6 +764,7 @@ class SchedulerPPMixin:
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
+                self._dp_max_decoding_bs_mb_id = mb_id
                 self.increment_scheduler_iterations()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
@@ -1069,6 +1072,8 @@ class SchedulerPPMixin:
             ScheduleBatch(reqs=[], batch_is_full=False)
             for _ in range(self.pp_loop_size)
         ]
+        self._dp_max_decoding_bs_by_mb = (None,) * self.pp_loop_size
+        self._dp_max_decoding_bs_mb_id = 0
         self.mb_metadata: List[Optional[PPBatchMetadata]] = [None] * self.pp_loop_size
         self.pp_outputs: Optional[PPProxyTensors] = None
         self.last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]] = deque()

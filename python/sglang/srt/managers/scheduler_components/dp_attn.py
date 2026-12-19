@@ -181,12 +181,15 @@ class MLPSyncBatchInfo:
     last_step_id: int = 0
     # This rank's interpreter is due a full collection (see DPFullGCVote).
     full_gc_vote: bool = False
+    # Post-step decoding requests on this rank (see DPDecodingBatchSize).
+    decoding_bs: int = 0
 
     # some gathered elements
     tp0_info_cpu: torch.Tensor = None
     any_health_check: bool = False
     any_shutting_down: bool = False
     any_full_gc_vote: bool = False
+    max_decoding_bs: int = 0
     sync_wait_seconds: float = 0.0
     global_num_tokens: list[int] = None
     global_num_tokens_for_logprob: list[int] = None
@@ -215,6 +218,7 @@ class MLPSyncBatchInfo:
                 self.drain_state,
                 self.last_step_id,
                 int(self.full_gc_vote),
+                self.decoding_bs,
                 # Read as the last column; new fields go before it.
                 int(departure_pending()),
             ],
@@ -240,6 +244,7 @@ class MLPSyncBatchInfo:
                 DRAIN_STATE_NO_LISTENER,  # drain_state
                 0,  # last_step_id
                 0,  # full_gc_vote
+                0,  # decoding_bs
                 0,  # departure_pending: an absent slot cannot post an mlp_sync.
             ],
             device=device,
@@ -259,6 +264,7 @@ class MLPSyncBatchInfo:
         self.any_health_check = self.is_health_check
         self.any_shutting_down = self.is_shutting_down
         self.any_full_gc_vote = self.full_gc_vote
+        self.max_decoding_bs = self.decoding_bs
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
                 self.tp0_info_cpu[:, 5].tolist()
@@ -351,6 +357,13 @@ class MLPSyncBatchInfo:
         self.any_shutting_down = bool(tp0_info_cpu[:, 11].max())
         # Every rank's vote, not only each DP group's leading rank's.
         self.any_full_gc_vote = bool(global_info_cpu[..., 14].max())
+        if use_all_reduce:
+            self.max_decoding_bs = max(
+                (v for v in tp0_info_cpu[:, 15].tolist() if 0 <= v <= 1 << 30),
+                default=0,
+            )
+        else:
+            self.max_decoding_bs = int(tp0_info_cpu[:, 15].max())
         self.sync_wait_seconds = time.perf_counter() - sync_start
         if _ENABLE_METRICS_DP_ATTENTION:
             self.dp_cooperation_info = DPCooperationInfo.create(
@@ -637,6 +650,18 @@ class DPFullGCVote:
         self.any = local
 
 
+class DPDecodingBatchSize:
+    """Carries each attention-DP rank's post-step decoding batch size through
+    the MLP-sync gather so every rank evaluates --prefill-decode-interval-min-bs
+    against the same DP-wide maximum."""
+
+    __slots__ = ("local", "max_bs")
+
+    def __init__(self, local: int) -> None:
+        self.local = local
+        self.max_bs: Optional[int] = None
+
+
 class DPShutdownVoteSent:
     """Whether a gather has carried this rank's own shutdown vote (the adapter is frozen)."""
 
@@ -690,6 +715,7 @@ def prepare_mlp_sync_batch_raw(
     drain_column: Optional[DPDrainColumn] = None,
     step_counter: Optional[DPStepCounter] = None,
     full_gc_vote: Optional[DPFullGCVote] = None,
+    decoding_bs: Optional[DPDecodingBatchSize] = None,
 ):
     parallel = get_parallel()
     num_dp_ranks = parallel.num_dp_ranks
@@ -814,6 +840,7 @@ def prepare_mlp_sync_batch_raw(
         drain_state=drain_column.local if drain_column is not None else 0,
         last_step_id=step_counter.last if step_counter is not None else 0,
         full_gc_vote=full_gc_vote is not None and full_gc_vote.local,
+        decoding_bs=decoding_bs.local if decoding_bs is not None else 0,
     )
 
     if num_dp_ranks == 1:
@@ -834,6 +861,8 @@ def prepare_mlp_sync_batch_raw(
         drain_column.rows = mlp_sync_info.tp0_info_cpu[:, 12].tolist()
     if full_gc_vote is not None and metadata_ready:
         full_gc_vote.any = mlp_sync_info.any_full_gc_vote
+    if decoding_bs is not None:
+        decoding_bs.max_bs = mlp_sync_info.max_decoding_bs if metadata_ready else None
     if metadata_ready:
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (
             tbo_preparer.compute_output(
@@ -941,6 +970,8 @@ class SchedulerDPAttnAdapter:
     # after a gather in which any rank voted (see DPFullGCVote).
     get_full_gc_vote: Callable[[], bool] = lambda: False
     on_full_gc_vote: Optional[Callable[[], object]] = None
+    # DP-wide max post-step decoding batch size (see DPDecodingBatchSize).
+    on_dp_max_decoding_bs: Optional[Callable[[Optional[int]], None]] = None
     # Set once a gather carried this rank's own shutdown vote.
     shutdown_vote_sent: DPShutdownVoteSent = field(
         default_factory=DPShutdownVoteSent, init=False
@@ -966,7 +997,12 @@ class SchedulerDPAttnAdapter:
         """The iteration produced no batch, so its gather waits have no step to land on."""
         self.sync_wait_carry.seconds = 0.0
 
-    def prepare_mlp_sync_batch(self, local_batch: ScheduleBatch):
+    def prepare_mlp_sync_batch(
+        self,
+        local_batch: ScheduleBatch,
+        *,
+        decoding_bs: int = 0,
+    ):
         draft_require_mlp_tp_gather = None
         if self.spec_algorithm.is_eagle() or self.spec_algorithm.is_standalone():
             draft_moe_a2a_backend = get_spec().speculative_moe_a2a_backend
@@ -979,6 +1015,7 @@ class SchedulerDPAttnAdapter:
         shutdown_vote = DPShutdownVote(self.get_shutting_down())
         drain_column = DPDrainColumn(self.get_drain_state())
         full_gc_vote = DPFullGCVote(self.get_full_gc_vote())
+        dp_decoding_bs = DPDecodingBatchSize(decoding_bs)
         batch = prepare_mlp_sync_batch_raw(
             local_batch,
             model_runner=self.model_runner,
@@ -993,11 +1030,14 @@ class SchedulerDPAttnAdapter:
             drain_column=drain_column,
             step_counter=self.step_counter,
             full_gc_vote=full_gc_vote,
+            decoding_bs=dp_decoding_bs,
         )
         if drain_column.rows is not None and self.on_drain_rows is not None:
             self.on_drain_rows(drain_column.rows)
         if full_gc_vote.any and self.on_full_gc_vote is not None:
             self.on_full_gc_vote()
+        if self.on_dp_max_decoding_bs is not None:
+            self.on_dp_max_decoding_bs(dp_decoding_bs.max_bs)
         if shutdown_vote.local:
             self.shutdown_vote_sent.value = True
         if (
@@ -1012,6 +1052,8 @@ class SchedulerDPAttnAdapter:
         self,
         batch: Optional[ScheduleBatch],
         need_sync: Optional[bool] = None,
+        *,
+        decoding_bs: int = 0,
     ) -> Optional[ScheduleBatch]:
         """
         Helper to prepare MLP sync batch for DP attention.
@@ -1022,7 +1064,7 @@ class SchedulerDPAttnAdapter:
             need_sync: If specified, overrides self.get_require_mlp_sync() for prepare_mlp_sync_batch decision
         """
         if need_sync if need_sync is not None else self.get_require_mlp_sync():
-            batch = self.prepare_mlp_sync_batch(batch)
+            batch = self.prepare_mlp_sync_batch(batch, decoding_bs=decoding_bs)
         return batch
 
     def maybe_convert_decode_to_extend(
