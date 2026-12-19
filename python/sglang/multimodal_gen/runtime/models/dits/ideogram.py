@@ -64,6 +64,7 @@ logger = init_logger(__name__)
 
 OUTPUT_IMAGE_INDICATOR = 2
 LLM_TOKEN_INDICATOR = 3
+INPUT_IMAGE_LATENT_INDICATOR = 5
 
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
@@ -602,6 +603,9 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         super().__init__(config, hf_config, **kwargs)
         cfg = self.config
         use_weight_only_fp8_linears = config.use_weight_only_fp8_linears
+        self._use_model_dtype_for_rope = config.use_model_dtype_for_rope and (
+            quant_config is None or quant_config.get_name() == "bitsandbytes"
+        )
         hidden_size = cfg.num_attention_heads * cfg.attention_head_dim
         self.hidden_size = hidden_size
         self.num_attention_heads = cfg.num_attention_heads
@@ -670,22 +674,26 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         )
 
     def post_load_weights(self) -> None:
-        if not self.rotary_emb.inv_freq.is_meta:
-            return
-        cfg = self.config
-        inv_freq = 1.0 / (
-            cfg.rope_theta
-            ** (
-                torch.arange(
-                    0,
-                    cfg.attention_head_dim,
-                    2,
-                    dtype=torch.float32,
-                    device=self.input_proj.weight.device,
+        inv_freq = self.rotary_emb.inv_freq
+        if inv_freq.is_meta:
+            cfg = self.config
+            inv_freq = 1.0 / (
+                cfg.rope_theta
+                ** (
+                    torch.arange(
+                        0,
+                        cfg.attention_head_dim,
+                        2,
+                        dtype=torch.float32,
+                        device=self.embed_image_indicator.weight.device,
+                    )
+                    / cfg.attention_head_dim
                 )
-                / cfg.attention_head_dim
             )
-        )
+        if self._use_model_dtype_for_rope:
+            # At image positions starting at 65536, rounding before the
+            # position product changes the phase, even though RoPE runs in FP32.
+            inv_freq = inv_freq.to(self.embed_image_indicator.weight.dtype)
         self.rotary_emb.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def project_llm_features(
@@ -694,13 +702,21 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         """Masked LLM conditioning added to every token; constant within a request."""
         param_dtype = self.embed_image_indicator.weight.dtype
         llm_token_mask = (
-            (indicator.to(torch.long) == LLM_TOKEN_INDICATOR)
+            (
+                indicator[:, : llm_features.shape[1]].to(torch.long)
+                == LLM_TOKEN_INDICATOR
+            )
             .to(param_dtype)
             .unsqueeze(-1)
         )
         llm_features = llm_features.to(param_dtype) * llm_token_mask
         llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
-        return llm_features * llm_token_mask
+        projected = llm_features * llm_token_mask
+        if projected.shape[1] != indicator.shape[1]:
+            projected = F.pad(
+                projected, (0, 0, 0, indicator.shape[1] - projected.shape[1])
+            )
+        return projected
 
     def forward(
         self,
@@ -736,6 +752,10 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         h = h + self.embed_image_indicator(
             (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
         )
+        if hasattr(self, "reference_latent_indicator"):
+            h = h + self.reference_latent_indicator(
+                (indicator == INPUT_IMAGE_LATENT_INDICATOR).long()
+            )
         cos, sin = self.rotary_emb(h, position_ids)
         cos = cos.unsqueeze(2)
         sin = sin.unsqueeze(2)
@@ -756,4 +776,56 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         return self.final_layer(h, c=adaln_input).to(torch.float32)
 
 
-EntryClass = Ideogram4Transformer2DModel
+class Ideogram46Transformer2DModel(Ideogram4Transformer2DModel):
+    _fsdp_forward_methods = ("project_conditioning",)
+
+    def project_conditioning(self, llm_features, indicator, ref_latents=None):
+        conditioning = self.project_llm_features(llm_features, indicator)
+        if ref_latents is not None:
+            start = llm_features.shape[1]
+            conditioning[:, start : start + ref_latents.shape[1]] = (
+                self.ref_latent_proj(ref_latents.to(conditioning.dtype))
+            )
+        return conditioning
+
+    @staticmethod
+    def resolve_checkpoint_quantization(weight_files):
+        from safetensors import safe_open
+
+        from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
+            BitsAndBytesConfig,
+        )
+
+        keys = set()
+        for path in weight_files:
+            with safe_open(path, framework="pt", device="cpu") as shard:
+                keys.update(shard.keys())
+        suffix = ".weight.quant_state.bitsandbytes__nf4"
+        if not any(key.endswith(suffix) for key in keys):
+            return None
+        # The NF4 export retains each block's AdaLN projection in BF16.
+        skip = sorted(
+            key.removesuffix(".weight")
+            for key in keys
+            if key.endswith(".adaln_modulation.weight")
+            and key.removesuffix(".weight") + suffix not in keys
+        )
+        return BitsAndBytesConfig(
+            bnb_4bit_compute_dtype="bfloat16",
+            bnb_4bit_quant_type="nf4",
+            llm_int8_skip_modules=skip,
+        )
+
+    def __init__(self, config, hf_config, quant_config=None, **kwargs):
+        super().__init__(config, hf_config, quant_config=quant_config, **kwargs)
+        self.ref_latent_proj = _linear(
+            hf_config["ref_in_channels"],
+            self.hidden_size,
+            quant_config=quant_config,
+            prefix="ref_latent_proj",
+            use_weight_only_fp8_linears=config.use_weight_only_fp8_linears,
+        )
+        self.reference_latent_indicator = nn.Embedding(2, self.hidden_size)
+
+
+EntryClass = [Ideogram4Transformer2DModel, Ideogram46Transformer2DModel]

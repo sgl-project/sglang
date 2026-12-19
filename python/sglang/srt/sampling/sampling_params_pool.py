@@ -175,7 +175,9 @@ class SamplingParamsPool:
         """Fill each request's entry; runs after its penalty index is allocated."""
         slots = [r.kv.req_pool_idx for r in reqs]
         params = [r.sampling_params for r in reqs]
-        top_ks = [p.top_k for p in params]
+        # SamplingParams already caps top_k at TOP_K_ALL; cap again so one
+        # request can never overflow the int32 table and crash the scheduler.
+        top_ks = [min(p.top_k, TOP_K_ALL) for p in params]
         penalty_indices = [
             -1 if r.penalty_index is None else r.penalty_index for r in reqs
         ]

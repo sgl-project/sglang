@@ -133,6 +133,10 @@ ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
 _ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
 
 
+def pp_local_result_key(bootstrap_room: int) -> str:
+    return f"local_result:{bootstrap_room}"
+
+
 def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
     return failure_reason in _ABORT_FAILURE_REASONS
 
@@ -168,6 +172,7 @@ def poll_and_all_reduce_prefill_pp_sections(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
+    local_result: Optional[List[bool]] = None,
 ) -> List[List[int]]:
     """PP0's consensus polls, one list per section, in a single PP sync.
 
@@ -183,12 +188,18 @@ def poll_and_all_reduce_prefill_pp_sections(
                 [poller for section in sections for poller in section],
                 attn_cp_cpu_group,
                 attn_tp_cpu_group,
+                local_result,
             )
         )
         payload = [rooms, [[next(flat) for _ in section] for section in sections]]
-    pp0_rooms, polls = pp_sync_polls(
+    if pp_rank == 0 and local_result is not None:
+        payload.append(local_result)
+    synced = pp_sync_polls(
         payload, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
     )
+    pp0_rooms, polls = synced[:2]
+    if local_result is not None:
+        local_result[:] = synced[2]
     assert pp0_rooms == rooms, (
         f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
         f"PP{pp_rank} holds {rooms}"
@@ -200,9 +211,15 @@ def _poll_prefill_pp0(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    local_result: Optional[List[bool]] = None,
 ) -> List[int]:
     polls = _poll_with_failure_injection_pp(pollers)
-    return all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    # The eligibility bits share the bootstrap poll's existing CPU reduction.
+    values = polls if local_result is None else polls + list(map(int, local_result))
+    reduced = all_reduce_attn_tp_cp(values, attn_cp_cpu_group, attn_tp_cpu_group)
+    if local_result is not None:
+        local_result[:] = list(map(bool, reduced[len(polls) :]))
+    return reduced[: len(polls)]
 
 
 def poll_and_all_reduce_transfer_release_pp(
@@ -309,16 +326,19 @@ def _describe_peer(peer) -> str:
     peer names a sender."""
     sender = peer[0] if isinstance(peer, tuple) and peer else peer
     room = getattr(sender, "bootstrap_room", None)
+    if room is None:  # a DecodeRequest
+        room = getattr(getattr(sender, "req", None), "bootstrap_room", None)
     return repr(peer) if room is None else f"room {room}"
 
 
 class NetworkTransferWaiter:
     """Waits on the host until the engine is done with every network transfer
-    a page move cannot avoid. Each round every rank contributes one done flag
-    and one in-deadline flag, MIN-reduced over ``groups``, so all ranks return
-    or raise in the same round whatever order they list the transfers in.
-    Between rounds it sleeps, releasing the GIL the engine's threads report
-    through. The default ``deadline`` lies past the protocol's own deadlines."""
+    a page move cannot avoid. Each round every rank contributes one done flag,
+    MIN-reduced over ``groups``, so all ranks return in the same round whatever
+    order they list the transfers in. ``done`` polls the transfer, so one that
+    fails at its protocol's timeout ends the wait like one that succeeds; the
+    wait itself only warns. Between rounds it sleeps, releasing the GIL the
+    engine's threads report through."""
 
     def __init__(
         self,
@@ -328,56 +348,35 @@ class NetworkTransferWaiter:
         heartbeat: Optional[Callable[[], None]] = None,
         interval: float = 0.0005,
         report_after: float = 10.0,
-        deadline: Optional[float] = None,
     ):
         self._done = done
         self._groups = [g for g in groups if g is not None]
         self._heartbeat = heartbeat
         self._interval = interval
         self._report_after = report_after
-        if deadline is None:
-            deadline = envs.SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT.get()
-        if deadline is None:
-            deadline = (
-                envs.SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
-                + envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
-                + 60.0
-            )
-        self._deadline = deadline
 
     def __call__(self, transfers) -> None:
         start = time.monotonic()
         reported = start
         while True:
             local = [bool(self._done(t.peer)) for t in transfers]
-            # Whether this rank's wait is within its deadline: reduced with
-            # the done flag, so every rank decides to give up in one round.
-            in_time = time.monotonic() - start < self._deadline
-            flags = [int(all(local)), int(in_time)]
+            flags = [int(all(local))]
             for group in self._groups:
                 flags = all_reduce_flags(flags=flags, group=group, op=dist.ReduceOp.MIN)
             if flags[0]:
                 return
-            if not flags[1]:
-                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
-                raise RuntimeError(
-                    f"A KV page move waited {time.monotonic() - start:.1f} s, past "
-                    f"its {self._deadline:.0f} s deadline "
-                    "(SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT), for network "
-                    f"transfers that never ended; on this rank {len(stuck)} of "
-                    f"{len(local)} still run: {[_describe_peer(p) for p in stuck]}"
-                )
             if self._heartbeat is not None:
                 self._heartbeat()
             now = time.monotonic()
             if now - reported >= self._report_after:
+                stuck = [t.peer for t, ended in zip(transfers, local) if not ended]
                 logger.warning(
                     "A KV page move has waited %.1f s for network transfers to "
-                    "finish; %d of %d are still running on this rank.",
+                    "finish; %d of %d are still running on this rank: %s",
                     now - start,
-                    len(local) - sum(local),
+                    len(stuck),
                     len(local),
+                    [_describe_peer(p) for p in stuck[:8]],
                 )
                 reported = now
             time.sleep(self._interval)
@@ -572,9 +571,8 @@ def check_state_wire(
             raise RuntimeError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
-                f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
-                f"{role} server, or set it to 1 on both and align the flags the "
-                "ring needs."
+                f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
+                f"{role} server, or align the flags that turn the ring on."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -826,6 +824,18 @@ def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> b
         raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
 
 
+def metadata_buffer_device(custom_mem_pool=None) -> str:
+    if is_npu():
+        # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
+        return "npu"
+    if custom_mem_pool:
+        # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
+        return "cpu"
+    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+        return "cuda"
+    return "cpu"
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -872,18 +882,10 @@ class MetadataBuffers:
                 f"{customized_info_capacity_env.name} must be non-negative "
                 f"(got {customized_info_capacity})"
             )
-        bootstrap_room_dtype = torch.uint64
-        device = "cpu"
-        if is_npu():
-            # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
-            device = "npu"
-            # TODO: Fix me when npu backend supports torch.uint64
-            bootstrap_room_dtype = torch.int64
-        elif self.custom_mem_pool:
-            # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
-            device = "cpu"
-        elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
-            device = "cuda"
+        device = metadata_buffer_device(self.custom_mem_pool)
+        self.on_device: bool = device != "cpu"
+        # TODO: Fix me when npu backend supports torch.uint64
+        bootstrap_room_dtype = torch.int64 if device == "npu" else torch.uint64
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool
@@ -1880,6 +1882,49 @@ def slice_dsa_tail_dst_ptrs_for_pp(
     )
 
 
+def dsa_tail_segments(
+    indices: Sequence[int], tail_size: int, side: str
+) -> List[Tuple[int, int]]:
+    """The live ``(slot offset, slot count)`` segments of a DSA tail payload
+    (`get_dsa_tail_state_indices`), in token order."""
+    segments = []
+    for seg in (1, 2):
+        off = int(indices[seg * 2 - 1])
+        n = int(indices[seg * 2])
+        if min(off, n) < 0:
+            raise ValueError(
+                f"DSA tail {side} offsets and lengths must be non-negative"
+            )
+        if off + n > tail_size:
+            raise ValueError(
+                f"DSA tail {side} segment {seg} exceeds ring size "
+                f"{tail_size}: ({off}, {n})"
+            )
+        if n:
+            segments.append((off, n))
+    return segments
+
+
+def dsa_tail_slot_rows(indices: Sequence[int]) -> Tuple[np.ndarray, int]:
+    """The ring slots a DSA tail payload's transfer copies, in token order, as
+    rows of ``row bytes // tail_size`` bytes: ``(slot rows, tail_size)``. An
+    empty payload copies nothing."""
+    if len(indices) == 0:
+        return np.empty((0,), dtype=np.int64), 1
+    if len(indices) != 6:
+        raise ValueError(f"DSA tail slot indices must be 6-tuples, got {indices}")
+    tail_size = int(indices[5])
+    if tail_size <= 0:
+        raise ValueError(f"DSA tail ring size must be positive, got {tail_size}")
+    base = int(indices[0]) * tail_size
+    slots = [
+        base + off + i
+        for off, n in dsa_tail_segments(indices, tail_size, "local")
+        for i in range(n)
+    ]
+    return np.asarray(slots, dtype=np.int64), tail_size
+
+
 def build_dsa_tail_transfer_blocks(
     src_ptrs: List[int],
     src_item_lens: List[int],
@@ -1918,26 +1963,8 @@ def build_dsa_tail_transfer_blocks(
             f"src={src_tail_size}, dst={dst_tail_size}"
         )
 
-    def parse_segments(indices: List[int], tail_size: int, side: str):
-        segments = []
-        for seg in (1, 2):
-            off = int(indices[seg * 2 - 1])
-            n = int(indices[seg * 2])
-            if min(off, n) < 0:
-                raise ValueError(
-                    f"DSA tail {side} offsets and lengths must be non-negative"
-                )
-            if off + n > tail_size:
-                raise ValueError(
-                    f"DSA tail {side} segment {seg} exceeds ring size "
-                    f"{tail_size}: ({off}, {n})"
-                )
-            if n:
-                segments.append((off, n))
-        return segments
-
-    src_segments = parse_segments(src_indices, src_tail_size, "source")
-    dst_segments = parse_segments(dst_indices, dst_tail_size, "destination")
+    src_segments = dsa_tail_segments(src_indices, src_tail_size, "source")
+    dst_segments = dsa_tail_segments(dst_indices, dst_tail_size, "destination")
     src_count = sum(n for _, n in src_segments)
     dst_count = sum(n for _, n in dst_segments)
     if src_count != dst_count:
@@ -2059,7 +2086,10 @@ def setup_state_kv_args(
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA
+    from sglang.srt.mem_cache.kv.memory.views import MLAKVView
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2099,6 +2129,19 @@ def setup_state_kv_args(
         )
         if state_type == StateType.SWA:
             kv_args.swa_kv_cache_layout = region.kv_layout
+    if isinstance(storage, StaticKVStorage):
+        storage.reject_untransferred_kv_scales(
+            draft_token_to_kv_pool=draft_token_to_kv_pool
+        )
+    if (
+        StateType.DSA in kv_args.state_types
+        and isinstance(owner_view, MLAKVView)
+        and owner_view.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    ):
+        encoding = FP8_DS_MLA if owner_view.dsa_kv_cache_store_fp8 else "raw_fp8"
+        kv_args.dsa_kv_format = (
+            f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
+        )
     if (
         StateType.DSA in kv_args.state_types
         and isinstance(owner_view, DSATokenToKVPool)
@@ -2121,6 +2164,9 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+        if draft_kv_ring.paged:
+            # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
+            kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
@@ -2141,7 +2187,7 @@ def setup_state_kv_args(
     )
     kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
-        kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
+        owner_view.configure_pd_dcp(kv_args)
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
