@@ -135,33 +135,38 @@ def _allocate_prefill_result(
     return result
 
 
-@triton.jit
+# The page-table width follows the context length; keep it a runtime value so
+# it does not compile one cubin per length.
+@triton.jit(do_not_specialize=["page_table_width"])
 def transform_index_page_table_decode_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
     page_size: tl.constexpr,
     page_table_row_stride: tl.constexpr,
+    page_table_width,
 ):
     TOPK: tl.constexpr = 2048
-    req_id = tl.program_id(0)
+    # int64: req_id * row stride passes 2**31 on large page tables.
+    req_id = tl.program_id(0).to(tl.int64)
     page_table_ptr = page_table_ptr + req_id * page_table_row_stride
     topk_indices_ptr = topk_indices_ptr + req_id * TOPK
     result_ptr = result_ptr + req_id * TOPK
 
     offset = tl.arange(0, TOPK)  # topk should be 2048
     loaded_topk_indices = tl.load(topk_indices_ptr + offset)
-    mask = loaded_topk_indices >= 0
+    mask = (loaded_topk_indices >= 0) & (loaded_topk_indices < page_table_width)
     loaded_kv_indices = tl.load(page_table_ptr + loaded_topk_indices, mask=mask)
     tl.store(result_ptr + offset, loaded_kv_indices, mask=mask)
     tl.store(result_ptr + offset, -1, mask=~mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["page_table_width"])
 def transform_index_page_table_decode_tiled_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
+    page_table_width,
     page_table_row_stride: tl.constexpr,
     topk_indices_stride_0: tl.constexpr,
     topk_indices_stride_1: tl.constexpr,
@@ -177,7 +182,7 @@ def transform_index_page_table_decode_tiled_kernel(
     two. k-pool widths are not: `index_topk + index_kpool - 1` is 2051 for
     GLM-5.3-Flash. Tile the row instead and carry the strides explicitly.
     """
-    req_id = tl.program_id(0)
+    req_id = tl.program_id(0).to(tl.int64)
     topk_offsets = tl.program_id(1) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     in_row = topk_offsets < TOPK
 
@@ -188,7 +193,9 @@ def transform_index_page_table_decode_tiled_kernel(
         mask=in_row,
         other=-1,
     )
-    selected = in_row & (loaded_topk_indices >= 0)
+    selected = (
+        in_row & (loaded_topk_indices >= 0) & (loaded_topk_indices < page_table_width)
+    )
     loaded_kv_indices = tl.load(
         page_table_ptr + req_id * page_table_row_stride + loaded_topk_indices,
         mask=selected,
@@ -204,13 +211,14 @@ def transform_index_page_table_decode_tiled_kernel(
 # Expanded EAGLE page tables are contiguous, so their row stride changes with
 # the exact context length. Treating it as constexpr creates one cubin per
 # observed length and grows the loaded-module set in long-lived processes.
-@triton.jit(do_not_specialize=["page_table_stride_0"])
+@triton.jit(do_not_specialize=["page_table_stride_0", "page_table_width"])
 def transform_index_page_table_prefill_kernel(
     page_table_ptr: torch.Tensor,
     topk_indices_ptr: torch.Tensor,
     cu_seqlens_q_ptr: torch.Tensor,
     result_ptr: torch.Tensor,
     page_table_stride_0,
+    page_table_width,
     page_table_stride_1: tl.constexpr,
     topk_indices_stride_0: tl.constexpr,
     topk_indices_stride_1: tl.constexpr,
@@ -221,12 +229,13 @@ def transform_index_page_table_prefill_kernel(
     BLOCK_Q: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
 ):
-    request_id = tl.program_id(0)
+    # int64: row * stride passes 2**31 on large (e.g. expanded) page tables.
+    request_id = tl.program_id(0).to(tl.int64)
     query_offsets = tl.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
     topk_offsets = tl.program_id(2) * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
 
-    query_start = tl.load(cu_seqlens_q_ptr + request_id)
-    query_end = tl.load(cu_seqlens_q_ptr + request_id + 1)
+    query_start = tl.load(cu_seqlens_q_ptr + request_id).to(tl.int64)
+    query_end = tl.load(cu_seqlens_q_ptr + request_id + 1).to(tl.int64)
     # Grid axis 1 spans the batch-max extend len; fully-masked blocks store nothing.
     if query_start + tl.program_id(1) * BLOCK_Q >= query_end:
         return
@@ -240,7 +249,9 @@ def transform_index_page_table_prefill_kernel(
         mask=mask,
         other=-1,
     )
-    valid_topk_mask = mask & (loaded_topk_indices >= 0)
+    valid_topk_mask = (
+        mask & (loaded_topk_indices >= 0) & (loaded_topk_indices < page_table_width)
+    )
 
     if PAGE_TABLE_IS_EXPANDED:
         page_table_rows = token_indices
@@ -283,15 +294,18 @@ def transform_index_page_table_decode(
     topk = topk_indices.shape[1]
     if result is None:
         result = torch.empty_like(topk_indices, dtype=torch.int32)
-    if topk == 2048:
+    page_table_width = page_table.shape[1]
+    if topk == 2048 and topk_indices.is_contiguous() and result.is_contiguous():
         # Keep the single-program path for the unpooled width, which covers a
-        # whole row per program with no masking.
+        # whole row per program with no masking. It indexes rows as
+        # req_id * 2048, so strided views go through the tiled kernel below.
         transform_index_page_table_decode_kernel[(qo_len,)](
             page_table,
             topk_indices,
             result,
             page_size,
             page_table_row_stride=page_table.stride(0),
+            page_table_width=page_table_width,
         )
         return result
 
@@ -302,6 +316,7 @@ def transform_index_page_table_decode(
         page_table,
         topk_indices,
         result,
+        page_table_width,
         page_table.stride(0),
         topk_indices.stride(0),
         topk_indices.stride(1),
@@ -351,6 +366,7 @@ def transform_index_page_table_prefill(
         cu_seqlens_q,
         result,
         page_table.stride(0),
+        page_table.shape[1],
         page_table.stride(1),
         topk_indices.stride(0),
         topk_indices.stride(1),
