@@ -9,6 +9,7 @@ Everything here is pure device-agnostic torch arithmetic plus a stub for the
 
 import sys
 import unittest
+from itertools import pairwise
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -46,6 +47,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 )
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 
 
@@ -1111,6 +1113,173 @@ class TestForwardDispatch(CustomTestCase):
                 compress_ratio=1,
                 save_kv_cache=False,
             )
+
+
+class TestIndexerTPShard(CustomTestCase):
+    def setUp(self):
+        self.parallel = SimpleNamespace(
+            attn_tp_size=2,
+            attn_tp_rank=0,
+            attn_tp_group=SimpleNamespace(),
+            attn_cp_size=1,
+            attn_dcp_size=1,
+        )
+        self.enterContext(
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False)
+        )
+        self.enterContext(
+            patch.object(dsv4_backend, "get_parallel", return_value=self.parallel)
+        )
+        self.flag = dsv4_backend.envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD
+        self.enterContext(self.flag.override(True))
+
+    def _prefill(self, requests, mode=ForwardMode.EXTEND):
+        backend = _low_ratio_backend()
+        offsets = [0]
+        positions = []
+        for prefix, rows in requests:
+            offsets.append(offsets[-1] + rows)
+            positions.extend(range(prefix, prefix + rows))
+        batch = _batch(
+            positions=positions,
+            out_cache_loc=range(128, 128 + len(positions)),
+            seq_lens=[prefix + rows for prefix, rows in requests],
+            batch_size=len(requests),
+        )
+        batch.forward_mode = mode
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = torch.tensor(offsets, dtype=torch.int32)
+        fm.actual_seq_lengths_q_pa_cpu = fm.actual_seq_lengths_q_pa
+        fm.block_tables = torch.arange(16 * len(requests), dtype=torch.int32).view(
+            -1, 16
+        )
+        backend._build_low_ratio_compress_metadata(batch)
+        return backend, batch
+
+    def test_full_and_sparse_match_replicated_rows(self):
+        # Encode each row's identity and last visible key in the operator output.
+        # A wrong Q/W/position slice, KV rebase or candidate slice changes it.
+        def score(q, k, w, topk, candidates=None, **kw):
+            ratio = kw["cmp_ratio"]
+            n = q.shape[0]
+            self.assertGreater(n, 0)
+            cu = kw["cu_seqlens_q"].tolist()
+            self.assertEqual((cu[0], cu[-1]), (0, n))
+            self.assertEqual(kw["block_table"].shape[0], len(cu) - 1)
+            end = kw["seqused_k"] * ratio
+            if ratio > 1:
+                end = end + kw["cmp_residual_k"]
+            visible, pages = [], []
+            for i, (start, stop) in enumerate(pairwise(cu)):
+                visible.append((end[i] + torch.arange(start + 1 - stop, 1)) // ratio)
+                pages.append(kw["block_table"][i, 0].expand(stop - start))
+            indices = torch.stack(
+                (q, w, torch.cat(visible), torch.cat(pages)), dim=1
+            ).int()
+            if "candidate_topk_blocks" in kw:
+                return indices, None, q[:, None].int(), torch.empty(0)
+            if candidates is not None:
+                torch.testing.assert_close(candidates[:, 0], q.int())
+            return indices, None
+
+        ops = SimpleNamespace(indexer=score, sparse_indexer=score)
+        self.enterContext(patch.object(dsv4_backend, "_dsv41_a3_ops", return_value=ops))
+
+        def run(requests, ratio, mode):
+            backend, batch = self._prefill(requests, mode)
+            backend._dsv4_index_topk = 4
+            rows = batch.positions.numel()
+            fm = backend.forward_metadata
+            backend.token_to_kv_pool.get_index_k = lambda lid: None
+            backend._dsv41_index_q = lambda layer, x, q, pos: (q + pos, None, x)
+            indexer = SimpleNamespace(
+                owns_k=False,
+                index_head_dim=128,
+                candidate_topk_blocks=1,
+                candidate_block_size=8,
+                is_candidate_source=False,
+                uses_candidates=False,
+            )
+            layer = SimpleNamespace(layer_id=0, compress_ratio=ratio, indexer=indexer)
+            q = torch.arange(rows)
+
+            def forward():
+                backend._low_ratio_index_topk(
+                    layer, None, q * 2, q, batch.positions, batch
+                )
+                return getattr(fm, f"c{ratio}_topk_indices")
+
+            full = forward()
+            indexer.is_candidate_source = True
+            source = forward()
+            self.assertEqual(fm.dsv41_candidate_blocks[0].shape[0], rows)
+            indexer.is_candidate_source = False
+            indexer.uses_candidates = True
+            return full, source, fm.dsv41_candidate_blocks[0], forward()
+
+        def compare(world, requests, ratio, mode=ForwardMode.EXTEND):
+            self.parallel.attn_tp_size = world
+            rows = sum(n for _, n in requests)
+            with self.flag.override(False):
+                expected = run(requests, ratio, mode)
+            # Record every rank's contribution, then replay in rank order.
+            parts = [[] for _ in range(world)]
+
+            def record(tensor, dim):
+                self.assertEqual(dim, 0)
+                self.assertEqual(tensor.shape[0], (rows + world - 1) // world)
+                rank = self.parallel.attn_tp_rank
+                parts[rank].append(tensor)
+                # The sparse consumer only reads this rank's candidate rows.
+                output = tensor.new_full((world, *tensor.shape), -1)
+                output[rank].copy_(tensor)
+                return output.flatten(0, 1)
+
+            self.parallel.attn_tp_group.all_gather = record
+            for rank in range(world):
+                self.parallel.attn_tp_rank = rank
+                run(requests, ratio, mode)
+                self.assertEqual(len(parts[rank]), 4)
+
+            def replay(tensor, dim):
+                contributions = next(gathers)
+                torch.testing.assert_close(
+                    tensor, contributions[self.parallel.attn_tp_rank]
+                )
+                return torch.cat(contributions, dim=dim)
+
+            self.parallel.attn_tp_group.all_gather = replay
+            for rank in range(world):
+                self.parallel.attn_tp_rank = rank
+                gathers = iter(zip(*parts))
+                torch.testing.assert_close(run(requests, ratio, mode), expected)
+
+        compare(2, [(0, 1152)], 1)
+        compare(2, [(127, 512)], 2)
+        compare(3, [(3, 512)], 2)
+        compare(4, [(1, 129), (128, 200), (7, 184)], 2)
+        compare(8, [(0, 512), (128, 1)], 1, ForwardMode.MIXED)
+        compare(32, [(128, 513)], 2)  # Final rank is empty.
+
+    def test_fallbacks_and_metadata_reset(self):
+        backend, _ = self._prefill([(1, 511)])
+        self.assertIsNone(backend.forward_metadata.dsv41_index_shard)
+        backend, batch = self._prefill([(1, 512)])
+        fm = backend.forward_metadata
+        self.assertIsNotNone(fm.dsv41_index_shard)
+        for obj, attr, value in (
+            (self.parallel, "attn_tp_size", 1),
+            (self.parallel, "attn_cp_size", 2),
+            (dsv4_backend, "is_npu_arch35", lambda: True),
+            (batch, "forward_mode", ForwardMode.DECODE),
+            (batch, "forward_mode", ForwardMode.TARGET_VERIFY),
+            (fm, "dsv4_prefill_graph_state", object()),
+        ):
+            with patch.object(obj, attr, value, create=True):
+                self.assertIsNone(backend._dsv41_a3_index_shard(batch, [1, 2]))
+        with self.flag.override(False):
+            backend._build_low_ratio_compress_metadata(batch)
+        self.assertIsNone(fm.dsv41_index_shard)
 
 
 class TestIndexerRopeSource(CustomTestCase):
