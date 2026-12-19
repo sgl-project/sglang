@@ -592,6 +592,7 @@ pub fn lower_chat(
     // processor never drops tools or diverges from Python's structural_tag path.
     let kimi_k3_none_tools = model.is_kimi_k3()
         && tool_call_parser == Some("kimi_k3")
+        && reasoning_parser == Some("kimi_k3")
         && tools.is_none()
         && tool_definitions.as_ref().is_some_and(|t| !t.is_empty());
     if tool_call_parser.is_some()
@@ -1979,6 +1980,7 @@ mod tests {
         });
         let settings = OpenAiSettings {
             tool_call_parser: Some("kimi_k3".into()),
+            reasoning_parser: Some("kimi_k3".into()),
             ..OpenAiSettings::default()
         };
         let model = ChatModel {
@@ -1996,6 +1998,22 @@ mod tests {
         .err()
         .expect("expected fallback to Python for kimi_k3 none tools + json_schema");
         assert_eq!(err.0, "tools_with_json_schema");
+        // Without --reasoning-parser kimi_k3, Python keeps bare json_schema too.
+        let no_rp = OpenAiSettings {
+            tool_call_parser: Some("kimi_k3".into()),
+            ..OpenAiSettings::default()
+        };
+        assert!(
+            lower_chat(
+                &serde_json::to_vec(&body).unwrap(),
+                &OpenAiHeaders::default(),
+                &no_rp,
+                &model,
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .is_ok()
+        );
     }
 
     /// A K3 cache hit reaching the generation stub left out of `prompt_tokens`

@@ -1958,6 +1958,50 @@ def test_responses_auto_tools_with_json_schema_composes_or_tag_and_guards_quoted
             assert calls == []
             assert content == payload
 
+    # Exhausted hidden built-in web tools must not be offered in the OR grammar.
+    serving = make_serving()
+    serving.reasoning_parser = None
+    serving.tool_call_parser = "hermes"
+    serving.template_manager.chat_template_name = None
+    serving.tokenizer_manager.tokenizer.apply_chat_template = Mock(
+        return_value="prompt"
+    )
+    serving.tokenizer_manager.server_args.grammar_backend = "xgrammar"
+    serving.tokenizer_manager.config_value = (
+        lambda k, _orig=serving.tokenizer_manager.config_value: (
+            "xgrammar" if k == "grammar_backend" else _orig(k)
+        )
+    )
+    hidden_req = ResponsesRequest(
+        model="x",
+        input="summarize",
+        tools=[
+            {
+                "type": "function",
+                "name": "web_search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            }
+        ],
+        tool_choice="auto",
+        text=text_cfg,
+        store=False,
+    )
+    _, _, _, hidden_processed = asyncio.run(
+        serving._make_request(
+            hidden_req,
+            None,
+            serving.tokenizer_manager.tokenizer,
+            hidden_tool_names={"web_search"},
+        )
+    )
+    assert hidden_processed.tool_call_constraint_covers_answer is False
+    hidden_sp = serving._turn_sampling_params(hidden_req, hidden_processed)
+    assert "json_schema" in hidden_sp
+    assert "structural_tag" not in hidden_sp
+
 
 def _web_tool_serving(*calls, backend, tool_call_parser="beam"):
     """A beam stack whose turns each make the next of ``calls``."""

@@ -615,10 +615,18 @@ def get_kimik3_answer_structural_tag(
     thinking_mode: bool = False,
     parallel_tool_calls: bool = True,
     strict_arguments: bool = False,
+    any_whitespace: bool = True,
+    max_whitespace_cnt: Optional[int] = None,
 ) -> StructuralTag:
     """Kimi-K3 structural tag admitting either a JSON response channel or (when
     ``tools`` is non-empty) a tool-calls section."""
-    ws = RegexFormat(pattern=r"[ \t\r\n]*")
+    if max_whitespace_cnt is not None:
+        ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
+    elif not any_whitespace:
+        ws_pattern = r"[ \t\r\n]{0,2}"
+    else:
+        ws_pattern = r"[ \t\r\n]*"
+    ws = RegexFormat(pattern=ws_pattern)
     answer_branch = SequenceFormat(
         elements=[
             _response(SequenceFormat(elements=[ws, answer_format])),

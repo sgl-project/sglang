@@ -242,6 +242,7 @@ class FunctionCallParser:
         prefix: str = "",
         constrained: bool = False,
         answer_or_tools: bool = False,
+        strip_answer_framing: bool = True,
     ):
         self.tools = tools
         self.tool_strict_level = envs.SGLANG_TOOL_STRICT_LEVEL.get()
@@ -249,6 +250,7 @@ class FunctionCallParser:
             "undecided" if answer_or_tools else None
         )
         self._answer_branch_buf = ""
+        self._strip_answer_framing = strip_answer_framing
         self._kimi_answer_trimmer: Optional[_KimiAnswerFramingTrimmer] = None
         detector_class = self.ToolCallParserEnum.get(tool_call_parser)
         if detector_class:
@@ -317,8 +319,10 @@ class FunctionCallParser:
     def strip_answer_outer_markers(self, text: str) -> str:
         """Strip detector-specific outer response framing when the constrained
         JSON-answer branch ran without a reasoning parser stripping it first."""
-        if self._answer_branch_state is not None and isinstance(
-            self.detector, KimiK3Detector
+        if (
+            self._answer_branch_state is not None
+            and self._strip_answer_framing
+            and isinstance(self.detector, KimiK3Detector)
         ):
             head = text.lstrip()
             if head.startswith(RESPONSE_OPEN):
@@ -330,7 +334,9 @@ class FunctionCallParser:
         """Emit an answer-branch stream chunk, stripping Kimi-K3 outer closing
         markers strictly after the JSON value ends when no reasoning parser
         stripped them upstream."""
-        if not isinstance(self.detector, KimiK3Detector):
+        if not self._strip_answer_framing or not isinstance(
+            self.detector, KimiK3Detector
+        ):
             return text
         if self._kimi_answer_trimmer is None:
             self._kimi_answer_trimmer = _KimiAnswerFramingTrimmer()
@@ -432,7 +438,9 @@ class FunctionCallParser:
             self._answer_branch_buf = ""
             if decision:
                 self._answer_branch_state = "answer"
-                if isinstance(self.detector, KimiK3Detector):
+                if self._strip_answer_framing and isinstance(
+                    self.detector, KimiK3Detector
+                ):
                     head = buffered.lstrip()
                     if head.startswith(RESPONSE_OPEN):
                         buffered = head[len(RESPONSE_OPEN) :]
@@ -787,6 +795,8 @@ class FunctionCallParser:
                 thinking_mode=thinking_mode,
                 parallel_tool_calls=parallel_tool_calls,
                 strict_arguments=strict_arguments,
+                any_whitespace=any_whitespace,
+                max_whitespace_cnt=max_whitespace_cnt,
             )
             if override is not None:
                 return ("structural_tag", override)
@@ -794,7 +804,13 @@ class FunctionCallParser:
             if not self.tools:
                 return None
 
-            ws = RegexFormat(pattern=r"[ \t\r\n]*")
+            if max_whitespace_cnt is not None:
+                ws_pattern = rf"[ \t\r\n]{{0,{max_whitespace_cnt}}}"
+            elif not any_whitespace:
+                ws_pattern = r"[ \t\r\n]{0,2}"
+            else:
+                ws_pattern = r"[ \t\r\n]*"
+            ws = RegexFormat(pattern=ws_pattern)
 
             def _repeat_calls(call_tags: List[Any]) -> Any:
                 call_one = (
@@ -843,7 +859,6 @@ class FunctionCallParser:
                     tool_fmt = fmt
             # Path C: legacy structure_info() detectors (Hermes, Qwen2.5, etc.).
             elif self.detector.supports_structural_tag():
-                _get_tool_schema_defs(self.tools)
                 get_structure_info = self.detector.structure_info()
                 call_tags = []
                 for tool in self.tools:
@@ -860,7 +875,7 @@ class FunctionCallParser:
                     schema: Any = (
                         function.parameters
                         if is_strict and function.parameters is not None
-                        else True
+                        else {"type": "object"}
                     )
                     call_tags.append(
                         TagFormat(

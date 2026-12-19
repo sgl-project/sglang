@@ -3184,12 +3184,37 @@ class OpenAIServingChat(OpenAIServingBase):
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
                 if answer_json_schema is not None and request.tool_choice == "auto":
-                    tool_call_constraint = self._build_answer_tool_call_constraint(
-                        request,
-                        parser,
-                        answer_json_schema,
-                        thinking_mode=xgrammar_reasoning,
-                    )
+                    answer_parser: Optional[FunctionCallParser] = parser
+                    if (
+                        request._drops_unlisted_tool_calls
+                        and request._template_tools is not None
+                    ):
+                        visible_names = {
+                            (tool.get("function") or {}).get("name")
+                            for tool in request._template_tools
+                            if isinstance(tool, dict)
+                        }
+                        visible_tools = [
+                            tool
+                            for tool in effective_tools
+                            if tool.function.name in visible_names
+                        ]
+                        answer_parser = (
+                            FunctionCallParser(
+                                visible_tools,
+                                self.tool_call_parser,
+                                tokenizer=self.tokenizer_manager.tokenizer,
+                            )
+                            if visible_tools
+                            else None
+                        )
+                    if answer_parser is not None:
+                        tool_call_constraint = self._build_answer_tool_call_constraint(
+                            request,
+                            answer_parser,
+                            answer_json_schema,
+                            thinking_mode=xgrammar_reasoning,
+                        )
                     if tool_call_constraint is not None:
                         tool_call_constraint_covers_answer = True
                         # Enable the answer-branch output-parsing guard when text
@@ -3244,7 +3269,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 )
                 tool_call_constraint = ("json_schema", json_schema)
         elif effective_tools and kimi_k3_tool_grammar:
-            if answer_json_schema is not None:
+            if (
+                answer_json_schema is not None
+                and self.reasoning_parser == "kimi_k3"
+                and request.separate_reasoning
+            ):
                 none_parser = FunctionCallParser(
                     [],
                     self.tool_call_parser,
@@ -4612,6 +4641,10 @@ class OpenAIServingChat(OpenAIServingBase):
                         ),
                         stop_token_ids=request.stop_token_ids,
                         answer_or_tools=request._answer_or_tools_constrained,
+                        strip_answer_framing=not (
+                            self.reasoning_parser == "kimi_k3"
+                            and request.separate_reasoning
+                        ),
                     )
                 except ToolCallParseError as e:
                     logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
@@ -4836,6 +4869,7 @@ class OpenAIServingChat(OpenAIServingBase):
         constrained: bool = False,
         stop_token_ids: Sequence[int] | None = None,
         answer_or_tools: bool = False,
+        strip_answer_framing: bool = True,
     ) -> ToolCallProcessingResult:
         """Process tool calls in the response"""
 
@@ -4853,6 +4887,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 prefix=response_parser_prefix,
                 constrained=constrained,
                 answer_or_tools=answer_or_tools,
+                strip_answer_framing=strip_answer_framing,
             )
             detector_owns_format = parser.owns_tool_format()
             should_try_parser = not is_required or detector_owns_format
@@ -5389,6 +5424,10 @@ class OpenAIServingChat(OpenAIServingBase):
                     prefix=request._response_parser_prefix,
                     constrained=constrained,
                     answer_or_tools=request._answer_or_tools_constrained,
+                    strip_answer_framing=not (
+                        self.reasoning_parser == "kimi_k3"
+                        and request.separate_reasoning
+                    ),
                 )
 
         parser = parser_dict[index]

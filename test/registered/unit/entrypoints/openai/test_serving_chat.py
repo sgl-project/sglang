@@ -6007,6 +6007,80 @@ class AutoToolsJsonResponseFormatTestCase(unittest.TestCase):
                 self.assertTrue(_is_grammar_accept_string(grammar, '\n\n{"sum": 42}'))
                 self.assertFalse(_is_grammar_accept_string(grammar, "\n\nHello world"))
 
+        # Finding #5 & #6 & #7: Hermes non-strict arguments reject null, max_whitespace_cnt
+        # bounds leading whitespace, and colliding $defs across tools still compose cleanly.
+        colliding_tools = [
+            Tool(
+                type="function",
+                function={
+                    "name": "tool_a",
+                    "parameters": {
+                        "$defs": {"Item": {"type": "integer"}},
+                        "type": "object",
+                        "properties": {"x": {"$ref": "#/$defs/Item"}},
+                    },
+                },
+            ),
+            Tool(
+                type="function",
+                function={
+                    "name": "tool_b",
+                    "parameters": {
+                        "$defs": {"Item": {"type": "string"}},
+                        "type": "object",
+                        "properties": {"x": {"$ref": "#/$defs/Item"}},
+                    },
+                },
+            ),
+        ]
+        hermes = FunctionCallParser(colliding_tools, "hermes")
+        _, tag = hermes.get_answer_structure_constraint(schema, max_whitespace_cnt=2)
+        g = xgr.Grammar.from_structural_tag(tag)
+        self.assertTrue(_is_grammar_accept_string(g, '\n\n{"sum": 42}'))
+        self.assertFalse(_is_grammar_accept_string(g, '\n\n\n{"sum": 42}'))
+        self.assertTrue(
+            _is_grammar_accept_string(
+                g, '<tool_call>{"name":"tool_a", "arguments":{"x": 1}}</tool_call>'
+            )
+        )
+        self.assertFalse(
+            _is_grammar_accept_string(
+                g, '<tool_call>{"name":"tool_a", "arguments":null}</tool_call>'
+            )
+        )
+
+    def test_kimik3_none_tool_choice_and_skip_trimmer_with_reasoning_parser(self):
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "answer"}],
+            tools=[self.TOOL],
+            tool_choice="none",
+            response_format=self.RESPONSE_FORMAT,
+        )
+        # Without --reasoning-parser kimi_k3, keep bare json_schema (no leaked channel markers).
+        chat_no_rp = self._make_chat("kimi_k3", reasoning_parser=None)
+        adapted_no_rp, _ = chat_no_rp._convert_to_internal_request(req)
+        self.assertIn("json_schema", adapted_no_rp.sampling_params)
+        self.assertNotIn("structural_tag", adapted_no_rp.sampling_params)
+
+        # With --reasoning-parser kimi_k3, compose Kimi-K3's answer structural tag.
+        chat_rp = self._make_chat("kimi_k3", reasoning_parser="kimi_k3")
+        adapted_rp, _ = chat_rp._convert_to_internal_request(req)
+        self.assertIn("structural_tag", adapted_rp.sampling_params)
+        self.assertNotIn("json_schema", adapted_rp.sampling_params)
+
+        # When reasoning parser already stripped framing, skip char-by-char trimming.
+        sp = FunctionCallParser(
+            [Tool(**self.TOOL)],
+            "kimi_k3",
+            answer_or_tools=True,
+            strip_answer_framing=False,
+        )
+        self.assertEqual(
+            sp.parse_stream_segments('{"count": 1}'), [('{"count": 1}', [])]
+        )
+        self.assertIsNone(sp._kimi_answer_trimmer)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
