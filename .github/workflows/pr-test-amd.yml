@@ -271,9 +271,7 @@ jobs:
               - ".github/workflows/pr-test-amd.yml"
               - "docker/rocm.Dockerfile"
             vlm:
-              - ".github/workflows/pr-test-amd.yml"
               - "scripts/ci/rerun_groups.py"
-              - "scripts/ci/rerun_test_groups.json"
               - "python/sglang/srt/multimodal/**/!(*.md)"
               - "test/registered/{vlm,unit/multimodal,e2e/multimodal}/**/!(*.md)"
             multimodal_gen:

@@ -98,7 +98,7 @@ class TestVlmLane(unittest.TestCase):
         ]
         self.assertEqual(
             sorted(lane["name"] for lane in lanes),
-            ["vlm-test-1-gpu-large", "vlm-test-1-gpu-small"],
+            ["vlm-test-1-gpu-large", "vlm-test-1-gpu-small", "vlm-test-cpu"],
         )
         for main_package in (False, True):
             partitions = compute_partitions.compute_lane_partitions(
@@ -110,9 +110,14 @@ class TestVlmLane(unittest.TestCase):
                     for s in lane["suites"]
                     if not (main_package and s.startswith("base-"))
                 ]
-                self.assertEqual(
-                    partitions[lane["name"]]["suites"].split(","), expected
-                )
+                if not expected:
+                    self.assertNotIn(lane["name"], partitions)
+                else:
+                    self.assertEqual(
+                        partitions[lane["name"]]["suites"].split(","), expected
+                    )
+                    if lane["name"] == "vlm-test-cpu":
+                        self.assertEqual(partitions[lane["name"]]["size"], 1)
 
 
 class TestVlmFlagPlumbing(unittest.TestCase):
@@ -127,11 +132,35 @@ class TestVlmFlagPlumbing(unittest.TestCase):
         self.assertIn("outputs.vlm == 'true'", pr_test["call-gate"]["if"])
         self.assertIn("outputs.vlm == 'true'", pr_test["rust-ext-build"]["if"])
         self.assertIn("vlm-test", pr_test["pr-test-finish"]["needs"])
+        self.assertIn("vlm-test-cpu", pr_test["pr-test-finish"]["needs"])
+        vlm_cpu = pr_test["vlm-test-cpu"]
+        self.assertEqual(vlm_cpu["with"]["gate"], "vlm")
+        self.assertEqual(vlm_cpu["with"]["suites"], "base-a-test-cpu")
+        self.assertEqual(vlm_cpu["with"]["test_group"], "vlm")
+        self.assertNotIn("outputs.vlm != 'true'", pr_test["diffusion-test-cpu"]["if"])
         cpu = _workflow("_pr-test-stage-cpu.yml")["jobs"]["run"]
-        self.assertIn(".vlm == 'true'", cpu["if"])
+        self.assertNotIn(".vlm == 'true'", cpu["if"])
         amd = _workflow("pr-test-amd.yml")["jobs"]
         self.assertIn("vlm", amd["check-changes"]["outputs"])
         self.assertIn("vlm-test-1-gpu-small-amd", amd["pr-test-amd-finish"]["needs"])
+
+    def test_non_vlm_ci_and_rust_server_files_do_not_trigger_vlm(self):
+        nvidia_vlm = path_routing.matcher(path_routing.load_filters()["vlm"])
+        amd_vlm = path_routing.matcher(
+            path_routing.load_filters(".github/workflows/pr-test-amd.yml")["vlm"]
+        )
+        for path in (
+            ".github/workflows/pr-test.yml",
+            ".github/workflows/_pr-test-stage.yml",
+            ".github/workflows/pr-test-amd.yml",
+            "scripts/ci/rerun_test_groups.json",
+            "test/registered/unit/entrypoints/test_rust_server_extension.py",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(nvidia_vlm(path))
+                self.assertFalse(amd_vlm(path))
+        self.assertTrue(nvidia_vlm("scripts/ci/rerun_groups.py"))
+        self.assertTrue(amd_vlm("scripts/ci/rerun_groups.py"))
 
     def test_amd_copies_the_nvidia_route(self):
         nvidia = path_routing.load_filters()

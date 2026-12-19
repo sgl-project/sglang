@@ -30,7 +30,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 # (rust/sglang-server/src/api_server/core/frame.rs); they must match Python.
 RUST_FRAME_METADATA_FIXTURE = os.path.join(
     os.path.dirname(__file__),
-    *[os.pardir] * 6,
+    *[os.pardir] * 4,
     "rust/sglang-server/testdata/frame_metadata.json",
 )
 # Its native `/generate` frames report the scheduler's customized_info
