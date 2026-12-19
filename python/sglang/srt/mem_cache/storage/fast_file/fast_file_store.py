@@ -151,6 +151,9 @@ class HiCacheFastFile(HiCacheFile):
         self._evictor = LRUFileEvictor(
             self.file_path,
             self.config_suffix,
+            owned_suffixes=tuple(
+                dict.fromkeys((self.config_suffix, self.tp_config_suffix))
+            ),
             tp_rank=storage_config.tp_rank,
             is_mla_model=storage_config.is_mla_model,
             extra_config=extra_config,

@@ -795,6 +795,26 @@ class TestMetadataCacheIntegration(FastFileTestBase):
         ):
             self.assertTrue(b.set("k1", _t(50)))
 
+    def test_clear_and_scan_remove_tp_sharded_mamba_sidecars(self):
+        b = self.make_backend(is_mla=True, tp_rank=0, tp_size=1)
+        self.assertNotEqual(b.config_suffix, b.tp_config_suffix)
+        kv_stem = b._get_component_key("k1", PoolName.KV)
+        mamba_stem = b._get_component_key("k1", PoolName.MAMBA)
+        self.assertTrue(kv_stem.endswith(b.config_suffix))
+        self.assertTrue(mamba_stem.endswith(b.tp_config_suffix))
+
+        self.assertTrue(b.set("k1", _t(50, fill=1)))
+        self.assertTrue(b.set("k1.mamba", _t(50, fill=7)))
+        mamba_path = b._page_path(mamba_stem)
+        self.assertTrue(os.path.exists(mamba_path))
+
+        self.assertTrue(b.clear())
+        self.assertFalse(os.path.exists(b._page_path(kv_stem)))
+        self.assertFalse(os.path.exists(mamba_path))
+
+        self.assertTrue(b.set("k1.mamba", _t(50, fill=9)))
+        self.assertTrue(torch.all(b.get("k1.mamba", _t(50)) == 9))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
