@@ -672,6 +672,7 @@ def load_model_from_full_model_state_dict(
 
     # sort parameter names to ensure all ranks process parameters in the same order
     sorted_param_names = sorted(custom_param_sd.keys())
+    convert_on_load = not is_fsdp_model and current_platform.is_npu()
 
     sharded_sd = {}
     skipped_checkpoint_keys: list[str] = []
@@ -748,7 +749,7 @@ def load_model_from_full_model_state_dict(
                     )
 
         process_weight_on_load = None
-        if not is_fsdp_model and (
+        if convert_on_load and (
             target_param_name == "weight" or target_param_name.endswith(".weight")
         ):
             module_name = target_param_name.rpartition(".")[0]
