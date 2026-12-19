@@ -119,6 +119,17 @@ class MoeA2ABackend(Enum):
             or self.is_pplx()
         )
 
+    def is_ep_a2a(self) -> bool:
+        return self in (
+            MoeA2ABackend.MEGAMOE,
+            MoeA2ABackend.FLASHINFER_MEGAMOE,
+            MoeA2ABackend.DEEPEP,
+            MoeA2ABackend.ASCEND_OPS,
+            MoeA2ABackend.MOONCAKE,
+            MoeA2ABackend.ASCEND_FUSEEP,
+            MoeA2ABackend.MORI,
+        )
+
     def supports_aiter(self) -> bool:
         return self in (
             MoeA2ABackend.NONE,
@@ -247,6 +258,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -300,6 +314,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
