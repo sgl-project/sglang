@@ -35,7 +35,7 @@ def main():
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
-    assert world in (4, 8) and torch.cuda.get_device_capability() == (12, 0)
+    assert world in (2, 4, 8) and torch.cuda.get_device_capability() == (12, 0)
     schedule = SubBlockSparseSchedule(
         sparsity=0.75,
         skip_first_steps=10,
