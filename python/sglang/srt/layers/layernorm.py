@@ -547,6 +547,25 @@ class RMSNorm(BaseFusedOp):
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if quant_linear is None:
             quant_linear = self._quant_linear
+        # The fused CUDA kernels assume x/residual share a dtype and return
+        # the residual in x's dtype, so they cannot honor fp32_residual or
+        # override_orig_dtype (forward_mlu already falls back for these).
+        # Batch-invariant mode handles both, so keep it on its fused path.
+        if not is_batch_invariant_mode_enabled() and (
+            self.override_orig_dtype is not None
+            or (
+                residual is not None
+                and (
+                    self.fp32_residual
+                    or residual.dtype != x.dtype
+                    or (
+                        post_residual_addition is not None
+                        and post_residual_addition.dtype != x.dtype
+                    )
+                )
+            )
+        ):
+            return self.forward_native(x, residual, post_residual_addition)
         if x.numel() == 0:
             if residual is not None:
                 if post_residual_addition is not None:
