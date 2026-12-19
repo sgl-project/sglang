@@ -102,6 +102,7 @@ from sglang.srt.arg_groups.serving_hook import (
     handle_missing_default_values,
     handle_multimodal_feature_transport,
     handle_other_validations,
+    handle_return_hidden_states_mode,
     handle_ssl_validation,
     handle_tokenizer_batching,
     ssl_verify_of,
@@ -1225,6 +1226,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 model_path="dummy",
                 return_hidden_states_mode="lst",
             )
+
+    def test_return_hidden_states_refuses_pipeline_parallelism(self):
+        """A server with pp_size > 1 must refuse every hidden-states mode at startup."""
+        for fields in (
+            dict(return_hidden_states_mode="last"),
+            dict(return_hidden_states_mode="full"),
+            dict(enable_return_hidden_states=True),
+        ):
+            with self.subTest(**fields):
+                server_args = ServerArgs(model_path="dummy", pp_size=2, **fields)
+                with self.assertRaisesRegex(ValueError, "only support pp_size == 1"):
+                    handle_return_hidden_states_mode(server_args)
+
+        server_args = ServerArgs(model_path="dummy", pp_size=2)
+        handle_return_hidden_states_mode(server_args)
+        self.assertIsNone(resolution_result(server_args, "return_hidden_states_mode"))
 
     def test_draft_quantization_explicitness_survives_asdict_round_trip(self):
         inherited = ServerArgs(model_path="dummy", quantization="modelopt_fp4")

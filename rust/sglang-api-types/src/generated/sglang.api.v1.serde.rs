@@ -216,6 +216,121 @@ impl<'de> ::serde::Deserialize<'de> for BoolList {
     }
 }
 
+impl ::serde::Serialize for BoolOrString {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.value {
+            Some(bool_or_string::Value::Flag(v)) => v.serialize(serializer),
+            Some(bool_or_string::Value::Mode(v)) => v.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for BoolOrString {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = BoolOrString;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("one of the BoolOrString shapes")
+            }
+            fn visit_bool<E: ::serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BoolOrString {
+                    value: Some(bool_or_string::Value::Flag(v)),
+                })
+            }
+            fn visit_str<E: ::serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BoolOrString {
+                    value: Some(bool_or_string::Value::Mode(v.to_owned())),
+                })
+            }
+            fn visit_string<E: ::serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BoolOrString {
+                    value: Some(bool_or_string::Value::Mode(v)),
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl ::serde::Serialize for BoolOrStringOrList {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.value {
+            Some(bool_or_string_or_list::Value::One(v)) => v.serialize(serializer),
+            Some(bool_or_string_or_list::Value::Many(v)) => v.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for BoolOrStringOrList {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = BoolOrStringOrList;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("one of the BoolOrStringOrList shapes")
+            }
+            fn visit_bool<E: ::serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BoolOrStringOrList {
+                    value: Some(bool_or_string_or_list::Value::One(
+                        <BoolOrString as ::serde::Deserialize>::deserialize(
+                            ::serde::de::value::BoolDeserializer::<E>::new(v),
+                        )?,
+                    )),
+                })
+            }
+            fn visit_str<E: ::serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BoolOrStringOrList {
+                    value: Some(bool_or_string_or_list::Value::One(
+                        <BoolOrString as ::serde::Deserialize>::deserialize(
+                            ::serde::de::value::StrDeserializer::<E>::new(v),
+                        )?,
+                    )),
+                })
+            }
+            fn visit_string<E: ::serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BoolOrStringOrList {
+                    value: Some(bool_or_string_or_list::Value::One(
+                        <BoolOrString as ::serde::Deserialize>::deserialize(
+                            ::serde::de::value::StringDeserializer::<E>::new(v),
+                        )?,
+                    )),
+                })
+            }
+            fn visit_seq<A: ::serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let v = <BoolOrStringList as ::serde::Deserialize>::deserialize(
+                    ::serde::de::value::SeqAccessDeserializer::new(seq),
+                )?;
+                Ok(BoolOrStringOrList {
+                    value: Some(bool_or_string_or_list::Value::Many(v)),
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl ::serde::Serialize for BoolOrStringList {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.items.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for BoolOrStringList {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(BoolOrStringList {
+            items: <::prost::alloc::vec::Vec<BoolOrString> as ::serde::Deserialize>::deserialize(
+                deserializer,
+            )?,
+        })
+    }
+}
+
 impl ::serde::Serialize for Int64OrList {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.value {
@@ -7444,8 +7559,12 @@ impl ::serde::Serialize for GenerateRequest {
         if let Some(v) = &self.token_ids_logprob {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "token_ids_logprob", v)?;
         }
-        if let Some(v) = &self.return_hidden_states {
-            ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_hidden_states", v)?;
+        if let Some(v) = &self.legacy_return_hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "legacy_return_hidden_states",
+                v,
+            )?;
         }
         if let Some(v) = &self.return_text_in_logprobs {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_text_in_logprobs", v)?;
@@ -7555,6 +7674,9 @@ impl ::serde::Serialize for GenerateRequest {
                     .unwrap_or(::serde_json::Value::Null),
             )?;
         }
+        if let Some(v) = &self.return_hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "return_hidden_states", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7580,7 +7702,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_logprob_start_len = None;
                 let mut f_top_logprobs_num = None;
                 let mut f_token_ids_logprob = None;
-                let mut f_return_hidden_states = None;
+                let mut f_legacy_return_hidden_states = None;
                 let mut f_return_text_in_logprobs = None;
                 let mut f_bootstrap_host = None;
                 let mut f_bootstrap_port = None;
@@ -7611,6 +7733,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
+                let mut f_return_hidden_states = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7676,13 +7799,14 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                             }
                             f_token_ids_logprob = Some(map.next_value::<Option<TokenIdsOrList>>()?);
                         }
-                        "return_hidden_states" => {
-                            if f_return_hidden_states.is_some() {
+                        "legacy_return_hidden_states" => {
+                            if f_legacy_return_hidden_states.is_some() {
                                 return Err(::serde::de::Error::duplicate_field(
-                                    "return_hidden_states",
+                                    "legacy_return_hidden_states",
                                 ));
                             }
-                            f_return_hidden_states = Some(map.next_value::<Option<BoolOrList>>()?);
+                            f_legacy_return_hidden_states =
+                                Some(map.next_value::<Option<BoolOrList>>()?);
                         }
                         "return_text_in_logprobs" => {
                             if f_return_text_in_logprobs.is_some() {
@@ -7904,6 +8028,15 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                     .map(|v| v.to_string()),
                             );
                         }
+                        "return_hidden_states" => {
+                            if f_return_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "return_hidden_states",
+                                ));
+                            }
+                            f_return_hidden_states =
+                                Some(map.next_value::<Option<BoolOrStringOrList>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7919,7 +8052,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     logprob_start_len: f_logprob_start_len.flatten(),
                     top_logprobs_num: f_top_logprobs_num.flatten(),
                     token_ids_logprob: f_token_ids_logprob.flatten(),
-                    return_hidden_states: f_return_hidden_states.flatten(),
+                    legacy_return_hidden_states: f_legacy_return_hidden_states.flatten(),
                     return_text_in_logprobs: f_return_text_in_logprobs.flatten(),
                     bootstrap_host: f_bootstrap_host.flatten(),
                     bootstrap_port: f_bootstrap_port.flatten(),
@@ -7950,6 +8083,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
+                    return_hidden_states: f_return_hidden_states.flatten(),
                 })
             }
         }
@@ -8425,6 +8559,173 @@ impl<'de> ::serde::Deserialize<'de> for HiddenStateRow {
     }
 }
 
+impl ::serde::Serialize for HiddenStateRows {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.rows.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for HiddenStateRows {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(HiddenStateRows {
+            rows: <::prost::alloc::vec::Vec<HiddenStateRow> as ::serde::Deserialize>::deserialize(
+                deserializer,
+            )?,
+        })
+    }
+}
+
+impl ::serde::Serialize for HiddenStateItem {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.value {
+            Some(hidden_state_item::Value::Vector(v)) => v.serialize(serializer),
+            Some(hidden_state_item::Value::Matrix(v)) => v.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for HiddenStateItem {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = HiddenStateItem;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("one of the HiddenStateItem shapes")
+            }
+            fn visit_seq<A: ::serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items: Vec<::serde_json::Value> = Vec::new();
+                while let Some(v) = seq.next_element::<::serde_json::Value>()? {
+                    items.push(v);
+                }
+                let shape = match items.first() {
+                    None => "empty",
+                    Some(::serde_json::Value::Array(inner))
+                        if inner.first().is_some_and(|x| x.is_array()) =>
+                    {
+                        "seq2"
+                    }
+                    Some(::serde_json::Value::Array(_)) => "seq",
+                    Some(::serde_json::Value::String(_)) => "str",
+                    Some(::serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => "int",
+                    Some(::serde_json::Value::Number(_)) => "float",
+                    Some(::serde_json::Value::Object(_)) => "map",
+                    Some(::serde_json::Value::Bool(_)) => "bool",
+                    Some(::serde_json::Value::Null) => "null",
+                };
+                let reparse = ::serde_json::Value::Array(items);
+                match shape {
+                    "int" | "float" | "empty" => {
+                        let v: HiddenStateRow = ::serde_json::from_value(reparse)
+                            .map_err(::serde::de::Error::custom)?;
+                        Ok(HiddenStateItem {
+                            value: Some(hidden_state_item::Value::Vector(v)),
+                        })
+                    }
+                    "seq" => {
+                        let v: HiddenStateRows = ::serde_json::from_value(reparse)
+                            .map_err(::serde::de::Error::custom)?;
+                        Ok(HiddenStateItem {
+                            value: Some(hidden_state_item::Value::Matrix(v)),
+                        })
+                    }
+                    other => Err(::serde::de::Error::custom(format!(
+                        "no HiddenStateItem array form takes {other} elements"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+impl ::serde::Serialize for HiddenStateItems {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.items.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for HiddenStateItems {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(HiddenStateItems {
+            items:
+                <::prost::alloc::vec::Vec<HiddenStateItem> as ::serde::Deserialize>::deserialize(
+                    deserializer,
+                )?,
+        })
+    }
+}
+
+impl ::serde::Serialize for HiddenStates {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.value {
+            Some(hidden_states::Value::Items(v)) => v.serialize(serializer),
+            Some(hidden_states::Value::Last(v)) => v.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for HiddenStates {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = HiddenStates;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("one of the HiddenStates shapes")
+            }
+            fn visit_seq<A: ::serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items: Vec<::serde_json::Value> = Vec::new();
+                while let Some(v) = seq.next_element::<::serde_json::Value>()? {
+                    items.push(v);
+                }
+                let shape = match items.first() {
+                    None => "empty",
+                    Some(::serde_json::Value::Array(inner))
+                        if inner.first().is_some_and(|x| x.is_array()) =>
+                    {
+                        "seq2"
+                    }
+                    Some(::serde_json::Value::Array(_)) => "seq",
+                    Some(::serde_json::Value::String(_)) => "str",
+                    Some(::serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => "int",
+                    Some(::serde_json::Value::Number(_)) => "float",
+                    Some(::serde_json::Value::Object(_)) => "map",
+                    Some(::serde_json::Value::Bool(_)) => "bool",
+                    Some(::serde_json::Value::Null) => "null",
+                };
+                let reparse = ::serde_json::Value::Array(items);
+                match shape {
+                    "seq" | "seq2" | "empty" => {
+                        let v: HiddenStateItems = ::serde_json::from_value(reparse)
+                            .map_err(::serde::de::Error::custom)?;
+                        Ok(HiddenStates {
+                            value: Some(hidden_states::Value::Items(v)),
+                        })
+                    }
+                    "int" | "float" => {
+                        let v: HiddenStateRow = ::serde_json::from_value(reparse)
+                            .map_err(::serde::de::Error::custom)?;
+                        Ok(HiddenStates {
+                            value: Some(hidden_states::Value::Last(v)),
+                        })
+                    }
+                    other => Err(::serde::de::Error::custom(format!(
+                        "no HiddenStates array form takes {other} elements"
+                    ))),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 impl ::serde::Serialize for GenerateMetaInfo {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -8478,11 +8779,11 @@ impl ::serde::Serialize for GenerateMetaInfo {
                 &self.input_token_ids_logprobs,
             )?;
         }
-        if !self.hidden_states.is_empty() {
+        if !self.legacy_hidden_states.is_empty() {
             ::serde::ser::SerializeMap::serialize_entry(
                 &mut map,
-                "hidden_states",
-                &self.hidden_states,
+                "legacy_hidden_states",
+                &self.legacy_hidden_states,
             )?;
         }
         if let Some(v) = &self.e2e_latency {
@@ -8530,6 +8831,9 @@ impl ::serde::Serialize for GenerateMetaInfo {
             &self.cached_tokens_details,
         )?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "dp_rank", &self.dp_rank)?;
+        if let Some(v) = &self.hidden_states {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "hidden_states", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -8556,7 +8860,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                 let mut f_input_top_logprobs = None;
                 let mut f_output_token_ids_logprobs = None;
                 let mut f_input_token_ids_logprobs = None;
-                let mut f_hidden_states = None;
+                let mut f_legacy_hidden_states = None;
                 let mut f_e2e_latency = None;
                 let mut f_cached_tokens = None;
                 let mut f_reasoning_tokens = None;
@@ -8568,6 +8872,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                 let mut f_video_tokens = None;
                 let mut f_cached_tokens_details = None;
                 let mut f_dp_rank = None;
+                let mut f_hidden_states = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "id" => {
@@ -8658,11 +8963,13 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                                     .unwrap_or_default(),
                             );
                         }
-                        "hidden_states" => {
-                            if f_hidden_states.is_some() {
-                                return Err(::serde::de::Error::duplicate_field("hidden_states"));
+                        "legacy_hidden_states" => {
+                            if f_legacy_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "legacy_hidden_states",
+                                ));
                             }
-                            f_hidden_states = Some(
+                            f_legacy_hidden_states = Some(
                                 map.next_value::<Option<Vec<HiddenStateRow>>>()?
                                     .unwrap_or_default(),
                             );
@@ -8744,6 +9051,12 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                             }
                             f_dp_rank = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "hidden_states" => {
+                            if f_hidden_states.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("hidden_states"));
+                            }
+                            f_hidden_states = Some(map.next_value::<Option<HiddenStates>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -8760,7 +9073,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                     input_top_logprobs: f_input_top_logprobs.unwrap_or_default(),
                     output_token_ids_logprobs: f_output_token_ids_logprobs.unwrap_or_default(),
                     input_token_ids_logprobs: f_input_token_ids_logprobs.unwrap_or_default(),
-                    hidden_states: f_hidden_states.unwrap_or_default(),
+                    legacy_hidden_states: f_legacy_hidden_states.unwrap_or_default(),
                     e2e_latency: f_e2e_latency.flatten(),
                     cached_tokens: f_cached_tokens.unwrap_or_default(),
                     reasoning_tokens: f_reasoning_tokens.unwrap_or_default(),
@@ -8772,6 +9085,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateMetaInfo {
                     video_tokens: f_video_tokens.flatten(),
                     cached_tokens_details: f_cached_tokens_details.flatten(),
                     dp_rank: f_dp_rank.flatten(),
+                    hidden_states: f_hidden_states.flatten(),
                 })
             }
         }

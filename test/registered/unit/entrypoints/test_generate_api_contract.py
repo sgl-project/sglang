@@ -10,7 +10,10 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from sglang.srt.entrypoints import http_server
-from sglang.srt.entrypoints.api_contract import generate_contract_error
+from sglang.srt.entrypoints.api_contract import (
+    LEGACY_RETURN_HIDDEN_STATES_ERROR,
+    generate_contract_error,
+)
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.utils.json_response import dumps_json
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -53,6 +56,36 @@ class TestGenerateContract(CustomTestCase):
         self.assertIsNotNone(error)
         self.assertIn("unknown field", error)
 
+    def test_return_hidden_states_takes_only_the_string_last(self):
+        for value in (True, False, "last", ["last", False]):
+            with self.subTest(value=value):
+                self.assertIsNone(
+                    generate_contract_error(
+                        {"text": "hi", "return_hidden_states": value}
+                    )
+                )
+        # The schema takes any string; the route's parser would read `"true"`
+        # as a bool.
+        for value in ("true", "full", "", ["last", "true"]):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    generate_contract_error(
+                        {"text": "hi", "return_hidden_states": value}
+                    ),
+                    "return_hidden_states must be a boolean or the string literal 'last'.",
+                )
+
+    def test_legacy_return_hidden_states_is_grpc_only(self):
+        """Field 10 of the gRPC schema, kept for clients built before field 42."""
+        for value in (True, False, [True]):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    generate_contract_error(
+                        {"text": "hi", "legacy_return_hidden_states": value}
+                    ),
+                    LEGACY_RETURN_HIDDEN_STATES_ERROR,
+                )
+
 
 class TestGenerateRouteGate(CustomTestCase):
     def test_route_checks_the_contract_and_serve_does_not(self):
@@ -91,6 +124,34 @@ class TestGenerateRouteGate(CustomTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"text": "ok"})
             self.assertEqual(len(served), 1)
+        finally:
+            http_server._global_state = prior_state
+
+    def test_route_refuses_legacy_return_hidden_states(self):
+        """The route's parser lets the gRPC-only field through,
+        and the contract gate refuses it before anything is served."""
+        served = []
+
+        class FakeTokenizerManager:
+            async def generate_request(self, obj, request):
+                served.append(obj)
+                yield {"text": "ok"}
+
+        app = FastAPI()
+        app.add_api_route("/generate", http_server.generate_request, methods=["POST"])
+        prior_state = http_server.get_global_state()
+        http_server.set_global_state(
+            SimpleNamespace(tokenizer_manager=FakeTokenizerManager())
+        )
+        try:
+            response = TestClient(app).post(
+                "/generate", json={"text": "hi", "legacy_return_hidden_states": True}
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(
+                response.json()["error"], LEGACY_RETURN_HIDDEN_STATES_ERROR
+            )
+            self.assertEqual(served, [])
         finally:
             http_server._global_state = prior_state
 

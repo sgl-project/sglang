@@ -643,6 +643,14 @@ def handle_return_hidden_states_mode(server_args: Any):
         raise ValueError(
             "return_hidden_states_mode must be one of: None, 'last', or 'full'."
         )
+    if (
+        cfg.return_hidden_states_mode is not None or cfg.enable_return_hidden_states
+    ) and cfg.pp_size != 1:
+        raise ValueError(
+            "--return-hidden-states-mode and --enable-return-hidden-states only "
+            "support pp_size == 1: the pipeline stages do not pass hidden states "
+            "back to the scheduler."
+        )
     if cfg.return_hidden_states_mode is None:
         if cfg.enable_return_hidden_states or cfg.enable_return_aux_hidden_states:
             declare_resolution(

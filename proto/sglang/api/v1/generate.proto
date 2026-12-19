@@ -30,7 +30,9 @@ message GenerateRequest {
   Int64OrList logprob_start_len = 7;
   Int64OrList top_logprobs_num = 8;
   TokenIdsOrList token_ids_logprob = 9;
-  BoolOrList return_hidden_states = 10;
+  // Sent by gRPC clients built before field 42, booleans only;
+  // answered on GenerateMetaInfo field 11. HTTP refuses this key.
+  BoolOrList legacy_return_hidden_states = 10;
   optional bool return_text_in_logprobs = 11;
   // PD bootstrap columns: a batch mixes bootstrapped and plain requests, so
   // elements are individually nullable.
@@ -91,6 +93,9 @@ message GenerateRequest {
   // already asked to encode this request's media, so the worker only registers
   // its receive address there. Requires unexpanded input_ids and a rid.
   optional string encoder_handoff = 41 [(sglang.json.v1.field_json).raw_json = true];
+  // true: every position. false: none. "last": the final position's
+  // vector only. The schema takes any string; the server checks it.
+  BoolOrStringOrList return_hidden_states = 42;
 }
 
 // Per-request Unlimited-OCR options. The processor owns mode validation and
@@ -180,6 +185,37 @@ message HiddenStateRow {
   repeated double values = 1;
 }
 
+message HiddenStateRows {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_BARE_LIST;
+  repeated HiddenStateRow rows = 1;
+}
+
+// One entry of a `return_hidden_states: true` list: the prefill step gives
+// one row per token (`matrix`), a decode step gives one row (`vector`).
+message HiddenStateItem {
+  oneof value {
+    option (sglang.json.v1.oneof_json).shape = ONEOF_SHAPE_UNTAGGED;
+    HiddenStateRow vector = 1;
+    HiddenStateRows matrix = 2;
+  }
+}
+
+message HiddenStateItems {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_BARE_LIST;
+  repeated HiddenStateItem items = 1;
+}
+
+// `meta_info.hidden_states`: `return_hidden_states: true` gives a list of
+// items, `"last"` gives the final position's vector alone. Both are JSON
+// arrays; the first element (an array or a number) tells them apart.
+message HiddenStates {
+  oneof value {
+    option (sglang.json.v1.oneof_json).shape = ONEOF_SHAPE_UNTAGGED;
+    HiddenStateItems items = 1;
+    HiddenStateRow last = 2;
+  }
+}
+
 message GenerateMetaInfo {
   // The client's rid, byte-for-byte (`Rid::client_facing`).
   string id = 1;
@@ -196,7 +232,9 @@ message GenerateMetaInfo {
   repeated NullableTopLogprobs input_top_logprobs = 8;
   repeated NullableTopLogprobs output_token_ids_logprobs = 9;
   repeated NullableTopLogprobs input_token_ids_logprobs = 10;
-  repeated HiddenStateRow hidden_states = 11;
+  // Set only for a `legacy_return_hidden_states` request, never on HTTP;
+  // one row per item, with a prefill matrix flattened into one row.
+  repeated HiddenStateRow legacy_hidden_states = 11;
   // Seconds from normalized-request acceptance to the terminal output; only
   // on the terminal frame.
   optional double e2e_latency = 12;
@@ -219,6 +257,7 @@ message GenerateMetaInfo {
   // The data-parallel rank whose scheduler served the request, on every
   // frame; null when the server runs without data parallelism.
   optional uint32 dp_rank = 22 [(sglang.json.v1.field_json).emit_null_when_absent = true];
+  HiddenStates hidden_states = 23;
 }
 
 message WeightVersionSpan {
