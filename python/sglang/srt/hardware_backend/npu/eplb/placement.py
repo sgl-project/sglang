@@ -492,6 +492,13 @@ def _build_step_profiles(samples, totals, replicas, eligible_layers):
     return features, scoring_steps
 
 
+def _alternate_budget(num_layers: int) -> int:
+    # Limit extra solver work to one alternate per eight eligible layers.
+    return (
+        num_layers + _LAYERS_PER_ALTERNATE_SEARCH - 1
+    ) // _LAYERS_PER_ALTERNATE_SEARCH
+
+
 def _balance_recorded_steps(
     physical,
     logical,
@@ -550,10 +557,7 @@ def _balance_recorded_steps(
         lower = np.maximum(mass / len(ranks), per_copy.max(axis=1))
         headroom[layer] = (1 - score(lower, mass) / baseline[layer]).sum()
 
-    # Limit extra solver work to one alternate per eight eligible layers.
-    budget = (
-        len(headroom) + _LAYERS_PER_ALTERNATE_SEARCH - 1
-    ) // _LAYERS_PER_ALTERNATE_SEARCH
+    budget = _alternate_budget(len(headroom))
     shortlist = sorted(headroom, key=headroom.get, reverse=True)[:budget]
     shortlist = np.array([i for i in shortlist if headroom[i] > 1e-12], dtype=np.intp)
     # A fixed permutation gives a different exchange neighborhood on each
@@ -660,6 +664,58 @@ def _prefer_fewer_moves(
     return physical, logical, cheaper_gains
 
 
+def fill_replica_slots(inverse, row, counts):
+    """Index all slots of each expert in physical order, preserving -1 padding."""
+    order = row.argsort(kind="stable")
+    offsets = np.arange(len(row)) - np.repeat(counts.cumsum() - counts, counts)
+    inverse[row[order], offsets] = order
+
+
+def _try_static_swaps(rejected, current, sources, local, physical, logical):
+    """Retry high-imbalance layers with at most one exchange per rank.
+
+    Moving only single-copy experts keeps the replica set intact. The caller
+    still has to score the resulting static picks against every recorded step.
+    """
+    if not rejected:
+        return []
+    mass = sources.numpy().sum(axis=0)
+    load = mass.reshape(len(mass), -1, local).sum(axis=2)
+    excess = load.max(axis=1) * load.shape[1] - load.sum(axis=1)
+    budget = _alternate_budget(len(rejected))
+    retries = []
+    for layer in sorted(rejected, key=excess.__getitem__, reverse=True)[:budget]:
+        row = current[layer]
+        counts = np.bincount(row, minlength=logical.size(1))
+        # Keep the inverse within the width reserved by the primary solver.
+        if counts.max() > logical.size(2):
+            continue
+        movable = (counts[row] == 1).reshape(-1, local)
+        target = row.copy()
+        ranks = load[layer].argsort()
+        pairs = len(ranks) // 2
+        for light, heavy in zip(ranks[:pairs], ranks[::-1][:pairs], strict=True):
+            gap = load[layer, heavy] - load[layer, light]
+            if not gap:
+                break
+            high = heavy * local + np.flatnonzero(movable[heavy])
+            low = light * local + np.flatnonzero(movable[light])
+            if not (len(high) and len(low)):
+                continue
+            # The best swap transfers half the load gap. Reject ties.
+            delta = mass[layer, high, None] - mass[layer, low]
+            error = np.abs(gap - 2 * delta)
+            i, j = np.unravel_index(error.argmin(), error.shape)
+            if error[i, j] < gap:
+                a, b = high[i], low[j]
+                target[a], target[b] = row[b], row[a]
+        if not np.array_equal(target, row):
+            physical[layer].copy_(torch.from_numpy(target))
+            fill_replica_slots(logical[layer].fill_(-1).numpy(), target, counts)
+            retries.append(layer)
+    return retries
+
+
 def _admit_dispatch_layers(
     candidate_rows,
     current,
@@ -735,6 +791,31 @@ def _admit_dispatch_layers(
             physical[row].copy_(fallback_physical[0])
             logical[row].copy_(fallback_logical[0])
             gains[row] = fallback_gain
+
+    if (
+        static_dispatch is not None
+        and spec.nodes == 1
+        and physical.size(1) > logical.size(1)
+    ):
+        retries = _try_static_swaps(
+            [i for i in candidate_rows if i not in gains],
+            current_layout,
+            window.source_totals,
+            spec.local_experts,
+            physical,
+            logical,
+        )
+        if retries:
+            static_dispatch[retries] = compute_logical_to_rank_dispatch_physical_map(
+                logical[retries],
+                spec.source_groups,
+                spec.physical_experts,
+                ep_rank=None,
+            )
+            for row in retries:
+                gain = score(row, physical[row], logical[row])
+                if gain:
+                    gains[row] = gain
     return gains, static_dispatch
 
 

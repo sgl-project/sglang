@@ -5,7 +5,10 @@ from collections import defaultdict
 import numpy as np
 import torch
 
-from sglang.srt.hardware_backend.npu.eplb.placement import MigrationPlacement
+from sglang.srt.hardware_backend.npu.eplb.placement import (
+    MigrationPlacement,
+    fill_replica_slots,
+)
 
 
 def _move_cycles(old: list[int], target: list[int]) -> list[list[int]]:
@@ -131,9 +134,7 @@ def split_placement(
     inverse = logical.new_full((len(rows), size, max(width, int(counts.max()))), -1)
     inverse[final, :, :width] = logical
     for index, row, freq in zip(intermediate, middle, counts, strict=True):
-        order = row.argsort(kind="stable")
-        offsets = np.arange(len(row)) - np.repeat(freq.cumsum() - freq, freq)
-        inverse[index].numpy()[row[order], offsets] = order
+        fill_replica_slots(inverse[index].numpy(), row, freq)
 
     static = plan.static_dispatch
     if static is not None:

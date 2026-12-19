@@ -342,6 +342,44 @@ class TestAsyncEplbPlanning(unittest.TestCase):
                 )
             )
 
+    def test_static_swap_rechecks_peak_share_before_install(self):
+        from sglang.srt.eplb import expert_location as el
+
+        current = torch.tensor([[0, 1, 2, 3, 4, 0]])
+        spec = PlanningSpec(6, 3, None, 1, EplbAlgorithm.deepseek, "static")
+
+        def plan(steps):
+            counts = torch.tensor(steps, dtype=torch.int32)[:, None, :]
+            sources = torch.zeros(2, 1, 6, dtype=torch.long)
+            sources[0] = counts.sum(0)
+            # The primary only permutes local slots, leaving rank load unchanged.
+            target = torch.tensor([[0, 2, 1, 3, 4, 0]])
+            inverse = torch.tensor([[[0, 5], [2, -1], [1, -1], [3, -1], [4, -1]]])
+            with (
+                patch.object(el, "_prefer_same_node_experts", return_value=False),
+                patch.object(PlanningSpec, "compute", return_value=(target, inverse)),
+            ):
+                return plan_migration(
+                    RecordedWindow(counts, sources),
+                    current,
+                    spec,
+                    2,
+                    (0,),
+                    num_logical_experts=5,
+                )
+
+        result = plan([[0, 12, 6, 2, 4, 0]])
+        self.assertEqual(result.physical_to_logical.tolist(), [[0, 4, 2, 3, 1, 0]])
+        self.assertEqual(result.logical_to_physical[0, 0].tolist(), [0, 5])
+        self.assertTrue(
+            torch.equal(
+                result.physical_to_logical[0, result.static_dispatch[0]],
+                torch.arange(5)[:, None].expand(5, 2),
+            )
+        )
+        # Sum of peaks drops from 22 to 21 but P95 rises from 14/21 to 10/14.
+        self.assertIsNone(plan([[0, 9, 5, 2, 5, 0], [0, 7, 1, 3, 3, 0]]))
+
     def test_static_peak_handles_missing_ranks_and_split_slots(self):
         from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
             _static_rank_peak_bound,
