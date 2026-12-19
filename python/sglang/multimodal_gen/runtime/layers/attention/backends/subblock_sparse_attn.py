@@ -443,13 +443,22 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
         config = get_global_server_args().attention_backend_config or {}
         compute_mode = str(config.get("compute_mode", DEFAULT_COMPUTE_MODE))
         dense_compute_mode = config.get("dense_compute_mode", "auto")
-        if dense_compute_mode not in ("auto", "bf16", "sage_fp8"):
+        if dense_compute_mode not in (
+            "auto",
+            "bf16",
+            "sage_fp8",
+            "cake",
+            "cake_contiguous",
+        ):
             raise ValueError(
-                "subblock dense_compute_mode must be 'auto', 'bf16' or 'sage_fp8'"
+                "subblock dense_compute_mode must be 'auto', 'bf16', 'sage_fp8', 'cake' or 'cake_contiguous'"
             )
-        if dense_compute_mode == "sage_fp8" and compute_mode != "sage_fp8":
+        if (
+            dense_compute_mode in ("sage_fp8", "cake", "cake_contiguous")
+            and compute_mode != "sage_fp8"
+        ):
             raise ValueError(
-                "subblock dense_compute_mode='sage_fp8' requires compute_mode='sage_fp8'"
+                f"subblock dense_compute_mode={dense_compute_mode!r} requires compute_mode='sage_fp8'"
             )
         quantize_before_a2a = config.get("quantize_before_a2a", False)
         if type(quantize_before_a2a) is not bool:
@@ -457,6 +466,13 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
         if quantize_before_a2a and compute_mode != "sage_fp8":
             raise ValueError(
                 "subblock quantize_before_a2a requires compute_mode='sage_fp8'"
+            )
+        if (
+            dense_compute_mode in ("cake", "cake_contiguous")
+            and not quantize_before_a2a
+        ):
+            raise ValueError(
+                f"dense_compute_mode={dense_compute_mode} requires prepared Sage QKV"
             )
         # Use 16-token pooling cells for both K128 (SM90) and K64 (SM120).
         default_n_k = (

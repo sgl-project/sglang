@@ -8,9 +8,11 @@ This compares fused and unfused glue with the same quantized-operand router;
 it does not establish quality equivalence to BF16 routing or full H3 inference.
 """
 
+import argparse
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 import torch.distributed as dist
 
@@ -31,6 +33,17 @@ def main():
         SubBlockSparseSchedule,
     )
 
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--dense", action="store_true", help="All-block CAKE warmup path"
+    )
+    parser.add_argument(
+        "--dense-compute-mode",
+        choices=("cake", "cake_contiguous"),
+        default="cake",
+        help="Dense CAKE specialization used with --dense",
+    )
+    args = parser.parse_args()
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     dist.init_process_group("nccl")
@@ -45,11 +58,12 @@ def main():
         min_seq_len=0,
         compute_mode="sage_fp8",
         quantize_before_a2a=True,
+        dense_compute_mode=args.dense_compute_mode,
     )
     impl = SimpleNamespace(
         schedule=schedule,
         layer_enabled=True,
-        _step_enabled=lambda: True,
+        _step_enabled=lambda: not args.dense,
         softmax_scale=128**-0.5,
     )
     retained = []
@@ -88,6 +102,9 @@ def main():
                 with patch.dict(
                     os.environ, {"SGLANG_DIFFUSION_H3_SAGE_FUSED_PREPOST": "0"}
                 ):
+                    impl.schedule = msgspec.structs.replace(
+                        schedule, dense_compute_mode="cake"
+                    )
                     reference = adapter.prepared_subblock_sage_attention_forward(
                         q, k, v, **kwargs
                     ).clone()
