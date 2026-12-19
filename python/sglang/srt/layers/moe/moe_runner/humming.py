@@ -524,11 +524,34 @@ class HummingRunnerCore(MoeRunnerCore):
 
         return HummingRunnerOutput(hidden_states=output)
 
+    def _align(self, topk_ids: torch.Tensor, block_size: int):
+        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
+
+        if (
+            topk_ids.size(0) == 1
+            and topk_ids.size(1) <= 32
+            and self.num_experts == self.global_num_experts
+            and topk_ids.dtype == torch.int32
+        ):
+            # One decode token: one warp sorts its top-k ids, as on the Marlin
+            # runner, instead of the align and count_and_sort kernel pair. An
+            # invalid (negative) id gets a padding-only block, which the
+            # generic path drops.
+            from sglang.kernels.ops.moe.moe_align_single_token import (
+                moe_align_single_token,
+            )
+
+            return moe_align_single_token(topk_ids, block_size, drop_invalid=True)
+        return moe_align_block_size(
+            topk_ids=topk_ids,
+            block_size=block_size,
+            num_experts=self.num_experts,
+            ignore_invalid_expert=True,
+        )
+
     def _prepare_indexed_gemm_kwargs(
         self, topk_ids: torch.Tensor
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
-
         configs = self.get_humming_gemm_configs(HummingGemmType.INDEXED)
         valid_shape_m = self.estimate_local_valid_shape_m(topk_ids)
 
@@ -548,12 +571,7 @@ class HummingRunnerCore(MoeRunnerCore):
             # Each kernel addresses expert IDs and sorted rows using its own M tile.
             # Heuristics can choose different tiles for the gate/up and down GEMMs.
             if moe_block_size not in alignments:
-                alignments[moe_block_size] = moe_align_block_size(
-                    topk_ids=topk_ids,
-                    block_size=moe_block_size,
-                    num_experts=self.num_experts,
-                    ignore_invalid_expert=True,
-                )
+                alignments[moe_block_size] = self._align(topk_ids, moe_block_size)
             sorted_ids, expert_ids, num_tokens_padded = alignments[moe_block_size]
             gemm_kwargs.append(
                 {
