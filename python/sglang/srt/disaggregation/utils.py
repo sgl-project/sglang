@@ -473,16 +473,39 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
     """
+    timeout = envs.SGLANG_DISAGGREGATION_METADATA_TIMEOUT.get()
     for i, poll_val in enumerate(polls):
-        if poll_val == int(KVPoll.Success):
-            decode_req = decode_reqs[i]
-            if _is_fake_transfer(decode_req.req):
-                continue
-            actual_room = metadata_buffers.bootstrap_room[
-                decode_req.metadata_buffer_index, 0
-            ].item()
-            if actual_room == 0:
-                polls[i] = int(KVPoll.Transferring)
+        if poll_val != int(KVPoll.Success):
+            continue
+        decode_req = decode_reqs[i]
+        if _is_fake_transfer(decode_req.req):
+            continue
+        actual_room = metadata_buffers.bootstrap_room[
+            decode_req.metadata_buffer_index, 0
+        ].item()
+        if actual_room != 0:
+            decode_req.metadata_wait_started_at = None
+            continue
+
+        polls[i] = int(KVPoll.Transferring)
+        if timeout <= 0:
+            continue
+        now = time.monotonic()
+        if decode_req.metadata_wait_started_at is None:
+            decode_req.metadata_wait_started_at = now
+        if now - decode_req.metadata_wait_started_at < timeout:
+            continue
+
+        # Use the existing failed-transfer path, including rank consensus
+        # and deferred release where the backend supports it.
+        room = decode_req.req.bootstrap_room
+        kv_mgr = decode_req.kv_receiver.kv_mgr
+        kv_mgr.record_failure(
+            room,
+            f"Prefill reported transfer success but metadata is missing after {timeout} s",
+        )
+        kv_mgr.update_status(room, KVPoll.Failed)
+        polls[i] = int(KVPoll.Failed)
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:

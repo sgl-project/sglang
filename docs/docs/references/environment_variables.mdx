@@ -356,6 +356,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT` | Timeout (seconds) for the disaggregation bootstrap handshake. | `300` |
 | `SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG` | TCP listen backlog requested by the Python PD bootstrap server at startup. The operating system caps the effective value. | `4096` |
 | `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` | Timeout (seconds) for a request waiting on KV transfer. | `300` |
+| `SGLANG_DISAGGREGATION_METADATA_TIMEOUT` | Seconds a PD decode request can wait for its metadata after prefill reports successful transfer. Zero disables the timeout. | `0` |
 | `SGLANG_DISAGGREGATION_MAX_HEADER_VER` | Highest PD control-plane wire version to advertise and speak; `0` rolls back to the legacy ZMQ frames. | Unset |
 | `SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL` | Interval (seconds) between disaggregation heartbeats. | `5.0` |
 | `SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE` | Consecutive heartbeat failures tolerated before a peer is considered dead. | `2` |

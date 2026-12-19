@@ -520,6 +520,8 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    # First successful transfer poll while this rank's metadata is missing.
+    metadata_wait_started_at: Optional[float] = None
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
