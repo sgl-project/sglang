@@ -2854,5 +2854,30 @@ class TestErgoRocmGuards(CustomTestCase):
             self._declare(gfx95=False)
 
 
+class TestJinaOCRDtypeGuard(CustomTestCase):
+    def test_dtype_and_parallelism(self):
+        from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
+        arch = "JinaOCRForCausalLM"
+        config = DeepseekVLV2Config(
+            architectures=[arch], language_config={"torch_dtype": "bfloat16"}
+        )
+
+        def declare(**kwargs):
+            args = ServerArgs(model_path="dummy", tp_size=2, **kwargs)
+            args.resolve_once()
+            collect_model_override_declarations(arch, args, config)
+
+        declare(dtype="auto")
+        declare(dtype="bfloat16", dp_size=2)
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            declare(dtype="float16")
+        with patch("torch.cuda.get_device_capability", return_value=(7, 5)):
+            with self.assertRaisesRegex(ValueError, "sm80"):
+                declare(device="cuda")
+        with self.assertRaisesRegex(ValueError, "DP attention"):
+            declare(attn_dp_size=2)
+
+
 if __name__ == "__main__":
     unittest.main()
