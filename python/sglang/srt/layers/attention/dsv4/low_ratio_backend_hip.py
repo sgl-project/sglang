@@ -60,6 +60,9 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope_hip import (
     index_k_norm_rope_pack_store_split,
 )
+from sglang.kernels.ops.attention.dsv4.fp4_indexer_schedule_hip import (
+    warm_prefill_schedule,
+)
 from sglang.kernels.ops.gemm.dsv4_indexer_head_weights_hip import indexer_head_weights
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_router_gemv_split_k
 from sglang.srt.environ import envs
@@ -321,6 +324,7 @@ def refresh_low_ratio_prefill_workspaces(
                     ),
                 )
             continue
+        warm_prefill_schedule(meta.page_table.device)
         workspaces[ratio] = prepare_fp4_prefill_workspace(
             meta.page_table,
             meta.compressed_seq_lens,
