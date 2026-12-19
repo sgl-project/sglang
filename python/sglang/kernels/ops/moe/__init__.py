@@ -31,6 +31,13 @@ register_op(
     spec.CUDA_OR_HIP,
     module="ep_moe_kernels",
 )
+register_op(
+    "moe.clover_block_coreset",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
+)
+
 register_op("moe.shared_expert_gate", KernelBackend.TRITON, spec.CUDA_SM90_PLUS)
 register_op(
     "moe.beam_decode_gemv",
