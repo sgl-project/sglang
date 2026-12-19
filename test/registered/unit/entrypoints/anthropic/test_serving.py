@@ -1897,6 +1897,17 @@ class TestDetectInlineSystemSupport(unittest.TestCase):
         )
         self.assertTrue(detect_inline_system_support(inline))
 
+    def test_generation_block_in_assistant_branch(self):
+        # The probe has no assistant message, but Jinja compiles every branch.
+        template = (
+            "{% for message in messages %}"
+            "{% if message.role == 'assistant' %}"
+            "{% generation %}{{ message.content }}{% endgeneration %}"
+            "{% else %}{{ message.content }}{% endif %}"
+            "{% endfor %}"
+        )
+        self.assertTrue(detect_inline_system_support(template))
+
     def test_silent_drop_template_not_supported(self):
         # Renders only the leading system; silently ignores later system turns.
         silent_drop = (
