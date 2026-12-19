@@ -1968,6 +1968,8 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Opt in to an expert-ID-ordered FP32 tree for Qwen3 MoE (BF16 Triton).
+    SGLANG_QWEN3_EP_INVARIANT_COMBINE = EnvBool(False)
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
