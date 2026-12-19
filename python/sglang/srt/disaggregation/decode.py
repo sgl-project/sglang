@@ -4183,6 +4183,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             )
 
 
+_NO_SPAN = contextlib.nullcontext()
+
+
+def _decode_span(name: str, step: int) -> contextlib.AbstractContextManager:
+    if detailed_annotations_enabled():
+        return torch.profiler.record_function(f"disagg.{name} step={step}")
+    return _NO_SPAN
+
+
 class SchedulerDisaggregationDecodeMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_decode(self: Scheduler):
@@ -4236,22 +4245,15 @@ class SchedulerDisaggregationDecodeMixin:
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
         ) or envs.SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
+    def _process_previous_decode_step(self: Scheduler) -> None:
+        step = self.inflight_steps.popleft()
+        with _decode_span("process_result", step.batch.forward_iter):
+            self.process_batch_result(step.batch, step.result)
+
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = self._nonblocking_admit_enabled()
-
-        no_span = contextlib.nullcontext()
-
-        def span(name: str, step: int) -> contextlib.AbstractContextManager:
-            if detailed_annotations_enabled():
-                return torch.profiler.record_function(f"disagg.{name} step={step}")
-            return no_span
-
-        def pop_and_process():
-            step = self.inflight_steps.popleft()
-            with span("process_result", step.batch.forward_iter):
-                self.process_batch_result(step.batch, step.result)
 
         while True:
             if self.gracefully_exit:
@@ -4271,29 +4273,13 @@ class SchedulerDisaggregationDecodeMixin:
 
             # overlap + spec + grammar is unsupported (would desync DP ranks).
             if self.should_process_last_batch_early(self.last_batch):
-                pop_and_process()
+                self._process_previous_decode_step()
 
             # Get the next batch to run
-            with span("select_batch", self.forward_ct + 1):
-                plan = self._try_select_disagg_decode_batch(self.running_batch)
-                if isinstance(plan, DecodePressure):
-                    # A live state slot may already have consumed the last
-                    # output. Commit its sample before choosing snapshot victims.
-                    processed = False
-                    if (
-                        self.inflight_steps
-                        and decode_retraction_strategy(
-                            self.token_to_kv_pool_allocator,
-                            get_disagg().disaggregation_decode_retraction_backup,
-                        )
-                        == "snapshot"
-                    ):
-                        assert len(self.inflight_steps) == 1
-                        pop_and_process()
-                        processed = True
-                    plan = self._resolve_disagg_decode_pressure(
-                        plan, result_processed=processed
-                    )
+            with _decode_span("select_batch", self.forward_ct + 1):
+                plan = self.get_next_disagg_decode_batch_to_run(
+                    running_batch=self.running_batch, overlap=True
+                )
                 # Only an old step can be owed. The next push is for this turn.
                 process_after_launch = bool(self.inflight_steps)
                 self.running_batch = plan.running_batch
@@ -4311,14 +4297,14 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Launch the current batch
             if batch:
-                with span("forward", self.forward_ct + 1):
+                with _decode_span("forward", self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward,
                 # unless batch selection retracted a request onto retracted_queue.
                 if prealloc_now:
                     self._preallocate_new_requests()
-                with span("queue_result", batch.forward_iter):
+                with _decode_span("queue_result", batch.forward_iter):
                     self._apply_war_barrier()
                     self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
             else:
@@ -4328,7 +4314,7 @@ class SchedulerDisaggregationDecodeMixin:
 
             # Process the last batch
             if process_after_launch:
-                pop_and_process()
+                self._process_previous_decode_step()
             elif self.last_batch is None and batch is None:
                 self.on_idle()
 
@@ -4352,20 +4338,11 @@ class SchedulerDisaggregationDecodeMixin:
 
         return GenerationBatchResult()
 
-    def get_next_disagg_decode_batch_to_run(
-        self: Scheduler, running_batch: ScheduleBatch
-    ) -> NextBatchPlan:
-        """Serial and PP loops already processed the previous result for this slot."""
-        plan = self._try_select_disagg_decode_batch(running_batch)
-        if isinstance(plan, DecodePressure):
-            return self._resolve_disagg_decode_pressure(plan, result_processed=False)
-        return plan
-
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
-    def _try_select_disagg_decode_batch(
-        self: Scheduler, running_batch: ScheduleBatch
-    ) -> NextBatchPlan | DecodePressure:
-        """Admit prebuilt rows once, then stop on pressure before DP sync."""
+    def get_next_disagg_decode_batch_to_run(
+        self: Scheduler, running_batch: ScheduleBatch, *, overlap: bool = False
+    ) -> NextBatchPlan:
+        """Only the overlap loop has a previous result to settle during selection."""
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         if new_prebuilt_batch:
@@ -4392,26 +4369,26 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
-        updated = None
+        ret = None
         if not running_batch.is_empty():
-            updated = self._try_update_running_batch(running_batch)
-            if isinstance(updated, DecodePressure):
-                return updated
-        return self._finish_disagg_decode_plan(running_batch, updated)
+            ret = self._try_update_running_batch(running_batch)
+            if isinstance(ret, DecodePressure):
+                # A live recurrent slot may already have consumed the last
+                # output. Commit the sample before choosing snapshot victims.
+                processed = False
+                if overlap and self.inflight_steps:
+                    backend = get_disagg().disaggregation_decode_retraction_backup
+                    strategy = decode_retraction_strategy(
+                        self.token_to_kv_pool_allocator, backend
+                    )
+                    if strategy == "snapshot":
+                        assert len(self.inflight_steps) == 1
+                        self._process_previous_decode_step()
+                        processed = True
+                ret = self._resolve_decode_pressure(ret, result_processed=processed)
+            if ret is not None and ret.is_empty():
+                ret = None
 
-    @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
-    def _resolve_disagg_decode_pressure(
-        self: Scheduler, pressure: DecodePressure, *, result_processed: bool
-    ) -> NextBatchPlan:
-        updated = self._resolve_decode_pressure(
-            pressure, result_processed=result_processed
-        )
-        return self._finish_disagg_decode_plan(pressure.batch, updated)
-
-    def _finish_disagg_decode_plan(
-        self: Scheduler, running_batch: ScheduleBatch, updated: Optional[ScheduleBatch]
-    ) -> NextBatchPlan:
-        ret = updated if updated is not None and not updated.is_empty() else None
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if ret:
             set_schedule_time_batch(ret)

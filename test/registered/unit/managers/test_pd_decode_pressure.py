@@ -22,8 +22,7 @@ class _DecodeLoop(SchedulerDisaggregationDecodeMixin):
     _reqs_finishing_inflight = Scheduler._reqs_finishing_inflight
     _try_update_running_batch = Scheduler._try_update_running_batch
     _resolve_decode_pressure = Scheduler._resolve_decode_pressure
-    _prepare_running_batch = Scheduler._prepare_running_batch
-    _retract_running_batch = Scheduler._retract_running_batch
+    _finish_running_batch = Scheduler._finish_running_batch
 
 
 class TestPDDecodePressure(CustomTestCase):
@@ -197,6 +196,26 @@ class TestPDDecodePressure(CustomTestCase):
 
         events, _ = self.run_step([False], rebootstrap=True)
         self.assertEqual(events, ["retract", "launch", "process"])
+
+    def test_serial_and_pp_selection_leave_other_steps_alone(self):
+        # Only the overlap loop may pop a result during selection.
+        _, s = self.run_step([True])
+        pending = s.inflight_steps.oldest()
+        batch = Mock()
+        batch.is_empty.return_value = False
+        batch.batch_size.return_value = 2
+        batch.check_decode_mem.return_value = False
+        with (
+            get_disagg().override(disaggregation_decode_retraction_backup="cpu_tensor"),
+            patch(
+                "sglang.srt.managers.scheduler.retract_decode",
+                return_value=([], 0.2, []),
+            ),
+        ):
+            plan = s.get_next_disagg_decode_batch_to_run(batch)
+        self.assertIs(plan.batch_to_run, batch)
+        self.assertIs(s.inflight_steps.oldest(), pending)
+        batch.prepare_for_decode.assert_called_once()
 
     def test_offload_guard_before_retract(self):
         events, _ = self.run_step([False, False], offload=Mock())
