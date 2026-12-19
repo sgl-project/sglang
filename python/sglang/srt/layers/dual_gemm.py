@@ -6,7 +6,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -67,7 +67,7 @@ class DualGemm:
         # would make numerics depend on the batch size. Batch invariance
         # overrides aten::mm, which the fused GEMM never calls, and on-policy
         # RL must match the trainer's unfused bf16 SwiGLU bit for bit.
-        if (
+        if get_context().is_config_namespace_published("exec") and (
             get_exec().deterministic.enable_deterministic_inference
             or get_exec().deterministic.rl_on_policy_target is not None
         ):

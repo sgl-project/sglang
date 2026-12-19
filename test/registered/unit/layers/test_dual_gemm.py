@@ -121,8 +121,17 @@ class TestDualGemm(CustomTestCase):
                         rl_on_policy_target=rl_on_policy_target,
                     )
                 )
-                with patch(
-                    "sglang.srt.layers.dual_gemm.get_exec", return_value=execution
+                with (
+                    patch(
+                        "sglang.srt.layers.dual_gemm.get_context",
+                        return_value=SimpleNamespace(
+                            is_config_namespace_published=lambda name: name == "exec"
+                        ),
+                    ),
+                    patch(
+                        "sglang.srt.layers.dual_gemm.get_exec",
+                        return_value=execution,
+                    ),
                 ):
                     mlp, _ = _make_llama_mlp()
                 self.assertIsNone(mlp.dual_gemm.mode)
