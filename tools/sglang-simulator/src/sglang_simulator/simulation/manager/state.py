@@ -1,8 +1,10 @@
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional
 
 
 class StateManager:
+    profile_output_path: Optional[Path] = None
     _iteration: int = 0
     _global_clock: float = 0
     _current_inference_dur: float = 0
@@ -20,12 +22,15 @@ class StateManager:
     _hicache_l2_load_bytes: float = 0
     _last_real_time_ts: float = 0
     _prediction_time_since_tick: float = 0
-    _last_flush_time_ts: float = 0
 
     # In-flight KV cache transfers, keyed by request id, valued by the simulated
     # clock time the transfer completes. A decode instance waiting on these has
     # no batch to run, so they are the only thing that can move its clock.
     _pending_transfer_completions: dict[str, float] = {}
+
+    @classmethod
+    def profile_active(cls) -> bool:
+        return cls.profile_output_path is not None
 
     @classmethod
     def set_pending_transfer_completion(cls, rid: str, completion_time: float) -> None:
@@ -227,11 +232,3 @@ class StateManager:
     @classmethod
     def get_last_real_time_ts(cls):
         return cls._last_real_time_ts
-
-    @classmethod
-    def set_last_flush_time_ts(cls, ts: float):
-        cls._last_flush_time_ts = ts
-
-    @classmethod
-    def get_last_flush_time_ts(cls) -> float:
-        return cls._last_flush_time_ts

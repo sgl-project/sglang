@@ -17,14 +17,13 @@ from sglang_simulator.simulation.benchmark.routing_policy import (
     SelectionContext,
     Worker,
 )
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
 from sglang_simulator.simulation.types import RequestStats
 from sglang_simulator.simulation.utils import calc_metrics
 from sglang_simulator.utils.logger import get_logger
 
 from benchmark.simulator.bench_runner import (
-    SGLANG_SIMULATOR_OUTPUT_DIR,
     SGLangBenchmarkRunner,
     _gather_with_cleanup,
 )
@@ -234,11 +233,11 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         prefill_args = _as_list(prefill_server_args)
         decode_args = _as_list(decode_server_args)
         self.router = router if router is not None else PDRouter()
-        base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
+        base_dir = output_dir or Envs.output_dir()
         self.prefill_runners = []
         self.decode_runners = []
         self._shutdown = False
-        # Separate directories: every instance writes its own request.jsonl.
+        # Each instance writes its own iteration profile when requested.
         try:
             for role, args_list, runners in (
                 ("prefill", prefill_args, self.prefill_runners),
@@ -328,8 +327,8 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             latencies, wait = self._merge_gen_token_latencies(p_stat, d_stat)
             # The prefill pass owns arrival, queueing and cache-hit accounting.
             stat = RequestStats(**p_stat)
-            stat.output_length = d_stat.get("output_length", stat.output_length)
             stat.gen_token_latencies = latencies
+            stat.output_length = len(latencies)
             stat.last_event_time = stat.created_time + sum(latencies)
             stat.decode_first_token_wait = wait
             stat.prefill_instance, stat.decode_instance = self.routes[rid]

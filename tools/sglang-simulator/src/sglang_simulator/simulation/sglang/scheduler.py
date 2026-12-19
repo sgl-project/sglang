@@ -1,10 +1,10 @@
 import heapq
-import importlib
 import json
 import time
 from copy import copy
 from dataclasses import asdict
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from sglang_simulator.compat import validate_simulator_server_args
@@ -26,11 +26,8 @@ from sglang_simulator.simulation.sglang.speculative import (
     apply_verify_result,
     reserve_correct_drafts,
 )
-from sglang_simulator.simulation.types import (
-    RequestStats,
-    SimulationMode,
-)
-from sglang_simulator.simulation.utils import calc_iteration_metrics, calc_metrics
+from sglang_simulator.simulation.types import SimulationMode
+from sglang_simulator.simulation.utils import calc_iteration_metrics
 from sglang_simulator.utils import get_logger
 from sglang_simulator.utils.json import CustomJsonEncoder
 
@@ -56,6 +53,26 @@ def _extract_simulation_timing(result):
         "simulation_timing",
         None,
     )
+
+
+def _blocking_iteration_filename(req) -> str:
+    """Match SGLang's torch profiler naming for the active worker."""
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    parts = [req.profile_prefix, req.profile_id, f"TP-{parallel.tp_rank}"]
+    if parallel.num_dp_ranks > 1:
+        parts.append(f"DP-{parallel.dp_rank}")
+    if parallel.pp_size > 1:
+        parts.append(f"PP-{parallel.pp_rank}")
+    if parallel.moe_ep_size > 1:
+        parts.append(f"EP-{parallel.moe_ep_rank}")
+    filename = "-".join(part for part in parts if part) + ".iteration.jsonl"
+    if Path(filename).name != filename:
+        raise ValueError(
+            "profile_prefix and profile_id must not contain path separators"
+        )
+    return filename
 
 
 def _aggregate_stage_predictor_metrics(stage_metrics: tuple[dict, ...]) -> dict:
@@ -129,7 +146,8 @@ class ReqDispatcher:
             tuple[float, int, Any]
         ] = []  # tuple(created time, salt, request)
         self.offline_recv_all_requests = False
-        self.profile_active = False
+        self.model_runner = None
+        self.__class__._initialized = True
 
     @staticmethod
     def simulation_created_time_s(simulation_args: dict) -> float:
@@ -148,16 +166,28 @@ class ReqDispatcher:
         self.future_queue.clear()
         self.offline_recv_all_requests = False
 
+    @staticmethod
+    def _unbatch(reqs):
+        for req in reqs:
+            if req.__class__.__name__ == "BatchTokenizedGenerateReqInput":
+                yield from req.batch
+            else:
+                yield req
+
     def add(self, reqs: list):
         if self.mode == SimulationMode.BLOCKING:
             self.immediate_release_requests.extend(reqs)
         elif self.mode == SimulationMode.OFFLINE:
+            reqs = self._unbatch(reqs)
             if self.offline_recv_all_requests:
-                self.immediate_release_requests.extend(reqs)
-                return
+                if self.has_next() or request_stats_manager.stats:
+                    self.immediate_release_requests.extend(reqs)
+                    return
+                self.reset()
 
             gen_requests = []
-            time.sleep(0.05)  # waiting requests
+            if not request_stats_manager.stats:
+                time.sleep(0.05)  # waiting requests
 
             for req in reqs:
                 if req.__class__.__name__ == "TokenizedGenerateReqInput":
@@ -174,9 +204,6 @@ class ReqDispatcher:
                 if sim_params is None:
                     # There are some warm-up requests when starting the server without --skip-server-warmup.
                     self.immediate_release_requests.append(req)
-                    logger.warning(
-                        "Failed to extract the simulation parameters required for simulation from the request. Ignore this warning if the request is a warm-up request."
-                    )
                     continue
                 if sim_params.get("queue_start"):
                     logger.debug(
@@ -200,6 +227,11 @@ class ReqDispatcher:
 
                 if len(self.future_queue) == total_request:
                     self.offline_recv_all_requests = True
+                    # A new replay has its own logical timeline. Cache contents
+                    # persist across workloads, independently of profiling.
+                    if not request_stats_manager.stats:
+                        StateManager.reset()
+                        self.model_runner.simulation_ready_at = 0.0
                     heapq.heapify(self.future_queue)
                     logger.info("All requests received. Starting simulation now.")
                 else:
@@ -223,29 +255,34 @@ class ReqDispatcher:
                 recv_reqs.append(req)
                 heapq.heappop(self.future_queue)
 
+        if not recv_reqs:
+            return recv_reqs
+
+        from sglang.srt.constants import is_health_check_request
+        from sglang.srt.managers.io_struct import num_input_tokens
+
         now = time.time()
-        for req in recv_reqs:
-            if req.__class__.__name__ in [
-                "BatchTokenizedGenerateReqInput",
-                "TokenizedGenerateReqInput",
-            ]:
+        # Account for each rid while preserving the native BLOCKING batch envelope.
+        for req in self._unbatch(recv_reqs):
+            if (
+                req.__class__.__name__ == "TokenizedGenerateReqInput"
+                and not is_health_check_request(req.rid)
+            ):
                 simulation_args = None
                 if req.sampling_params.custom_params is not None:
                     simulation_args = req.sampling_params.custom_params.get(
                         "simulation"
                     )
-                # The warm-up request might not include any simulation arguments.
-                if simulation_args is None:
-                    if self.mode != SimulationMode.BLOCKING or not self.profile_active:
-                        continue
-                    simulation_args = {}
-                req_stats = request_stats_manager.get_req_stats(req.rid)
-                req_stats.rid = req.rid
-                req_stats.input_length = len(req.input_ids)
+                if simulation_args is None and self.mode == SimulationMode.OFFLINE:
+                    simulation_args = {"created_time": StateManager.get_global_clock()}
+                    if not request_stats_manager.stats and not self.has_next():
+                        StateManager.set_last_real_time_ts(now)
+                req_stats = request_stats_manager.start(req.rid)
+                req_stats.input_length = num_input_tokens(req)
                 req_stats.output_length = req.sampling_params.max_new_tokens
 
                 if self.mode == SimulationMode.BLOCKING:
-                    req_stats.created_time = simulation_args.get(
+                    req_stats.created_time = (simulation_args or {}).get(
                         "server_created_time", now
                     )
                     req_stats.last_event_time = req_stats.created_time
@@ -261,12 +298,11 @@ class ReqDispatcher:
                         StateManager.set_global_clock(queue_start)
                     req_stats.queue_start = StateManager.get_global_clock()
 
-        if recv_reqs and StateManager.get_last_real_time_ts() == 0:
-            StateManager.set_last_real_time_ts(time.time())
-            # An OFFLINE clock is 0 after a reset and may already sit at the first
-            # arrival; rewinding it would serve that request before it arrived.
-            if self.mode == SimulationMode.BLOCKING:
-                StateManager.set_global_clock(now)
+        if (
+            self.mode == SimulationMode.OFFLINE
+            and StateManager.get_last_real_time_ts() == 0
+        ):
+            StateManager.set_last_real_time_ts(now)
 
         return recv_reqs
 
@@ -320,8 +356,6 @@ class C_SchedulerRequestReceiver(BaseHook):
             return requests
 
         target._pull_raw_reqs = pull_and_sample
-        if Envs.simulation_mode() == "BLOCKING":
-            return
         original_recv_requests = target.recv_requests
 
         def wrapped_recv_requests(self, *args, **kwargs):
@@ -336,6 +370,65 @@ class C_SchedulerRequestReceiver(BaseHook):
         target.recv_requests = wrapped_recv_requests
 
 
+class C_SchedulerOutputStreamerHook(BaseHook):
+    HOOK_CLASS_NAME = "SchedulerOutputStreamer"
+    HOOK_MODULE_NAME = "sglang.srt.managers.scheduler_components.output_streamer"
+
+    @classmethod
+    def hook(cls, target):
+        offline = Envs.simulation_mode() == "OFFLINE"
+        original_build = target.build_additional_customized_info
+
+        def build_additional_customized_info(self, reqs):
+            from sglang_simulator.simulation.sglang.forward_timing import offline_time
+
+            extra = original_build(self, reqs)
+            if not any(req.finished() for req in reqs):
+                return extra
+            outputs = []
+            for req in reqs:
+                stats = (
+                    request_stats_manager.stats.pop(req.rid, None)
+                    if req.finished()
+                    else None
+                )
+                if stats is None:
+                    outputs.append([])
+                    continue
+                # The streamer sees the final token before post-step accounting.
+                count = len(req.output_ids_through_stop)
+                generated = count
+                if self.server_args.disaggregation_mode == "decode" and count > 1:
+                    generated -= 1
+                if generated > len(stats.gen_token_latencies):
+                    timestamp = (
+                        offline_time(ConfigManager.ignore_cpu_overhead())
+                        if offline
+                        else time.time()
+                    )
+                    stats.record_tokens(
+                        generated, timestamp, verified=req.spec_verify_ct > 0
+                    )
+                stats.output_length = count
+                output = asdict(stats)
+                if C_SchedulerHook.KV_LAYOUT is not None:
+                    output["kv_layout"] = C_SchedulerHook.KV_LAYOUT
+                # Incremental TokenizerManager slices every custom field at the
+                # previous token offset, even if its first value arrives at finish.
+                # Keep the record past that offset, including zero-token final frames.
+                padding = (
+                    count
+                    if req.stream and self.server_args.incremental_streaming_output
+                    else 0
+                )
+                outputs.append([None] * padding + [output])
+            extra["output"] = outputs
+            return extra
+
+        target.has_additional_customized_info = True
+        target.build_additional_customized_info = build_additional_customized_info
+
+
 class C_SchedulerHook(BaseHook):
     HOOK_CLASS_NAME = "Scheduler"
     HOOK_MODULE_NAME = "sglang.srt.managers.scheduler"
@@ -344,8 +437,7 @@ class C_SchedulerHook(BaseHook):
     TOTAL_PREDICTOR_TIME_COST = 0
     GET_NEW_BATCH_PREFILL_TIME_COST = 0
 
-    # Reported in a prefill instance's metrics.json; the PD runner builds KV
-    # waves from it.
+    # Returned with prefill completions for the PD runner's KV waves.
     KV_LAYOUT: dict | None = None
     PP_STAGE_PREDICTOR_METRICS: tuple[dict, ...] | None = None
     SIM_MODE = SimulationMode(Envs.simulation_mode())
@@ -357,7 +449,6 @@ class C_SchedulerHook(BaseHook):
         from sglang.srt.disaggregation.mode import DisaggregationMode
 
         offline = cls.SIM_MODE == SimulationMode.OFFLINE
-        request_stats_manager.retain_history = offline
         original_init = target.__init__
         original_recv_requests = getattr(target, "recv_requests", None)
         original_process_batch_result = target.process_batch_result
@@ -402,8 +493,8 @@ class C_SchedulerHook(BaseHook):
 
                 self.output_streamer.spec_algorithm = SpeculativeAlgorithm.EAGLE
             validate_required_class_hooks()
-            if not offline:
-                return
+            if offline:
+                cls.REQ_DISPATCHER.model_runner = self.tp_worker.model_runner
             if original_recv_requests is None and not is_class_hook_matched(
                 C_SchedulerRequestReceiver
             ):
@@ -444,7 +535,7 @@ class C_SchedulerHook(BaseHook):
                 return original_process_batch_result(
                     self, batch, result, *args, **kwargs
                 )
-            if is_pp_rank_zero():
+            if not offline or is_pp_rank_zero():
                 StateManager.set_current_inference_dur(timing.duration)
             if (
                 not offline
@@ -563,20 +654,11 @@ class C_SchedulerHook(BaseHook):
                 md.simulation_reserved_drafts = result.simulation_reserved_drafts
             if md is not None and stage_timing is not None:
                 md._sim_pp_stage_timing = stage_timing
-                if offline:
-                    md._sim_pp_preprocess = getattr(
-                        result,
-                        "simulation_preprocess",
-                        C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST,
-                    )
-                    md._sim_pp_l2_stats = getattr(
-                        result,
-                        "simulation_l2_stats",
-                        StateManager.pop_hicache_l2_load_stats(),
-                    )
-                    md._sim_pp_prefill_ends = getattr(
-                        result, "simulation_prefill_ends", None
-                    )
+                md._sim_pp_preprocess = result.simulation_preprocess
+                md._sim_pp_l2_stats = result.simulation_l2_stats
+                md._sim_pp_prefill_ends = getattr(
+                    result, "simulation_prefill_ends", None
+                )
             return result, event
 
         def wrapped_pp_prepare_tensor_dict(self, result, batch):
@@ -620,20 +702,12 @@ class C_SchedulerHook(BaseHook):
                 output_result.simulation_timing = timing
                 if mb_metadata is not None:
                     mb_metadata._sim_pp_output_timing = timing
-                    if offline:
-                        output_result.simulation_preprocess = getattr(
-                            mb_metadata, "_sim_pp_preprocess", 0.0
+                    output_result.simulation_preprocess = mb_metadata._sim_pp_preprocess
+                    output_result.simulation_l2_stats = mb_metadata._sim_pp_l2_stats
+                    if mb_metadata._sim_pp_prefill_ends is not None:
+                        output_result.simulation_prefill_ends = (
+                            mb_metadata._sim_pp_prefill_ends
                         )
-                        output_result.simulation_l2_stats = getattr(
-                            mb_metadata,
-                            "_sim_pp_l2_stats",
-                            StateManager.pop_hicache_l2_load_stats(),
-                        )
-                        prefill_ends = getattr(
-                            mb_metadata, "_sim_pp_prefill_ends", None
-                        )
-                        if prefill_ends is not None:
-                            output_result.simulation_prefill_ends = prefill_ends
             return output_result
 
         def wrapped_pp_make_skip_output_result(self, batch, mb_metadata):
@@ -647,15 +721,8 @@ class C_SchedulerHook(BaseHook):
             )
             if stage_timing is not None:
                 batch_result.simulation_timing = stage_timing
-                if offline:
-                    batch_result.simulation_preprocess = getattr(
-                        mb_metadata, "_sim_pp_preprocess", 0.0
-                    )
-                    batch_result.simulation_l2_stats = getattr(
-                        mb_metadata,
-                        "_sim_pp_l2_stats",
-                        StateManager.pop_hicache_l2_load_stats(),
-                    )
+                batch_result.simulation_preprocess = mb_metadata._sim_pp_preprocess
+                batch_result.simulation_l2_stats = mb_metadata._sim_pp_l2_stats
             return next_pp_outputs, batch_result, d2h_event
 
         def wrapped_pp_result_done_event(
@@ -677,7 +744,6 @@ class C_SchedulerHook(BaseHook):
             return native_event
 
         target.__init__ = wrapped_init
-        target.process_batch_result = process_timed_result
         if original_pp_launch_batch is not None:
             target._pp_launch_batch = wrapped_pp_launch_batch
         if original_pp_prepare_tensor_dict is not None:
@@ -692,8 +758,16 @@ class C_SchedulerHook(BaseHook):
             # Simulator replaces Mooncake RDMA with FakeKVSender and has no GPU
             # stream/Event D2H pipeline on CPU.
             target._pp_pd_early_send_enabled = lambda self: False
-        if not offline:
-            return
+
+        if hasattr(target, "send_abort_output"):
+            original_send_abort = target.send_abort_output
+
+            def send_abort_output(self, abort_req, req):
+                # Queued rejections bypass the generation output streamer.
+                request_stats_manager.stats.pop(req.rid, None)
+                return original_send_abort(self, abort_req, req)
+
+            target.send_abort_output = send_abort_output
 
         original_prefetch_kvcache = target._prefetch_kvcache
         original_get_new_batch_prefill = target.get_new_batch_prefill
@@ -745,10 +819,11 @@ class C_SchedulerHook(BaseHook):
                     req_stats = request_stats_manager.get_req_stats(req.rid)
                     if req_stats.queue_end == -1:
                         req_stats.final_device_hit_len = req.cached_tokens
-                        req_stats.queue_end = StateManager.get_global_clock()
-                    else:
-                        # Chunked request
-                        pass
+                        req_stats.queue_end = (
+                            StateManager.get_global_clock() if offline else now
+                        )
+            elif not offline:
+                return
             elif waits_without_batch(scheduler, running_batch):
                 # Prefetching, or a decode instance waiting on a KV cache transfer:
                 # those requests sit in the transfer queue, not in waiting_queue.
@@ -783,9 +858,7 @@ class C_SchedulerHook(BaseHook):
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
             result = original_get_new_batch_prefill(self, *args, **kwargs)
-            C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
-                time.perf_counter() - start
-            )
+            cls.GET_NEW_BATCH_PREFILL_TIME_COST = time.perf_counter() - start
             if not is_pp_rank_zero():
                 return result
 
@@ -807,9 +880,7 @@ class C_SchedulerHook(BaseHook):
         def wrapped_get_new_prebuilt_batch(self, *args, **kwargs):
             start = time.perf_counter()
             new_batch = original_get_new_prebuilt_batch(self, *args, **kwargs)
-            C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST = (
-                time.perf_counter() - start
-            )
+            cls.GET_NEW_BATCH_PREFILL_TIME_COST = time.perf_counter() - start
 
             account_new_batch(self, new_batch, self.running_batch)
             if new_batch is not None:
@@ -841,7 +912,8 @@ class C_SchedulerHook(BaseHook):
 
         def wrapped_run_batch(self, batch, *args, **kwargs):
             record_early_sends = (
-                self.server_args.disaggregation_mode == "prefill"
+                offline
+                and self.server_args.disaggregation_mode == "prefill"
                 and batch is not None
                 and batch.forward_mode.is_extend()
             )
@@ -876,27 +948,48 @@ class C_SchedulerHook(BaseHook):
                 result.simulation_l2_stats = StateManager.pop_hicache_l2_load_stats()
             return result
 
-        def wrapped_process_batch_result(self, batch, result, *args, **kwargs):
-            # Decode starts with a token from prefill. A redundant in-flight
-            # batch may also retire after the final token has been committed.
-            decode_lengths = (
-                [len(req.output_ids) for req in batch.reqs]
-                if batch is not None
-                and (
-                    self.server_args.disaggregation_mode == "decode"
-                    or self.sim_draft_distribution.enabled
+        def record_batch_tokens(self, batch, result, request_response_time):
+            # Record Prefill EXTEND completions. The runner converts these
+            # events into page-aligned KV waves after the Prefill pass.
+            prefill_ends = getattr(result, "simulation_prefill_ends", None)
+            # Request statistics
+            for index, req in enumerate(batch.reqs):
+                req_stats = request_stats_manager.stats.get(req.rid)
+                if req_stats is None:
+                    # The streamer already accounted for the final token.
+                    continue
+                if prefill_ends is not None:
+                    req_stats.kv_prefill_chunks.append(
+                        {
+                            "t": request_response_time,
+                            "extend_end": prefill_ends[index],
+                        }
+                    )
+                # Decode starts with a token already generated by prefill.
+                count = len(req.output_ids)
+                if self.server_args.disaggregation_mode == "decode":
+                    count -= 1
+                req_stats.record_tokens(
+                    count, request_response_time, verified=req.spec_verify_ct > 0
                 )
-                else None
-            )
+
+        def wrapped_process_batch_result(self, batch, result, *args, **kwargs):
             timing = _extract_simulation_timing(result)
-            if timing is not None and is_pp_rank_zero():
+            first_stage = is_pp_rank_zero()
+            if timing is not None and (first_stage or not offline):
                 StateManager.inc_iteration()
-                C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST += timing.prediction_cost
+                if offline:
+                    cls.TOTAL_PREDICTOR_TIME_COST += timing.prediction_cost
+            # PP can synchronize before result processing. Exclude only waits
+            # that occur inside this call from the CPU postprocess measurement.
+            blocked_before = timing.blocked_wall if timing else 0.0
             process_batch_result_start = time.perf_counter()
             ret = process_timed_result(self, batch, result, *args, **kwargs)
-            process_batch_result_end = time.perf_counter()
+            postprocess_latency = time.perf_counter() - process_batch_result_start
+            if timing is not None:
+                postprocess_latency -= timing.blocked_wall - blocked_before
 
-            if not is_pp_rank_zero():
+            if offline and not first_stage:
                 return ret
 
             if batch is not None:
@@ -907,81 +1000,65 @@ class C_SchedulerHook(BaseHook):
                     hicache_l2_load_dur = StateManager.pop_hicache_l2_load_dur()
                     hicache_l2_visible_load_dur = hicache_l2_load_dur
                     hicache_l2_load_stats = StateManager.pop_hicache_l2_load_stats()
-                    preprocess = C_SchedulerHook.GET_NEW_BATCH_PREFILL_TIME_COST
                 else:
                     hicache_l2_load_dur = timing.load_duration
                     hicache_l2_visible_load_dur = timing.visible_load
                     hicache_l2_load_stats = result.simulation_l2_stats
-                    preprocess = result.simulation_preprocess
                 hicache_l2_backup_dur = StateManager.pop_hicache_l2_backup_dur()
-                current_inference_dur = StateManager.get_current_inference_dur()
                 now = time.time()
                 cpu_overhead = 0.0
-                if not ConfigManager.ignore_cpu_overhead():
-                    cpu_overhead = StateManager.elapsed_without_prediction(now)
-                    StateManager.step_global_clock(cpu_overhead)
-                if timing is None:
-                    StateManager.step_global_clock(current_inference_dur)
+                if offline:
+                    if not ConfigManager.ignore_cpu_overhead():
+                        cpu_overhead = StateManager.elapsed_without_prediction(now)
+                        StateManager.step_global_clock(cpu_overhead)
+                    if timing is None:
+                        StateManager.step_global_clock(
+                            StateManager.get_current_inference_dur()
+                        )
                 StateManager.set_last_real_time_ts(now)
-                request_response_time = StateManager.get_global_clock()
-                # Record Prefill EXTEND completions. The runner converts these
-                # events into page-aligned KV waves after the Prefill pass.
-                prefill_ends = getattr(result, "simulation_prefill_ends", None)
-                # Request statistics
-                for index, req in enumerate(batch.reqs):
-                    req_stats = request_stats_manager.get_req_stats(req.rid)
-                    if prefill_ends is not None:
-                        req_stats.kv_prefill_chunks.append(
-                            {
-                                "t": request_response_time,
-                                "extend_end": prefill_ends[index],
-                            }
+                if first_stage:
+                    timestamp = StateManager.get_global_clock() if offline else now
+                    record_batch_tokens(self, batch, result, timestamp)
+                # A BLOCKING prebuilt batch can retire without a model forward.
+                if StateManager.profile_active() and (offline or timing is not None):
+                    iter_record = {
+                        "requests": timing.batch.request_info() if timing else [],
+                        "forward_latency": StateManager.get_current_inference_dur(),
+                        "l2_load_latency": hicache_l2_load_dur,
+                        "l2_visible_load_latency": hicache_l2_visible_load_dur,
+                        "l2_blocking_wall_latency": timing.blocked_load_wall
+                        if timing
+                        else 0.0,
+                        **hicache_l2_load_stats,
+                        "l2_backup_latency": hicache_l2_backup_dur,
+                        "preprocess_latency": getattr(
+                            result,
+                            "simulation_preprocess",
+                            cls.GET_NEW_BATCH_PREFILL_TIME_COST,
+                        ),
+                        "postprocess_latency": postprocess_latency,
+                        "cpu_overhead": cpu_overhead,
+                    }
+                    if not offline:
+                        iter_record["blocking_wall_latency"] = timing.blocked_wall
+                    if (
+                        self.sim_draft_distribution.enabled
+                        and batch.forward_mode.is_decode()
+                    ):
+                        iter_record["num_correct_drafts_per_req"] = (
+                            result.num_correct_drafts_per_req_cpu
                         )
-                    previous_length = decode_lengths[index] if decode_lengths else 0
-                    if len(req.output_ids) > previous_length:
-                        req_stats.gen_token_latencies.append(
-                            request_response_time
-                            - req_stats.last_event_time  # queue duration
-                        )
-                        if self.sim_draft_distribution.enabled:
-                            req_stats.gen_token_latencies.extend(
-                                [0.0] * (len(req.output_ids) - previous_length - 1)
-                            )
-                        req_stats.last_event_time = request_response_time
-                # Iteration statistics
-                iter_record = {
-                    "requests": timing.batch.request_info() if timing else [],
-                    "forward_latency": current_inference_dur,
-                    "l2_load_latency": hicache_l2_load_dur,
-                    "l2_visible_load_latency": hicache_l2_visible_load_dur,
-                    "l2_blocking_wall_latency": timing.blocked_load_wall
-                    if timing
-                    else 0.0,
-                    **hicache_l2_load_stats,
-                    "l2_backup_latency": hicache_l2_backup_dur,
-                    "preprocess_latency": preprocess,
-                    "postprocess_latency": max(
-                        process_batch_result_end - process_batch_result_start,
-                        0.0,
-                    ),
-                    "cpu_overhead": cpu_overhead,
-                }
-                if (
-                    self.sim_draft_distribution.enabled
-                    and batch.forward_mode.is_decode()
-                ):
-                    iter_record["num_correct_drafts_per_req"] = (
-                        result.num_correct_drafts_per_req_cpu
-                    )
-                if timing is not None and len(timing.stage_durations) > 1:
-                    iter_record["stage_latencies"] = list(timing.stage_durations)
-                    iter_record["pp_comm_latency"] = timing.comm_duration
-                if timing is not None and timing.stage_predictor_metrics:
-                    C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS = (
-                        timing.stage_predictor_metrics
-                    )
-                C_SchedulerHook.ITERATION_STATS.append(iter_record)
-            else:
+                    if timing is not None and len(timing.stage_durations) > 1:
+                        iter_record["stage_latencies"] = list(timing.stage_durations)
+                        iter_record["pp_comm_latency"] = timing.comm_duration
+                    if (
+                        offline
+                        and timing is not None
+                        and timing.stage_predictor_metrics
+                    ):
+                        cls.PP_STAGE_PREDICTOR_METRICS = timing.stage_predictor_metrics
+                    cls.ITERATION_STATS.append(iter_record)
+            elif offline:
                 now = time.time()
                 if not ConfigManager.ignore_cpu_overhead():
                     StateManager.step_global_clock(
@@ -992,84 +1069,65 @@ class C_SchedulerHook(BaseHook):
             return ret
 
         def override_profile(self, req, *args, **kwargs):
-            runner = self.tp_worker.model_runner
-            predictor = runner.simulation_predictor
-            is_start_profile = req.req_type.name == "START_PROFILE"
-            stats: list[RequestStats] = []
-            output_dir = Envs.output_dir()
+            from sglang.srt.managers.io_struct import ProfileReqOutput
+
+            predictor = self.tp_worker.model_runner.simulation_predictor
+            iterations = cls.ITERATION_STATS
+            result = {}
             error = None
-
-            if is_pp_rank_zero():
-                for item in request_stats_manager.get_all_req_stats():
-                    if item.rid is not None and item.input_length > 0:
-                        stats.append(item)
-
-                iterations = C_SchedulerHook.ITERATION_STATS
-                cost = C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST
-                if C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS is not None:
-                    counters = _aggregate_stage_predictor_metrics(
-                        C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS
+            starting = req.req_type.name == "START_PROFILE"
+            if starting and (not offline or is_pp_rank_zero()):
+                try:
+                    directory = (
+                        Path(req.output_dir or Envs.output_dir()).expanduser().resolve()
                     )
-                else:
-                    counters = predictor.get_metrics() if predictor is not None else {}
-
-                if stats:
-                    stats.sort(key=lambda req: req.created_time)
-                    min_created_time = stats[0].created_time
-                    # Align timestamps
-                    for item in stats:
-                        item.created_time -= min_created_time
-                        item.queue_start -= min_created_time
-                        item.queue_end -= min_created_time
-                        item.last_event_time -= min_created_time
-                        for chunk in item.kv_prefill_chunks:
-                            chunk["t"] -= min_created_time
-
-                    metrics = calc_metrics(stats)
-                    metrics["time_cost"] = (
-                        time.time() - StateManager.get_last_flush_time_ts()
+                    filename = (
+                        "iteration.jsonl"
+                        if offline
+                        else _blocking_iteration_filename(req)
                     )
-                    metrics["predictor_time_cost"] = cost
-                    metrics.update(calc_iteration_metrics(iterations, metrics))
-                    metrics.update(counters)
-                    if C_SchedulerHook.KV_LAYOUT is not None:
-                        metrics["kv_layout"] = C_SchedulerHook.KV_LAYOUT
+                    directory.mkdir(parents=True, exist_ok=True)
+                    StateManager.profile_output_path = directory / filename
+                except (OSError, ValueError) as exc:
+                    error = str(exc)
+            elif StateManager.profile_active():
+                path = StateManager.profile_output_path
+                StateManager.profile_output_path = None
+                if offline:
+                    result = calc_iteration_metrics(iterations)
+                    result["output_directory"] = str(path.parent)
+                    result["predictor_time_cost"] = cls.TOTAL_PREDICTOR_TIME_COST
+                    if cls.PP_STAGE_PREDICTOR_METRICS is not None:
+                        result.update(
+                            _aggregate_stage_predictor_metrics(
+                                cls.PP_STAGE_PREDICTOR_METRICS
+                            )
+                        )
+                    elif predictor is not None:
+                        result.update(predictor.get_metrics())
+                try:
+                    with path.open("w") as f:
+                        for item in iterations:
+                            f.write(json.dumps(item) + "\n")
+                except (OSError, TypeError, ValueError) as exc:
+                    logger.exception("Failed to write the simulator profile")
+                    error = str(exc)
 
-                    try:
-                        with open(f"{output_dir}/metrics.json", "w") as f:
-                            f.write(json.dumps(metrics, cls=CustomJsonEncoder) + "\n")
+            if not offline:
+                # Wait for the other TP writers and propagate file errors to the caller.
+                from sglang.srt.layers.dp_attention import get_dp_tp_group
+                from sglang.srt.observability.roctx_profiler import gather_group_error
 
-                        with open(f"{output_dir}/iteration.jsonl", "w") as f:
-                            for item in iterations:
-                                f.write(json.dumps(item) + "\n")
+                error = gather_group_error(error, get_dp_tp_group().cpu_group)
+                if error:
+                    StateManager.profile_output_path = None
 
-                        with open(f"{output_dir}/request.jsonl", "w") as f:
-                            for item in stats:
-                                f.write(json.dumps(asdict(item)) + "\n")
-
-                        logger.info(f"Simulation results saved to {output_dir}.")
-
-                    except (OSError, TypeError, ValueError) as exc:
-                        logger.exception("Failed to write the simulator profile")
-                        error = str(exc)
-
-            result = {"total_request": len(stats), "output_directory": output_dir}
-            runner.simulation_ready_at = 0.0
-            StateManager.reset()
-            StateManager.set_last_flush_time_ts(time.time())
-            request_stats_manager.reset()
-            C_SchedulerHook.ITERATION_STATS.clear()
-            C_SchedulerHook.PP_STAGE_PREDICTOR_METRICS = None
-            C_SchedulerHook.TOTAL_PREDICTOR_TIME_COST = 0
-            C_SchedulerHook.REQ_DISPATCHER.reset()
-            C_SchedulerHook.REQ_DISPATCHER.profile_active = is_start_profile
+            iterations.clear()
+            cls.PP_STAGE_PREDICTOR_METRICS = None
+            cls.TOTAL_PREDICTOR_TIME_COST = 0
             if predictor is not None:
                 predictor.reset_metrics()
 
-            ProfileReqOutput = getattr(
-                importlib.import_module("sglang.srt.managers.io_struct"),
-                "ProfileReqOutput",
-            )
             return ProfileReqOutput(
                 success=error is None,
                 message=error
@@ -1091,11 +1149,12 @@ class C_SchedulerHook(BaseHook):
             return ret
 
         target.get_new_batch_prefill = wrapped_get_new_batch_prefill
-        target.get_new_prebuilt_batch = wrapped_get_new_prebuilt_batch
-        target.run_batch = wrapped_run_batch
         target.process_batch_result = wrapped_process_batch_result
         target._prefetch_kvcache = wrapped_prefetch_kvcache
+        target.run_batch = wrapped_run_batch
         target.init_request_dispatcher = wrapped_init_request_dispatcher
+        if offline:
+            target.get_new_prebuilt_batch = wrapped_get_new_prebuilt_batch
 
         if original_recv_requests:
             target.recv_requests = wrapped_recv_requests
