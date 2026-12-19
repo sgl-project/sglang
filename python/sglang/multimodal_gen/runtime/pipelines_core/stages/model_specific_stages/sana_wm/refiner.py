@@ -24,7 +24,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.sana_wm_refiner_transformer import (

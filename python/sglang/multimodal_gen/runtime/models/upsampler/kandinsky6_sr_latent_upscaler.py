@@ -16,7 +16,7 @@ from torch import Tensor, nn
 from sglang.multimodal_gen.configs.models.upsamplers.kandinsky6_sr import (
     Kandinsky6SRLatentUpscalerEntryConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger

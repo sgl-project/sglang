@@ -20,7 +20,7 @@ from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
 from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
     load_vidu_s3_vae_weights,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate

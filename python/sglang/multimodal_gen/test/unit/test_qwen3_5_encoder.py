@@ -227,7 +227,9 @@ def test_gdn_prefill_matches_hf_production_exactly(length, dtype, qk_norm):
 def test_native_layerwise_and_weight_updates(
     small_text_encoder, monkeypatch, resident_layers, host_embedding
 ):
-    from sglang.multimodal_gen.runtime.managers.memory_managers import layerwise_offload
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+        manager as layerwise_offload,
+    )
     from sglang.multimodal_gen.runtime.post_training.weights_updater import (
         _load_weights_into_module,
     )

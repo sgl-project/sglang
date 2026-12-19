@@ -33,8 +33,10 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
     wrap_with_lora_layer,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
     refresh_layerwise_targets,
 )
@@ -1527,7 +1529,7 @@ class LoRAPipeline(ComposedPipelineBase):
                         tgt_strengths.copy(),
                     )
 
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 
@@ -1778,7 +1780,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 logger.info(
                     "LoRA weights merged for %s (strength: %s)", module_name, strength
                 )
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 
@@ -1842,7 +1844,7 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.cur_adapter_strength.pop(module_name, None)
                 self.cur_adapter_config.pop(module_name, None)
             logger.info("LoRA weights unmerged for %s", module_name)
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             finish_offload_writeback,
         )
 
