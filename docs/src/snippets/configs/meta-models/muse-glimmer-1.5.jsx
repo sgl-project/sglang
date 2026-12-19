@@ -120,7 +120,7 @@ export const config = {
     // RTX 5090 (32GB): the 4-bit artifacts only; BF16 (59.6GB) does not fit.
     {
       match: { hw: "rtx5090", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -138,7 +138,7 @@ export const config = {
 
     {
       match: { hw: "rtx5090", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -176,7 +176,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -193,7 +193,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -224,7 +224,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -261,7 +261,7 @@ export const config = {
     // GB10 shares memory with the host.
     {
       match: { hw: "dgx-spark", variant: "default", quant: "gguf", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -281,7 +281,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -312,7 +312,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
