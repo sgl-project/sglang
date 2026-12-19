@@ -50,6 +50,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
     get_observability,
+    get_parallel,
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_params import (
@@ -429,6 +430,111 @@ class SchedulerBatchResultProcessor:
         )
         self.token_to_kv_pool_allocator.free_group_end()
 
+    def emit_early_prefill_output(
+        self,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        """Stream non-finishing first tokens right after target prefill D2H
+        completes, before speculative draft_extend launches on CPU."""
+        if (
+            not self.is_generation
+            or result.copy_done is None
+            or result.next_token_ids is None
+            or result.auxiliary_host_output is not None
+            or result.routed_experts_output is not None
+            or result.indexer_topk_output is not None
+            or result.kv_weight_version_record is not None
+            or batch.return_logprob
+            or batch.return_hidden_states
+            or batch.has_grammar
+            or batch.decoding_reqs
+            or batch.chunked_req is not None
+            or getattr(batch, "hicache_consumer_index", -1) >= 0
+            or getattr(batch, "pp_linker_load", False)
+            or self.uocr_runtime is not None
+            or self.kv_weight_version_tracker is not None
+            or self.output_streamer.has_additional_customized_info
+            or (
+                result.logits_output is not None
+                and getattr(result.logits_output, "customized_info", None) is not None
+            )
+            or current_disaggregation_mode() != DisaggregationMode.NULL
+            or get_parallel().pp_size > 1
+        ):
+            return
+
+        still_in_batch_rows = self._rows_still_in_batch(batch)
+        eligible_indices = [
+            i
+            for i, req in enumerate(batch.reqs)
+            if still_in_batch_rows[i]
+            and req.stream
+            and not req.finished()
+            and not req.to_finish
+            and not req.defer_output
+            and req.discard_output_reason is None
+            and req.beam_group is None
+            and req.grammar is None
+            and not req.return_sampling_mask
+            and not req.return_routed_experts
+            and not req.return_indexer_topk
+            and req.sampling_params.max_new_tokens > 1
+            and req.sampling_params.stop_str_max_len == 0
+            and not req.sampling_params.stop_strs
+            and not req.sampling_params.stop_regex_strs
+            and len(req.output_ids) == 0
+        ]
+        if not eligible_indices:
+            return
+
+        result.copy_done.synchronize()
+        next_token_ids = result.next_token_ids.tolist()
+        streamed_reqs: List[Req] = []
+        early_rows: set[int] = set()
+        for i in eligible_indices:
+            req = batch.reqs[i]
+            tok = next_token_ids[i]
+            if self._would_finish_on_first_token(req, tok):
+                # Immediate EOS/stop/vocab finish: defer to process_batch_result_prefill
+                # so it commits and releases KV after draft_extend finishes reading it.
+                continue
+            req.output_ids.append(tok)
+            req.update_finish_state()
+            req.time_stats.set_prefill_finished_time()
+            self._maybe_update_reasoning_tokens(req, tok)
+            streamed_reqs.append(req)
+            early_rows.add(i)
+
+        if streamed_reqs:
+            self.output_streamer.stream_output(streamed_reqs, False, None)
+            result.early_prefill_emitted_rows = early_rows
+
+    @staticmethod
+    def _would_finish_on_first_token(req: Req, tok: int) -> bool:
+        """Read-only check for token-0 finish conditions without mutating Req state."""
+        if tok < 0 or (req.vocab_size is not None and tok >= req.vocab_size):
+            return True
+        if req.sampling_params.ignore_eos:
+            return False
+        if (
+            req.sampling_params.stop_token_ids
+            and tok in req.sampling_params.stop_token_ids
+        ):
+            return True
+        if req.eos_token_ids and tok in req.eos_token_ids:
+            return True
+        tokenizer = req.tokenizer
+        if tokenizer is not None:
+            if tok == tokenizer.eos_token_id:
+                return True
+            if (
+                tokenizer.additional_stop_token_ids
+                and tok in tokenizer.additional_stop_token_ids
+            ):
+                return True
+        return False
+
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
@@ -436,6 +542,9 @@ class SchedulerBatchResultProcessor:
     ):
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
+        early_rows: set[int] = (
+            getattr(result, "early_prefill_emitted_rows", None) or set()
+        )
         self.token_to_kv_pool_allocator.free_group_begin()
         # Each generation row's KV work, queued in row order for _flush_prefill.
         kv_ops: List[Callable[[], None]] = []
@@ -536,32 +645,38 @@ class SchedulerBatchResultProcessor:
                     continue
 
                 if not is_middle_chunk:
-                    req.time_stats.set_prefill_finished_time()
-                    if (x := self.kv_weight_version_tracker) is not None:
-                        x.fill_req_prefill_weight_versions(req)
+                    if i not in early_rows:
+                        req.time_stats.set_prefill_finished_time()
+                        if (x := self.kv_weight_version_tracker) is not None:
+                            x.fill_req_prefill_weight_versions(req)
 
-                    if discard_finish_reason is not None:
+                        if discard_finish_reason is not None:
+                            req.request_finish(discard_finish_reason)
+                            req.update_finish_state(0)
+                        elif req.beam_group is not None:
+                            # The relay point already replaced the sampled-token
+                            # append; the group owns all finish semantics.
+                            self.beam_coordinator.commit_prefill(
+                                req, up_to_tick=batch.forward_iter
+                            )
+                        elif (
+                            self.uocr_runtime is not None
+                            and self.uocr_runtime.consume_spliced_prefill(req)
+                        ):
+                            # The overlap pages' text is already the first outputs.
+                            req.update_finish_state()
+                        else:
+                            # req output_ids are set here
+                            req.output_ids.append(next_token_id)
+
+                            self._maybe_update_reasoning_tokens(req, next_token_id)
+
+                            req.update_finish_state()
+                    elif discard_finish_reason is not None:
                         req.request_finish(discard_finish_reason)
                         req.update_finish_state(0)
-                    elif req.beam_group is not None:
-                        # The relay point already replaced the sampled-token
-                        # append; the group owns all finish semantics.
-                        self.beam_coordinator.commit_prefill(
-                            req, up_to_tick=batch.forward_iter
-                        )
-                    elif (
-                        self.uocr_runtime is not None
-                        and self.uocr_runtime.consume_spliced_prefill(req)
-                    ):
-                        # The overlap pages' text is already the first outputs.
-                        req.update_finish_state()
-                    else:
-                        # req output_ids are set here
-                        req.output_ids.append(next_token_id)
-
-                        self._maybe_update_reasoning_tokens(req, next_token_id)
-
-                        req.update_finish_state()
+                    elif req.to_finish is not None:
+                        req.update_finish_state(0)
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
                     if (
@@ -714,9 +829,17 @@ class SchedulerBatchResultProcessor:
                 commits = self._build_auxiliary_commits(batch, auxiliary_output_starts)
                 run_release_ops(kv_ops)
                 auxiliary_output.consume(batch, commits)
+            stream_reqs = self._reqs_still_in_batch(batch, still_in_batch_rows)
+            if early_rows:
+                stream_reqs = [
+                    req
+                    for i, req in enumerate(batch.reqs)
+                    if still_in_batch_rows[i]
+                    and (i not in early_rows or req.finished())
+                ]
             self._flush_prefill(
                 batch,
-                self._reqs_still_in_batch(batch, still_in_batch_rows),
+                stream_reqs,
                 kv_ops,
                 skip_stream_req,
             )

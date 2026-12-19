@@ -33,7 +33,7 @@ Pick your hardware, model variant (**Nano** or **Flash**), and serving strategy 
 - **Low Latency** — single-user and interactive chat, enabling built-in **MTP (`NEXTN`, `depth=3`)** speculative decoding via `--speculative-algorithm NEXTN` (SGLang automatically resolves `--speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4` and BF16 draft KV cache from the draft weights bundled inside each checkpoint).
 - **High Throughput** — aggregate token throughput at higher concurrency without speculative decoding.
 
-On Blackwell datacenter GPUs (`GB300`, `B300`, `B200`), SGLang automatically selects `--dtype bfloat16`, `--attention-backend trtllm_mha --page-size 64` (native DeepGEMM paged FP8 DSA indexer + FlashInfer TRT-LLM sparse MQA), `--kv-cache-dtype fp8_e4m3` (block-128 power-of-two scaled FP8 KV cache, `1.75–1.97×` KV capacity; MTP draft stays BF16), and packed W4A8 MoE (`--moe-runner-backend flashinfer_cutedsl`) with **zero custom environment variables**. Pass `--kv-cache-dtype bfloat16` if you want to override to BF16 KV cache for maximum single-stream MTP3 decode speed. All single-node **4× GB300** (Nano & Flash TP4) and **8× B300** (Nano TP4 & Flash TP8) cells (`8/8`) are live-verified; `B200` and `H200` cells are badged **Not Verified** (not yet live-verified on native B200/H200 hardware).
+On Blackwell datacenter GPUs (`GB300`, `B300`, `B200`), SGLang automatically selects `--dtype bfloat16`, `--attention-backend trtllm_mha --page-size 64` (native DeepGEMM paged FP8 DSA indexer + FlashInfer TRT-LLM sparse MQA), `--kv-cache-dtype fp8_e4m3` (block-128 power-of-two scaled FP8 KV cache, `1.75–1.97×` KV capacity; MTP draft stays BF16), and packed W4A8 MoE (`--moe-runner-backend flashinfer_cutedsl`) with **zero custom environment variables**. Pass `--kv-cache-dtype bfloat16` if you want to override to BF16 KV cache for maximum single-stream MTP3 decode speed. All single-node **4× GB300** (Nano & Flash TP4) and **8× B300** (Nano TP4 & Flash TP8) cells (`8/8`) are live-verified; the `H200` Flash cells are live-verified on `8× H200`; `B200` and `H200` Nano cells are badged **Not Verified**. On Hopper (`H200`), SGLang selects `--attention-backend fa3` (`Mistral5DsaTritonBackend` sparse DSA), `--kv-cache-dtype fp8_e4m3`, and W4A8 MoE on the 4-bit experts (`--moe-runner-backend humming`), so Flash fits `--tp-size 4`.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/mistralai/mistral-5.jsx";
@@ -145,9 +145,16 @@ Beyond single-node TP4/TP8: on 4× GB300, **`4× DP` of `TP=1` Nano** reaches **
       <td style={{padding: "9px 12px"}}>HT `c=1`: **41.7 ms** / **372.4 tok/s/u**, `c=64`: **8,241 agg**, `128K`: **1,368 ms** / **356.9 tok/s/u**; MTP3 `c=1`: **56.7 ms** / **532.7 tok/s/u** (**4.00** AL), `c=64`: **7,623 agg**</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px"}}>Flash (422B/24B)</td>
+      <td style={{padding: "9px 12px"}}>8× H200 (`x86_64`)</td>
+      <td style={{padding: "9px 12px"}}>TP4 & TP8, HT & MTP (zero-flag defaults)</td>
+      <td style={{padding: "9px 12px"}}>GSM8K `97.27%` (TP4) / `97.12%` (TP8), 10.7K & 43.2K passkey, 5/5 live smoke</td>
+      <td style={{padding: "9px 12px"}}>TP4 HT TPOT `c=1`: **4.73 ms**, `c=128`: **16.97 ms**; TP8 HT `c=1`: **3.89 ms**, `c=128`: **13.12 ms**; TP4 MTP `c=1`: **3.41 ms** (2.3 AL)</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px"}}>Nano / Flash</td>
-      <td style={{padding: "9px 12px"}}>B200 / H200</td>
-      <td style={{padding: "9px 12px"}}>TP4 (Nano) / TP8 (Flash)</td>
+      <td style={{padding: "9px 12px"}}>B200 / H200 (Nano)</td>
+      <td style={{padding: "9px 12px"}}>TP4 (Nano) / TP8 (Flash on B200)</td>
       <td style={{padding: "9px 12px"}}>Not yet live-verified</td>
       <td style={{padding: "9px 12px"}}>Not yet live-verified</td>
     </tr>
@@ -392,8 +399,8 @@ def binary_search(items: Sequence[T], target: T) -> int:
 
 ## 5. Known Limitations
 
-- **Hardware verification scope:** Single-node `4× GB300` (`aarch64`, Nano & Flash TP4), 2-node `8× GB300` (Flash `TP=8` & cross-node `1P1D` Mooncake RoCE v2 RDMA), and single-node `8× B300` (`x86_64`, Nano TP4 & Flash TP8) are live-verified; `B200` and native `H200` recipes are not yet live-verified. On SM120/SM121 (`SM12x`), FlashInfer `b12x` MXFP8 dense linear dispatch is kernel-verified; full end-to-end SM12x serving with packed MXFP4 MoE is a follow-up.
+- **Hardware verification scope:** Single-node `4× GB300` (`aarch64`, Nano & Flash TP4), 2-node `8× GB300` (Flash `TP=8` & cross-node `1P1D` Mooncake RoCE v2 RDMA), and single-node `8× B300` (`x86_64`, Nano TP4 & Flash TP8) are live-verified; single-node `8× H200` (`x86_64`, Flash TP4 & TP8) is live-verified; `B200` and native `H200` Nano recipes are not yet live-verified. On SM120/SM121 (`SM12x`), FlashInfer `b12x` MXFP8 dense linear dispatch is kernel-verified; full end-to-end SM12x serving with packed MXFP4 MoE is a follow-up.
 - **No `"none"` reasoning effort:** Tekken v15 defines `reasoning_effort` values `["low", "high", "max"]` only; disabling thinking or passing `"none"` returns HTTP 400.
-- **Hopper (H200) backend:** `--attention-backend trtllm_mha` and packed Blackwell W4A8 MoE (`flashinfer_cutedsl` / `deep_gemm`) require SM100/SM103 GPUs. On Hopper (`H200`), use `--attention-backend flashinfer` (`Mistral5DsaTritonBackend` enables full `>2048` / 1M sparse DSA without `trtllm_mha`) with Triton BF16-dequant MoE and `SGLANG_MISTRAL5_NANO_DENSE_BF16=1` for Nano (not yet live-verified on native SM90 hardware).
+- **Hopper (H200) backend:** `--attention-backend trtllm_mha` and packed Blackwell W4A8 MoE (`flashinfer_cutedsl` / `deep_gemm`) require SM100/SM103 GPUs. On Hopper (`H200`), SGLang defaults to `--attention-backend fa3` (`Mistral5DsaTritonBackend`: DeepGEMM paged FP8 DSA indexer + Triton sparse MQA, full `>2048` / 1M sparse DSA) and Humming W4A8 MoE (`--moe-runner-backend humming`: MXFP4 experts stay 4-bit, FP8 activations), live-verified for Flash at TP4 and TP8. `--moe-runner-backend marlin` (W4A16) and `triton` (BF16 dequant, needs TP8 for Flash) remain available. Nano on Hopper uses `--attention-backend flashinfer` with Triton BF16-dequant MoE and `SGLANG_MISTRAL5_NANO_DENSE_BF16=1` (not yet live-verified on native SM90 hardware).
 - **KV cache precision & PD decode sizing:** On SM90/SM100 GPUs, main DSA layers default to block-128 pow2-scaled `--kv-cache-dtype fp8_e4m3` (`1.97×` Nano / `1.75–1.95×` Flash KV capacity; MTP draft stays BF16), with `--kv-cache-dtype bfloat16` (`~9.03 GiB` Nano / `~13.55 GiB` Flash per 1M tokens) available as an explicit override. Both modes support HiCache L2/L3, Mooncake Direct External Linker, and `1P1D` PD disaggregation. On PD Decode workers, pass `--mem-fraction-static 0.85` so `index_k_packed` and scale sidecars leave ample CUDA/RDMA headroom.
 - **First-boot CuTe-DSL autotune:** `--moe-runner-backend flashinfer_cutedsl` takes ~3–7 minutes on first boot per unseen `(model, tp)` shape; mount a persistent `SGLANG_CACHE_DIR` to reuse cached tactics across restarts (or use `--moe-runner-backend deep_gemm` for instant startup).

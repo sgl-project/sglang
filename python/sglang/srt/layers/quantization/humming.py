@@ -1269,6 +1269,11 @@ class HummingMoEMethod(FusedMoEMethodBase):
                 f"moe_runner_backend='auto' or 'humming', got "
                 f"{moe_runner_backend.value!r}."
             )
+        # The w13 sublayer above is laid out as stacked gate and up projections.
+        if not moe_runner_config.is_gated:
+            raise NotImplementedError(
+                "Humming quantization for MoE supports gated activations only."
+            )
         self.runner = MoeRunner(MoeRunnerBackend.HUMMING, moe_runner_config)
 
     def apply(

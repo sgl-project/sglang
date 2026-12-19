@@ -31,6 +31,7 @@ import time
 import traceback
 import uuid
 from array import array
+from bisect import bisect_left
 from collections import deque
 from contextlib import nullcontext
 from datetime import datetime
@@ -3996,6 +3997,20 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             customized_info = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
+        itl_batch_bounds = None
+        if (
+            self.enable_metrics
+            and not self.enable_priority_scheduling
+            and type(self.metrics_collector) is TokenizerMetricsCollector
+            and self.metrics_collector._histogram_cls is None
+        ):
+            itl_batch_bounds = (
+                self.metrics_collector.histogram_inter_token_latency.labels(
+                    **self.metrics_collector.labels
+                )._upper_bounds
+            )
+        itl_batch_sum = 0.0
+        itl_batch_buckets: dict[int, int] = {}
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
@@ -4305,7 +4320,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     await asyncio.sleep(0)
 
             if self.enable_metrics and state.obj.log_metrics:
-                self.collect_metrics(state, recv_obj, i, request_stats)
+                if (
+                    itl_batch_bounds is not None
+                    and state.ttft_observed
+                    and not state.finished
+                    and not getattr(state.obj, "custom_labels", None)
+                ):
+                    completion_tokens = (
+                        recv_obj.completion_tokens[i]
+                        if getattr(recv_obj, "completion_tokens", None)
+                        else 0
+                    )
+                    num_new_tokens = completion_tokens - state.last_completion_tokens
+                    if num_new_tokens > 0:
+                        interval = state.time_stats.get_interval()
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                        itl_batch_sum += interval
+                        b_idx = bisect_left(itl_batch_bounds, interval / num_new_tokens)
+                        if b_idx < len(itl_batch_bounds):
+                            itl_batch_buckets[b_idx] = (
+                                itl_batch_buckets.get(b_idx, 0) + num_new_tokens
+                            )
+                    elif num_new_tokens < 0:
+                        state.time_stats.set_last_time()
+                        state.last_completion_tokens = completion_tokens
+                else:
+                    self.collect_metrics(state, recv_obj, i, request_stats)
             dumpable = (
                 state.finished and state.obj.log_metrics and not state.prompt_released
             )
@@ -4313,6 +4354,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.dump_requests(state, out_dict)
             if self.crash_dump_folder and dumpable:
                 self.record_request_for_crash_dump(state, out_dict)
+
+        if itl_batch_buckets or itl_batch_sum != 0.0:
+            self.metrics_collector.observe_inter_token_latency_batch(
+                self.metrics_collector.labels,
+                itl_batch_sum,
+                itl_batch_buckets,
+            )
 
         # handle_loop awaits next recv immediately
         for s in pending_notify.values():

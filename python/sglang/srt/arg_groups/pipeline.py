@@ -185,6 +185,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     apply_nemotron_shortcut_launch_defaults(server_args)
 
+    from sglang.srt.arg_groups.mistral5_hook import apply_mistral5_launch_defaults
+
+    apply_mistral5_launch_defaults(server_args)
+
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,
         handle_indexer_kv_cache_compatibility,

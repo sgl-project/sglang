@@ -406,6 +406,7 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -2572,6 +2573,20 @@ class Scheduler(
                 last_batch_is_extend = last_batch.forward_mode.is_extend()
             if last_batch_is_extend:
                 return True
+
+        # Small non-chunked prefills finish target GPU work before or right
+        # after host launch returns; launching the next decode step first
+        # exposes 2-7 ms of CPU dispatch directly on TTFT (especially under
+        # speculative decoding where next-iter launch packs draft + verify).
+        if (
+            not self.require_mlp_sync
+            and last_batch.forward_mode == ForwardMode.EXTEND
+            and not last_batch.is_prefill_only
+            and last_batch.chunked_req is None
+            and last_batch.extend_num_tokens is not None
+            and last_batch.extend_num_tokens <= 2048
+        ):
+            return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
@@ -6282,6 +6297,33 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
+                            if (
+                                getattr(
+                                    self.model_worker,
+                                    "supports_early_prefill_copy",
+                                    False,
+                                )
+                                and batch.forward_mode == ForwardMode.EXTEND
+                                and not batch.is_prefill_only
+                                and not batch.return_hidden_states
+                                and not _is_hip
+                                and not self.enable_unified_memory
+                                and not batch.spec_algorithm.is_ngram()
+                                and not is_beam_only_batch(batch)
+                                and batch.beam_tail is None
+                                and self.uocr_runtime is None
+                            ):
+                                early_emit = self.should_process_last_batch_early(batch)
+
+                                def _on_target_result(res):
+                                    res.copy_done = self.device_module.Event()
+                                    self._copy_result_to_cpu(res, batch)
+                                    if early_emit:
+                                        self.batch_result_processor.emit_early_prefill_output(
+                                            batch, res
+                                        )
+
+                                fwd_kwargs["on_target_result"] = _on_target_result
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True
@@ -6309,18 +6351,21 @@ class Scheduler(
                                     written_tokens=batch.out_cache_loc,
                                 )
                             )
-                        # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        early_copied = batch_result.copy_done is not None
+                        if not early_copied:
+                            # FIXME(lsyin): maybe move this to forward_batch_generation
+                            batch_result.copy_done = self.device_module.Event()
                         self._relay_forward_payload(batch, future_indices, batch_result)
-                        if _is_hip:
-                            # Cross-stream sync costs more than the tiny D2H it
-                            # overlaps.
-                            batch_result.copy_to_cpu(
-                                return_logprob=batch.return_logprob,
-                                return_hidden_states=batch.return_hidden_states,
-                            )
-                        else:
-                            self._copy_result_to_cpu(batch_result, batch)
+                        if not early_copied:
+                            if _is_hip:
+                                # Cross-stream sync costs more than the tiny D2H it
+                                # overlaps.
+                                batch_result.copy_to_cpu(
+                                    return_logprob=batch.return_logprob,
+                                    return_hidden_states=batch.return_hidden_states,
+                                )
+                            else:
+                                self._copy_result_to_cpu(batch_result, batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None

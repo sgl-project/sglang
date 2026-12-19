@@ -423,7 +423,9 @@ def fused_marlin_moe(
     """
     from sglang.srt.layers.moe.fused_moe_triton import moe_align_block_size
 
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
+    # Routing comes from topk_ids; gating_output may hold only this rank's rows
+    # (Mistral 5 gathers top-k ids and weights, not logits, under SP).
+    assert hidden_states.shape[0] == topk_ids.shape[0], "Number of tokens mismatch"
     assert not (apply_router_weight_on_input and w1_bias is not None), (
         "Marlin adds the w1 bias before it multiplies GEMM1's rows by the router "
         "weight, so a router weight on the input would also scale the bias"
@@ -720,7 +722,16 @@ def fused_marlin_moe(
     elif activation == "silu" and not is_gated:
         intermediate_cache2 = F.silu(intermediate_cache1.view(-1, N))
     elif activation == "relu2" and not is_gated:
-        intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
+        if clamp_limit is not None:
+            from sglang.srt.layers.mistral5_kernels import clamped_relu2
+
+            # Mistral 5: relu(c * tanh(x / c))^2 in FP32, as the Blackwell
+            # CuTe-DSL epilogue computes it.
+            intermediate_cache2 = clamped_relu2(
+                intermediate_cache1.view(-1, N), clamp_limit
+            )
+        else:
+            intermediate_cache2 = torch.square(F.relu(intermediate_cache1.view(-1, N)))
     else:
         raise ValueError(f"Unsupported activation: {activation=}, with {is_gated=}")
 

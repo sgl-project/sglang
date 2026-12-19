@@ -2854,5 +2854,86 @@ class TestErgoRocmGuards(CustomTestCase):
             self._declare(gfx95=False)
 
 
+class TestMistral5HopperDefaults(CustomTestCase):
+    """A bare Mistral 5 launch must pick kernels that exist on the GPU it runs on."""
+
+    def _declare(self, *, sm, **flags):
+        from sglang.srt.arg_groups import mistral5_hook
+        from sglang.srt.configs.mistral5 import TEXT_MODEL_TYPE
+
+        text_config = SimpleNamespace(
+            model_type=TEXT_MODEL_TYPE,
+            dsa_fp8_kv_cache=True,
+            moe_intermediate_size=7168,
+            moe_latent_size=1536,
+            num_nextn_predict_layers=3,
+            mtp_dsa_config={"fp8_kv_cache": False},
+        )
+        args = dict(
+            model_path="dummy",
+            dtype="auto",
+            quantization=None,
+            _quantization_explicitly_unset=False,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            page_size=None,
+            kv_cache_dtype="auto",
+            moe_runner_backend="auto",
+            moe_a2a_backend="none",
+            tp_size=4,
+            ep_size=1,
+            speculative_algorithm=None,
+            max_running_requests=None,
+            speculative_draft_model_path=None,
+            speculative_draft_kv_cache_dtype=None,
+            speculative_moe_runner_backend=None,
+            speculative_num_steps=None,
+            speculative_eagle_topk=None,
+            speculative_num_draft_tokens=None,
+            _model_config=SimpleNamespace(
+                hf_text_config=text_config, quantization="mistral5_mxfp4"
+            ),
+        )
+        args.update(flags)
+        declared = {}
+        with (
+            override_platform(
+                is_sm90=sm == 90, is_sm100=sm == 100, has_flashinfer=True
+            ),
+            patch.object(
+                mistral5_hook,
+                "declare_resolution",
+                lambda _args, _source, **fields: declared.update(fields),
+            ),
+        ):
+            mistral5_hook.apply_mistral5_launch_defaults(SimpleNamespace(**args))
+        return declared
+
+    def test_hopper_defaults_pick_kernels_that_exist_on_sm90(self):
+        """TRT-LLM attention does not exist on SM90, and the Triton runner
+        dequantizes MXFP4 experts to BF16 (Flash then no longer fits 4 GPUs)."""
+        declared = self._declare(sm=90, speculative_algorithm="EAGLE")
+        self.assertEqual(declared["attention_backend"], "fa3")
+        self.assertEqual(declared["moe_runner_backend"], "humming")
+        self.assertEqual(declared["speculative_moe_runner_backend"], "humming")
+        self.assertEqual(declared["kv_cache_dtype"], "fp8_e4m3")
+        # The Mistral 5 Humming path is validated with the standard dispatcher only.
+        declared = self._declare(sm=90, moe_a2a_backend="deepep")
+        self.assertEqual(declared["moe_runner_backend"], "triton")
+        # W4A8 quantizes the w2 input in groups of 128: 7168 / 16 = 448 is not.
+        declared = self._declare(sm=90, tp_size=16)
+        self.assertEqual(declared["moe_runner_backend"], "triton")
+        declared = self._declare(sm=100)
+        self.assertEqual(declared["attention_backend"], "trtllm_mha")
+        self.assertEqual(declared["moe_runner_backend"], "flashinfer_cutedsl")
+        # Explicit flags win.
+        declared = self._declare(
+            sm=90, attention_backend="flashinfer", moe_runner_backend="triton"
+        )
+        self.assertNotIn("attention_backend", declared)
+        self.assertNotIn("moe_runner_backend", declared)
+
+
 if __name__ == "__main__":
     unittest.main()

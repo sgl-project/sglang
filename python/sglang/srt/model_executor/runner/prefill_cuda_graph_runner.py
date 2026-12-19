@@ -233,12 +233,14 @@ def _resolve_transformer_layer_model(model: torch.nn.Module) -> torch.nn.Module:
         layer_model = getattr(model, "language_model", model)
 
     seen = set()
-    while not hasattr(layer_model, "layers") and hasattr(layer_model, "model"):
-        obj_id = id(layer_model)
-        if obj_id in seen:
+    while not hasattr(layer_model, "layers"):
+        next_model = getattr(layer_model, "model", None) or getattr(
+            layer_model, "language_model", None
+        )
+        if next_model is None or id(next_model) in seen:
             break
-        seen.add(obj_id)
-        layer_model = layer_model.model
+        seen.add(id(next_model))
+        layer_model = next_model
 
     if not hasattr(layer_model, "layers"):
         raise RuntimeError(
@@ -1102,12 +1104,24 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                         if embeds_name in kwargs:
                             kwargs[embeds_name] = None
                             break
-                output = self.layer_model.forward(
-                    input_ids,
-                    positions,
-                    forward_batch,
-                    **kwargs,
+                forward_params = inspect.signature(self.layer_model.forward).parameters
+                takes_positions = "positions" in forward_params or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL
+                    for p in forward_params.values()
                 )
+                if takes_positions:
+                    output = self.layer_model.forward(
+                        input_ids,
+                        positions,
+                        forward_batch,
+                        **kwargs,
+                    )
+                else:
+                    output = self.layer_model.forward(
+                        input_ids,
+                        forward_batch,
+                        **kwargs,
+                    )
                 return self._pack_qwen_bcg_hc_output(output)
             # tc_piecewise: compile/capture the outer model.forward path.
             pp_kwargs = self.model_runner._pp_kwargs(pp_proxy_tensors)
@@ -1668,6 +1682,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 return False
         if num_tokens is None:
             return True
+        model_runner = getattr(self, "model_runner", None)
+        if (
+            getattr(model_runner, "is_draft_worker", False)
+            and getattr(
+                getattr(model_runner, "model", None),
+                "prefers_last_token_extend",
+                False,
+            )
+            and not return_logprob
+            and capture_hidden_mode != CaptureHiddenMode.FULL
+            and not get_parallel().attn_dp_enabled
+            and num_tokens > batch_size
+            and num_tokens >= 64
+        ):
+            return False
         if num_tokens > self.max_num_tokens:
             return False
         # No exact-shape check: load_batch bucket-pads; only reject

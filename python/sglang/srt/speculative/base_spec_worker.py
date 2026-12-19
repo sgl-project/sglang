@@ -74,10 +74,43 @@ def _can_pack_hicache_mtp(
     if not uses_host_pool:
         return True
     draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    if not _packed_kv_dtype_matches_target(target_pool, draft_pools):
+        logger.info("HiCache draft KV dtype differs from target; using DRAFT sidecar.")
+        return False
     if _packed_swa_rows_match_target(target_pool, draft_pools):
         return True
     logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")
     return False
+
+
+def _unwrap_kv_view(pool):
+    wrapped_view = getattr(getattr(pool, "layer_router", None), "wrapped_view", None)
+    return (wrapped_view() if callable(wrapped_view) else None) or pool
+
+
+def _packed_kv_dtype_matches_target(target_pool, draft_pools) -> bool:
+    """Whether every packed draft KV pool matches the target host pool's dtype.
+
+    Packing draft layers into ``MHATokenToKVPoolHost`` requires identical target
+    and draft KV dtypes; mixed-dtype pairs (e.g. FP8 target + BF16 MTP draft)
+    use a dedicated ``PoolName.DRAFT`` host sidecar instead.
+    """
+    target_kv = _unwrap_kv_view(target_pool)
+    target_dtypes = (
+        getattr(target_kv, "dtype", None),
+        getattr(target_kv, "store_dtype", None),
+    )
+    if target_dtypes == (None, None):
+        return True
+    for draft in draft_pools:
+        draft_kv = _unwrap_kv_view(draft)
+        draft_dtypes = (
+            getattr(draft_kv, "dtype", target_dtypes[0]),
+            getattr(draft_kv, "store_dtype", target_dtypes[1]),
+        )
+        if draft_dtypes != target_dtypes:
+            return False
+    return True
 
 
 def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:

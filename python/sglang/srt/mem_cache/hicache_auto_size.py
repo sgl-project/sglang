@@ -9,6 +9,7 @@ import torch
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
     MHATokenToKVPool,
     MiniMaxSparseKVPool,
     MLATokenToKVPool,
@@ -50,10 +51,21 @@ def _sub_pool_views(pool) -> list:
     return [] if len(views) == 1 and views[0] is pool else views
 
 
+def _hybrid_sidecar_bytes(pool) -> int:
+    """Device bytes of sidecars owned directly by a hybrid pool (e.g. DSA index/scales)."""
+    if not isinstance(pool, HybridLinearKVPool):
+        return 0
+    return sum(
+        buf.nbytes
+        for info in pool.get_device_pool_infos()
+        for buf in getattr(info.buffer_info, "buffers", ())
+    )
+
+
 def _pool_bytes(pool) -> int:
     views = _sub_pool_views(pool)
     if views:
-        return sum(_pool_bytes(view) for view in views)
+        return sum(_pool_bytes(view) for view in views) + _hybrid_sidecar_bytes(pool)
     return _leaf_bytes(pool)
 
 

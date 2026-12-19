@@ -2670,6 +2670,97 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _warmup_linear_streaming_prefill(
+    url: str,
+    model_name: str,
+    headers: Dict[str, str],
+    ssl_verify: Union[bool, str],
+    timeout: int,
+) -> None:
+    """Warm unaligned tracked linear-attention prefill (> chunk_size) and SSE
+    /v1/completions streaming so the first production request avoids ~40-50 ms
+    of lazy CUDA module loads, Triton JIT, and FastAPI/early-emit cold start."""
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from sglang.srt.configs.hybrid_arch import mambaish_config
+        from sglang.srt.runtime_context import (
+            get_schedule,
+            mamba_cache_chunk_size,
+        )
+
+        tm = _global_state.tokenizer_manager if _global_state is not None else None
+        model_config = getattr(tm, "model_config", None)
+        if model_config is None or mambaish_config(model_config) is None:
+            return
+        context_len = getattr(model_config, "context_len", None)
+        if context_len is None or context_len < 1024:
+            return
+        schedule = get_schedule()
+        if schedule.max_total_tokens is not None and schedule.max_total_tokens < 1024:
+            return
+        if (
+            schedule.max_prefill_tokens is not None
+            and schedule.max_prefill_tokens < 1024
+        ):
+            return
+
+        chunk_size = mamba_cache_chunk_size() or 64
+        # Pick an unaligned ~830-token prompt (> chunk_size and % chunk_size != 0)
+        # so radix split tracking, ~1K prefill buckets, and early-emit streaming
+        # all execute during startup warmup.
+        prompt = (
+            "The quick brown fox jumps over the lazy dog near the quiet river. " * 58
+        )
+        tokenizer = getattr(tm, "tokenizer", None)
+        if tokenizer is not None:
+            toks = tokenizer.encode(prompt)
+            if len(toks) > 960:
+                prompt = prompt[: max(1, int(len(prompt) * 830 / len(toks)))]
+                toks = tokenizer.encode(prompt)
+            if len(toks) % chunk_size == 0:
+                prompt += " End."
+
+        payload = {
+            "model": model_name,
+            "prompt": prompt,
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": True,
+        }
+
+        def _send_one(_idx: int) -> None:
+            with requests.post(
+                url + "/v1/completions",
+                json=payload,
+                headers=headers,
+                timeout=timeout,
+                verify=ssl_verify,
+                stream=True,
+            ) as resp:
+                if resp.status_code == 200:
+                    for _ in resp.iter_lines():
+                        pass
+
+        num_dp = get_parallel().num_dp_ranks
+        if num_dp <= 1:
+            _send_one(0)
+        else:
+            with ThreadPoolExecutor(max_workers=num_dp) as pool:
+                list(pool.map(_send_one, range(num_dp)))
+
+        flush_key = get_serving().admin_api_key or get_serving().api_key
+        flush_headers = {"Authorization": f"Bearer {flush_key}"} if flush_key else {}
+        requests.post(
+            url + "/flush_cache?timeout=10",
+            headers=flush_headers,
+            timeout=15,
+            verify=ssl_verify,
+        )
+    except Exception as exc:
+        logger.debug("Skipping linear streaming prefill warmup: %s", exc)
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2788,6 +2879,19 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if (
+                model_info["is_generation"]
+                and not get_serving().skip_tokenizer_init
+                and not get_observability().debug_tensor_dump_input_file
+            ):
+                _warmup_linear_streaming_prefill(
+                    url=url,
+                    model_name=get_serving().served_model_name
+                    or model_info["model_path"],
+                    headers=headers,
+                    ssl_verify=ssl_verify,
+                    timeout=warmup_timeout if warmup_timeout > 0 else 600,
+                )
             _mark_server_up(server_args)
 
         else:
