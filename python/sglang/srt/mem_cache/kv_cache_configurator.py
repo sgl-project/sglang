@@ -13,6 +13,7 @@ import torch
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.arg_groups.kv_cache_hook import draft_rows_refusal
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import caller_supplied
 from sglang.srt.configs.attention_execution import attention_dcp_size
 from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
@@ -3857,6 +3858,19 @@ class KVCacheConfigurator:
             return None
         return int(decode_config.max_bs)
 
+    def _bfloat16_halves_ssm_state(self) -> bool:
+        """Whether --mamba-ssm-dtype bfloat16 would halve the SSM state."""
+        params = self.mambaish_config.mamba2_cache_params
+        if (
+            params is None
+            or not params.layers
+            or params.dtype.temporal != torch.float32
+            or math.prod(params.shape.temporal) == 0  # conv-only, e.g. LFM2
+        ):
+            return False
+        # The CPU GDN kernels take only a float32 state.
+        return not current_platform.is_cpu()
+
     def resolve_max_num_reqs(self, token_capacity: int) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
@@ -3889,15 +3903,27 @@ class KVCacheConfigurator:
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
+                if caller_supplied(self.server_args, "max_mamba_cache_size"):
+                    # An explicit slot count: neither the memory ratio nor a
+                    # smaller state adds slots.
+                    remedy = "increase --max-mamba-cache-size"
+                else:
+                    remedy = (
+                        "increase --mamba-full-memory-ratio or --max-mamba-cache-size"
+                    )
+                    if self._bfloat16_halves_ssm_state():
+                        remedy += (
+                            ", or halve the SSM state with --mamba-ssm-dtype "
+                            "bfloat16 if your linear-attention backend supports it"
+                        )
                 logger.warning(
                     "max_running_requests is capped to %d by the mamba state "
                     "cache (max_mamba_cache_size=%d, %d state slots per "
-                    "request). To raise it: increase --mamba-full-memory-ratio "
-                    "or --max-mamba-cache-size, or halve the state size with "
-                    "--mamba-ssm-dtype bfloat16.",
+                    "request). To raise it: %s.",
                     mamba_cap,
                     get_schedule().max_mamba_cache_size,
                     ratio,
+                    remedy,
                 )
             max_num_reqs = min(max_num_reqs, mamba_cap)
 
