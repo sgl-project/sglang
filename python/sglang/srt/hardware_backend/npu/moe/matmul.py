@@ -3,6 +3,8 @@ from typing import Tuple
 
 import torch
 
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+
 
 class BaseMatmul(ABC):
     @abstractmethod
@@ -38,6 +40,45 @@ class GroupedMatmul(BaseMatmul):
             raise AttributeError(
                 f"Weight attribute '{weight_prefix}_weight' not found in layer"
             )
+        # A2 accepts at most 1024 groups per call. Mobius has 2560 experts.
+        limit = 1024
+        if (
+            expert_tokens.numel() > limit
+            and weight.dtype == torch.bfloat16
+            and not scale_args
+            and group_list_type in (0, 1)
+            and not get_is_capture_mode()
+        ):
+            # Routing sorts rows by expert. Read all block boundaries in one
+            # host transfer and rebase the cumulative offsets for each call.
+            ends = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
+            boundaries = ends[limit - 1 :: limit].tolist()
+            if ends.numel() % limit:
+                boundaries.append(hidden_states.shape[0])
+            outputs = []
+            start = 0
+            for i, end in enumerate(boundaries):
+                if end == start:
+                    continue
+                block = slice(i * limit, (i + 1) * limit)
+                w = weight[block]
+                outputs.append(
+                    torch.ops.npu.npu_grouped_matmul(
+                        x=[hidden_states[start:end]],
+                        weight=[w if transposed else w.transpose(1, 2)],
+                        split_item=2,
+                        group_list_type=0,
+                        group_type=0,
+                        group_list=ends[block] - start,
+                        output_dtype=output_dtype,
+                    )[0]
+                )
+                start = end
+            if not outputs:
+                return hidden_states.new_empty(
+                    (0, weight.shape[2 if transposed else 1]), dtype=output_dtype
+                )
+            return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         return torch.ops.npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=[weight] if transposed else [weight.transpose(1, 2)],
