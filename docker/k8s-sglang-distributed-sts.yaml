@@ -57,6 +57,8 @@ spec:
         securityContext:
           privileged: true   # to leverage RDMA/InfiniBand device, co-work with HostNetwork=true
       hostNetwork: true
+      # Without this, a hostNetwork pod uses the node's DNS and cannot resolve sglang-master-pod.
+      dnsPolicy: ClusterFirstWithHostNet
       volumes:
       - emptyDir:
           medium: Memory
@@ -95,9 +97,6 @@ spec:
     app: distributed-sglang
     apps.kubernetes.io/pod-index: "0"
   ports:
-  - name: serving
+  - name: serving   # with --enable-metrics, also serves Prometheus metrics at /metrics
     port: 8000
     targetPort: 8000
-  - name: metrics
-    port: 8080
-    targetPort: 8080
