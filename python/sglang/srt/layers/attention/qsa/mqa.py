@@ -142,6 +142,9 @@ def _scoring_dtype(q: torch.Tensor, k: torch.Tensor) -> torch.dtype:
 
 
 if HAS_TILELANG:
+    # False-positive race reports on Logits stores indexed by a loaded value; drop
+    # once tilelang >= 0.1.13, which disables the check (tile-ai/tilelang#2851).
+    _SKIP_RACE_CHECK = {tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True}
 
     @tilelang.jit(
         pass_configs={
@@ -213,6 +216,7 @@ if HAS_TILELANG:
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
             tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
             tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+            **_SKIP_RACE_CHECK,
         }
     )
     def _tilelang_qsa_mqa_prefill_relative_kernel(
@@ -314,6 +318,7 @@ if HAS_TILELANG:
         pass_configs={
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
             tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            **_SKIP_RACE_CHECK,
         }
     )
     def _tilelang_qsa_mqa_decode_kernel(
@@ -420,6 +425,7 @@ if HAS_TILELANG:
         pass_configs={
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
             tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+            **_SKIP_RACE_CHECK,
         }
     )
     def _tilelang_qsa_mqa_decode_grouped_kernel(
