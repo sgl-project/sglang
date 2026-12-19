@@ -199,7 +199,9 @@ class TestCompressWriteMtp(CustomTestCase):
     def test_writes_tail_with_plan_fields(self):
         pool = _FakePool()
         metadata = _indexer(_make_metadata(kpool_write_plan=self._plan()))
-        forward_batch = _forward_batch(out_cache_loc=torch.tensor([0, 1, 2]))
+        forward_batch = _forward_batch(out_cache_loc=torch.arange(8))
+        key = torch.arange(8 * 8).reshape(8, 8)
+        score = torch.arange(8 * 2).reshape(8, 2)
         kernel = MagicMock()
         mem_cache_mod = _module(
             "sgl_kernel_npu.operators.mem_cache",
@@ -212,8 +214,8 @@ class TestCompressWriteMtp(CustomTestCase):
             patch.object(dsa_mod, "get_token_to_kv_pool", MagicMock(return_value=pool)),
         ):
             _compress_write_mtp_npu(
-                key=torch.zeros(4, 8),
-                gate_score=torch.zeros(4, 2),
+                key=key,
+                gate_score=score,
                 forward_batch=forward_batch,
                 layer_id=2,
                 metadata=metadata,
@@ -223,7 +225,9 @@ class TestCompressWriteMtp(CustomTestCase):
         self.assertIs(kwargs["index_k_cache"], pool.index_k)
         self.assertIs(kwargs["tail_k"], pool.tail_k)
         self.assertEqual(kwargs["num_draft_tokens"], 3)
-        self.assertIs(kwargs["out_cache_loc"], forward_batch.out_cache_loc)
+        self.assertTrue(torch.equal(kwargs["key"], key[:6]))
+        self.assertTrue(torch.equal(kwargs["score"], score[:6]))
+        self.assertTrue(torch.equal(kwargs["out_cache_loc"], torch.arange(6)))
 
     def test_missing_plan_raises(self):
         metadata = _indexer(_make_metadata())
