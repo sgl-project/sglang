@@ -1,13 +1,14 @@
-"""Correctness test for the FlashKDA prefill backend (safe-gate KDA).
+"""Correctness tests for the FlashKDA prefill backend.
 
-Validates ``FlashKDAKernel`` (the external ``flash_kda`` fused CUTLASS kernel)
-against the production Triton ``chunk_kda`` safe-gate reference. FlashKDA only
-implements the safe/bounded gate, so this exercises ``lower_bound=-5``.
+The bounded-gate cases accept either the legacy MoonshotAI package or the
+stable vllm-project ABI. Kimi softplus cases require the stable ABI with
+``float? lower_bound`` and int32 offsets, and run only on SM90.
 
-Requires an SM90+ GPU and the ``flash_kda`` package
-(``pip install git+https://github.com/MoonshotAI/FlashKDA.git``); skips
-otherwise. Mirrors ``test_kda_prefill_cutedsl.py``.
+The optional package is not in the public runner image, so these tests remain
+available for explicit GPU correctness runs.
 """
+
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -34,11 +35,16 @@ try:
     import flash_kda  # noqa: F401
 except ImportError:
     pytest.skip(
-        "flash_kda not installed "
-        "(pip install git+https://github.com/MoonshotAI/FlashKDA.git).",
+        "flash_kda not installed (install MoonshotAI/FlashKDA for bounded gate "
+        "or vllm-project/FlashKDA@8ce7af171c8f9b7703146d98949012e7a56e14d4 "
+        "for Kimi softplus).",
         allow_module_level=True,
     )
 
+from sglang.kernels.ops.attention.fla.index import (  # noqa: E402
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
+)
 from sglang.kernels.ops.attention.fla.kda import chunk_kda  # noqa: E402
 from sglang.srt.layers.attention.linear.kernels.kda_flashkda import (  # noqa: E402
     FlashKDAKernel,
@@ -54,12 +60,24 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
     ).item()
 
 
-def _make_inputs(seq_lens):
+def _make_inputs(seq_lens, beta_is_raw=False, cache_slot=None):
     n = len(seq_lens)
     cu = torch.zeros(n + 1, device="cuda", dtype=torch.int32)
     cu[1:] = torch.tensor(seq_lens, device="cuda").cumsum(0)
     total = int(cu[-1].item())
     idx = torch.arange(n, device="cuda", dtype=torch.int32)
+    if cache_slot is not None:
+        assert n == 1
+        idx = torch.tensor([cache_slot], device="cuda", dtype=torch.int32)
+        pool_storage = torch.randn(6, H, V, K * 2, device="cuda", dtype=torch.float32)
+        pool = pool_storage[..., ::2]
+        pool.mul_(0.1)
+    else:
+        pool = torch.randn(n, H, V, K, device="cuda", dtype=torch.float32) * 0.1
+    if beta_is_raw:
+        beta = torch.randn(1, total, H, device="cuda", dtype=torch.bfloat16)
+    else:
+        beta = (torch.rand(1, total, H, device="cuda") * 0.8 + 0.1).to(torch.bfloat16)
     return dict(
         cu=cu,
         idx=idx,
@@ -68,18 +86,23 @@ def _make_inputs(seq_lens):
         k=torch.randn(1, total, H, K, device="cuda", dtype=torch.bfloat16) * 0.5,
         v=torch.randn(1, total, H, V, device="cuda", dtype=torch.bfloat16) * 0.5,
         g=torch.randn(1, total, H, K, device="cuda", dtype=torch.bfloat16) * 0.5,
-        # post-sigmoid beta in [0.1, 0.9] (FlashKDA inverts to logits internally).
-        beta=(torch.rand(1, total, H, device="cuda") * 0.8 + 0.1).to(torch.bfloat16),
+        # Raw beta exercises the production Kimi path; bounded legacy tests
+        # retain post-sigmoid beta and let the adapter invert it.
+        beta=beta,
+        beta_is_raw=beta_is_raw,
         A_log=torch.randn(1, 1, H, 1, device="cuda", dtype=torch.float32) * 0.5,
         dt_bias=torch.randn(H * K, device="cuda", dtype=torch.float32) * 0.1,
-        pool=torch.randn(n, H, V, K, device="cuda", dtype=torch.float32) * 0.1,
+        pool=pool,
     )
 
 
 def _chunk_kda_ref(d, lower_bound):
     """Triton chunk_kda reference. chunk_kda mutates g/v and the state in place,
     so feed clones; returns (output, updated_state_slots)."""
-    st = d["pool"].clone()
+    st = d["pool"][d["idx"]].contiguous()
+    ref_indices = torch.arange(
+        d["idx"].numel(), device=d["idx"].device, dtype=torch.int32
+    )
     out = chunk_kda(
         q=d["q"].clone(),
         k=d["k"].clone(),
@@ -87,14 +110,199 @@ def _chunk_kda_ref(d, lower_bound):
         g=d["g"].clone(),
         beta=d["beta"].clone(),
         initial_state=st,
-        initial_state_indices=d["idx"],
+        initial_state_indices=ref_indices,
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=d["cu"],
         A_log=d["A_log"],
         dt_bias=d["dt_bias"],
         lower_bound=lower_bound,
+        beta_is_raw=d["beta_is_raw"],
     )
-    return out, st[d["idx"]]
+    return out, st
+
+
+def _clone_strided_pool(pool):
+    clone = torch.empty_strided(
+        pool.shape, pool.stride(), dtype=pool.dtype, device=pool.device
+    )
+    clone.copy_(pool)
+    return clone
+
+
+def _run_flashkda(d, state_pool, seq_lens, lower_bound, token_slice=None, **kwargs):
+    token_slice = slice(None) if token_slice is None else token_slice
+    if token_slice == slice(None):
+        cu = d["cu"]
+    else:
+        length = d["q"][:, token_slice].shape[1]
+        cu = torch.tensor([0, length], device="cuda", dtype=torch.int32)
+    return FlashKDAKernel().extend(
+        d["q"][:, token_slice].clone(),
+        d["k"][:, token_slice].clone(),
+        d["v"][:, token_slice].clone(),
+        d["g"][:, token_slice].clone(),
+        d["beta"][:, token_slice].clone(),
+        ssm_states=state_pool,
+        cache_indices=d["idx"],
+        query_start_loc=cu,
+        A_log=d["A_log"],
+        dt_bias=d["dt_bias"],
+        lower_bound=lower_bound,
+        beta_is_raw=d["beta_is_raw"],
+        extend_seq_lens_cpu=seq_lens,
+        **kwargs,
+    )
+
+
+def _assert_softplus_matches(ref_out, ref_state, out, state_pool, idx):
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(state_pool[idx]).all()
+    torch.testing.assert_close(out, ref_out, atol=0.03, rtol=0.03)
+    torch.testing.assert_close(state_pool[idx], ref_state, atol=0.03, rtol=0.03)
+
+
+def _require_sm90():
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip("Kimi softplus FlashKDA is enabled only on SM90")
+
+
+@pytest.mark.parametrize("length", [64, 192, 2048, 4096, 8192])
+def test_flashkda_softplus_matches_triton_with_raw_beta_and_strided_state(length):
+    _require_sm90()
+    torch.manual_seed(length)
+    d = _make_inputs([length], beta_is_raw=True, cache_slot=4)
+    assert not d["pool"].is_contiguous()
+    ref_out, ref_state = _chunk_kda_ref(d, None)
+    state_pool = _clone_strided_pool(d["pool"])
+    assert not state_pool.is_contiguous()
+    original = state_pool.clone()
+
+    with patch.object(flash_kda, "fwd", wraps=flash_kda.fwd) as fused:
+        out = _run_flashkda(d, state_pool, [length], None)
+
+    fused.assert_called_once()
+    _assert_softplus_matches(ref_out, ref_state, out, state_pool, d["idx"])
+    untouched = torch.tensor([0, 1, 2, 3, 5], device="cuda")
+    torch.testing.assert_close(
+        state_pool[untouched], original[untouched], atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize(
+    "total,split,expected_fused_calls",
+    [(516, 257, 0), (8191, 4096, 1), (8192, 4096, 2)],
+)
+def test_flashkda_softplus_state_handoff_matches_full_triton(
+    total, split, expected_fused_calls
+):
+    _require_sm90()
+    torch.manual_seed(total)
+    d = _make_inputs([total], beta_is_raw=True, cache_slot=2)
+    ref_out, ref_state = _chunk_kda_ref(d, None)
+    state_pool = d["pool"].contiguous()
+    outputs = []
+
+    with patch.object(flash_kda, "fwd", wraps=flash_kda.fwd) as fused:
+        for start, end in ((0, split), (split, total)):
+            outputs.append(
+                _run_flashkda(
+                    d,
+                    state_pool,
+                    [end - start],
+                    None,
+                    token_slice=slice(start, end),
+                )
+            )
+
+    assert fused.call_count == expected_fused_calls
+    _assert_softplus_matches(
+        ref_out, ref_state, torch.cat(outputs, dim=1), state_pool, d["idx"]
+    )
+
+
+@pytest.mark.parametrize(
+    "mode", ["tracked", "speculative", "batch", "no_cpu_lengths", "non_aligned_tail"]
+)
+def test_flashkda_softplus_ineligible_paths_use_triton(mode):
+    _require_sm90()
+    torch.manual_seed(1000 + len(mode))
+    if mode == "batch":
+        seq_lens = [128, 255]
+    elif mode == "non_aligned_tail":
+        seq_lens = [255]
+    else:
+        seq_lens = [128]
+    d = _make_inputs(seq_lens, beta_is_raw=True)
+    ref_out, ref_state = _chunk_kda_ref(d, None)
+    state_pool = d["pool"].contiguous()
+    kwargs = {}
+    extend_lens = seq_lens
+    if mode == "tracked":
+        kwargs["return_intermediate_states"] = True
+    elif mode == "speculative":
+        kwargs["is_spec_decode"] = True
+    elif mode == "no_cpu_lengths":
+        extend_lens = None
+
+    with patch.object(flash_kda, "fwd", side_effect=AssertionError("fused path")):
+        result = _run_flashkda(d, state_pool, extend_lens, None, **kwargs)
+    out, intermediate = result if mode == "tracked" else (result, None)
+    if mode == "tracked":
+        assert intermediate is not None
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref_out, atol=0, rtol=0)
+    torch.testing.assert_close(state_pool[d["idx"]], ref_state, atol=0, rtol=0)
+
+
+def test_flashkda_softplus_capture_replays_triton_with_changed_inputs():
+    _require_sm90()
+    torch.manual_seed(91)
+    d = _make_inputs([128], beta_is_raw=True)
+    state_pool = d["pool"].contiguous()
+    kernel = FlashKDAKernel()
+    chunk_indices = prepare_chunk_indices(d["cu"], 64)
+    chunk_offsets = prepare_chunk_offsets(d["cu"], 64)
+
+    _run_flashkda(
+        d,
+        d["pool"].contiguous(),
+        None,
+        None,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+    )
+    graph = torch.cuda.CUDAGraph()
+    with patch.object(flash_kda, "fwd", side_effect=AssertionError("fused path")):
+        with torch.cuda.graph(graph):
+            graph_out = kernel.extend(
+                d["q"],
+                d["k"],
+                d["v"],
+                d["g"],
+                d["beta"],
+                ssm_states=state_pool,
+                cache_indices=d["idx"],
+                query_start_loc=d["cu"],
+                A_log=d["A_log"],
+                dt_bias=d["dt_bias"],
+                lower_bound=None,
+                beta_is_raw=True,
+                extend_seq_lens_cpu=[128],
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+            )
+        with torch.no_grad():
+            for name in ("q", "k", "v", "g", "beta"):
+                d[name].normal_()
+            state_pool.copy_(torch.randn_like(state_pool))
+        ref_out, ref_state = _chunk_kda_ref(d | {"pool": state_pool.clone()}, None)
+        graph.replay()
+
+    torch.cuda.synchronize()
+    torch.testing.assert_close(graph_out, ref_out, atol=0, rtol=0)
+    torch.testing.assert_close(state_pool[d["idx"]], ref_state, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("seq_lens", [[128], [128, 384, 512], [96] * 4])
@@ -132,9 +340,8 @@ def test_flashkda_matches_triton_safe_gate(seq_lens):
     )
 
 
-def test_flashkda_falls_back_without_lower_bound():
-    """Unbounded gate (lower_bound=None): FlashKDA must route to the Triton
-    chunk_kda fallback (it only supports the safe gate)."""
+def test_flashkda_falls_back_for_post_sigmoid_softplus_beta():
+    """Softplus with post-sigmoid beta stays on Triton; Kimi passes raw beta."""
     torch.manual_seed(0)
     d = _make_inputs([256])
 
