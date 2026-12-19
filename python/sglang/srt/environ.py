@@ -952,6 +952,14 @@ class Envs:
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
+    # PD role switch
+    # ===================================================================
+    # With --enable-pd-role-switch: the engine keeps what it needs for the other
+    # role (a decode engine builds its prefix tree, speculative decoding does not
+    # refuse the switch). See disaggregation/role_shape.py.
+    SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE = EnvBool(False)
+
+    # ===================================================================
     # Distributed and model-parallel runtime
     # ===================================================================
     SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS = EnvBool(False)

@@ -366,6 +366,32 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
 
+## PD Role Switch
+
+These switches extend `--enable-pd-role-switch`. See [PD Disaggregation](../advanced_features/pd_disaggregation#runtime-role-switch-extensions).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "33.3%"}} />
+    <col style={{width: "33.3%"}} />
+    <col style={{width: "33.3%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Environment Variable</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Description</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With <code>--enable-pd-role-switch</code>: the engine keeps what it needs for the other role. A decode engine builds its prefix tree (out of use until it is a prefill engine), and speculative decoding no longer refuses the switch. The decode engine is sized and configured as one with the radix cache on.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+  </tbody>
+</table>
+
 ## Mooncake KV Store & Transfer
 
 | Environment Variable | Description | Default Value |

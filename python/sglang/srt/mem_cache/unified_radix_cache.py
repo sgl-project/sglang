@@ -207,6 +207,21 @@ _PP_STORE_ADDRESS_SLOTS = 2 + 64
 _PP_STORE_OPEN_ERROR_TICKS = 100
 
 
+def kept_tree_out_of_use() -> bool:
+    """Whether the tree of an engine that keeps what it needs for the other role (disaggregation/role_shape.py)
+    is out of use in the role in force: decode without the decode radix cache."""
+    # The switch first: without it no configuration is read here (a cache built before any is published,
+    # as unit tests do, must keep working).
+    if not envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get():
+        return False
+    disagg = get_disagg()
+    return (
+        disagg.disaggregation_mode == "decode"
+        and not disagg.disaggregation_decode_enable_radix_cache
+        and bool(disagg.enable_pd_role_switch)
+    )
+
+
 class _PPSyncAddressRelay:
     """PPConsensusStore's PP-group handle: sends PP0's address down the HiCache
     PP-sync channel in tick order. A collective would make PP0 wait for stages
@@ -339,7 +354,8 @@ class UnifiedRadixCache(BasePrefixCache):
             self.logical_page_size = self.token_to_kv_pool_allocator.page_size
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
-        self.disable = params.disable
+        self._disable = params.disable  # off by configuration
+        self.follow_role()
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -409,7 +425,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 eviction_policy="lru",
                 eviction_policy_config=None,
             )
-            if self.disable
+            if self._disable
             else params
         )
         self.tree_core = create_tree_core(
@@ -897,6 +913,14 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
+
+    def follow_role(self) -> None:
+        """Set ``disable``: off by configuration, or out of use in the role in force. Called when the tree is
+        built and after a runtime role switch. An engine that changes role and keeps what it needs for the other
+        role (disaggregation/role_shape.py) builds the tree and its linker in either role, to have them once it
+        is a prefill engine; while it plays decode without the decode radix cache, nothing is matched, inserted
+        or written out, whichever role it was launched in."""
+        self.disable = self._disable or kept_tree_out_of_use()
 
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()

@@ -56,7 +56,11 @@ from sglang.srt.mem_cache.pool_host.mha import (
     prepare_mha_write_back_staging,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
-from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cache
+from sglang.srt.mem_cache.registry import (
+    TreeCacheBuildContext,
+    create_tree_cache,
+    decode_keeps_no_tree,
+)
 from sglang.srt.mem_cache.static_kv_storage import (
     has_per_token_kv_scales,
     kv_storage_of,
@@ -497,6 +501,14 @@ def build_kv_cache(
             "Radix cache is disabled for multimodal models with the "
             "Transformers backend to avoid multimodal prefix-cache mismatches."
         )
+    if not disable_radix_cache and decode_keeps_no_tree(
+        is_hybrid_swa and full_tokens_per_layer == 0
+    ):
+        logger.warning(
+            "Radix cache is disabled for decode server: only the unified radix "
+            "tree is kept for a switch to prefill."
+        )
+        disable_radix_cache = True
 
     if (
         get_disagg().disaggregation_decode_enable_radix_cache
