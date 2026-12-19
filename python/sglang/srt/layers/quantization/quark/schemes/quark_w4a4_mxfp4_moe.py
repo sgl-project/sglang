@@ -130,11 +130,35 @@ def _clamped_swiglu_oai(
     gate_up: torch.Tensor, intermediate_size: int, alpha: float, limit: float
 ) -> torch.Tensor:
     """Clamped SwiGLU-OAI (gpt-oss / MiniMax-M3) over split gate/up halves.
-    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1."""
+    Mirrors aiter.fused_moe.swiglu(); assumes gemm1_beta == 1. The W4A16 path runs
+    the same function fused in its gate-up GEMM; this is the reference for it."""
     gate_up = gate_up.view(-1, 2 * intermediate_size)
     gate = gate_up[..., :intermediate_size].clamp(max=limit)
     up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
+
+
+def _fused_swiglu_oai(alpha: float, limit: float):
+    """triton_kernels' fused swiglu for the gate-up GEMM epilogue: clamp, then
+    gate * sigmoid(alpha * gate) * (up + 1), the same as _clamped_swiglu_oai. None
+    when the installed triton_kernels has no swiglu."""
+    try:
+        from triton_kernels.matmul import FnSpecs, FusedActivation
+        from triton_kernels.swiglu import swiglu_fn
+    except ImportError:
+        return None
+    return FusedActivation(
+        FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit)
+    )
+
+
+def _interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
+    """[E, 2I, ...] gate rows then up rows -> gate, up, gate, up, ... along dim 1,
+    the layout triton_kernels' fused swiglu reads. MX scales run along K, so the
+    same row permutation keeps every scale with its weights."""
+    intermediate_size = t.shape[1] // 2
+    gate, up = t[:, :intermediate_size], t[:, intermediate_size:]
+    return torch.stack((gate, up), dim=2).reshape(t.shape).contiguous()
 
 
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
@@ -1257,6 +1281,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
+        # The clamped SwiGLU-OAI (gemm1_beta == 1, checked above) runs fused in the
+        # gate-up GEMM, over gate/up columns interleaved for it.
+        self._w4a16_fused_act = (
+            _fused_swiglu_oai(self._w4a16_alpha, clamp_limit) if clamp_limit else None
+        )
+        if self._w4a16_fused_act is not None:
+            for name in ("w13_weight", "w13_weight_scale"):
+                param = getattr(layer, name)
+                param.data = _interleave_gate_up(param.data)
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1323,8 +1356,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
+            fused_activation=self._w4a16_fused_act,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_fused_act is not None:
+            act = gate_up
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,
