@@ -67,17 +67,22 @@ def _set_k_and_s_triton(
     assert scale_k_nope.dtype == torch.uint8, f"{scale_k_nope.dtype=}"
 
     assert buf.is_contiguous()
-    assert loc.is_contiguous()
-    assert k_nope.is_contiguous()
-    assert k_rope.is_contiguous()
-    assert scale_k_nope.is_contiguous()
+    assert k_nope.stride(1) == 1
+    assert k_rope.stride(1) == 1
+    assert scale_k_nope.stride(1) == 1
+
+    nope_rope_bytes = nope_dim + rope_dim * 2
+    padded_scale_dim = scale_dim + 1
+    assert page_size > 0, f"{page_size=}"
+    assert buf_numel_per_page % 2 == 0, f"{buf_numel_per_page=}"
+    assert buf_numel_per_page >= page_size * (nope_rope_bytes + padded_scale_dim)
+
+    if num_tokens_to_write == 0:
+        return
 
     buf_fp8 = buf.view(fp8_dtype)
     buf_bf16 = buf.view(torch.bfloat16)
     buf_uint8 = buf.view(torch.uint8)
-
-    nope_rope_bytes = nope_dim + rope_dim * 2
-    s_offset_nbytes_in_page = page_size * (nope_dim + rope_dim * 2)
 
     _set_k_and_s_triton_kernel[(num_tokens_to_write,)](
         buf_fp8,
@@ -87,6 +92,7 @@ def _set_k_and_s_triton(
         k_nope,
         k_rope,
         scale_k_nope,
+        loc.stride(0),
         k_nope.stride(0),
         k_rope.stride(0),
         scale_k_nope.stride(0),
@@ -96,8 +102,8 @@ def _set_k_and_s_triton(
         NUM_ROPE_ELEMS_PER_TOKEN=rope_dim,
         NUM_SCALE_ELEMS_PER_TOKEN=scale_dim,
         NUM_NOPE_ROPE_BYTES_PER_TOKEN=nope_rope_bytes,
-        PADDED_SCALE_ELEMS_PER_TOKEN=scale_dim + 1,
-        S_OFFSET_NBYTES_IN_PAGE=s_offset_nbytes_in_page,
+        PADDED_SCALE_ELEMS_PER_TOKEN=padded_scale_dim,
+        S_OFFSET_NBYTES_IN_PAGE=page_size * nope_rope_bytes,
         BLOCK_NOPE=512,
         BLOCK_ROPE=64,
         BLOCK_SCALE=8,
@@ -113,6 +119,7 @@ def _set_k_and_s_triton_kernel(
     k_nope_ptr,
     k_rope_ptr,
     scale_k_nope_ptr,
+    loc_ptr_stride_0,
     k_nope_ptr_stride_0,
     k_rope_ptr_stride_0,
     scale_k_nope_ptr_stride_0,
@@ -128,8 +135,11 @@ def _set_k_and_s_triton_kernel(
     BLOCK_ROPE: tl.constexpr,
     BLOCK_SCALE: tl.constexpr,
 ):
-    token_id = tl.program_id(0)
-    loc = tl.load(loc_ptr + token_id)
+    # Both input row offsets and per-layer cache offsets can exceed int32.
+    token_id = tl.program_id(0).to(tl.int64)
+    loc = tl.load(loc_ptr + token_id * loc_ptr_stride_0).to(tl.int64)
+    if loc < 0:
+        return
 
     nope_range = tl.arange(0, BLOCK_NOPE)
     nope_mask = nope_range < NUM_NOPE_ELEMS_PER_TOKEN
@@ -155,7 +165,7 @@ def _set_k_and_s_triton_kernel(
     )
 
     out_k_rope_offsets = (
-        loc_page_index * BUF_NUMEL_PER_PAGE // 2
+        loc_page_index * (BUF_NUMEL_PER_PAGE // 2)
         + loc_token_offset_in_page * (NUM_NOPE_ROPE_BYTES_PER_TOKEN // 2)
         + NUM_NOPE_ELEMS_PER_TOKEN // 2
         + rope_range
