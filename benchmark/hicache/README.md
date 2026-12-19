@@ -19,6 +19,10 @@ python -m sglang.launch_server --model-path Qwen/Qwen2.5-14B-Instruct --port 300
 python bench_multiturn.py --model-path Qwen/Qwen2.5-14B-Instruct
 ```
 
+The benchmark assigns sampled follow-up inputs and output limits to clients
+before sending any requests. With the same seed and workload settings, a
+change in response order does not change that assignment.
+
 Note: The performance gain of hierarchical caching depends on the ratio of reusable tokens to GPU memory capacity. The more tokens to be reused, the larger the model, and the more constrained the GPU memory size, the greater the benefit one can expect from hierarchical caching.
 
 
