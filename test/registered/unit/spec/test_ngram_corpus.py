@@ -487,6 +487,198 @@ class TestNgramCorpusIncremental(CustomTestCase):
     def test_incremental_matches_stateless_prob(self):
         self._assert_incremental_matches_stateless("PROB")
 
+    def test_cached_miss_becomes_match_after_insert(self):
+        for mode in ("BFS", "PROB"):
+            for partial in (False, True):
+                for appended in range(3):
+                    with self.subTest(mode=mode, partial=partial, appended=appended):
+                        corpus = _make_corpus(
+                            mode,
+                            max_trie_depth=18,
+                            max_bfs_breadth=1,
+                            draft_token_num=4,
+                            capacity=10000,
+                        )
+                        if partial:
+                            corpus.batch_put([[20, 99]])
+                            corpus.synchronize()
+                        _batch_get_with_state(corpus, "cached", [10, 20], 2)
+                        learned = [10, 20, 30, 40, 50, 60, 61]
+                        query = learned[: 2 + appended]
+                        distractor = query[1:] + [70, 80, 90]
+                        corpus.batch_put([learned, distractor, distractor])
+                        corpus.synchronize()
+                        ids, masks = corpus.batch_get(
+                            req_ids=["cached", "fresh"],
+                            batch_tokens=[query, query],
+                            total_lens=[len(query), len(query)],
+                        )
+                        expected = learned[1 + appended : 5 + appended]
+                        np.testing.assert_array_equal(
+                            ids.reshape(2, 4), [expected, expected]
+                        )
+                        expected_mask = np.tril(np.ones((4, 4), dtype=bool))
+                        np.testing.assert_array_equal(
+                            masks.reshape(2, 4, 4), [expected_mask, expected_mask]
+                        )
+
+    def test_contributing_miss_boundary_and_truncated_context(self):
+        mask_2 = np.tril(np.ones((2, 2), dtype=bool))
+        mask_4 = np.tril(np.ones((4, 4), dtype=bool))
+        for mode in ("BFS", "PROB"):
+            for appended in (1, 2):
+                with self.subTest(
+                    case="saturated-boundary-miss", mode=mode, appended=appended
+                ):
+                    corpus = _make_corpus(
+                        mode,
+                        max_trie_depth=4,
+                        max_bfs_breadth=1,
+                        draft_token_num=2,
+                        capacity=10000,
+                    )
+                    if appended == 1:
+                        corpus.batch_put([[4, 91]])
+                    else:
+                        corpus.batch_put([[99]])
+                    corpus.synchronize()
+                    _batch_get_with_state(corpus, "cached", [1, 2, 3, 4], 4)
+
+                    if appended == 1:
+                        learned = [3, 4, 5, 6]
+                        query = [2, 3, 4, 5]
+                        distractor = [4, 5, 70]
+                    else:
+                        learned = [4, 5, 6, 7]
+                        query = [3, 4, 5, 6]
+                        distractor = [5, 6, 70]
+
+                    corpus.batch_put([learned, distractor, distractor])
+                    corpus.synchronize()
+
+                    ids, masks = corpus.batch_get(
+                        req_ids=["cached", "fresh"],
+                        batch_tokens=[query, query],
+                        total_lens=[4 + appended, len(query)],
+                    )
+                    expected = learned[2:4]
+                    np.testing.assert_array_equal(
+                        ids.reshape(2, 2), [expected, expected]
+                    )
+                    np.testing.assert_array_equal(
+                        masks.reshape(2, 2, 2), [mask_2, mask_2]
+                    )
+
+            with self.subTest(case="growing-tail-boundary-miss", mode=mode):
+                corpus = _make_corpus(
+                    mode,
+                    max_trie_depth=8,
+                    max_bfs_breadth=1,
+                    draft_token_num=4,
+                    capacity=10000,
+                )
+                corpus.batch_put([[2, 3, 4, 91]])
+                corpus.synchronize()
+                _batch_get_with_state(corpus, "cached", [1, 2, 3, 4], 4)
+
+                learned = [1, 2, 3, 4, 5, 6, 7, 8]
+                distractor_a = [2, 3, 4, 5, 70, 80, 90]
+                distractor_b = [3, 4, 5, 71, 81, 91]
+                corpus.batch_put(
+                    [learned, distractor_a, distractor_a, distractor_b, distractor_b]
+                )
+                corpus.synchronize()
+
+                query = [1, 2, 3, 4, 5]
+                ids, masks = corpus.batch_get(
+                    req_ids=["cached", "fresh"],
+                    batch_tokens=[query, query],
+                    total_lens=[5, 5],
+                )
+                np.testing.assert_array_equal(
+                    ids.reshape(2, 4), [[5, 6, 7, 8], [5, 6, 7, 8]]
+                )
+                np.testing.assert_array_equal(
+                    masks.reshape(2, 4, 4), [mask_4, mask_4]
+                )
+
+            with self.subTest(case="dropped-then-rechecked-miss", mode=mode):
+                corpus = _make_corpus(
+                    mode,
+                    max_trie_depth=5,
+                    max_bfs_breadth=1,
+                    draft_token_num=2,
+                    capacity=10000,
+                )
+                corpus.batch_put([[3, 4, 5, 91], [4, 5, 6, 93]])
+                corpus.synchronize()
+                _batch_get_with_state(corpus, "cached", [1, 2, 3, 4, 5], 5)
+
+                corpus.batch_put([[100, 101, 102, 103, 104]])
+                corpus.synchronize()
+                ids_step1, masks_step1 = corpus.batch_get(
+                    req_ids=["cached", "fresh1"],
+                    batch_tokens=[[2, 3, 4, 5, 6], [2, 3, 4, 5, 6]],
+                    total_lens=[6, 5],
+                )
+                np.testing.assert_array_equal(
+                    ids_step1.reshape(2, 2), [[6, 93], [6, 93]]
+                )
+                np.testing.assert_array_equal(
+                    masks_step1.reshape(2, 2, 2), [mask_2, mask_2]
+                )
+
+                learned = [3, 4, 5, 6, 60]
+                distractor_a = [4, 5, 6, 70]
+                distractor_b = [5, 6, 71]
+                corpus.batch_put(
+                    [learned, distractor_a, distractor_a, distractor_b, distractor_b]
+                )
+                corpus.synchronize()
+                ids_step2, masks_step2 = corpus.batch_get(
+                    req_ids=["cached", "fresh2"],
+                    batch_tokens=[[2, 3, 4, 5, 6], [2, 3, 4, 5, 6]],
+                    total_lens=[6, 5],
+                )
+                np.testing.assert_array_equal(
+                    ids_step2.reshape(2, 2), [[6, 60], [6, 60]]
+                )
+                np.testing.assert_array_equal(
+                    masks_step2.reshape(2, 2, 2), [mask_2, mask_2]
+                )
+
+            with self.subTest(case="truncated-context-fallback", mode=mode):
+                corpus = _make_corpus(
+                    mode,
+                    max_trie_depth=6,
+                    max_bfs_breadth=1,
+                    draft_token_num=4,
+                    capacity=10000,
+                )
+                corpus.batch_put([[40, 99]])
+                corpus.synchronize()
+                _batch_get_with_state(corpus, "cached", [10, 20, 30, 40], 4)
+
+                corpus.batch_put(
+                    [
+                        [10, 20, 30, 40, 50, 60, 61, 62],
+                        [40, 50, 70, 80, 90],
+                        [40, 50, 70, 80, 90],
+                    ]
+                )
+                corpus.synchronize()
+                ids, masks = corpus.batch_get(
+                    req_ids=["cached", "fresh"],
+                    batch_tokens=[[40, 50], [40, 50]],
+                    total_lens=[5, 2],
+                )
+                np.testing.assert_array_equal(
+                    ids.reshape(2, 4), [[50, 70, 80, 90], [50, 70, 80, 90]]
+                )
+                np.testing.assert_array_equal(
+                    masks.reshape(2, 4, 4), [mask_4, mask_4]
+                )
+
     def test_leaf_anchor_becomes_expandable(self):
         corpus = _make_corpus("BFS", max_trie_depth=4, draft_token_num=4)
         corpus.batch_put([[1, 2, 3]])
