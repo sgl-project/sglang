@@ -157,6 +157,19 @@ class P2PWork:
             self.work.wait()
 
 
+def isend_outside_profiler(*args, **kwargs) -> torch.distributed.Work:
+    """``torch.distributed.isend`` with this thread's RecordFunctions off. A gloo send's
+    RecordFunction ends in ``wait()``; PP loops wait some sends rounds later, and after
+    the torch profiler stops, that write lands in freed host memory."""
+    torch.autograd._enable_record_function(False)
+    try:
+        return torch.distributed.isend(*args, **kwargs)
+    finally:
+        # Torch has no getter for this flag and SGLang turns it off nowhere else,
+        # so turning it back on restores the default.
+        torch.autograd._enable_record_function(True)
+
+
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
@@ -1816,7 +1829,7 @@ class GroupCoordinator:
             "Invalid destination rank. Destination rank is the same "
             "as the current rank."
         )
-        send_func = torch.distributed.isend if async_send else torch.distributed.send
+        send_func = isend_outside_profiler if async_send else torch.distributed.send
 
         # Serialize object to tensor and get the size as well
         object_tensor = torch.frombuffer(pickle.dumps(obj), dtype=torch.uint8)
@@ -2003,6 +2016,9 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+        host_send_func = (
+            isend_outside_profiler if async_send else torch.distributed.send
+        )
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -2014,8 +2030,10 @@ class GroupCoordinator:
             if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            work = send_func(tensor, self.ranks[dst], group=comm_group)
+            if tensor.is_cpu:
+                work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
+            else:
+                work = send_func(tensor, self.ranks[dst], group=group)
             if async_send:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works

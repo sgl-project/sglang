@@ -22,6 +22,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Annotated,
     Any,
     Callable,
@@ -84,6 +85,9 @@ try:
 except:
     StructuralTag = Any
 
+if TYPE_CHECKING:
+    # Importing it for real would cycle: web_tools builds these request models.
+    from sglang.srt.entrypoints.search.web_tools import WebToolSession
 
 logger = logging.getLogger(__name__)
 
@@ -320,7 +324,7 @@ StructuralTagResponseFormat: TypeAlias = Union[
 ]
 
 ToolCallConstraint: TypeAlias = Union[
-    Tuple[Literal["structural_tag"], StructuralTagResponseFormat],
+    Tuple[Literal["structural_tag"], Union[StructuralTagResponseFormat, str]],
     Tuple[Literal["json_schema"], Any],  # json_schema can be dict/str/None
     Tuple[Literal["ebnf"], str],
     Tuple[Literal["full_assistant_ebnf"], str],
@@ -992,6 +996,17 @@ class DocSplitOptions(BaseModel):
     max_page_tokens: Optional[int] = Field(default=None, ge=1)
 
 
+class WebSearchOptions(BaseModel):
+    """OpenAI Chat Completions ``web_search_options`` configuration."""
+
+    model_config = ConfigDict(extra="allow")
+
+    search_context_size: Optional[Literal["low", "medium", "high"]] = None
+    user_location: Optional[Dict[str, Any]] = None
+    allowed_domains: Optional[List[str]] = None
+    blocked_domains: Optional[List[str]] = None
+
+
 class ChatCompletionRequest(PDRoutingFields):
     _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
@@ -1004,6 +1019,10 @@ class ChatCompletionRequest(PDRoutingFields):
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
     _continuation_prefix: Optional[str] = PrivateAttr(default=None)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    # Set once per request when web_search_options enables the built-in web
+    # tools; the chat handlers run the server-side tool loop off it.
+    _web_tools: Optional[WebToolSession] = PrivateAttr(default=None)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -1041,6 +1060,7 @@ class ChatCompletionRequest(PDRoutingFields):
     temperature: Optional[float] = Field(default=None, ge=0.0, allow_inf_nan=False)
     top_p: Optional[float] = None
     user: Optional[str] = None
+    web_search_options: Optional[WebSearchOptions] = None
     tools: Optional[List[Tool]] = Field(default=None, examples=[None])
     # Set by /v1/responses when the request has namespace tools: the chat template
     # renders these, while ``tools`` (flattened to ``<namespace>.<function>``) still
@@ -1052,6 +1072,8 @@ class ChatCompletionRequest(PDRoutingFields):
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
+    # Whether prompt construction left generation inside an open <think> block.
+    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa
@@ -1194,7 +1216,11 @@ class ChatCompletionRequest(PDRoutingFields):
                 and messages[index]["role"].lower() in ("root", "system", "developer")
                 for index in message_tools_indices
             )
-            if values.get("tools") is None and not has_message_level_tools:
+            if (
+                values.get("tools") is None
+                and values.get("web_search_options") is None
+                and not has_message_level_tools
+            ):
                 values["tool_choice"] = "none"
             else:
                 values["tool_choice"] = "auto"
@@ -1218,9 +1244,12 @@ class ChatCompletionRequest(PDRoutingFields):
             raise ValueError(f"{info.field_name} must not be a boolean")
         return value
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_inputs(cls, values: Dict):
+    def normalize_reasoning_inputs(cls, values, handler):
+        if not isinstance(values, dict):
+            return handler(values)
+        values = values.copy()
         r = values.get("reasoning")
         thinking = None
 
@@ -1261,10 +1290,15 @@ class ChatCompletionRequest(PDRoutingFields):
         elif isinstance(thinking_config, dict) and thinking is None:
             thinking = True
 
+        enable_thinking_from_effort = False
         if thinking is not None:
-            ctk = values.get("chat_template_kwargs")
-            if not isinstance(ctk, dict):
-                ctk = {}
+            supplied_kwargs = values.get("chat_template_kwargs")
+            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
+            enable_thinking_from_effort = (
+                "enable_thinking" not in ctk
+                and effort is not None
+                and thinking_type is None
+            )
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
@@ -1272,7 +1306,9 @@ class ChatCompletionRequest(PDRoutingFields):
             ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
@@ -1445,7 +1481,9 @@ class ChatCompletionRequest(PDRoutingFields):
             constraint_type, constraint_value = tool_call_constraint
             if constraint_type == "structural_tag":
                 sampling_params[constraint_type] = convert_json_schema_to_str(
-                    constraint_value.model_dump(by_alias=True)
+                    constraint_value
+                    if isinstance(constraint_value, str)
+                    else constraint_value.model_dump(by_alias=True)
                 )
             elif constraint_type == "json_schema":
                 sampling_params[constraint_type] = convert_json_schema_to_str(
@@ -1465,12 +1503,15 @@ class ChatMessage(BaseModel):
     content: Optional[str] = None
     reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = Field(default=None, examples=[None])
+    annotations: Optional[List[Dict[str, Any]]] = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
         if self.tool_calls is None:
             data.pop("tool_calls", None)
+        if self.annotations is None:
+            data.pop("annotations", None)
         return data
 
 
@@ -2041,12 +2082,13 @@ class ResponseReasoningParam(BaseModel):
     )
 
 
-# Only ``function`` / ``web_search*`` / ``code_interpreter`` are wired to
-# execution paths; the rest pass validation so clients aren't rejected.
+# Only ``function`` / ``web_search*`` / ``web_fetch`` / ``code_interpreter`` are
+# wired to execution paths; the rest pass validation so clients aren't rejected.
 RESPONSE_TOOL_TYPES = Literal[
     "function",
     "web_search",
     "web_search_preview",
+    "web_fetch",
     "code_interpreter",
     "file_search",
     "image_generation",
@@ -2154,6 +2196,8 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
@@ -2226,16 +2270,15 @@ class ResponsesRequest(PDRoutingFields):
         "repetition_penalty": 1.0,
     }
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_to_thinking(cls, values):
+    def normalize_reasoning_to_thinking(cls, values, handler):
         """Turn reasoning.effort == "none" into a thinking toggle, as
         ChatCompletionRequest does. Both keys are set: families differ
         ("thinking" for deepseek/kimi, "enable_thinking" for qwen3/glm)."""
         if not isinstance(values, dict):
-            return values
-        # mode="before", so reasoning is still raw: a dict from JSON, or a
-        # built param object when constructed in Python.
+            return handler(values)
+        # Inspect the raw dict or the parameter object used by Python callers.
         r = values.get("reasoning")
         effort = None
         if isinstance(r, dict):
@@ -2243,16 +2286,21 @@ class ResponsesRequest(PDRoutingFields):
         elif isinstance(r, ResponseReasoningParam):
             effort = r.effort
 
+        enable_thinking_from_effort = False
         if effort == "none":
+            values = values.copy()
             existing = values.get("chat_template_kwargs")
             existing = existing if isinstance(existing, dict) else {}
+            enable_thinking_from_effort = "enable_thinking" not in existing
             # existing last: an explicit caller value wins.
             values["chat_template_kwargs"] = {
                 "thinking": False,
                 "enable_thinking": False,
                 **existing,
             }
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod

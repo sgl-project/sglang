@@ -1,5 +1,6 @@
 """Regression tests for server_traffic's benchmark() run, against a stub server."""
 
+import argparse
 import asyncio
 import json
 import os
@@ -7,12 +8,14 @@ import tempfile
 import threading
 import time
 import unittest
-from argparse import Namespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+from sglang.benchmark import traffic_requests
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.server_traffic import benchmark, set_global_args
+from sglang.benchmark.server_traffic import benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.benchmark.traffic_requests import server_accept_length, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -69,48 +72,31 @@ class _BenchmarkRunTestCase(CustomTestCase):
         self.addCleanup(self.output_dir.cleanup)
 
     def _run(self, rows, backend, use_trace_timestamps=False, **extra_args):
-        set_global_args(
-            Namespace(
-                backend=backend,
-                dataset_name="custom",
-                num_prompts=len(rows),
-                warmup_requests=0,
-                disable_stream=True,
-                disable_ignore_eos=True,
-                print_requests=False,
-                tokenizer="",
-                header=None,
-                cache_report=False,
-                plot_throughput=False,
-                goodput=None,
-                sharegpt_output_len=None,
-                random_input_len=None,
-                random_output_len=None,
-                random_range_ratio=None,
-                output_file=os.path.join(self.output_dir.name, "result.jsonl"),
-                output_details=False,
-                **extra_args,
-            )
+        args = TrafficArgs(
+            backend=backend,
+            dataset_name="custom",
+            num_prompts=len(rows),
+            use_trace_timestamps=use_trace_timestamps,
+            warmup_requests=0,
+            disable_tqdm=True,
+            disable_stream=True,
+            disable_ignore_eos=True,
+            output_file=os.path.join(self.output_dir.name, "result.jsonl"),
+            **extra_args,
         )
+        return self._benchmark(rows, args)
+
+    def _benchmark(self, rows, args):
         base_url = f"http://127.0.0.1:{self.server.server_port}"
         return asyncio.run(
             benchmark(
-                backend=backend,
                 api_url=base_url + "/v1/chat/completions",
                 base_url=base_url,
                 model_id="dummy-model",
                 tokenizer=_Tokenizer(),
                 input_requests=rows,
-                request_rate=float("inf"),
-                max_concurrency=None,
-                disable_tqdm=True,
-                lora_names=None,
-                lora_request_distribution=None,
-                lora_zipf_alpha=None,
                 extra_request_body={},
-                profile=False,
-                warmup_requests=0,
-                use_trace_timestamps=use_trace_timestamps,
+                args=args,
             )
         )
 
@@ -170,6 +156,48 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         with open(os.path.join(self.output_dir.name, "result.jsonl")) as f:
             records = [json.loads(line) for line in f]
         self.assertEqual(records[-1]["steady_state"], steady_state)
+
+
+class TestServerAcceptLength(CustomTestCase):
+    def test_mean_over_reporting_ranks_and_over_decode_workers(self):
+        def worker(*lengths):
+            states = [{"avg_spec_accept_length": length} for length in lengths]
+            return {"internal_states": states + [{}]}
+
+        self.assertEqual(server_accept_length(worker(2.0, 3.0)), 2.5)
+        router = {"prefill": [worker(9.0)], "decode": [worker(2.0), worker(4.0)]}
+        self.assertEqual(server_accept_length(router), 3.0)
+        self.assertIsNone(server_accept_length(worker()))
+
+
+class TestTrafficArgs(CustomTestCase):
+    def test_defaults_are_the_cli_defaults(self):
+        parser = argparse.ArgumentParser()
+        TrafficArgs.add_cli_args(parser)
+        parsed = TrafficArgs.from_cli_args(parser.parse_args([]))
+        # The CLI default is a list, the dataclass's a tuple.
+        parsed.profile_activities = tuple(parsed.profile_activities)
+        self.assertEqual(parsed, TrafficArgs())
+
+
+class TestServerTrafficDeprecatedGlobalArgs(_BenchmarkRunTestCase):
+    def test_benchmark_without_args_uses_set_global_args(self):
+        output_file = os.path.join(self.output_dir.name, "legacy.jsonl")
+        legacy = argparse.Namespace(
+            backend="vllm-chat",
+            dataset_name="custom",
+            warmup_requests=0,
+            disable_tqdm=True,
+            disable_stream=True,
+            output_file=output_file,
+        )
+        row = DatasetRow(prompt="p", prompt_len=1, output_len=1)
+        with patch.object(traffic_requests, "_global_args", None):
+            with self.assertWarns(FutureWarning):
+                set_global_args(legacy)
+            result = self._benchmark([row], args=None)
+        self.assertEqual(result["completed"], 1)
+        self.assertTrue(os.path.exists(output_file))
 
 
 if __name__ == "__main__":
