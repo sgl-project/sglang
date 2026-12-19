@@ -5,6 +5,7 @@ import time
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
@@ -64,6 +65,7 @@ class DsparkDraftSampler:
         sampling_params_table: SamplingParamsTable,
         sharded_accept: bool = False,
         out=None,
+        buffers: Optional[DraftSamplerBuffers] = None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
         base_logits_layout: Optional[DraftParallelLayout] = None,
@@ -133,16 +135,36 @@ class DsparkDraftSampler:
         self._tp_sync = tp_sync
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
-        # Written by the graph from the batch's slots; the proposer reads them after.
-        self.params = DraftParams(
-            temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
-            greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
-            step_temperatures=torch.zeros(
-                (self.max_bs,), dtype=torch.float32, device=device
-            ),
-        )
-        # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
-        # sizes it on first use; a bound specialized path may allocate it now.
+        adopted = None
+        if buffers is None:
+            self.params = _make_draft_params(self.max_bs, device)
+        else:
+            assert buffers.greedy_draft == greedy_draft, "Draft buffer mode mismatch"
+            self.params = buffers.params
+            for name, tensor, dtype in (
+                ("temperatures", self.params.temperatures, torch.float32),
+                ("greedy_mask", self.params.greedy_mask, torch.bool),
+                ("step_temperatures", self.params.step_temperatures, torch.float32),
+            ):
+                assert tensor.shape == (self.max_bs,), f"Invalid draft {name} shape"
+                assert tensor.dtype == dtype, f"Invalid draft {name} dtype"
+                assert tensor.device == self.out.device, f"Invalid draft {name} device"
+                assert tensor.is_contiguous(), f"Draft {name} must be contiguous"
+            if not greedy_draft:
+                adopted = buffers.step_logits
+                assert adopted is not None, "Sampling drafts require step logits"
+                assert adopted.shape == (
+                    self.vp_size * self.max_bs,
+                    self.gamma,
+                    _step_logits_width(self.model, self.sharded_accept),
+                ), "Invalid draft step logits shape"
+                assert adopted.dtype == self.markov_head.step_logits_dtype(
+                    torch.bfloat16
+                ), "Invalid draft step logits dtype"
+                assert adopted.device == self.out.device, (
+                    "Invalid draft step logits device"
+                )
+                assert adopted.is_contiguous(), "Draft step logits must be contiguous"
         bound_strategy = bind_dspark_draft_strategy(
             draft_model=self.model,
             gamma=self.gamma,
@@ -151,23 +173,28 @@ class DsparkDraftSampler:
             noise=self._noise,
             draft_tokens=self.out,
             step_temperatures=self.params.step_temperatures,
-            # Temperature-0 rows may be left unwritten, while mixed accept still
-            # reads the entire buffer.
-            allocate_step_logits=lambda: torch.zeros(
-                (
-                    self.vp_size * self.max_bs,
+            allocate_step_logits=lambda: (
+                adopted
+                if adopted is not None
+                else _alloc_step_logits(
+                    self.model,
+                    self.max_bs,
                     self.gamma,
-                    _step_logits_width(self.model, self.sharded_accept),
-                ),
-                dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
-                device=self.out.device,
+                    self.sharded_accept,
+                    self.out.device,
+                    vp_size=self.vp_size,
+                )
             ),
             specialize=acceptance_estimator is None
             and self.vp_size == 1
             and not self.sharded_accept,
         )
         self._draft_strategy = bound_strategy.strategy
-        self.step_logits = bound_strategy.step_logits
+        self.step_logits: Optional[torch.Tensor] = (
+            bound_strategy.step_logits
+            if bound_strategy.step_logits is not None
+            else adopted
+        )
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
@@ -177,11 +204,17 @@ class DsparkDraftSampler:
         if not self.greedy_draft:
             # The kernel writes bf16 logits and leaves temperature-0 rows' unwritten; a
             # mixed accept still reads them.
-            self.step_logits = torch.zeros(
-                (self.max_bs, self.gamma, walker.vocab),
-                dtype=torch.bfloat16,
-                device=self.out.device,
-            )
+            shape = (self.max_bs, self.gamma, walker.vocab)
+            if self.step_logits is None:
+                self.step_logits = torch.zeros(
+                    shape, dtype=torch.bfloat16, device=self.out.device
+                )
+            elif (
+                self.step_logits.shape != shape
+                or self.step_logits.dtype != torch.bfloat16
+            ):
+                # The verify graph may already have captured the adopted storage.
+                raise ValueError("Incompatible step logits for INT8 Markov walk")
         self.markov_head._derived_weight_cache_error = (
             "Online weight updates are not supported with "
             "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
@@ -324,6 +357,55 @@ def _step_logits_width(model, sharded_accept: bool) -> int:
     return step_logits_width(model.markov_head, int(model.lm_head.org_vocab_size))
 
 
+class DraftSamplerBuffers(msgspec.Struct, frozen=True):
+    params: DraftParams
+    step_logits: Optional[torch.Tensor]
+    greedy_draft: bool
+
+
+def _make_draft_params(max_bs: int, device) -> DraftParams:
+    return DraftParams(
+        temperatures=torch.ones((max_bs,), dtype=torch.float32, device=device),
+        greedy_mask=torch.ones((max_bs,), dtype=torch.bool, device=device),
+        step_temperatures=torch.zeros((max_bs,), dtype=torch.float32, device=device),
+    )
+
+
+def _alloc_step_logits(
+    model, max_bs: int, gamma: int, sharded_accept: bool, device, vp_size: int = 1
+) -> torch.Tensor:
+    # Temperature-0 rows may be left unwritten, while mixed accept reads them.
+    return torch.zeros(
+        (vp_size * max_bs, gamma, _step_logits_width(model, sharded_accept)),
+        dtype=model.markov_head.step_logits_dtype(torch.bfloat16),
+        device=device,
+    )
+
+
+def make_draft_sampler_buffers(
+    *,
+    model,
+    gamma: int,
+    max_bs: int,
+    device,
+    greedy_draft: bool,
+    sharded_accept: bool,
+    vp_size: int = 1,
+) -> DraftSamplerBuffers:
+    step_logits = (
+        None
+        if greedy_draft
+        else _alloc_step_logits(
+            model, max_bs, gamma, sharded_accept, device, vp_size=vp_size
+        )
+    )
+    return DraftSamplerBuffers(
+        params=_make_draft_params(max_bs, device),
+        step_logits=step_logits,
+        greedy_draft=greedy_draft,
+    )
+
+
 def maybe_build_draft_sampler(
     *,
     draft_model,
@@ -337,6 +419,7 @@ def maybe_build_draft_sampler(
     sampling_params_table: SamplingParamsTable,
     sharded_accept: bool = False,
     out=None,
+    buffers: Optional[DraftSamplerBuffers] = None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
     base_logits_layout: Optional[DraftParallelLayout] = None,
     verify_ids_out: Optional[torch.Tensor] = None,
@@ -376,6 +459,7 @@ def maybe_build_draft_sampler(
         sampling_params_table=sampling_params_table,
         sharded_accept=sharded_accept,
         out=out,
+        buffers=buffers,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
         base_logits_layout=base_logits_layout,
