@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 import sglang.srt.disaggregation.common.staging_buffer as staging_buffer_module
+from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingBuffer,
     _can_use_aligned_staging_copy,
@@ -18,6 +19,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     build_staging_kv_buffer_info,
 )
+from sglang.srt.disaggregation.mooncake import tp_up_gather
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -447,6 +449,129 @@ class TestDisaggregationStagingBuffer(CustomTestCase):
             head_dim=65,
             expected_dispatch=False,
         )
+
+
+class _TpUpScratchPool:
+    """A GatherScratchPool stand-in: one plain device scratch, no registration."""
+
+    def __init__(self):
+        self.scratch = None
+        self.sends = 0
+
+    def get(self, nbytes):
+        if self.scratch is None or self.scratch.get_size() < nbytes:
+            self.scratch = StagingBuffer(nbytes, "cuda:0", 0)
+        return self.scratch
+
+    def send(self, session_id, scratch, blocks, write):
+        self.sends += 1
+        return write(session_id, blocks)
+
+
+@unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
+class TestTpUpHeadSliceGather(CustomTestCase):
+    """The TP-up gather against torch slicing of [item][token][head][byte] pools."""
+
+    def _pools(self, *, entries, num_items, tokens_per_item, heads, head_bytes):
+        shape = (num_items * tokens_per_item, heads * head_bytes)
+        return [
+            torch.randint(0, 256, shape, dtype=torch.uint8, device="cuda")
+            for _ in range(entries)
+        ]
+
+    def _slice(self, pool, items, *, tokens_per_item, heads, head_bytes, start, n):
+        rows = pool.view(-1, tokens_per_item, heads, head_bytes)[items]
+        return rows[:, :, start : start + n].reshape(-1)
+
+    def _assert_kernel(self, *, lane, tokens_per_item, heads, head_bytes, start, n):
+        geometry = dict(tokens_per_item=tokens_per_item, heads=heads)
+        pools = self._pools(entries=3, num_items=16, head_bytes=head_bytes, **geometry)
+        items = torch.tensor([9, 2, 3, 14, 0], dtype=torch.int64, device="cuda")
+        num_tokens = items.numel() * tokens_per_item
+        token_bytes = n * head_bytes
+        per_entry = num_tokens * token_bytes
+        lane_bytes = torch.empty((), dtype=lane).element_size()
+        out = torch.empty(per_entry * len(pools), dtype=torch.uint8, device="cuda")
+        tp_up_gather._launch_gather(
+            make_ptr_table([p.data_ptr() for p in pools], device="cuda"),
+            items,
+            out.view(lane),
+            num_tokens=num_tokens,
+            stride_pool_token=heads * head_bytes // lane_bytes,
+            head_offset=start * head_bytes // lane_bytes,
+            per_entry_elems=per_entry // lane_bytes,
+            elems_per_token=token_bytes // lane_bytes,
+            page_size=tokens_per_item,
+        )
+        torch.cuda.synchronize()
+        for e, pool in enumerate(pools):
+            expected = self._slice(
+                pool, items, head_bytes=head_bytes, start=start, n=n, **geometry
+            )
+            self.assertTrue(
+                torch.equal(out[e * per_entry : (e + 1) * per_entry], expected)
+            )
+
+    def test_byte_lane_gathers_an_interior_head_of_paged_items(self):
+        self._assert_kernel(
+            lane=torch.int8, tokens_per_item=4, heads=4, head_bytes=128, start=1, n=1
+        )
+
+    def test_eight_byte_lane_gathers_a_multi_head_slice(self):
+        self._assert_kernel(
+            lane=torch.int64, tokens_per_item=16, heads=8, head_bytes=64, start=4, n=2
+        )
+
+    def test_send_writes_bit_exact_slices_to_scattered_decode_items(self):
+        geometry = dict(tokens_per_item=4, heads=4, head_bytes=64)
+        start, n, dst_rows = 2, 2, 10
+        src = self._pools(entries=2, num_items=12, **geometry)
+        dst_item = geometry["tokens_per_item"] * n * geometry["head_bytes"]
+        dst = [
+            torch.zeros(dst_rows * dst_item, dtype=torch.uint8, device="cuda")
+            for _ in src
+        ]
+        src_items = np.array([7, 1, 2, 10, 4], dtype=np.int64)
+        dst_items = np.array([0, 1, 5, 6, 9], dtype=np.int64)
+        pool = _TpUpScratchPool()
+
+        def write(session_id, blocks):
+            base = pool.scratch.get_ptr()
+            for src_addr, dst_addr, length in blocks:
+                (target,) = [t for t in dst if 0 <= dst_addr - t.data_ptr() < t.numel()]
+                offset = dst_addr - target.data_ptr()
+                target[offset : offset + length].copy_(
+                    pool.scratch.buffer[src_addr - base : src_addr - base + length]
+                )
+            return 0
+
+        ret = tp_up_gather.send_head_slices(
+            pool,
+            write,
+            "session",
+            src_ptrs=[t.data_ptr() for t in src],
+            dst_ptrs=[t.data_ptr() for t in dst],
+            src_items=src_items,
+            dst_items=dst_items,
+            tokens_per_item=geometry["tokens_per_item"],
+            src_heads=geometry["heads"],
+            head_bytes=geometry["head_bytes"],
+            src_head_start=start,
+            num_heads=n,
+            dst_item=dst_item,
+        )
+        torch.cuda.synchronize()
+
+        self.assertEqual(ret, 0)
+        self.assertEqual(pool.sends, 1)
+        written = torch.zeros(dst_rows, dtype=torch.bool, device="cuda")
+        written[torch.from_numpy(dst_items).cuda()] = True
+        for s, d in zip(src, dst):
+            rows = d.view(dst_rows, dst_item)
+            items = torch.from_numpy(src_items).cuda()
+            expected = self._slice(s, items, start=start, n=n, **geometry)
+            self.assertTrue(torch.equal(rows[written].reshape(-1), expected))
+            self.assertEqual(int(rows[~written].count_nonzero()), 0)
 
 
 if __name__ == "__main__":
