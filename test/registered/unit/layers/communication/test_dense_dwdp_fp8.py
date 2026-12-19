@@ -5,7 +5,10 @@ from unittest.mock import patch
 import torch
 import torch.nn as nn
 
-from sglang.srt.arg_groups.parallel_hook import _supports_dense_dwdp
+from sglang.srt.arg_groups.parallel_hook import (
+    _supports_dense_dwdp,
+    _validate_dwdp,
+)
 from sglang.srt.layers.communication.dense_dwdp.layout import UnitLayout
 from sglang.srt.layers.communication.dense_dwdp.manager import (
     DenseDwdp,
@@ -402,6 +405,115 @@ class TestDenseDwdpBlockFp8AndGeneralization(CustomTestCase):
             architectures=["LlamaForCausalLM"], model_type="llama"
         )
         self.assertFalse(_supports_dense_dwdp(unsupported, flag="--dense-dwdp-size"))
+
+    def test_validate_dwdp_missing_or_empty_architectures_raises_value_error(self):
+        fake_cfg = types.SimpleNamespace(
+            disaggregation_mode="prefill",
+            tp_size=8,
+            pp_size=1,
+            load_format="auto",
+            weight_cache_mode="off",
+            model_path="/tmp/fake-model",
+            attn_dp_size=8,
+            enable_two_batch_overlap=False,
+            cuda_graph_config=None,
+        )
+        fake_view = types.SimpleNamespace(attn_cp_size=1, attn_dp_size=8)
+
+        for hf_config in (
+            types.SimpleNamespace(architectures=[], model_type="llama"),
+            types.SimpleNamespace(architectures=None, model_type="llama"),
+            types.SimpleNamespace(model_type="llama"),
+        ):
+            with (
+                self.subTest(hf_config=hf_config),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.resolving_view",
+                    return_value=fake_cfg,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.resolved_view",
+                    return_value=fake_view,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.parse_connector_type",
+                    return_value=None,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.parallel_hook.model_config_of",
+                    return_value=types.SimpleNamespace(hf_config=hf_config),
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, r"got None"):
+                    _validate_dwdp(object(), flag="--dense-dwdp-size", size=4)
+
+    def test_on_attn_end_releases_mla_and_gates_wait_issued_by_num_tokens(self):
+        fake_tp = types.SimpleNamespace(
+            ranks=[0, 1, 2, 3], rank_in_group=0, world_size=4
+        )
+        fake_par = types.SimpleNamespace(tp_group=fake_tp, attn_tp_size=1)
+
+        class _FakePrefetch:
+            def __init__(self):
+                self.released = []
+                self.wait_issued_calls = 0
+
+            def release(self, unit: int) -> None:
+                self.released.append(unit)
+
+            def wait_issued(self) -> None:
+                self.wait_issued_calls += 1
+
+        with (
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.get_parallel",
+                return_value=fake_par,
+            ),
+            patch("torch.distributed.new_group", return_value="fake_group"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch(
+                "sglang.srt.layers.communication.dense_dwdp.manager.torch.device",
+                return_value=torch.device("cpu"),
+            ),
+        ):
+            dwdp = DenseDwdp(
+                group_size=4,
+                mla_layers=[0, 1],
+                shared_expert_layers=[0, 1],
+                dummy_load=True,
+            )
+
+        mla_prefetch = _FakePrefetch()
+        shared_prefetch = _FakePrefetch()
+        dwdp.mla._prefetch = mla_prefetch
+        dwdp.shared._prefetch = shared_prefetch
+        dwdp._wait_min_tokens = 8193
+
+        # Small batch: MLA slot still releases immediately, wait_issued is skipped.
+        dwdp.mla._running = 0
+        dwdp.shared._running = 0
+        dwdp.on_attn_end(0, num_tokens=64)
+        self.assertEqual(mla_prefetch.released, [0])
+        self.assertIsNone(dwdp.mla._running)
+        self.assertEqual(shared_prefetch.released, [])
+        self.assertEqual(dwdp.shared._running, 0)
+        self.assertEqual(mla_prefetch.wait_issued_calls, 0)
+        self.assertEqual(shared_prefetch.wait_issued_calls, 0)
+
+        # Large batch: MLA slot releases and wait_issued runs across all families.
+        dwdp.mla._running = 1
+        dwdp.on_attn_end(1, num_tokens=8193)
+        self.assertEqual(mla_prefetch.released, [0, 1])
+        self.assertIsNone(dwdp.mla._running)
+        self.assertEqual(mla_prefetch.wait_issued_calls, 1)
+        self.assertEqual(shared_prefetch.wait_issued_calls, 1)
+
+        # Default num_tokens=None keeps backwards-compatible wait_issued behavior.
+        dwdp.mla._running = 0
+        dwdp.on_attn_end(0)
+        self.assertEqual(mla_prefetch.released, [0, 1, 0])
+        self.assertEqual(mla_prefetch.wait_issued_calls, 2)
+        self.assertEqual(shared_prefetch.wait_issued_calls, 2)
 
     def test_saves_memory_breakeven_guard(self):
         # NUM_SLOTS = 2 -> need num_layers > 2 * N / (N - 1).

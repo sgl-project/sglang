@@ -415,10 +415,9 @@ def _validate_dwdp(server_args: Any, *, flag: str, size: int) -> int:
             if flag == "--dense-dwdp-size"
             else "Kimi-K3"
         )
-        raise ValueError(
-            f"{flag} is only supported for {supported} "
-            f"(got {hf_config.architectures[0]})."
-        )
+        archs = getattr(hf_config, "architectures", None) or ()
+        arch_name = archs[0] if archs else None
+        raise ValueError(f"{flag} is only supported for {supported} (got {arch_name}).")
     if cfg.enable_two_batch_overlap:
         raise ValueError(
             f"{flag} does not support --enable-two-batch-overlap: rotating layer "

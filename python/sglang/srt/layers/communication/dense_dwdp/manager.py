@@ -659,14 +659,16 @@ class DenseDwdp:
                     w.drop_issued()
                 w.on_layer_start(layer_idx)
 
-    # Releases attention-phase slots and keeps gather NVLink traffic off the MoE all-to-all.
+    # Releases attention-phase slots and, when wait_issued applies, keeps gather
+    # NVLink traffic off the MoE all-to-all.
     @eager_on_graph
-    def on_attn_end(self, layer_idx: int) -> None:
+    def on_attn_end(self, layer_idx: int, num_tokens: Optional[int] = None) -> None:
         for w in self._families:
             if w.needs_layer_hook(layer_idx):
                 w.on_attn_end(layer_idx)
-        for w in self._families:
-            w.wait_issued()
+        if num_tokens is None or self.waits_for_issued(num_tokens):
+            for w in self._families:
+                w.wait_issued()
 
     @eager_on_graph
     def wait_issued(self) -> None:

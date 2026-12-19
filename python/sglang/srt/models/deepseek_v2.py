@@ -3389,7 +3389,7 @@ class DeepseekV2DecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if dwdp is not None:
-            dwdp.on_attn_end(self.layer_id)
+            dwdp.on_attn_end(self.layer_id, num_tokens=positions.shape[0])
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, DeepseekV2MLP):
