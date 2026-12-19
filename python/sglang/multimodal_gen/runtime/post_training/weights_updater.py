@@ -68,6 +68,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
     restore_weight_snapshot,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
 from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import DiffusersPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
@@ -178,7 +179,19 @@ def _validate_weight_files(
     return weights_map, missing
 
 
-def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
+def _validate_weight_update_source(
+    module: torch.nn.Module, *, weights_path: str | None
+) -> None:
+    if isinstance(module, (BaseDiT, TextEncoder)):
+        module.validate_weight_update_source(weights_path=weights_path)
+
+
+def _load_weights_into_module(
+    module: torch.nn.Module,
+    weights_iter,
+    *,
+    weights_path: str | None = None,
+) -> None:
     """Load weights into a module, handling offload-managed parameters.
 
     For offloaded modules, updates CPU buffers directly via
@@ -194,12 +207,13 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     "Inplace update to inference tensor outside InferenceMode is not allowed"
     and returns an HTTP error.
     """
+    _validate_weight_update_source(module, weights_path=weights_path)
     with torch.inference_mode():
         # updates must land in the load-dtype originals, not in a use's copies
         leave_use_dtype(module)
         restore_weight_snapshot(module)
         if getattr(module, "weight_updates_use_load_weights", False):
-            _update_with_module_loader(module, weights_iter)
+            _update_with_module_loader(module, weights_iter, weights_path=weights_path)
             return
         model_params = dict(module.named_parameters())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
@@ -229,7 +243,12 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
             load_weights_into_model(weights_iter, model_params)
 
 
-def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
+def _update_with_module_loader(
+    module: torch.nn.Module,
+    weights_iter,
+    *,
+    weights_path: str | None = None,
+) -> None:
     """Update through the module's own ``load_weights``, so name mapping, fused
     shards, TP partitioning and derived weights such as a copied tied head match
     a fresh load.
@@ -243,6 +262,7 @@ def _update_with_module_loader(module: torch.nn.Module, weights_iter) -> None:
     time, a group being the parameters some tensors fill together, so at most
     one group's read-only host values are copied.
     """
+    _validate_weight_update_source(module, weights_path=weights_path)
     entries = list(weights_iter)
     check = _UpdateTargets(module, shape_only=True)
     whole_only = getattr(module, "updates_need_full_tensor", frozenset())
@@ -625,11 +645,10 @@ class WeightsUpdater:
 
         try:
             for module_name, module in modules_to_update:
-                if isinstance(module, BaseDiT):
-                    module.validate_weight_update_source(
-                        weights_path=weights_map[module_name]
-                    )
-        except ValueError as e:
+                _validate_weight_update_source(
+                    module, weights_path=weights_map[module_name]
+                )
+        except (ValueError, NotImplementedError) as e:
             logger.error(str(e))
             return False, str(e)
 
@@ -699,7 +718,9 @@ class WeightsUpdater:
         for module_name, module in modules_to_update:
             try:
                 weights_iter = _get_weights_iter(weights_map[module_name])
-                _load_weights_into_module(module, weights_iter)
+                _load_weights_into_module(
+                    module, weights_iter, weights_path=weights_map[module_name]
+                )
                 updated_modules.append(module_name)
             except Exception as e:
                 rollback_list = updated_modules + [module_name]
@@ -741,7 +762,9 @@ class WeightsUpdater:
             if not weights_dir.exists():
                 continue
             weights_iter = _get_weights_iter(str(weights_dir))
-            _load_weights_into_module(module, weights_iter)
+            _load_weights_into_module(
+                module, weights_iter, weights_path=str(weights_dir)
+            )
 
     def update_weights_from_tensor(
         self,
@@ -790,9 +813,8 @@ class WeightsUpdater:
 
         try:
             for _module_name, module in modules_to_update:
-                if isinstance(module, BaseDiT):
-                    module.validate_weight_update_source(weights_path=None)
-        except ValueError as e:
+                _validate_weight_update_source(module, weights_path=None)
+        except (ValueError, NotImplementedError) as e:
             logger.error(str(e))
             return False, str(e)
 

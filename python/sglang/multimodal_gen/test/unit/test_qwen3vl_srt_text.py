@@ -55,6 +55,7 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
     Qwen3VLTextModel,
     srt_text_param_name,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     _load_weights_into_module,
 )
@@ -290,6 +291,7 @@ def test_fp32_matches_reference():
 
 
 @single_rank
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @pytest.mark.usefixtures("srt_runtime")
 def test_fp32_encoder_keeps_the_fused_residual_norm_on_cuda():
     with set_default_torch_dtype(torch.float32):

@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors.torch import save_file
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 
 from sglang.multimodal_gen.configs.models.dits.ideogram import (
@@ -82,6 +83,12 @@ from sglang.multimodal_gen.runtime.models.dits.ideogram import (
 from sglang.multimodal_gen.runtime.models.encoders.ideogram import (
     IdeogramQwen3VLTextEncoder,
 )
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
+    Qwen3VLForConditionalGeneration,
+)
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    Qwen3VLTextModel,
+)
 from sglang.multimodal_gen.runtime.pipelines.ideogram import (
     Ideogram4FastPipeline,
     _resolve_ideogram4_distilled_components_path,
@@ -107,6 +114,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
+from sglang.multimodal_gen.runtime.post_training.weights_updater import (
+    WeightsUpdater,
+    _load_weights_into_module,
+    _update_with_module_loader,
+)
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
 
 
@@ -1937,3 +1949,318 @@ def test_ideogram_text_encoder_runs_weight_only_fp8_projections():
         assert isinstance(projection, WeightOnlyFP8RowParallelLinear)
         assert projection.input_is_parallel
         assert not projection.reduce_results
+
+
+def _offloaded_tp2_rank1_ideogram_fp8_encoder():
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
+    encoder = IdeogramQwen3VLTextEncoder.__new__(IdeogramQwen3VLTextEncoder)
+    torch.nn.Module.__init__(encoder)
+    encoder._uses_bitsandbytes_4bit = False
+    encoder._uses_weight_only_fp8 = True
+
+    layer = torch.nn.Module()
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.qkv_proj = torch.nn.Module()
+    layer.self_attn.qkv_proj.q_proj = WeightOnlyFP8ColumnParallelLinear(
+        8, 16, bias=False, gather_output=False, tp_group=tp_group
+    )
+    layer.self_attn.o_proj = torch.nn.Module()
+    layer.self_attn.o_proj.o_proj = WeightOnlyFP8RowParallelLinear(
+        16,
+        8,
+        bias=False,
+        input_is_parallel=True,
+        reduce_results=False,
+        tp_group=tp_group,
+    )
+    layer.mlp = torch.nn.Module()
+    layer.mlp.gate_up_proj = torch.nn.Module()
+    layer.mlp.gate_up_proj.weight = torch.nn.Parameter(
+        torch.zeros(16, 8), requires_grad=False
+    )
+
+    encoder.language_model = torch.nn.Module()
+    encoder.language_model.layers = torch.nn.ModuleList([layer])
+
+    # layerwise offload keeps the rank-local tensors on CPU behind (1,) placeholders
+    cpu_weights = {
+        name: torch.zeros_like(param.data) for name, param in encoder.named_parameters()
+    }
+    for param in encoder.parameters():
+        param.data = torch.empty((1,), dtype=param.dtype)
+
+    def update_cpu_weights(weights):
+        updated = set()
+        for name, tensor in weights.items():
+            if name in cpu_weights:
+                assert cpu_weights[name].shape == tensor.shape
+                assert cpu_weights[name].dtype == tensor.dtype
+                cpu_weights[name].copy_(tensor)
+                updated.add(name)
+        return updated
+
+    encoder.layerwise_offload_managers = [
+        SimpleNamespace(
+            enabled=True,
+            get_cpu_weight=cpu_weights.get,
+            cpu_weight_is_writable=lambda name: True,
+            update_cpu_weights=update_cpu_weights,
+        )
+    ]
+    return encoder, cpu_weights
+
+
+def test_ideogram_fp8_tp2_rank_local_and_full_width_updates():
+    encoder, cpu_weights = _offloaded_tp2_rank1_ideogram_fp8_encoder()
+    params = dict(encoder.named_parameters())
+    q_scale_param = "language_model.layers.0.self_attn.qkv_proj.q_proj.weight_scale"
+    q_weight_param = "language_model.layers.0.self_attn.qkv_proj.q_proj.weight"
+    o_weight_param = "language_model.layers.0.self_attn.o_proj.o_proj.weight"
+
+    assert (
+        encoder.checkpoint_parameter_name(
+            "language_model.layers.0.self_attn.q_proj.weight_scale", params
+        )
+        == q_scale_param
+    )
+    assert (
+        encoder.checkpoint_parameter_name(
+            "language_model.layers.0.self_attn.o_proj.weight", params
+        )
+        == o_weight_param
+    )
+    # fused shards and ignored checkpoint keys must stay on the loader path
+    assert (
+        encoder.checkpoint_parameter_name(
+            "language_model.layers.0.mlp.gate_proj.weight", params
+        )
+        is None
+    )
+    assert (
+        encoder.checkpoint_parameter_name("visual.patch_embed.proj.weight", params)
+        is None
+    )
+    assert (
+        encoder.checkpoint_parameter_name("language_model.rotary_emb.inv_freq", params)
+        is None
+    )
+
+    # rank 1 receives its own rank-local shard under checkpoint names: no second narrow
+    rank1_scale = torch.arange(1, 9, dtype=torch.float32)
+    rank1_q_weight = (
+        torch.arange(64, dtype=torch.float32).reshape(8, 8).to(FP8_WEIGHT_DTYPE)
+    )
+    rank1_o_weight = (
+        torch.arange(64, 128, dtype=torch.float32).reshape(8, 8).to(FP8_WEIGHT_DTYPE)
+    )
+    _load_weights_into_module(
+        encoder,
+        iter(
+            [
+                ("language_model.layers.0.self_attn.q_proj.weight_scale", rank1_scale),
+                ("language_model.layers.0.self_attn.q_proj.weight", rank1_q_weight),
+                ("language_model.layers.0.self_attn.o_proj.weight", rank1_o_weight),
+            ]
+        ),
+    )
+    assert torch.equal(cpu_weights[q_scale_param], rank1_scale)
+    assert torch.equal(cpu_weights[q_weight_param], rank1_q_weight)
+    assert torch.equal(cpu_weights[o_weight_param], rank1_o_weight)
+
+    # full-width checkpoint tensors still shard through the FP8 weight_loader
+    full_scale = torch.arange(101, 117, dtype=torch.float32)
+    full_q_weight = (
+        torch.arange(128, dtype=torch.float32).reshape(16, 8).to(FP8_WEIGHT_DTYPE)
+    )
+    full_o_weight = (
+        torch.arange(128, dtype=torch.float32).reshape(8, 16).to(FP8_WEIGHT_DTYPE)
+    )
+    _load_weights_into_module(
+        encoder,
+        iter(
+            [
+                ("language_model.layers.0.self_attn.q_proj.weight_scale", full_scale),
+                ("language_model.layers.0.self_attn.q_proj.weight", full_q_weight),
+                ("language_model.layers.0.self_attn.o_proj.weight", full_o_weight),
+            ]
+        ),
+    )
+    assert torch.equal(cpu_weights[q_scale_param], full_scale[8:])
+    assert torch.equal(cpu_weights[q_weight_param], full_q_weight[8:])
+    assert torch.equal(cpu_weights[o_weight_param], full_o_weight[:, 8:])
+
+
+def test_qwen3vl_split_projection_tp2_rank_local_update_and_tied_head_guard():
+    tp_group = SimpleNamespace(world_size=2, rank_in_group=1)
+
+    text_model = Qwen3VLTextModel.__new__(Qwen3VLTextModel)
+    torch.nn.Module.__init__(text_model)
+    layer = torch.nn.Module()
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.qkv_proj = torch.nn.Module()
+    layer.self_attn.qkv_proj.q_proj = WeightOnlyFP8ColumnParallelLinear(
+        8, 16, bias=False, gather_output=False, tp_group=tp_group
+    )
+    layer.mlp = torch.nn.Module()
+    layer.mlp.gate_up_proj = torch.nn.Module()
+    layer.mlp.gate_up_proj.weight = torch.nn.Parameter(
+        torch.zeros(16, 8), requires_grad=False
+    )
+    text_model.layers = torch.nn.ModuleList([layer])
+    text_model.embed_tokens = torch.nn.Module()
+    text_model.embed_tokens.weight = torch.nn.Parameter(
+        torch.zeros(4, 8), requires_grad=False
+    )
+
+    text_params = dict(text_model.named_parameters())
+    assert (
+        text_model.checkpoint_parameter_name(
+            "layers.0.self_attn.q_proj.weight_scale", text_params
+        )
+        == "layers.0.self_attn.qkv_proj.q_proj.weight_scale"
+    )
+    assert (
+        text_model.checkpoint_parameter_name(
+            "layers.0.mlp.gate_proj.weight", text_params
+        )
+        is None
+    )
+
+    rank1_scale = torch.arange(1, 9, dtype=torch.float32)
+    _load_weights_into_module(
+        text_model,
+        iter([("layers.0.self_attn.q_proj.weight_scale", rank1_scale)]),
+    )
+    assert torch.equal(layer.self_attn.qkv_proj.q_proj.weight_scale, rank1_scale)
+
+    # wrapped in Qwen3VLForConditionalGeneration with a tied lm_head copy
+    vlm = Qwen3VLForConditionalGeneration.__new__(Qwen3VLForConditionalGeneration)
+    torch.nn.Module.__init__(vlm)
+    vlm._lm_head_from_embedding = True
+    vlm.model = torch.nn.Module()
+    vlm.model.language_model = text_model
+    vlm.lm_head = torch.nn.Linear(8, 4, bias=False)
+    vlm.lm_head.weight.data.zero_()
+
+    next_scale = torch.arange(11, 19, dtype=torch.float32)
+    new_embed = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    _load_weights_into_module(
+        vlm,
+        iter(
+            [
+                (
+                    "model.language_model.layers.0.self_attn.q_proj.weight_scale",
+                    next_scale,
+                ),
+                ("model.language_model.embed_tokens.weight", new_embed),
+            ]
+        ),
+    )
+    assert torch.equal(layer.self_attn.qkv_proj.q_proj.weight_scale, next_scale)
+    # updates_need_full_tensor keeps the tied lm_head synced through load_weights
+    assert torch.equal(text_model.embed_tokens.weight, new_embed)
+    assert torch.equal(vlm.lm_head.weight, new_embed)
+
+
+def _ideogram_4bit_encoder_with_sentinel():
+    encoder = IdeogramQwen3VLTextEncoder.__new__(IdeogramQwen3VLTextEncoder)
+    torch.nn.Module.__init__(encoder)
+    encoder._uses_bitsandbytes_4bit = True
+    encoder._uses_weight_only_fp8 = False
+
+    layer = torch.nn.Module()
+    layer.self_attn = torch.nn.Module()
+    layer.self_attn.qkv_proj = torch.nn.Module()
+    layer.self_attn.qkv_proj.q_proj = torch.nn.Module()
+    initial_bytes = torch.tensor([[11], [22], [33], [44]], dtype=torch.uint8)
+    quant_state = object()
+    param = torch.nn.Parameter(initial_bytes.clone(), requires_grad=False)
+    param.use_bitsandbytes_4bit = True
+    param.bnb_quant_state = quant_state
+    layer.self_attn.qkv_proj.q_proj.weight = param
+
+    encoder.language_model = torch.nn.Module()
+    encoder.language_model.layers = torch.nn.ModuleList([layer])
+    return encoder, param, initial_bytes, quant_state
+
+
+def test_ideogram_4bit_rejects_tensor_and_disk_weight_updates_before_mutation(tmp_path):
+    encoder, param, initial_bytes, quant_state = _ideogram_4bit_encoder_with_sentinel()
+    transformer = torch.nn.Module()
+    transformer.register_parameter(
+        "probe", torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+    )
+    original_dir = tmp_path / "orig"
+    original_dir.mkdir()
+    pipeline = SimpleNamespace(
+        modules={"transformer": transformer, "text_encoder": encoder},
+        model_path=str(original_dir),
+    )
+    updater = WeightsUpdater(pipeline)
+
+    exact_name = "language_model.layers.0.self_attn.qkv_proj.q_proj.weight"
+    checkpoint_name = "language_model.layers.0.self_attn.q_proj.weight"
+    replacement = torch.full_like(initial_bytes, 99)
+
+    # tensor update with exact parameter name and matching local shape must not take write_local
+    ok, message = updater.update_weights_from_tensor(
+        [(exact_name, replacement)],
+        target_modules=["text_encoder"],
+    )
+    assert not ok
+    assert "bitsandbytes 4-bit Ideogram" in message
+    assert torch.equal(param.data, initial_bytes)
+    assert param.bnb_quant_state is quant_state
+
+    # multi-module tensor update with checkpoint alias must reject before touching transformer
+    ok, message = updater.update_weights_from_tensor(
+        {
+            "transformer": [("probe", torch.ones(2))],
+            "text_encoder": [(checkpoint_name, replacement)],
+        },
+        target_modules=["transformer", "text_encoder"],
+    )
+    assert not ok
+    assert "bitsandbytes 4-bit Ideogram" in message
+    assert torch.equal(transformer.probe.data, torch.zeros(2))
+    assert torch.equal(param.data, initial_bytes)
+    assert param.bnb_quant_state is quant_state
+
+    # direct helper calls also reject before choosing local copy vs loader
+    with pytest.raises(NotImplementedError, match="bitsandbytes 4-bit Ideogram"):
+        _load_weights_into_module(encoder, iter([(exact_name, replacement)]))
+    with pytest.raises(NotImplementedError, match="bitsandbytes 4-bit Ideogram"):
+        _update_with_module_loader(encoder, iter([(exact_name, replacement)]))
+    assert torch.equal(param.data, initial_bytes)
+    assert param.bnb_quant_state is quant_state
+
+    # disk update rejects upfront before writing earlier modules or starting rollback
+    new_checkpoint = tmp_path / "new"
+    (new_checkpoint / "transformer").mkdir(parents=True)
+    (new_checkpoint / "text_encoder").mkdir(parents=True)
+    save_file(
+        {"probe": torch.ones(2)}, new_checkpoint / "transformer" / "model.safetensors"
+    )
+    save_file(
+        {exact_name: replacement},
+        new_checkpoint / "text_encoder" / "model.safetensors",
+    )
+    with patch.object(
+        updater, "_rollback", side_effect=AssertionError("rollback should not run")
+    ):
+        ok, message = updater.update_weights_from_disk(str(new_checkpoint))
+    assert not ok
+    assert "bitsandbytes 4-bit Ideogram" in message
+    assert torch.equal(transformer.probe.data, torch.zeros(2))
+    assert torch.equal(param.data, initial_bytes)
+    assert param.bnb_quant_state is quant_state
+    assert pipeline.model_path == str(original_dir)
+
+    # targeting only the transformer still succeeds when text_encoder is 4-bit
+    ok, _ = updater.update_weights_from_disk(
+        str(new_checkpoint), target_modules=["transformer"]
+    )
+    assert ok
+    assert torch.equal(transformer.probe.data, torch.ones(2))
+    assert torch.equal(param.data, initial_bytes)
+    assert param.bnb_quant_state is quant_state

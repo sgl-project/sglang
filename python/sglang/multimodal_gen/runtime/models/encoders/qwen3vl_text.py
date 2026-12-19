@@ -515,6 +515,12 @@ class Qwen3VLTextModel(Qwen3LLMModel):
             last_hidden_state=last_hidden_state, hidden_states=hidden_states
         )
 
+    def checkpoint_parameter_name(self, name: str, params: Mapping) -> str | None:
+        """The parameter of ``params`` a checkpoint tensor fills whole, or None
+        when it is a shard of one."""
+        target, shard_id = srt_text_param_name(params, name)
+        return target if shard_id is None and target in params else None
+
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], params: Mapping | None = None
     ) -> set[str]:
