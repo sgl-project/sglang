@@ -13,7 +13,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-from sglang.srt.utils.device import get_device_core_count
+from sglang.srt.environ import envs
+from sglang.srt.utils.device import get_device_core_count, is_gfx95_supported
 
 
 def _require_entry_contiguous(
@@ -851,6 +852,125 @@ def fused_conv_window_scatter_multi(
     )
 
 
+_CONV_V3_BLOCK = 2048
+_CONV_V3_WARPS = 4
+
+
+@triton.jit
+def _conv_v3_row(src_ptr, dst_ptr, layer, src_idx, step_idx, dst_idx, s_l, s_r, s_s, d_l, d_r, c,
+                 E: tl.constexpr, BLOCK: tl.constexpr, WHOLE: tl.constexpr):  # fmt: skip
+    """One (layer, request) row of E contiguous bf16 values: all of it (WHOLE) or its chunk c of BLOCK values."""
+    src = src_ptr + layer * s_l + src_idx * s_r + step_idx * s_s
+    dst = dst_ptr + layer * d_l + dst_idx * d_r
+    if WHOLE:
+        for c0 in tl.static_range(0, E, BLOCK):
+            e = c0 + tl.arange(0, BLOCK)
+            m = e < E
+            tl.store(dst + e, tl.load(src + e, mask=m), mask=m)
+    else:
+        e = c * BLOCK + tl.arange(0, BLOCK)
+        m = e < E
+        tl.store(dst + e, tl.load(src + e, mask=m), mask=m)
+
+
+@triton.jit
+def _conv_window_scatter_v3_kernel(
+    S0, S1, S2, S3, S4, S5, D0, D1, D2, D3, D4, D5,
+    sl0, sr0, ss0, dl0, dr0, sl1, sr1, ss1, dl1, dr1, sl2, sr2, ss2, dl2, dr2,
+    sl3, sr3, ss3, dl3, dr3, sl4, sr4, ss4, dl4, dr4, sl5, sr5, ss5, dl5, dr5,
+    idx1_ptr, step1_ptr, idx2_ptr, step2_ptr, n1, n2, src_req_size, src_step_size, dst_req_size,
+    EK: tl.constexpr, ES: tl.constexpr, BLOCK: tl.constexpr, HAS2: tl.constexpr,
+):  # fmt: skip
+    """grid (max(n1, n2), layers, 1 + 2 * ceil(ES / BLOCK)): program (b, layer, z) commits request b of each index set; z 0 copies the
+    four EK-wide types whole, z 1.. the two ES-wide types in BLOCK chunks. Bounds as _fused_conv_window_scatter_multi_kernel."""
+    b = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
+    z = tl.program_id(2)
+    NCH: tl.constexpr = (ES + BLOCK - 1) // BLOCK
+    for s in tl.static_range(2 if HAS2 else 1):
+        if s == 0:
+            n = n1
+            idx_ptr = idx1_ptr
+            step_ptr = step1_ptr
+        else:
+            n = n2
+            idx_ptr = idx2_ptr
+            step_ptr = step2_ptr
+        if b < n:
+            step_idx = tl.load(step_ptr + b).to(tl.int64)
+            dst_idx = tl.load(idx_ptr + b).to(tl.int64)
+            if (step_idx >= 0) & (dst_idx >= 0) & (dst_idx < dst_req_size) & (b < src_req_size) & (step_idx < src_step_size):
+                if z == 0:
+                    _conv_v3_row(S0, D0, layer, b, step_idx, dst_idx, sl0, sr0, ss0, dl0, dr0, 0, EK, BLOCK, True)
+                    _conv_v3_row(S1, D1, layer, b, step_idx, dst_idx, sl1, sr1, ss1, dl1, dr1, 0, EK, BLOCK, True)
+                    _conv_v3_row(S2, D2, layer, b, step_idx, dst_idx, sl2, sr2, ss2, dl2, dr2, 0, EK, BLOCK, True)
+                    _conv_v3_row(S3, D3, layer, b, step_idx, dst_idx, sl3, sr3, ss3, dl3, dr3, 0, EK, BLOCK, True)
+                elif z <= NCH:
+                    _conv_v3_row(S4, D4, layer, b, step_idx, dst_idx, sl4, sr4, ss4, dl4, dr4, z - 1, ES, BLOCK, False)
+                else:
+                    _conv_v3_row(S5, D5, layer, b, step_idx, dst_idx, sl5, sr5, ss5, dl5, dr5, z - 1 - NCH, ES, BLOCK, False)
+
+
+def _conv_v3_eligible(pairs) -> bool:
+    """On top of _conv_multi_eligible: six types, the first four one width and the last two another (Inkling-2's K/V and stream
+    convs), every window row-contiguous like its conv-state row."""
+    if len(pairs) != 6:
+        return False
+    widths = [dst.shape[3] for dst, _ in pairs]
+    if len(set(widths[:4])) != 1 or len(set(widths[4:])) != 1 or len({dst.shape[2] for dst, _ in pairs}) != 1:
+        return False
+    return all(src.stride(4) == 1 and src.stride(3) == src.shape[4] for _, src in pairs)
+
+
+def fused_conv_window_scatter_v3(
+    pairs,
+    dst_indices_raw: torch.Tensor,
+    step_indices_raw: torch.Tensor,
+    dst_indices2_raw: torch.Tensor | None = None,
+    step_indices2_raw: torch.Tensor | None = None,
+) -> None:
+    """fused_conv_window_scatter_multi's contract (same pairs, index sets and bounds) with the g4 v3 kernel; pairs must pass
+    _conv_multi_eligible and _conv_v3_eligible."""
+    n1 = step_indices_raw.shape[0]
+    n2 = 0 if step_indices2_raw is None else step_indices2_raw.shape[0]
+    if n1 + n2 == 0:
+        return
+    idx1 = dst_indices_raw.contiguous()
+    st1 = step_indices_raw.contiguous()
+    if n2 > 0:
+        idx2 = dst_indices2_raw.contiguous()
+        st2 = step_indices2_raw.contiguous()
+    else:
+        idx2, st2 = idx1, st1
+    strides = []
+    for dst, src in pairs:
+        strides += [src.stride(0), src.stride(1), src.stride(2), dst.stride(0), dst.stride(1)]
+    dst0, src0 = pairs[0]
+    ek = dst0.shape[2] * dst0.shape[3]
+    es = pairs[4][0].shape[2] * pairs[4][0].shape[3]
+    nch = triton.cdiv(es, _CONV_V3_BLOCK)
+    grid = (max(n1, n2), dst0.shape[0], 1 + 2 * nch)
+    _conv_window_scatter_v3_kernel[grid](
+        *[src for _, src in pairs],
+        *[dst for dst, _ in pairs],
+        *strides,
+        idx1,
+        st1,
+        idx2,
+        st2,
+        n1,
+        n2,
+        src0.shape[1],
+        src0.shape[2],
+        dst0.shape[1],
+        EK=ek,
+        ES=es,
+        BLOCK=_CONV_V3_BLOCK,
+        HAS2=n2 > 0,
+        num_warps=_CONV_V3_WARPS,
+    )
+
+
 def scatter_mamba_states_after_mtp_verify(
     mamba_caches,
     state_indices_tensor: torch.Tensor,
@@ -919,6 +1039,19 @@ def scatter_conv_windows_after_mtp_verify(
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
     if src_indices_raw is None and _conv_multi_eligible(pairs):
+        if (
+            envs.SGLANG_INKLING2_CONV_SCATTER_V3.get()
+            and is_gfx95_supported()
+            and _conv_v3_eligible(pairs)
+        ):
+            fused_conv_window_scatter_v3(
+                pairs,
+                state_indices_tensor,
+                last_correct_step_indices,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
+            return
         fused_conv_window_scatter_multi(
             pairs,
             state_indices_tensor,

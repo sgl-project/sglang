@@ -20,6 +20,7 @@ try:
         _conv_multi_eligible,
         _require_entry_contiguous,
         fused_conv_window_scatter_multi,
+        fused_conv_window_scatter_v3,
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
         scatter_mamba_states_after_mtp_verify,
@@ -29,6 +30,7 @@ try:
 except Exception as e:  # pragma: no cover
     _require_entry_contiguous = None
     fused_conv_window_scatter_multi = None
+    fused_conv_window_scatter_v3 = None
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
     scatter_mamba_states_after_mtp_verify = None
@@ -609,6 +611,28 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
 
     def test_multi_type_with_track_set(self):
         self._run(num_types=2, n2=4)
+
+    @unittest.skipUnless(torch.version.hip, "requires ROCm")
+    def test_rowwise_conv_scatter_matches_multi_with_tracking(self):
+        device = DEVICE
+        dtype = torch.bfloat16
+        torch.manual_seed(17)
+        pairs = [
+            (
+                torch.randn(2, 8, 3, width, dtype=dtype, device=device),
+                torch.randn(2, 4, 3, 3, width, dtype=dtype, device=device),
+            )
+            for width in (128, 128, 128, 128, 4608, 4608)
+        ]
+        expected = [(dst.clone(), src) for dst, src in pairs]
+        commit = torch.tensor([1, 5, 8, -1], device=device)
+        steps = torch.tensor([0, 2, 1, 0], device=device)
+        track = torch.tensor([4, 0, 7, 6, 0], device=device)
+        track_steps = torch.tensor([2, -1, 3, 1, 1], device=device)
+        fused_conv_window_scatter_multi(expected, commit, steps, track, track_steps)
+        fused_conv_window_scatter_v3(pairs, commit, steps, track, track_steps)
+        for (actual, _), (reference, _) in zip(pairs, expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 @unittest.skipUnless(
