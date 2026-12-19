@@ -3896,7 +3896,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 # XPU "gelu" uses the tanh approximation.
                 activation=(
                     "gelu"
-                    if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
+                    if moe_runner_config.activation == "gelu_tanh"
                     else moe_runner_config.activation
                 ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,

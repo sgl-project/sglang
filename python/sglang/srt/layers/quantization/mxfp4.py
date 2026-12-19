@@ -2129,7 +2129,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 use_mxfp4_w4a16=True,
                 w1_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,
-                activation=moe_runner_config.activation,
+                activation=(
+                    "gelu"
+                    if moe_runner_config.activation == "gelu_tanh"
+                    else moe_runner_config.activation
+                ),
                 routed_scaling_factor=moe_runner_config.routed_scaling_factor,
                 # GPT-OSS clamped swiglu: gate*sigmoid(gate*alpha)*(up+1). Passing
                 # gemm1_alpha selects it, and gemm1_limit is required with it.

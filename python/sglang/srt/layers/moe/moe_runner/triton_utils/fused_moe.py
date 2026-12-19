@@ -1397,7 +1397,11 @@ def fused_moe(
             # These were previously dropped, which silently computed a plain
             # silu*up for GPT-OSS-style experts instead of the clamped
             # gate*sigmoid(gate*alpha)*(up+1) the config asks for.
-            activation=moe_runner_config.activation,
+            activation=(
+                "gelu"
+                if moe_runner_config.activation == "gelu_tanh"
+                else moe_runner_config.activation
+            ),
             routed_scaling_factor=moe_runner_config.routed_scaling_factor,
             gemm1_alpha=moe_runner_config.gemm1_alpha,
             gemm1_limit=moe_runner_config.gemm1_clamp_limit,
