@@ -478,6 +478,14 @@ class TestSamplingParamsVerify(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "Only one of"):
                     sp.verify(self.VOCAB_SIZE)
 
+    def test_min_new_tokens_with_grammar(self):
+        for grammar, value in self.GRAMMAR_VALUES.items():
+            with self.subTest(grammar=grammar):
+                sp = self._make(min_new_tokens=1, **{grammar: value})
+                with self.assertRaisesRegex(ValueError, "min_new_tokens"):
+                    sp.verify(self.VOCAB_SIZE)
+                self._make(min_new_tokens=1, **{grammar: ""}).verify(self.VOCAB_SIZE)
+
     def test_single_grammar_valid(self):
         """Test that each grammar constraint is valid on its own."""
         for grammar, value in self.GRAMMAR_VALUES.items():
