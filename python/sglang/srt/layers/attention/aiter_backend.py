@@ -835,6 +835,7 @@ class AiterAttnBackend(AttentionBackend):
         skip_prefill: bool = False,
         kv_indptr_buf: Optional[torch.Tensor] = None,
         topk: int = 1,
+        force_unified_attention: bool = False,
     ):
         super().__init__()
         # Lazy import to avoid the initialization of cuda context
@@ -1024,7 +1025,7 @@ class AiterAttnBackend(AttentionBackend):
         )
         _require_untranslated_storage(model_runner.token_to_kv_pool, self.swa_kv_pool)
 
-        if self.use_sliding_window_kv_pool:
+        if self.use_sliding_window_kv_pool or force_unified_attention:
             self.use_triton_unified_attention = True
         else:
             self.use_triton_unified_attention = get_bool_env_var(
@@ -2039,6 +2040,24 @@ class AiterAttnBackend(AttentionBackend):
         )
         return o.view(-1, hq * d)
 
+    def _prefer_unified_attention_override(
+        self,
+        forward_mode: ForwardMode,
+        max_seqlen_q: int,
+        window_left: int,
+        layer: RadixAttention,
+        sinks,
+    ) -> bool:
+        return False
+
+    def _run_unified_attention(
+        self, *, forward_mode: ForwardMode, quantize_q_for_aiter: bool = False, **kwargs
+    ):
+        """Kernel dispatch seam; metadata and cache ownership stay in this backend."""
+        if quantize_q_for_aiter:
+            kwargs["q"], kwargs["q_descale"] = self._quantize_q_fp8(kwargs["q"])
+        return unified_attention(**kwargs)
+
     def _forward_extend_unified(
         self,
         q: torch.Tensor,
@@ -2114,6 +2133,13 @@ class AiterAttnBackend(AttentionBackend):
         if (
             self.muse_extend_fp8_q
             and (uni_window == (-1, -1) or swa_gluon)
+            and not self._prefer_unified_attention_override(
+                forward_batch.forward_mode,
+                self.forward_metadata.max_q_len,
+                uni_window[0],
+                layer,
+                sinks,
+            )
             and forward_batch.forward_mode == ForwardMode.EXTEND
             and forward_batch.spec_info is None
             and q_u.shape[0] >= _MUSE_EXTEND_FP8_MIN_Q
@@ -2200,7 +2226,8 @@ class AiterAttnBackend(AttentionBackend):
                 window=uni_window[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-        unified_attention(
+        self._run_unified_attention(
+            forward_mode=forward_batch.forward_mode,
             q=q_u,
             k=k_paged,
             v=v_paged,
@@ -4969,7 +4996,18 @@ class AiterAttnBackend(AttentionBackend):
             k_descale = layer.k_scale if layer.k_scale is not None else self.k_scale
             v_descale = layer.v_scale if layer.v_scale is not None else self.v_scale
 
-        if save_kv_cache and k is not None and self.muse_extend_fly_gfx1250:
+        if (
+            save_kv_cache
+            and k is not None
+            and self.muse_extend_fly_gfx1250
+            and not self._prefer_unified_attention_override(
+                forward_batch.forward_mode,
+                self.forward_metadata.max_q_len,
+                (layer.sliding_window_size or 0) - 1,
+                layer,
+                sinks,
+            )
+        ):
             o = self._muse_extend_fly(
                 q, k, v, layer, forward_batch, cache_loc, k_descale, v_descale, sinks
             )
@@ -5500,6 +5538,13 @@ class AiterAttnBackend(AttentionBackend):
                         self.muse_verify_kernels
                         and not layer.is_cross_attention
                         and layer.qk_head_dim == layer.v_head_dim == 64
+                        and not self._prefer_unified_attention_override(
+                            forward_batch.forward_mode,
+                            self.forward_metadata.max_q_len,
+                            window_size[0],
+                            layer,
+                            sinks,
+                        )
                         and _muse_verify_attention(
                             q_unified,
                             k_unified,
@@ -5531,7 +5576,8 @@ class AiterAttnBackend(AttentionBackend):
                     # signature num_query_heads_16/num_queries_per_kv_1). GQA head
                     # mapping here is identical to the proven decode path.
 
-                    unified_attention(
+                    self._run_unified_attention(
+                        forward_mode=forward_batch.forward_mode,
                         q=q_unified,
                         k=k_unified,
                         v=v_unified,
@@ -5658,7 +5704,8 @@ class AiterAttnBackend(AttentionBackend):
                     )
                 ):
                     return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-                unified_attention(
+                self._run_unified_attention(
+                    forward_mode=forward_batch.forward_mode,
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
                         -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -6140,6 +6187,13 @@ class AiterAttnBackend(AttentionBackend):
                         page_table = self.forward_metadata.swa_page_table
 
                 batch_max_kv_len = page_table.shape[1] * self.page_size
+                prefer_override = self._prefer_unified_attention_override(
+                    forward_batch.forward_mode,
+                    self.forward_metadata.max_q_len,
+                    window_size[0],
+                    layer,
+                    sinks,
+                )
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
                 # verify kernel (in-kernel tail alignment; static shapes, so
                 # the path is cuda-graph capture safe). Must run BEFORE the
@@ -6173,6 +6227,7 @@ class AiterAttnBackend(AttentionBackend):
                     return o
                 if (
                     self.use_muse_attention_paths
+                    and not prefer_override
                     and bs <= 8
                     and self.page_size == 16
                     and self.kv_cache_dtype == fp8_dtype
@@ -6208,11 +6263,9 @@ class AiterAttnBackend(AttentionBackend):
                         v_descale,
                     )
                     return o
-                q_descale = None
-                if self.kv_cache_dtype == fp8_dtype:
-                    q, q_descale = self._quantize_q_fp8(q)
-
-                unified_attention(
+                self._run_unified_attention(
+                    forward_mode=forward_batch.forward_mode,
+                    quantize_q_for_aiter=self.kv_cache_dtype == fp8_dtype,
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
                         -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -6230,7 +6283,7 @@ class AiterAttnBackend(AttentionBackend):
                     window_size=window_size,
                     block_table=page_table,
                     softcap=layer.logit_cap,
-                    q_descale=q_descale,
+                    q_descale=None,
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
