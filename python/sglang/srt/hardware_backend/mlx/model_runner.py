@@ -66,14 +66,18 @@ from sglang.srt.hardware_backend.mlx.sampling import (
     GREEDY_PARAMS,
     MlxLazyLogprobs,
     MlxLogprobSpec,
+    MlxPromptLogprobRows,
+    MlxPromptLogprobSpec,
     MlxSamplingParams,
     MlxStepLogprobs,
     all_greedy,
     compute_logprobs,
+    join_prompt_logprob_rows,
     lazy_logprob_arrays,
     sample_tokens,
     sanitize_logits,
     scale_by_temperature,
+    score_prompt_logprobs,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import (
@@ -100,6 +104,7 @@ class MlxPendingPrefill:
     req_pool_idx: int
     synced_offset: int
     lazy_logprobs: MlxLazyLogprobs | None = None
+    prompt_logprobs: MlxPromptLogprobRows | None = None
 
 
 @dataclass
@@ -118,6 +123,7 @@ class MlxPendingExtend:
     new_token_ids: list[int]
     new_synced_offset: int
     lazy_logprobs: MlxLazyLogprobs | None = None
+    prompt_logprobs: MlxPromptLogprobRows | None = None
 
 
 @dataclass
@@ -897,6 +903,7 @@ class MlxModelRunner:
         needs_logits: bool = True,
         logit_edit_row: mx.array | None = None,
         logprob_spec: MlxLogprobSpec | None = None,
+        prompt_logprob_spec: MlxPromptLogprobSpec | None = None,
     ) -> MlxPendingPrefill:
         """Queue a prefill forward pass without evaluating.
 
@@ -923,8 +930,14 @@ class MlxModelRunner:
         if self.disable_radix_cache:
             cache = self._acquire_cache()
             input_ids = mx.array([new_token_ids], dtype=mx.int32)
-            lazy_token, lazy_logprobs = self._forward_lazy_token(
-                input_ids, cache, needs_logits, req_id, logit_edit_row, logprob_spec
+            lazy_token, lazy_logprobs, prompt_logprobs = self._forward_lazy_token(
+                input_ids,
+                cache,
+                needs_logits,
+                req_id,
+                logit_edit_row,
+                logprob_spec,
+                prompt_logprob_spec,
             )
             return MlxPendingPrefill(
                 lazy_token=lazy_token,
@@ -934,6 +947,7 @@ class MlxModelRunner:
                 req_pool_idx=req_pool_idx,
                 synced_offset=0,
                 lazy_logprobs=lazy_logprobs,
+                prompt_logprobs=prompt_logprobs,
             )
 
         # A pool is required only where one can actually be read: a model with
@@ -984,8 +998,14 @@ class MlxModelRunner:
                 # allocated attention KV below.
                 cache = self._acquire_cache()
                 input_ids = mx.array([full_token_ids or new_token_ids], dtype=mx.int32)
-                lazy_token, lazy_logprobs = self._forward_lazy_token(
-                    input_ids, cache, needs_logits, req_id, logit_edit_row, logprob_spec
+                lazy_token, lazy_logprobs, prompt_logprobs = self._forward_lazy_token(
+                    input_ids,
+                    cache,
+                    needs_logits,
+                    req_id,
+                    logit_edit_row,
+                    logprob_spec,
+                    prompt_logprob_spec,
                 )
                 if new_slot_ids:
                     self._sync_new_kv_to_pool(cache, prefix_len, new_slot_ids)
@@ -997,21 +1017,27 @@ class MlxModelRunner:
                     req_pool_idx=req_pool_idx,
                     synced_offset=prefix_len + len(new_slot_ids),
                     lazy_logprobs=lazy_logprobs,
+                    prompt_logprobs=prompt_logprobs,
                 )
         else:
             cache = self._acquire_cache()
             pool_backed_attention = False
 
+        head_prompt_logprobs = None
         if run_token_ids:
             track_new_count = track_len - prefix_len if track_len is not None else None
             if track_new_count is not None and 0 < track_new_count < new_token_count:
                 # aux + SWA is rejected at init, so run_token_ids is
                 # new_token_ids on this branch.
                 input_ids = mx.array([new_token_ids[:track_new_count]], dtype=mx.int32)
-                # Cache side effects only — this intermediate forward's
-                # output is never read, so skip the head when possible.
-                if self._trunk_forward(input_ids, cache) is None:
-                    self.model(input_ids, cache=cache)
+                head_spec = None
+                if prompt_logprob_spec is not None:
+                    head_spec, prompt_logprob_spec = prompt_logprob_spec.split(
+                        new_token_count - track_new_count
+                    )
+                head_prompt_logprobs = self._forward_untracked_head(
+                    input_ids, cache, head_spec
+                )
                 self._store_tracked_auxiliary_state(req, cache, track_len)
                 if pool_backed_attention:
                     cache = self._materialize_pool_backed_attention(cache)
@@ -1028,8 +1054,14 @@ class MlxModelRunner:
                 c.offset = max(c.offset - 1, 0)
 
         input_ids = mx.array([extend_tokens], dtype=mx.int32)
-        lazy_token, lazy_logprobs = self._forward_lazy_token(
-            input_ids, cache, needs_logits, req_id, logit_edit_row, logprob_spec
+        lazy_token, lazy_logprobs, prompt_logprobs = self._forward_lazy_token(
+            input_ids,
+            cache,
+            needs_logits,
+            req_id,
+            logit_edit_row,
+            logprob_spec,
+            prompt_logprob_spec,
         )
 
         if track_len is not None and track_len == prefix_len + new_token_count:
@@ -1052,6 +1084,9 @@ class MlxModelRunner:
             req_pool_idx=req_pool_idx,
             synced_offset=prefix_len + len(new_slot_ids),
             lazy_logprobs=lazy_logprobs,
+            prompt_logprobs=join_prompt_logprob_rows(
+                head_prompt_logprobs, prompt_logprobs
+            ),
         )
 
     def prefill_finalize(self, pending: MlxPendingPrefill) -> int:
@@ -1079,6 +1114,7 @@ class MlxModelRunner:
         needs_logits: bool = True,
         logit_edit_row: mx.array | None = None,
         logprob_spec: MlxLogprobSpec | None = None,
+        prompt_logprob_spec: MlxPromptLogprobSpec | None = None,
     ) -> MlxPendingExtend:
         """Queue chunked-prefill continuation without evaluating.
 
@@ -1093,8 +1129,14 @@ class MlxModelRunner:
         cache = self._req_caches[req_id]
 
         input_ids = mx.array([new_token_ids], dtype=mx.int32)
-        lazy_token, lazy_logprobs = self._forward_lazy_token(
-            input_ids, cache, needs_logits, req_id, logit_edit_row, logprob_spec
+        lazy_token, lazy_logprobs, prompt_logprobs = self._forward_lazy_token(
+            input_ids,
+            cache,
+            needs_logits,
+            req_id,
+            logit_edit_row,
+            logprob_spec,
+            prompt_logprob_spec,
         )
 
         if not self.disable_radix_cache and new_slot_ids:
@@ -1111,6 +1153,7 @@ class MlxModelRunner:
             new_token_ids=list(new_token_ids),
             new_synced_offset=new_synced_offset,
             lazy_logprobs=lazy_logprobs,
+            prompt_logprobs=prompt_logprobs,
         )
 
     def extend_finalize(self, pending: MlxPendingExtend) -> int:
@@ -1151,27 +1194,56 @@ class MlxModelRunner:
         req_id: str,
         logit_edit_row: mx.array | None = None,
         logprob_spec: MlxLogprobSpec | None = None,
-    ) -> tuple[mx.array, MlxLazyLogprobs | None]:
-        """Forward one chunk, returning (lazy next-token, lazy logprobs).
+        prompt_logprob_spec: MlxPromptLogprobSpec | None = None,
+    ) -> tuple[mx.array, MlxLazyLogprobs | None, MlxPromptLogprobRows | None]:
+        """Forward one chunk: (lazy next-token, lazy logprobs, prompt logprobs).
 
-        Skips the logit head for discarded-output chunks when possible.
+        Skips the logit head for discarded-output chunks when possible. Prompt
+        logprobs are evaluated here, which evaluates the forward.
         """
-        if not needs_logits:
+        if not needs_logits and prompt_logprob_spec is None:
             hidden = self._trunk_forward(input_ids, cache)
             if hidden is not None:
-                return self._dummy_next_token(hidden), None
-            # Headless trunk unavailable: run the full model, but keep the
-            # discarded token on argmax — sampling here would consume RNG
-            # state and make final output depend on prefill chunking.
-            model_output = self.model(input_ids, cache=cache)
-            logits = self._extract_logits(model_output)
-            return mx.argmax(logits[:, -1, :], axis=-1), None
+                return self._dummy_next_token(hidden), None, None
         model_output = self.model(input_ids, cache=cache)
         logits = self._extract_logits(model_output)
+        prompt_logprobs = self._prompt_logprobs_of(logits, prompt_logprob_spec)
+        if not needs_logits:
+            # Keep the discarded token on argmax — sampling here would consume
+            # RNG state and make final output depend on prefill chunking.
+            return mx.argmax(logits[:, -1, :], axis=-1), None, prompt_logprobs
         edits = logit_edit_row[None, :] if logit_edit_row is not None else None
-        return self._select_tokens_with_logprobs(
+        token, lazy_logprobs = self._select_tokens_with_logprobs(
             logits[:, -1, :], [req_id], [cache], edits, logprob_spec
         )
+        return token, lazy_logprobs, prompt_logprobs
+
+    def _forward_untracked_head(
+        self,
+        input_ids: mx.array,
+        cache: list[Any],
+        prompt_logprob_spec: MlxPromptLogprobSpec | None,
+    ) -> MlxPromptLogprobRows | None:
+        """Forward the tokens before an auxiliary-state track point.
+
+        Run for the cache writes; the logit head runs only when prompt
+        logprobs are read from these positions.
+        """
+        if prompt_logprob_spec is None:
+            if self._trunk_forward(input_ids, cache) is None:
+                self.model(input_ids, cache=cache)
+            return None
+        logits = self._extract_logits(self.model(input_ids, cache=cache))
+        return self._prompt_logprobs_of(logits, prompt_logprob_spec)
+
+    @staticmethod
+    def _prompt_logprobs_of(
+        logits: mx.array, spec: MlxPromptLogprobSpec | None
+    ) -> MlxPromptLogprobRows | None:
+        """Prompt logprobs of the spec's positions, the last ones of ``logits``."""
+        if spec is None:
+            return None
+        return score_prompt_logprobs(logits[0, -len(spec.target_ids) :], spec)
 
     def _select_tokens_with_logprobs(
         self,

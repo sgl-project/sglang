@@ -4281,17 +4281,22 @@ class Scheduler(
             req.logprob.token_ids_logprob_rows = recv_req.token_ids_logprob_rows
 
         if (
-            get_device().mlx_enable_sampling
+            use_mlx()
             and req.return_logprob
             and 0 <= req.logprob_start_len < len(req.origin_input_ids)
+            and (
+                req.logprob.token_ids_logprob_rows is not None
+                or req.logprob.input_candidate_selector is not None
+                or req.token_indices_to_pool is not None
+                or req.multi_item_delimiter_indices is not None
+            )
         ):
-            # The MLX sampling path computes output logprobs only; the
-            # prefill result carries no input_token_logprobs, so letting
-            # this through would crash output processing.
+            # MLX scores every prompt position against the next prompt token;
+            # these variants read other rows, so output processing would crash.
             error_msg = (
-                "Prompt input logprobs (logprob_start_len) are not supported "
-                "on the MLX sampling path; omit logprob_start_len to get "
-                "output logprobs."
+                "On MLX, prompt input logprobs (logprob_start_len) do not support "
+                "token_ids_logprob_rows, input candidate selectors or "
+                "position-based scoring."
             )
             req.logprob_start_len = -1
             req.set_finish_with_abort(error_msg)
