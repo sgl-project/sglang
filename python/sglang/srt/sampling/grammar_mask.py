@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import torch
 
@@ -110,7 +110,7 @@ def _traverse_tree_dfs(
 
         if curr != 0:
             current_token = draft_tokens[curr]
-            if vocab_size and current_token >= vocab_size:
+            if current_token < 0 or (vocab_size and current_token >= vocab_size):
                 curr = sibling
                 continue
 
@@ -200,12 +200,103 @@ def traverse_tree(
     )
 
 
+class _VocabMaskSlot:
+    """One host staging buffer in a ring pool, fenced by its H2D copy event."""
+
+    __slots__ = ("mask", "fill_value", "dirty_ranges", "copy_done_event")
+
+    def __init__(self) -> None:
+        self.mask: Optional[torch.Tensor] = None
+        self.fill_value: int | bool = -1
+        self.dirty_ranges: List[Tuple[int, int]] = []
+        self.copy_done_event: Any = None
+
+    def prepare(
+        self,
+        grammar: BaseGrammarObject,
+        vocab_size: int,
+        total_rows: int,
+    ) -> Optional[torch.Tensor]:
+        if self.copy_done_event is not None:
+            self.copy_done_event.synchronize()
+        if self.mask is None or self.mask.shape[0] < total_rows:
+            prev_cap = 0 if self.mask is None else int(self.mask.shape[0])
+            new_cap = max(total_rows, 256 if prev_cap == 0 else prev_cap * 2)
+            self.mask = grammar.allocate_vocab_mask(
+                vocab_size=vocab_size,
+                batch_size=new_cap,
+                device="cpu",
+            )
+            if self.mask is None:
+                self.dirty_ranges.clear()
+                return None
+            sample = self.mask[0, 0].item()
+            self.fill_value = (
+                bool(sample) if self.mask.dtype == torch.bool else int(sample)
+            )
+            self.dirty_ranges.clear()
+        elif self.dirty_ranges:
+            for start_row, end_row in self.dirty_ranges:
+                self.mask[start_row:end_row].fill_(self.fill_value)
+            self.dirty_ranges.clear()
+        return self.mask[:total_rows]
+
+    def record_copy(self, target_device: torch.device) -> None:
+        if target_device.type == "cpu":
+            return
+        dev_mod = torch.get_device_module(target_device)
+        if self.copy_done_event is None:
+            self.copy_done_event = dev_mod.Event()
+        self.copy_done_event.record(dev_mod.current_stream(target_device))
+
+
+class _SpecVocabMaskPool:
+    """Ring pool of reusable pinned host vocab masks for speculative verify."""
+
+    NUM_SLOTS = 3
+
+    def __init__(self) -> None:
+        self._rings: dict[Tuple[Any, ...], Tuple[int, List[_VocabMaskSlot]]] = {}
+
+    def acquire(
+        self,
+        grammar: BaseGrammarObject,
+        vocab_size: int,
+        total_rows: int,
+    ) -> Tuple[_VocabMaskSlot, Optional[torch.Tensor]]:
+        inner_grammar = getattr(grammar, "grammar", None)
+        llg_tok = getattr(grammar, "llguidance_tokenizer", None)
+        key = (
+            type(grammar),
+            type(inner_grammar) if inner_grammar is not None else None,
+            int(vocab_size),
+            getattr(llg_tok, "vocab_size", None),
+        )
+        entry = self._rings.get(key)
+        if entry is None:
+            slots = [_VocabMaskSlot() for _ in range(self.NUM_SLOTS)]
+            cursor = 0
+        else:
+            cursor, slots = entry
+        slot = slots[cursor]
+        self._rings[key] = ((cursor + 1) % self.NUM_SLOTS, slots)
+        return slot, slot.prepare(grammar, vocab_size, total_rows)
+
+    def clear(self) -> None:
+        self._rings.clear()
+
+
+_SPEC_VOCAB_MASK_POOL = _SpecVocabMaskPool()
+
+
 def _generate_token_bitmask(
     grammars: List[Optional[BaseGrammarObject]],
     retrieve_next_token_cpu: torch.Tensor,
     retrieve_next_sibling_cpu: torch.Tensor,
     draft_tokens_cpu: torch.Tensor,
     vocab_size: int,
+    *,
+    vocab_mask_slot: Optional[_VocabMaskSlot] = None,
 ) -> Tuple[Optional[torch.Tensor], Optional[BaseGrammarObject]]:
     num_draft_tokens = draft_tokens_cpu.shape[-1]
 
@@ -215,21 +306,29 @@ def _generate_token_bitmask(
     for i, req_grammar in enumerate(grammars):
         if req_grammar is not None:
             if allocate_token_bitmask is None:
-                allocate_token_bitmask = req_grammar.allocate_vocab_mask(
-                    vocab_size=vocab_size,
-                    batch_size=draft_tokens_cpu.numel(),
-                    device="cpu",
-                )
+                if vocab_mask_slot is not None:
+                    assert vocab_mask_slot.mask is not None
+                    allocate_token_bitmask = vocab_mask_slot.mask[
+                        : draft_tokens_cpu.numel()
+                    ]
+                else:
+                    allocate_token_bitmask = req_grammar.allocate_vocab_mask(
+                        vocab_size=vocab_size,
+                        batch_size=draft_tokens_cpu.numel(),
+                        device="cpu",
+                    )
             grammar = req_grammar
+            row_start = i * num_draft_tokens
+            row_end = (i + 1) * num_draft_tokens
+            if vocab_mask_slot is not None:
+                vocab_mask_slot.dirty_ranges.append((row_start, row_end))
             s = time.perf_counter()
             traverse_tree(
                 retrieve_next_token_cpu[i],
                 retrieve_next_sibling_cpu[i],
                 draft_tokens_cpu[i],
                 req_grammar,
-                allocate_token_bitmask[
-                    i * num_draft_tokens : (i + 1) * num_draft_tokens
-                ],
+                allocate_token_bitmask[row_start:row_end],
                 vocab_size=vocab_size,
             )
             tree_traverse_time = time.perf_counter() - s
@@ -252,14 +351,31 @@ def build_verify_grammar_mask(
     """Call after the target verify launch: the host work overlaps that forward.
     Under overlap, call it after the sampling barrier, which advances the FSM.
     """
+    resolved_tree = tree.resolve()
+    first_grammar = next((g for g in grammars if g is not None), None)
+    if first_grammar is None:
+        return None
+    slot, staged = _SPEC_VOCAB_MASK_POOL.acquire(
+        first_grammar,
+        vocab_size,
+        resolved_tree[2].numel(),
+    )
+    if staged is None:
+        return None
     vocab_mask, grammar = _generate_token_bitmask(
         grammars,
-        *tree.resolve(),
+        *resolved_tree,
         vocab_size,
+        vocab_mask_slot=slot,
     )
     if vocab_mask is None:
         return None
 
-    # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
-    vocab_mask = vocab_mask.to(device, non_blocking=True)
+    target_device = torch.device(device)
+    if target_device.type == "cpu":
+        vocab_mask = vocab_mask.clone()
+    else:
+        # non_blocking is safe: the bitmask is pinned and stream order precedes apply_vocab_mask.
+        vocab_mask = vocab_mask.to(target_device, non_blocking=True)
+        slot.record_copy(target_device)
     return GrammarMask(grammar, vocab_mask)
