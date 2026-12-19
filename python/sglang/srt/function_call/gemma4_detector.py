@@ -270,6 +270,8 @@ class Gemma4Detector(BaseFormatDetector):
         self.parsed_pos: int = 0
         self.is_inside_tool_call: bool = False
         self.current_func_name: Optional[str] = None
+        # Before a call is parsed, a non-"call:" body makes the marker literal.
+        self.call_parsed_in_block: bool = False
 
     @staticmethod
     def _extract_tool_calls(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -287,6 +289,15 @@ class Gemma4Detector(BaseFormatDetector):
             inner = text[
                 start + len(TOOL_CALL_START) : end if end != -1 else None
             ].lstrip(" \n\t")
+            # Only "call:..." (or its unclosed prefix) opens a block;
+            # otherwise the marker is literal text.
+            is_tool_call = inner.startswith("call:") or (
+                end == -1 and "call:".startswith(inner)
+            )
+            if not is_tool_call:
+                normal_text.append(TOOL_CALL_START)
+                search_from = start + len(TOOL_CALL_START)
+                continue
             if inner.startswith("call:"):
                 brace = inner.find("{")
                 if brace != -1:
@@ -371,6 +382,7 @@ class Gemma4Detector(BaseFormatDetector):
                     elif next_start == 0:
                         self.parsed_pos += len(self.tool_call_start_token)
                         self.is_inside_tool_call = True
+                        self.call_parsed_in_block = False
                         continue
                     else:
                         normal_text_chunks.append(current_slice[:next_start])
@@ -379,15 +391,59 @@ class Gemma4Detector(BaseFormatDetector):
                 else:
                     # Inside tool call block
 
-                    # Check for TOOL_CALL_END first
+                    # An empty block before any call is a literal mention.
                     if current_slice.startswith(self.tool_call_end_token):
+                        if not self.current_func_name and (
+                            not self.call_parsed_in_block
+                        ):
+                            normal_text_chunks.append(TOOL_CALL_START)
+                            self.is_inside_tool_call = False
+                            continue
                         self.parsed_pos += len(self.tool_call_end_token)
                         self.is_inside_tool_call = False
                         self.current_func_name = None
+                        self.call_parsed_in_block = False
                         continue
 
-                    if not self.current_func_name:
-                        # Skip leading whitespace
+                    if not self.current_func_name and (not self.call_parsed_in_block):
+                        # Same rule as _extract_tool_calls; whitespace stays
+                        # unconsumed for a literal marker.
+                        body = current_slice.lstrip(" \n\t")
+                        if not body:
+                            break
+                        if body.startswith(self.tool_call_end_token):
+                            normal_text_chunks.append(TOOL_CALL_START)
+                            self.is_inside_tool_call = False
+                            continue
+                        if body.startswith("call:"):
+                            brace_pos = body.find("{")
+                            if brace_pos == -1:
+                                # Incomplete call:name{
+                                break
+                            func_name = body[5:brace_pos]
+                            self.current_tool_id += 1
+                            self.current_func_name = func_name
+                            self.current_tool_name_sent = True
+                            calls.append(
+                                ToolCallItem(
+                                    tool_index=self.current_tool_id,
+                                    name=func_name,
+                                    parameters="",
+                                )
+                            )
+                            self.parsed_pos += (
+                                len(current_slice) - len(body) + brace_pos + 1
+                            )
+                            continue
+                        if "call:".startswith(
+                            body
+                        ) or self.tool_call_end_token.startswith(body):
+                            break
+                        normal_text_chunks.append(TOOL_CALL_START)
+                        self.is_inside_tool_call = False
+                        continue
+                    elif not self.current_func_name:
+                        # Skip junk after a parsed call, allowing another call.
                         if current_slice[0] in (" ", "\n", "\t"):
                             self.parsed_pos += 1
                             continue
@@ -444,12 +500,14 @@ class Gemma4Detector(BaseFormatDetector):
                         )
                         self.parsed_pos += consumed
                         self.current_func_name = None
+                        self.call_parsed_in_block = True
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
             logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
             # Reset parser state to prevent corruption
             self.is_inside_tool_call = False
             self.current_func_name = None
+            self.call_parsed_in_block = False
             self._buffer = ""
             self.parsed_pos = 0
 
@@ -462,8 +520,22 @@ class Gemma4Detector(BaseFormatDetector):
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         """Release text held while waiting for a possible opening marker."""
-        text = "" if self.is_inside_tool_call else self._buffer
+        if not self.is_inside_tool_call:
+            text = self._buffer
+        elif not self.current_func_name and not self.call_parsed_in_block:
+            # Drop a truncated call; release a held literal mention.
+            body = self._buffer.lstrip(" \n\t")
+            if body and not body.startswith("call:") and (not "call:".startswith(body)):
+                text = TOOL_CALL_START + self._buffer
+            else:
+                text = ""
+        else:
+            text = ""
         self._buffer = ""
+        self.parsed_pos = 0
+        self.is_inside_tool_call = False
+        self.current_func_name = None
+        self.call_parsed_in_block = False
         return StreamingParseResult(normal_text=text)
 
     def supports_structural_tag(self) -> bool:

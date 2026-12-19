@@ -5304,12 +5304,101 @@ class TestGemma4Detector(CustomTestCase):
         for text, expected_calls in [
             ("Sure. " + cut_off, 0),
             ("Sure. <|tool_call>call:get_we", 0),
+            ("Sure. <|tool_call>ca", 0),
+            ("Sure. <|tool_call>", 0),
             ("Sure. " + complete + cut_off, 1),
         ]:
             with self.subTest(text=text):
                 result = self.detector.detect_and_parse(text, self.tools)
                 self.assertEqual(result.normal_text, "Sure. ")
                 self.assertEqual(len(result.calls), expected_calls)
+
+    def test_detect_and_parse_keeps_literal_tool_call_marker_in_prose(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        for text, expected_text, expected_calls in [
+            (
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                0,
+            ),
+            (
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                0,
+            ),
+            (
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                0,
+            ),
+            (
+                "Use `<|tool_call>` for tools. " + complete,
+                "Use `<|tool_call>` for tools. ",
+                1,
+            ),
+        ]:
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.normal_text, expected_text)
+                self.assertEqual(len(result.calls), expected_calls)
+                if expected_calls:
+                    self.assertEqual(result.calls[0].name, "get_weather")
+
+    def test_streaming_keeps_literal_tool_call_marker_in_prose(self):
+        complete = '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|>'
+        weather = [("get_weather", {"location": "Tokyo"})]
+        for text, expected_text, expected_calls in [
+            (
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                "Gemma uses `<|tool_call>` to start a tool call.",
+                [],
+            ),
+            (
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                "<|tool_call> is the Gemma 4 tool-call start token.",
+                [],
+            ),
+            (
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                "Markers are `<|tool_call>` and `<tool_call|>` in Gemma 4.",
+                [],
+            ),
+            (
+                "Use `<|tool_call>` for tools. " + complete,
+                "Use `<|tool_call>` for tools. ",
+                weather,
+            ),
+            ("<|tool_call><tool_call|>", "<|tool_call><tool_call|>", []),
+            (
+                complete[: -len("<tool_call|>")] + "junk<tool_call|>after",
+                "after",
+                weather,
+            ),
+            ("Sure. <|tool_call><tool_", "Sure. <|tool_call><tool_", []),
+            ("Sure. <|tool_call>ca", "Sure. ", []),
+            ("Sure. <|tool_call>", "Sure. ", []),
+        ]:
+            for chunk_size in (1, 5, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    detector = Gemma4Detector()
+                    normal_text = ""
+                    calls = []
+                    for start in range(0, len(text), chunk_size):
+                        result = detector.parse_streaming_increment(
+                            text[start : start + chunk_size], self.tools
+                        )
+                        normal_text += result.normal_text
+                        for call in result.calls:
+                            if call.name:
+                                calls.append([call.name, ""])
+                            if call.parameters:
+                                calls[-1][1] += call.parameters
+                    normal_text += detector.finish(self.tools).normal_text
+                    self.assertEqual(normal_text, expected_text)
+                    self.assertEqual(
+                        [(name, json.loads(params)) for name, params in calls],
+                        expected_calls,
+                    )
 
     def test_detect_and_parse_keeps_unclosed_call_with_complete_arguments(self):
         for text, expected_name, expected_args in [
