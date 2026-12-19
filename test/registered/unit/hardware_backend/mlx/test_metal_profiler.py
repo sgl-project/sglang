@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlx_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_mlx_ci(est_time=5, suite="extra-unit-test-mlx")
 
@@ -32,21 +33,13 @@ _SKIP_REASON = "requires Apple Silicon and mlx"
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestApplyMetalProfilerPatches(unittest.TestCase):
+class TestApplyMetalProfilerPatches(CustomTestCase):
     """apply_metal_profiler_patches() replaces torch.profiler.profile."""
 
     def setUp(self):
         import torch
 
-        self._original_profile = getattr(
-            torch.profiler.profile, "_sglang_original_profile", None
-        )
-
-    def tearDown(self):
-        import torch
-
-        if self._original_profile is not None:
-            torch.profiler.profile = self._original_profile
+        self.addCleanup(setattr, torch.profiler, "profile", torch.profiler.profile)
 
     def test_patch_replaces_profile(self):
         import torch
@@ -87,7 +80,52 @@ class TestApplyMetalProfilerPatches(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestMetalCaptureProfilerMLX(unittest.TestCase):
+class TestMetalProfilerPatchCleanup(CustomTestCase):
+    """Patch tests must preserve the incoming profiler, even when they fail."""
+
+    def test_restores_entry_profile(self):
+        import torch
+
+        from sglang.srt.hardware_backend.mlx.profiler import (
+            apply_metal_profiler_patches,
+        )
+
+        original = getattr(
+            torch.profiler.profile, "_sglang_original_profile", torch.profiler.profile
+        )
+        for prepatched in (False, True):
+            for fail_body in (False, True):
+                with self.subTest(prepatched=prepatched, fail_body=fail_body):
+                    with patch.object(torch.profiler, "profile", original):
+                        if prepatched:
+                            apply_metal_profiler_patches()
+                        entry_profile = torch.profiler.profile
+                        case = TestApplyMetalProfilerPatches("test_patch_is_idempotent")
+                        test_body = case.test_patch_is_idempotent
+
+                        def run_body():
+                            test_body()
+                            if fail_body:
+                                case.fail("intentional cleanup regression failure")
+
+                        case.test_patch_is_idempotent = run_body
+                        result = unittest.TestResult()
+                        case.run(result)
+
+                        self.assertEqual(result.testsRun, 1)
+                        self.assertFalse(result.skipped)
+                        problems = result.failures + result.errors
+                        self.assertEqual(len(problems), int(fail_body), problems)
+                        if fail_body:
+                            self.assertIn(
+                                "AssertionError: intentional cleanup regression failure",
+                                problems[0][1],
+                            )
+                        self.assertIs(torch.profiler.profile, entry_profile)
+
+
+@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
+class TestMetalCaptureProfilerMLX(CustomTestCase):
     """MLX path: start_mlx produces a .gputrace and stop_capture is called."""
 
     def test_start_mlx_success(self):
@@ -143,7 +181,7 @@ class TestMetalCaptureProfilerMLX(unittest.TestCase):
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
-class TestSchedulerProfilerManagerMPS(unittest.TestCase):
+class TestSchedulerProfilerManagerMPS(CustomTestCase):
     """SchedulerProfilerManager._start_profile handles Metal capture failures.
 
     apply_metal_profiler_patches() dispatches on use_mlx(), which reads
