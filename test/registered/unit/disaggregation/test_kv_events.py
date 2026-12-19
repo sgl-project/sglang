@@ -493,6 +493,19 @@ class TestReplay(CustomTestCase):
             self.assertEqual(batch.attn_dp_rank, 0)
         self.assertEqual(frames[2][3], b"")
 
+    def test_publisher_without_replay_endpoint_keeps_no_history(self):
+        """Only the replay endpoint reads past batches; without one,
+        publishing must not retain them."""
+        publisher = ZmqEventPublisher(
+            attn_dp_rank=0, endpoint="inproc://kv-no-replay-test"
+        )
+        atexit.unregister(publisher.shutdown)
+        self.addCleanup(publisher.shutdown)
+        for _ in range(3):
+            publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        publisher._event_queue.join()
+        self.assertEqual(len(publisher._buffer), 0)
+
 
 class TestZmqReplayBackpressure(CustomTestCase):
     def setUp(self):
