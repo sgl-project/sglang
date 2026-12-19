@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.sparsity.backend.backend_adaptor import BackendAdaptor
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.managers.req import Req
+    from sglang.srt.mem_cache.hisparse_ssd import HiSparseSSDConfig
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class SparseConfig:
     backend: Optional[str] = None
     page_size: Optional[int] = None
     min_sparse_prompt_len: Optional[int] = None
+    ssd: Optional["HiSparseSSDConfig"] = None
     sparse_extra_config: dict = field(
         default_factory=dict
     )  # Algorithm-specific config, parsed by each algorithm

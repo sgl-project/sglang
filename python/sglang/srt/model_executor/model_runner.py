@@ -1260,6 +1260,7 @@ class ModelRunner:
             HiSparseCoordinator,
             resolve_shared_index_layers,
         )
+        from sglang.srt.mem_cache.hisparse_ssd import resolve_hisparse_ssd_spec
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
         hisparse_cfg = parse_hisparse_config()
@@ -1282,6 +1283,9 @@ class ModelRunner:
                 0
                 if self.spec_algorithm.is_none()
                 else get_spec().speculative_num_draft_tokens or 0
+            ),
+            ssd_spec=resolve_hisparse_ssd_spec(
+                ssd_config=hisparse_cfg.ssd, hf_config=self.model_config.hf_config
             ),
         )
 

@@ -176,6 +176,21 @@ Dense-layer K/V and index K stay on GPU; sparse-layer K/V use host memory plus a
 - Set `device_buffer_size` to at least 2048 in `--hisparse-config`; `top_k` does not override the model's selection width.
 - PD retraction backup is not supported. Use `--num-reserved-decode-tokens` to reserve capacity for the expected output length.
 
+#### SSD tier (experimental)
+
+For MiniMax M3, sparse-layer K/V can live on SSD instead of host memory. Host memory then holds a per-layer LRU cache of 128-token block frames, and decode reads missing blocks from SSD with batched `O_DIRECT` I/O inside the swap-in. The GPU hands each batch to a pool of CPU threads through host-mapped memory and waits for it in the same kernel, so the swap-in stays CUDA-graph capturable; the files need a filesystem that supports `O_DIRECT` (not tmpfs). The tier is enabled with an `ssd` entry in `--hisparse-config`:
+
+```bash
+--hisparse-config='{"device_buffer_size": 4096, "ssd": {"paths": ["/mnt/nvme0/m3-kv-{rank}.bin"], "frames_per_layer": 4096, "free_reserve": 1024}}'
+```
+
+- `paths`: one file per path, blocks striped across them. Each path must contain `{rank}`, which expands to a rank that is unique within the server (replica DP included), so that ranks never share a file. Files are created sparse.
+- `frames_per_layer`: cached block frames per sparse layer. Host memory is `frames_per_layer * 128 * bytes_per_token * 2` per layer, plus two open-block frames per request slot.
+- `free_reserve`: frames per layer freed at the start of each decode step. It must be at least the decode batch size times the model's top-k blocks (16 for M3); the server stops with an error if a step runs out of frames.
+- `staging_frames` (default 32): frames that stage prefilled blocks on their way to SSD.
+
+The tier currently covers the non-PD path, where the server prefills and decodes the request itself. The server refuses to start with the tier together with PD disaggregation or speculative decoding, and shared-index prefetch is not supported yet.
+
 ### Kimi-K3.1
 
 Only the DSA layers use HiSparse; the KDA recurrent state stays on GPU and is transferred as usual.

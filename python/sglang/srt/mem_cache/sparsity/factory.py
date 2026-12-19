@@ -2,6 +2,7 @@ import json
 import logging
 from typing import Optional
 
+import msgspec
 import torch
 
 from sglang.srt.mem_cache.sparsity.algorithms.base_algorithm import BaseSparseAlgorithm
@@ -65,7 +66,8 @@ def _parse_sparse_config() -> SparseConfig:
     Required fields with defaults: top_k (2048), device_buffer_size (2*top_k),
     host_to_device_ratio (2), swap_in_block_size (960).
     Optional fields (default None): algorithm, backend, min_sparse_prompt_len,
-    page_size. All remaining fields go to sparse_extra_config.
+    page_size, ssd (the MiniMax M3 SSD tier, see HiSparseSSDConfig). All remaining
+    fields go to sparse_extra_config.
     """
     extra_config_str = get_memory().hisparse_config
     if extra_config_str is not None:
@@ -98,6 +100,14 @@ def _parse_sparse_config() -> SparseConfig:
     backend = extra_config.pop("backend", None)
     min_sparse_prompt_len = extra_config.pop("min_sparse_prompt_len", None)
     page_size = extra_config.pop("page_size", None)
+    ssd = extra_config.pop("ssd", None)
+    if ssd is not None:
+        from sglang.srt.mem_cache.hisparse_ssd import HiSparseSSDConfig
+
+        try:
+            ssd = msgspec.convert(ssd, HiSparseSSDConfig)
+        except msgspec.ValidationError as e:
+            raise ValueError(f"Invalid ssd entry in hisparse_config: {e}") from e
 
     return SparseConfig(
         top_k=top_k,
@@ -108,6 +118,7 @@ def _parse_sparse_config() -> SparseConfig:
         backend=backend,
         page_size=page_size,
         min_sparse_prompt_len=min_sparse_prompt_len,
+        ssd=ssd,
         sparse_extra_config=extra_config,
     )
 

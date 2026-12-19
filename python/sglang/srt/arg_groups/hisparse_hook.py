@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING
 
@@ -121,6 +122,39 @@ def validate_hisparse_feature_combos(server_args: ServerArgs) -> None:
         )
 
 
+def validate_hisparse_ssd(server_args: ServerArgs, *, is_m3_hisparse: bool) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.hisparse_config is None:
+        return
+    try:
+        hisparse_config = json.loads(cfg.hisparse_config)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Failed to parse hisparse_config: {e}") from e
+    if "ssd" not in hisparse_config:
+        return
+    if not is_m3_hisparse:
+        raise ValueError("The HiSparse SSD tier supports MiniMax M3 models only.")
+    if not get_platform().is_cuda:
+        raise ValueError("The HiSparse SSD tier requires CUDA.")
+    if not all("{rank}" in path for path in hisparse_config["ssd"].get("paths", [])):
+        raise ValueError(
+            "Every HiSparse SSD path must contain {rank}, so that ranks never "
+            "share a file."
+        )
+    # A PD decode server receives KV into the host pool, which holds only frames here.
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "The HiSparse SSD tier does not support PD disaggregation yet; "
+            "remove the ssd entry from --hisparse-config or run without "
+            "--disaggregation-mode."
+        )
+    algorithm = cfg.speculative_algorithm
+    if algorithm is not None and algorithm.upper() != "NONE":
+        raise ValueError(
+            "The HiSparse SSD tier does not support speculative decoding yet."
+        )
+
+
 def validate_hisparse(server_args: ServerArgs) -> None:
     """Validate --enable-hisparse constraints (model class, radix cache, DSA backend)."""
 
@@ -147,6 +181,7 @@ def validate_hisparse(server_args: ServerArgs) -> None:
         "Hierarchical sparse attention currently requires --disable-radix-cache."
     )
     validate_hisparse_feature_combos(server_args)
+    validate_hisparse_ssd(server_args, is_m3_hisparse=is_m3_hisparse)
 
     algorithm = cfg.speculative_algorithm
     if algorithm is not None and algorithm.upper() != "NONE":

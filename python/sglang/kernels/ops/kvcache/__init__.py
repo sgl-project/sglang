@@ -64,6 +64,7 @@ _TRITON_KERNELS = [
     ("mla_buffer", "get_mla_kv_buffer_triton"),
     ("dsa_quant_mxfp4", "set_mla_kv_buffer_mxfp4"),
     ("mxfp8_dequant_paged", "mxfp8_dequant_paged"),
+    ("hisparse_ssd", "resolve_ssd_misses"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)

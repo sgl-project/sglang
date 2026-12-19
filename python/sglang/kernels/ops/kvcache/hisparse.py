@@ -546,9 +546,18 @@ def load_blocks_to_device_buffer_mha(
     page_size: int = 1,
     block_size: int = 256,
     num_real_reqs: torch.Tensor | None = None,
+    miss_src: torch.Tensor | None = None,
+    miss_dst: torch.Tensor | None = None,
+    miss_count: torch.Tensor | None = None,
     skip_io: bool = False,
 ) -> None:
-    """Swap block-selected MHA K/V into the HiSparse device pool."""
+    """Swap block-selected MHA K/V into the HiSparse device pool.
+
+    ``miss_src`` [bs, >= selected tokens] int64, ``miss_dst`` (same shape, int32)
+    and ``miss_count`` [bs] int32 record the miss plan: the ``host_cache_locs``
+    entry and the device loc of every miss. With ``skip_io`` this is a plan-only
+    pass whose copies ``copy_cache_planned_mha`` performs later.
+    """
     num_top_k_blocks = top_k_blocks.size(1)
     num_top_k_tokens = num_top_k_blocks * sparse_block_size
     assert hot_buffer_size >= num_top_k_tokens, (
@@ -563,6 +572,12 @@ def load_blocks_to_device_buffer_mha(
         f"k_stride={k_stride}, v_stride={v_stride}, "
         f"item_size_bytes={item_size_bytes}"
     )
+    record_miss_plan = miss_src is not None
+    if record_miss_plan:
+        assert miss_dst is not None and miss_count is not None
+        assert miss_src.dtype == torch.int64 and miss_dst.dtype == torch.int32
+        assert miss_count.dtype == torch.int32
+        assert miss_src.size(1) >= num_top_k_tokens
 
     module = _jit_sparse_module(
         item_size_bytes,
@@ -573,7 +588,7 @@ def load_blocks_to_device_buffer_mha(
         is_dsv4_layout=False,
         top_k_block_size=sparse_block_size,
         top_k_is_blocks=True,
-        record_miss_plan=False,
+        record_miss_plan=record_miss_plan,
         skip_io=skip_io,
     )
     empty = torch.empty(0, device=top_k_blocks.device)
@@ -581,6 +596,8 @@ def load_blocks_to_device_buffer_mha(
         num_real_reqs = torch.tensor(
             [top_k_blocks.size(0)], dtype=torch.int32, device=top_k_blocks.device
         )
+    if not record_miss_plan:
+        miss_src = miss_dst = miss_count = empty
 
     module.load_cache_to_device_buffer(
         top_k_blocks,
@@ -600,9 +617,9 @@ def load_blocks_to_device_buffer_mha(
         num_real_reqs,
         page_size,
         item_size_bytes,
-        empty,
-        empty,
-        empty,
+        miss_src,
+        miss_dst,
+        miss_count,
     )
 
 
@@ -640,6 +657,41 @@ def copy_cache_planned_mla(
         empty,
         device_buffer,
         empty,
+        num_blocks,
+        item_size_bytes,
+    )
+
+
+def copy_cache_planned_mha(
+    *,
+    miss_src: torch.Tensor,
+    miss_dst: torch.Tensor,
+    miss_count: torch.Tensor,
+    num_real_reqs: torch.Tensor,
+    host_cache_k: torch.Tensor,
+    host_cache_v: torch.Tensor,
+    device_buffer_k: torch.Tensor,
+    device_buffer_v: torch.Tensor,
+    item_size_bytes: int,
+    num_blocks: int = 4,
+    block_size: int = 1024,
+) -> None:
+    """Copy a recorded MHA miss plan's K and V rows from host to device."""
+    assert miss_src.dtype == torch.int64 and miss_dst.dtype == torch.int32
+    assert miss_count.dtype == torch.int32
+    k_stride = host_cache_k.stride(0) * host_cache_k.element_size()
+    v_stride = host_cache_v.stride(0) * host_cache_v.element_size()
+    assert k_stride == v_stride == item_size_bytes
+    module = _jit_copy_planned_module(block_size, False, False, False)
+    module.copy_cache_planned(
+        miss_src,
+        miss_dst,
+        miss_count,
+        num_real_reqs,
+        host_cache_k,
+        host_cache_v,
+        device_buffer_k,
+        device_buffer_v,
         num_blocks,
         item_size_bytes,
     )

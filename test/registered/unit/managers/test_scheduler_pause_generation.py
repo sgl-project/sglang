@@ -340,6 +340,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         coordinator.req_to_host_pool = torch.full((2, 8), -1, dtype=torch.int64)
         coordinator.req_to_host_pool_allocated_len = torch.zeros(2, dtype=torch.int64)
         coordinator._skip_first_backup = {}
+        coordinator.ssd_tier = None
         coordinator.spec_swap = MagicMock()
         for slot, req in enumerate((older, newer)):
             req.kv.req_pool_idx = slot

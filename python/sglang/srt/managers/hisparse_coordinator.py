@@ -77,6 +77,7 @@ from sglang.srt.runtime_context import get_parallel
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.hisparse_ssd import HiSparseSSDSpec, HiSparseSSDTier
 
 device_module = get_device_module()
 
@@ -605,6 +606,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        ssd_spec: Optional[HiSparseSSDSpec] = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -658,17 +660,30 @@ class HiSparseCoordinator:
                     f"got {self.mem_pool_device.head_num}. Increase the "
                     "tensor-parallel size."
                 )
+                host_capacity_tokens = (
+                    self.mem_pool_device.size
+                    if self.mem_pool_device.host_capacity_tokens is None
+                    else self.mem_pool_device.host_capacity_tokens
+                )
+                host_token_capacity = None
+                if ssd_spec is not None:
+                    # Request KV lives on SSD; the host pool holds only frames, with
+                    # no padding page, so every layer stays aligned for O_DIRECT.
+                    host_token_capacity = ssd_spec.host_tokens_needed(
+                        max_reqs=req_to_token_pool.req_to_token.shape[0]
+                    )
+                    # It mirrors no device pool, so the too-small warning does not apply.
+                    host_capacity_tokens = 0
                 self.mem_pool_host = HiSparseMHATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
                     ].buffer_info,
-                    device_capacity_tokens=self.mem_pool_device.size
-                    if self.mem_pool_device.host_capacity_tokens is None
-                    else self.mem_pool_device.host_capacity_tokens,
+                    device_capacity_tokens=host_capacity_tokens,
                     start_layer=self.mem_pool_device.start_layer,
                     end_layer=self.mem_pool_device.end_layer,
                     host_to_device_ratio=host_to_device_ratio,
                     page_size=self.mem_pool_device.page_size,
+                    host_token_capacity=host_token_capacity,
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
@@ -814,6 +829,54 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        self.ssd_tier: Optional[HiSparseSSDTier] = None
+        if ssd_spec is not None:
+            self.ssd_tier = self._init_ssd_tier(
+                ssd_spec=ssd_spec,
+                max_num_req_slots=max_num_req_slots,
+                max_context_len=req_to_token_row_width,
+            )
+
+    def _init_ssd_tier(
+        self,
+        *,
+        ssd_spec: HiSparseSSDSpec,
+        max_num_req_slots: int,
+        max_context_len: int,
+    ) -> HiSparseSSDTier:
+        from sglang.srt.mem_cache.hisparse_ssd import build_hisparse_ssd_tier
+
+        # Model, platform, PD and speculative decoding are checked at startup
+        # (validate_hisparse_ssd); shared-index prefetch depends on the model layers.
+        if self.enable_prefetch:
+            raise ValueError(
+                "The HiSparse SSD tier does not support shared-index prefetch yet."
+            )
+        assert self.is_m3_hisparse and self.compress_ratio == 1
+        rank = 0
+        if torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            parallel = get_parallel()
+            # Replica DP gives every replica its own world, so world ranks repeat.
+            if parallel.dp_size > 1 and not parallel.attn_dp_enabled:
+                rank += parallel.dp_rank * torch.distributed.get_world_size()
+        host_layers = self.mem_pool_host.k_buffer.shape[0]
+        tier = build_hisparse_ssd_tier(
+            spec=ssd_spec,
+            host_k=[self.mem_pool_host.k_buffer[i] for i in range(host_layers)],
+            host_v=[self.mem_pool_host.v_buffer[i] for i in range(host_layers)],
+            max_reqs=max_num_req_slots,
+            max_context_len=max_context_len,
+            swap_in_block_size=self.swap_in_block_size,
+            device=torch.device(self.device),
+            rank=rank,
+        )
+        logger.info(
+            "HiSparse: SSD tier on %s with %d cached frames per layer.",
+            ssd_spec.config.paths,
+            ssd_spec.config.frames_per_layer,
+        )
+        return tier
 
     def _init_shared_index_prefetch(
         self,
@@ -894,6 +957,8 @@ class HiSparseCoordinator:
         if self.enable_prefetch:
             # Skip-layer copies read the pinned host pool on the prefetch stream.
             self.prefetch_stream.synchronize()
+        if self.ssd_tier is not None:
+            self.ssd_tier.synchronize()
         self.mem_pool_host.destroy()
 
     def get_token_stats(self) -> HiSparseTokenStats:
@@ -926,33 +991,44 @@ class HiSparseCoordinator:
             )
         )
 
-        prefill_len = len(device_indices)
-        host_indices = self.mem_pool_host.alloc_paged_token_slots(
-            self.req_to_host_pool,
-            self.req_to_host_pool_allocated_len,
-            req.kv.req_pool_idx,
-            0,
-            prefill_len,
-        )
+        host_indices = None
+        if self.ssd_tier is None:
+            prefill_len = len(device_indices)
+            host_indices = self.mem_pool_host.alloc_paged_token_slots(
+                self.req_to_host_pool,
+                self.req_to_host_pool_allocated_len,
+                req.kv.req_pool_idx,
+                0,
+                prefill_len,
+            )
 
         start_event = device_module.Event()
         finish_event = device_module.Event()
         start_event.record()
         with device_module.stream(self.write_staging_stream):
             start_event.wait(self.write_staging_stream)
-            self.mem_pool_host.backup_from_device_all_layer(
-                self.mem_pool_device,
-                host_indices,
-                device_indices,
-                io_backend="kernel",
-            )
+            if self.ssd_tier is not None:
+                self.ssd_tier.write_prompt(
+                    req_pool_idx=req.kv.req_pool_idx,
+                    device_slots=device_indices,
+                    backup=self._backup_to_host,
+                )
+            else:
+                self._backup_to_host(host_indices, device_indices)
             finish_event.record()
-            if host_indices.is_cuda:
+            if host_indices is not None and host_indices.is_cuda:
                 host_indices.record_stream(self.write_staging_stream)
             if device_indices.is_cuda:
                 device_indices.record_stream(self.write_staging_stream)
 
         move([HiSparseAct(start_event, finish_event, req)], self.ack_staging_queue)
+
+    def _backup_to_host(
+        self, host_indices: torch.Tensor, device_indices: torch.Tensor
+    ) -> None:
+        self.mem_pool_host.backup_from_device_all_layer(
+            self.mem_pool_device, host_indices, device_indices, io_backend="kernel"
+        )
 
     def admit_request_direct(self, req: Req) -> None:
         """Direct-to-host path: KV data already resides in host pool via RDMA.
@@ -967,6 +1043,8 @@ class HiSparseCoordinator:
           buffer.  In the staging path this is correct (prefill filled the buffer),
           but here the buffer is empty.
         """
+        # validate_hisparse_ssd rejects PD disaggregation with the SSD tier.
+        assert self.ssd_tier is None
         self.alloc_device_buffer(req)
 
         host_len = self.host_token_len(req.kv.kv_allocated_len)
@@ -1281,6 +1359,10 @@ class HiSparseCoordinator:
         - Steps where `(seq_len - 1) % compress_ratio != 0`: no new compressed
           token was produced this step.
         """
+        if self.ssd_tier is not None:
+            self._ssd_backup_step(seq_lens_cpu, req_pool_indices_cpu)
+            return
+
         # Build the list of batch positions that need a host backup.
         # Skip the first decode step after staging (prefill already backed up),
         # and skip non-aligned steps that did not produce a new compressed token.
@@ -1359,6 +1441,57 @@ class HiSparseCoordinator:
                 device_locs.record_stream(self.decode_backup_stream)
         self._has_pending_backup = True
 
+    def _ssd_backup_step(
+        self, seq_lens_cpu: torch.Tensor, req_pool_indices_cpu: torch.Tensor
+    ) -> None:
+        """Advance the SSD tier by one decode step and back up the previous token
+        into its open block, writing the block to SSD once it is full.
+
+        Runs on the backup stream, after the previous forward: that forward may
+        still read the frames and frame tables this step changes.
+        """
+        tier = self.ssd_tier
+        block_tokens = tier.block_tokens
+        backups = []
+        for i in range(len(seq_lens_cpu)):
+            req_idx = int(req_pool_indices_cpu[i])
+            if self._skip_first_backup[req_idx]:
+                self._skip_first_backup[req_idx] = False
+                continue
+            backups.append((req_idx, int(seq_lens_cpu[i]) - 2))
+
+        if backups:
+            host_slots = [
+                tier.open_block_slot(req_pool_idx=r, pos=p) for r, p in backups
+            ]
+            buffer_slots = [min(p, self.device_buffer_size) for _, p in backups]
+            req_rows = [r for r, _ in backups]
+            index = torch.tensor(
+                [req_rows, buffer_slots, host_slots], dtype=torch.int64, pin_memory=True
+            ).to(self.device, non_blocking=True)
+            device_locs = self.req_to_device_buffer[index[0], index[1]]
+            host_locs = index[2]
+
+        self.wait_for_pending_backup()
+        schedule_stream = device_module.current_stream()
+        with device_module.stream(self.decode_backup_stream):
+            self.decode_backup_stream.wait_stream(schedule_stream)
+            if self.decode_producer_stream is not None:
+                self.decode_backup_stream.wait_stream(self.decode_producer_stream)
+            tier.begin_step()
+            for req_idx, pos in backups:
+                if pos % block_tokens == 0:
+                    tier.open_block(req_pool_idx=req_idx, block=pos // block_tokens)
+            if backups:
+                self._backup_to_host(host_locs, device_locs)
+                host_locs.record_stream(self.decode_backup_stream)
+                device_locs.record_stream(self.decode_backup_stream)
+            self._backup_done_event.record()
+            for req_idx, pos in backups:
+                if (pos + 1) % block_tokens == 0:
+                    tier.close_block(req_pool_idx=req_idx, block=pos // block_tokens)
+        self._has_pending_backup = True
+
     def wait_for_pending_backup(self) -> None:
         if not self._has_pending_backup:
             return
@@ -1388,6 +1521,8 @@ class HiSparseCoordinator:
         self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self._skip_first_backup[req.kv.req_pool_idx] = False
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
+        if self.ssd_tier is not None:
+            self.ssd_tier.release_request(req_pool_idx=req.kv.req_pool_idx)
         req.hisparse_staging = False
 
     def release_request(self, req: Req):
@@ -1459,6 +1594,8 @@ class HiSparseCoordinator:
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
+        if self.ssd_tier is not None:
+            self.ssd_tier.release_request(req_pool_idx=req_pool_idx)
 
     def _run_swap_in_kernel(
         self,
@@ -1541,6 +1678,22 @@ class HiSparseCoordinator:
         )
         top_k_indices = self.top_k_device_locs_buffer[:num_reqs, :num_selected_tokens]
         host_layer = layer_id - self.mem_pool_device.start_layer
+        if self.ssd_tier is not None:
+            self.ssd_tier.swap_in(
+                layer=host_layer,
+                top_k_blocks=top_k_blocks,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                num_real_reqs=self.num_real_reqs,
+                device_buffer_tokens=self.req_device_buffer_tokens[host_layer],
+                device_buffer_locs=self.req_device_buffer_token_locs[host_layer],
+                lru_slots=self.lru_slots[host_layer],
+                top_k_device_locs=top_k_indices,
+                device_k=self.mem_pool_device.layer_router.read(layer_id).key(),
+                device_v=self.mem_pool_device.layer_router.read(layer_id).value(),
+                hot_buffer_size=self.device_buffer_size,
+            )
+            return top_k_indices
         load_blocks_to_device_buffer_mha(
             top_k_blocks=top_k_blocks,
             device_buffer_tokens=self.req_device_buffer_tokens[host_layer],
