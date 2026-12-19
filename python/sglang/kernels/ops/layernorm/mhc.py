@@ -1,5 +1,6 @@
 import functools
 import importlib
+import inspect
 import logging
 import math
 import threading
@@ -121,6 +122,123 @@ def _try_aiter_mhc_post(
         _AITER_MHC_RUNTIME_DISABLED = True
         return None
     return out
+
+
+# Token counts where FlashInfer's SM103 mhc_pre beats the TileLang path at the
+# hc_mult=4, hidden_size=4096 geometry: up to 576 tokens and from 2048 tokens to
+# FlashInfer's limit. In between the two are within a few percent of each other,
+# so those stay on TileLang. Measured on GB300 only, so other SM103 devices
+# (B300) also stay on TileLang. Re-measure on a kernel change.
+# The token ranges were measured on GLM-5.3-Flash (glm5_next.py), the only model
+# that reaches this geometry today; re-measure for another hc_mult=4, 4096 model.
+_FLASHINFER_MHC_PRE_SMALL_MAX_TOKENS = 576
+_FLASHINFER_MHC_PRE_LARGE_MIN_TOKENS = 2048
+_FLASHINFER_MHC_PRE_MAX_TOKENS = 16384
+_FLASHINFER_MHC_PRE_GEOMETRY = (4, 4096)  # (hc_mult, hidden_size)
+_FLASHINFER_MHC_PRE_DEVICE_NAME = "NVIDIA GB300"
+
+_FLASHINFER_MHC_PRE_RUNTIME_DISABLED = False
+_FLASHINFER_MHC_PRE_MODULE_BUILT = False
+
+
+@functools.cache
+def _flashinfer_mhc_pre_fn():
+    """``flashinfer.mhc.mhc_pre`` when the local GPU is the SM103 device the gate
+    was measured on and the installed FlashInfer takes the output norm at call
+    time; None otherwise."""
+    if not current_arch().is_sm(10, 3):
+        return None
+    if torch.cuda.get_device_name() != _FLASHINFER_MHC_PRE_DEVICE_NAME:
+        return None
+    try:
+        from flashinfer.mhc import mhc_pre as flashinfer_mhc_pre
+    except Exception:
+        return None
+    params = inspect.signature(flashinfer_mhc_pre).parameters
+    if not {"backend", "norm_weight", "norm_eps"} <= params.keys():
+        return None
+    return flashinfer_mhc_pre
+
+
+def _use_flashinfer_mhc_pre(residual: torch.Tensor) -> bool:
+    num_tokens, hc_mult, hidden_size = residual.shape
+    return (
+        not _FLASHINFER_MHC_PRE_RUNTIME_DISABLED
+        and (
+            0 < num_tokens <= _FLASHINFER_MHC_PRE_SMALL_MAX_TOKENS
+            or _FLASHINFER_MHC_PRE_LARGE_MIN_TOKENS
+            <= num_tokens
+            <= _FLASHINFER_MHC_PRE_MAX_TOKENS
+        )
+        and (hc_mult, hidden_size) == _FLASHINFER_MHC_PRE_GEOMETRY
+        and envs.SGLANG_OPT_USE_FLASHINFER_MHC_PRE_SM103.get()
+        # The kernel picks its launch by token count, so rows depend on the batch.
+        and not is_batch_invariant_mode_enabled()
+        and _flashinfer_mhc_pre_fn() is not None
+    )
+
+
+def _try_flashinfer_mhc_pre(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    global _FLASHINFER_MHC_PRE_RUNTIME_DISABLED, _FLASHINFER_MHC_PRE_MODULE_BUILT
+
+    # FlashInfer refuses to build its JIT module inside a CUDA graph capture.
+    if (
+        not _FLASHINFER_MHC_PRE_MODULE_BUILT
+        and torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    kwargs = {}
+    if norm_weight is not None:
+        kwargs["norm_weight"] = norm_weight.to(torch.bfloat16).contiguous()
+        kwargs["norm_eps"] = norm_eps if norm_eps is not None else rms_eps
+
+    try:
+        # layer_input feeds the all-reduce, so it has to come from the symmetric
+        # pool when that is in use. FlashInfer allocates its own outputs, so the
+        # context covers the whole call and post_mix, comb and any scratch come
+        # from the pool too; the TileLang path allocates only layer_input there.
+        with use_symmetric_memory(
+            get_parallel().tp_group, disabled=not is_allocation_symmetric()
+        ):
+            result = _flashinfer_mhc_pre_fn()(
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps=rms_eps,
+                mhc_pre_eps=hc_pre_eps,
+                mhc_sinkhorn_eps=hc_sinkhorn_eps,
+                mhc_post_mult_value=hc_post_mult_value,
+                sinkhorn_repeat=sinkhorn_repeat,
+                backend="specialized",
+                **kwargs,
+            )
+    except torch.OutOfMemoryError:
+        # Transient, so only this call falls back. FlashInfer allocates its
+        # outputs before it launches, so nothing was written.
+        return None
+    except Exception as err:
+        logger.warning("FlashInfer mHC pre raised, disabling fast path: %s", err)
+        _FLASHINFER_MHC_PRE_RUNTIME_DISABLED = True
+        return None
+
+    if not _FLASHINFER_MHC_PRE_MODULE_BUILT:
+        logger.info("Using FlashInfer SM103 mHC pre kernel for gated token counts")
+        _FLASHINFER_MHC_PRE_MODULE_BUILT = True
+    return result
 
 
 # This module is imported during model-registry discovery. Do not import the real
@@ -1974,6 +2092,24 @@ def _mhc_pre_dispatch(
 
     if _use_aiter_mhc():
         result = _try_aiter_mhc_pre(
+            residual=residual,
+            fn=fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            rms_eps=rms_eps,
+            hc_pre_eps=hc_pre_eps,
+            hc_sinkhorn_eps=hc_sinkhorn_eps,
+            hc_post_mult_value=hc_post_mult_value,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_weight=norm_weight,
+            norm_eps=norm_eps,
+        )
+        if result is not None:
+            post_mix, comb_mix, layer_input = result
+            return post_mix, comb_mix, layer_input, norm_weight is not None
+
+    if _use_flashinfer_mhc_pre(residual):
+        result = _try_flashinfer_mhc_pre(
             residual=residual,
             fn=fn,
             hc_scale=hc_scale,
