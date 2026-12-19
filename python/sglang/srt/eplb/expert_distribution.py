@@ -1021,8 +1021,14 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         self._global_physical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
+        use_chronological = (
+            envs.SGLANG_EPLB_TAGE_BANK.get()
+            and not megamoe_prefill_only_recorder_enabled()
+        )
         logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
+            self._global_physical_count_of_buffered_step.get_all(
+                chronological=use_chronological
+            ),
             num_layers=self._expert_location_metadata.num_layers,
             num_logical_experts=self._expert_location_metadata.num_logical_experts,
             physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
@@ -1104,7 +1110,7 @@ class _Buffer:
     def append(self, value: torch.Tensor):
         raise NotImplementedError
 
-    def get_all(self) -> torch.Tensor:
+    def get_all(self, *, chronological: bool = False) -> torch.Tensor:
         raise NotImplementedError
 
     def reset(self):
@@ -1117,16 +1123,26 @@ class _CircularBuffer(_Buffer):
             (buffer_size, *item_shape), dtype=dtype, device=device
         )
         self._curr_index = 0
+        self._count = 0
 
     def append(self, value: torch.Tensor):
         self._buffer[self._curr_index] = value
         self._curr_index = (self._curr_index + 1) % len(self._buffer)
+        self._count += 1
 
-    def get_all(self) -> torch.Tensor:
-        return self._buffer
+    def get_all(self, *, chronological: bool = False) -> torch.Tensor:
+        if (
+            not chronological
+            or self._count <= len(self._buffer)
+            or self._curr_index == 0
+        ):
+            return self._buffer
+        return torch.roll(self._buffer, shifts=-self._curr_index, dims=0)
 
     def reset(self):
         self._buffer[...] = 0
+        self._curr_index = 0
+        self._count = 0
 
 
 class _InfiniteBuffer(_Buffer):
@@ -1155,7 +1171,7 @@ class _InfiniteBuffer(_Buffer):
         self._buffer[self._size] = value
         self._size += 1
 
-    def get_all(self) -> torch.Tensor:
+    def get_all(self, *, chronological: bool = False) -> torch.Tensor:
         return self._buffer[: self._size]
 
     def reset(self):
