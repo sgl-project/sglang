@@ -393,6 +393,29 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         self.assertEqual(closes[0]["value"], "hi")
         self.assertEqual(message, {"role": "assistant", "x": "hi"})
 
+    def test_literal_list_overlap_is_independent_of_chunk_boundaries(self):
+        template_spec = {
+            "start_anchor": "<assistant>",
+            "fields": {
+                "x": {"open": ["BEGIN", "BEGINXYZ"], "close": ["END", "ENDXYZ"]},
+                "body": {},
+            },
+        }
+        cases = [
+            ("BEGINXYZhelloENDXYZtail", {"x": "hello", "body": "tail"}),
+            ("BEGINXYhelloENDXYtail", {"x": "XYhello", "body": "XYtail"}),
+            ("BEGINhelloENDXY", {"x": "hello", "body": "XY"}),
+        ]
+        for text, expected in cases:
+            self.assertEqual(parse_response(text, template_spec, prefix=""), expected)
+            for split in range(1, len(text)):
+                with self.subTest(text=text, split=split):
+                    parser = ResponseParser(template_spec, prefix="")
+                    parser.feed(text[:split])
+                    parser.feed(text[split:])
+                    message, _ = parser.finalize()
+                    self.assertEqual(message, expected)
+
 
     def test_field_without_close_runs_to_end_of_stream(self):
         """A field with no `close`/`close_pattern` stays open until end-of-stream, capturing
