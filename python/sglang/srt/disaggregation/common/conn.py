@@ -744,7 +744,7 @@ class CommonKVManager(BaseKVManager):
             return
         if not self.kv_args.kv_item_lens:
             return
-        from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
+        from sglang.srt.disaggregation.common.dcp.pack import init_dcp_pack_buffers
 
         max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
         max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
