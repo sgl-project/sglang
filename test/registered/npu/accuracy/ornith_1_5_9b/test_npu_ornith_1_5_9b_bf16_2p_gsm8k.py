@@ -72,4 +72,3 @@ class TestNPUOrnith1_5_9B_GSM8K(TestNpuAccuracyTestCaseBase):
 
 if __name__ == "__main__":
     unittest.main()
-
