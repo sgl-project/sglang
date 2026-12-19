@@ -6,11 +6,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 import sglang.multimodal_gen.runtime.models.vlas.pi05_core as pi05_core_module
 import sglang.multimodal_gen.runtime.models.vlas.pi05_policy as pi05_policy_module
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
+from sglang.multimodal_gen.runtime.layers.linear import MergedReplicatedLinear
 from sglang.multimodal_gen.runtime.loader.utils import set_default_torch_dtype
 from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     Pi05CoreModel,
@@ -600,6 +602,30 @@ def test_pi05_loader_maps_unfused_prefix_weights_to_parallel_targets():
     ) in Pi05PolicyModel._candidate_target_weights(gate_key)
 
 
+def test_pi05_loader_requires_every_fused_fragment(tmp_path):
+    layer = nn.Module()
+    layer.self_attn = nn.Module()
+    layer.self_attn.qkv_proj = MergedReplicatedLinear(4, [4, 2, 2], bias=False)
+    model = Pi05PolicyModel.__new__(Pi05PolicyModel)
+    nn.Module.__init__(model)
+    model.core_model = nn.ModuleDict({"layers": nn.ModuleList([layer])})
+    model.device = torch.device("cpu")
+    model.runtime_role = "all"
+    path = tmp_path / "model.safetensors"
+    model.manifest = Pi05CheckpointManifest(
+        model_path=str(tmp_path), safetensor_files=[str(path)]
+    )
+    weights = {
+        f"layers.0.self_attn.{p}_proj.weight": torch.ones(n, 4)
+        for p, n in (("q", 4), ("k", 2), ("v", 2))
+    }
+    save_file({k: v for k, v in weights.items() if "v_proj" not in k}, str(path))
+    with pytest.raises(RuntimeError, match=r"qkv_proj\.weight': \['v'\]"):
+        model._load_weights()
+    save_file(weights, str(path))
+    model._load_weights()
+
+
 def test_action_parallel_info_reports_single_rank_without_process_group():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     model.runtime_role = "all"
@@ -684,7 +710,7 @@ def test_pi05_siglip_reuses_srt_model_with_layerwise_groups():
     assert model.layer_names == ["vision_model.encoder.layers"]
 
 
-def test_pi05_siglip_checkpoint_names_map_to_srt_layers():
+def test_pi05_siglip_checkpoint_names_map_to_srt_layers(tmp_path):
     source_prefix = (
         "paligemma_with_expert.paligemma.vision_tower.vision_model."
         "encoder.layers.0.self_attn"
@@ -702,6 +728,20 @@ def test_pi05_siglip_checkpoint_names_map_to_srt_layers():
         f"{target_prefix}.proj.weight",
         None,
     ) in Pi05PolicyModel._candidate_target_weights(f"{source_prefix}.out_proj.weight")
+    tower = "paligemma_with_expert.paligemma.model.vision_tower"
+    flat = f"{tower}.post_layernorm.weight"
+    nested = f"{tower}.vision_model.post_layernorm.weight"
+    model = Pi05PolicyModel.__new__(Pi05PolicyModel)
+    save_file({flat: torch.zeros(1)}, str(tmp_path / "flat.safetensors"))
+    model.manifest = Pi05PolicyModel._inspect_checkpoint(
+        str(tmp_path), Pi05PipelineConfig()
+    )
+    assert model._resolve_target_weight(flat, {nested: None}, {}) == (nested, None)
+    save_file({nested: torch.zeros(1)}, str(tmp_path / "nested.safetensors"))
+    model.manifest = Pi05PolicyModel._inspect_checkpoint(
+        str(tmp_path), Pi05PipelineConfig()
+    )
+    assert model._resolve_target_weight(flat, {nested: None}, {}) is None
 
 
 def test_prefix_embedding_orders_camera_tokens_and_scales_language():
