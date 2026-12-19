@@ -973,6 +973,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
     def _bind_sequence_groups(
         self, ulysses_group: ProcessGroup, ring_group: ProcessGroup
     ) -> None:
+        self.rocm_usp_buffers = {}
         self.ulysses_group = ulysses_group
         self.ring_group = ring_group
 
@@ -990,3 +991,13 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             # when Ring Attention is supported on CPU. The current SP handle
             # is only valid when ring_degree == 1.
             self.ulysses_shm_handle = self.shm_handle
+
+    def destroy(self) -> None:
+        if any(self.rocm_usp_buffers.values()):
+            torch.cuda.synchronize()
+            for state in self.rocm_usp_buffers.values():
+                if state is not None:
+                    state.mappings.clear()
+            torch.distributed.barrier(group=self.cpu_group)
+        self.rocm_usp_buffers.clear()
+        super().destroy()

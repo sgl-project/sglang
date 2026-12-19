@@ -522,8 +522,66 @@ def _timeout_worker() -> int:
     return 1 if verdict.item() else 0
 
 
+def _rocm_worker():
+    import torch.distributed as dist
+
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        destroy_distributed_environment,
+        get_sp_group,
+        maybe_init_distributed_environment_and_model_parallel,
+    )
+    from sglang.multimodal_gen.runtime.layers.usp import _usp_all_to_all_single
+
+    rank = int(os.environ["RANK"])
+    torch.cuda.set_device(rank)
+    maybe_init_distributed_environment_and_model_parallel(
+        tp_size=1, sp_size=4, ulysses_degree=4
+    )
+    group = get_sp_group()
+    torch.manual_seed(123 + rank)
+    try:
+        source = torch.empty(4, 8192, 1024, device="cuda", dtype=torch.bfloat16)
+        expected = torch.empty_like(source)
+        for role in ("usp_packed_qkv_recv", "usp_output"):
+            for _ in range(3):
+                source.normal_()
+                dist.all_to_all_single(expected, source, group=group.ulysses_group)
+                actual = _usp_all_to_all_single(source, role=role)
+                assert torch.equal(actual, expected)
+                assert group.rocm_usp_buffers[role] is not None
+        state = group.rocm_usp_buffers.pop("usp_output")
+        torch.cuda.synchronize()
+        state.mappings.clear()
+        dist.barrier(group=group.cpu_group)
+        del state
+        from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+            rocm_usp,
+        )
+
+        with mock.patch.object(
+            rocm_usp,
+            "_export_ipc",
+            side_effect=RuntimeError("export failed")
+            if rank == 1
+            else rocm_usp._export_ipc,
+        ):
+            actual = _usp_all_to_all_single(source, role="usp_output")
+            assert torch.equal(actual, expected)
+            assert group.rocm_usp_buffers["usp_output"] is None
+        print("ROCM_IPC_PARITY PASS world=4")
+    finally:
+        destroy_distributed_environment()
+
+
 def _run_ranks(test, world: int, port: int, marker: str, *worker_args: str, **env: str):
-    if not current_platform.is_cuda():
+    if "--rocm-worker" in worker_args:
+        if (
+            not current_platform.is_rocm()
+            or not torch.cuda.device_count()
+            or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1250")
+        ):
+            test.skipTest("requires gfx1250")
+    elif not current_platform.is_cuda():
         test.skipTest("CUDA-IPC transport is unavailable on this platform")
     if torch.cuda.device_count() < world:
         test.skipTest(f"needs {world} GPUs")
@@ -551,6 +609,16 @@ def _run_ranks(test, world: int, port: int, marker: str, *worker_args: str, **en
 
 
 class TestIpcA2AMultiGpu(CustomTestCase):
+    def test_rocm_four_rank_reuse(self):
+        _run_ranks(
+            self,
+            4,
+            62677,
+            "ROCM_IPC_PARITY",
+            "--rocm-worker",
+            SGLANG_DIFFUSION_IPC_A2A_MULTI="1",
+        )
+
     def _run(self, world: int, port: int, *worker_args: str, **env: str):
         _run_ranks(
             self, world, port, "IPC_A2A_MULTI_PARITY", "--worker", *worker_args, **env
@@ -669,6 +737,8 @@ class TestPlainExchangeTransport(CustomTestCase):
 
 
 if __name__ == "__main__":
+    if "--rocm-worker" in sys.argv:
+        raise SystemExit(_rocm_worker())
     if "--timeout-worker" in sys.argv:
         raise SystemExit(_timeout_worker())
     if "--worker" in sys.argv:
