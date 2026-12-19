@@ -614,5 +614,8 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "speculative_token_map_size",
+    "speculative_token_map_record",
+    "speculative_token_map_record_path",
 )
 # fmt: on
