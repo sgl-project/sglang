@@ -20,6 +20,8 @@ import gc
 import logging
 from abc import abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
@@ -44,20 +46,52 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class _StartupGcState:
+    full_cleanup_completed: bool = False
+    reuse_next_entry: bool = False
+
+
+_startup_gc_state: ContextVar[Optional[_StartupGcState]] = ContextVar(
+    "startup_gc_state", default=None
+)
+
+
+@contextmanager
+def startup_capture_gc_sequence():
+    """Track completed cleanup and one-shot entry reuse during startup capture."""
+    state = _StartupGcState()
+    token = _startup_gc_state.set(state)
+    try:
+        yield state
+    finally:
+        _startup_gc_state.reset(token)
+
+
 @contextmanager
 def freeze_gc(enable_cudagraph_gc: bool):
     """Control automatic cyclic GC during CUDA graph capture.
 
     Preserve the caller's GC state without explicitly freezing
-    or unfreezing the heap.
+    or unfreezing the heap. During startup, a sequence can authorize one
+    entry to use a generation-zero collection after a completed full cleanup.
     """
+    state = _startup_gc_state.get()
+    reuse_entry = state is not None and state.reuse_next_entry
+    if reuse_entry:
+        state.reuse_next_entry = False
+
     if not gc.isenabled():
         yield
         return
-    gc.collect()
     if enable_cudagraph_gc:
+        gc.collect()
         yield
         return
+    if reuse_entry:
+        gc.collect(0)
+    else:
+        gc.collect()
     # A collection can finalize a Triton kernel, and unloading its module
     # on a capturing stream is not permitted and invalidates the capture.
     gc.disable()
@@ -66,6 +100,8 @@ def freeze_gc(enable_cudagraph_gc: bool):
     finally:
         try:
             gc.collect()
+            if state is not None:
+                state.full_cleanup_completed = True
         finally:
             gc.enable()
 

@@ -16,10 +16,14 @@ import gc
 import subprocess
 import sys
 from textwrap import dedent
+from unittest.mock import call, patch
 
 import pytest
 
-from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+    freeze_gc,
+    startup_capture_gc_sequence,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -140,6 +144,65 @@ def test_capture_preserves_permanent_generation() -> None:
         """
     )
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
+
+def test_startup_gc_reuse_is_one_shot() -> None:
+    gc.enable()
+    with patch.object(gc, "collect", wraps=gc.collect) as collect:
+        with startup_capture_gc_sequence() as sequence:
+            with freeze_gc(False):
+                pass
+            assert sequence.full_cleanup_completed
+            assert collect.call_args_list == [call(), call()]
+            collect.reset_mock()
+
+            sequence.reuse_next_entry = sequence.full_cleanup_completed
+            with freeze_gc(False):
+                pass
+            assert collect.call_args_list == [call(0), call()]
+            collect.reset_mock()
+
+            with freeze_gc(False):
+                pass
+            assert collect.call_args_list == [call(), call()]
+            collect.reset_mock()
+
+        with freeze_gc(False):
+            pass
+        assert collect.call_args_list == [call(), call()]
+        collect.reset_mock()
+
+        with pytest.raises(RuntimeError, match="startup failed"):
+            with startup_capture_gc_sequence() as sequence:
+                sequence.reuse_next_entry = True
+                raise RuntimeError("startup failed")
+        with freeze_gc(False):
+            pass
+        assert collect.call_args_list == [call(), call()]
+
+
+@pytest.mark.parametrize("prefill", ["skipped", "caller_disabled", "opt_in"])
+def test_startup_gc_without_completed_prefill_uses_full_entry(prefill: str) -> None:
+    gc.enable()
+    with patch.object(gc, "collect", wraps=gc.collect) as collect:
+        with startup_capture_gc_sequence() as sequence:
+            if prefill == "caller_disabled":
+                gc.disable()
+                try:
+                    with freeze_gc(False):
+                        pass
+                finally:
+                    gc.enable()
+            elif prefill == "opt_in":
+                with freeze_gc(True):
+                    pass
+            assert not sequence.full_cleanup_completed
+            collect.reset_mock()
+
+            sequence.reuse_next_entry = sequence.full_cleanup_completed
+            with freeze_gc(False):
+                pass
+            assert collect.call_args_list == [call(), call()]
 
 
 if __name__ == "__main__":

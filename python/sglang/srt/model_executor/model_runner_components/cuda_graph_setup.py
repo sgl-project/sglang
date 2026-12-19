@@ -44,6 +44,9 @@ from sglang.srt.model_executor.runner import (
     get_batch_sizes_to_capture,
     set_global_graph_memory_pool,
 )
+from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+    startup_capture_gc_sequence,
+)
 from sglang.srt.model_loader.utils import resolve_language_model
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import require_out_of_tree_impl
@@ -515,30 +518,35 @@ def capture_cuda_graphs(
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)
-    prefill = capture_prefill_graph(
-        model_runner=model_runner, eager_runner=eager_runner
-    )
+    with startup_capture_gc_sequence() as sequence:
+        prefill = capture_prefill_graph(
+            model_runner=model_runner, eager_runner=eager_runner
+        )
+        prefill_gc_completed = sequence.full_cleanup_completed
 
-    decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
-    decode = GraphCapture(
-        runner=None,
-        memory_phase=decode_phase,
-        memory_usage_gb=0,
-        capture_time=0,
-    )
-    if capture_decode_cuda_graph:
-        model_runner.maybe_init_uocr_greedy_graph()
-        if current_platform.capabilities.graph_capture:
-            decode = capture_decode_graph(
-                model_runner=model_runner, prefill_runner=prefill.runner
-            )
-    else:
+        decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
         decode = GraphCapture(
-            runner=eager_runner,
+            runner=None,
             memory_phase=decode_phase,
             memory_usage_gb=0,
             capture_time=0,
         )
+        if capture_decode_cuda_graph:
+            model_runner.maybe_init_uocr_greedy_graph()
+            if current_platform.capabilities.graph_capture:
+                sequence.reuse_next_entry = (
+                    model_runner.device == "cuda" and prefill_gc_completed
+                )
+                decode = capture_decode_graph(
+                    model_runner=model_runner, prefill_runner=prefill.runner
+                )
+        else:
+            decode = GraphCapture(
+                runner=eager_runner,
+                memory_phase=decode_phase,
+                memory_usage_gb=0,
+                capture_time=0,
+            )
 
     if finalize:
         finalize_cuda_graph_capture(model_runner)
