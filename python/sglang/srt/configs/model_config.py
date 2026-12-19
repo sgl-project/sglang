@@ -816,6 +816,7 @@ class ModelConfig:
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
+        allow_legacy_dspine: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -859,6 +860,10 @@ class ModelConfig:
                     target_model_path=model_cfg.model_path,
                     target_revision=model_cfg.revision,
                 )
+        else:
+            config_kwargs["allow_legacy_dspine"] = is_draft_model and (
+                allow_legacy_dspine or speculative_algorithm == "DSPINE"
+            )
         self.hf_config = copy.deepcopy(
             config_reader(
                 self.model_path,
@@ -919,6 +924,16 @@ class ModelConfig:
             if self.pointer_head is not None:
                 # A Kev backbone without an LM head, served by the text-only class.
                 self.hf_config.architectures = ["Qwen3_5ForCausalLM"]
+        if (
+            self.hf_config.architectures
+            and "BeamForTokenClassification" in self.hf_config.architectures
+            and "BeamForCausalLM" in self.hf_config.architectures
+        ):
+            self.hf_config.architectures = [
+                arch
+                for arch in self.hf_config.architectures
+                if arch != "BeamForTokenClassification"
+            ]
         self.requires_mm_token_modalities = requires_mm_token_modalities(
             self.hf_config.architectures, self.hf_text_config
         )
@@ -1293,6 +1308,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            allow_legacy_dspine=is_draft_model and cfg._allow_legacy_dspine,
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
@@ -1530,6 +1546,13 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        ):
+            self.hf_config = copy.deepcopy(self.hf_text_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.architectures = ["Step5MTP"]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -2982,6 +3005,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen2ForRewardModel" in model_architectures
         or "Qwen3ForRewardModel" in model_architectures
         or "Qwen2ForSequenceClassification" in model_architectures
+        or set(model_architectures) == {"BeamForTokenClassification"}
         or "Qwen3ForSequenceClassification" in model_architectures
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
@@ -3006,6 +3030,7 @@ multimodal_model_archs = [
     "CLIPModel",
     "Cohere2VisionForConditionalGeneration",
     "Cosmos3EdgeForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
     "DeepseekVL2ForCausalLM",
     "Ernie4_5_VLMoeForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
@@ -3342,6 +3367,7 @@ def _is_listed_hybrid_swa_model(
 ):
     hybrid_swa_archs = {
         "BeamForCausalLM",
+        "BeamForTokenClassification",
         "Llama4ForConditionalGeneration",
         "ErgoForCausalLM",
         "DeepseekV4ForCausalLM",
@@ -3367,7 +3393,9 @@ def _is_listed_hybrid_swa_model(
         "UnlimitedOCRForCausalLM",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
-        if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
+        if {"BeamForCausalLM", "BeamForTokenClassification"} & set(
+            model_architectures
+        ) and hf_text_config is not None:
             # A schedule without sliding layers uses the ordinary KV pool; the
             # SWA pool also serves all-sliding schedules.
             return "sliding_attention" in hf_text_config.layer_types
@@ -3448,6 +3476,7 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = []
     elif (
         "BeamForCausalLM" in model_architectures
+        or "BeamForTokenClassification" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
         or "Gemma4ForConditionalGeneration" in model_architectures
         or "EmbeddingGemma2Model" in model_architectures
@@ -3465,7 +3494,10 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i, x in enumerate(layer_types) if x == "full_attention"
         ]
-    elif "InklingForConditionalGenerationMTP" in model_architectures:
+    elif (
+        "InklingForConditionalGenerationMTP" in model_architectures
+        or "Step5MTP" in model_architectures
+    ):
         # Runner-local layer setup selects one depth from these shared lists,
         # including when every draft depth uses full attention.
         local_set = set(hf_text_config.mtp_local_layer_ids)

@@ -919,9 +919,9 @@
     }
   ],
   "colors": {
-    "primary": "#d55816",
-    "light": "#d55816",
-    "dark": "#d55816"
+    "primary": "#b8440b",
+    "light": "#f0854e",
+    "dark": "#9e3908"
   },
   "background": {
     "decoration": "grid",
@@ -1004,6 +1004,7 @@
               "docs/advanced_features/structured_outputs",
               "docs/advanced_features/structured_outputs_for_reasoning_models",
               "docs/advanced_features/tool_parser",
+              "docs/advanced_features/web_search",
               "docs/advanced_features/separate_reasoning",
               "docs/advanced_features/thinking_budget",
               "docs/advanced_features/quantization",
@@ -1517,6 +1518,7 @@
                   {
                     "group": "Mistral",
                     "pages": [
+                      "cookbook/autoregressive/Mistral/Mistral-5",
                       "cookbook/autoregressive/Mistral/Mistral-Large-4",
                       "cookbook/autoregressive/Mistral/Ministral-3",
                       "cookbook/autoregressive/Mistral/Mistral-Small-4",
@@ -1882,7 +1884,7 @@
                 ]
               },
               {
-                "group": "Disaggregated serving",
+                "group": "Disaggregated Serving",
                 "pages": [
                   "docs/sglang-diffusion/disaggregation",
                   "docs/sglang-diffusion/disaggregation/stage-deployments",
