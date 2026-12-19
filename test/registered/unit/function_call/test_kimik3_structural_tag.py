@@ -23,6 +23,7 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_OPEN,
 )
 from sglang.srt.function_call.kimik3_structural_tag import (
+    get_kimik3_answer_structural_tag,
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
@@ -915,6 +916,50 @@ def test_output_may_start_inside_the_prefilled_response():
     assert _accepts(none, "Sunny.<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "<|close|>response<|sep|>" + MESSAGE_CLOSE)
     assert not _accepts(none, "Sunny.<|close|>response<|sep|>" + call)
+
+
+def test_answer_structural_tag_admits_json_or_tool_calls():
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"],
+        "additionalProperties": False,
+    }
+    answer_fmt = xgr.structural_tag.JSONSchemaFormat(json_schema=schema, style="json")
+    tag = get_kimik3_answer_structural_tag([_tool()], answer_fmt, strict_arguments=True)
+    grammar = xgr.Grammar.from_structural_tag(tag)
+
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(
+        grammar,
+        '<|open|>response<|sep|>\n{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert _accepts(grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE)
+    assert _accepts(
+        grammar,
+        "<|open|>response<|sep|>\n<|close|>response<|sep|>"
+        + _tools_section(_valid_weather_call())
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        grammar, "<|open|>response<|sep|>plain prose<|close|>response<|sep|>"
+    )
+
+    none_tag = get_kimik3_answer_structural_tag([], answer_fmt)
+    none_grammar = xgr.Grammar.from_structural_tag(none_tag)
+    assert _accepts(
+        none_grammar,
+        '<|open|>response<|sep|>{"answer": "ok"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE,
+    )
+    assert not _accepts(
+        none_grammar, _tools_section(_valid_weather_call()) + MESSAGE_CLOSE
+    )
 
 
 if __name__ == "__main__":
