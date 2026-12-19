@@ -557,6 +557,18 @@ def _tool_input(
     return {}
 
 
+def _refused_web_call(call_id: str) -> WebToolExecution:
+    """A parsed built-in call the loop will not run: a turn that also calls a
+    client tool, or a second call under ``disable_parallel_tool_use``."""
+    message = "The server did not run this web tool call."
+    return WebToolExecution(
+        call_id=call_id,
+        formatted_output=message,
+        error=message,
+        error_code="unavailable",
+    )
+
+
 def _web_result_block(
     kind: str, execution: WebToolExecution, arguments: dict[str, Any]
 ) -> AnthropicContentBlock:
@@ -584,15 +596,17 @@ def _web_result_block(
             ],
         )
 
-    if execution.error:
+    # a fetch the backend answered with no page at all failed, and a document
+    # whose text is genuinely "" did not
+    if execution.error or not execution.results:
         return WebFetchToolResultBlock(
             tool_use_id=execution.call_id,
             content={
                 "type": "web_fetch_tool_result_error",
-                "error_code": execution.error_code,
+                "error_code": execution.error_code or "url_not_accessible",
             },
         )
-    page = execution.results[0] if execution.results else {}
+    page = execution.results[0]
     return WebFetchToolResultBlock(
         tool_use_id=execution.call_id,
         content={
@@ -647,19 +661,23 @@ def _web_tool_stop_reason(
 ) -> str:
     """The stop reason a finished web tool turn reports.
 
-    A turn whose every call the server ran itself carries no ``tool_use``
-    block, so its ``tool_calls`` must not become a ``tool_use`` the caller
-    waits on.
+    A turn the engine cut short reports why it was cut short, even though the
+    calls it completed are handed over; a turn whose every call the server ran
+    itself carries no ``tool_use`` block, so its ``tool_calls`` must not become
+    a ``tool_use`` the caller waits on.
     """
-    if client_calls:
-        return "tool_use"
-    if finish_reason == "tool_calls":
-        return "max_tokens" if out_of_tokens else "end_turn"
     if finish_reason is not None and finish_reason not in STOP_REASON_MAP:
         logger.warning(
             "Unmapped OpenAI finish_reason %r; defaulting to end_turn", finish_reason
         )
-    return STOP_REASON_MAP.get(finish_reason or "stop", "end_turn")
+        return "end_turn"
+    if finish_reason not in (None, "stop", "tool_calls"):
+        return STOP_REASON_MAP[finish_reason]
+    if client_calls:
+        return "tool_use"
+    if finish_reason == "tool_calls":
+        return "max_tokens" if out_of_tokens else "end_turn"
+    return "end_turn"
 
 
 def _block_events(
@@ -734,8 +752,9 @@ async def _web_tool_sse(
     yield _sse_frame(
         MessageDeltaEvent(
             delta=AnthropicMessageEndDelta(stop_reason=state.stop_reason),
-            # message_start already reported the input tokens.
-            usage=state.usage(include_input=False),
+            # message_start only saw the first turn; these totals cover them all,
+            # and a message_delta usage overwrites the one message_start carried.
+            usage=state.usage(include_input=True),
         )
     )
     yield _sse_frame(MessageStopEvent())
@@ -1532,6 +1551,9 @@ class AnthropicServing:
             None, chat._convert_to_internal_request, chat_request, raw_request
         )
         adapted_request.received_time = received_time
+        # Numbers a client call over the history the caller replays, which holds
+        # none of the web turns, so a Kimi-K2 id is never handed out twice.
+        visible_call_id = chat._visible_web_tool_call_id(chat_request)
 
         for turn in range(max_turns + 1):
             if await raw_request.is_disconnected():
@@ -1567,7 +1589,9 @@ class AnthropicServing:
             builtin_calls, client_calls = split_web_tool_calls(
                 config, list(choice.message.tool_calls or [])
             )
-            # Only the parser's own verdict runs a call, as on /v1/chat/completions.
+            # Only the parser's own verdict runs a call, as on /v1/chat/completions,
+            # and only one of them where the caller disabled parallel tool use.
+            dispatched = 0
             if (
                 allow_builtins
                 and builtin_calls
@@ -1575,24 +1599,36 @@ class AnthropicServing:
                 and not tokens.exhausted
                 and not client_calls
             ):
-                calls = [
-                    (call.id, call.function.name or "", call.function.arguments or "{}")
-                    for call in builtin_calls
-                ]
-                executions = await execute_web_tool_calls(
-                    chat.web_search_backend, calls, config, budget=budget
+                dispatched = (
+                    1
+                    if chat_request.parallel_tool_calls is False
+                    else len(builtin_calls)
                 )
-                for (call_id, tool_name, raw_arguments), execution in zip(
-                    calls, executions
-                ):
-                    kind = config.kind_for_name(tool_name)
-                    arguments = _tool_input(
-                        tool_name, raw_arguments, rid=chat_request.rid
-                    )
-                    yield ServerToolUseBlock(
-                        id=call_id, name=f"web_{kind}", input=arguments
-                    )
-                    yield _web_result_block(kind, execution, arguments)
+            calls = [
+                (call.id, call.function.name or "", call.function.arguments or "{}")
+                for call in builtin_calls
+            ]
+            executions = (
+                await execute_web_tool_calls(
+                    chat.web_search_backend, calls[:dispatched], config, budget=budget
+                )
+                if dispatched
+                else []
+            )
+            # A call the server will not run is reported, never answered.
+            executions += [
+                _refused_web_call(call_id) for call_id, _, _ in calls[dispatched:]
+            ]
+            for (call_id, tool_name, raw_arguments), execution in zip(
+                calls, executions
+            ):
+                kind = config.kind_for_name(tool_name)
+                arguments = _tool_input(tool_name, raw_arguments, rid=chat_request.rid)
+                yield ServerToolUseBlock(
+                    id=call_id, name=f"web_{kind}", input=arguments
+                )
+                yield _web_result_block(kind, execution, arguments)
+            if dispatched:
                 append_web_tool_turn(
                     messages,
                     content=choice.message.content,
@@ -1602,10 +1638,15 @@ class AnthropicServing:
                 )
                 continue
 
-            # The caller cannot answer a server-side call, so it never sees one.
-            for call in client_calls:
+            # The caller cannot answer a server-side call, so it never sees one,
+            # and the calls it keeps are renumbered over the gap.
+            for position, call in enumerate(client_calls):
                 yield ToolUseBlock(
-                    id=call.id,
+                    id=(
+                        visible_call_id(position, call.function.name or "")
+                        if visible_call_id is not None
+                        else call.id
+                    ),
                     name=call.function.name,
                     input=_tool_input(
                         call.function.name,

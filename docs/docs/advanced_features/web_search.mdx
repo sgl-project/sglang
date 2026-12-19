@@ -84,7 +84,7 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-`max_tool_calls` caps the server-side calls one request may spend; `0` allows none, and on non-GPT-OSS models it only lowers the `SGLANG_WEB_SEARCH_MAX_CALLS` default, which GPT-OSS's own browser tool does not take. Declare `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* alone to allow page fetching without web search, optionally with its own `filters`; a fetch that `web_search` offers alongside its results takes `web_search`'s filters instead.
+`max_tool_calls` caps the server-side calls one request may spend; `0` allows none, and on non-GPT-OSS models it only lowers the `SGLANG_WEB_SEARCH_MAX_CALLS` default, which GPT-OSS's own browser tool does not take. Declare `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* alone to allow page fetching without web search, optionally with its own `filters`, which are then the whole fetch policy; a fetch declaring no filter of its own takes `web_search`'s instead, so a page `web_search` offers alongside its results stays inside the same domains.
 
 ## Anthropic Messages API (`/v1/messages`)
 

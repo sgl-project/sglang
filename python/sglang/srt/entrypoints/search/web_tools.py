@@ -88,16 +88,16 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     def domains_for(
         self, kind: Literal["search", "fetch"]
     ) -> tuple[list[str] | None, list[str] | None]:
-        """The allowlist and blocklist one tool runs under. A fetch takes its own
-        only where the request set one, so a page web_search may link to still
-        stays out of an implicit fetch."""
-        fetch = kind == "fetch"
-        allowed = self.fetch_allowed_domains if fetch else None
-        blocked = self.fetch_blocked_domains if fetch else None
-        return (
-            self.allowed_domains if allowed is None else allowed,
-            self.blocked_domains if blocked is None else blocked,
-        )
+        """The allowlist and blocklist one tool runs under. A fetch filter the
+        request set is the whole fetch policy; only a fetch with no filter of its
+        own takes the search ones, so a page web_search may link to still stays
+        out of an implicit fetch."""
+        if kind == "fetch" and (
+            self.fetch_allowed_domains is not None
+            or self.fetch_blocked_domains is not None
+        ):
+            return self.fetch_allowed_domains, self.fetch_blocked_domains
+        return self.allowed_domains, self.blocked_domains
 
     @property
     def enabled_kinds(self) -> tuple[Literal["search", "fetch"], ...]:
@@ -688,9 +688,15 @@ def _exception_message(exc: BaseException) -> str:
 
 
 def _backend_error_code(exc: BaseException) -> str:
-    if isinstance(exc, SearchClientError) and exc.status_code == 429:
-        return "too_many_requests"
-    return "unavailable"
+    status_code = exc.status_code if isinstance(exc, SearchClientError) else None
+    return _status_error_code(status_code) or "unavailable"
+
+
+def _status_error_code(status_code: Any) -> str | None:
+    """The Anthropic error code a provider HTTP status maps to, None without one."""
+    if status_code is None:
+        return None
+    return "too_many_requests" if status_code == 429 else "unavailable"
 
 
 def _failed(call_id: str, message: str, error_code: str) -> WebToolExecution:
@@ -794,7 +800,8 @@ async def _execute_fetch(
         return _failed(
             call_id,
             f"web_fetch failed: {page_error or 'unknown error'}",
-            "url_not_accessible",
+            # a status is the provider's own failure, not an unreachable page
+            _status_error_code(page.get("status_code")) or "url_not_accessible",
         )
     if page.get("text"):
         page["text"] = _truncate(str(page["text"]), config.max_fetch_chars)

@@ -107,18 +107,27 @@ class _FakeWebSearchChat(_FakeNonStreamingErrorOpenAI):
     """Answers each web tool turn from ``turns`` (an exception is raised the way
     the engine raises it) and doubles as the configured SearchClient."""
 
-    def __init__(self, turns, *, configured=True):
+    def __init__(self, turns, *, configured=True, kimi_ids=False):
         super().__init__()
         self._turns = list(turns)
+        self._kimi_ids = kimi_ids
         self.web_search_backend = self if configured else None
         self.web_calls: list[str] = []
         self.turns_run: list[tuple[bool, int]] = []
+        self.turn_messages: list[list] = []
 
     def _reject_web_search_request(self, chat_request, raw_request):
         return None if self.web_search_backend else JSONResponse({}, status_code=400)
 
+    def _visible_web_tool_call_id(self, request):
+        """Kimi-K2 numbers a call over the history; others keep the parser's id."""
+        if not self._kimi_ids:
+            return None
+        return lambda position, name: f"functions.{name}:{position}"
+
     async def _web_turn(self, request, raw_request, *, adapted_request, **turn):
         self.turns_run.append((turn["allow_builtins"], turn["tokens"].remaining_tokens))
+        self.turn_messages.append(list(turn["messages"]))
         return adapted_request, request
 
     async def _chat_completion_response(self, adapted, processed, raw_request):
@@ -309,10 +318,10 @@ class TestAnthropicServing(unittest.TestCase):
             overrides["tools"] = tools
         return self._anthropic_request(**overrides)
 
-    def _web_messages(self, turns, *, configured=True, **overrides):
+    def _web_messages(self, turns, *, configured=True, kimi_ids=False, **overrides):
         """/v1/messages with the built-in web tools answered from ``turns``: the
         fake chat, the response, and its JSON body or SSE event payloads."""
-        chat = _FakeWebSearchChat(turns, configured=configured)
+        chat = _FakeWebSearchChat(turns, configured=configured, kimi_ids=kimi_ids)
         request = self._anthropic_request(**{"tools": _WEB_TOOLS, **overrides})
         raw = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
 
@@ -1750,6 +1759,29 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual(chat.web_calls, ["sglang", DOC_URL])
         self.assertEqual(body["usage"], {"input_tokens": 60, "output_tokens": 15})
+        # Each turn renders the one before it: the model reads the server's own
+        # call and its result back out of the prompt, not out of the blocks.
+        assistant, result = chat.turn_messages[1][-2:]
+        self.assertEqual(assistant.tool_calls[0].function.name, "web_search")
+        self.assertIn(DOC_URL, result.content)
+
+        # The caller replays the blocks it was sent; the server's own work is
+        # already in no prompt but this request's, so it is dropped on the way in.
+        replay = self._serving()._convert_to_chat_completion_request(
+            self._anthropic_request(
+                stream=False,
+                tools=_WEB_TOOLS,
+                messages=[
+                    {"role": "user", "content": "hello"},
+                    {"role": "assistant", "content": blocks},
+                    {"role": "user", "content": "and now?"},
+                ],
+            )
+        )
+        self.assertEqual(
+            [msg.content for msg in replay.messages if msg.role == "assistant"],
+            ["Grounded answer."],
+        )
 
         _, _, events = self._web_messages(turns)
         self.assertEqual(
@@ -1758,7 +1790,9 @@ class TestAnthropicServing(unittest.TestCase):
         # A call opens empty and its arguments arrive as one input_json delta.
         self.assertEqual(events[1]["content_block"]["input"], {})
         self.assertEqual(events[2]["delta"]["partial_json"], '{"query": "sglang"}')
-        self.assertEqual(events[-2]["usage"], {"output_tokens": 15})
+        # message_start saw only the first turn, so the totals every client reads
+        # off the stream are the ones message_delta carries.
+        self.assertEqual(events[-2]["usage"], body["usage"])
 
     def test_web_tool_budgets_are_spent_before_dispatch(self):
         """A tool spends only its own max_uses, a failed call among them; the
@@ -1777,6 +1811,45 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(results[1]["error_code"], "too_many_requests")
         self.assertEqual(results[2]["error_code"], "max_uses_exceeded")
         self.assertEqual(body["stop_reason"], "end_turn")
+
+    def test_a_web_call_the_server_will_not_run_is_reported_not_dropped(self):
+        """A turn that also calls a client tool hands the caller that call and
+        reports the web call it never ran; disable_parallel_tool_use runs one
+        call per turn, and a turn the engine cut short keeps its own reason."""
+        weather = {
+            "name": "get_weather",
+            "description": "Weather",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+        mixed = _web_turn(("web_search", {"query": "a"}), ("get_weather", {}))
+        chat, _, body = self._web_messages(
+            [mixed], tools=_WEB_TOOLS + [weather], stream=False, kimi_ids=True
+        )
+        sdk.Message.model_validate(body)
+        self.assertEqual(
+            [block["type"] for block in body["content"]],
+            ["server_tool_use", "web_search_tool_result", "tool_use"],
+        )
+        self.assertEqual(body["content"][1]["content"]["error_code"], "unavailable")
+        self.assertEqual((chat.web_calls, body["stop_reason"]), ([], "tool_use"))
+        # The replayed history holds no web turn, so the id is numbered over it.
+        self.assertEqual(body["content"][2]["id"], "functions.get_weather:0")
+
+        cut_short = _web_turn(("get_weather", {}))
+        cut_short.choices[0].finish_reason = "length"
+        _, _, body = self._web_messages(
+            [cut_short], tools=_WEB_TOOLS + [weather], stream=False
+        )
+        self.assertEqual(body["stop_reason"], "max_tokens")
+
+        searches = [("web_search", {"query": q}) for q in ("a", "b")]
+        chat, _, body = self._web_messages(
+            [_web_turn(*searches), _web_turn(content="Answer.")],
+            stream=False,
+            tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+        )
+        self.assertEqual(chat.web_calls, ["a"])
+        self.assertEqual(body["content"][3]["content"]["error_code"], "unavailable")
 
     def test_web_tool_failures_keep_their_status_and_log_no_arguments(self):
         # A web_fetch URL may be signed, so a malformed call logs no arguments.
