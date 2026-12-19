@@ -28,6 +28,10 @@ from sglang.multimodal_gen.configs.sample.glmimage import (
     GlmImageSamplingParams,
     align_glm_image_dimension,
 )
+from sglang.multimodal_gen.configs.sample.ltx_2 import (
+    LTX23HQSamplingParams,
+    LTX23SamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
@@ -343,6 +347,16 @@ class TestSamplingParamsSubclass(unittest.TestCase):
                     teacache_params.get_skip_step_range(50),
                     expected,
                 )
+
+    def test_ltx23_stage1_guider_requires_negative_prompt_encoding(self):
+        key = "ltx2_stage1_guider_params"
+        for cls in (LTX23SamplingParams, LTX23HQSamplingParams):
+            with self.subTest(params=cls.__name__):
+                unguided = cls(rollout=False, guidance_scale=1.0)
+                self.assertNotIn(key, unguided.build_request_extra())
+                self.assertNotIn(key, cls(negative_prompt=None).build_request_extra())
+                self.assertIn(key, cls().build_request_extra())
+                self.assertNotIn(key, cls(rollout=True).build_request_extra())
 
     def test_ltx23_runtime_vae_markers_sync_variant_and_decoder_metadata(self):
         arch_config = LTX2PipelineConfig().vae_config.arch_config
