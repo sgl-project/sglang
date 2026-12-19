@@ -543,7 +543,7 @@ class Llama4ForConditionalGeneration(nn.Module):
             # If we can't access the cache or the Hub, fall back to config-based detection
             pass
 
-        # Fallback: trust the config; load_weights disables vision if none load.
+        # Fall back to the config until a full checkpoint load can verify it.
         return getattr(config, "vision_config", None) is not None
 
     @staticmethod
@@ -663,6 +663,19 @@ class Llama4ForConditionalGeneration(nn.Module):
 
         return name, loaded_weight
 
+    def begin_full_weight_load(self) -> None:
+        self._loaded_vision_weights = False
+
+    def validate_loaded_weights(self) -> None:
+        if self.has_vision and not self._loaded_vision_weights:
+            logger.warning(
+                "No vision weights in checkpoint; disabling image input (text-only)."
+            )
+            self.has_vision_weights = False
+            self.has_vision = False
+            self.vision_model = None
+            self.multi_modal_projector = None
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> Set[str]:
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
@@ -725,17 +738,9 @@ class Llama4ForConditionalGeneration(nn.Module):
 
             loaded_params.add(name)
             self._handle_default_weight(name, loaded_weight, params_dict)
-        if self.has_vision and not any(
-            "vision" in n or "multi_modal_projector" in n for n in loaded_params
-        ):
-            # Config fallback was wrong: never serve images from uninitialized weights.
-            logger.warning(
-                "No vision weights in checkpoint; disabling image input (text-only)."
-            )
-            self.has_vision = False
-            self.vision_model = None
-            self.multi_modal_projector = None
-            params_dict = dict(self.named_parameters())
+        # A language-only update can be followed by a separate vision bucket.
+        if self.has_vision and self._has_vision_weight_names(loaded_params):
+            self._loaded_vision_weights = True
         unloaded_params = params_dict.keys() - loaded_params
         if unloaded_params:
             logger.warning(
