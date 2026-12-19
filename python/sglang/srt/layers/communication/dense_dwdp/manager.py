@@ -1,13 +1,14 @@
-"""DWDP for Kimi-K3 dense projections (``--dense-dwdp-size N``).
+"""Dense DWDP for dense attention, MLP, and shared-expert projections (``--dense-dwdp-size N``).
 
-Each group rank keeps 1/N of every sharded layer's weights; a layer's full weights are
+Each group rank keeps 1/N of every sharded layer's weights (unquantized BF16/FP16 or
+block-quantized FP8 with replicated per-block scales); a layer's full weights are
 gathered into a rotating slot by copy-engine peer pulls before it runs.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,7 @@ from sglang.srt.layers.communication.dense_dwdp.layout import (
 from sglang.srt.layers.communication.dense_dwdp.prefetch import SlotPrefetcher
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
 from sglang.srt.layers.linear import LinearBase, MergedColumnParallelLinear
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -32,6 +34,80 @@ logger = logging.getLogger(__name__)
 # The running layer's slot and the next sharded layer's, gathered while it runs.
 NUM_SLOTS = 2
 _PURE_TP_WAIT_MIN_TOKENS = 8193
+_SUPPORTED_BLOCK_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+
+
+def _block_fp8_block_size(proj) -> Optional[Tuple[int, int]]:
+    """Return ``(block_n, block_k)`` if ``proj`` uses DWDP-compatible block-FP8, else ``None``.
+
+    Block-FP8 stores ``weight`` in plain checkpoint layout ``[N, K]`` (``float8_e4m3fn``)
+    and ``weight_scale_inv`` as ``[ceil(N / block_n), ceil(K / block_k)]`` (~0.024% of
+    weight bytes for ``[128, 128]``). Keeping ``weight_scale_inv`` replicated per layer
+    and sharding only ``weight`` preserves a single-dtype ``ShardStore`` while saving
+    ~99.97% of dense weight HBM.
+
+    Rejects layouts that require post-load weight mutation or transposes over shared
+    rotating slots (non-block FP8, MXFP8, Marlin, NPU block FP8, ROCm FNUZ conversion,
+    or in-place DeepGEMM UE8M0 weight requantization).
+    """
+    if not isinstance(proj, LinearBase):
+        return None
+    qm = getattr(proj, "quant_method", None)
+    if not isinstance(qm, Fp8LinearMethod):
+        return None
+    if (
+        not getattr(qm, "block_quant", False)
+        or not getattr(qm, "is_checkpoint_fp8_serialized", False)
+        or getattr(qm, "use_mxfp8", False)
+        or getattr(qm, "convert_mxfp8_to_block", False)
+        or getattr(qm, "use_marlin", False)
+        or getattr(qm, "use_npu_block_fp8", False)
+    ):
+        return None
+    block_size = getattr(qm, "weight_block_size", None)
+    if (
+        not isinstance(block_size, (list, tuple))
+        or len(block_size) != 2
+        or block_size[0] <= 0
+        or block_size[1] <= 0
+    ):
+        return None
+    w = getattr(proj, "weight", None)
+    scale = getattr(proj, "weight_scale_inv", None)
+    if (
+        not isinstance(w, torch.Tensor)
+        or w.ndim != 2
+        or w.dtype not in _SUPPORTED_BLOCK_FP8_DTYPES
+        or not isinstance(scale, torch.Tensor)
+    ):
+        return None
+    # Skip if post-load processing would mutate the FP8 weight tensor in place
+    # (e.g. ROCm FNUZ normalization or SM100 DeepGEMM UE8M0 requantization of
+    # non-UE8M0 float32 scales).
+    from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+
+    if is_fp8_fnuz():
+        return None
+    if not getattr(scale, "format_ue8m0", False):
+        from sglang.srt.model_loader.utils import should_deepgemm_weight_requant_ue8m0
+
+        if should_deepgemm_weight_requant_ue8m0(
+            weight_block_size=list(block_size),
+            output_dtype=getattr(proj, "orig_dtype", None),
+            weight_shape=w.shape,
+            grouped_moe=False,
+        ):
+            return None
+    return (int(block_size[0]), int(block_size[1]))
+
+
+def _is_supported_quant_method(proj) -> bool:
+    if not isinstance(proj, LinearBase):
+        return True
+    if isinstance(proj.quant_method, UnquantizedLinearMethod):
+        return True
+    return _block_fp8_block_size(proj) is not None
+
 
 _ONLINE_UPDATE_ERROR = (
     "Online weight updates are not supported with dense DWDP: the sharded "
@@ -89,15 +165,19 @@ class DwdpWeights:
             raise ValueError(f"Unknown DWDP projection kind: {kind!r}")
         if proj is None:
             return None
+        block_size: Optional[Tuple[int, int]] = None
         if isinstance(proj, LinearBase) and not isinstance(
             proj.quant_method, UnquantizedLinearMethod
         ):
-            return None
+            block_size = _block_fp8_block_size(proj)
+            if block_size is None:
+                return None
         w = proj.weight
         if not isinstance(w, torch.Tensor) or w.ndim != 2:
             return None
         if dtype is not None and w.dtype != dtype:
             return None
+        block_n, block_k = block_size if block_size is not None else (1, 1)
         if kind == "col":
             if isinstance(proj, MergedColumnParallelLinear):
                 if not proj.output_sizes or len(set(proj.output_sizes)) != 1:
@@ -105,14 +185,15 @@ class DwdpWeights:
                 blocks = len(proj.output_sizes)
             else:
                 blocks = 1
-            return blocks if w.shape[0] % (blocks * self._group_size) == 0 else None
+            divisor = blocks * self._group_size * block_n
+            return blocks if w.shape[0] % divisor == 0 else None
         if kind == "row":
-            # Row-shard out_proj when rows divide group_size so every gather op
-            # is 1D contiguous (avoids strided cuMemcpy2DAsync).
-            if w.shape[0] % self._group_size == 0:
+            # Row-shard out_proj when rows divide group_size (and block_n for FP8)
+            # so every gather op is 1D contiguous (avoids strided cuMemcpy2DAsync).
+            if w.shape[0] % (self._group_size * block_n) == 0:
                 return 1
-            return 0 if w.shape[1] % self._group_size == 0 else None
-        return 1 if w.shape[0] % self._group_size == 0 else None
+            return 0 if w.shape[1] % (self._group_size * block_k) == 0 else None
+        return 1 if w.shape[0] % (self._group_size * block_n) == 0 else None
 
     def register(
         self,
@@ -209,16 +290,23 @@ class DwdpWeights:
     ) -> None:
         entries: List[Tuple[str, object, int]] = []
         for kind, proj in (("col", in_proj), ("row", out_proj)):
-            if isinstance(proj, LinearBase) and not isinstance(
-                proj.quant_method, UnquantizedLinearMethod
-            ):
+            if not _is_supported_quant_method(proj):
                 raise ValueError(
-                    f"Dense DWDP shards unquantized weights only: layer "
+                    f"Dense DWDP supports unquantized or block-FP8 weights only: layer "
                     f"{layer_idx} {self.name} uses {type(proj.quant_method).__name__}"
                 )
             blocks = self._proj_blocks(proj, kind)
             if blocks is not None and kind == "row" and tp_in_proj is not None:
-                blocks = 0 if proj.weight.shape[1] % self._group_size == 0 else None
+                block_k = (
+                    _block_fp8_block_size(proj)[1]
+                    if _block_fp8_block_size(proj) is not None
+                    else 1
+                )
+                blocks = (
+                    0
+                    if proj.weight.shape[1] % (self._group_size * block_k) == 0
+                    else None
+                )
             if blocks is None:
                 raise ValueError(
                     f"DWDP {self.name}: layer {layer_idx} {kind} projection "
@@ -271,6 +359,17 @@ class DwdpWeights:
             w = proj.weight
             if w.dtype != store.dtype:
                 raise ValueError(f"DWDP {self.name}: mixed weight dtypes")
+            if _block_fp8_block_size(proj) is not None:
+                # Prevent post-load quantization hooks from mutating the shared
+                # rotating slot or materializing a stale BF16 weight cache.
+                proj._dwdp_managed_weight = True
+                proj.keep_plain_weight_layout = True
+                scale = getattr(proj, "weight_scale_inv", None)
+                if isinstance(scale, torch.Tensor) and scale.is_meta:
+                    raise ValueError(
+                        f"DWDP {self.name}: layer {layer_idx} block-FP8 weight_scale_inv "
+                        "must be materialized on the target device (not meta)"
+                    )
             if w.is_meta:
                 slot_w = torch.nn.Parameter(
                     store.param_view(u, idx), requires_grad=False
@@ -411,14 +510,14 @@ class DwdpWeights:
 
 
 class DenseDwdp:
-    """The DWDP weight families of one Kimi-K3 model, and its per-layer hooks."""
+    """The DWDP weight families of a model, and its per-layer hooks."""
 
     def __init__(
         self,
         *,
         group_size: int,
-        kda_layers: Sequence[int],
-        shared_expert_layers: Sequence[int],
+        kda_layers: Sequence[int] = (),
+        shared_expert_layers: Sequence[int] = (),
         mla_layers: Sequence[int] = (),
         latent_layers: Sequence[int] = (),
         dummy_load: bool,
@@ -446,41 +545,91 @@ class DenseDwdp:
         self._wait_min_tokens = _PURE_TP_WAIT_MIN_TOKENS if tp_only else 0
         # Every rank creates every subgroup, in the same order (torch.distributed contract).
         groups = [dist.new_group(m, backend="gloo") for m in group_members]
-        common = dict(
+        self._family_kwargs = dict(
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
             device=torch.device("cuda", torch.cuda.current_device()),
             dummy_load=dummy_load,
         )
+        self._built = False
+        self._families: List[DwdpWeights] = []
+        self._families_by_name: Dict[str, DwdpWeights] = {}
+
         self.shared = (
-            DwdpWeights("shared experts", shared_expert_layers, **common)
+            self.register_family("shared experts", shared_expert_layers)
             if shared_expert_layers
             else None
         )
         self.latent = (
-            DwdpWeights("latent projections", latent_layers, **common)
+            self.register_family("latent projections", latent_layers)
             if latent_layers
             else None
         )
         self.kda = (
-            DwdpWeights("KDA", kda_layers, release_after_attn=True, **common)
+            self.register_family("KDA", kda_layers, release_after_attn=True)
             if kda_layers
             else None
         )
         self.mla = (
-            DwdpWeights("MLA", mla_layers, release_after_attn=True, **common)
+            self.register_family("MLA", mla_layers, release_after_attn=True)
             if mla_layers
             else None
         )
-        self._families: List[DwdpWeights] = [
-            w for w in (self.shared, self.latent, self.kda, self.mla) if w is not None
-        ]
+
+    @staticmethod
+    def saves_memory(num_layers: int, group_size: int) -> bool:
+        """Whether sharding ``num_layers`` across ``group_size`` ranks saves HBM over replication.
+
+        Sharding stores ``num_layers / group_size`` in shards plus ``NUM_SLOTS`` gather slots,
+        which strictly beats ``num_layers`` replicated iff ``num_layers * (group_size - 1) > NUM_SLOTS * group_size``.
+        """
+        return (
+            num_layers > 0
+            and group_size > 1
+            and (num_layers * (group_size - 1) > NUM_SLOTS * group_size)
+        )
+
+    @property
+    def families(self) -> Mapping[str, DwdpWeights]:
+        """Read-only view of registered DWDP weight families keyed by name."""
+        return dict(self._families_by_name)
+
+    def register_family(
+        self,
+        name: str,
+        layers: Sequence[int],
+        *,
+        release_after_attn: bool = False,
+    ) -> DwdpWeights:
+        """Create and register a named ``DwdpWeights`` family before ``build()``."""
+        if self._built:
+            raise RuntimeError(
+                f"Dense DWDP: cannot register family {name!r} after build()"
+            )
+        if name in self._families_by_name:
+            raise ValueError(f"Dense DWDP: duplicate family {name!r}")
+        if self.tp_only and name != "shared experts":
+            raise ValueError("Pure-TP DWDP supports only the 'shared experts' family")
+        family = DwdpWeights(
+            name,
+            layers,
+            release_after_attn=release_after_attn,
+            **self._family_kwargs,
+        )
+        self._families.append(family)
+        self._families_by_name[name] = family
+        return family
+
+    def get_family(self, name: str) -> Optional[DwdpWeights]:
+        return self._families_by_name.get(name)
 
     def build(self) -> None:
+        self._built = True
         for w in self._families:
             w.commit_registered()
         self._families = [w for w in self._families if w.is_bound]
+        self._families_by_name = {w.name: w for w in self._families}
         if torch.cuda.is_available() and any(
             w._device.type == "cuda" for w in self._families
         ):
