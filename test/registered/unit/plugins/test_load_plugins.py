@@ -128,20 +128,21 @@ class TestLoadPlugins(CustomTestCase):
     @patch("sglang.srt.plugins.entry_points")
     @patch("sglang.srt.plugins.envs")
     def test_excluded_dists(self, mock_envs, mock_eps):
-        """SGLANG_PLATFORM excludes other platform dists; empty when unset."""
+        """Either platform in the same distribution must keep its general plugins."""
         # Case 1: no env set → empty
         mock_envs.SGLANG_PLATFORM.get.return_value = ""
         self.assertEqual(_get_excluded_dists(), set())
 
         # Case 2: env set → exclude other dists
-        mock_envs.SGLANG_PLATFORM.get.return_value = "kunlun"
         ep_kunlun = _make_ep("kunlun", dist_name="kunlun-pkg")
+        ep_variant = _make_ep("kunlun_v2", dist_name="kunlun-pkg")
         ep_other = _make_ep("other_hw", dist_name="other-pkg")
-        mock_eps.return_value = [ep_kunlun, ep_other]
+        mock_eps.return_value = [ep_kunlun, ep_variant, ep_other]
 
-        excluded = _get_excluded_dists()
-        self.assertNotIn("kunlun-pkg", excluded)
-        self.assertIn("other-pkg", excluded)
+        for selected in ("kunlun", "kunlun_v2"):
+            with self.subTest(selected=selected):
+                mock_envs.SGLANG_PLATFORM.get.return_value = selected
+                self.assertEqual(_get_excluded_dists(), {"other-pkg"})
 
     @patch("sglang.srt.plugins.HookRegistry")
     @patch("sglang.srt.plugins.envs")
