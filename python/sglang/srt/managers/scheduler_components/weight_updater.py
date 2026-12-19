@@ -130,6 +130,8 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    # first load failure in this session; end keeps the weights invalid
+    load_error: Optional[str] = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -335,6 +337,15 @@ class SchedulerWeightUpdaterManager:
                 success=success, message=message
             )
 
+    def _record_load_error(self, message: str) -> None:
+        if self._session is not None and self._session.load_error is None:
+            self._session = msgspec.structs.replace(self._session, load_error=message)
+
+    def _record_if_weights_invalidated(self, runner: Any, message: str) -> None:
+        # Rejections before any write return other messages and leave the weights valid.
+        if runner.weight_updater.weights_invalid_reason() == message:
+            self._record_load_error(message)
+
     def _load_into_selected_runners(
         self, weights: List[Tuple[str, torch.Tensor]], selector: str
     ) -> Tuple[bool, str]:
@@ -345,6 +356,7 @@ class SchedulerWeightUpdaterManager:
                 weights
             )
             if not success:
+                self._record_if_weights_invalidated(runner, message)
                 break
         return success, message
 
@@ -382,6 +394,7 @@ class SchedulerWeightUpdaterManager:
                     load_format=recv_req.load_format,
                 )
                 if not success:
+                    self._record_if_weights_invalidated(runner, message)
                     break
             # Dropped before the flush, so torch_empty_cache can return their blocks.
             del named_tensors
@@ -454,23 +467,33 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
-        run_post_load = not self._session.loaded_weights
+        load_error = self._session.load_error
+        # post_load_weights is for P2P writers that bypassed load_weights, not for a failed load
+        run_post_load = not self._session.loaded_weights and load_error is None
         self.scheduler.wait_for_launched_forward()
         errors = []
-        for role, runner in self._select_runners(self._session.selector):
-            error = runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+        runners = self._select_runners(self._session.selector)
+        for role, runner in runners:
+            error = runner.weight_updater.end_weight_update(
+                run_post_load=run_post_load, load_error=load_error
+            )
             if error is not None:
                 errors.append(f"{role}: {error}")
         self._session = None
         # Session writes (tensor, distributed, plugin) all land before this point.
         self._refresh_draft_weight_copies()
-        error = " | ".join(errors) or None
+        error = " | ".join(errors) or load_error
         if error is not None:
             logger.error(error)
         # each group's replying rank must carry the outcome of every rank in its group
-        group_errors = [
-            e for e in control_request_all_gather_object(error) if e is not None
-        ]
+        outcomes = control_request_all_gather_object((error, load_error))
+        group_errors = [e for e, _ in outcomes if e is not None]
+        group_load_error = next((le for _, le in outcomes if le is not None), None)
+        if group_load_error is not None and load_error is None:
+            # A load failed on another rank: this rank holds part of an update the group
+            # did not complete, so it refuses forwards too.
+            for _, runner in runners:
+                runner.weight_updater.mark_weights_invalid(group_load_error)
         return EndWeightUpdateReqOutput(
             success=not group_errors,
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
@@ -533,6 +556,8 @@ class SchedulerWeightUpdaterManager:
             else:
                 # each rank loads before the gather, so the ranks that did not fail already have
                 message += "; the other TP ranks have loaded the bucket, redo it or retire the engine"
+                if any(counts):
+                    self._record_load_error(message)
             return PluginWeightUpdateReqOutput(
                 success=success,
                 message=message,

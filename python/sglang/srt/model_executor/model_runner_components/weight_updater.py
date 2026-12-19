@@ -121,6 +121,18 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _mark_weights_invalid(model: torch.nn.Module, op: str, exc: BaseException) -> str:
+    """Fail closed after a load that may have written some parameters: the model's
+    forward refuses until a later full update or a disk reload clears the flag."""
+    message = (
+        f"{op} failed after it may have written parameters: {exc}. The model holds a "
+        f"mix of old and new weights; send the full weights again or reload from disk "
+        f"before serving."
+    )
+    model._weights_invalid_error = message
+    return message
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
@@ -425,10 +437,31 @@ class WeightUpdater:
         # half that would otherwise pair with this session's other half.
         _discard_pending_weight_halves(model)
 
+    def mark_weights_invalid(self: WeightUpdater, reason: str) -> None:
+        """Refuse forwards until a later full update or a disk reload succeeds."""
+        self.get_model()._weights_invalid_error = reason
+
+    def weights_invalid_reason(self: WeightUpdater) -> Optional[str]:
+        return getattr(self.get_model(), "_weights_invalid_error", None)
+
     @_in_weight_scope
-    def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
-        """Finish the session; return why the update is incomplete, or None."""
+    def end_weight_update(
+        self: WeightUpdater, *, run_post_load: bool, load_error: Optional[str] = None
+    ) -> Optional[str]:
+        """Finish the session; return why the update is incomplete, or None.
+
+        ``load_error`` is set when a load in this session failed on any rank: the
+        weights are re-packed but stay invalid, and the post-load step for P2P
+        writers does not run.
+        """
         model = self.get_model()
+        if load_error is not None:
+            model._weights_invalid_error = load_error
+            try:
+                DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
+            except Exception as e:
+                return f"{load_error} Re-packing the weights also failed: {e}."
+            return load_error
         if run_post_load:
             post_load_weights(model)
         DefaultModelLoader.postprocess_weights(model, torch.device(self.device))
@@ -448,10 +481,8 @@ class WeightUpdater:
         try:
             self.get_model().load_weights(named_tensors)
         except Exception as e:
-            error_msg = (
-                f"Failed to update parameter online: {e}. "
-                f"The full weights of the ModelRunner are partially updated. "
-                f"Please discard the whole weights."
+            error_msg = _mark_weights_invalid(
+                self.get_model(), "update_weights_from_distributed", e
             )
             logger.error(error_msg)
             return False, error_msg
@@ -495,20 +526,26 @@ class WeightUpdater:
                     f"{name}: expected one serialized copy per engine rank "
                     f"({copies}), got {len(tensor.values)}"
                 )
+        if load_format not in (None, "direct", *self.custom_weight_loaders):
+            raise NotImplementedError(f"Unknown load_format={load_format}")
         rank = _engine_rank()
         named_tensors = [
             (name, _unwrap_tensor(tensor, rank=rank, device=infered_device))
             for name, tensor in named_tensors
         ]
-        if load_format == "direct":
-            _model_load_weights_direct(self.get_model(), named_tensors)
-        elif load_format in self.custom_weight_loaders:
-            custom_loader = dynamic_import(load_format)
-            custom_loader(self.get_model(), named_tensors)
-        elif load_format is None:
-            self.get_model().load_weights(named_tensors)
-        else:
-            raise NotImplementedError(f"Unknown load_format={load_format}")
+        try:
+            if load_format == "direct":
+                _model_load_weights_direct(self.get_model(), named_tensors)
+            elif load_format is None:
+                self.get_model().load_weights(named_tensors)
+            else:
+                dynamic_import(load_format)(self.get_model(), named_tensors)
+        except Exception as e:
+            error_msg = _mark_weights_invalid(
+                self.get_model(), "update_weights_from_tensor", e
+            )
+            logger.error(error_msg)
+            return False, error_msg
         return True, "Success"
 
     def _update_weights_from_flattened_bucket(
@@ -539,7 +576,14 @@ class WeightUpdater:
         reconstructed_tensors = bucket.reconstruct_tensors()
 
         # Load the reconstructed tensors using the standard method
-        self.get_model().load_weights(reconstructed_tensors)
+        try:
+            self.get_model().load_weights(reconstructed_tensors)
+        except Exception as e:
+            error_msg = _mark_weights_invalid(
+                self.get_model(), "update_weights_from_tensor", e
+            )
+            logger.error(error_msg)
+            return False, error_msg
 
         return True, "Success"
 
@@ -572,7 +616,11 @@ class WeightUpdater:
                     worker, recv_req, model, stageable
                 )
             else:
-                worker.update_weights_from_ipc(recv_req.zmq_handles)
+                try:
+                    worker.update_weights_from_ipc(recv_req.zmq_handles)
+                except Exception as e:
+                    _mark_weights_invalid(model, "update_weights_from_ipc", e)
+                    raise
                 loaded = True
             error = _unpaired_weight_halves_error(model)
             if error is not None:
