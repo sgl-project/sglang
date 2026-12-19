@@ -1,16 +1,23 @@
 import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+from torch import nn
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_draft_kv_ring
+from sglang.srt.arg_groups.speculative_hook import (
+    _resolve_dflash_draft_kv_ring,
+    _resolve_dspark_draft_kv_ring,
+)
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dspark_args
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
@@ -18,8 +25,18 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
 )
+from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockProposer
+from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
+    TargetHiddenKvInjector,
+)
+from sglang.srt.speculative.dspark_components.dspark_planner import (
+    alloc_verify_window,
+)
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    TargetVerifyExecutor,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -213,6 +230,121 @@ class TestResolveMHADraftKVRing(CustomTestCase):
         for name, draft_cfg in cases.items():
             with self.subTest(name), _switch():
                 self._assert_rejected(_mha_args(), draft_cfg=draft_cfg)
+
+
+# The mtp block of Mistral-Large-4-1T-A52B-NVFP4's params.json.
+ML4_MTP = {
+    "n_layers": 3,
+    "depth": 3,
+    "ragged_attention": "2048,2048,2048",
+    "target_activation_layers": "1,18,36,54,71",
+    "norm_strategy": "eagle",
+    "dspark": {
+        "markov_rank": 512,
+        "head_type": "rnn",
+        "draft_input": "position_specific",
+    },
+}
+
+
+def _ml4_config() -> PretrainedConfig:
+    """The Mistral Large 4 config as far as its bundled DSpark draft reads it."""
+    return PretrainedConfig(
+        **_remap_mistral_dspark_args(
+            {"model_type": "mistral_large_4", "num_hidden_layers": 72, "mtp": ML4_MTP}
+        )
+    )
+
+
+def _dspark_args(target_config, **overrides) -> ServerArgs:
+    kwargs = dict(
+        model_path="dummy",
+        speculative_algorithm="DSPARK",
+        speculative_draft_model_path="dummy",
+        speculative_num_draft_tokens=4,
+    )
+    kwargs.update(overrides)
+    args = ServerArgs(**kwargs)
+    args._model_config = SimpleNamespace(hf_config=target_config)
+    return args
+
+
+class TestResolveDSparkDraftKVRing(CustomTestCase):
+    def _resolve(self, args, draft_cfg, sm100=True):
+        """``draft_cfg=None``: the decision must not load the draft config."""
+        load = patch(
+            f"{HOOK_MODULE}._load_draft_hf_config",
+            return_value=draft_cfg,
+            side_effect=None if draft_cfg else AssertionError("draft config loaded"),
+        )
+        with (
+            load,
+            override_platform(is_sm100=sm100),
+            patch.object(current_platform, "is_cuda", return_value=True),
+        ):
+            _resolve_dspark_draft_kv_ring(args)
+        return (
+            resolution_result(args, "speculative_dflash_draft_kv_ring"),
+            resolution_result(args, "speculative_draft_attention_backend"),
+        )
+
+    def test_on_by_default_for_the_mistral_large_4_draft(self):
+        ml4 = _ml4_config()
+        with _switch(None):
+            self.assertEqual(
+                self._resolve(_dspark_args(ml4), ml4), (True, "trtllm_mha")
+            )
+        # Asked for, it also runs under PD.
+        with _switch(True):
+            self.assertEqual(
+                self._resolve(_dspark_args(ml4, disaggregation_mode="decode"), ml4),
+                (True, "trtllm_mha"),
+            )
+
+    def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
+        """Unrequested, a ring that does not fit leaves the launch as it was."""
+        ml4 = _ml4_config()
+        cases = {
+            "switched off": (False, _dspark_args(ml4), True),
+            "dcp": (None, _dspark_args(ml4, dcp_size=2), True),
+            "split pages": (None, _dspark_args(ml4, page_size=256), True),
+            "dp attention": (None, _dspark_args(ml4, attn_dp_size=2), True),
+            "not sm100": (None, _dspark_args(ml4), False),
+            "flashinfer": (
+                None,
+                _dspark_args(ml4, speculative_draft_attention_backend="flashinfer"),
+                True,
+            ),
+            # Each PD server resolves the ring alone; both must ask for it.
+            "pd unasked": (
+                None,
+                _dspark_args(ml4, disaggregation_mode="prefill"),
+                True,
+            ),
+        }
+        for name, (switch, args, sm100) in cases.items():
+            backend = args.speculative_draft_attention_backend
+            with self.subTest(name), _switch(switch):
+                self.assertEqual(
+                    self._resolve(args, None, sm100=sm100), (False, backend)
+                )
+        with _switch(True), self.assertRaisesRegex(ValueError, "context-parallel"):
+            self._resolve(_dspark_args(ml4, dcp_size=2), None)
+        with (
+            _switch(True),
+            self.assertRaisesRegex(ValueError, "splits 256-token pages"),
+        ):
+            self._resolve(_dspark_args(ml4, page_size=256), None)
+        with _switch(True), self.assertRaisesRegex(ValueError, "SM100"):
+            self._resolve(_dspark_args(ml4), None, sm100=False)
+
+    def test_other_dspark_drafts_keep_a_full_pool(self):
+        other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
+        for switch in (None, True):
+            with self.subTest(switch=switch), _switch(switch):
+                self.assertEqual(
+                    self._resolve(_dspark_args(other), None), (False, None)
+                )
 
 
 WINDOW_LEFT = 1023
@@ -490,6 +622,171 @@ class TestPagedDraftKVRingPDTransfer(CustomTestCase):
                 rel = keys - floor
                 read = table[0, rel // page].to(torch.int64) * page + rel % page
                 self.assertTrue(torch.equal(dst_pool[read], keys))
+
+
+def _block_locs_on_cpu(
+    req_pool_indices, positions, *, block_size, rows_per_req, dcp_size
+):
+    # CPU stand-in for the Triton kernel, which test_dflash_ring_locs pins to locs.
+    req = req_pool_indices.to(torch.int64).repeat_interleave(block_size)
+    local = (
+        1 + req * rows_per_req + torch.remainder(positions // dcp_size, rows_per_req)
+    )
+    return local * dcp_size + torch.remainder(positions, dcp_size)
+
+
+class _DraftForwardReached(Exception):
+    pass
+
+
+class TestDSparkWritesItsRing(CustomTestCase):
+    """With a ring, every DSpark draft KV write lands on the ring rows of its
+    positions, never on the target's token ids, which overflow the ring pool."""
+
+    def test_prefill_draft_block_and_verify_commits(self):
+        block, bs = 4, 2
+        ring = _paged_ring(req_to_token_rows=4, block=block)
+        pool_rows = draft_kv_ring_pool_rows(
+            req_to_token_rows=4, rows_per_req=ring.rows_per_req, page_size=PAGE
+        )
+        req_pool = ReqToTokenPool(
+            size=3, row_width=8, device="cpu", enable_memory_saver=False
+        )
+        slots = req_pool.alloc_rows(bs)
+        req_pool_indices = torch.tensor(slots)
+        injector = TargetHiddenKvInjector(
+            draft_model=None,
+            draft_model_runner=SimpleNamespace(token_to_kv_pool=object()),
+            model_runner=SimpleNamespace(
+                device="cpu",
+                prefill_attention_backend_str="torch_native",
+                req_to_token_pool=req_pool,
+            ),
+            device="cpu",
+            verify_num_draft_tokens=block,
+            block_pos_offsets=torch.arange(block),
+        )
+        injector.draft_kv_ring = ring
+        injector.inject_target_hidden = Mock()
+
+        def ring_locs(reqs, positions):
+            return ring.locs(
+                reqs.repeat_interleave(positions.shape[1]), positions.flatten()
+            )
+
+        # A cold prompt and one with a 1000-token prefix hit, its floor.
+        prefix_lens, extend_lens = [0, 1000], [300, 2500]
+        placement = injector.place_prefill(
+            SimpleNamespace(
+                extend_lens=extend_lens,
+                prefix_lens=prefix_lens,
+                out_cache_loc=torch.zeros(sum(extend_lens), dtype=torch.int64),
+                reqs=[
+                    SimpleNamespace(kv=SimpleNamespace(req_pool_idx=i)) for i in slots
+                ],
+                req_pool_indices=req_pool_indices,
+            )
+        )
+        self.assertEqual(ring.min_pos[req_pool_indices].tolist(), prefix_lens)
+        kept = placement.cache_loc != 0
+        self.assertEqual(int(kept.sum()), 300 + ring.span)
+        self.assertLess(int(placement.cache_loc.max()), pool_rows)
+
+        seq_lens = torch.tensor([300, 3500])
+        target_ids = 10**6 + torch.arange(bs * block)
+
+        def bind(batch, reader, *, cols=None):
+            batch.out_cache_loc = target_ids.view(bs, block)[:, cols].reshape(-1)
+            batch.out_cache_loc_virtual = batch.out_cache_loc
+
+        plan = SimpleNamespace(write_virtual=target_ids, bind=bind)
+        with patch(
+            "sglang.srt.speculative.dflash_draft_ring.dflash_ring_block_locs",
+            _block_locs_on_cpu,
+        ):
+            window = alloc_verify_window(
+                batch=SimpleNamespace(
+                    seq_lens=seq_lens, req_pool_indices=req_pool_indices
+                ),
+                bs=bs,
+                device="cpu",
+                verify_num_draft_tokens=block,
+                block_pos_offsets=torch.arange(block),
+                model_runner=SimpleNamespace(
+                    runner_ids=SimpleNamespace(plan_uniform_extend=lambda **_: plan)
+                ),
+                seq_lens_cpu=seq_lens,
+                draft_kv_ring=ring,
+            )
+        expected = ring_locs(req_pool_indices, window.positions_2d)
+        self.assertTrue(torch.equal(window.draft_ring_locs, expected))
+        self.assertLess(int(expected.max()), pool_rows)
+
+        captured = []
+
+        def draft_forward(forward_batch):
+            captured.append(forward_batch)
+            raise _DraftForwardReached
+
+        with published_topology():
+            proposer = DraftBlockProposer(
+                draft_model=SimpleNamespace(sample_from_anchor=True),
+                draft_model_runner=SimpleNamespace(
+                    device=torch.device("cpu"),
+                    attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
+                    decode_cuda_graph_runner=None,
+                    runner_ids=object(),
+                    forward=draft_forward,
+                ),
+                gamma=block - 1,
+                mask_token_id=0,
+                draft_block_spec_info=None,
+                tp_sync=None,
+                random_seed=0,
+                greedy_draft=True,
+            )
+        with self.assertRaises(_DraftForwardReached):
+            proposer._run_forward(
+                batch=SimpleNamespace(
+                    seq_lens=seq_lens,
+                    seq_lens_cpu=seq_lens,
+                    req_pool_indices=req_pool_indices,
+                    can_run_decode_cuda_graph=False,
+                    is_extend_in_batch=False,
+                    dp_spec_prefill_coordination_applied=False,
+                ),
+                draft_input=SimpleNamespace(bonus_tokens=torch.tensor([1, 2])),
+                verify_window=window,
+                bs=bs,
+                embed_module=nn.Embedding(4, 2),
+                sampling_info=None,
+            )
+        draft_block = expected.view(bs, block)[:, : block - 1].reshape(-1)
+        self.assertTrue(torch.equal(captured[0].out_cache_loc, draft_block))
+        self.assertIsNone(captured[0].out_cache_loc_virtual)
+
+        executor = SimpleNamespace(
+            kv_injector=injector, verify_num_draft_tokens=block, _pending_commit_kv=None
+        )
+        hidden = torch.zeros(bs * block, 2)
+        for run_compact in (False, True):
+            with self.subTest(run_compact=run_compact):
+                injector.inject_target_hidden.reset_mock()
+                TargetVerifyExecutor.commit_hidden(
+                    executor,
+                    batch=SimpleNamespace(
+                        seq_lens=seq_lens, req_pool_indices=req_pool_indices
+                    ),
+                    layout=None,
+                    hidden_strided=hidden,
+                    verify_window=window,
+                    logits_output=SimpleNamespace(hidden_states=hidden),
+                    commit_lens=torch.tensor([2, 4]),
+                    bs=bs,
+                    run_compact=run_compact,
+                )
+                commit = injector.inject_target_hidden.call_args.kwargs["cache_loc"]
+                self.assertTrue(torch.equal(commit, expected))
 
 
 if __name__ == "__main__":
