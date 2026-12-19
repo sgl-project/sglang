@@ -500,6 +500,44 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     return output
 
 
+def prebuild_torch_symm_mem_workspace(linears, num_tokens: int) -> int:
+    """Grow the TP group's torch symmetric-memory workspace to what the fused
+    matmul + collective paths of ``linears`` request for an SP pass of
+    ``num_tokens`` tokens. Returns the bytes requested (0: no linear takes them).
+
+    torch grows the workspace at the first fused call that needs more and refuses
+    to inside a graph capture (``get_symm_mem_workspace``). A start that captures
+    without an eager pass of the largest shape first builds it here instead. The
+    sizes are torch's ``p2p_workspace_size_req``: two output chunks for
+    fused_matmul_reduce_scatter (row participants), one input shard for
+    fused_all_gather_matmul (column participants).
+    """
+    if is_npu() or not _HAS_TORCH_SYMM_MEM_FUSED:
+        return 0
+    from sglang.srt.layers.linear import RowParallelLinear
+
+    group = get_parallel().tp_group
+    rows = ceil_align(num_tokens, group.world_size) // group.world_size
+    need = 0
+    for linear in linears:
+        if (
+            num_tokens < getattr(linear, "_sp_fused_min_tokens", 0)
+            or getattr(linear, "_sp_use_cutlass", False)
+            or not sp_fused_matmul_eligible(linear)
+        ):
+            continue
+        weight = linear.weight
+        if isinstance(linear, RowParallelLinear):
+            need = max(need, 2 * rows * weight.shape[0] * weight.element_size())
+        else:
+            need = max(need, rows * weight.shape[1] * weight.element_size())
+    if need:
+        from torch.distributed._symmetric_memory import get_symm_mem_workspace
+
+        get_symm_mem_workspace(group.device_group.group_name, min_size=need)
+    return need
+
+
 def sp_reduce_scatter(partial: torch.Tensor) -> torch.Tensor:
     """Sum a full-sequence TP partial and keep this rank's padded token shard."""
     if get_parallel().tp_group.world_size == 1:

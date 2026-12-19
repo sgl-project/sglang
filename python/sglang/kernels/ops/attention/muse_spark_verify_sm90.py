@@ -117,6 +117,26 @@ def _args(qkv, kv, out, cfg, tree, fq, ws=None, G=0, push=None):
     )
 
 
+def _freq(dev, theta):
+    """RoPE frequency row of a sliding-window layer, packed for the kernel arguments."""
+    fq = _FREQ.get(theta)
+    if fq is None:
+        inv = 1.0 / (
+            theta ** (torch.arange(0, 64, 2, dtype=torch.float, device=dev) / 64)
+        )
+        fq = _FREQ[theta] = struct.pack("32f", *inv.tolist())
+    return fq
+
+
+def prebuild(dev, rope_thetas) -> None:
+    """Build what the first verify_attention call builds: the module (functions and
+    workspace) and, per sliding-window theta, the frequency row, which is read back
+    to the host and so cannot be built inside a CUDA graph capture."""
+    _mod(dev)
+    for theta in rope_thetas:
+        _freq(dev, theta)
+
+
 def verify_attention(
     qkv,
     cache_seqlens,
@@ -153,13 +173,7 @@ def verify_attention(
         )
         return out
     name, C, smem = _vs_cfg(dev, B)
-    fq = _FREQ.get(cfg["rope_theta"])
-    if fq is None:
-        inv = 1.0 / (
-            cfg["rope_theta"]
-            ** (torch.arange(0, 64, 2, dtype=torch.float, device=dev) / 64)
-        )
-        fq = _FREQ[cfg["rope_theta"]] = struct.pack("32f", *inv.tolist())
+    fq = _freq(dev, cfg["rope_theta"])
     m.launch(
         name,
         B * C,

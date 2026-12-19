@@ -1102,6 +1102,17 @@ class Envs:
     SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S = EnvFloat(600.0)
 
     # ===================================================================
+    # Process checkpointing (see sglang._checkpoint_stop)
+    # ===================================================================
+    # Directory of the stop point's marker and resume files; unset disables it.
+    SGLANG_CHECKPOINT_STOP_DIR = EnvStr(None)
+    # File of module names imported before the stop point, replacing the built-in list.
+    SGLANG_CHECKPOINT_STOP_PRELOAD = EnvStr(None)
+    # Set by SGLang itself around the start of a process that stops: its role
+    # (scheduler or detokenizer), the prefix of its marker files.
+    SGLANG_CHECKPOINT_STOP_PENDING = EnvStr(None)
+
+    # ===================================================================
     # Mooncake store
     # ===================================================================
     SGLANG_HICACHE_MOONCAKE_CONFIG_PATH = EnvStr(None)
