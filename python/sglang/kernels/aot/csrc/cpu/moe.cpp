@@ -329,14 +329,14 @@ void fused_experts_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
-  // stage 1: intermediate_cache1 = silu(hidden_states @ w1)
+  // stage 1: intermediate_cache1 = activation(hidden_states @ w1)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N);
 
-  // strides for w1: [E, 2N, K]
   TORCH_CHECK(N % BLOCK_N == 0, "Fixme when N is not multiples of ", BLOCK_N);
 
-  const int64_t stride_e = 2 * N * K;
+  const bool is_relu2 = act_func == CPUActMethod::relu2;
+  const int64_t stride_e = (is_relu2 ? N : 2 * N) * K;
   const int64_t stride_n = K;
 
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
@@ -350,7 +350,21 @@ void fused_experts_kernel_impl(
     float* __restrict__ C0 = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
     float* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
 
-    loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+    int64_t cache_blocks_nb = get_cache_blocks<scalar_t>(BLOCK_N * K * (is_relu2 ? 1 : 2));
+    if (is_relu2 && (mb1 - mb0) >= 2 && (nb1 - nb0) > 1) {
+      // Non-gated relu2 holds only 1 weight matrix (B0) in L2 (vs 2 for gated).
+      // Allow up to ~1.4MB for B0 only when it strictly reduces outer nbb passes (and loadA gathers).
+      constexpr int64_t kRelu2L2BudgetBytes = 1440 * 1024;
+      const int64_t b0_block_bytes = BLOCK_N * K * static_cast<int64_t>(sizeof(scalar_t));
+      const int64_t max_cb = std::max<int64_t>(1, kRelu2L2BudgetBytes / b0_block_bytes);
+      const int64_t nb_len = nb1 - nb0;
+      if (max_cb > cache_blocks_nb && div_up(nb_len, max_cb) < div_up(nb_len, cache_blocks_nb)) {
+        const int64_t target_passes = div_up(nb_len, max_cb);
+        cache_blocks_nb = div_up(nb_len, target_passes);
+      }
+    }
+
+    auto s1_body = [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       // nb_upper from top half and nb_lower from bottom half
       int64_t nb_upper = nb, nb_lower = nb + NB;
       int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
@@ -358,9 +372,12 @@ void fused_experts_kernel_impl(
       // B shape [K, n_size] in vnni format
       int32_t expert_id = expert_ids[mb];
       const scalar_t* __restrict__ B0 = packed_w1 + expert_id * stride_e + nb_upper * BLOCK_N * stride_n;
-      const scalar_t* __restrict__ B1 = packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n;
-      const float* __restrict__ B0_bias = w1_bias + expert_id * 2 * N + nb_upper * BLOCK_N;
-      const float* __restrict__ B1_bias = w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N;
+      const scalar_t* __restrict__ B1 =
+          is_relu2 ? nullptr : (packed_w1 + expert_id * stride_e + nb_lower * BLOCK_N * stride_n);
+      const float* __restrict__ B0_bias =
+          with_bias ? (w1_bias + expert_id * (is_relu2 ? N : 2 * N) + nb_upper * BLOCK_N) : nullptr;
+      const float* __restrict__ B1_bias =
+          (with_bias && !is_relu2) ? (w1_bias + expert_id * 2 * N + nb_lower * BLOCK_N) : nullptr;
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
 
@@ -387,18 +404,20 @@ void fused_experts_kernel_impl(
             /* B     */ B0,
             /* C     */ C0);
 
-        // 1.c gemm: C1 = A @ B1
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ K,
-            /* lda   */ K,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ A,
-            /* B     */ B1,
-            /* C     */ C1);
+        if (!is_relu2) {
+          // 1.c gemm: C1 = A @ B1
+          at::native::cpublas::brgemm(
+              /* M     */ m_size,
+              /* N     */ n_size,
+              /* K     */ K,
+              /* lda   */ K,
+              /* ldb   */ n_size,
+              /* ldc   */ BLOCK_N,
+              /* add_C */ false,
+              /* A     */ A,
+              /* B     */ B1,
+              /* C     */ C1);
+        }
 
       } else {
         const int64_t offset = offsets[mb];
@@ -414,16 +433,18 @@ void fused_experts_kernel_impl(
               /* lda   */ K,
               /* ldb   */ n_size,
               /* ldc   */ BLOCK_N);
-          tinygemm_kernel(
-              /* A     */ A,
-              /* B     */ B1,
-              /* C     */ C1,
-              /* M     */ m_size,
-              /* N     */ n_size,
-              /* K     */ K,
-              /* lda   */ K,
-              /* ldb   */ n_size,
-              /* ldc   */ BLOCK_N);
+          if (!is_relu2) {
+            tinygemm_kernel(
+                /* A     */ A,
+                /* B     */ B1,
+                /* C     */ C1,
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ K,
+                /* lda   */ K,
+                /* ldb   */ n_size,
+                /* ldc   */ BLOCK_N);
+          }
         } else {
           // fused 1.bcd: silu_and_mul(A @ B0, A @ B1)
           tinygemm_kernel(
@@ -442,7 +463,9 @@ void fused_experts_kernel_impl(
       if (with_bias) {
         for (int64_t m = 0; m < m_size; ++m) {
           add_bias_stub(C0 + m * BLOCK_N, B0_bias, n_size);
-          add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+          if (!is_relu2) {
+            add_bias_stub(C1 + m * BLOCK_N, B1_bias, n_size);
+          }
         }
       }
       // 1.d activation and mul
@@ -455,6 +478,10 @@ void fused_experts_kernel_impl(
         for (int64_t m = 0; m < m_size; ++m) {
           gelu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
         }
+      } else if (act_func == CPUActMethod::relu2) {
+        for (int64_t m = 0; m < m_size; ++m) {
+          relu2_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, BLOCK_N);
+        }
       } else if (act_func == CPUActMethod::swiglu) {
         for (int64_t m = 0; m < m_size; ++m) {
           scalar_t* __restrict__ ic1_row = ic1 + (offset + m) * N;
@@ -462,7 +489,14 @@ void fused_experts_kernel_impl(
           clamp_sigmoid_and_mul_stub(ic1_row + N / 2 + nb * BLOCK_N / 2, C1 + m * BLOCK_N, BLOCK_N / 2, alpha, limit);
         }
       }
-    });
+    };
+    for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_nb) {
+      for (int64_t mb = mb0; mb < mb1; ++mb) {
+        for (int64_t nb = nbb; nb < std::min(nbb + cache_blocks_nb, nb1); ++nb) {
+          s1_body(mb, nb, nb - nbb);
+        }
+      }
+    }
 
     if (use_brgemm) {
       at::native::cpublas::brgemm_release();
@@ -478,66 +512,97 @@ void fused_experts_kernel_impl(
   const int64_t stride_e2 = OC * IC;
   const int64_t stride_oc = IC;
 
+  // Use non-temporal streaming stores for ic2 scatter only when ic2 is large enough
+  // to spill L3 (>128MB) and 64B-aligned, so decode / small prefill keeps ic2 hot in cache.
+  const bool use_nt_ic2 = std::is_same_v<scalar_t, at::BFloat16> && (reinterpret_cast<uintptr_t>(ic2) % 64 == 0) &&
+                          (K % BLOCK_N == 0) && (M * topk * K * static_cast<int64_t>(sizeof(scalar_t)) > (128LL << 20));
+
   // parallel on [MB2, NB2]
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     // get local pointers
     int tid = get_thread_num();
-    // we won't be using C1 for gemm2
+    // we won't be using C1 for gemm2; C_tmp already holds 2 * BLOCK_M * BLOCK_N floats per thread
     float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
+    const int64_t cache_blocks_nb = get_cache_blocks<scalar_t>(BLOCK_N * IC);
 
-    loop_2d<scalar_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
-      int64_t m_size = offsets[mb + 1] - offsets[mb];
-      int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
+    for (int64_t nbb = nb0; nbb < nb1; nbb += cache_blocks_nb) {
+      const int64_t nb_end = std::min(nbb + cache_blocks_nb, nb1);
+      for (int64_t mb = mb0; mb < mb1;) {
+        const int64_t m_size0 = offsets[mb + 1] - offsets[mb];
+        const int32_t expert_id = expert_ids[mb];
+        // Pair two adjacent full BLOCK_M=32 blocks from the same expert into one M=64 brgemm
+        // when IC <= 2048 to amortize brgemm call/tile-setup overhead.
+        const bool can_pair = use_brgemm && (IC <= 2048) && (mb + 1 < mb1) && (expert_ids[mb + 1] == expert_id) &&
+                              (m_size0 == BLOCK_M) && (offsets[mb + 2] - offsets[mb + 1] == BLOCK_M);
+        const int64_t m_step = can_pair ? 2 : 1;
+        const int64_t m_size = can_pair ? (2 * BLOCK_M) : m_size0;
 
-      // A ptr from ic1 of [M * topk, N] in sorted order
-      // so as to avoid copy A to tmp buffer again
-      const scalar_t* __restrict__ A = ic1 + offsets[mb] * N;
-      const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+        // A ptr from ic1 of [M * topk, N] in sorted order
+        // so as to avoid copy A to tmp buffer again
+        const scalar_t* __restrict__ A = ic1 + offsets[mb] * N;
+        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
 
-      // B shape [IC, n_size] in vnni format
-      int32_t expert_id = expert_ids[mb];
-      const scalar_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
-      const float* __restrict__ B_bias = w2_bias + expert_id * OC + nb * BLOCK_N;
+        for (int64_t nb = nbb; nb < nb_end; ++nb) {
+          int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
 
-      // 2.a gemm: C = A @ B
-      if (use_brgemm) {
-        at::native::cpublas::brgemm(
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ IC,
-            /* lda   */ IC,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N,
-            /* add_C */ false,
-            /* A     */ A,
-            /* B     */ B,
-            /* C     */ C);
-      } else {
-        tinygemm_kernel(
-            /* A     */ A,
-            /* B     */ B,
-            /* C     */ C,
-            /* M     */ m_size,
-            /* N     */ n_size,
-            /* K     */ IC,
-            /* lda   */ IC,
-            /* ldb   */ n_size,
-            /* ldc   */ BLOCK_N);
-      }
+          // B shape [IC, n_size] in vnni format
+          const scalar_t* __restrict__ B = packed_w2 + expert_id * stride_e2 + nb * BLOCK_N * stride_oc;
+          const float* __restrict__ B_bias = w2_bias + expert_id * OC + nb * BLOCK_N;
 
-      if (with_bias) {
-        for (int64_t m = 0; m < m_size; ++m) {
-          add_bias_stub(C + m * BLOCK_N, B_bias, n_size);
+          // 2.a gemm: C = A @ B
+          if (use_brgemm) {
+            at::native::cpublas::brgemm(
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ IC,
+                /* lda   */ IC,
+                /* ldb   */ n_size,
+                /* ldc   */ BLOCK_N,
+                /* add_C */ false,
+                /* A     */ A,
+                /* B     */ B,
+                /* C     */ C);
+          } else {
+            tinygemm_kernel(
+                /* A     */ A,
+                /* B     */ B,
+                /* C     */ C,
+                /* M     */ m_size,
+                /* N     */ n_size,
+                /* K     */ IC,
+                /* lda   */ IC,
+                /* ldb   */ n_size,
+                /* ldc   */ BLOCK_N);
+          }
+
+          if (with_bias) {
+            for (int64_t m = 0; m < m_size; ++m) {
+              add_bias_stub(C + m * BLOCK_N, B_bias, n_size);
+            }
+          }
+          // 2.b copy from C to ic2 in original order
+          //   and also mul topk_weights in float32
+          if (use_nt_ic2 && n_size == BLOCK_N) {
+            for (int64_t m = 0; m < m_size; ++m) {
+              int32_t index = A_ids[m];
+              float weight = topk_weights[index];
+              copy_mul_nt_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+            }
+          } else {
+            for (int64_t m = 0; m < m_size; ++m) {
+              int32_t index = A_ids[m];
+              float weight = topk_weights[index];
+              copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
+            }
+          }
         }
+        mb += m_step;
       }
-      // 2.b copy from C to ic2 in original order
-      //   and also mul topk_weights in float32
-      for (int64_t m = 0; m < m_size; ++m) {
-        int32_t index = A_ids[m];
-        float weight = topk_weights[index];
-        copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
-      }
-    });
+    }
+
+    if (use_nt_ic2) {
+      _mm_sfence();
+    }
 
     if (use_brgemm) {
       at::native::cpublas::brgemm_release();
@@ -796,6 +861,7 @@ at::Tensor fused_experts_cpu(
     bool is_vnni,
     const std::optional<std::string>& activation) {
   const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value() && limit.has_value());
+  const bool is_relu2 = act_func == CPUActMethod::relu2;
   // The int8 kernel only supports SiLU; int4 supports SiLU and GELU.
   TORCH_CHECK(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
@@ -842,7 +908,7 @@ at::Tensor fused_experts_cpu(
   int64_t M = hidden_states.size(0);
   int64_t K = hidden_states.size(1);
   int64_t N = moe_comp_method == CPUQuantMethod::INT4_W4A8 ? w1_scale.value().size(1) * w1_scale.value().size(3) / 2
-                                                           : w1.size(1) / 2;
+                                                           : (is_relu2 ? w1.size(1) : w1.size(1) / 2);
   int64_t E = w1.size(0);
   int64_t topk = topk_weights_.size(1);
 
