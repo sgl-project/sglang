@@ -6,6 +6,7 @@ accelerator."""
 
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -16,6 +17,14 @@ from sglang.test.test_utils import CustomTestCase
 
 _USP = "sglang.multimodal_gen.runtime.layers.usp"
 
+
+# The FlashInfer Ulysses check runs first and only needs a group handle. Built
+# once: the compiled test calls this inside the traced code.
+_NO_SP_GROUP = SimpleNamespace(ulysses_group=None)
+
+
+def _no_sp_group():
+    return _NO_SP_GROUP
 
 @unittest.skipIf(
     not (torch.cuda.is_available() or torch.xpu.is_available()),
@@ -102,6 +111,7 @@ class TestA2AStagingBuffer(CustomTestCase):
                 torch.no_grad(),
                 patch(f"{_USP}._usp_all_to_all_single", staging_a2a),
                 patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+                patch(f"{_USP}.get_sp_group", _no_sp_group),
             ):
                 k_out = usp_mod._usp_input_all_to_all(k, head_dim=head_dim)
                 k_before = k_out.clone()
@@ -181,6 +191,7 @@ class TestPackedQKVInputA2A(CustomTestCase):
         with (
             patch(f"{_USP}._usp_all_to_all_single", fake_a2a),
             patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
         ):
             for r in range(world):
                 fn(r)
@@ -242,12 +253,111 @@ class TestPackedQKVInputA2A(CustomTestCase):
             torch.no_grad(),
             patch(f"{_USP}._usp_all_to_all_single", counting_a2a),
             patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
         ):
             self.assertTrue(usp_mod._can_use_packed_qkv_a2a_4d(*shard, world))
             usp_mod._usp_input_all_to_all_qkv(*shard)
 
         self.assertEqual(collectives, 1)
 
+
+
+@unittest.skipIf(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    "requires CUDA or XPU",
+)
+class TestPackedQKVUnderCompile(CustomTestCase):
+    """Under torch.compile the pack kernel and staging buffers are replaced by
+    tensor ops; the exchange must stay one collective and stay bit-exact."""
+
+    def _shards(self, world, b=1, s_global=128, h_global=8, d=64):
+        return tuple(
+            torch.randn(
+                b,
+                s_global // world,
+                h_global,
+                d,
+                dtype=torch.bfloat16,
+                device=get_device(),
+            )
+            for _ in range(3)
+        )
+
+    def test_compile_branch_matches_unpacked_bitwise(self):
+        for world, b, s_global, h_global, d in ((4, 1, 128, 8, 64), (2, 2, 48, 6, 32)):
+            torch.manual_seed(1234)
+            s_local, h_local = s_global // world, h_global // world
+            full = [
+                torch.randn(
+                    b, s_global, h_global, d, dtype=torch.bfloat16, device=get_device()
+                )
+                for _ in range(3)
+            ]
+            shards = [
+                tuple(t[:, r * s_local : (r + 1) * s_local].contiguous() for t in full)
+                for r in range(world)
+            ]
+            with (
+                patch(f"{_USP}.torch.compiler.is_compiling", return_value=True),
+                patch(f"{_USP}.get_sp_group", _no_sp_group),
+            ):
+                packed = TestPackedQKVInputA2A._run_all_ranks(
+                    self,
+                    lambda r: usp_mod._usp_input_all_to_all_qkv(*shards[r]),
+                    world,
+                )
+            for r in range(world):
+                for i in range(3):
+                    spec = full[i][:, :, r * h_local : (r + 1) * h_local].contiguous()
+                    self.assertTrue(
+                        torch.equal(packed[r][i], spec), f"rank{r} qkv[{i}]"
+                    )
+
+    def test_compile_branch_issues_one_collective_without_staging(self):
+        world = 4
+        shard = self._shards(world)
+        roles = []
+
+        def counting_a2a(x, role=None):
+            roles.append(role)
+            return torch.empty_like(x)
+
+        with (
+            torch.no_grad(),
+            patch(f"{_USP}.torch.compiler.is_compiling", return_value=True),
+            patch(f"{_USP}._usp_all_to_all_single", counting_a2a),
+            patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
+        ):
+            self.assertTrue(usp_mod._can_use_packed_qkv_a2a_4d(*shard, world))
+            usp_mod._usp_input_all_to_all_qkv(*shard)
+
+        # one collective, received into a fresh buffer (no staging role)
+        self.assertEqual(roles, [None])
+
+    def test_packed_exchange_is_one_graph(self):
+        world = 4
+        shard = self._shards(world)
+
+        def identity_a2a(x, role=None):
+            return x.clone()
+
+        with (
+            torch.no_grad(),
+            patch(f"{_USP}._usp_all_to_all_single", identity_a2a),
+            # plain callables: Dynamo does not trace into unittest.mock objects
+            patch(f"{_USP}.get_ulysses_parallel_world_size", lambda: world),
+            patch(f"{_USP}.get_sp_group", _no_sp_group),
+        ):
+            compiled = torch.compile(
+                usp_mod._usp_input_all_to_all_qkv, fullgraph=True, backend="eager"
+            )
+            out = compiled(*shard)
+            with patch(f"{_USP}.torch.compiler.is_compiling", return_value=True):
+                ref = usp_mod._usp_input_all_to_all_qkv(*shard)
+
+        for o, r in zip(out, ref):
+            self.assertTrue(torch.equal(o, r))
 
 @unittest.skipIf(
     not (torch.cuda.is_available() or torch.xpu.is_available()),

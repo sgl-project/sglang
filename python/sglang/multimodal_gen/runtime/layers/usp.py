@@ -636,7 +636,6 @@ def _can_use_packed_qkv_a2a_4d(
         and _packed_qkv_row_view_is_free(k)
         and _packed_qkv_row_view_is_free(v)
         and q.shape[2] % world_size == 0
-        and not torch.compiler.is_compiling()
     )
 
 
@@ -652,7 +651,8 @@ def _usp_input_all_to_all_qkv(
     collective instead of three; only data movement changes, so the result is
     bit-identical to the unpacked path, which stays as the fallback for
     ineligible inputs (CPU, GQA-mismatched shapes, layouts whose row view
-    would copy).
+    would copy). Under torch.compile the same layout is built with tensor
+    ops, so a compiled DiT also issues one collective instead of three.
     Adapted from the NVlabs Sana sol-engine branch (Apache-2.0).
     """
     world_size = get_ulysses_parallel_world_size()
@@ -673,24 +673,39 @@ def _usp_input_all_to_all_qkv(
     b, s_local, h_global, d = q.shape
     h_local = h_global // world_size
     rows = b * s_local
-    if current_platform.is_cpu():
-        pack_fn = pack_qkv_destination_major_cpu
+    if torch.compiler.is_compiling():
+        # The pack kernel launch and the reusable staging buffers cannot be
+        # traced. Build the same destination-major layout with tensor ops
+        # (Inductor fuses them into one kernel) and receive into a fresh
+        # buffer: packed[dst, row, h, :] = [q | k | v][row, dst * h_local + h, :].
+        packed = (
+            torch.cat(
+                [t.reshape(rows, world_size, h_local, d) for t in (q, k, v)],
+                dim=-1,
+            )
+            .permute(1, 0, 2, 3)
+            .contiguous()
+        )
+        packed = _usp_all_to_all_single(packed)
     else:
-        pack_fn = pack_qkv_destination_major
+        if current_platform.is_cpu():
+            pack_fn = pack_qkv_destination_major_cpu
+        else:
+            pack_fn = pack_qkv_destination_major
 
-    packed = pack_fn(
-        q.view(rows, h_global, d),
-        k.view(rows, h_global, d),
-        v.view(rows, h_global, d),
-        world_size,
-        out=_a2a_staging_buffer(
-            "usp_packed_qkv_src",
-            (world_size, rows, h_local, 3 * d),
-            q.dtype,
-            q.device,
-        ),
-    )
-    packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
+        packed = pack_fn(
+            q.view(rows, h_global, d),
+            k.view(rows, h_global, d),
+            v.view(rows, h_global, d),
+            world_size,
+            out=_a2a_staging_buffer(
+                "usp_packed_qkv_src",
+                (world_size, rows, h_local, 3 * d),
+                q.dtype,
+                q.device,
+            ),
+        )
+        packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
     if b == 1:
         # Received chunks are already sequence-major: rank j's rows arrive at
         # offset j * s_local, so flattening the leading dims is a free view.
