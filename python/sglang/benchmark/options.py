@@ -83,6 +83,7 @@ class ServerProfileArgs(OptionGroup):
     profile_start_step: Optional[int] = None
     profile_steps: Optional[int] = None
     profile_by_stage: bool = False
+    profile_detailed_annotations: bool = False
     profile_output_dir: Optional[str] = None
     profile_prefix: Optional[str] = None
 
@@ -118,6 +119,13 @@ class ServerProfileArgs(OptionGroup):
         )
         parser.add_argument(
             "--profile-by-stage", action="store_true", default=cls.profile_by_stage
+        )
+        parser.add_argument(
+            "--profile-detailed-annotations",
+            action="store_true",
+            default=cls.profile_detailed_annotations,
+            help="Ask the server to fold per-step request and KV-length aggregates "
+            "into the trace's step[...] markers (detailed_annotations in /start_profile).",
         )
         parser.add_argument(
             "--profile-output-dir",

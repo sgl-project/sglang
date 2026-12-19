@@ -848,6 +848,7 @@ def run_one_case(
             activities=bench_args.profile_activities,
             output_dir=bench_args.profile_output_dir,
             profile_by_stage=bench_args.profile_by_stage,
+            detailed_annotations=bench_args.profile_detailed_annotations,
             profile_prefix=trace_prefix,
             start_step=bench_args.profile_start_step,
             admin_api_key=admin_api_key,
