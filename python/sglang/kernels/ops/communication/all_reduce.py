@@ -277,11 +277,10 @@ def custom_all_reduce_slot(
     comm: Communicator,
     input: torch.Tensor,
     output: torch.Tensor,
-    residual: torch.Tensor | None,
     group: int,
 ) -> torch.Tensor:
     module = get_all_reduce_module(input.dtype, comm.world_size)
-    module.all_reduce_slot(comm, input, output, residual, group)
+    module.all_reduce_slot(comm, input, output, group)
     return output
 
 

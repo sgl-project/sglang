@@ -844,41 +844,24 @@ class CustomAllReduceV2:
         input: torch.Tensor,
         group: int,
         output: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
     ) -> bool:
         if self.disabled or input.dtype not in (torch.bfloat16, torch.float16):
             return False
         nbytes = input.numel() * input.element_size()
         if not (
             nbytes > 0
-            and input.is_contiguous()
-            and input.data_ptr() % 16 == 0
             and group > 0
             and self.world_size % group == 0
             and nbytes % (16 * self.world_size) == 0
             and 2 * (nbytes // self.world_size) <= self._max_push_size
         ):
             return False
-        num_slots = self.world_size // group
-        expected_numel = input.numel() // num_slots
         if output is not None:
+            num_slots = self.world_size // group
             if not (
-                output.is_contiguous()
-                and output.dtype == input.dtype
+                output.dtype == input.dtype
                 and output.device == input.device
-                and output.data_ptr() % 16 == 0
-                and output.numel() == expected_numel
-                and output.untyped_storage().data_ptr()
-                != input.untyped_storage().data_ptr()
-            ):
-                return False
-        if residual is not None:
-            if not (
-                residual.is_contiguous()
-                and residual.dtype == input.dtype
-                and residual.device == input.device
-                and residual.data_ptr() % 16 == 0
-                and residual.numel() == expected_numel
+                and output.numel() == input.numel() // num_slots
             ):
                 return False
         return True
@@ -888,16 +871,33 @@ class CustomAllReduceV2:
         input: torch.Tensor,
         group: int,
         output: Optional[torch.Tensor] = None,
-        residual: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        inp = (
+            input
+            if (input.is_contiguous() and input.data_ptr() % 16 == 0)
+            else input.contiguous()
+        )
+        if inp.data_ptr() % 16 != 0:
+            inp = inp.clone()
+        num_slots = self.world_size // group
         if output is None:
-            num_slots = self.world_size // group
-            output = torch.empty(
-                (input.shape[0] // num_slots, *input.shape[1:]),
-                dtype=input.dtype,
-                device=input.device,
+            out_buf = torch.empty(
+                (inp.shape[0] // num_slots, *inp.shape[1:]),
+                dtype=inp.dtype,
+                device=inp.device,
             )
-        return custom_all_reduce_slot(self.obj, input, output, residual, group)
+            return custom_all_reduce_slot(self.obj, inp, out_buf, group)
+        needs_stage = (
+            not output.is_contiguous()
+            or output.data_ptr() % 16 != 0
+            or output.untyped_storage().data_ptr() == inp.untyped_storage().data_ptr()
+        )
+        if needs_stage:
+            out_buf = torch.empty_like(output, memory_format=torch.contiguous_format)
+            custom_all_reduce_slot(self.obj, inp, out_buf, group)
+            output.copy_(out_buf)
+            return output
+        return custom_all_reduce_slot(self.obj, inp, output, group)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._num_registered_rows + len(self._pending_graph_inputs)

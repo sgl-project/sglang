@@ -591,165 +591,6 @@ class MultimemAllGatherer:
             return None
 
 
-@triton.jit
-def _plain_ld_128(in_ptr, mask):
-    return tl.inline_asm_elementwise(
-        """
-        {
-            .reg .pred %p0;
-            setp.eq.s32 %p0, $5, 1;
-            @!%p0 bra end;
-            ld.global.v4.b32 {$0, $1, $2, $3}, [$4];
-            end:
-        }
-        """,
-        "=r,=r,=r,=r,l,r",
-        args=[in_ptr, mask.to(tl.int32)],
-        dtype=(tl.uint32, tl.uint32, tl.uint32, tl.uint32),
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _local_st_128(ptr, x, y, z, w, mask):
-    return tl.inline_asm_elementwise(
-        """
-        {
-            .reg .pred %p0;
-            setp.eq.s32 %p0, $6, 1;
-            @!%p0 bra end;
-            st.global.v4.b32 [$1], {$2, $3, $4, $5};
-            end:
-        }
-        """,
-        "=r,l,r,r,r,r,r",
-        args=[ptr, x, y, z, w, mask.to(tl.int32)],
-        dtype=(tl.uint32),
-        is_pure=False,
-        pack=1,
-    )
-
-
-@triton.jit
-def _bf16x2_add(a, b):
-    lo = (a << 16).to(tl.float32, bitcast=True) + (b << 16).to(tl.float32, bitcast=True)
-    hi = ((a >> 16) << 16).to(tl.float32, bitcast=True) + ((b >> 16) << 16).to(
-        tl.float32, bitcast=True
-    )
-    return tl.inline_asm_elementwise(
-        "cvt.rn.bf16x2.f32 $0, $1, $2;",
-        "=r,r,r",
-        args=[hi, lo],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _bf16_lo(a):
-    return (a << 16).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _bf16_hi(a):
-    return ((a >> 16) << 16).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _pack_bf16x2(hi, lo):
-    return tl.inline_asm_elementwise(
-        "cvt.rn.bf16x2.f32 $0, $1, $2;",
-        "=r,r,r",
-        args=[hi, lo],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _dp_slot_reduce_kernel(
-    routed_ptr,
-    shared_ptr,
-    local_buf_ptr,
-    buffer_ptrs_ptr,
-    out_ptr,
-    signal_pad_ptr,
-    slot_chunks,
-    own_slot,
-    NUM_SLOTS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    RANK: tl.constexpr,
-    WORLD_SIZE: tl.constexpr,
-    HAS_SHARED: tl.constexpr,
-) -> None:
-    _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="relaxed")
-    _sync_threads()
-
-    pid = tl.program_id(axis=0)
-    tid = _get_flat_tid()
-    stride = tl.num_programs(axis=0) * BLOCK_SIZE
-    routed = routed_ptr.to(tl.pointer_type(tl.uint64))
-    local_buf = local_buf_ptr.to(tl.pointer_type(tl.uint64))
-    block_start = pid * BLOCK_SIZE
-    while block_start < slot_chunks:
-        chunk = block_start + tid
-        mask = chunk < slot_chunks
-        for s in tl.static_range(NUM_SLOTS):
-            offset = (s * slot_chunks + chunk) * 2
-            x, y, z, w = _plain_ld_128(routed + offset, mask)
-            _local_st_128(local_buf + offset, x, y, z, w, mask)
-        block_start += stride
-
-    _sync_threads()
-    _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="acq_rel")
-    _sync_threads()
-
-    peers = buffer_ptrs_ptr.to(tl.pointer_type(tl.uint64))
-    out = out_ptr.to(tl.pointer_type(tl.uint64))
-    shared = shared_ptr.to(tl.pointer_type(tl.uint64))
-    block_start = pid * BLOCK_SIZE
-    while block_start < slot_chunks:
-        chunk = block_start + tid
-        mask = chunk < slot_chunks
-        offset = (own_slot * slot_chunks + chunk) * 2
-        peer = tl.load(peers).to(tl.pointer_type(tl.uint64))
-        a0, a1, a2, a3 = _local_ld_128(peer + offset, mask)
-        x0l = _bf16_lo(a0)
-        x0h = _bf16_hi(a0)
-        x1l = _bf16_lo(a1)
-        x1h = _bf16_hi(a1)
-        x2l = _bf16_lo(a2)
-        x2h = _bf16_hi(a2)
-        x3l = _bf16_lo(a3)
-        x3h = _bf16_hi(a3)
-        for r in tl.static_range(1, WORLD_SIZE):
-            peer = tl.load(peers + r).to(tl.pointer_type(tl.uint64))
-            b0, b1, b2, b3 = _local_ld_128(peer + offset, mask)
-            x0l += _bf16_lo(b0)
-            x0h += _bf16_hi(b0)
-            x1l += _bf16_lo(b1)
-            x1h += _bf16_hi(b1)
-            x2l += _bf16_lo(b2)
-            x2h += _bf16_hi(b2)
-            x3l += _bf16_lo(b3)
-            x3h += _bf16_hi(b3)
-        x = _pack_bf16x2(x0h, x0l)
-        y = _pack_bf16x2(x1h, x1l)
-        z = _pack_bf16x2(x2h, x2l)
-        w = _pack_bf16x2(x3h, x3l)
-        if HAS_SHARED:
-            sx, sy, sz, sw = _plain_ld_128(shared + chunk * 2, mask)
-            x = _bf16x2_add(x, sx)
-            y = _bf16x2_add(y, sy)
-            z = _bf16x2_add(z, sz)
-            w = _bf16x2_add(w, sw)
-        _local_st_128(out + chunk * 2, x, y, z, w, mask)
-        block_start += stride
-
-
 class MultimemDPSlotComm:
     def __init__(
         self,
@@ -761,6 +602,10 @@ class MultimemDPSlotComm:
         skip_gather_entry_sync: bool = False,
     ):
         self.world_size = group.size()
+        if self.world_size <= 1 or (self.world_size & (self.world_size - 1)) != 0:
+            raise RuntimeError(
+                f"MultimemDPSlotComm requires power-of-two world_size > 1, got {self.world_size}"
+            )
         self.max_numel = max_rows * hidden_size
         self.max_blocks = max_blocks
         self.skip_gather_entry_sync = skip_gather_entry_sync
@@ -777,12 +622,6 @@ class MultimemDPSlotComm:
             raise RuntimeError(
                 f"multicast_ptr is unavailable for world_size={self.world_size}"
             )
-        self.reduce_state = create_state(
-            group=group,
-            rank_in_group=rank_in_group,
-            max_tokens=1,
-            hidden_size=self.max_numel,
-        )
         self.rank_in_group = rank_in_group
 
     def fits(self, global_rows: int, hidden: int, num_slots: int) -> bool:
@@ -790,6 +629,7 @@ class MultimemDPSlotComm:
             global_rows <= 0
             or hidden <= 0
             or num_slots <= 0
+            or (self.world_size & (self.world_size - 1)) != 0
             or self.world_size % num_slots != 0
             or global_rows % num_slots != 0
         ):
@@ -805,6 +645,8 @@ class MultimemDPSlotComm:
     def gather(self, local: torch.Tensor, num_slots: int) -> torch.Tensor:
         state = self.gather_state
         hdl = state.symm_mem_hdl
+        if not local.is_contiguous():
+            local = local.contiguous()
         rows, hidden = local.shape
         piece = rows * hidden * num_slots // self.world_size
         chunks = piece // _NUMEL_PER_THREAD
@@ -818,6 +660,8 @@ class MultimemDPSlotComm:
             )
             * piece
         ]
+        if src.data_ptr() % 16 != 0:
+            src = src.clone()
         _all_gather_kernel_inner[(num_blocks, 1, 1)](
             input_ptr=src,
             multicast_ptr=hdl.multicast_ptr,
@@ -841,40 +685,3 @@ class MultimemDPSlotComm:
         self, output: torch.Tensor, local: torch.Tensor, num_slots: int
     ) -> None:
         output.copy_(self.gather(local, num_slots))
-
-    def reduce_slot(
-        self,
-        routed: torch.Tensor,
-        shared: torch.Tensor | None,
-        own_slot: int,
-        num_slots: int,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        state = self.reduce_state
-        hdl = state.symm_mem_hdl
-        global_rows, hidden = routed.shape
-        rows = global_rows // num_slots
-        slot_chunks = rows * hidden // _NUMEL_PER_THREAD
-        num_blocks = min(
-            self.max_blocks,
-            max(_MIN_BLOCKS, triton.cdiv(slot_chunks, _BLOCK_THREADS)),
-        )
-        if out is None:
-            out = torch.empty((rows, hidden), dtype=routed.dtype, device=routed.device)
-        _dp_slot_reduce_kernel[(num_blocks, 1, 1)](
-            routed,
-            shared if shared is not None else out,
-            state.comm_buff,
-            hdl.buffer_ptrs_dev,
-            out,
-            hdl.signal_pad_ptrs_dev,
-            slot_chunks,
-            own_slot,
-            NUM_SLOTS=num_slots,
-            BLOCK_SIZE=_BLOCK_THREADS,
-            RANK=hdl.rank,
-            WORLD_SIZE=hdl.world_size,
-            HAS_SHARED=shared is not None,
-            num_warps=_BLOCK_THREADS // 32,
-        )
-        return out

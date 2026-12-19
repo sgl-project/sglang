@@ -70,7 +70,6 @@ struct AllReducePushParams {
 template <uint32_t kWorldSize>
 struct AllReduceSlotPushParams {
   const void* __restrict__ input;
-  const void* __restrict__ residual;
   void* __restrict__ output;
   uint32_t num_vecs;
   uint32_t rank;
@@ -520,12 +519,6 @@ all_reduce_2shot_push_slot_kernel(const __grid_constant__ AllReduceSlotPushParam
       if (i == r) vec[i] = local_vec;
     }
     vec_t out_vec = reduce_vec(vec);
-    if (params.residual != nullptr) {
-      vec_t sum_and_residual[2];
-      sum_and_residual[0] = out_vec;
-      sum_and_residual[1].load(params.residual, my_out + j);
-      out_vec = reduce_vec(sum_and_residual);
-    }
     Lamport::clear_pos_zero(out_vec.data());
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -574,7 +567,6 @@ struct AllReduceKernel {
       const CommunicatorRef comm_ref,
       const Tensor in,
       const TensorView out,
-      const tvm::ffi::Optional<TensorView> residual_opt,
       const int64_t group) {
     using namespace host;
     const auto& comm = *comm_ref.get();
@@ -591,21 +583,12 @@ struct AllReduceKernel {
     const auto nbytes = static_cast<int64_t>(num_elems_int64 * sizeof(T));
     CHECK_HOST(reinterpret_cast<intptr_t>(in.data_ptr()) % 16 == 0 && nbytes % (16 * kWorldSize) == 0);
     CHECK_HOST(reinterpret_cast<intptr_t>(out.data_ptr()) % 16 == 0);
-    const void* residual_ptr = nullptr;
-    if (residual_opt.has_value()) {
-      const auto residual = residual_opt.value();
-      CHECK_HOST(residual.IsContiguous() && is_type<T>(residual.dtype()) && residual.device().device_type == kDLGPU);
-      CHECK_HOST(residual.numel() == out.numel()) << residual.numel();
-      CHECK_HOST(reinterpret_cast<intptr_t>(residual.data_ptr()) % 16 == 0);
-      residual_ptr = residual.data_ptr();
-    }
     const auto num_vecs = static_cast<uint32_t>(num_elems / (16 / sizeof(T)));
     const auto stream = LaunchKernel::resolve_device(in.device());
     const auto& push = comm.get_push_obj();
     const auto chunk_vecs = num_vecs / kWorldSize;
     const auto params = AllReduceSlotPushParams<kWorldSize>{
         .input = in.data_ptr(),
-        .residual = residual_ptr,
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
         .rank = push.rank,

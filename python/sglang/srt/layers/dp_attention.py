@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import weakref
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -779,17 +780,21 @@ def _dp_gather_via_all_reduce(
 
 
 _DP_SLOT_COMM_MAX_ROWS = 512
-_dp_slot_comm_cache: dict = {}
+_dp_slot_comm_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _get_dp_slot_comm(hidden_size: int):
     parallel = get_parallel()
     tp_group = parallel.tp_group
-    key = (id(tp_group.device_group), hidden_size)
-    if key in _dp_slot_comm_cache:
-        return _dp_slot_comm_cache[key]
+    device_group = tp_group.device_group
+    if device_group is None:
+        return None
+    group_cache = _dp_slot_comm_cache.get(device_group)
+    if group_cache is not None and hidden_size in group_cache:
+        return group_cache[hidden_size]
     if (
         tp_group.world_size <= 1
+        or (tp_group.world_size & (tp_group.world_size - 1)) != 0
         or is_cpu()
         or is_hip()
         or is_xpu()
@@ -797,6 +802,9 @@ def _get_dp_slot_comm(hidden_size: int):
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
+    if group_cache is None:
+        group_cache = {}
+        _dp_slot_comm_cache[device_group] = group_cache
     if parallel.nnodes > 1:
         from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
             is_one_nvlink_clique,
@@ -809,7 +817,7 @@ def _get_dp_slot_comm(hidden_size: int):
             tp_group.cpu_group,
             torch.device("cuda", torch.cuda.current_device()),
         ):
-            _dp_slot_comm_cache[key] = None
+            group_cache[hidden_size] = None
             return None
     try:
         from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
@@ -817,7 +825,7 @@ def _get_dp_slot_comm(hidden_size: int):
         )
 
         comm = MultimemDPSlotComm(
-            tp_group.device_group,
+            device_group,
             tp_group.rank_in_group,
             _DP_SLOT_COMM_MAX_ROWS,
             hidden_size,
@@ -825,7 +833,7 @@ def _get_dp_slot_comm(hidden_size: int):
     except Exception as e:
         logger.warning("multimem DP slot comm disabled (%s)", e)
         comm = None
-    _dp_slot_comm_cache[key] = comm
+    group_cache[hidden_size] = comm
     return comm
 
 
@@ -848,8 +856,6 @@ def _dp_gather_via_all_gather(
         and global_tokens.ndim == 2
         and local_tokens.dtype == torch.bfloat16
         and global_tokens.dtype == torch.bfloat16
-        and local_tokens.is_contiguous()
-        and global_tokens.is_contiguous()
         and 0 < global_tokens.shape[0] <= _DP_SLOT_COMM_MAX_ROWS
         and global_tokens.shape[0] == local_tokens.shape[0] * parallel.attn_dp_size
         and global_tokens.shape[1] == local_tokens.shape[1]
@@ -1379,11 +1385,7 @@ def can_use_dp_reduce_scatter() -> bool:
     return parallel.tp_size == parallel.num_dp_ranks * parallel.attn_tp_size
 
 
-def dp_reduce_scatter_tensor(
-    output: torch.Tensor,
-    input: torch.Tensor,
-    residual: Optional[torch.Tensor] = None,
-):
+def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     _note_dp_gather_in_prefill_graph()
     parallel = get_parallel()
     if (
@@ -1395,11 +1397,9 @@ def dp_reduce_scatter_tensor(
     ):
         comm = parallel.tp_group.ca_comm
         if isinstance(comm, CustomAllReduceV2) and comm.can_all_reduce_slot(
-            input, parallel.attn_tp_size, output=output, residual=residual
+            input, parallel.attn_tp_size, output=output
         ):
-            comm.all_reduce_slot(
-                input, parallel.attn_tp_size, output=output, residual=residual
-            )
+            comm.all_reduce_slot(input, parallel.attn_tp_size, output=output)
             return
     if parallel.attn_cp_size > 1 and input.shape[0] % parallel.tp_size:
         # MAX_LEN padding aligns each DP slot to attention TP, not CP x TP.
@@ -1408,8 +1408,6 @@ def dp_reduce_scatter_tensor(
         output.copy_(
             reduced.narrow(0, parallel.attn_dp_rank * output.shape[0], output.shape[0])
         )
-        if residual is not None:
-            output.add_(residual)
         return
     if is_dp_gatherv_active():
         # Variable-length combine matching all_gatherv dispatch: scatter the
@@ -1418,8 +1416,6 @@ def dp_reduce_scatter_tensor(
         sizes = get_dp_global_num_tokens()
         if sizes is not None:
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
-            if residual is not None:
-                output.add_(residual)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
         get_parallel().tp_group.reduce_scatter_tensor(output, input)
@@ -1443,8 +1439,6 @@ def dp_reduce_scatter_tensor(
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
-    if residual is not None:
-        output.add_(residual)
 
 
 # ---------------------------------------------------------------------------
