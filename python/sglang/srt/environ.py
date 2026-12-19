@@ -2023,10 +2023,10 @@ class Envs:
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
-    # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
-    # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
-    SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    # Shared by EAGLE post-verify and DFlash ReplaySSM-KDA commit.
+    SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH = EnvBoolWithAlias(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get,
+        deprecated_name="SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
     )
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
@@ -2053,7 +2053,7 @@ class Envs:
     )
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
-    # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
+    # SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.
     SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
