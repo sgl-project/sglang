@@ -1948,6 +1948,8 @@ def _deepgemm_block_fp8_supported(
     if output_dtype != torch.bfloat16:
         return False
     n, k = weight_shape
+    # The SGLang DeepGEMM build supports native block-32 GEMM on SM90,
+    # including builds with the fused SM90 MegaMoE extension.
     if list(block_size) == [32, 32] and (
         get_platform().is_sm90 or get_platform().is_sm100
     ):
