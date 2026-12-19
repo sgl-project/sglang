@@ -43,6 +43,8 @@ description: "Configure SGLang diffusion behavior with environment variables."
 | --- | --- | --- |
 | `SGLANG_USE_ROCM_VAE` | false | Use AITer GroupNorm in VAE for improved performance on ROCm |
 | `SGLANG_USE_ROCM_CUDNN_BENCHMARK` | false | Enable MIOpen auto-tuning for VAE conv layers on ROCm |
+| `SGLANG_USE_ROCM_VAE_CONV2D` | false | Replace 3x3x3 causal Conv3d in the VAE with a temporal-unfolded Conv2d in the activation dtype. Faster on MIOpen builds that have no tuned Conv3d solver. When this path is enabled and `MIOPEN_FIND_MODE` is unset, SGLang sets it to `FAST` to avoid minutes of full find per new Conv2d shape on the first decode; an explicit `MIOPEN_FIND_MODE` value takes precedence. The separate `SGLANG_ROCM_VAE_NATIVE_CONV3D=1` path does not change the find mode. |
+| `SGLANG_USE_ROCM_VAE_CONV2D_BF16` | false | Same as `SGLANG_USE_ROCM_VAE_CONV2D`, but computes the Conv2d in BF16 and casts the result back to the VAE precision |
 
 ### Quantization
 
