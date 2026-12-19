@@ -25,4 +25,14 @@ def attention_dcp_size(
         return mla_attention_dcp_size(
             model_config.hf_config, dcp_size=dcp_size, is_nextn=is_draft_worker
         )
+    # Non-triton, non-MLA backends do not implement DCP decode. Fail fast
+    # instead of silently returning 1 while the KV pool is widened by the
+    # deployment width, which causes silent data corruption (#57280).
+    if dcp_size > 1:
+        raise ValueError(
+            f"--dcp-size {dcp_size} is not supported with the '{backend}' "
+            f"attention backend (model: {model_config.hf_config.model_type}). "
+            f"Only the triton backend and MLA attention arch support DCP decode. "
+            f"Use --dcp-size 1 or switch to a supported backend."
+        )
     return 1
