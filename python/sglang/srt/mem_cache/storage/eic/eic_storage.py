@@ -259,6 +259,8 @@ class EICStorage(HiCacheStorage):
         self.is_mla_model = hicache_config.is_mla_model
         self.rank = hicache_config.tp_rank
         self.world_size = hicache_config.tp_size
+        self.pp_rank = hicache_config.pp_rank
+        self.pp_size = hicache_config.pp_size
         self.page_size = self.memory_pool_host.page_size
         self.use_zero_copy = self.memory_pool_host.layout == "page_first"
         self.mha_zero_copy = self.use_zero_copy and not self.is_mla_model
@@ -307,12 +309,12 @@ class EICStorage(HiCacheStorage):
         self.connection.register_memory(vals, meminfo)
 
     def _init_eic_prefix(self):
+        # PP stages hold disjoint layers; same shard suffix as HiCacheFile.
+        pp_suffix = f"_{self.pp_size}_{self.pp_rank}" if self.pp_size > 1 else ""
         if self.is_mla_model:
-            self.eic_prefix = (
-                f"{self.model_name}_mla_att_{self.host_kvcache_layout}@sglang"
-            )
+            self.eic_prefix = f"{self.model_name}_mla_att_{self.host_kvcache_layout}{pp_suffix}@sglang"
         else:
-            self.eic_prefix = f"{self.model_name}_mha_attn_{self.host_kvcache_layout}_{self.rank}_{self.world_size}_@sglang"
+            self.eic_prefix = f"{self.model_name}_mha_attn_{self.host_kvcache_layout}_{self.rank}_{self.world_size}{pp_suffix}_@sglang"
 
     def _get_eic_key(self, keys: List[str]) -> str:
         return [f"{self.eic_prefix}_{key}" for key in keys]
