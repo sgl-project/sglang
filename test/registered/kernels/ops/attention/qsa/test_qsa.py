@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
+    qwen_sparse_fa3_page_table_triton,
     qwen_sparse_kv_extraction_compact_triton,
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_paged_prefill_triton,
@@ -552,6 +553,35 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_qsa_fa3_page_table_reads_selected_rows_metadata():
+    # Selected draft-extend rows read their request and length at meta_rows.
+    req_to_token = (
+        torch.arange(4 * 16, dtype=torch.int32, device="cuda").view(4, 16) + 100
+    )
+    req_indices = torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.int32, device="cuda")
+    seq_lens = torch.tensor([16, 3, 16, 5, 16, 2], dtype=torch.int32, device="cuda")
+    indices = torch.tensor(
+        [[0, 2, 4, -1], [4, 1, 6, 0]], dtype=torch.int32, device="cuda"
+    )
+    page_table = torch.full((2, 8), -7, dtype=torch.int32, device="cuda")
+    cache_seqlens = torch.full((2,), -7, dtype=torch.int32, device="cuda")
+    qwen_sparse_fa3_page_table_triton(
+        req_to_token=req_to_token,
+        req_indices=req_indices,
+        indices=indices,
+        seq_lens=seq_lens,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        meta_rows=torch.tensor([1, 3], dtype=torch.int64, device="cuda"),
+    )
+    assert cache_seqlens.tolist() == [2, 3]
+    assert page_table.tolist() == [
+        [116, 118, 0, 0, 0, 0, 0, 0],
+        [152, 149, 148, 0, 0, 0, 0, 0],
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
     # A captured graph keeps writing the scratch it was captured with; a larger
     # eager batch must not hand that memory back to the allocator.
@@ -692,6 +722,9 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             ),
         )
         indexer._forward_impl = MethodType(QSAIndexer._forward_impl, indexer)
+        indexer._project_and_store_keys = MethodType(
+            QSAIndexer._project_and_store_keys, indexer
+        )
         forward_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             positions=torch.cat(
@@ -803,6 +836,8 @@ def test_qsa_paged_extend_trims_padding_rows_and_restores_output(monkeypatch):
             forward_mode=mode,
             token_to_kv_pool=routed(pool),
             out_cache_loc=torch.arange(num_rows, dtype=torch.int32),
+            attn_cp_metadata=None,
+            spec_info=None,
         )
         return backend.forward_extend(
             values, values.clone(), values.clone(), layer, batch, topk_indices=topk
@@ -843,6 +878,9 @@ def test_qsa_indexer_rejects_shorter_source_than_request_mapping():
     )
     indexer = SimpleNamespace()
     indexer._forward_impl = MethodType(QSAIndexer._forward_impl, indexer)
+    indexer._project_and_store_keys = MethodType(
+        QSAIndexer._project_and_store_keys, indexer
+    )
     batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, positions=torch.arange(15))
     try:
         QSAIndexer.forward_cuda(
@@ -1093,6 +1131,7 @@ class _DispatchIndexer:
     # forward_cuda (the code under test) delegates to _forward_impl; bind the
     # real implementation so this mock indexer can be dispatched through it.
     _forward_impl = QSAIndexer._forward_impl
+    _project_and_store_keys = QSAIndexer._project_and_store_keys
 
     def __init__(self):
         self.selected = None
@@ -1163,14 +1202,6 @@ class _DispatchMetadata:
     @staticmethod
     def get_seqlens_expanded():
         return torch.tensor([7], dtype=torch.int32)
-
-
-class _ForwardMode:
-    def __init__(self, decode):
-        self.decode = decode
-
-    def is_decode(self):
-        return self.decode
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -1421,7 +1452,7 @@ def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
         indexer,
         inputs,
         positions,
-        SimpleNamespace(forward_mode=_ForwardMode(False)),
+        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
         metadata,
     )
     assert indexer.selected == "prefill"
@@ -1433,7 +1464,7 @@ def test_qsa_forward_cuda_dispatches_prefill_and_decode_mqa():
         indexer,
         inputs,
         positions,
-        SimpleNamespace(forward_mode=_ForwardMode(True)),
+        SimpleNamespace(forward_mode=ForwardMode.DECODE),
         metadata,
     )
     assert indexer.selected == "decode"

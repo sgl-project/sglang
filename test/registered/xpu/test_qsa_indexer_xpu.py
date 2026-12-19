@@ -13,17 +13,10 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_xpu_ci
 
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
-
-
-class _ForwardMode:
-    def __init__(self, decode):
-        self.decode = decode
-
-    def is_decode(self):
-        return self.decode
 
 
 class _DispatchIndexer:
@@ -35,6 +28,7 @@ class _DispatchIndexer:
     compress_ratio = 4
     _pending_ring_slots = QSAIndexer._pending_ring_slots
     _forward_impl = QSAIndexer._forward_impl
+    _project_and_store_keys = QSAIndexer._project_and_store_keys
 
     def __init__(self):
         self.selected = None
@@ -120,7 +114,7 @@ class TestQSAIndexerForwardXpuDispatch(unittest.TestCase):
             indexer,
             inputs,
             positions,
-            SimpleNamespace(forward_mode=_ForwardMode(False)),
+            SimpleNamespace(forward_mode=ForwardMode.EXTEND),
             metadata,
         )
         self.assertEqual(indexer.selected, "prefill")
@@ -132,7 +126,7 @@ class TestQSAIndexerForwardXpuDispatch(unittest.TestCase):
             indexer,
             inputs,
             positions,
-            SimpleNamespace(forward_mode=_ForwardMode(True)),
+            SimpleNamespace(forward_mode=ForwardMode.DECODE),
             metadata,
         )
         self.assertEqual(indexer.selected, "decode")
