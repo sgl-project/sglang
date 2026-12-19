@@ -2073,9 +2073,17 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # correct under either layout.
         if verify_mask is not None and verify_mask.fits(bs):
             custom_mask = verify_mask.buffer
-            custom_mask.fill_(True)
+            # Unread masks are placeholders. Keep the graph's buffer identity
+            # but avoid a GPU fill on every zero-step decode.
+            if verify_mask.is_read:
+                custom_mask.fill_(True)
         else:
-            if batch.seq_lens_sum is not None:
+            from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+
+            if verify_mask is not None and verify_mask.mode == TreeMaskMode.QLEN_ONLY:
+                # One query and one key per tree, independent of context length.
+                seq_lens_sum = 0
+            elif batch.seq_lens_sum is not None:
                 seq_lens_sum = batch.seq_lens_sum
             elif batch.seq_lens_cpu is not None:
                 seq_lens_sum = int(batch.seq_lens_cpu.sum())

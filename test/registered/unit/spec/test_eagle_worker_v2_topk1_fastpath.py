@@ -11,6 +11,8 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
+from sglang.srt.layers.attention.verify_mask import VerifyMask
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
@@ -121,14 +123,12 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
 
 
 class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
-    def test_zero_step_verify_candidates_are_int64(self):
-        """The steps=0 verify input must carry int64 candidates, the only dtype the
-        greedy and sampling verify kernels accept."""
+    def _verify(self, mask=None):
         worker = object.__new__(EAGLEWorkerV2)
         worker.device = DEVICE
         worker.topk = 1
         worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=SimpleNamespace(verify_mask=None))
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace(verify_mask=mask))
         )
         bonus_tokens = torch.tensor([11, 22, 33], dtype=torch.int32, device=DEVICE)
         batch = SimpleNamespace(
@@ -139,7 +139,23 @@ class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
             seq_lens_cpu=None,
         )
 
-        verify_input = worker._build_trivial_verify_input(batch)
+        return worker._build_trivial_verify_input(batch)
+
+    def test_zero_step_mask_layout(self):
+        for read in (False, True):
+            buf = torch.zeros(3, dtype=torch.bool, device=DEVICE)
+            mask = VerifyMask(buf, TreeMaskMode.QLEN_ONLY, 3, is_read=read)
+            self.assertIs(self._verify(mask).custom_mask, buf)
+            self.assertEqual(buf.tolist(), [read] * 3)
+
+        for mode, size in ((TreeMaskMode.QLEN_ONLY, 3), (TreeMaskMode.FULL_MASK, 21)):
+            mask = VerifyMask(torch.empty(1, dtype=torch.bool, device=DEVICE), mode, 1)
+            self.assertEqual(self._verify(mask).custom_mask.tolist(), [True] * size)
+
+    def test_zero_step_verify_candidates_are_int64(self):
+        """The steps=0 verify input must carry int64 candidates, the only dtype the
+        greedy and sampling verify kernels accept."""
+        verify_input = self._verify()
 
         self.assertEqual(verify_input.draft_token.dtype, torch.int64)
         self.assertEqual(verify_input.draft_token.tolist(), [11, 22, 33])
