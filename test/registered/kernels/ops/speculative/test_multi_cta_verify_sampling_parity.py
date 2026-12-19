@@ -104,15 +104,29 @@ def _candidates(tp, parents, kind, g):
     return cand
 
 
-def _run_tree(fn, cand, idx, nxt, sib, coins, fcoins, tp, spec, ts=1.0, ta=1.0):
+def _run_tree(
+    fn,
+    cand,
+    idx,
+    nxt,
+    sib,
+    coins,
+    fcoins,
+    tp,
+    spec,
+    ts=1.0,
+    ta=1.0,
+    draft_scratch=False,
+):
     bs, n = cand.shape
     out = dict(
         predicts=torch.full((bs * n,), -7, dtype=torch.int32, device="cuda"),
         accept_index=torch.full((bs, spec), -7, dtype=torch.int32, device="cuda"),
         accept_token_num=torch.full((bs,), -7, dtype=torch.int32, device="cuda"),
-        # read as relu(q - p), served as zeros; its writes are still compared
-        draft_probs=torch.zeros_like(tp),
     )
+    # The multi-CTA kernels read relu(q - p) from a zeroed draft_probs buffer; the
+    # stock kernel masks the rejected tokens itself.
+    scratch = dict(draft_probs=torch.zeros_like(tp)) if draft_scratch else {}
     fn(
         candidates=cand,
         retrive_index=idx,
@@ -125,6 +139,7 @@ def _run_tree(fn, cand, idx, nxt, sib, coins, fcoins, tp, spec, ts=1.0, ta=1.0):
         threshold_acc=ta,
         deterministic=True,
         **out,
+        **scratch,
     )
     return out
 
@@ -141,7 +156,12 @@ def test_tree_sampling_bitwise(mcta):
     def check(*args, **kwargs):
         nonlocal cases, differing
         a = _run_tree(stock_tree, *args, **kwargs)
-        b = _run_tree(mcta.tree_speculative_sampling_target_only, *args, **kwargs)
+        b = _run_tree(
+            mcta.tree_speculative_sampling_target_only,
+            *args,
+            draft_scratch=True,
+            **kwargs,
+        )
         cases += 1
         differing += sum(int((_bits(a[k]) != _bits(b[k])).sum()) for k in a)
         return b
@@ -253,6 +273,7 @@ def test_graph_replay_equals_stock_eager(mcta):
                 fcoins,
                 tp,
                 TOKENS,
+                draft_scratch=True,
             )
 
         stream = torch.cuda.Stream()

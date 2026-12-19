@@ -109,7 +109,8 @@ def tree_speculative_sampling_target_only(
     deterministic: bool = True,
 ) -> None:
     """sglang.kernels.ops.speculative.sampling.tree_speculative_sampling_target_only, bitwise:
-    the same arguments, outputs and draft_probs writes."""
+    the same outputs. It also takes a zeroed draft_probs buffer, which the stock kernel no
+    longer needs."""
     bs, _, vocab = target_probs.shape
     vec_size = math.gcd(4, vocab)
     nchunks = _num_chunks(vocab)

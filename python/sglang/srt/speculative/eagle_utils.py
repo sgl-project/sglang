@@ -1105,27 +1105,25 @@ def _tree_accept(
                 ),
             )
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
-        if not use_rejection_sampling and multi_cta_verify_sampling.applies(
-            target_probs
-        ):
-            # Bitwise to the stock tree sampler.
-            sampling_fn = (
-                multi_cta_verify_sampling.tree_speculative_sampling_target_only
-            )
-        draft_probs = (
-            verify_input.draft_probs
-            if use_rejection_sampling
-            else torch.zeros_like(target_probs)
-        )
-        # Defense-in-depth behind the spec_hook startup allowlist: validate
-        # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
-            draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
-        ):
-            raise ValueError(
-                "Rejection sampling requires a target-vocab draft proposal "
-                "distribution; the current speculative algorithm/draft worker "
-                "does not produce one (draft_probs missing or vocab-mismatched)."
+        if use_rejection_sampling:
+            draft_probs = verify_input.draft_probs
+            # Defense-in-depth behind the spec_hook startup allowlist: validate
+            # the actual kernel inputs before the Triton kernel.
+            if draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]:
+                raise ValueError(
+                    "Rejection sampling requires a target-vocab draft proposal "
+                    "distribution; the current speculative algorithm/draft worker "
+                    "does not produce one (draft_probs missing or vocab-mismatched)."
+                )
+            # Only the rejection sampler reads a draft distribution; the
+            # target-only tree kernel masks the rejected tokens itself.
+            sampling_fn = partial(sampling_fn, draft_probs=draft_probs)
+        elif multi_cta_verify_sampling.applies(target_probs):
+            # Bitwise to the stock tree sampler. These kernels still read the
+            # rejected tokens from a zeroed draft_probs buffer.
+            sampling_fn = partial(
+                multi_cta_verify_sampling.tree_speculative_sampling_target_only,
+                draft_probs=torch.zeros_like(target_probs),
             )
 
         coins, coins_for_final_sampling = _verify_coins(
@@ -1147,14 +1145,12 @@ def _tree_accept(
             uniform_samples=coins,
             uniform_samples_for_final_sampling=coins_for_final_sampling,
             target_probs=target_probs,
-            draft_probs=draft_probs,
             threshold_single=get_spec().speculative_accept_threshold_single,
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
         del (
             target_probs,
-            draft_probs,
             coins,
             coins_for_final_sampling,
         )
