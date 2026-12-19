@@ -924,6 +924,16 @@ class ModelConfig:
             if self.pointer_head is not None:
                 # A Kev backbone without an LM head, served by the text-only class.
                 self.hf_config.architectures = ["Qwen3_5ForCausalLM"]
+        if (
+            self.hf_config.architectures
+            and "BeamForTokenClassification" in self.hf_config.architectures
+            and "BeamForCausalLM" in self.hf_config.architectures
+        ):
+            self.hf_config.architectures = [
+                arch
+                for arch in self.hf_config.architectures
+                if arch != "BeamForTokenClassification"
+            ]
         self.requires_mm_token_modalities = requires_mm_token_modalities(
             self.hf_config.architectures, self.hf_text_config
         )
@@ -2995,6 +3005,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen2ForRewardModel" in model_architectures
         or "Qwen3ForRewardModel" in model_architectures
         or "Qwen2ForSequenceClassification" in model_architectures
+        or set(model_architectures) == {"BeamForTokenClassification"}
         or "Qwen3ForSequenceClassification" in model_architectures
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
@@ -3019,6 +3030,7 @@ multimodal_model_archs = [
     "CLIPModel",
     "Cohere2VisionForConditionalGeneration",
     "Cosmos3EdgeForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
     "DeepseekVL2ForCausalLM",
     "Ernie4_5_VLMoeForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
@@ -3355,6 +3367,7 @@ def _is_listed_hybrid_swa_model(
 ):
     hybrid_swa_archs = {
         "BeamForCausalLM",
+        "BeamForTokenClassification",
         "Llama4ForConditionalGeneration",
         "ErgoForCausalLM",
         "DeepseekV4ForCausalLM",
@@ -3380,7 +3393,9 @@ def _is_listed_hybrid_swa_model(
         "UnlimitedOCRForCausalLM",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
-        if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
+        if {"BeamForCausalLM", "BeamForTokenClassification"} & set(
+            model_architectures
+        ) and hf_text_config is not None:
             # A schedule without sliding layers uses the ordinary KV pool; the
             # SWA pool also serves all-sliding schedules.
             return "sliding_attention" in hf_text_config.layer_types
@@ -3461,6 +3476,7 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = []
     elif (
         "BeamForCausalLM" in model_architectures
+        or "BeamForTokenClassification" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
         or "Gemma4ForConditionalGeneration" in model_architectures
         or "EmbeddingGemma2Model" in model_architectures

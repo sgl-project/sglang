@@ -133,6 +133,10 @@ ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
 _ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
 
 
+def pp_local_result_key(bootstrap_room: int) -> str:
+    return f"local_result:{bootstrap_room}"
+
+
 def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
     return failure_reason in _ABORT_FAILURE_REASONS
 
@@ -168,6 +172,7 @@ def poll_and_all_reduce_prefill_pp_sections(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
+    local_result: Optional[List[bool]] = None,
 ) -> List[List[int]]:
     """PP0's consensus polls, one list per section, in a single PP sync.
 
@@ -183,12 +188,18 @@ def poll_and_all_reduce_prefill_pp_sections(
                 [poller for section in sections for poller in section],
                 attn_cp_cpu_group,
                 attn_tp_cpu_group,
+                local_result,
             )
         )
         payload = [rooms, [[next(flat) for _ in section] for section in sections]]
-    pp0_rooms, polls = pp_sync_polls(
+    if pp_rank == 0 and local_result is not None:
+        payload.append(local_result)
+    synced = pp_sync_polls(
         payload, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
     )
+    pp0_rooms, polls = synced[:2]
+    if local_result is not None:
+        local_result[:] = synced[2]
     assert pp0_rooms == rooms, (
         f"PP stages disagree on polled requests: PP0 polled rooms {pp0_rooms}, "
         f"PP{pp_rank} holds {rooms}"
@@ -200,9 +211,15 @@ def _poll_prefill_pp0(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    local_result: Optional[List[bool]] = None,
 ) -> List[int]:
     polls = _poll_with_failure_injection_pp(pollers)
-    return all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    # The eligibility bits share the bootstrap poll's existing CPU reduction.
+    values = polls if local_result is None else polls + list(map(int, local_result))
+    reduced = all_reduce_attn_tp_cp(values, attn_cp_cpu_group, attn_tp_cpu_group)
+    if local_result is not None:
+        local_result[:] = list(map(bool, reduced[len(polls) :]))
+    return reduced[: len(polls)]
 
 
 def poll_and_all_reduce_transfer_release_pp(
@@ -807,6 +824,18 @@ def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> b
         raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
 
 
+def metadata_buffer_device(custom_mem_pool=None) -> str:
+    if is_npu():
+        # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
+        return "npu"
+    if custom_mem_pool:
+        # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
+        return "cpu"
+    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+        return "cuda"
+    return "cpu"
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -853,18 +882,10 @@ class MetadataBuffers:
                 f"{customized_info_capacity_env.name} must be non-negative "
                 f"(got {customized_info_capacity})"
             )
-        bootstrap_room_dtype = torch.uint64
-        device = "cpu"
-        if is_npu():
-            # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
-            device = "npu"
-            # TODO: Fix me when npu backend supports torch.uint64
-            bootstrap_room_dtype = torch.int64
-        elif self.custom_mem_pool:
-            # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
-            device = "cpu"
-        elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
-            device = "cuda"
+        device = metadata_buffer_device(self.custom_mem_pool)
+        self.on_device: bool = device != "cpu"
+        # TODO: Fix me when npu backend supports torch.uint64
+        bootstrap_room_dtype = torch.int64 if device == "npu" else torch.uint64
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool
@@ -2141,6 +2162,9 @@ def setup_state_kv_args(
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
+        if draft_kv_ring.paged:
+            # A paged ring holds an MHA draft's KV; its rows are this rank's heads.
+            kv_args.draft_kv_ring_head_num = draft_kv_ring.pool.head_num
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
