@@ -615,6 +615,7 @@ class Req(ReqDllmMixin):
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
+        self.long_prefill_kv_reservation: int = 0
 
         self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
@@ -1546,6 +1547,7 @@ class Req(ReqDllmMixin):
         self.retraction_count += 1
         # Prefill restarts; the next chunk boundaries may differ.
         release_held_video_tail(self.rid)
+        self.long_prefill_kv_reservation = 0
 
         self.prefix_len = 0
         self.routed_experts = None

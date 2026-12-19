@@ -615,5 +615,7 @@ POSITIONAL_FIELD_ORDER = (
     "_allow_legacy_dspine",
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
+    "long_prefill_kv_quota_ratio",
+    "long_prefill_token_threshold",
 )
 # fmt: on

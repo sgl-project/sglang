@@ -327,6 +327,9 @@ from sglang.srt.managers.scheduler_components.load_publisher import (
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.long_prefill_guard import (
+    LongPrefillKvQuotaGuard,
+)
 from sglang.srt.managers.scheduler_components.memory_usage import (
     combine_graph_memory_usage,
 )
@@ -580,6 +583,7 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    long_prefill_guard: Optional[LongPrefillKvQuotaGuard] = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
@@ -1633,6 +1637,19 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        )
+        self.init_long_prefill_guard()
+
+    def init_long_prefill_guard(self) -> None:
+        ratio = get_schedule().long_prefill_kv_quota_ratio
+        if ratio is None:
+            self.long_prefill_guard: Optional[LongPrefillKvQuotaGuard] = None
+            return
+        self.long_prefill_guard = LongPrefillKvQuotaGuard(
+            quota_ratio=ratio,
+            token_threshold=get_schedule().long_prefill_token_threshold,
+            max_total_num_tokens=self.max_total_num_tokens,
+            context_len=self.model_config.context_len,
         )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
@@ -5581,6 +5598,13 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
+        long_prefill_pass = (
+            self.long_prefill_guard.begin_pass(
+                self.chunked_reqs, self.prefill_launched_reqs, self.running_reqs
+            )
+            if self.long_prefill_guard is not None
+            else None
+        )
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5695,6 +5719,17 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
+            planned_long_res = 0
+            if long_prefill_pass is not None:
+                allowed, planned_long_res = long_prefill_pass.can_admit(req)
+                if not allowed:
+                    if has_mamba_state:
+                        self._drop_unadmitted_match(
+                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                        )
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
             prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
@@ -5702,6 +5737,8 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
             if len(adder.can_run_list) > prev_can_run_len:
+                if long_prefill_pass is not None:
+                    long_prefill_pass.record_committed(req, planned_long_res)
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
