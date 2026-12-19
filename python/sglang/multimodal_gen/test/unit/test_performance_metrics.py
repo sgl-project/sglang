@@ -17,10 +17,10 @@ from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_allocator_headroom_bytes,
     estimate_default_workload_timing,
 )

@@ -11,7 +11,7 @@ from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     is_layerwise_offloaded_module,
     is_resident_layerwise_module,
 )

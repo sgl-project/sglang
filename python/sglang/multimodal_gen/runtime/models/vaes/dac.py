@@ -12,7 +12,7 @@ from torch import nn
 
 from sglang.multimodal_gen.configs.models.vaes.dac import DacVAEConfig
 from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (

@@ -31,6 +31,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
     manager as layerwise_offload_mod,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mapped as mapped_weights,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mixin,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
     RESIDENCY_LIFETIME_STAGE,
@@ -38,21 +44,24 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     RESIDENCY_POLICY_STRIDED,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
-    LayerwiseOffloadableModuleMixin,
     LayerwiseOffloadManager,
-    LayerwiseUsageTracker,
     compute_streamed_layers,
-    configure_layerwise_offload_modules,
-    get_layerwise_offload_component_names_for_pipeline,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseOffloadableModuleMixin,
+    LayerwiseUsageTracker,
     is_layerwise_offloaded_module,
     is_resident_layerwise_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
+    configure_layerwise_offload_modules,
+    get_layerwise_offload_component_names_for_pipeline,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
     strategies as component_residency_strategies_mod,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    component_runtime_weight_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
@@ -64,6 +73,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies
     ComponentOffloadStrategy,
     LayerwiseOffloadStrategy,
     ResidentStrategy,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    component_runtime_weight_bytes,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -2129,12 +2141,12 @@ def test_configure_logs_component_start_and_completion(monkeypatch):
     logs = []
     timestamps = iter((10.0, 12.345))
     monkeypatch.setattr(
-        layerwise_offload_mod.logger,
+        mixin.logger,
         "info",
         lambda message, *args: logs.append(message % args),
     )
     monkeypatch.setattr(
-        layerwise_offload_mod,
+        mixin,
         "perf_counter",
         lambda: next(timestamps),
     )
@@ -3704,9 +3716,7 @@ def test_resident_fraction_sees_the_pages_the_cache_holds(tmp_path):
     path.write_bytes(b"\x01" * (16 << 20))
     mapped = torch.from_file(str(path), shared=True, size=16 << 20, dtype=torch.uint8)
     mapped.sum()  # touch every page
-    fraction = layerwise_offload_mod._resident_fraction(
-        mapped.data_ptr(), mapped.numel()
-    )
+    fraction = mapped_weights._resident_fraction(mapped.data_ptr(), mapped.numel())
     assert fraction >= 0.9
 
 
@@ -3725,9 +3735,7 @@ def test_cached_mapped_layers_are_copied_rather_than_re_read(tmp_path, monkeypat
         layerwise_offload_mod, "page_cache_cannot_hold", lambda _bytes: True
     )
     # the page cache holds the layer: shipping it is a memcpy, not a drive read
-    monkeypatch.setattr(
-        layerwise_offload_mod, "_resident_fraction", lambda *_a, **_k: 1.0
-    )
+    monkeypatch.setattr(mapped_weights, "_resident_fraction", lambda *_a, **_k: 1.0)
     manager = _mapped_manager(tmp_path, monkeypatch, available_gib=0.001)
     courier = manager._ensure_mapped_courier()
     assert courier.direct_read
@@ -3753,9 +3761,7 @@ def test_blocking_loads_of_cold_mapped_layers_go_through_the_courier(
     monkeypatch.setattr(
         layerwise_offload_mod, "page_cache_cannot_hold", lambda _bytes: True
     )
-    monkeypatch.setattr(
-        layerwise_offload_mod, "_resident_fraction", lambda *_a, **_k: 0.0
-    )
+    monkeypatch.setattr(mapped_weights, "_resident_fraction", lambda *_a, **_k: 0.0)
     manager = _mapped_manager(tmp_path, monkeypatch, available_gib=0.001)
     courier = manager._ensure_mapped_courier()
     assert courier.direct_read
@@ -3812,7 +3818,7 @@ def test_resident_fraction_samples_a_large_mapping_at_page_aligned_offsets(tmp_p
     path.write_bytes(b"\x01" * (96 << 20))
     mapped = torch.from_file(str(path), shared=True, size=96 << 20, dtype=torch.uint8)
     mapped.sum()
-    fraction = layerwise_offload_mod._resident_fraction(
+    fraction = mapped_weights._resident_fraction(
         mapped.data_ptr() + 1000, (96 << 20) - 1000
     )
     assert fraction >= 0.9
@@ -4081,7 +4087,7 @@ def test_configure_logs_a_permanent_lifetime(monkeypatch):
     _patch_fake_device(monkeypatch)
     logs = []
     monkeypatch.setattr(
-        layerwise_offload_mod.logger,
+        mixin.logger,
         "info",
         lambda message, *args: logs.append(message % args),
     )
@@ -4131,7 +4137,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
     for i, block in enumerate(list(model.blocks)):
         model.blocks[i] = _LoRAWrap(block)
 
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         refresh_layerwise_targets,
     )
 
@@ -4148,7 +4154,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
 
 
 def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         iter_materialized_weights,
         refresh_layerwise_targets,
     )
@@ -4169,7 +4175,7 @@ def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
 
 
 def test_write_dense_weight_keeps_manager_parameter(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
         write_dense_weight,
     )
 

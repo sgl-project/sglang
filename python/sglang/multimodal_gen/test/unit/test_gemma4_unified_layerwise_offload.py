@@ -13,10 +13,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
     manager as layerwise_offload,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
-    LayerwiseOffloadableModuleMixin,
     _host_resident_tables,
     detach_host_resident_tables,
     restore_host_resident_tables,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.encoders.gemma_4_unified import (
     NATIVE_LAYERWISE_ADAPTERS,

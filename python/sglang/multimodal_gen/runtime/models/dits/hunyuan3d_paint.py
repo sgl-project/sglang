@@ -10,7 +10,7 @@ import torch
 from einops import rearrange
 from torch import nn
 
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.stable_diffusion import (

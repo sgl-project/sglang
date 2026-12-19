@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
-    manager as lo,
+    mapped as lo,
 )
 
 

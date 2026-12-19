@@ -37,7 +37,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     configure_nomas_int8,
     resolve_nomas_checkpoint_quantization,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT

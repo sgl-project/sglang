@@ -201,12 +201,12 @@ class TestNvencVideoEncoder(CustomTestCase):
         import av
         import numpy as np
 
-        from sglang.multimodal_gen.runtime.entrypoints import utils
+        from sglang.multimodal_gen.runtime.postprocess.video import encoder
         from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
             NvencVideoEncoder,
         )
 
-        if utils.scipy_wavfile is None:
+        if encoder.scipy_wavfile is None:
             self.skipTest("requires scipy to mux audio")
 
         device = torch.device("cuda", torch.cuda.current_device())
@@ -231,7 +231,7 @@ class TestNvencVideoEncoder(CustomTestCase):
         def cpu_save(path):
             start = time.perf_counter()
             self.assertTrue(
-                utils._try_save_cuda_video_direct(
+                encoder._try_save_cuda_video_direct(
                     save_file_path=str(path),
                     sample=(frames, audio),
                     fps=fps,
@@ -261,7 +261,7 @@ class TestNvencVideoEncoder(CustomTestCase):
                 raise
             torch.cuda.synchronize(device)
             encoded_s = time.perf_counter() - start
-            utils._maybe_mux_audio_into_mp4(
+            encoder._maybe_mux_audio_into_mp4(
                 save_file_path=str(path),
                 audio=audio,
                 frames=range(num_frames),

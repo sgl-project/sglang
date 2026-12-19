@@ -132,7 +132,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
 )

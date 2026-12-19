@@ -19,10 +19,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.joy_echo import JoyEchoSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.entrypoints.utils import (
-    _sample_to_uint8_frames,
-    _try_save_video_with_audio,
-)
+from sglang.multimodal_gen.runtime.entrypoints.utils import _sample_to_uint8_frames
 from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae import AutoencoderKLLTX2Video
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
@@ -34,6 +31,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.j
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.decoding_av import (
     LTX2AVDecodingStage,
+)
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+    _try_save_video_with_audio,
 )
 from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
     save_video_ffmpeg,

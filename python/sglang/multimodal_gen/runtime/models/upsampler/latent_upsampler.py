@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from sglang.kernels.ops.diffusion import apply_group_norm_silu
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 

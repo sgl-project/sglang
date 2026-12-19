@@ -24,7 +24,6 @@ from sglang.multimodal_gen.configs.models.vaes.wanvae import (
 from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import HunyuanConfig
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.task_type import DataType
-from sglang.multimodal_gen.runtime.entrypoints.utils import _try_save_cuda_video_direct
 from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     AutoencoderKLHunyuanVideo,
 )
@@ -32,6 +31,9 @@ from sglang.multimodal_gen.runtime.models.vaes.wanvae import AutoencoderKLWan
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
     EncodeWhileDecoding,
+)
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+    _try_save_cuda_video_direct,
 )
 from sglang.test.test_utils import CustomTestCase
 

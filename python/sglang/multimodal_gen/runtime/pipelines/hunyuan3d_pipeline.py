@@ -128,7 +128,7 @@ class Hunyuan3D2Pipeline(ComposedPipelineBase):
         except Exception:
             pass
 
-        from sglang.multimodal_gen.runtime.geometry.mesh import (
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.preprocessing import (
             resolve_hunyuan3d_tool,
         )
 

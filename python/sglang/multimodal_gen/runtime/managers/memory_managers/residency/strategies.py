@@ -19,7 +19,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     module_weight_bytes,
     physical_host_memory_available_bytes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (

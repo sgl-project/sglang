@@ -1467,7 +1467,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
                 return_value=encoder,
             ),
         ):
@@ -1616,7 +1616,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 "NvencVideoEncoder.open"
             ) as nvenc_open,
             mock.patch(
-                "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open"
+                "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open"
             ) as cpu_open,
         ):
             frames = torch.zeros(3, 1, 6, 8)

@@ -12,7 +12,7 @@ import torch.nn as nn
 from sglang.multimodal_gen.configs.models.vaes.kandinsky6_audio import (
     Kandinsky6AudioVAEConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.kandinsky6_audio_vae.bigvgan import (

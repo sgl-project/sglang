@@ -26,10 +26,12 @@ from sglang.multimodal_gen.runtime.entrypoints.action.ws_utils import (
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
 )
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
-    flatten_extra_params,
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
     sanitize_upload_filename,
     save_image_to_path,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    flatten_extra_params,
     temp_dir_if_disabled,
 )
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client

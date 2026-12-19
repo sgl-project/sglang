@@ -20,13 +20,39 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
-    planner as auto_residency,
+    workload as workload_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.apply import (
+    apply_residency_changes,
+    commit_residency_changes,
+    rollback_residency_changes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    current_placement_reserve_shortfall_bytes,
+    plan_auto_residency,
+    rank_candidates_by_h2d_savings,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.report import (
+    format_applied_changes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    _layerwise_pin_targets,
+    _layerwise_policy_targets,
+    _layerwise_resident_targets,
+    collect_residency_targets,
+    component_resident_size_bytes,
+    component_runtime_weight_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
@@ -44,33 +70,17 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner im
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
-    _layerwise_pin_targets,
-    _layerwise_policy_targets,
-    _layerwise_resident_targets,
-    apply_residency_changes,
-    collect_residency_targets,
-    commit_residency_changes,
-    component_resident_size_bytes,
-    component_runtime_weight_bytes,
-    current_placement_reserve_shortfall_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_allocator_headroom_bytes,
     estimate_candidate_latency_savings_ns,
     estimate_default_workload_peak_bytes,
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
-    format_applied_changes,
     measure_h2d_bandwidth,
     measured_failed_workload_phase_peaks,
-    plan_auto_residency,
-    rank_candidates_by_h2d_savings,
     resolve_measured_default_workload,
-    rollback_residency_changes,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -133,7 +143,7 @@ def _record(
 def _debug_messages(monkeypatch) -> list[str]:
     messages: list[str] = []
     monkeypatch.setattr(
-        auto_residency.logger,
+        workload_module.logger,
         "debug",
         lambda message, *args: messages.append(message % args),
     )
@@ -470,7 +480,7 @@ def test_measure_h2d_bandwidth_divides_the_bytes_by_the_time_it_measured(monkeyp
     """
     num_bytes = 4 * 1024**2
     monkeypatch.setattr(
-        auto_residency,
+        workload_module,
         "time",
         _FixedClock([0.0, 0.001, 0.0, 0.001, 0.0, 0.004, 0.0, 0.004]),
     )
@@ -3978,7 +3988,7 @@ def _handoff_managers(monkeypatch):
     events: list[str] = []
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "residency.planner.release_unused_pinned_memory",
+        "residency.apply.release_unused_pinned_memory",
         lambda: events.append("flush"),
     )
     # One worker, one pinned-host ledger: the two components share it.

@@ -195,7 +195,9 @@ class Hunyuan3DPaintPreprocessStage(PipelineStage):
 
     @staticmethod
     def _load_input_image(image_path: str) -> Image.Image:
-        from sglang.multimodal_gen.runtime.geometry.mesh import recenter_image
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.preprocessing import (
+            recenter_image,
+        )
 
         with Image.open(image_path) as input_image:
             return recenter_image(input_image.copy())

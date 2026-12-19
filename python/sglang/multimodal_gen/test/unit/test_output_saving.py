@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
     encode_png_parallel,
     png_encoder_executor,
 )
+from sglang.multimodal_gen.runtime.postprocess.video import encoder
 from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
 
@@ -408,7 +409,7 @@ def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
         torch.device("cuda", torch.cuda.current_device())
     ):
         pytest.skip("requires H.264 NVENC")
-    if output_utils.scipy_wavfile is None:
+    if encoder.scipy_wavfile is None:
         pytest.skip("requires scipy to mux audio")
     av = pytest.importorskip("av")
 
@@ -452,9 +453,9 @@ def test_nvenc_unavailable_preserves_cuda_audio_encoder(tmp_path, monkeypatch):
     writer = mock.Mock()
     open_cpu = mock.Mock(return_value=writer)
     monkeypatch.setattr(NvencVideoEncoder, "open", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(output_utils.CudaVideoEncoder, "open", open_cpu)
+    monkeypatch.setattr(encoder.CudaVideoEncoder, "open", open_cpu)
     monkeypatch.setenv("SGLANG_USE_NVENC", "1")
-    saved = output_utils._try_save_cuda_video_direct(
+    saved = encoder._try_save_cuda_video_direct(
         save_file_path=str(tmp_path / "fallback.mp4"),
         sample=(frames, audio),
         fps=24,

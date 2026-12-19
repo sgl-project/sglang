@@ -399,7 +399,7 @@ class TestLTX25DiffusionDecoder(unittest.TestCase):
         import torch
         from torch import nn
 
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
             LayerwiseOffloadableModuleMixin,
         )
         from sglang.multimodal_gen.runtime.models.decoders.ltx_2_5_diffusion_decoder import (
