@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import copy
+import json
 import os
 from contextlib import nullcontext
 from io import BytesIO
@@ -38,6 +39,7 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
 )
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+from sglang.srt.utils.json_response import dumps_json
 
 
 def _frame(channels: int) -> np.ndarray:
@@ -454,3 +456,111 @@ def test_image_response_publishes_only_successful_outputs(
         or sampling_cls is image_api.GlmImageSamplingParams
     )
     assert captured["save_output"] is persistent
+
+
+def test_framed_image_json_response_streams_chunks_and_matches_dumps_json():
+    raw_a = b"A" * 6000
+    raw_b = b"B" * 5000
+    markers, payloads = image_api._b64_encode_image_payloads([raw_a, raw_b])
+    framed_resp = image_api.ImageResponse(
+        id="img_test_stream",
+        created=1700000000,
+        data=[
+            image_api.ImageResponseData(b64_json=markers[0], revised_prompt="p1"),
+            image_api.ImageResponseData(b64_json=markers[1], revised_prompt="p2"),
+        ],
+    )
+    plain_resp = image_api.ImageResponse(
+        id="img_test_stream",
+        created=1700000000,
+        data=[
+            image_api.ImageResponseData(
+                b64_json=base64.b64encode(raw_a).decode("ascii"), revised_prompt="p1"
+            ),
+            image_api.ImageResponseData(
+                b64_json=base64.b64encode(raw_b).decode("ascii"), revised_prompt="p2"
+            ),
+        ],
+    )
+    expected = dumps_json(plain_resp.model_dump(mode="json"))
+
+    response = image_api._json_response(
+        framed_resp, b64_payloads=payloads, chunk_bytes=1024
+    )
+    chunks: list[bytes] = []
+    headers: dict[bytes, bytes] = {}
+
+    async def _run():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                headers.update({k.lower(): v for k, v in msg["headers"]})
+            elif msg["type"] == "http.response.body":
+                chunks.append(bytes(msg.get("body", b"")))
+
+        await response({"type": "http", "method": "POST"}, receive, send)
+
+    asyncio.run(_run())
+    body = b"".join(chunks)
+    assert body == expected
+    assert int(headers[b"content-length"]) == len(expected)
+    assert len(chunks) > 10
+    assert max(len(chunk) for chunk in chunks) <= 1024
+    assert response.parts == []
+
+
+def test_framed_image_json_response_falls_back_on_marker_collision():
+    raw = b"collision-check"
+    b64 = base64.b64encode(raw)
+    marker = "__dup_marker__"
+    resp_model = image_api.ImageResponse(
+        id="img_dup",
+        created=1700000000,
+        data=[
+            image_api.ImageResponseData(
+                b64_json=marker,
+                revised_prompt=marker,
+            )
+        ],
+    )
+    response = image_api._json_response(
+        resp_model, b64_payloads={marker: b64}, chunk_bytes=16
+    )
+    assert not isinstance(response, image_api._FramedImageJsonResponse)
+    parsed = json.loads(response.body)
+    assert parsed["data"][0]["b64_json"] == b64.decode("ascii")
+    assert parsed["data"][0]["revised_prompt"] == marker
+
+
+def test_framed_image_json_response_head_sends_empty_body():
+    raw = b"H" * 4096
+    markers, payloads = image_api._b64_encode_image_payloads([raw])
+    framed_resp = image_api.ImageResponse(
+        id="img_head",
+        created=1700000000,
+        data=[image_api.ImageResponseData(b64_json=markers[0])],
+    )
+    response = image_api._json_response(
+        framed_resp, b64_payloads=payloads, chunk_bytes=512
+    )
+    chunks: list[bytes] = []
+    headers: dict[bytes, bytes] = {}
+
+    async def _run():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg):
+            if msg["type"] == "http.response.start":
+                headers.update({k.lower(): v for k, v in msg["headers"]})
+            elif msg["type"] == "http.response.body":
+                chunks.append(bytes(msg.get("body", b"")))
+
+        await response({"type": "http", "method": "HEAD"}, receive, send)
+
+    asyncio.run(_run())
+    assert int(headers[b"content-length"]) > len(payloads[markers[0]])
+    assert chunks == [b""]
+    assert response.parts == []
