@@ -226,6 +226,55 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
         )
         self.assertEqual(route(server)[0], 503)
 
+    def test_kv_params_must_agree_across_ranks(self):
+        cases = {
+            "page_size": ({"page_size": PAGE}, {"page_size": PAGE * 2}),
+            "kv_cache_dtype": ({"kv_cache_dtype": "bf16"}, {"kv_cache_dtype": "fp8"}),
+            "kv_layout": ({"kv_layout": "page_first"}, {"kv_layout": "head_first"}),
+        }
+        for name, (rank0_fields, rank1_fields) in cases.items():
+            with self.subTest(name):
+                server = bootstrap_server()
+                self.assertEqual(
+                    register(server, self.row, pp_rank=0, **rank0_fields).status, 200
+                )
+                self.assertEqual(
+                    register(server, self.row, pp_rank=1, **rank1_fields).status, 400
+                )
+                self.assertEqual(route(server)[0], 503)
+
+    def test_route_get_rejects_invalid_ranks_with_400(self):
+        unready = bootstrap_server()
+        ready = bootstrap_server()
+        for pp_rank in range(2):
+            self.assertEqual(register(ready, self.row, pp_rank=pp_rank).status, 200)
+
+        invalid_queries = {
+            **{
+                f"non-int {param}": {**SENTINEL_QUERY, param: "not-an-int"}
+                for param in (
+                    "prefill_dp_rank",
+                    "prefill_cp_rank",
+                    "target_tp_rank",
+                    "target_pp_rank",
+                )
+            },
+            "partial sentinel": {**SENTINEL_QUERY, "target_pp_rank": "0"},
+            "negative rank": {
+                "prefill_dp_rank": "0",
+                "prefill_cp_rank": "0",
+                "target_tp_rank": "0",
+                "target_pp_rank": "-2",
+            },
+        }
+        for state, server in (("unready", unready), ("ready", ready)):
+            for name, query in invalid_queries.items():
+                with self.subTest(state=state, case=name):
+                    response = asyncio.run(
+                        server._handle_route_get(SimpleNamespace(query=query))
+                    )
+                    self.assertEqual(response.status, 400)
+
 
 class TestVersionNegotiation(CustomTestCase):
     def test_decode_picks_the_highest_common_version_pair(self):

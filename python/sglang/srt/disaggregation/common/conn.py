@@ -4027,6 +4027,25 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         header_vers = data.get("header_vers")
         transport_vers = data.get("transport_vers")
 
+        if self._registered_count and self.page_size != page_size:
+            return web.Response(
+                text="KV cache page size differs across prefill ranks",
+                status=400,
+            )
+        if self._registered_count and self.kv_cache_dtype != kv_cache_dtype:
+            return web.Response(
+                text="KV cache dtype differs across prefill ranks",
+                status=400,
+            )
+        if (
+            self.kv_layout is not None
+            and kv_layout is not None
+            and self.kv_layout != kv_layout
+        ):
+            return web.Response(
+                text="KV layout differs across prefill ranks",
+                status=400,
+            )
         if self._registered_count and (
             self.transfer_backend,
             self.header_vers,
@@ -4166,12 +4185,17 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         ):
             return web.Response(text="Missing inputs for bootstrap server.", status=400)
 
-        if (
-            int(prefill_dp_rank) == -1
-            and int(prefill_cp_rank) == -1
-            and int(target_tp_rank) == -1
-            and int(target_pp_rank) == -1
-        ):
+        try:
+            dp_rank = int(prefill_dp_rank)
+            cp_rank = int(prefill_cp_rank)
+            tp_rank = int(target_tp_rank)
+            pp_rank = int(target_pp_rank)
+        except ValueError:
+            return web.Response(
+                text="Invalid rank parameters for bootstrap server.", status=400
+            )
+
+        if dp_rank == -1 and cp_rank == -1 and tp_rank == -1 and pp_rank == -1:
             if not self._is_ready():
                 return web.Response(
                     text=f"Prefill server not fully registered yet"
@@ -4234,6 +4258,11 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 payload.pop("aux_item_lens")
             return web.json_response(payload, status=200)
 
+        if dp_rank < 0 or cp_rank < 0 or tp_rank < 0 or pp_rank < 0:
+            return web.Response(
+                text="Invalid rank parameters for bootstrap server.", status=400
+            )
+
         if not self._is_ready():
             return web.Response(
                 text=f"Prefill server not fully registered yet"
@@ -4244,9 +4273,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         # Find corresponding prefill info
         try:
             async with self.lock:
-                bootstrap_info = self.prefill_port_table[int(prefill_dp_rank)][
-                    int(prefill_cp_rank)
-                ][int(target_tp_rank)][int(target_pp_rank)]
+                bootstrap_info = self.prefill_port_table[dp_rank][cp_rank][tp_rank][
+                    pp_rank
+                ]
         except KeyError:
             return web.Response(
                 text=f"Bootstrap info not found for dp_rank={prefill_dp_rank} cp_rank={prefill_cp_rank} "
