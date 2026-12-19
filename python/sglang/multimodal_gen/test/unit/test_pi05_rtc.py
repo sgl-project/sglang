@@ -150,6 +150,7 @@ class FakePolicy:
         self.device = torch.device("cpu")
         self.config = SimpleNamespace(action_horizon=H, action_dim=A)
         self.graph_runner = SimpleNamespace(enabled=True)
+        self.loop_graph_runner = SimpleNamespace(enabled=False)
         self.core_model = SimpleNamespace(prepare_denoise_layout=lambda *a, **kw: None)
         self.graph_flags = []
         self.sp = False
@@ -229,6 +230,7 @@ def test_sample_actions_with_guidance_matches_independent_loop(delay, rows):
     noise = torch.randn(1, H, A, generator=gen)
     guide = Pi05RTCGuidance(torch.randn(1, rows, A, generator=gen), delay)
     policy = FakePolicy()
+    policy.loop_graph_runner.enabled = True
     out = sample(policy, noise, rtc_guidance=guide)
     torch.testing.assert_close(
         out, independent_loop(noise, 10, guide), rtol=0, atol=1e-6

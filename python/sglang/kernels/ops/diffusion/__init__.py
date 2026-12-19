@@ -86,6 +86,8 @@ _EXPORTS: dict[str, str] = {
     "triton_one_pass_rms_norm": "norm.rmsnorm_onepass_triton",
     "can_use_flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
     "flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
+    "rmsnorm_preserve_reduction": "norm.rmsnorm_preserve_reduction",
+    "rmsnorm_modulate_preserve_reduction": "norm.rmsnorm_preserve_reduction",
     "can_use_channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
@@ -580,6 +582,8 @@ for _op, _symbol in (
 _register("fused_complex_rope", KernelBackend.TRITON, spec.CUDA_ONLY, op="complex_rope")
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("joint_qkv_cat", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("rmsnorm_preserve_reduction", KernelBackend.TRITON, spec.CUDA_ONLY)
+_register("rmsnorm_modulate_preserve_reduction", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register(
     "fused_silu_mul_bitexact", KernelBackend.TRITON, spec.CUDA_ONLY, op="silu_mul"
 )

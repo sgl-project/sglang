@@ -73,6 +73,13 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op(
+    "attention.pi05_split_kv",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    target="sglang.kernels.ops.attention.pi05_split_kv:split_kv_attention",
+)
+
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("attention.dcp_push_combine", KernelBackend.JIT, spec.CUDA_ONLY)
 
