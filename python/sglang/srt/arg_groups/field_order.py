@@ -614,6 +614,7 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "kv_cache_dtype_skip_layers",
     "moe_topk_norm_calibration",
     "moe_k_train",
 )
