@@ -439,6 +439,9 @@ pub fn lower_chat(
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
+    if super::has_out_of_range_integer(body) {
+        return Err(Unsupported("out_of_range_integer"));
+    }
     let Value::Object(mut raw) = original.clone() else {
         return Err(Unsupported("unparsed_request"));
     };
@@ -1650,6 +1653,34 @@ mod tests {
             ..ChatModel::default()
         };
         assert_eq!(dsv4.thinking(Some("deepseek-v4"), &Map::new()), Some(false));
+    }
+
+    /// A tool schema bound past `i64` would be rounded by `serde_json`, so the
+    /// request goes to the engine, which keeps it exact as Python does.
+    #[test]
+    fn tool_schema_integer_past_i64_goes_to_the_engine() {
+        let body = br#"{"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "record", "parameters": {
+                "type": "object", "properties": {
+                    "a": {"type": "integer", "minimum": -9223372036854775809},
+                    "b": {"type": "integer", "minimum": -9223372036854775810}}}}}]}"#;
+        let lower = |body: &[u8]| {
+            lower_chat(
+                body,
+                &OpenAiHeaders::default(),
+                &OpenAiSettings::default(),
+                &ChatModel::default(),
+                |_: &Value| Some(vec![1]),
+                None,
+            )
+            .err()
+            .map(|reason| reason.0)
+        };
+        assert_eq!(lower(body), Some("out_of_range_integer"));
+        let in_range = String::from_utf8_lossy(body)
+            .replace("-9223372036854775809", "-9223372036854775808")
+            .replace("-9223372036854775810", "-9223372036854775807");
+        assert_eq!(lower(in_range.as_bytes()), None);
     }
 
     /// The reason `messages` is not lowered, with a renderer that accepts anything.
