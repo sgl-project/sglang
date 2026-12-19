@@ -24,7 +24,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
-from sglang.srt.hardware_backend.npu.attention import dcp_memory
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     DcpExtendGatherPlan,
     NPUDecodeContextParallelMetadata,
@@ -299,8 +298,8 @@ class TestRuntimeReserve(unittest.TestCase):
             w_vc=torch.empty(1, dtype=torch.bfloat16),
         )
         parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=1)
-        with patch.object(dcp_memory, "get_parallel", return_value=parallel):
-            return dcp_memory.runtime_gather_reserve_bytes(
+        with patch.object(dcp_extend_gather, "get_parallel", return_value=parallel):
+            return dcp_extend_gather.runtime_gather_reserve_bytes(
                 SimpleNamespace(modules=lambda: [layer]),
                 8192,
                 context_tokens=context_tokens,

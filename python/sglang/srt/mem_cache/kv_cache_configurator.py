@@ -3716,7 +3716,7 @@ class KVCacheConfigurator:
             and self.kv_cache_dtype in (torch.bfloat16, torch.float16)
             and is_deepseek_dsa(self.model_config.hf_config)
         ):
-            from sglang.srt.hardware_backend.npu.attention.dcp_memory import (
+            from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
                 runtime_gather_reserve_bytes,
             )
 
