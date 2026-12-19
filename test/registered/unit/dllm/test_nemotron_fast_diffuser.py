@@ -789,6 +789,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             **{
                                 **sched_stub.__dict__,
                                 "enable_priority_scheduling": False,
+                                "schedule_low_priority_values_first": False,
                                 "abort_on_priority_when_disabled": False,
                                 "max_queued_requests": 1,
                                 "waiting_queue": [SimpleNamespace(rid="occupying")],
@@ -816,12 +817,13 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             )
                         )
                         prev_aborted = len(aborted)
-                        _send_request(
-                            queue_sched,
-                            "sched-queue-full",
-                            array("q", [11]),
-                            parent_rid="sched-valid-first",
-                        )
+                        with get_context().override_server_args():
+                            _send_request(
+                                queue_sched,
+                                "sched-queue-full",
+                                array("q", [11]),
+                                parent_rid="sched-valid-first",
+                            )
                         self.assertEqual(len(aborted), prev_aborted + 1)
                         self.assertEqual(
                             aborted[-1][1].finished_reason["status_code"], 503

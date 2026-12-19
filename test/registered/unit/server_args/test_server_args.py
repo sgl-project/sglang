@@ -539,6 +539,23 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
 
 class TestPrepareServerArgs(CustomTestCase):
+    def test_max_queued_tokens_cli_and_validation(self):
+        argv = [
+            "--model-path=dummy",
+            "--served-model-name=dummy",
+            "--chunked-prefill-size=-1",
+        ]
+        self.assertIsNone(prepare_server_args(argv).max_queued_tokens)
+        for value, expected in (("0", 0), ("100k", 100_000), ("1M", 1_000_000)):
+            with self.subTest(value=value):
+                args = prepare_server_args([*argv, "--max-queued-tokens", value])
+                args.check_server_args()
+                self.assertEqual(args.max_queued_tokens, expected)
+        with self.assertRaisesRegex(AssertionError, "max-queued-tokens"):
+            prepare_server_args(
+                [*argv, "--max-queued-tokens", "-1"]
+            ).check_server_args()
+
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (
             ("write_back", 2),
