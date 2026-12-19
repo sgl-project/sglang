@@ -538,6 +538,31 @@ class TestResolutionDeclarations(CustomTestCase):
         )
 
 
+    def test_explicit_none_disables_speculative_decoding(self):
+        """--speculative-algorithm NONE must resolve exactly like omitting it.
+
+        The explicit string is accepted by SpeculativeAlgorithm.from_string,
+        but if it survives resolution as a truthy string, every
+        `is None` / truthiness consumer (allocation sizing, spec metrics,
+        DWDP and model-specific overrides) treats no-spec as enabled.
+        """
+        control = self._resolve({})
+        expected_bs = resolution_result(control, "cuda_graph_config").decode.bs
+
+        for algorithm in ("NONE", "none", "NoNe"):
+            with self.subTest(algorithm=algorithm):
+                server_args = self._resolve({"speculative_algorithm": algorithm})
+                # The raw input is preserved for provenance...
+                self.assertEqual(server_args.speculative_algorithm, algorithm)
+                # ...but the resolved configuration sees it as omitted.
+                self.assertIsNone(
+                    resolution_result(server_args, "speculative_algorithm")
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "cuda_graph_config").decode.bs,
+                    expected_bs,
+                )
+
 class TestDeclaredValuesAreNotEditedLater(CustomTestCase):
     """A declaration records a value, not a handle on one.
 

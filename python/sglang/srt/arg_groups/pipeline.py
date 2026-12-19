@@ -55,6 +55,15 @@ def run_resolution_pipeline(server_args: Any) -> None:
             server_args, "prefill_token_default", max_prefill_tokens=16384
         )
 
+    # Treat explicit "NONE" as omitted before any handler
+    # consumes the speculative algorithm.
+    if (cfg.speculative_algorithm or "").upper() == "NONE":
+        declare_resolution(
+            server_args,
+            "normalize_speculative_algorithm",
+            speculative_algorithm=None,
+        )
+
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
     run_hook(validate_removed_options, server_args)
