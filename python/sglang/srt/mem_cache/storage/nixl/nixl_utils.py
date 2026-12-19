@@ -10,6 +10,7 @@ from sglang.srt.environ import envs
 from sglang.srt.mem_cache.storage.nixl.nixl_routing import (
     _BUCKET_MASK,
     BUCKET_HEX_CHARS,
+    CLEANER_LOCK_FILENAME,
     route_key,
 )
 
@@ -568,7 +569,7 @@ class NixlFileManager:
         self.use_direct_io = False
 
     def clear(self) -> None:
-        """Clear all files below every configured base directory."""
+        """Clear cached files, preserving the shared cleaner lock inode."""
         if not self.base_dirs:
             logger.warning("Base directories are empty, skipping clear operation")
             return
@@ -577,6 +578,8 @@ class NixlFileManager:
             try:
                 for root, _dirs, files in os.walk(base):
                     for file in files:
+                        if root == base and file == CLEANER_LOCK_FILENAME:
+                            continue
                         file_path = os.path.join(root, file)
                         try:
                             os.remove(file_path)

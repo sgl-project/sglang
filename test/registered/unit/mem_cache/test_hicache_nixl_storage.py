@@ -830,6 +830,50 @@ class TestNixlUnified(CustomTestCase):
                     )
                     self.assertTrue(torch.equal(pool.get_data_page(0), page))
 
+    def test_pp_stages_round_trip_their_own_pages(self):
+        """PP stages hold different layers; one stage's write must not replace another's page."""
+        for is_mla in (False, True):
+            with self.subTest(is_mla=is_mla):
+                caches, hosts, expected = [], [], []
+                for pp_rank in range(2):
+                    config = replace(
+                        self.storage_config,
+                        pp_rank=pp_rank,
+                        pp_size=2,
+                        is_mla_model=is_mla,
+                    )
+                    cache = HiCacheNixl(storage_config=config, file_path=self.test_dir)
+                    self.addCleanup(cache.close)
+                    host = MockMemPoolHost(is_zero_copy_mode=False)
+                    cache.register_mem_pool_host(host)
+                    host.kv_buffer.fill_(pp_rank + 1)
+                    expected.append(host.kv_buffer.clone())
+                    caches.append(cache)
+                    hosts.append(host)
+
+                keys = [f"pp_prefix_{is_mla}_{i}" for i in range(hosts[0].num_pages)]
+                indices = torch.arange(hosts[0].size, dtype=torch.int64)
+                for cache in caches:
+                    self.assertEqual(
+                        cache.batch_set_v1(keys, indices), [True] * len(keys)
+                    )
+                for cache, host, pages in zip(caches, hosts, expected):
+                    host.kv_buffer.zero_()
+                    self.assertEqual(
+                        cache.batch_get_v1(keys, indices), [True] * len(keys)
+                    )
+                    self.assertTrue(torch.equal(host.kv_buffer, pages))
+
+    def test_single_stage_keys_match_pre_pp_names(self):
+        """Files persisted before PP keying must keep resolving when pp_size == 1."""
+        self.assertEqual(self.hicache.config_suffix, "_test_model_0_2")
+        mla = HiCacheNixl(
+            storage_config=replace(self.storage_config, is_mla_model=True),
+            file_path=self.test_dir,
+        )
+        self.addCleanup(mla.close)
+        self.assertEqual(mla.config_suffix, "_test_model")
+
     def test_register_mem_host_pool_v2_uses_persistent_bounce_otherwise(self):
         pool = MockHybridPool(expose_zero_copy=False)
         self.hicache.register_mem_host_pool_v2(pool, PoolName.MAMBA)
