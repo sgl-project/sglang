@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -160,6 +160,7 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 _IS_GFX95 = is_gfx95_supported()
 if _IS_GFX95:
     from sglang.srt.layers.attention.dsa import dsa_backend_hip
+
 
 if TYPE_CHECKING:
     from flash_mla.flash_mla_interface import FlashMLASchedMeta
@@ -513,6 +514,9 @@ class DSAMetadata:
     indexer_seq_lens_cpu: Optional[torch.Tensor] = None
     # seq lens for each batch.
     indexer_seq_lens: Optional[torch.Tensor] = None
+    # (first, last) KV page of a long prefill batch, read once for all layers.
+    # See DSABackend._prefill_kv_page_bounds.
+    kv_page_bounds: Optional[Tuple[int, int]] = None
     # batch index for each token.
     token_to_batch_idx: Optional[torch.Tensor] = None
     # Prefill CP (interleave): the rows are this rank's token shard.
@@ -1212,6 +1216,9 @@ class DeepseekSparseAttnBackend(
             has_shared_kv_consumers=self.has_shared_kv_consumers,
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
+        self._triton_kpool_tail_supported = self._resolve_triton_kpool_tail_supported(
+            model_runner.dtype
+        )
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
             self.device_sm_major,
             self.kv_cache_dtype,
@@ -1337,6 +1344,47 @@ class DeepseekSparseAttnBackend(
             )
         else:
             self.workspace_buffer = None
+
+    def _resolve_triton_kpool_tail_supported(self, model_dtype: torch.dtype) -> bool:
+        """Raise unless a K-pool Triton selection is inside the GLM-5.3 envelope."""
+        if self.dsa_index_kpool <= 1 or "triton" not in (
+            self.dsa_prefill_impl,
+            self.dsa_decode_impl,
+        ):
+            return False
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+            can_use_glm53_triton_sparse_attention,
+        )
+
+        topk_width = self.dsa_index_topk + self.dsa_index_kpool - 1
+        if not can_use_glm53_triton_sparse_attention(
+            q_dtype=model_dtype,
+            kv_dtype=self.kv_cache_dtype,
+            num_tokens=None,
+            num_heads=self.num_q_heads,
+            q_nope_dim=self.kv_lora_rank,
+            q_rope_dim=self.qk_rope_head_dim,
+            kv_dim=self.kv_cache_dim,
+            d_v=self.kv_lora_rank,
+            topk_width=topk_width,
+            dsa_index_topk=self.dsa_index_topk,
+            dsa_index_kpool=self.dsa_index_kpool,
+        ):
+            raise ValueError(
+                "Triton with index_kpool > 1 is only validated for GLM-5.3 "
+                "on gfx950 with BF16 Q/KV, 8 or 16 query heads, zero-width "
+                "RoPE, 512-wide Q/KV/output, index_topk=2048, "
+                "and index_kpool=4; got "
+                f"model_dtype={model_dtype}, "
+                f"kv_cache_dtype={self.kv_cache_dtype}, "
+                f"num_q_heads={self.num_q_heads}, "
+                f"q_nope_dim={self.kv_lora_rank}, "
+                f"q_rope_dim={self.qk_rope_head_dim}, "
+                f"kv_dim={self.kv_cache_dim}, "
+                f"index_topk={self.dsa_index_topk}, "
+                f"index_kpool={self.dsa_index_kpool}."
+            )
+        return True
 
     def _make_aiter_dsa_decode_metadata_buffer(
         self,
@@ -1624,6 +1672,58 @@ class DeepseekSparseAttnBackend(
             0, topk_indices.masked_fill(padding, 0).reshape(-1).long()
         ).view_as(topk_indices)
         return physical_indices.masked_fill(padding, -1)
+
+    def _prefill_kv_page_bounds(
+        self, forward_batch: ForwardBatch, metadata: DSAMetadata
+    ) -> Optional[Tuple[int, int]]:
+        """(first, last) KV page a long prefill batch's sparse attention can name.
+
+        Every index the prefill attention kernel reads is an entry of the batch's
+        page table, so its extremes bound them. gfx950's Triton prefill kernel
+        uses the bounds to read a KV pool above 2 GiB through a window below it
+        (SGLANG_ROCM_SPARSE_MLA_KV_WINDOW). One host sync per forward, so only
+        the batches that kernel takes ask: long gfx950 prefill (the caller checks
+        the device and the mode) off a CUDA graph that reads the pool's own rows.
+        None leaves the kernel on the whole pool.
+        """
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+            GLM53_KV_WINDOW_MIN_ROWS,
+        )
+
+        lens = metadata.indexer_seq_lens_cpu
+        if not (
+            envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
+            and self.dsa_prefill_impl == "triton"
+            and forward_batch.input_ids.shape[0] >= GLM53_KV_WINDOW_MIN_ROWS
+            and not metadata.dcp_gathered_prefill
+            and not metadata.prefill_cp_sharded
+            and not self.dsa_shards_index_k
+            and self._kv_shard_pool is None
+            and self.hisparse_coordinator is None
+            and metadata.page_table_1 is not None
+            and lens is not None
+            and metadata.page_table_1.shape[0] == len(lens)
+            and not (
+                metadata.page_table_1.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            )
+            and not self._is_in_breakable_cuda_graph()
+        ):
+            return None
+        extremes = [
+            torch.aminmax(metadata.page_table_1[i, :kv_len])
+            for i, kv_len in enumerate(lens.tolist())
+            if kv_len > 0
+        ]
+        if not extremes:
+            return None
+        first, last = torch.stack(
+            [
+                torch.stack([e.min for e in extremes]).min(),
+                torch.stack([e.max for e in extremes]).max(),
+            ]
+        ).tolist()
+        return int(first), int(last)
 
     def get_device_int32_arange(self, length: int) -> torch.Tensor:
         if length > len(self._arange_buf):
@@ -2119,6 +2219,13 @@ class DeepseekSparseAttnBackend(
             topk_transform_method=topk_transform_method,
             kpool_inputs=kpool_inputs,
         )
+        if _IS_GFX95 and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            kv_page_bounds = self._prefill_kv_page_bounds(forward_batch, metadata)
+            if kv_page_bounds is not None:
+                metadata = replace(metadata, kv_page_bounds=kv_page_bounds)
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
 
@@ -3155,12 +3262,8 @@ class DeepseekSparseAttnBackend(
                 ).to(torch.int32)
 
         if dsa_impl == "tilelang":
-            if q_rope is not None:
-                # Cat-skip, as in forward_decode: q_rope=None means the caller
-                # already handed us the concatenated form and q_all is a
-                # zero-copy view of it. `not _is_hip` keeps CUDA byte-identical.
-                if q_all is None or not _is_hip:
-                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if q_all is None or not _is_hip:
+                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3207,6 +3310,7 @@ class DeepseekSparseAttnBackend(
                 indices=page_table_1.unsqueeze(1),
                 sm_scale=layer.scaling,
                 d_v=layer.v_head_dim,
+                kv_page_bounds=metadata.kv_page_bounds,
                 topk_length=None,
                 max_topk_length=(
                     min(metadata.max_seq_len_k, page_table_1.shape[-1])
@@ -3554,10 +3658,6 @@ class DeepseekSparseAttnBackend(
                 dcp_partial=self.dsa_shards_index_k,
             )
         elif dsa_impl == "tilelang":
-            # Cat-skip (HIP-only): when caller passes q_rope=None on HIP, q_all
-            # has already been set to a zero-copy view of q in the else branch
-            # above and we can reuse it directly. The `not _is_hip` clause keeps
-            # CUDA / MUSA paths byte-identical to pre-patch by always re-cat.
             if q_all is None or not _is_hip:
                 q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             return self._forward_tilelang(

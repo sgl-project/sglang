@@ -180,7 +180,7 @@ class TestDSABackendDPPadding(CustomTestCase):
             hisparse_coordinator=None,
             dsa_index_kpool=1,
             forward_metadata=SimpleNamespace(
-                max_seq_len_k=64, dcp_gathered_prefill=False
+                max_seq_len_k=64, dcp_gathered_prefill=False, kv_page_bounds=None
             ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(

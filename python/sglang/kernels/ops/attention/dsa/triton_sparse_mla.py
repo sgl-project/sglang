@@ -20,6 +20,7 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.metadata import q8kv8_topk_length_from_indices
 from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.srt.environ import envs
 from sglang.srt.utils import get_device_core_count, is_gfx95_supported, print_info_once
 
 _ASYNC_COPY_OFF_ARCHES = frozenset({"gfx950"})
@@ -32,6 +33,10 @@ _PREFERRED_BLOCK_K = 64
 _MIN_BLOCK_K = 16
 _INDEX_ELEMENT_SIZE = 4
 _I32_MAX = (1 << 31) - 1
+_IS_GFX95 = is_gfx95_supported()
+_GLM53_DSA_INDEX_TOPK = 2048
+_GLM53_DSA_INDEX_KPOOL = 4
+GLM53_MAX_TOKENS_BY_HEADS = {8: 131072, 16: 65536}
 # Measured on MI355X, 64 heads, topk 2048: the decode plan with more splits (1-14 rows)
 # ran 1.05-2.5x slower than the BLOCK_H=16 path; at 16 splits it is at parity.
 _DECODE_MAX_SPLITS = 16
@@ -41,6 +46,40 @@ _SUPPORTED_INPUT_DTYPES = (
     torch.float8_e4m3fn,
     torch.float8_e4m3fnuz,
 )
+
+
+def can_use_glm53_triton_sparse_attention(
+    *,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    num_tokens: int | None,
+    num_heads: int,
+    q_nope_dim: int,
+    q_rope_dim: int,
+    kv_dim: int,
+    d_v: int,
+    topk_width: int,
+    dsa_index_topk: int = _GLM53_DSA_INDEX_TOPK,
+    dsa_index_kpool: int = _GLM53_DSA_INDEX_KPOOL,
+    is_gfx95: bool | None = None,
+) -> bool:
+    """Return whether a shape is inside the validated GLM-5.3 envelope."""
+    max_tokens = GLM53_MAX_TOKENS_BY_HEADS.get(num_heads)
+    natural_topk_width = dsa_index_topk + dsa_index_kpool - 1
+    return (
+        (_IS_GFX95 if is_gfx95 is None else is_gfx95)
+        and q_dtype == torch.bfloat16
+        and kv_dtype == torch.bfloat16
+        and max_tokens is not None
+        and (num_tokens is None or 0 < num_tokens <= max_tokens)
+        and q_nope_dim == 512
+        and q_rope_dim == 0
+        and kv_dim == 512
+        and d_v == 512
+        and dsa_index_topk == _GLM53_DSA_INDEX_TOPK
+        and dsa_index_kpool == _GLM53_DSA_INDEX_KPOOL
+        and topk_width == natural_topk_width
+    )
 
 
 def _validate_input_dtypes(
@@ -521,6 +560,24 @@ def _row_strides(x: torch.Tensor) -> tuple[torch.Tensor, int, int]:
 def _prune_configs(configs, named_args, **kwargs):
     """Drop wasteful configs and retain the established FP8 search space."""
     topk = named_args["topk"]
+    if can_use_glm53_triton_sparse_attention(
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+        num_tokens=named_args["q_nope_ptr"].shape[0],
+        num_heads=kwargs["H"],
+        q_nope_dim=kwargs["D_V"],
+        q_rope_dim=kwargs["D_TAIL"],
+        kv_dim=kwargs["D_V"] + kwargs["D_TAIL"],
+        d_v=kwargs["D_V"],
+        topk_width=topk,
+    ):
+        return [
+            config
+            for config in configs
+            if config.kwargs["BLOCK_N"] == 32
+            and config.num_warps == 2
+            and config.num_stages == 3
+        ]
     max_block_n = _sparse_mla_block_k(named_args["kv_ptr"])
     candidates = configs
     if kwargs["KV_SCALED"] and is_gfx95_supported():
@@ -609,11 +666,12 @@ def _sparse_mla_fwd_split_dim_kernel(
     STORE_LSE: tl.constexpr = False,
     KV_MXFP4: tl.constexpr = False,
     MXFP4_HW_UNPACK: tl.constexpr = False,
+    page_base=0,  # first page of the KV window kv_ptr points at (KV_WINDOW only)
+    KV_WINDOW: tl.constexpr = False,
 ):
     s_i = tl.program_id(0).to(tl.int64)
 
     h = tl.arange(0, H)
-    dt = tl.arange(0, D_TAIL)
     g = tl.arange(0, _G)
 
     input_type = kv_ptr.dtype.element_ty if USE_FP8_DOT else tl.bfloat16
@@ -625,9 +683,11 @@ def _sparse_mla_fwd_split_dim_kernel(
         q2 = tl.load(q_row + (2 * _G + g)[None, :]).to(input_type)
     if NUM_GROUPS >= 4:
         q3 = tl.load(q_row + (3 * _G + g)[None, :]).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + s_i * STRIDE_QR_T + h[:, None] * STRIDE_QR_H + dt[None, :]
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + s_i * STRIDE_QR_T + h[:, None] * STRIDE_QR_H + dt[None, :]
+        ).to(input_type)
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full([H], neg_large, tl.float32)
@@ -649,7 +709,10 @@ def _sparse_mla_fwd_split_dim_kernel(
         kmask = (k0 + n) < topk
         idx = tl.load(idx_ptr + s_i * topk + k0 + n, mask=kmask, other=-1)
         valid = (idx >= 0) & kmask
-        page = tl.where(valid, idx, 0).to(tl.int64)
+        if KV_WINDOW:
+            page = tl.where(valid, idx - page_base, 0).to(tl.int64)
+        else:
+            page = tl.where(valid, idx, 0).to(tl.int64)
         kbase = kv_ptr + page[:, None] * DIM
 
         kv0 = _load_kv_group(
@@ -691,9 +754,10 @@ def _sparse_mla_fwd_split_dim_kernel(
                 KV_MXFP4=KV_MXFP4,
                 MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
-        kv_tail = _load_kv_tail(
-            kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
-        ).to(input_type)
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
+            ).to(input_type)
 
         qk = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -702,7 +766,8 @@ def _sparse_mla_fwd_split_dim_kernel(
             qk += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             qk += tl.dot(q3, tl.trans(kv3))
-        qk += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            qk += tl.dot(q_tail, tl.trans(kv_tail))
         qk = qk * qk_scale
         qk = tl.where(valid[None, :], qk, neg_large)
 
@@ -764,6 +829,95 @@ def _sparse_mla_fwd_split_dim_kernel(
         )
 
 
+class _KVWindow:
+    """A run of KV pool rows handed to Triton as a pointer with its own range.
+
+    The AMD backend lowers loads to buffer ops (32-bit offsets, masking for free)
+    only for a pointer whose range is below 2 GiB; it reads the range from
+    ``ptr_range()`` when the argument has one and from the tensor's whole storage
+    otherwise. ``kv`` is kept alive by the reference.
+    """
+
+    def __init__(self, kv: torch.Tensor, first_page: int, num_pages: int):
+        row_bytes = kv.shape[-1] * kv.element_size()
+        self.kv = kv
+        self.dtype = kv.dtype
+        self.device = kv.device
+        self.shape = (num_pages, *kv.shape[1:])
+        self._ptr = kv.data_ptr() + first_page * row_bytes
+        self._range = num_pages * row_bytes
+
+    def data_ptr(self) -> int:
+        return self._ptr
+
+    def ptr_range(self) -> int:
+        return self._range
+
+    def element_size(self) -> int:
+        return self.kv.element_size()
+
+
+# Fewest rows the window was measured on (MI355X: GLM-5.3-Flash TP4, 16 heads,
+# top-k width 2051); the single-pass kernel takes over from the split-K plan there.
+GLM53_KV_WINDOW_MIN_ROWS = 1024
+_KV_WINDOW_ON = envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
+
+
+def _glm53_kv_window(
+    q_nope: torch.Tensor,
+    q_rope: torch.Tensor,
+    kv: torch.Tensor,
+    idx: torch.Tensor,
+    d_v: int,
+    kv_scaled: bool,
+    page_bounds: tuple[int, int] | None,
+) -> tuple[_KVWindow, int] | None:
+    """The sub-2 GiB KV window over pages ``page_bounds`` (first, last), or None.
+
+    A serving KV pool is one storage far above 2 GiB, which costs the prefill
+    kernel its buffer-op lowering although one batch's pages span a few MiB.
+    The caller vouches that every page ``idx`` names lies within the bounds; it
+    knows them from the batch's page table, where reading them off ``idx`` costs
+    more than the window saves. Only the validated GLM-5.3 shape opts in;
+    anything else, a pool already below 2 GiB, pages spanning 2 GiB or more and
+    CUDA-graph capture (the window is one batch's) keep the whole-pool launch.
+    """
+    seq, heads, _ = q_nope.shape
+    dim = kv.shape[-1]
+    if (
+        page_bounds is None
+        or not _KV_WINDOW_ON
+        or kv_scaled
+        or seq < GLM53_KV_WINDOW_MIN_ROWS
+        or kv.dim() != 3
+        or kv.stride(0) != dim
+        or kv.untyped_storage().nbytes() <= _I32_MAX
+        or not can_use_glm53_triton_sparse_attention(
+            q_dtype=q_nope.dtype,
+            kv_dtype=kv.dtype,
+            num_tokens=seq,
+            num_heads=heads,
+            q_nope_dim=q_nope.shape[-1],
+            q_rope_dim=q_rope.shape[-1],
+            kv_dim=dim,
+            d_v=d_v,
+            topk_width=idx.shape[-1],
+        )
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    first, last = page_bounds
+    num_pages = last - first + 1
+    if (
+        first < 0
+        or num_pages <= 0
+        or last >= kv.shape[0]
+        or num_pages * dim * kv.element_size() > _I32_MAX
+    ):
+        return None
+    return _KVWindow(kv, first, num_pages), first
+
+
 @_no_async_copy()
 def _triton_sparse_mla_fwd_single(
     q_nope: torch.Tensor,
@@ -775,6 +929,7 @@ def _triton_sparse_mla_fwd_single(
     return_lse: bool = False,
     bf16_dot: bool = False,
     kv_format: str = "auto",
+    kv_page_bounds: tuple[int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Single-pass prefill: grid=(seq,), loops over all topk per CTA."""
     kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
@@ -807,6 +962,15 @@ def _triton_sparse_mla_fwd_single(
     # Keep FP8 in one cache bucket while allowing the two target BF16 prefill
     # regimes to retain different autotuned configurations.
     seq_bucket = int(not use_fp8_dot and seq >= _LONG_PREFILL_SEQ_THRESHOLD)
+    kv_arg, window_args = kv, {}
+    window = None
+    if not kv_mxfp4 and kv_row_stride == kv.shape[-1]:
+        window = _glm53_kv_window(
+            q_nope, q_rope, kv, idx_flat, d_v, kv_scaled, kv_page_bounds
+        )
+    if window is not None:
+        kv_arg = window[0]
+        window_args = {"page_base": window[1], "KV_WINDOW": True}
     if H < 16:
         # Pad H to 16 so the FP8 dot path maps to native MFMA tiles on CDNA4.
         # Without padding, M=H<16 FP8 dots fall back to a scalar path.
@@ -833,7 +997,7 @@ def _triton_sparse_mla_fwd_single(
         _sparse_mla_fwd_split_dim_kernel[(seq,)](
             q_nope_pad,
             q_rope_pad,
-            kv,
+            kv_arg,
             idx_flat,
             out_pad,
             qk_scale,
@@ -855,6 +1019,7 @@ def _triton_sparse_mla_fwd_single(
             SEQ_BUCKET=seq_bucket,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
+            **window_args,
         )
         out = out_pad[:, :H, :].contiguous()
         if return_lse:
@@ -868,7 +1033,7 @@ def _triton_sparse_mla_fwd_single(
         _sparse_mla_fwd_split_dim_kernel[(seq,)](
             q_nope,
             q_rope,
-            kv,
+            kv_arg,
             idx_flat,
             out,
             qk_scale,
@@ -890,6 +1055,7 @@ def _triton_sparse_mla_fwd_single(
             SEQ_BUCKET=seq_bucket,
             lse_out_ptr=lse,
             STORE_LSE=return_lse,
+            **window_args,
         )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)
 
@@ -962,7 +1128,6 @@ def _sparse_mla_fused_kernel(
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
-    dt = tl.arange(0, D_TAIL)
     g = tl.arange(0, _G)
 
     input_type = kv_ptr.dtype.element_ty if USE_FP8_DOT else tl.bfloat16
@@ -991,11 +1156,13 @@ def _sparse_mla_fused_kernel(
             mask=h_mask[:, None],
             other=0.0,
         ).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
-        mask=h_mask[:, None],
-        other=0.0,
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(input_type)
 
     neg_large = -3.4028234663852886e38
     m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
@@ -1068,9 +1235,10 @@ def _sparse_mla_fused_kernel(
                 KV_MXFP4=KV_MXFP4,
                 MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
-        kv_tail = _load_kv_tail(
-            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
-        ).to(input_type)
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
+            ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -1079,7 +1247,8 @@ def _sparse_mla_fused_kernel(
             scores += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             scores += tl.dot(q3, tl.trans(kv3))
-        scores += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            scores += tl.dot(q_tail, tl.trans(kv_tail))
         scores = scores * qk_scale
         scores = tl.where(valid[None, :], scores, neg_large)
 
@@ -1226,7 +1395,6 @@ def _sparse_mla_split_k_kernel(
 
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h_offs < H
-    dt = tl.arange(0, D_TAIL)
     GW: tl.constexpr = _G if GROUP_W == 0 else GROUP_W
     g = tl.arange(0, GW)
 
@@ -1256,11 +1424,13 @@ def _sparse_mla_split_k_kernel(
             mask=h_mask[:, None],
             other=0.0,
         ).to(input_type)
-    q_tail = tl.load(
-        q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
-        mask=h_mask[:, None],
-        other=0.0,
-    ).to(input_type)
+    if D_TAIL > 0:
+        dt = tl.arange(0, D_TAIL)
+        q_tail = tl.load(
+            q_rope_ptr + t * STRIDE_QR_T + h_offs[:, None] * STRIDE_QR_H + dt[None, :],
+            mask=h_mask[:, None],
+            other=0.0,
+        ).to(input_type)
 
     if USE_TOPK_LENGTH:
         # The reduce reads all KV_SPLITS partials, so a split left with no tiles
@@ -1372,16 +1542,17 @@ def _sparse_mla_split_k_kernel(
                 GW=GW,
                 CACHE_MOD=KV_CACHE_MOD,
             ).to(input_type)
-        kv_tail = _load_kv_tail(
-            kv_base,
-            valid,
-            D_V,
-            D_TAIL,
-            NUM_GROUPS,
-            KV_SCALED,
-            KV_MXFP4=KV_MXFP4,
-            CACHE_MOD=KV_CACHE_MOD,
-        ).to(input_type)
+        if D_TAIL > 0:
+            kv_tail = _load_kv_tail(
+                kv_base,
+                valid,
+                D_V,
+                D_TAIL,
+                NUM_GROUPS,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                CACHE_MOD=KV_CACHE_MOD,
+            ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
         if NUM_GROUPS >= 2:
@@ -1390,7 +1561,8 @@ def _sparse_mla_split_k_kernel(
             scores += tl.dot(q2, tl.trans(kv2))
         if NUM_GROUPS >= 4:
             scores += tl.dot(q3, tl.trans(kv3))
-        scores += tl.dot(q_tail, tl.trans(kv_tail))
+        if D_TAIL > 0:
+            scores += tl.dot(q_tail, tl.trans(kv_tail))
         scores = scores * qk_scale
         scores = tl.where(valid[None, :], scores, neg_large)
 
@@ -1992,6 +2164,7 @@ def triton_sparse_mla_fwd(
     return_lse: bool = False,
     bf16_dot: bool = False,
     kv_format: str = "auto",
+    kv_page_bounds: tuple[int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Unified sparse MLA forward. Auto-selects single-pass vs split-K.
 
@@ -2001,6 +2174,9 @@ def triton_sparse_mla_fwd(
     max_topk_length is its host-known batch maximum.
     bf16_dot: with a raw (unscaled) FP8 KV and BF16 q, upcast the KV and run the
     dots in BF16 instead of casting q and the probabilities to FP8.
+    kv_page_bounds: the caller's (first, last) page such that every index lies
+    within them, or None; lets long GLM-5.3 prefill on gfx950 read a KV pool
+    above 2 GiB through a window below it (see _glm53_kv_window).
 
     Returns [1, seq, H, d_v] bf16 to match tilelang_sparse_fwd, and with
     return_lse also its [seq, H] fp32 natural-log LSE (-inf for rows with no key).
@@ -2133,6 +2309,7 @@ def triton_sparse_mla_fwd(
             return_lse=return_lse,
             bf16_dot=bf16_dot,
             kv_format=kv_format,
+            kv_page_bounds=kv_page_bounds,
         )
     kv_splits = min(
         _kv_splits_heuristic(
