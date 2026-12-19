@@ -4,7 +4,9 @@ import torch
 
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_mhc as mhc
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_rope as rope
+from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.runtime_context import get_context, process_model_config
 
 __all__ = [
     "mhc",
@@ -55,6 +57,16 @@ def make_engram_offload_backend(layout, dim: int, layer_id: int, weight_dtype):
         raise ValueError("INT8 Engram requires device-local table shards")
     assert layout is not None, "NPU Engram offload requires the layer's EngramLayout"
     return NpuEngramOffloadBackend(layout, dim, layer_id, weight_dtype)
+
+
+def _engram_op(device_type: str, group: str, name: str):
+    operator = get_dsv41_fused_op(device_type, group, name)
+    if operator is None or not get_context().is_config_namespace_published("model"):
+        return None
+    config = getattr(process_model_config(), "hf_config", None)
+    if getattr(config, "model_type", None) != "deepseek_v41":
+        return None
+    return operator
 
 
 def engram_signed_root(magnitude: torch.Tensor, dot: torch.Tensor) -> torch.Tensor:
