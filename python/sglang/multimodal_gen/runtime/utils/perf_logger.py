@@ -17,6 +17,7 @@ from dateutil.tz import UTC
 
 import sglang
 import sglang.multimodal_gen.envs as envs
+from sglang.multimodal_gen.runtime.managers import request_watchdog
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
@@ -63,6 +64,10 @@ class RequestMetrics:
         self.stages: Dict[str, float] = {}
         self.denoising_stages: set[str] = set()
         self.steps: list[float] = []
+        # Warmup only: step durations keyed by the stage that is running,
+        # which sets active_stage_name.
+        self.steps_by_stage: Dict[str, list[float]] = {}
+        self.active_stage_name: str | None = None
         self.total_duration_ms: float = 0.0
         self.suppress_stage_breakdown: bool = False
         # Set on the first request after a failed request-based warmup: its
@@ -85,7 +90,12 @@ class RequestMetrics:
         """Records the duration of a denoising step in execution order."""
         if self.suppress_stage_breakdown:
             return
-        self.steps.append(duration_s * 1000)
+        duration_ms = duration_s * 1000
+        self.steps.append(duration_ms)
+        if self.active_stage_name is not None:
+            self.steps_by_stage.setdefault(self.active_stage_name, []).append(
+                duration_ms
+            )
 
     def record_memory_snapshot(self, checkpoint_name: str, snapshot: MemorySnapshot):
         if self.suppress_stage_breakdown:
@@ -136,10 +146,8 @@ def get_git_commit_hash() -> str:
                 .strip()
                 .decode("utf-8")
             )
-        _CACHED_COMMIT_HASH = commit_hash
         return commit_hash
     except (subprocess.CalledProcessError, FileNotFoundError):
-        _CACHED_COMMIT_HASH = "N/A"
         return "N/A"
 
 
@@ -314,6 +322,8 @@ class StageProfiler:
             torch.get_device_module().synchronize()
 
     def __enter__(self):
+        if (reporter := request_watchdog.execution_reporter) is not None:
+            reporter.enter_region(self.stage_name, self._should_record_as_step())
         if self.log_stage_start_end:
             msg = f"[{self.stage_name}] started..."
             if self.logger.isEnabledFor(logging.DEBUG):
@@ -482,6 +492,9 @@ class PerformanceLogger:
         try:
             if get_is_main_process():
                 log_dir = get_diffusion_perf_log_dir()
+                if not log_dir:
+                    # An empty SGLANG_PERF_LOG_DIR disables the performance log.
+                    return
                 if not os.path.exists(log_dir):
                     os.makedirs(log_dir, exist_ok=True)
 

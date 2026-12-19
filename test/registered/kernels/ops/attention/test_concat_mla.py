@@ -9,7 +9,7 @@ import triton
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=17, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=17, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
 def torch_concat_mla_k(
@@ -264,6 +264,24 @@ def test_concat_mla_absorb_q_jit_vs_aot(dim_0: int, dim_1: int) -> None:
     jit_concat_mla_absorb_q(a, b, out_jit)
 
     triton.testing.assert_close(out_jit, out_aot, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dim_0", [1, 7, 64])
+def test_concat_mla_absorb_q_jit_into_padded_heads(dim_0: int) -> None:
+    """`out` as the real heads of a zero-padded head buffer (a strided view):
+    the real heads get the concat, the pad heads stay zero."""
+    from sglang.kernels.ops.attention.concat_mla import concat_mla_absorb_q
+
+    heads, padded_heads = 12, 64
+    a = torch.randn(dim_0, heads, A_LAST_DIM, device=DEVICE, dtype=DTYPE)
+    b = torch.randn(dim_0, heads, B_LAST_DIM, device=DEVICE, dtype=DTYPE)
+    buf = torch.zeros(dim_0, padded_heads, OUT_LAST_DIM, device=DEVICE, dtype=DTYPE)
+    concat_mla_absorb_q(a, b, out=buf[:, :heads])
+
+    triton.testing.assert_close(
+        buf[:, :heads], torch.cat([a, b], dim=-1), atol=0, rtol=0
+    )
+    assert not buf[:, heads:].any()
 
 
 if __name__ == "__main__":

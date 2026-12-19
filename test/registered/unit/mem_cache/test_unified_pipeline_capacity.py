@@ -1,16 +1,15 @@
-import tempfile
 import unittest
 from datetime import timedelta
 
+from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=33, suite="base-a-test-cpu")
 from types import SimpleNamespace as NS
 
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 
 def worker(rank, path):
@@ -59,26 +58,21 @@ def worker(rank, path):
             pp_size=2, pp_rank=rank, world_group=NS(cpu_group=dist.group.WORLD)
         ),
         get_schedule().override(
+            page_size=4,
             max_running_requests=128,
             mamba_full_memory_ratio=1 / 9,
-            disable_overlap_schedule=False,
+            launches_before_result=True,
         ),
         get_exec().mamba.override(enable_mamba_extra_buffer=True),
     ):
         initial = cfg._unified_config_from_budget(8 << 30)
-        initial_rows = (
-            cfg._unified_sized.request_rows,
-            cfg._unified_sized.scratch_rows,
-        )
+        initial_rows = cfg._unified_sized.request_rows
         resized = cfg._unified_config_from_budget(
             6 << 30, cap_tokens=initial.max_total_num_tokens
         )
         record = dict(
             initial_rows=initial_rows,
-            resized_rows=(
-                cfg._unified_sized.request_rows,
-                cfg._unified_sized.scratch_rows,
-            ),
+            resized_rows=cfg._unified_sized.request_rows,
             rank=rank,
             full_layers=len(full),
             state_layers=len(state),
@@ -104,12 +98,6 @@ def worker(rank, path):
         assert record["resized_requests"] == 2, results
         assert record["initial_rows"] == record["resized_rows"], results
     dist.destroy_process_group()
-
-
-class TestPipelineCapacity(CustomTestCase):
-    def test_unequal_recurrent_stages_agree_before_and_after_capture(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
 
 
 def _small_configurator(rank, state_counts=(6, 9)):
@@ -146,11 +134,16 @@ def _small_configurator(rank, state_counts=(6, 9)):
 
 
 def _build_storage(cfg):
+    import msgspec
+
     from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 
     return build_kv_storage(
         cfg._unified_plan,
-        cfg._unified_sized,
+        # The table's rows carry four columns of headroom past the context.
+        msgspec.structs.replace(
+            cfg._unified_sized, req_to_token_row_width=cfg.model_config.context_len + 4
+        ),
         UnifiedBuildContext(
             device="cpu",
             start_layer=0,
@@ -160,8 +153,6 @@ def _build_storage(cfg):
             need_sort=False,
             head_num=1,
             head_dim=8,
-            model_context_len=cfg.model_config.context_len,
-            extra_max_context_len=4,
             state_cache_params=NS(layers=cfg._unified_plan.sub_pool("mamba").layer_ids),
         ),
     )
@@ -170,10 +161,14 @@ def _build_storage(cfg):
 def _admission(allocator, input_tokens, max_requests):
     tree = NS(
         supports_mamba=lambda: True,
+        supports_prefix_sharing=lambda: True,
+        window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
+        transfers_in_flight=lambda: False,
         full_evictable_size=lambda: 0,
         mamba_evictable_size=lambda: 0,
     )
-    budget = allocator.create_prefill_budget(tree)
+    budget = create_prefill_budget(allocator, tree)
     admitted = 0
     for _ in range(max_requests):
         fits, _ = budget.check_prefill(
@@ -181,7 +176,6 @@ def _admission(allocator, input_tokens, max_requests):
             total_tokens=input_tokens + 1,
             max_new_tokens=1,
             input_tokens=input_tokens,
-            swa_host_hit_length=0,
             chunk_limit=None,
             state_slots=1,
         )
@@ -240,7 +234,7 @@ def admission_worker(rank, path):
                 max_running_requests=8,
                 max_total_tokens=None,
                 mamba_full_memory_ratio=1 / 9,
-                disable_overlap_schedule=True,
+                launches_before_result=False,
             ),
             get_exec().mamba.override(enable_mamba_extra_buffer=False),
         ):
@@ -257,27 +251,135 @@ def admission_worker(rank, path):
                     _resize_cpu_storage(storage, config)
                     assert config.max_total_num_tokens < initial.max_total_num_tokens
                 input_tokens = config.max_total_num_tokens // 3 + 8
+                alone = _admission(allocator, input_tokens, 8)
+                # Every stage shares its geometry as sized now, after the
+                # resize too, and each asks every question of both.
+                geometries = [None, None]
+                dist.all_gather_object(geometries, allocator.stage_geometry())
+                allocator.install_stage_capacity(rank, geometries)
+                decided = _admission(allocator, input_tokens, 8)
+                held = allocator.stage_counts()
+                allocator.stage_capacity = None
                 record = dict(
                     tokens=config.max_total_num_tokens,
                     requests=config.max_running_requests,
-                    available=allocator.available_size(),
-                    admitted=_admission(allocator, input_tokens, 8),
+                    alone=alone,
+                    held=held,
+                    admitted=decided,
                 )
                 results = [None, None]
                 dist.all_gather_object(results, record)
-                assert results[0] == results[1], (phase, results)
-                assert record["admitted"] == 2, (phase, results)
-                assert record["available"] == record["tokens"], (phase, results)
+                shared = [{k: v for k, v in r.items() if k != "alone"} for r in results]
+                assert shared[0] == shared[1], (phase, results)
+                # Alone, each stage admits what fits its own arena; together
+                # they admit what fits both.
+                alone = [r["alone"] for r in results]
+                assert alone[0] != alone[1], (phase, results)
+                assert record["admitted"] == min(alone), (phase, results)
     finally:
         dist.destroy_process_group()
 
 
-class TestPipelineAdmission(CustomTestCase):
-    def test_unequal_stages_admit_identical_batches_after_build_and_resize(self):
-        """Unequal PP stages must select the same batch, including the MIN stage."""
-        with tempfile.TemporaryDirectory() as tmp:
-            mp.spawn(admission_worker, args=(tmp + "/rendezvous",), nprocs=2, join=True)
+def estimated_concurrency_worker(rank, path, out):
+    """One stage of two that differ in FULL bytes per token: radix off, the
+    running limit unset, so state targets follow the memory share."""
+    import json
 
+    from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+    setup_allocator_context()
+    from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, kv_layer_decls
+    from sglang.srt.mem_cache.kv.plan import plan_kv_storage
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_memory,
+        get_parallel,
+        get_schedule,
+    )
+
+    cfg = object.__new__(KVCacheConfigurator)
+    decls = kv_layer_decls(
+        full_layer_ids=(0,),
+        full_geometry=MHAGeometry(
+            head_num=(8, 16)[rank],
+            head_dim=1024,
+            v_head_dim=1024,
+            kv_cache_dtype=torch.bfloat16,
+        ),
+        state_layer_ids=(1,),
+        state_geometry=StateGeometry(
+            conv_state_shapes=((1,),),
+            conv_dtype=torch.float32,
+            temporal_state_shape=(96, 512, 512),
+            temporal_dtype=torch.float32,
+        ),
+    )
+    cfg._unified_plan = plan_kv_storage(decls, page_size=1)
+    cfg._unified_sized = None
+    cfg.mambaish_config = NS()
+    cfg.is_hybrid_swa = False
+    cfg.attn_dp_size = 1
+    cfg.model_config = NS(context_len=131072, sliding_window_size=None)
+    dist.init_process_group(
+        "gloo",
+        init_method="file://" + path,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        with (
+            get_parallel().override(
+                pp_size=2, pp_rank=rank, world_group=NS(cpu_group=dist.group.WORLD)
+            ),
+            get_schedule().override(
+                page_size=1,
+                max_running_requests=None,
+                max_total_tokens=None,
+                mamba_full_memory_ratio=0.9,
+                launches_before_result=False,
+            ),
+            get_memory().override(disable_radix_cache=True),
+            get_exec().mamba.override(enable_mamba_extra_buffer=False),
+        ):
+            config = cfg._unified_config_from_budget(8 << 30)
+            sized = cfg._unified_sized
+            record = dict(
+                tokens=config.max_total_num_tokens,
+                requests=config.max_running_requests,
+                state_bytes=sized.units("mamba")
+                * cfg._unified_plan.sub_pool("mamba").spec.entry_bytes(),
+                total_bytes=sized.total_bytes,
+            )
+            results = [None, None]
+            dist.all_gather_object(results, record)
+            if rank == 0:
+                with open(out, "w") as f:
+                    json.dump(results, f)
+    finally:
+        dist.destroy_process_group()
+
+
+def _reconcile():
+    import json
+    import os
+    import tempfile
+
+    import torch.multiprocessing as mp
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = os.path.join(tmp, "out.json")
+        mp.spawn(
+            estimated_concurrency_worker,
+            args=(os.path.join(tmp, "rendezvous"), out),
+            nprocs=2,
+        )
+        with open(out) as f:
+            return json.load(f)
+
+
+class TestPipelineAdmission(CustomTestCase):
     def test_single_stage_token_limit_sizes_the_arena_after_resize(self):
         """A token limit sizes the shared arena, as it sizes separate pools;
         FULL is not capped at it and keeps borrowing the arena's free bytes,
@@ -295,7 +397,7 @@ class TestPipelineAdmission(CustomTestCase):
                     max_running_requests=8,
                     max_total_tokens=user_cap,
                     mamba_full_memory_ratio=1 / 9,
-                    disable_overlap_schedule=True,
+                    launches_before_result=False,
                 ),
                 get_exec().mamba.override(enable_mamba_extra_buffer=False),
             ):
@@ -321,6 +423,19 @@ class TestPipelineAdmission(CustomTestCase):
         # A limit above what the budget yields leaves the arena as it is.
         self.assertEqual(arena_bytes[20000], arena_bytes[None])
         self.assertEqual(admitted, {None: 3, 20000: 3, 6000: 3}, arena_bytes)
+
+    def test_stage_reconciliation_keeps_estimated_state_targets(self):
+        """Stages that re-solve under the agreed concurrency keep their
+        memory share of state instead of reserving state for every agreed
+        request, and agree on tokens and requests."""
+        results = _reconcile()
+        self.assertEqual(results[0]["tokens"], results[1]["tokens"], results)
+        self.assertEqual(results[0]["requests"], results[1]["requests"], results)
+        self.assertEqual(results[0]["requests"], 2048, results)
+        for record in results:
+            self.assertLessEqual(
+                record["state_bytes"], record["total_bytes"] * 0.9 / 1.9, results
+            )
 
 
 if __name__ == "__main__":

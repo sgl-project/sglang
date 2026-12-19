@@ -2,14 +2,14 @@ import unittest
 
 from sglang.test.ascend.test_ascend_utils import (
     QWEN3_32B_WEIGHTS_PATH,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(
     est_time=400,
-    suite="full-2-npu-a3",
+    suite="full-test-2-npu-a3",
     nightly=True,
 )
 
@@ -36,7 +36,8 @@ class TestNpuHierarchicalCacheTTFT(CustomTestCase):
                 "--disable-radix-cache",
                 "--chunked-prefill-size",
                 "-1",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
             ],
             [
                 "--trust-remote-code",
@@ -48,7 +49,8 @@ class TestNpuHierarchicalCacheTTFT(CustomTestCase):
                 16,
                 "--chunked-prefill-size",
                 "-1",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--enable-hierarchical-cache",
                 "--hicache-ratio",
                 5,
@@ -63,7 +65,7 @@ class TestNpuHierarchicalCacheTTFT(CustomTestCase):
                     "ascend",
                 ]
             )
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model=model,
                 dataset_name="generated-shared-prefix",
                 num_prompts=128,

@@ -5,13 +5,13 @@ Verifies that inc_lock_ref / dec_lock_ref are balanced across the four
 transfer scenarios identified in PR #19746:
 
 1. Incremental transfer & success (prefix match > 0)
-   inc_lock_ref(pop_preallocated) -> dec+inc(checkpoint) -> dec(release_kv_cache)
+   inc_lock_ref(move_preallocated) -> dec+inc(checkpoint) -> dec(release_kv_cache)
 
 2. Full transfer & success (prefix match == 0, full KV transferred)
    inc_lock_ref(get_new_prebuilt_batch) -> dec+inc(checkpoint) -> dec(release_kv_cache)
 
 3. Incremental transfer & failure (prefix match > 0, transfer fails)
-   lock(pop_preallocated) -> unlock(release_kv_cache checkpoint=False)
+   lock(move_preallocated) -> unlock(release_kv_cache checkpoint=False)
 
 4. Full transfer & failure (prefix match == 0, transfer fails)
    no inc_lock_ref -> dec(root_node) is no-op since root lock_ref starts at 1
@@ -25,7 +25,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import enter_override
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from array import array
@@ -42,10 +42,12 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
 )
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
+    KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -103,7 +105,10 @@ class MockReq:
         self.last_node = last_node
         self.lock = lock
         self.extra_key = None
+        self.bidir_prefix_len = -1
         self.cache_salt = None
+        self.media_prefix_identity = None
+        self._user_cache_salt = None
         self.prefix_len = 0
         self.priority = 0
         self.kv = ReqKvInfo(
@@ -120,6 +125,7 @@ class MockReq:
     rid = "mock-req"
     skip_radix_cache_insert = False
     finished_reason = None
+    finished_len = None
 
     def finished(self):
         return self.finished_reason is not None
@@ -155,27 +161,31 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             )
         )
 
-    def test_incremental_transfer_success(self):
-        """Scenario 1: prefix match > 0, transfer succeeds.
-
-        Flow: inc_lock_ref(pop_preallocated)
-              -> dec_lock_ref + inc_lock_ref(checkpoint)
-              -> dec_lock_ref(cache_finished_req)
-        """
-        cache, req_to_token = _make_cache_with_pools()
-
+    def _populate_and_match_prefix(self, cache):
         # Pre-populate a prefix [1,2,3] in the tree
         prefix = [1, 2, 3]
         prefix_vals = [10, 20, 30]
         self._populate_prefix(cache, prefix, prefix_vals)
 
-        # Match prefix (simulates _match_prefix_and_lock in pop_preallocated)
+        # Match prefix (simulates _match_prefix_and_lock in move_preallocated)
         result = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prefix))))
+        return prefix, result
+
+    def test_incremental_transfer_success(self):
+        """Scenario 1: prefix match > 0, transfer succeeds.
+
+        Flow: inc_lock_ref(move_preallocated)
+              -> dec_lock_ref + inc_lock_ref(checkpoint)
+              -> dec_lock_ref(cache_finished_req)
+        """
+        cache, req_to_token = _make_cache_with_pools()
+
+        _, result = self._populate_and_match_prefix(cache)
         matched_node = result.last_device_node
         prefix_len = result.device_prefix_len
         self.assertEqual(prefix_len, 3)
 
-        # Step 1: lock (pop_preallocated locks the matched node)
+        # Step 1: lock (move_preallocated locks the matched node)
         lock = cache.lock(matched_node)
         self.assertGreater(matched_node.lock_ref, 0)
 
@@ -261,18 +271,12 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         The final committed KV slot has no corresponding output token. Cleanup
         must preserve the matched prefix and release the full request-owned suffix.
 
-        Flow: lock(pop_preallocated)
+        Flow: lock(move_preallocated)
               -> unlock(release_kv_cache checkpoint=False)
         """
         cache, req_to_token = _make_cache_with_pools()
 
-        # Pre-populate prefix
-        prefix = [1, 2, 3]
-        prefix_vals = [10, 20, 30]
-        self._populate_prefix(cache, prefix, prefix_vals)
-
-        # Match and lock
-        result = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prefix))))
+        prefix, result = self._populate_and_match_prefix(cache)
         matched_node = result.last_device_node
         prefix_len = result.device_prefix_len
 
@@ -317,11 +321,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         """
         cache, req_to_token = _make_cache_with_pools()
 
-        prefix = [1, 2, 3]
-        prefix_vals = [10, 20, 30]
-        self._populate_prefix(cache, prefix, prefix_vals)
-
-        result = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prefix))))
+        _, result = self._populate_and_match_prefix(cache)
         matched_node = result.last_device_node
         prefix_len = result.device_prefix_len
         lock = cache.lock(matched_node)
@@ -356,6 +356,68 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             len(full_ids), freed, "committed slot with no token id was not freed"
         )
         self.assertEqual(freed[len(full_ids)], row_vals[-1])
+
+    def _stopped_request(self):
+        cache, req_to_token = _make_cache_with_pools()
+        full_ids = [1, 2, 3, 4, 5, 6]
+        row_vals = [10, 20, 30, 40, 50, 60]
+        req_to_token[0, : len(row_vals)] = torch.tensor(row_vals, dtype=torch.int64)
+        req = _make_req(fill_ids=full_ids, req_pool_idx=0)
+        req.origin_input_ids = array("q", full_ids[:4])
+        req.output_ids = array("q", full_ids[4:])
+        req.finished_len = 2
+        req.finished_reason = "stop"
+        return cache, req, full_ids
+
+    def test_stop_token_forwarded_by_the_next_row_stays_out_of_the_tree(self):
+        """Overlap runs one more decode row after a stop, which forwards the
+        stop token. The tree keeps the KV a non-overlap run computes, so a later
+        request prefills the stop token either way."""
+        cache, req, full_ids = self._stopped_request()
+
+        release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 5)
+        segments = cache.token_to_kv_pool_allocator.free_segments.call_args.args[0]
+        freed = [int(v) for indices, _ in segments for v in indices.tolist()]
+        self.assertEqual(freed, [60])
+
+    def test_mamba_tree_keeps_the_forwarded_token(self):
+        """A mamba tree's recurrent state already took the forwarded token, so
+        release keeps it (drop_inflight_sampled_tail is skipped)."""
+        cache, req, full_ids = self._stopped_request()
+
+        with patch.object(cache, "supports_mamba", return_value=True):
+            release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 6)
+
+    def test_unfenced_loads_keep_the_forwarded_token(self):
+        """A cache whose loads can write a freed slot before the in-flight
+        forward finishes with it (FlexKV) must not get the stop token's slot
+        back early: release keeps it, as before overlap trimming."""
+        cache, req, full_ids = self._stopped_request()
+
+        with patch.object(cache, "fences_loads_behind_forward", False):
+            release_kv_cache(req, cache, checkpoint=True)
+
+        result = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", full_ids)))
+        )
+        self.assertEqual(result.device_prefix_len, 6)
+        segments = cache.token_to_kv_pool_allocator.free_segments.call_args
+        freed = (
+            []
+            if segments is None
+            else [int(v) for indices, _ in segments.args[0] for v in indices.tolist()]
+        )
+        self.assertNotIn(60, freed)
 
     def test_full_transfer_failure(self):
         """Scenario 4: no prefix match, transfer fails.
@@ -401,12 +463,11 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         self.assertEqual(cache.protected_size(), 0)
         self.assertEqual(cache.evictable_size(), 0)
 
-    def test_pop_preallocated_rechecks_budget_after_lock(self):
+    def test_move_preallocated_rechecks_budget_after_lock(self):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.pp_size = 1
 
-        req = MagicMock()
-        req.rid = "req-1"
+        req = MagicMock(rid="req-1", owner_list=None)
         req.origin_input_ids = list(range(8))
         req.output_ids = [99]
         req.last_node = object()
@@ -424,20 +485,23 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         decode_req.waiting_for_input = True
         # Non-rebootstrap request: exercise the normal decode radix-cache path
         # (a truthy MagicMock would disable use_decode_radix_cache via the
-        # `not decode_req.is_rebootstrap` gate in pop_preallocated).
+        # `not decode_req.is_rebootstrap` gate in move_preallocated).
         decode_req.is_rebootstrap = False
 
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [decode_req])
-        queue.pending_reqs = []
         queue.retracted_queue = []
         queue.num_reserved_decode_tokens = 0
+        queue._num_published_destinations = 0
+        queue.transfer_queue = SimpleNamespace(
+            queue=decode_queue(ListKind.PD_RECEIVING)
+        )
         queue._resolve_pending_reqs = MagicMock()
         queue._update_handshake_waiters = MagicMock()
         queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
-        queue._swa_tail_len = MagicMock(return_value=8)
-        queue._prealloc_required_tokens = MagicMock(return_value=(8, 8))
-        queue._swa_aware_allocatable_token_budgets = MagicMock(return_value=(8, 8))
-        queue._swa_tail_allocatable_token_budget = MagicMock(return_value=8)
+        queue._window_tails = MagicMock(return_value={"swa": 8})
+        queue._prealloc_required = MagicMock(return_value=(8, {"swa": 8}))
+        queue._storage = MagicMock()
+        queue._storage.return_value.retained_window_lengths.return_value = {"swa": 32}
         queue._match_prefix_and_lock = MagicMock(
             return_value=DecodePrefixMatch(
                 prefix_indices=torch.arange(4, dtype=torch.int64),
@@ -449,19 +513,24 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         queue._pre_alloc = MagicMock(
             side_effect=AssertionError("_pre_alloc should not run")
         )
-        queue.transfer_queue = MagicMock(queue=[], enable_staging=False)
+        queue.transfer_queue.enable_staging = False
         queue.tree_cache = MagicMock()
         queue.req_to_token_pool = MagicMock()
         queue.req_to_token_pool.available_size.return_value = 1
         # Non-hybrid pools have no mamba allocator; MagicMock would otherwise
         # auto-create one and break the `available_size() <= 0` comparison in
-        # pop_preallocated.
+        # move_preallocated.
         queue.req_to_token_pool.mamba_allocator = None
         queue.req_to_token_pool.holds_state_slots = False
         queue.req_to_metadata_buffer_idx_allocator = MagicMock()
         queue.req_to_metadata_buffer_idx_allocator.available_size.return_value = 1
         queue.token_to_kv_pool = MagicMock()
         queue.token_to_kv_pool_allocator = MagicMock()
+        queue.token_to_kv_pool_allocator.sub_pool_roles.return_value = (
+            "full",
+            (),
+            None,
+        )
         bind_separate_buffer_capacity(queue.token_to_kv_pool_allocator)
         queue.token_to_kv_pool_allocator.page_size = 4
 
@@ -487,9 +556,16 @@ class TestDecodeLockRefScenarios(CustomTestCase):
 
         # Admission rejection must release the matched-node lock, including
         # when the SWA lock was already released for fresh tail allocation.
-        queue._allocatable_token_budgets = MagicMock(return_value=3)
+        allocator = queue.token_to_kv_pool_allocator
+        allocator.full_available_size.return_value = 3
+        allocator.window_capacity_and_available.return_value = (32, 32)
+        queue.tree_cache.window_evictable_size.return_value = 0
+        scheduler.tp_worker.is_hybrid_swa = True
+        queue.tree_cache.full_evictable_size.side_effect = lambda: (
+            0 if queue._match_prefix_and_lock.called else 32
+        )
 
-        preallocated, failed = queue.pop_preallocated()
+        preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
         self.assertEqual(preallocated, [])
         self.assertEqual(failed, [])
@@ -503,8 +579,9 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         ]
         self.assertEqual(lock_calls, ["release_swa", "unlock"])
         self.assertIsNone(req.lock)
-        queue._swa_tail_len.assert_called_with(8)
-        queue._allocatable_token_budgets.assert_called_once()
+        # Each window's tail is sized from the post-lock fill length.
+        queue._window_tails.assert_called_with(8)
+        queue._match_prefix_and_lock.assert_called_once_with(req)
 
     def test_hicache_restore_commit_hands_over_lock(self):
         """The commit releases the prealloc lock and hands the restored lock to
@@ -574,19 +651,21 @@ class TestDecodeLockRefScenarios(CustomTestCase):
         req.kv.kv_committed_len = 4
         req_to_token[0, :5] = torch.tensor([50, 51, 52, 53, 54], dtype=torch.int64)
         waiting_queue = IndexedReqList(ListKind.WAITING)
-        waiting_queue.join([req])
+        move([req], waiting_queue)
 
         scheduler = SimpleNamespace(
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
             waiting_queue=waiting_queue,
+            running_reqs=KeyedReqList(ListKind.DECODING),
             enable_priority_scheduling=False,
             req_to_token_pool=SimpleNamespace(size=4),
             max_running_requests=4,
+            get_max_running_requests=lambda: 4,
             token_to_kv_pool_allocator=None,
             tree_cache=cache,
             model_config=None,
-            enable_overlap=False,
             spec_algorithm=None,
+            sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(

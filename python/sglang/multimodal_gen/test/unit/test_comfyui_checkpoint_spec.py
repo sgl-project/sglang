@@ -103,12 +103,26 @@ def test_spec_quant_markers_and_key_filter(monkeypatch, markers):
     assert not key_filter("blocks.0.attn.to_q.comfy_quant")
 
 
-def test_h3_spec_still_rejects_non_int8_markers(monkeypatch):
+@pytest.mark.parametrize("fmt", ["nvfp4", "w6a8_int8"])
+def test_h3_spec_rejects_unverified_markers(monkeypatch, fmt):
     h3 = spec_mod.ComfyUICheckpointSpec(
         dit_cls_name="MiniMaxH3DiTModel", build_dit_config=_spec().build_dit_config
     )
-    with pytest.raises(ValueError, match="INT8 ConvRot"):
-        _load(monkeypatch, h3, h3_markers={"x": {"format": "nvfp4"}})
+    with pytest.raises(ValueError, match=f"not {fmt}"):
+        _load(monkeypatch, h3, h3_markers={"x": {"format": fmt}})
+
+
+def test_h3_spec_accepts_fp8_scaled_markers(monkeypatch):
+    """Comfy-Org's minimax_h3_*_fp8_scaled files, the RTX 40 default."""
+    h3 = spec_mod.ComfyUICheckpointSpec(
+        dit_cls_name="MiniMaxH3DiTModel", build_dit_config=_spec().build_dit_config
+    )
+    seen = _load(monkeypatch, h3, h3_markers={"x": {"format": "float8_e4m3fn"}})
+    # The real resolver maps float8_e4m3fn to ComfyFp8Config.
+    assert seen["init_params"]["quant_config"] == (
+        "quant-config",
+        {"x": {"format": "float8_e4m3fn"}},
+    )
 
 
 def _write_gguf(path, names):
@@ -126,7 +140,11 @@ def _write_gguf(path, names):
 
 def test_gguf_unet_loads_with_runtime_names(monkeypatch, tmp_path):
     """A GGUF unet loads as the DiT, keyed by runtime layer names for both quant
-    lookup and loading: Z-Image's qkv is to_qkv and its w1/w3 fuse into w13."""
+    lookup and loading: Z-Image's qkv is to_qkv and its w1/w3 fuse into w13.
+
+    Shards are concatenated only for a fused layer that uses GGUF; these F32
+    shards go to an unquantized w13, which the loader fills through the
+    model's own w1/w3 merge rules."""
     from dataclasses import replace
 
     from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
@@ -160,10 +178,11 @@ def test_gguf_unet_loads_with_runtime_names(monkeypatch, tmp_path):
     assert meta["layers.0.feed_forward.w13.weight"].logical_shape == (4, 4)
     assert list(weights) == [
         "layers.0.attention.to_qkv.weight",
+        "layers.0.feed_forward.w1.weight",
         "layers.0.feed_forward.w2.weight",
-        "layers.0.feed_forward.w13.weight",
+        "layers.0.feed_forward.w3.weight",
     ]
-    assert weights["layers.0.feed_forward.w13.weight"][:, 0].tolist() == [1, 1, 3, 3]
+    assert weights["layers.0.feed_forward.w3.weight"][:, 0].tolist() == [3, 3]
 
 
 def test_gguf_unet_architecture_is_detected_from_its_header(tmp_path):

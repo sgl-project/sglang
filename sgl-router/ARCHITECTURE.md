@@ -1,7 +1,8 @@
 # SGLang router architecture
 
-This document describes `--chat-routing reorg`: the deployment, request flow,
-and routing policies. The default legacy path is outside its scope.
+This document describes the default routing path: the deployment, request
+flow, and routing policies. The `--chat-routing legacy` path is outside its
+scope.
 
 - [1. Overview](#1-overview)
 - [2. Configuration examples](#2-configuration-examples)
@@ -130,7 +131,7 @@ How policies apply to each group:
 ### Example A: plain engines, cache-aware
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --worker-urls http://10.0.0.1:30000 http://10.0.0.2:30000 \
   --policy cache_aware \
   --affinity-mode prefer --cache-affinity-min-match-ratio 0.2 \
@@ -149,7 +150,7 @@ sgl-router --model-id qwen3 --chat-routing reorg \
 ### Example B: P/D engines, session-aware
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --service-discovery --service-discovery-namespace inference \
   --prefill-selector app=qwen3,role=prefill \
   --decode-selector app=qwen3,role=decode \
@@ -173,7 +174,7 @@ sgl-router --model-id qwen3 --chat-routing reorg \
 ### Example C: P/D buckets from a file
 
 ```bash
-sgl-router --model-id qwen3 --chat-routing reorg \
+sgl-router --model-id qwen3 \
   --service-discovery --service-discovery-namespace inference \
   --prefill-selector app=qwen3,role=prefill \
   --decode-selector app=qwen3,role=decode \

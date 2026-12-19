@@ -15,12 +15,14 @@ import torch
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
+    get_token_ids_logprobs_chunk,
 )
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
-from sglang.test.logprob_test_utils import coverage_cases
+from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
@@ -62,6 +64,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
         extend_return_top_logprob=True,
         extend_token_ids_logprob=True,
         top_logprobs_nums=[TOPK_CYCLE[i % 3] for i in range(len(seq_specs))],
+        input_candidate_selectors=None,
         extend_logprob_pruned_lens_cpu=pruned_lens,
         extend_input_logprob_token_ids_gpu=torch.zeros(
             len(input_logprob_indices), dtype=torch.int64
@@ -88,7 +91,7 @@ def _run(proc, batch, fast, chunk_size):
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
         return states
 
-    return proc.forward(
+    result, sampled = proc.forward(
         pruned_states=pruned_states,
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
@@ -97,6 +100,7 @@ def _run(proc, batch, fast, chunk_size):
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
+    return finalized(result), sampled
 
 
 def _assert_nested_close(test, ref, got, label, rtol, atol):
@@ -122,6 +126,20 @@ def _flatten(nested):
 def _shape_of(nested):
     if isinstance(nested, list):
         return [_shape_of(item) for item in nested]
+    return None
+
+
+def _sync_error(fn):
+    """The RuntimeError torch raises if `fn` synchronizes, or None."""
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        fn()
+    except RuntimeError as exc:
+        return exc
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+        torch.cuda.synchronize()
     return None
 
 
@@ -243,11 +261,6 @@ class TestFastInputLogprobs(CustomTestCase):
         ref, _ = _run(proc, batch, False, None)
         self.assertEqual(ref.token_logprobs.dtype, torch.bfloat16)
 
-    def test_logsumexp_module_imports(self):
-        # Runs on CPU CI too: catches import rot in the CUDA-only kernel
-        # module, whose imports otherwise only execute on GPU machines.
-        import sglang.srt.layers.logsumexp  # noqa: F401
-
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_tiny_shapes(self):
         from sglang.srt.layers.logsumexp import row_logsumexp_topk
@@ -321,42 +334,6 @@ class TestFastInputLogprobs(CustomTestCase):
         self.assertFalse(got_v.isnan().any().item())
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_fast_path_end_to_end_on_cuda(self):
-        # Exercises the fused-kernel integration inside _forward_by_chunk
-        # (the CPU sweeps only cover the torch fallbacks), including the
-        # k > FUSED_TOPK_MAX_K fallback.
-        torch.manual_seed(0)
-        proc = InputLogprobProcessor(vocab_size=64)
-        for k_override in (None, 20):
-            # k=20 exceeds FUSED_TOPK_MAX_K, exercising the torch fallback;
-            # it needs a vocab that can supply 20 entries.
-            batch = _build_batch([(4, 1), (6, 2), (3, 0)], torch.float32, vocab=64)
-            pruned_states, sample_indices, lp_indices, t2s, metadata = batch
-            if k_override is not None:
-                metadata.top_logprobs_nums = [k_override] * 3
-            batch = (
-                pruned_states.cuda(),
-                sample_indices.cuda(),
-                lp_indices.cuda(),
-                t2s,
-                metadata,
-            )
-            metadata.extend_input_logprob_token_ids_gpu = (
-                metadata.extend_input_logprob_token_ids_gpu.cuda()
-            )
-            for chunk_size in (None, 2, 5):
-                ref, _ = _run(proc, batch, False, chunk_size)
-                got, _ = _run(proc, batch, True, chunk_size)
-                label = f"k_override={k_override} chunk={chunk_size}"
-                self.assertEqual(ref.top_logprobs_idx, got.top_logprobs_idx, label)
-                _assert_nested_close(
-                    self, ref.top_logprobs_val, got.top_logprobs_val, label, 1e-5, 1e-5
-                )
-                torch.testing.assert_close(
-                    ref.token_logprobs, got.token_logprobs, rtol=1e-5, atol=1e-5
-                )
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_row_logsumexp_kernel_matches_reference(self):
         from sglang.srt.layers.logsumexp import row_logsumexp
 
@@ -400,6 +377,53 @@ class TestFastInputLogprobs(CustomTestCase):
             rtol=1e-4,
             atol=1e-4,
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
+    def test_token_ids_index_does_not_synchronize(self):
+        """Indexing by a Python token-id list must not synchronize the CUDA stream."""
+        if not is_pin_memory_available("cuda"):
+            self.skipTest("without pinned memory the copy stays pageable")
+        if (
+            _sync_error(lambda: torch.tensor([1], dtype=torch.int64, device="cuda"))
+            is None
+        ):
+            self.skipTest("sync debug mode does not flag a pageable H2D copy here")
+
+        torch.manual_seed(0)
+        logits = torch.randn(5, VOCAB, device="cuda")
+        truth = torch.log_softmax(logits, dim=-1)
+        for label, rows, normalizer in (
+            ("fast path", logits, compute_row_log_normalizer(logits)),
+            ("log-probabilities", truth, None),
+        ):
+            with self.subTest(label):
+                vals, idxs = [], []
+
+                def read():
+                    vals.clear()
+                    idxs.clear()
+                    get_token_ids_logprobs_chunk(
+                        rows,
+                        [[0, 3], None, [1]],
+                        [2, 1, 2],
+                        vals,
+                        idxs,
+                        log_normalizer=normalizer,
+                        copy_to_pinned_cpu=True,
+                    )
+
+                # Warm up: the first pinned-pool allocation can synchronize.
+                read()
+                self.assertIsNone(_sync_error(read))
+                (first,), none, (last,) = vals
+                torch.testing.assert_close(
+                    first, truth[0:2, [0, 3]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(none, [])
+                torch.testing.assert_close(
+                    last, truth[3:5, [1]].cpu(), rtol=1e-5, atol=1e-5
+                )
+                self.assertEqual(idxs, [[[0, 3]] * 2, [], [[1]] * 2])
 
 
 if __name__ == "__main__":

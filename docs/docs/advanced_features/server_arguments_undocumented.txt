@@ -17,7 +17,6 @@
 --disaggregation-enable-kv-checksum
 --dsa-paged-mqa-logits-backend
 --dsv4-attn-backend
---dwdp-size
 --elastic-ep-initial-size
 --elastic-ep-join-mode
 --elastic-ep-join-rank-offset
@@ -37,7 +36,6 @@
 --enable-response-store
 --enable-scattered-sconv
 --enable-session-radix-cache
---enable-shared-experts-attn-tp
 --enable-tp-lm-head-all-to-all
 --enable-w4a4-mxfp4-megamoe
 --flexkv-config-file
@@ -52,7 +50,6 @@
 --http2-initial-connection-window-size
 --linear-attn-verify-backend
 --linear-replayssm-cache-len
---mamba-max-states-per-path
 --max-ep-size
 --min-free-slots-delay
 --mm-feature-transport
@@ -67,10 +64,8 @@
 --return-input-ids
 --return-output-ids
 --sampling-mask-max-tokens
---shared-experts-tp-size
 --sidecar
 --sidecar-args
---smg-grpc-mode
 --spec-trace-dir
 --speculative-domino-candidate-pool-size
 --speculative-draft-kv-cache-dtype
@@ -88,3 +83,4 @@
 --weight-cache-mode
 --weight-cache-socket
 --weight-cache-timeout
+--weight-cache-transport
