@@ -131,6 +131,22 @@ class TestComputeLogicalToRankDispatchPhysicalMap(CustomTestCase):
 
     # ------------------------------------------------------------------ determinism & seed
 
+    def test_seeded_fallback_preserves_layer_expert_and_rank_order(self):
+        # Mix singletons, same-rank replicas and split replicas. The second
+        # layer continues the first layer's random draws, including remainders.
+        mapping = torch.tensor([[[0, 4], [1, -1], [2, 3], [5, 7], [-1, 6]]] * 2)
+        with _published(ep_size=4, nnodes=1):
+            picks = compute_logical_to_rank_dispatch_physical_map(
+                mapping, 4, 8, ep_rank=None, seed=42
+            )
+        self.assertEqual(
+            picks.tolist(),
+            [
+                [[0, 4, 4, 0], [1] * 4, [2, 2, 3, 2], [7, 5, 5, 7], [6] * 4],
+                [[0, 4, 4, 0], [1] * 4, [3, 2, 2, 2], [7, 5, 5, 7], [6] * 4],
+            ],
+        )
+
     # ------------------------------------------------------------------ edge cases
 
     def test_scale_joiner_maps_appended_expert_slots(self):

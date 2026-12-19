@@ -790,20 +790,18 @@ def compute_logical_to_rank_dispatch_physical_map(
         num_local_node_physical_experts=num_local_node_physical_experts,
     )
 
-    # Row-major order keeps the (layer, expert) order of the draws from ``r``.
-    unresolved = (result == -1).any(dim=-1).nonzero()
-    if unresolved.numel() > 0:
-        layer_ids, expert_ids = unresolved[:, 0], unresolved[:, 1]
-        rows = result[layer_ids, expert_ids].tolist()
-        cand_rows = candidates[layer_ids, expert_ids].tolist()
-        counts = num_valid[layer_ids, expert_ids].tolist()
-        for row, cand_row, count in zip(rows, cand_rows, counts, strict=True):
-            remaining_ranks = [rank for rank, val in enumerate(row) if val == -1]
-            choices = _fair_choices(cand_row[:count], k=len(remaining_ranks), r=r)
-            for rank, choice in zip(remaining_ranks, choices, strict=True):
-                row[rank] = choice
-        result[layer_ids, expert_ids] = torch.tensor(
-            rows, dtype=result.dtype, device=result.device
+    # Keep the seeded draw order (layer, expert), then fill ranks in order.
+    missing = result == -1
+    unresolved = missing.any(dim=-1).nonzero(as_tuple=True)
+    if unresolved[0].numel():
+        rows = candidates[unresolved].tolist()
+        counts = num_valid[unresolved].tolist()
+        remaining = missing[unresolved].sum(dim=-1).tolist()
+        choices = []
+        for row, count, k in zip(rows, counts, remaining, strict=True):
+            choices.extend(_fair_choices(row[:count], k=k, r=r))
+        result.masked_scatter_(
+            missing, torch.tensor(choices, dtype=result.dtype, device=result.device)
         )
 
     assert torch.all(result != -1)
@@ -891,7 +889,12 @@ def _nearest_expert_dispatch(
     _, picks = _first_match(
         candidates, valid, candidates // num_local_gpu_physical_experts, ranks
     )
-    if num_gpus_per_node is not None and num_local_node_physical_experts is not None:
+    # On a single node, node locality cannot narrow the candidate set.
+    if (
+        num_gpus_per_node is not None
+        and num_gpus_per_node < ep_size
+        and num_local_node_physical_experts is not None
+    ):
         node_count, node_pick = _first_match(
             candidates,
             valid,
@@ -959,7 +962,9 @@ def _find_nearest_expert(
 
 def _fair_choices(arr: List, k: int, r: random.Random) -> List:
     quotient, remainder = divmod(k, len(arr))
-    ans = arr * quotient + r.sample(arr, k=remainder)
+    ans = arr * quotient
+    if remainder:
+        ans.extend(r.sample(arr, k=remainder))
     r.shuffle(ans)
     return ans
 
