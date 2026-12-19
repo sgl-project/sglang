@@ -28,6 +28,18 @@ const applySpeculativeOption = new Function(
   "cpEnabledIn",
   `${playgroundSource.slice(speculativeHelperStart, speculativeHelperEnd)}\nreturn applySpeculativeOption;`,
 )((flags) => flags.some((flag) => flag.startsWith("--attn-cp-size")));
+const flagSelectStart = playgroundSource.indexOf("    flagSelects: {");
+const flagSelectApplyStart = playgroundSource.indexOf("      apply: ", flagSelectStart);
+const flagSelectApplyEnd = playgroundSource.indexOf("\n      },", flagSelectApplyStart);
+assert.ok(flagSelectStart >= 0 && flagSelectApplyStart > flagSelectStart);
+assert.ok(flagSelectApplyEnd > flagSelectApplyStart);
+const applyFlagSelect = new Function(
+  "flagSelectFacts",
+  "flagSelectOptions",
+  `return (${playgroundSource
+    .slice(flagSelectApplyStart, flagSelectApplyEnd + "\n      }".length)
+    .trimStart().replace(/^apply: /, "")});`,
+)(() => ({}), (spec) => spec.options);
 const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
@@ -113,6 +125,33 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
   });
 }
 
+for (const [hw, quant] of [["a3", "w4a8"], ["a5", "fp4"]]) {
+  test(`Flash-1214 ${hw} derives the verify window after changing DSpark block size`, () => {
+    const sel = { ...selection, hw, quant, variant: "flash-1214" };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => value === match[key]),
+    );
+    const fc = config.playgroundFeatures.flagSelects.filter(({ id }) => id === "dsparkBlockSize");
+    const h = {
+      dpAttnOnIn: () => true,
+      evaluateChip: () => ({ disabled: false }),
+      findFlagArg: () => null,
+      insertBeforeTail: (flags, additions) => [...flags, ...additions],
+      stripEnvByPrefix: (env) => env,
+    };
+    for (const size of ["2", "auto"]) {
+      const { flags } = applyFlagSelect({
+        flags: recipe.flags, env: recipe.env, value: { dsparkBlockSize: size }, fc,
+        sel: { ...sel, specAlgorithm: "DSPARK" }, h,
+      });
+      assert.ok(flags.includes("--speculative-algorithm DSPARK"));
+      assert.ok(!flags.some((flag) => flag.startsWith("--speculative-num-draft-tokens ")));
+      assert.equal(flags.find((flag) => flag.startsWith("--speculative-dspark-block-size ")),
+        size === "auto" ? undefined : `--speculative-dspark-block-size ${size}`);
+    }
+  });
+}
+
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
   assert.ok(command.includes("source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh"));
@@ -159,7 +198,7 @@ test("A5 Playground DSpark selection emits its flags and environment", () => {
 
   assert.ok(command.includes("--speculative-algorithm DSPARK"));
   assert.ok(command.includes("--speculative-draft-attention-backend ascend"));
-  assert.ok(command.includes("--speculative-num-draft-tokens 6"));
+  assert.doesNotMatch(command, /--speculative-num-draft-tokens/);
   assert.ok(command.includes("--speculative-dspark-block-size 5"));
   assert.ok(command.includes("SGLANG_ENABLE_SPEC_V2=1"));
   assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
