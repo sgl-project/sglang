@@ -313,7 +313,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
             core_attn_out, last_recurrent_state, h = self.chunk_gdn(
-                query, key, value, g, beta, ssm_states[cache_indices], query_start_loc
+                query,
+                key,
+                value,
+                g,
+                beta,
+                ssm_states.index_select(0, cache_indices),
+                query_start_loc,
             )
 
             if last_recurrent_state is not None:

@@ -385,13 +385,21 @@ class TestForwardExtend(CustomTestCase):
                 MagicMock(return_value=(torch.zeros(6, 2), torch.zeros(6, 2))),
             ),
         ):
-            out = backend.forward_extend(
-                _make_layer(),
-                forward_batch,
-                torch.zeros(6, 24),
-                torch.zeros(6),
-                torch.zeros(6),
-            )
+            states = backend.state_layer_cache.return_value.temporal
+            states.copy_(torch.arange(states.numel()).view_as(states))
+            for slots in ([0, 1], [states.size(0) - 1, 0], [2, 2]):
+                with self.subTest(slots=slots):
+                    indices = torch.tensor(slots, dtype=torch.int32)
+                    backend.forward_metadata.mamba_cache_indices = indices
+                    out = backend.forward_extend(
+                        _make_layer(),
+                        forward_batch,
+                        torch.zeros(6, 24),
+                        torch.zeros(6),
+                        torch.zeros(6),
+                    )
+                    initial_state = backend.chunk_gdn.call_args.args[5]
+                    torch.testing.assert_close(initial_state, states[indices])
 
         self.assertEqual(out.shape, (6, 2, 4))
         self.assertEqual(conv.call_args.kwargs["run_mode"], 0)
