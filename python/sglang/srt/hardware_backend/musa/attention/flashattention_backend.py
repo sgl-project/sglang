@@ -1439,6 +1439,10 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             return
         self._init_scheduler_metadata_for_batch(forward_batch)
 
+    def draft_extend_metadata_captured_in_graph(self) -> bool:
+        # MUSA rebuilds replay scheduler metadata out of graph right after super().
+        return False
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
