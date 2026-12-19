@@ -41,8 +41,13 @@ def _bound_bf16_experts(local=2, rows=4, cols=3):
         torch.randn(local, cols, rows // 2, dtype=torch.bfloat16), requires_grad=False
     )
     experts._megamoe_metadata_prepared = True
+    experts._megamoe_weights_built = False
     megamoe.bind_megamoe_shared_weights(experts, "bf16xbf16")
     return experts
+
+
+def _expert_params(experts):
+    return {"gate_up_proj": experts.gate_up_proj, "down_proj": experts.down_proj}
 
 
 class TestExpertRelocation(CustomTestCase):
@@ -52,23 +57,18 @@ class TestExpertRelocation(CustomTestCase):
                 (experts.num_local_experts + extra,) + tuple(p.shape[1:]),
                 dtype=p.dtype,
             )
-            for name, p in (
-                ("gate_up_proj", experts.gate_up_proj),
-                ("down_proj", experts.down_proj),
-            )
+            for name, p in _expert_params(experts).items()
         }
 
     def test_relocation_keeps_values_and_rebinds_megamoe(self):
         experts = _bound_bf16_experts()
-        before = {
-            n: getattr(experts, n).detach().clone()
-            for n in ("gate_up_proj", "down_proj")
-        }
+        before = {n: p.detach().clone() for n, p in _expert_params(experts).items()}
         stacks = self._stacks(experts)
         relocate_local_expert_parameters(experts, stacks)
         local = experts.num_local_experts
+        params = _expert_params(experts)
         for name, stack in stacks.items():
-            param = getattr(experts, name)
+            param = params[name]
             self.assertEqual(param.data_ptr(), stack.data_ptr())
             torch.testing.assert_close(param.detach(), before[name])
             torch.testing.assert_close(stack[:local], before[name])
@@ -80,23 +80,22 @@ class TestExpertRelocation(CustomTestCase):
         )
 
     def test_rebind_leaves_unbound_layers_alone(self):
-        layer = SimpleNamespace()
+        layer = SimpleNamespace(_megamoe_weights_built=False)
         megamoe.rebind_megamoe_shared_weights(layer)
-        self.assertEqual(vars(layer), {})
+        self.assertEqual(vars(layer), {"_megamoe_weights_built": False})
 
     def test_a_bad_stack_moves_nothing(self):
         experts = _bound_bf16_experts()
-        ptrs = {
-            n: getattr(experts, n).data_ptr() for n in ("gate_up_proj", "down_proj")
-        }
+        ptrs = {n: p.data_ptr() for n, p in _expert_params(experts).items()}
         stacks = self._stacks(experts)
         stacks["down_proj"] = stacks["down_proj"].float()
         with self.assertRaisesRegex(ValueError, "Cannot relocate down_proj"):
             relocate_local_expert_parameters(experts, stacks)
         with self.assertRaises(KeyError):
             relocate_local_expert_parameters(experts, {"w13": stacks["gate_up_proj"]})
+        params = _expert_params(experts)
         for name, ptr in ptrs.items():
-            self.assertEqual(getattr(experts, name).data_ptr(), ptr)
+            self.assertEqual(params[name].data_ptr(), ptr)
 
     def test_relocation_is_refused_during_capture(self):
         experts = _bound_bf16_experts()
@@ -183,6 +182,16 @@ class TestBf16ExpertWindow(CustomTestCase):
         }
         for key in own.keys() - changed:
             self.assertEqual(windowed[key], own[key], key)
+
+    def test_a_window_needs_its_rows(self):
+        stack = torch.zeros(4, 4, 4, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "at least that many rows"):
+            TrtllmExpertWindow(
+                gate_up_proj=stack,
+                down_proj=torch.zeros(2, 4, 2, dtype=torch.bfloat16),
+                local_expert_offset=0,
+                num_local_experts=4,
+            )
 
     def test_a_window_needs_the_trtllm_backend(self):
         self.experts.use_trtllm = False

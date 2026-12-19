@@ -1492,6 +1492,10 @@ class SchedulerDisaggregationPrefillMixin:
         ev = self.model_worker.last_shared_read_runner.shared_read_done_event
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
+    def _should_retry_disagg_prefill_batch(self: Scheduler) -> bool:
+        """Return True to clear skip_batch_creation when a time-deferred batch becomes eligible."""
+        return False
+
     def _yield_gil_if_needed(self: Scheduler) -> None:
         if self.dp_tp_group.world_size == 1:
             # No collective parks this thread at shard size 1. A bounded sleep lets
@@ -1545,8 +1549,14 @@ class SchedulerDisaggregationPrefillMixin:
                 if should_ingest_requests
                 else []
             )
-            # Resume batch creation on completion, new/ready requests, or an idle step.
-            if not waiting_for_batch_result or received_inputs or bootstrapped_reqs:
+            # Resume batch creation on completion, new/ready requests, a
+            # deferred batch becoming eligible, or an idle step.
+            if (
+                not waiting_for_batch_result
+                or received_inputs
+                or bootstrapped_reqs
+                or self._should_retry_disagg_prefill_batch()
+            ):
                 skip_batch_creation = False
 
             # Keep at most two batches in flight. On shutdown, launch nothing new
