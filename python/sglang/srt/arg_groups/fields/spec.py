@@ -56,6 +56,11 @@ class Spec(msgspec.Struct):
             choices=LOAD_FORMAT_CHOICES,
         ),
     ] = None
+    speculative_draft_model_loader_extra_config: A[
+        Optional[str],
+        "JSON object of extra options for the draft model loader. If omitted, "
+        "inherits --model-loader-extra-config. Use '{}' for no draft loader options.",
+    ] = None
     speculative_num_steps: A[
         Optional[int],
         "The number of steps sampled from draft model in Speculative Decoding.",
