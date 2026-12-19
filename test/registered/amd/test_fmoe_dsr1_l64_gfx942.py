@@ -1,3 +1,7 @@
+import os
+import subprocess
+import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -240,6 +244,24 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
             )
             self.assertLessEqual(err, base_err, (m, seed))
             self.assertLessEqual(rel, base_rel, (m, seed))
+
+    def test_python_O(self):
+        want = self._ours(self._x(11))[0].cpu()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "out.pt")
+            code = (
+                "import importlib.util, torch\n"
+                f"s = importlib.util.spec_from_file_location('t', {__file__!r})\n"
+                "t = importlib.util.module_from_spec(s)\n"
+                "s.loader.exec_module(t)\n"
+                "c = t.TestFmoeDsr1L64Gfx942\n"
+                "c.setUpClass()\n"
+                "o = c('test_routing')\n"
+                f"torch.save(o._ours(o._x(11))[0].cpu(), {path!r})\n"
+            )
+            subprocess.run([sys.executable, "-O", "-c", code], check=True)
+            got = torch.load(path)
+        self.assertTrue(torch.equal(got.view(torch.int16), want.view(torch.int16)))
 
 
 if __name__ == "__main__":
