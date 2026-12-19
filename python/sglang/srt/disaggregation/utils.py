@@ -1540,6 +1540,14 @@ def compute_mamba_state_slice_byte_blocks(
     replicated across attention TP and copies the whole item from an elected
     source rank.
     """
+    from sglang.srt.disaggregation.common.dcp.plan import tp_head_owners
+
+    # A DCP peer sending target KV may own no head slice for this rank.
+    if local_tp_rank_in_group not in tp_head_owners(
+        src_attn_tp_size, dst_attn_tp_size, dst_tp_rank_in_group
+    ):
+        return []
+
     if (src_dim == 0) != (dst_dim == 0):
         raise ValueError(
             "Mamba state replication metadata differs between prefill and decode"

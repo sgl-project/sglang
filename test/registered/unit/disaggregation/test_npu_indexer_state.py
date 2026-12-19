@@ -138,6 +138,8 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     mooncake_session_id="decode",
                     dst_dcp_size=2,
                     dst_dcp_rank=0,
+                    dst_attn_tp_size=2,
+                    dst_tp_rank=0,
                     dst_kv_layer_ids=[0, 1, 2, 3] * 2 + [7, 7] if layer_ids else [],
                     dst_kv_item_len=32,
                     dst_kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],
@@ -153,6 +155,12 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     2, include_draft=True
                 )
                 mgr._publish_peer_registration.assert_called_once_with("decode", info)
+                if not is_npu:
+                    info.dst_kv_item_lens[1] = 0
+                    self._register(mgr, info, is_npu)
+                    mgr.prepare_dcp_token_item_lens.assert_called_with(
+                        [0, 16, None, None], 2, draft_rows_collapsed=False
+                    )
 
 
 if __name__ == "__main__":

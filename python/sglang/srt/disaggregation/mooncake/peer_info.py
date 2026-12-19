@@ -11,6 +11,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
+from sglang.srt.disaggregation.common.dcp.plan import PeerRoles
 from sglang.srt.disaggregation.common.staging_handler import (
     StagingRegisterInfo,
     StagingTransferInfo,
@@ -52,6 +53,7 @@ class KVArgsRegisterInfo:
     dst_dcp_size: int = 1
     dst_dcp_rank: int = 0
     requires_dcp_relayout: bool = False
+    dcp_roles: Optional[PeerRoles] = None
     dcp_token_item_lens: Optional[List[int]] = None
     dst_draft_rows_dcp_collapsed: bool = False
     dst_kv_item_lens: List[int] = dataclasses.field(default_factory=list)

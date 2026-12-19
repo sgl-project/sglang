@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.dcp.plan import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
@@ -38,7 +39,6 @@ from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
     TransferKVChunk,
-    build_dcp_token_transfer_plan,
     group_concurrent_contiguous,
     run_on_device,
 )
@@ -190,6 +190,7 @@ class MoriKVManager(CommonKVManager):
     supports_role_switch = True
     # The ABORT ack is held until the transfer worker or drainer quiesces the room.
     supports_deferred_decode_kv_release = True
+    supports_prefill_dcp_relayout = False
 
     # The bootstrap socket carries several message kinds, so the status message
     # is tagged. Mori has always shipped the failure reason with it.
