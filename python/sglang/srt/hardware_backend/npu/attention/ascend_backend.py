@@ -36,6 +36,9 @@ from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
 )
+from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
+    plan_index_k_prefill_gather,
+)
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
@@ -183,9 +186,9 @@ class ForwardMetadata:
     dcp_block_tables: Optional[torch.Tensor] = None
     dcp_origin_out_cache_loc: Optional[torch.Tensor] = None
     # DCP target-verify inputs, expanded to one row per speculative query.
-    dcp_spec_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
+    index_k_prefill_gather_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
@@ -696,15 +699,16 @@ class AscendAttnBackend(AttentionBackend):
 
     def _get_kv_lens_and_block_tables(
         self,
-        kv_lens_cpu: torch.Tensor,
+        kv_lens_cpu: Optional[torch.Tensor],
         req_pool_indices: torch.Tensor,
-        is_spec: bool = False,
+        verify_prefix: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build rank-local paged KV metadata for NPU DCP."""
         parallel = get_parallel()
-        if is_spec:
+        if verify_prefix is not None:
+            # The host bound may include reserved slots. Only device tokens are visible.
             local_kv_lens = get_dcp_chain_spec_lens(
-                kv_lens_cpu,
+                verify_prefix + self.speculative_num_draft_tokens,
                 self.speculative_num_draft_tokens,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
@@ -716,11 +720,14 @@ class AscendAttnBackend(AttentionBackend):
                 parallel.attn_dcp_rank,
             ).int()
         page_stride = self.page_size * parallel.attn_dcp_size
-        max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
+        if kv_lens_cpu is None:
+            max_len = self.max_kv_len
+        else:
+            max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
         block_tables = (
             self.req_to_token[req_pool_indices, :max_len:page_stride] // page_stride
         ).to(torch.int32)
-        if is_spec:
+        if verify_prefix is not None:
             block_tables = block_tables.repeat_interleave(
                 self.speculative_num_draft_tokens, dim=0
             )
@@ -776,6 +783,7 @@ class AscendAttnBackend(AttentionBackend):
             out_cache_loc=forward_batch.out_cache_loc,
             origin_out_cache_loc=getattr(forward_batch, "origin_out_cache_loc", None),
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
+            num_padding=getattr(forward_batch, "num_padding", 0),
         )
 
     def _get_ragged_verify_layout(
@@ -1079,17 +1087,12 @@ class AscendAttnBackend(AttentionBackend):
             )
             if forward_batch.forward_mode.is_target_verify():
                 (
-                    self.forward_metadata.dcp_spec_seq_lens_cpu_int,
+                    self.forward_metadata.dcp_spec_seq_lens,
                     self.forward_metadata.dcp_spec_block_tables,
                 ) = self._get_kv_lens_and_block_tables(
                     kv_lens_cpu=self.forward_metadata.seq_lens_cpu_int,
                     req_pool_indices=forward_batch.req_pool_indices,
-                    is_spec=True,
-                )
-                self.forward_metadata.dcp_spec_seq_lens = (
-                    self.forward_metadata.dcp_spec_seq_lens_cpu_int.to(
-                        device=self.device, dtype=torch.int32
-                    )
+                    verify_prefix=self.forward_metadata.seq_lens,
                 )
             else:
                 (
@@ -1104,6 +1107,19 @@ class AscendAttnBackend(AttentionBackend):
                         device=self.device, dtype=torch.int32
                     )
                 )
+                if forward_batch.forward_mode.is_extend_without_speculative():
+                    pool = getattr(
+                        self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+                    )
+                    if getattr(pool, "shard_index_k", False):
+                        self.forward_metadata.index_k_prefill_gather_plan = (
+                            plan_index_k_prefill_gather(
+                                self.forward_metadata.dcp_block_tables,
+                                forward_batch.seq_lens_cpu,
+                                pool.index_page_size,
+                                self.dcp_size,
+                            )
+                        )
             dcp_metadata = forward_batch.attn_dcp_metadata
             # Here, not in the model's prepare: deciding needs the forward mode
             # and extend_seq_lens_cpu, which prepare is not given. Dense MLA
@@ -1482,6 +1498,7 @@ class AscendAttnBackend(AttentionBackend):
         out_cache_loc: Optional[torch.Tensor] = None,
         origin_out_cache_loc: Optional[torch.Tensor] = None,
         max_seq_len_host: Optional[int] = None,
+        num_padding: int = 0,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -1496,6 +1513,7 @@ class AscendAttnBackend(AttentionBackend):
             self.cuda_graph_swa_out_cache_loc[:n].copy_(
                 self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc)
             )
+        attention_kv_lens_cpu = None
         if seq_lens_cpu is not None:
             # Compute the host-side KV lengths visible to this attention step. Target
             # verify adds the draft block except for DFlash, whose seq_lens_cpu already
@@ -1620,19 +1638,14 @@ class AscendAttnBackend(AttentionBackend):
             # table whose stride is page_size * dcp_world_size. Draft attention
             # uses the ordinary full-KV metadata above instead.
             if forward_mode.is_target_verify():
-                (
-                    metadata.dcp_spec_seq_lens_cpu_int,
-                    dcp_spec_block_tables,
-                ) = self._get_kv_lens_and_block_tables(
+                lens, dcp_spec_block_tables = self._get_kv_lens_and_block_tables(
                     kv_lens_cpu=attention_kv_lens_cpu,
                     req_pool_indices=req_pool_indices[:bs],
-                    is_spec=True,
+                    verify_prefix=seq_lens[:bs],
                 )
-                metadata.dcp_spec_seq_lens.copy_(
-                    metadata.dcp_spec_seq_lens_cpu_int.to(
-                        device=metadata.dcp_spec_seq_lens.device
-                    )
-                )
+                if num_padding:
+                    lens.view(bs, -1)[-num_padding:].zero_()
+                metadata.dcp_spec_seq_lens.copy_(lens)
                 dcp_pages = dcp_spec_block_tables.shape[1]
                 metadata.dcp_spec_block_tables[:, :dcp_pages].copy_(
                     dcp_spec_block_tables
