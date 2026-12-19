@@ -30,15 +30,17 @@ def _mxfp8_quant_store_qkv_kernel(
     NKV: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
+    BLOCK_SF: tl.constexpr,
 ):
-    t = tl.program_id(0)
-    r = tl.program_id(1)
+    t = tl.program_id(0).to(tl.int64)
+    r = tl.program_id(1).to(tl.int64)
     myloc = tl.load(loc_ptr + t).to(tl.int64)
-    # Slot 0 is the reserved CUDA-graph padding sink; skip writes to it.
-    if (r >= NQ) & (myloc == 0):
+    # Slot 0 is the reserved CUDA-graph padding sink and negative slots are
+    # unallocated sentinels; skip writes to them.
+    if (r >= NQ) & (myloc <= 0):
         return
     SF: tl.constexpr = D // 32
-    blk = tl.arange(0, SF)
+    blk = tl.arange(0, BLOCK_SF)
     off2 = blk[:, None] * 32 + tl.arange(0, 32)[None, :]
 
     if r < NQ:
@@ -48,7 +50,11 @@ def _mxfp8_quant_store_qkv_kernel(
     else:
         src = v_ptr + t * svt + (r - NQ - NKV) * svh
 
-    x = tl.load(src + off2).to(tl.float32)
+    if BLOCK_SF == SF:
+        x = tl.load(src + off2).to(tl.float32)
+    else:
+        sf_mask = blk < SF
+        x = tl.load(src + off2, mask=sf_mask[:, None], other=0.0).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-30)
     scale_biased = tl.ceil(tl.log2(amax / 448.0)) + 127.0
     scale_biased = tl.minimum(tl.maximum(scale_biased, 0.0), 254.0)
@@ -57,8 +63,12 @@ def _mxfp8_quant_store_qkv_kernel(
     sf = scale_biased.to(tl.uint8)
 
     if r < NQ:
-        tl.store(q8_ptr + (t * NQ + r) * D + off2, xq)
-        tl.store(sfq_ptr + (t * NQ + r) * SF + blk, sf)
+        if BLOCK_SF == SF:
+            tl.store(q8_ptr + (t * NQ + r) * D + off2, xq)
+            tl.store(sfq_ptr + (t * NQ + r) * SF + blk, sf)
+        else:
+            tl.store(q8_ptr + (t * NQ + r) * D + off2, xq, mask=sf_mask[:, None])
+            tl.store(sfq_ptr + (t * NQ + r) * SF + blk, sf, mask=sf_mask)
     else:
         if r < NQ + NKV:
             h = r - NQ
@@ -68,7 +78,12 @@ def _mxfp8_quant_store_qkv_kernel(
             h = r - NQ - NKV
             cache = vc_ptr
             sfb = sfv_ptr
-        tl.store(cache + myloc * cache_stride + h * D + off2, xq)
+        if BLOCK_SF == SF:
+            tl.store(cache + myloc * cache_stride + h * D + off2, xq)
+        else:
+            tl.store(
+                cache + myloc * cache_stride + h * D + off2, xq, mask=sf_mask[:, None]
+            )
         if INTERLEAVED:
             # BlockScaledBasicChunk byte layout (see mxfp8_interleave_sf.py):
             # a page block is (NKV, 32, PAGE//32, SF) bytes.
@@ -80,7 +95,10 @@ def _mxfp8_quant_store_qkv_kernel(
             )
         else:
             base = myloc * sf_stride + h * SF
-        tl.store(sfb + base + blk, sf)
+        if BLOCK_SF == SF:
+            tl.store(sfb + base + blk, sf)
+        else:
+            tl.store(sfb + base + blk, sf, mask=sf_mask)
 
 
 def quant_store_kv_mxfp8(
@@ -98,12 +116,12 @@ def quant_store_kv_mxfp8(
     T, NKV, D = k.shape
     interleaved = sfk.ndim == 5
     assert D % 32 == 0 and (not interleaved or page_size % 32 == 0)
+    if T == 0 or NKV == 0 or D == 0:
+        return
     assert k.stride(2) == 1 and v.stride(2) == 1
     assert k_cache.stride(0) == v_cache.stride(0) and sfk.stride(0) == sfv.stride(0)
     assert k_cache.stride(1) == v_cache.stride(1) == D
     assert k_cache.stride(2) == v_cache.stride(2) == 1
-    if T == 0:
-        return
     _mxfp8_quant_store_qkv_kernel[(T, 2 * NKV)](
         k,  # unused q_ptr (same elem dtype)
         k,
@@ -128,4 +146,5 @@ def quant_store_kv_mxfp8(
         NKV=NKV,
         D=D,
         PAGE=page_size,
+        BLOCK_SF=triton.next_power_of_2(D // 32),
     )
