@@ -254,6 +254,8 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
+    "pack_qkv_norm_rope_destination_major": "layout.ulysses_qkv_triton",
+    "can_use_pack_qkv_norm_rope": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
@@ -637,6 +639,9 @@ _register(
     KernelBackend.AOT,
     _CPU,
     op="pack_qkv_destination_major",
+)
+_register(
+    "pack_qkv_norm_rope_destination_major", KernelBackend.TRITON, spec.CUDA_OR_HIP
 )
 _register("copy_head_groups", KernelBackend.TRITON, spec.CUDA_ONLY)
 for _op, _symbol in (
