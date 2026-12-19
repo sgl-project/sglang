@@ -35,13 +35,17 @@ def adapt_config_dict(
     if bool(config_dict.get("quantization")):
         config_dict = _remap_mistral_quantization_args(config_dict)
 
+    is_mistral_large_5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
+        config_dict.get("gdp")
+    )
     is_moe = bool(config_dict.get("moe"))
     has_shared_experts = (
         is_moe and (config_dict["moe"].get("num_shared_experts") or 0) > 0
     )
     config_dict = _remap_mistral_nope_args(config_dict)
     config_dict = _remap_mistral_kv_sharing_args(config_dict)
-    config_dict = _remap_mistral_dsa_args(config_dict)
+    if not is_mistral_large_5:
+        config_dict = _remap_mistral_dsa_args(config_dict)
     is_dsa = config_dict.get("index_topk") is not None
 
     is_eagle = "eagle" in model.lower()
@@ -49,7 +53,11 @@ def adapt_config_dict(
         config_dict.get(k) is not None
         for k in ("kv_lora_rank", "q_lora_rank", "v_head_dim")
     )
-    if is_dsa:
+    if is_mistral_large_5:
+        if not has_explicit_max_seq_len:
+            config_dict["max_seq_len"] = config_dict["max_position_embeddings"]
+        config_dict = _remap_mistral_large_5_args(config_dict)
+    elif is_dsa:
         if not config_dict.get("qk_nope_head_dim"):
             raise ValueError("Mistral DSA requires an MLA configuration.")
         if not has_shared_experts:
@@ -155,6 +163,26 @@ def adapt_config_dict(
 
     if is_vision:
         config_dict = _remap_mistral_vision_args(config_dict)
+        if is_mistral_large_5:
+            config_dict["architectures"] = ["MistralLarge5ForConditionalGeneration"]
+            vc = config_dict["vision_config"]
+            if "image_token_id" in vc:
+                config_dict["image_token_index"] = vc["image_token_id"]
+                config_dict["image_token_id"] = vc["image_token_id"]
+            if "spatial_merge_size" in vc:
+                config_dict["spatial_merge_size"] = vc["spatial_merge_size"]
+            config_dict.setdefault("projector_norm_eps", 1e-5)
+            config_dict.setdefault(
+                "multimodal_projector_bias", bool(vc.get("adapter_bias", False))
+            )
+            if isinstance(config_dict.get("text_config"), dict):
+                config_dict["text_config"] = PretrainedConfig.from_dict(
+                    config_dict["text_config"]
+                )
+            if isinstance(config_dict.get("vision_config"), dict):
+                config_dict["vision_config"] = PretrainedConfig.from_dict(
+                    config_dict["vision_config"]
+                )
     if is_audio:
         config_dict = _remap_mistral_audio_args(config_dict)
 
@@ -246,7 +274,27 @@ def _remap_general_mistral_args(config: dict) -> dict:
 def _remap_mistral_quantization_args(config: dict) -> dict:
     if config.get("quantization"):
         quantization = config.pop("quantization", {})
-        if quantization.get("qformat_weight") == "fp8_e4m3":
+        if quantization.get("qformat_weight") == "fp8_e4m3" and quantization.get(
+            "use_ue8m0_for_qscales"
+        ):
+            # Mistral Large 5 MXFP8 trunk (+ optional packed MXFP4 routed experts).
+            mxfp8_block = [
+                quantization.get("block_size_out", 1),
+                quantization.get("block_size_in", 32),
+            ]
+            config["quantization_config"] = {
+                "quant_method": "modelopt",
+                "quant_algo": "MXFP8",
+                "kv_cache_quant_algo": None,
+                "weight_block_size": mxfp8_block,
+                "packed_mxfp4_routed_experts": bool(
+                    (config.get("converted") or {}).get("PackMxfp4RoutedExperts")
+                ),
+                "quantize_indexer_q_projection": bool(
+                    quantization.get("quantize_indexer_q_projection", False)
+                ),
+            }
+        elif quantization.get("qformat_weight") == "fp8_e4m3":
             qscheme_act = quantization.get("qscheme_act")
             qscheme_weight = quantization.get("qscheme_weight")
             if qscheme_act not in ("NO_SCALES", "TENSOR", "BLOCK", None):
@@ -326,6 +374,152 @@ def _remap_moe_args(config: dict) -> dict:
     config["scoring_func"] = "softmax"
     config["routing_method_type"] = 1  # RoutingMethodType.Renormalize
 
+    return config
+
+
+def _remap_mistral_large_5_args(config: dict) -> dict:
+    """Map Mistral Large 5 / NemoChonk params.json fields into the
+    Nemotron Shortcut text config schema."""
+    from sglang.srt.configs.nemotron_shortcut import (
+        MISTRAL_LARGE_5_ARCH,
+        TEXT_MODEL_TYPE,
+        parse_hybrid_layer_pattern_to_shortcut,
+    )
+
+    gdp = config.pop("gdp")
+    residual = config.pop("residual")
+    wide_residual = residual["wide_residual"]
+    moe = config.pop("moe")
+    dsa = config.pop("dsa", None)
+    config.pop("converted", None)
+
+    for name, value, required in (
+        ("layer_naming_convention", config.get("layer_naming_convention"), "megatron"),
+        ("ffn_type", config.pop("ffn_type", None), "squared_relu"),
+        ("moe.shortcut_moe_pos1", moe.pop("shortcut_moe_pos1", None), True),
+        ("moe.expert_latent_rms_norm", moe.pop("expert_latent_rms_norm", None), True),
+    ):
+        if value != required:
+            raise ValueError(
+                f"MistralLarge5 expects {name}={required!r}, got {value!r}."
+            )
+
+    pattern = config["hybrid_layer_pattern"]
+    if len(pattern) != config["num_hidden_layers"]:
+        raise ValueError(
+            f"hybrid_layer_pattern={pattern!r} has {len(pattern)} sublayers, "
+            f"but n_layers={config['num_hidden_layers']}."
+        )
+    layer_types, _ = parse_hybrid_layer_pattern_to_shortcut(pattern)
+    config["num_hidden_layers"] = len(layer_types)
+    config["layer_types"] = layer_types
+
+    # Activation
+    config["hidden_act"] = "clamped_relu2"
+    config["activation_clamp_value"] = float(
+        config.pop("squared_relu_tanh_clamp_scale")
+    )
+
+    # GDP linear attention
+    decay = gdp.get("decay") or {
+        "activation": "softplus",
+        "lower_bound": gdp.get("decay_lower_bound"),
+    }
+    if (
+        gdp["n_v_heads"] != gdp["n_qk_heads"]
+        or gdp["output_gate"] != "mamba2"
+        or decay["activation"] != "softplus"
+    ):
+        raise ValueError(
+            "MistralLarge5 GDP requires n_qk_heads == n_v_heads, "
+            f"output_gate='mamba2', and softplus decay, got {gdp}."
+        )
+    config["gdp_num_heads"] = int(gdp["n_qk_heads"])
+    config["gdp_num_groups"] = int(gdp["n_qk_heads"])
+    config["gdp_head_dim"] = int(gdp["v_head_dim"])
+    config["gdp_key_head_dim"] = int(gdp["qk_head_dim"])
+    config["gdp_conv_kernel"] = int(gdp["conv_kernel_size"])
+    config["gdp_num_householder"] = int(gdp["num_householder"])
+    config["gdp_norm_eps"] = float(config.get("rms_norm_eps", 1e-5))
+    config["gdp_g_clamp_value"] = (
+        float(decay["lower_bound"]) if decay.get("lower_bound") is not None else None
+    )
+
+    # Wide residual
+    config["wide_residual_num_streams"] = int(wide_residual["num_residuals"])
+    config["wide_residual_retention_max_forget"] = float(
+        wide_residual["retention"]["max_forget"]
+    )
+    config["wide_residual_learned_retention"] = True
+    config["residual_in_fp32"] = True
+
+    # Latent shortcut MoE
+    config["n_routed_experts"] = int(moe["num_experts"])
+    config["num_experts_per_tok"] = int(moe["num_experts_per_tok"])
+    config["moe_intermediate_size"] = int(moe["expert_hidden_dim"])
+    config["moe_latent_size"] = int(moe["expert_latent_dim"])
+    config["moe_shared_expert_intermediate_size"] = int(moe["expert_hidden_dim"]) * int(
+        moe.get("num_shared_experts", 1)
+    )
+    config["n_shared_experts"] = int(moe.get("num_shared_experts", 1))
+    config["routed_scaling_factor"] = float(moe.get("routed_scale", 1.0))
+    config["moe_router_bias_space"] = moe.get("router_bias_space", "score")
+    config["moe_shortcut_disable_mtp"] = True
+    config["moe_shortcut_post_norm"] = False
+    config["moe_use_norm_before_up_proj"] = True
+    config["norm_topk_prob"] = True
+    config["scoring_func"] = "sigmoid"
+
+    # DSA sparse MQA & FP8 indexer
+    if dsa and dsa.get("topk"):
+        config["indexer_type"] = "dsa"
+        config["index_topk"] = int(dsa["topk"])
+        config["index_n_heads"] = int(dsa["n_heads"])
+        config["index_head_dim"] = int(dsa["head_dim"])
+        config["index_rope_head_dim"] = int(dsa.get("rope_head_dim", 0))
+        config["indexer_norm_eps"] = float(dsa.get("norm_eps", 1e-6))
+        config["dsa_fp8_indexer"] = bool(dsa.get("fp8_indexer", True))
+        config["dsa_fp8_kv_cache"] = bool(dsa.get("fp8_kv_cache", False))
+    else:
+        config["indexer_type"] = "sdsa"
+
+    # Build MIXED_PRECISION ModelOpt config for MXFP8 trunk + MXFP4 routed experts
+    qc = config.get("quantization_config")
+    if isinstance(qc, dict) and qc.get("quant_algo") == "MXFP8":
+        moe_quant_algo = "MXFP4" if qc.get("packed_mxfp4_routed_experts") else "MXFP8"
+        quantized_layers = {
+            f"model.language_model.layers.{i}.moe.experts": {
+                "quant_algo": moe_quant_algo
+            }
+            for i, lt in enumerate(layer_types)
+            if lt in ("shortcut_moe_gdp", "shortcut_moe_attn")
+        }
+        exclude_modules = [
+            "*lm_head*",
+            "*embed_tokens*",
+            "*mixer*",
+            "*moe.gate*",
+            "*fc1_latent_proj*",
+            "*fc2_latent_proj*",
+            "*indexer.wk*",
+            "*indexer.weights_proj*",
+            "*vision_tower*",
+            "*multi_modal_projector*",
+        ]
+        if not qc.get("quantize_indexer_q_projection", False):
+            exclude_modules.append("*indexer.wq_b*")
+        config["quantization_config"] = {
+            "quant_method": "modelopt_mixed",
+            "quant_algo": "MIXED_PRECISION",
+            "default_quant_algo": "MXFP8",
+            "kv_cache_quant_algo": None,
+            "packed_mxfp4_routed_experts": bool(qc.get("packed_mxfp4_routed_experts")),
+            "quantized_layers": quantized_layers,
+            "exclude_modules": exclude_modules,
+        }
+
+    config["model_type"] = TEXT_MODEL_TYPE
+    config["architectures"] = [MISTRAL_LARGE_5_ARCH]
     return config
 
 
@@ -791,7 +985,20 @@ def load_mistral_config(
     """
     local_path = download_from_hf(model_path, revision=revision)
     parser = MistralConfigParser()
-    config_dict, _ = parser.parse(local_path)
+    config_dict, config = parser.parse(local_path)
+    if config_dict.get("architectures") == ["MistralLarge5ForConditionalGeneration"]:
+        if getattr(config, "torch_dtype", None) is None:
+            config.torch_dtype = "bfloat16"
+        tc = config.get_text_config()
+        if getattr(tc, "torch_dtype", None) is None:
+            tc.torch_dtype = "bfloat16"
+        vc = getattr(config, "vision_config", None)
+        if vc is not None:
+            from transformers import PixtralVisionConfig
+
+            vc_dict = vc.to_dict() if hasattr(vc, "to_dict") else dict(vc)
+            config.vision_config = PixtralVisionConfig(**vc_dict)
+        return config
 
     with tempfile.NamedTemporaryFile(mode="w+", suffix=".json") as f:
         json.dump(config_dict, f)

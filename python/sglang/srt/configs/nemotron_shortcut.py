@@ -51,8 +51,9 @@ LAYER_TYPES = ("linear_attention", "mlp", "shortcut_moe_gdp", "shortcut_moe_attn
 
 # The architecture switches of the served checkpoints; other values are not
 # implemented.
+MISTRAL_LARGE_5_ARCH = "MistralLarge5ForConditionalGeneration"
+
 _REQUIRED_SETTINGS = {
-    "moe_router_bias_space": "logit",
     "moe_shortcut_disable_mtp": True,
     "moe_shortcut_post_norm": False,
     "moe_use_norm_before_up_proj": True,
@@ -61,10 +62,50 @@ _REQUIRED_SETTINGS = {
 }
 _REQUIRED_VALUES = (
     "activation_clamp_value",
-    "gdp_g_clamp_value",
     "index_topk",
     "moe_shared_expert_intermediate_size",
 )
+_SUPPORTED_ROUTER_BIAS_SPACES = ("logit", "score")
+
+
+def parse_hybrid_layer_pattern_to_shortcut(
+    pattern: str,
+) -> tuple[list[str], list[int]]:
+    """Convert a Mistral Large 5 `hybrid_layer_pattern` string into
+    Nemotron Shortcut `layer_types` and a `sublayer_idx -> layer_idx` map.
+
+    Sublayer symbols: `M` (GDP linear attention), `*` (attention), `-` (dense MLP),
+    `E` (shortcut MoE fused onto the immediately preceding mixer).
+    """
+    layer_types: list[str] = []
+    sublayer_to_layer: list[int] = []
+    i = 0
+    while i < len(pattern):
+        sym = pattern[i]
+        next_sym = pattern[i + 1] if i + 1 < len(pattern) else None
+        if sym == "M" and next_sym == "E":
+            idx = len(layer_types)
+            layer_types.append("shortcut_moe_gdp")
+            sublayer_to_layer.extend((idx, idx))
+            i += 2
+        elif sym == "*" and next_sym == "E":
+            idx = len(layer_types)
+            layer_types.append("shortcut_moe_attn")
+            sublayer_to_layer.extend((idx, idx))
+            i += 2
+        elif sym == "M":
+            sublayer_to_layer.append(len(layer_types))
+            layer_types.append("linear_attention")
+            i += 1
+        elif sym == "-":
+            sublayer_to_layer.append(len(layer_types))
+            layer_types.append("mlp")
+            i += 1
+        else:
+            raise ValueError(
+                f"Unexpected symbol {sym!r} at position {i} of hybrid_layer_pattern {pattern!r}."
+            )
+    return layer_types, sublayer_to_layer
 
 
 def check_supported_text_config(text_config: PretrainedConfig) -> None:
@@ -77,6 +118,9 @@ def check_supported_text_config(text_config: PretrainedConfig) -> None:
     unsupported.update(
         {name: None for name in _REQUIRED_VALUES if settings.get(name) is None}
     )
+    bias_space = settings.get("moe_router_bias_space")
+    if bias_space not in _SUPPORTED_ROUTER_BIAS_SPACES:
+        unsupported["moe_router_bias_space"] = bias_space
     layer_types = sorted(set(text_config.layer_types) - set(LAYER_TYPES))
     if layer_types:
         unsupported["layer_types"] = layer_types
@@ -166,7 +210,10 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     if (hf_config.architectures or [None])[0] == MTP_ARCH:
         return None
     text_config = hf_config.get_text_config()
-    if is_nemotron_shortcut_text_config(text_config):
+    if (
+        is_nemotron_shortcut_text_config(text_config)
+        and getattr(text_config, "indexer_type", "sdsa") == "sdsa"
+    ):
         return text_config.index_head_dim
     return None
 
@@ -190,7 +237,11 @@ register_linear_attn_model(
         backend_class_name=(
             "sglang.srt.layers.attention.linear.gdp_backend.GDPAttnBackend"
         ),
-        arch_names=["Nemotron4ForConditionalGeneration", MTP_ARCH],
+        arch_names=[
+            "Nemotron4ForConditionalGeneration",
+            MISTRAL_LARGE_5_ARCH,
+            MTP_ARCH,
+        ],
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,

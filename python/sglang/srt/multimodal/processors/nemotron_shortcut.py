@@ -16,7 +16,10 @@ expands each image into rows of image tokens for the Pixtral tower."""
 from typing import Any, List, Union
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
-from sglang.srt.models.nemotron_shortcut import Nemotron4ForConditionalGeneration
+from sglang.srt.models.nemotron_shortcut import (
+    MistralLarge5ForConditionalGeneration,
+    Nemotron4ForConditionalGeneration,
+)
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -25,7 +28,7 @@ from sglang.srt.multimodal.processors.pixtral import PixtralProcessor
 
 
 class NemotronShortcutMMProcessor(PixtralProcessor):
-    models = [Nemotron4ForConditionalGeneration]
+    models = [Nemotron4ForConditionalGeneration, MistralLarge5ForConditionalGeneration]
     gpu_image_decode = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
@@ -34,10 +37,25 @@ class NemotronShortcutMMProcessor(PixtralProcessor):
         BaseMultimodalProcessor.__init__(
             self, hf_config, server_args, _processor, *args, **kwargs
         )
-        self.IM_TOKEN_ID = hf_config.image_token_id
-        self.image_token = _processor.image_token
-        self._merged_patch = _processor.patch_size * _processor.spatial_merge_size
-        self._longest_edge = _processor.image_processor.size.longest_edge
+        self.IM_TOKEN_ID = getattr(
+            hf_config, "image_token_id", getattr(hf_config, "image_token_index", 10)
+        )
+        self.image_token = getattr(_processor, "image_token", "[IMG]")
+        vc = getattr(hf_config, "vision_config", None)
+        patch_size = getattr(_processor, "patch_size", getattr(vc, "patch_size", 14))
+        merge_size = getattr(
+            _processor,
+            "spatial_merge_size",
+            getattr(
+                hf_config, "spatial_merge_size", getattr(vc, "spatial_merge_size", 2)
+            ),
+        )
+        self._merged_patch = patch_size * merge_size
+        img_proc = getattr(_processor, "image_processor", None)
+        img_size = getattr(img_proc, "size", None)
+        self._longest_edge = getattr(
+            img_size, "longest_edge", getattr(vc, "image_size", 1540)
+        )
         self.mm_tokens = MultimodalSpecialTokens(
             image_token=self.image_token,
             image_token_id=self.IM_TOKEN_ID,

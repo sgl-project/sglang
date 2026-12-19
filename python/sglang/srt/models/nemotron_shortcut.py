@@ -38,6 +38,7 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_conv_dim,
     gdp_key_dim,
     gdp_value_dim,
+    parse_hybrid_layer_pattern_to_shortcut,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.dp_attention import (
@@ -286,6 +287,8 @@ class NemotronShortcutGDPMixer(nn.Module):
         """g.clamp_min(-c) applied through a: the kernels form
         g = -exp(A_log) * softplus(a + dt_bias), so g >= -c is exactly
         a <= log(expm1(c * exp(-A_log))) - dt_bias."""
+        if self.g_clamp_value is None:
+            return a
         bound = torch.expm1(self.g_clamp_value * torch.exp(-self.A_log))
         upper = torch.log(bound.clamp_min(torch.finfo(torch.float32).tiny))
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
@@ -361,15 +364,18 @@ class NemotronShortcutAttention(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("o_proj", prefix),
         )
-        # SDSA: the indexer's one-head query/key pick each query's top-k keys
-        # (layers/attention/sdsa_backend.py).
-        self.indexer = (
-            NemotronShortcutIndexer(
+        # SDSA (1-head) or Mistral Large 5 DSA (multi-head FP8 indexer).
+        self.indexer_type = getattr(config, "indexer_type", "sdsa")
+        if not use_sdsa:
+            self.indexer = None
+        elif self.indexer_type == "dsa":
+            self.indexer = MistralLarge5Indexer(
                 config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
             )
-            if use_sdsa
-            else None
-        )
+        else:
+            self.indexer = NemotronShortcutIndexer(
+                config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
+            )
         self.attn = RadixAttention(
             self.num_heads,
             self.head_dim,
@@ -385,6 +391,8 @@ class NemotronShortcutAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.indexer is None:
+            out = self.attn(q, k, v, forward_batch)
+        elif self.indexer_type == "dsa":
             out = self.attn(q, k, v, forward_batch)
         else:
             index_q, _ = self.indexer.q_proj(hidden_states)
@@ -420,6 +428,58 @@ class NemotronShortcutIndexer(nn.Module):
         )
 
 
+class MistralLarge5Indexer(nn.Module):
+    """Multi-head DSA indexer for Mistral Large 5 / NemoChonk checkpoints
+    (`q_input_norm`, `wq_b`, `wk`, `k_norm`, `weights_proj`)."""
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ):
+        super().__init__()
+        self.n_heads = int(config.index_n_heads)
+        self.head_dim = int(config.index_head_dim)
+        norm_eps = float(getattr(config, "indexer_norm_eps", 1e-6))
+        self.q_input_norm = nn.LayerNorm(config.hidden_size, eps=norm_eps)
+        self.k_norm = nn.LayerNorm(self.head_dim, eps=norm_eps)
+        self.wq_b = ReplicatedLinear(
+            config.hidden_size,
+            self.n_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("wq_b", prefix),
+        )
+        self.wk = ReplicatedLinear(
+            config.hidden_size,
+            self.head_dim,
+            bias=False,
+            quant_config=None,
+            prefix=add_prefix("wk", prefix),
+        )
+        self.weights_proj = ReplicatedLinear(
+            config.hidden_size,
+            self.n_heads,
+            bias=False,
+            quant_config=None,
+            prefix=add_prefix("weights_proj", prefix),
+        )
+        self.softmax_scale = (self.n_heads**-0.5) * (self.head_dim**-0.5)
+
+    def forward(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute NoPE DSA indexer query, normalized key, and per-head weights."""
+        q, _ = self.wq_b(self.q_input_norm(hidden_states))
+        q = q.view(-1, self.n_heads, self.head_dim)
+        k, _ = self.wk(hidden_states)
+        k = self.k_norm(k)
+        weights, _ = self.weights_proj(hidden_states)
+        weights = weights.float() * self.softmax_scale
+        return q, k, weights
+
+
 def route_logit_space(
     *,
     hidden_states: torch.Tensor,
@@ -433,6 +493,24 @@ def route_logit_space(
     logits = gating_output.float()
     topk_ids = torch.topk(logits + bias, k=topk, dim=-1, sorted=False)[1]
     topk_weights = logits.gather(1, topk_ids).sigmoid()
+    if renormalize:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return topk_weights, topk_ids.to(torch.int32)
+
+
+def route_score_space(
+    *,
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    bias: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select topk(sigmoid(logits) + bias), weight by the unbiased sigmoid
+    scores (routed_scaling_factor is applied by the caller)."""
+    scores = gating_output.float().sigmoid()
+    topk_ids = torch.topk(scores + bias, k=topk, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(1, topk_ids)
     if renormalize:
         topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
     return topk_weights, topk_ids.to(torch.int32)
@@ -496,7 +574,12 @@ class NemotronShortcutMoE(nn.Module):
             renormalize=config.num_experts_per_tok > 1,
             scoring_func="sigmoid",
             custom_routing_function=functools.partial(
-                route_logit_space, bias=self.gate.e_score_correction_bias
+                (
+                    route_score_space
+                    if getattr(config, "moe_router_bias_space", "logit") == "score"
+                    else route_logit_space
+                ),
+                bias=self.gate.e_score_correction_bias,
             ),
             routed_scaling_factor=self.routed_scaling_factor,
             apply_routed_scaling_factor_on_output=(
@@ -813,6 +896,18 @@ class NemotronShortcutModel(nn.Module):
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+
+        tc = getattr(config, "text_config", config)
+        return ModelConfigForExpertLocation(
+            num_layers=tc.num_hidden_layers,
+            num_logical_experts=tc.n_routed_experts,
+            num_groups=getattr(tc, "n_group", 1) or 1,
+        )
+
+
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(
@@ -828,7 +923,10 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         self.config = config
         self.text_config = text_config
         self.quant_config = quant_config
-        self.has_vision = not config.language_model_only
+        self.has_vision = (
+            not getattr(config, "language_model_only", False)
+            and getattr(config, "vision_config", None) is not None
+        )
         self.model = NemotronShortcutModel(
             text_config,
             quant_config,
@@ -1106,8 +1204,347 @@ def warn_unloaded_params(params_dict, loaded) -> None:
         )
 
 
+_ML5_GDP_IN_PROJ_ORDER = (
+    "attention.wo_gate.weight",
+    "attention.wv.weight",
+    "attention.wk.weight",
+    "attention.wq.weight",
+    "attention.w_beta.weight",
+    "attention.w_decay.weight",
+)
+_ML5_GDP_CONV_ORDER = (
+    "attention.v_conv1d.weight",
+    "attention.k_conv1d.weight",
+    "attention.q_conv1d.weight",
+)
+
+
+def map_ml5_weight_to_nemotron_shortcut(
+    raw_name: str,
+    sublayer_to_layer: list[int],
+    layer_types: list[str],
+) -> Optional[str]:
+    """Map a Mistral Large 5 / NemoChonk consolidated Megatron weight name to
+    its `NemotronShortcutForConditionalGeneration` parameter name.
+
+    Returns `None` for MTP weights (loaded separately by the draft worker) and
+    returns a synthetic `...__gdp_in_proj.<part>` / `...__gdp_conv.<part>` key
+    for split GDP projections that must be concatenated into `mixer.in_proj` /
+    `mixer.conv1d`.
+    """
+    if raw_name.startswith("mtp_") or ".image_tokens_fake_quantizer" in raw_name:
+        return None
+    if raw_name in ("tok_embeddings.weight", "mm_embeddings.tok_embeddings.weight"):
+        return "model.language_model.embed_tokens.weight"
+    if raw_name == "norm.weight":
+        return "model.language_model.norm.weight"
+    if raw_name == "output.weight":
+        return "lm_head.weight"
+    if raw_name == "wide_residual_readout.read_logit":
+        return "model.language_model.residual_readout.logit"
+    if raw_name.startswith("vision_encoder."):
+        return "model.vision_tower." + raw_name.removeprefix("vision_encoder.")
+    if raw_name == "pre_mm_projector_norm.weight":
+        return "model.multi_modal_projector.norm.weight"
+    if raw_name.startswith("patch_merger."):
+        return "model.multi_modal_projector." + raw_name
+    if raw_name.startswith("vision_language_adapter.w_in."):
+        return "model.multi_modal_projector.linear_1." + raw_name.removeprefix(
+            "vision_language_adapter.w_in."
+        )
+    if raw_name.startswith("vision_language_adapter.w_out."):
+        return "model.multi_modal_projector.linear_2." + raw_name.removeprefix(
+            "vision_language_adapter.w_out."
+        )
+
+    if not raw_name.startswith("layers."):
+        raise KeyError(f"Unrecognized Mistral Large 5 weight name: {raw_name}")
+
+    _, sub_str, rest = raw_name.split(".", 2)
+    sub_idx = int(sub_str)
+    ns_idx = sublayer_to_layer[sub_idx]
+    lt = layer_types[ns_idx]
+    prefix = f"model.language_model.layers.{ns_idx}"
+
+    # Normalize `.qscale_weight` -> `.weight_scale_inv` for MXFP8 linear layers
+    if rest.endswith(".qscale_weight"):
+        rest = rest.removesuffix(".qscale_weight") + ".weight_scale_inv"
+
+    if lt == "mlp":
+        if rest == "ffn_norm.weight":
+            return f"{prefix}.input_layernorm.weight"
+        if rest == "ffn_connection.reader.read_logit":
+            return f"{prefix}.residual_connection.read_logit"
+        if rest == "ffn_connection.writer.write_logit":
+            return f"{prefix}.residual_connection.write_logit"
+        if rest == "ffn_connection.writer.discount.retention_logit":
+            return f"{prefix}.residual_connection.retention_logit"
+        if rest.startswith("ffn.ffn.w1."):
+            return f"{prefix}.mlp.up_proj." + rest.removeprefix("ffn.ffn.w1.")
+        if rest.startswith("ffn.ffn.w2."):
+            return f"{prefix}.mlp.down_proj." + rest.removeprefix("ffn.ffn.w2.")
+        raise KeyError(f"Unmapped Mistral Large 5 MLP weight: {raw_name}")
+
+    # Wide residual & norms for linear_attention / shortcut_moe_{gdp,attn}
+    is_shortcut = lt in MOE_LAYER_TYPES
+    attn_conn = "mixer_residual_connection" if is_shortcut else "residual_connection"
+    if rest == "attention_norm.weight":
+        return f"{prefix}.input_layernorm.weight"
+    if rest == "attention_connection.reader.read_logit":
+        return f"{prefix}.{attn_conn}.read_logit"
+    if rest == "attention_connection.writer.write_logit":
+        return f"{prefix}.{attn_conn}.write_logit"
+    if rest == "attention_connection.writer.discount.retention_logit":
+        return f"{prefix}.{attn_conn}.retention_logit"
+
+    if is_shortcut:
+        if rest == "shortcut_moe_reader.read_logit":
+            return f"{prefix}.shortcut_read.logit"
+        if rest == "shortcut_moe_pre_norm.weight":
+            return f"{prefix}.shortcut_input_layernorm.weight"
+        if rest == "ffn_norm.weight":
+            return f"{prefix}.pre_moe_layernorm.weight"
+        if rest == "ffn_connection.reader.read_logit":
+            return f"{prefix}.moe_residual_connection.read_logit"
+        if rest == "ffn_connection.writer.write_logit":
+            return f"{prefix}.moe_residual_connection.write_logit"
+        if rest == "ffn_connection.writer.discount.retention_logit":
+            return f"{prefix}.moe_residual_connection.retention_logit"
+        if rest == "gate.weight":
+            return f"{prefix}.moe.gate.weight"
+        if rest == "router_biases":
+            return f"{prefix}.moe.gate.e_score_correction_bias"
+        if rest.startswith("routed_expert_down_proj."):
+            return f"{prefix}.moe.fc1_latent_proj." + rest.removeprefix(
+                "routed_expert_down_proj."
+            )
+        if rest.startswith("routed_expert_norm."):
+            return f"{prefix}.moe.fc2_norm." + rest.removeprefix("routed_expert_norm.")
+        if rest.startswith("routed_expert_up_proj."):
+            return f"{prefix}.moe.fc2_latent_proj." + rest.removeprefix(
+                "routed_expert_up_proj."
+            )
+        if rest.startswith("shared_experts.w1."):
+            return f"{prefix}.moe.shared_experts.up_proj." + rest.removeprefix(
+                "shared_experts.w1."
+            )
+        if rest.startswith("shared_experts.w2."):
+            return f"{prefix}.moe.shared_experts.down_proj." + rest.removeprefix(
+                "shared_experts.w2."
+            )
+        if rest.startswith("experts."):
+            _, exp_id, exp_rest = rest.split(".", 2)
+            if exp_rest.endswith(".weight_scale"):
+                exp_rest = exp_rest + "_inv"
+            if exp_rest.startswith("w1."):
+                return (
+                    f"{prefix}.moe.experts.{exp_id}.up_proj."
+                    + exp_rest.removeprefix("w1.")
+                )
+            if exp_rest.startswith("w2."):
+                return (
+                    f"{prefix}.moe.experts.{exp_id}.down_proj."
+                    + exp_rest.removeprefix("w2.")
+                )
+            raise KeyError(f"Unmapped Mistral Large 5 expert weight: {raw_name}")
+
+    # GDP mixer weights
+    if lt in GDP_LAYER_TYPES:
+        if rest in _ML5_GDP_IN_PROJ_ORDER:
+            return f"{prefix}.mixer.__gdp_in_proj.{rest}"
+        if rest in _ML5_GDP_CONV_ORDER:
+            return f"{prefix}.mixer.__gdp_conv.{rest}"
+        if rest == "attention.decay.A_log":
+            return f"{prefix}.mixer.A_log"
+        if rest == "attention.decay.dt_bias":
+            return f"{prefix}.mixer.dt_bias"
+        if rest == "attention.o_norm.weight":
+            return f"{prefix}.mixer.norm.weight"
+        if rest.startswith("attention.wo."):
+            return f"{prefix}.mixer.out_proj." + rest.removeprefix("attention.wo.")
+        raise KeyError(f"Unmapped Mistral Large 5 GDP weight: {raw_name}")
+
+    # DSA sparse attention weights
+    if rest.startswith("attention.wq."):
+        return f"{prefix}.self_attn.q_proj." + rest.removeprefix("attention.wq.")
+    if rest.startswith("attention.wk."):
+        return f"{prefix}.self_attn.k_proj." + rest.removeprefix("attention.wk.")
+    if rest.startswith("attention.wv."):
+        return f"{prefix}.self_attn.v_proj." + rest.removeprefix("attention.wv.")
+    if rest.startswith("attention.wo."):
+        return f"{prefix}.self_attn.o_proj." + rest.removeprefix("attention.wo.")
+    if rest.startswith("attention.indexer."):
+        return f"{prefix}.self_attn.indexer." + rest.removeprefix("attention.indexer.")
+
+    raise KeyError(f"Unmapped Mistral Large 5 weight: {raw_name}")
+
+
 class Nemotron4ForConditionalGeneration(NemotronShortcutForConditionalGeneration):
     """The checkpoint's architecture name."""
 
 
-EntryClass = [Nemotron4ForConditionalGeneration]
+class MistralLarge5ForConditionalGeneration(NemotronShortcutForConditionalGeneration):
+    """Mistral Large 5 / NemoChonk consolidated Megatron-format wrapper over
+    `NemotronShortcutForConditionalGeneration`."""
+
+    @staticmethod
+    def _quantize_bf16_to_mxfp8(
+        weight: torch.Tensor, scale_f32: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert a Mistral consolidated BF16 weight + FP32 block-32 scale into
+        FP8 E4M3 weight + UE8M0 uint8 scale_inv."""
+        if scale_f32.dtype == torch.uint8:
+            e8m0 = scale_f32
+            scale = (scale_f32.to(torch.int32) << 23).view(torch.float32)
+        else:
+            scale = scale_f32.float()
+            e8m0 = ((scale.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+        m, n = scale.shape
+        bm, bn = weight.shape[0] // m, weight.shape[1] // n
+        scaled = (
+            weight.float().view(m, bm, n, bn) / scale.view(m, 1, n, 1)
+        ).reshape_as(weight)
+        finfo = torch.finfo(torch.float8_e4m3fn)
+        qweight = scaled.clamp(finfo.min, finfo.max).to(torch.float8_e4m3fn)
+        return qweight, e8m0
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        layer_types, sublayer_to_layer = parse_hybrid_layer_pattern_to_shortcut(
+            self.text_config.hybrid_layer_pattern
+        )
+        params_dict = dict(self.named_parameters())
+        pending_in_proj: dict[str, dict[str, torch.Tensor]] = {}
+        pending_conv: dict[str, dict[str, torch.Tensor]] = {}
+        pending_bf16: dict[str, torch.Tensor] = {}
+        pending_qscale: dict[str, torch.Tensor] = {}
+
+        def _is_fp8_target(layer_prefix: str) -> bool:
+            p = params_dict.get(f"{layer_prefix}.weight")
+            if p is None and ".self_attn." in layer_prefix:
+                for qkv_name in ("q_proj", "k_proj", "v_proj"):
+                    if layer_prefix.endswith(f".{qkv_name}"):
+                        p = params_dict.get(
+                            layer_prefix[: -len(qkv_name)] + "qkv_proj.weight"
+                        )
+                        break
+            return p is not None and p.dtype == torch.float8_e4m3fn
+
+        def _adapted_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            for raw_name, tensor in weights:
+                mapped = map_ml5_weight_to_nemotron_shortcut(
+                    raw_name, sublayer_to_layer, layer_types
+                )
+                if mapped is None:
+                    continue
+                if ".__gdp_in_proj." in mapped:
+                    base, part = mapped.split(".__gdp_in_proj.", 1)
+                    # Mistral checkpoints pack GDP wv/wk/w_beta head-major [H, n_hh, D];
+                    # NemotronShortcutGDPMixer expects householder-major [n_hh, H, D].
+                    n_hh = self.text_config.gdp_num_householder
+                    if n_hh > 1 and part in (
+                        "attention.wv.weight",
+                        "attention.wk.weight",
+                        "attention.w_beta.weight",
+                    ):
+                        n_heads = self.text_config.gdp_num_heads
+                        tensor = (
+                            tensor.view(n_heads, n_hh, -1, *tensor.shape[1:])
+                            .transpose(0, 1)
+                            .contiguous()
+                            .reshape(tensor.shape)
+                        )
+                    bucket = pending_in_proj.setdefault(base, {})
+                    bucket[part] = tensor
+                    if len(bucket) == len(_ML5_GDP_IN_PROJ_ORDER):
+                        fused = torch.cat(
+                            [bucket[k] for k in _ML5_GDP_IN_PROJ_ORDER], dim=0
+                        )
+                        del pending_in_proj[base]
+                        yield f"{base}.in_proj.weight", fused
+                    continue
+                if ".__gdp_conv." in mapped:
+                    base, part = mapped.split(".__gdp_conv.", 1)
+                    n_hh = self.text_config.gdp_num_householder
+                    if n_hh > 1 and part in (
+                        "attention.v_conv1d.weight",
+                        "attention.k_conv1d.weight",
+                    ):
+                        n_heads = self.text_config.gdp_num_heads
+                        tensor = (
+                            tensor.view(n_heads, n_hh, -1, *tensor.shape[1:])
+                            .transpose(0, 1)
+                            .contiguous()
+                            .reshape(tensor.shape)
+                        )
+                    bucket = pending_conv.setdefault(base, {})
+                    bucket[part] = tensor
+                    if len(bucket) == len(_ML5_GDP_CONV_ORDER):
+                        fused = torch.cat(
+                            [bucket[k] for k in _ML5_GDP_CONV_ORDER], dim=0
+                        ).unsqueeze(1)
+                        del pending_conv[base]
+                        yield f"{base}.conv1d.weight", fused
+                    continue
+
+                layer_prefix, _, leaf = mapped.rpartition(".")
+                if leaf == "weight_scale_inv" and raw_name.endswith(".qscale_weight"):
+                    if not _is_fp8_target(layer_prefix):
+                        continue
+                    if layer_prefix in pending_bf16:
+                        qweight, e8m0 = self._quantize_bf16_to_mxfp8(
+                            pending_bf16.pop(layer_prefix), tensor
+                        )
+                        yield f"{layer_prefix}.weight", qweight
+                        yield f"{layer_prefix}.weight_scale_inv", e8m0
+                    else:
+                        pending_qscale[layer_prefix] = tensor
+                    continue
+                if (
+                    leaf == "weight"
+                    and tensor.dtype == torch.bfloat16
+                    and _is_fp8_target(layer_prefix)
+                ):
+                    if layer_prefix in pending_qscale:
+                        qweight, e8m0 = self._quantize_bf16_to_mxfp8(
+                            tensor, pending_qscale.pop(layer_prefix)
+                        )
+                        yield f"{layer_prefix}.weight", qweight
+                        yield f"{layer_prefix}.weight_scale_inv", e8m0
+                    else:
+                        pending_bf16[layer_prefix] = tensor
+                    continue
+
+                if (
+                    ".moe.experts." in mapped
+                    and mapped.endswith(".weight_scale_inv")
+                    and tensor.dtype == torch.uint8
+                ):
+                    moe_prefix = mapped.split(".moe.experts.", 1)[0] + ".moe.experts"
+                    target_name = (
+                        f"{moe_prefix}.w13_weight_scale_inv"
+                        if ".up_proj." in mapped
+                        else f"{moe_prefix}.w2_weight_scale_inv"
+                    )
+                    target_param = params_dict.get(target_name)
+                    if (
+                        target_param is not None
+                        and target_param.dtype == torch.float8_e8m0fnu
+                    ):
+                        tensor = tensor.view(torch.float8_e8m0fnu)
+                yield mapped, tensor
+
+            if pending_in_proj or pending_conv:
+                raise ValueError(
+                    "Incomplete Mistral Large 5 GDP weights: "
+                    f"in_proj={list(pending_in_proj)}, conv={list(pending_conv)}"
+                )
+            for layer_prefix, bf16_w in pending_bf16.items():
+                yield f"{layer_prefix}.weight", bf16_w
+
+        super().load_weights(_adapted_weights())
+
+
+EntryClass = [
+    Nemotron4ForConditionalGeneration,
+    MistralLarge5ForConditionalGeneration,
+]

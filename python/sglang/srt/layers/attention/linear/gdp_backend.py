@@ -95,6 +95,17 @@ def gdp_prefill_flashinfer(
     query_start_loc: torch.Tensor,
     backend: str,
 ) -> torch.Tensor:
+    if backend == "torch":
+        return gdp_prefill_torch(
+            query=query,
+            key=key,
+            value=value,
+            alpha=alpha,
+            beta=beta,
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            query_start_loc=query_start_loc,
+        )
     """FlashInfer ``chunk_gated_delta_product``; reads and writes the pool
     slots in place."""
     from flashinfer import chunk_gated_delta_product
@@ -195,17 +206,290 @@ def gdp_verify_flashinfer(
     return out.view(num_tokens, num_heads, head_v_dim)
 
 
+def _gdp_step_torch(
+    S: torch.Tensor,
+    q_n: torch.Tensor,
+    k_n: torch.Tensor,
+    v_f: torch.Tensor,
+    alpha_f: torch.Tensor,
+    beta_f: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One Gated DeltaProduct token update in FP32.
+    S: [B, H, V, K], q_n: [B, H, K], k_n: [B, n, H, K], v_f: [B, n, H, V],
+    alpha_f: [B, H] (linear-space decay exp(log_alpha) in (0, 1]), beta_f: [B, n, H].
+    """
+    S = S * alpha_f.unsqueeze(-1).unsqueeze(-1)
+    n = k_n.shape[1]
+    for j in range(n):
+        kj = k_n[:, j]  # [B, H, K]
+        vj = v_f[:, j]  # [B, H, V]
+        bj = beta_f[:, j].unsqueeze(-1)  # [B, H, 1]
+        kv_mem = torch.einsum("bhvk,bhk->bhv", S, kj)
+        delta = (vj - kv_mem) * bj
+        S = S + delta.unsqueeze(-1) * kj.unsqueeze(-2)
+    out = torch.einsum("bhvk,bhk->bhv", S, q_n)
+    return S, out
+
+
+def _get_gdp_decode_triton_kernel():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _gdp_decode_kernel(
+        Q_ptr,
+        K_ptr,
+        V_ptr,
+        A_ptr,
+        B_ptr,
+        A_log_ptr,
+        dt_bias_ptr,
+        S_ptr,
+        idx_ptr,
+        Out_ptr,
+        stride_qb,
+        stride_qh,
+        stride_kb,
+        stride_kn,
+        stride_kh,
+        stride_vb,
+        stride_vn,
+        stride_vh,
+        stride_ab,
+        stride_ah,
+        stride_bb,
+        stride_bn,
+        stride_bh,
+        stride_ss,
+        stride_sh,
+        stride_sv,
+        stride_ob,
+        stride_oh,
+        N_HH: tl.constexpr,
+        HK: tl.constexpr,
+        HV: tl.constexpr,
+        Q_SCALE: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_h = tl.program_id(1)
+
+        offs_v = tl.arange(0, HV)
+        offs_k = tl.arange(0, HK)
+        out_ptrs = Out_ptr + pid_b * stride_ob + pid_h * stride_oh + offs_v
+
+        slot = tl.load(idx_ptr + pid_b).to(tl.int64)
+        if slot < 0:
+            tl.store(
+                out_ptrs, tl.zeros((HV,), dtype=tl.float32).to(Out_ptr.dtype.element_ty)
+            )
+            return
+
+        a_val = tl.load(A_ptr + pid_b * stride_ab + pid_h * stride_ah).to(tl.float32)
+        a_log = tl.load(A_log_ptr + pid_h).to(tl.float32)
+        dt_b = tl.load(dt_bias_ptr + pid_h).to(tl.float32)
+        x_sp = a_val + dt_b
+        sp = tl.where(x_sp > 20.0, x_sp, tl.log(1.0 + tl.exp(x_sp)))
+        alpha = tl.exp(-tl.exp(a_log) * sp)
+
+        s_ptrs = (
+            S_ptr
+            + slot * stride_ss
+            + pid_h * stride_sh
+            + offs_v[:, None] * stride_sv
+            + offs_k[None, :]
+        )
+        S = tl.load(s_ptrs).to(tl.float32) * alpha
+
+        for j in tl.static_range(N_HH):
+            kj = tl.load(
+                K_ptr + pid_b * stride_kb + j * stride_kn + pid_h * stride_kh + offs_k
+            ).to(tl.float32)
+            k_norm = tl.maximum(tl.sqrt(tl.sum(kj * kj, axis=0)), 1e-12)
+            kj = kj / k_norm
+            vj = tl.load(
+                V_ptr + pid_b * stride_vb + j * stride_vn + pid_h * stride_vh + offs_v
+            ).to(tl.float32)
+            bj_raw = tl.load(
+                B_ptr + pid_b * stride_bb + j * stride_bn + pid_h * stride_bh
+            ).to(tl.float32)
+            bj = tl.sigmoid(bj_raw)
+            kv_mem = tl.sum(S * kj[None, :], axis=1)
+            delta = (vj - kv_mem) * bj
+            S = S + delta[:, None] * kj[None, :]
+
+        q = tl.load(Q_ptr + pid_b * stride_qb + pid_h * stride_qh + offs_k).to(
+            tl.float32
+        )
+        q_norm = tl.maximum(tl.sqrt(tl.sum(q * q, axis=0)), 1e-12)
+        q = (q / q_norm) * Q_SCALE
+        out = tl.sum(S * q[None, :], axis=1)
+
+        tl.store(s_ptrs, S.to(S_ptr.dtype.element_ty))
+        tl.store(out_ptrs, out.to(Out_ptr.dtype.element_ty))
+
+    return _gdp_decode_kernel
+
+
+_GDP_DECODE_TRITON_KERNEL = None
+
+
+def gdp_decode_triton(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """CUDA-graph-safe fused Triton kernel for GDP decode (no host syncs)."""
+    global _GDP_DECODE_TRITON_KERNEL
+    if _GDP_DECODE_TRITON_KERNEL is None:
+        _GDP_DECODE_TRITON_KERNEL = _get_gdp_decode_triton_kernel()
+
+    bsz, n_hh, num_heads, head_k_dim = key.shape
+    head_v_dim = value.shape[-1]
+    q = query.contiguous()
+    k = key.contiguous()
+    v = value.contiguous()
+    a_c = a.view(bsz, num_heads).contiguous()
+    b_c = b.view(bsz, n_hh, num_heads).contiguous()
+    out = torch.empty(
+        (bsz, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    _GDP_DECODE_TRITON_KERNEL[(bsz, num_heads)](
+        q,
+        k,
+        v,
+        a_c,
+        b_c,
+        layer.A_log,
+        layer.dt_bias,
+        ssm_states,
+        cache_indices,
+        out,
+        q.stride(0),
+        q.stride(1),
+        k.stride(0),
+        k.stride(1),
+        k.stride(2),
+        v.stride(0),
+        v.stride(1),
+        v.stride(2),
+        a_c.stride(0),
+        a_c.stride(1),
+        b_c.stride(0),
+        b_c.stride(1),
+        b_c.stride(2),
+        ssm_states.stride(0),
+        ssm_states.stride(1),
+        ssm_states.stride(2),
+        out.stride(0),
+        out.stride(1),
+        N_HH=n_hh,
+        HK=head_k_dim,
+        HV=head_v_dim,
+        Q_SCALE=float(head_k_dim**-0.5),
+        num_warps=4,
+    )
+    return out
+
+
+def gdp_decode_torch(
+    *,
+    layer: RadixLinearAttention,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    """Pure PyTorch fallback for GDP decode on GPUs without FlashInfer Cake GDP (e.g. SM120)."""
+    import torch.nn.functional as F
+
+    bsz, num_heads, head_k_dim = query.shape
+    head_v_dim = value.shape[-1]
+    out = torch.zeros(
+        (bsz, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    valid = cache_indices >= 0
+    if not valid.any():
+        return out
+    idx = cache_indices[valid].long()
+    S = ssm_states[idx].float()
+    q_n = F.normalize(query[valid].float(), p=2, dim=-1) * (head_k_dim**-0.5)
+    k_n = F.normalize(key[valid].float(), p=2, dim=-1)
+    v_f = value[valid].float()
+    alpha_f = torch.exp(
+        -torch.exp(layer.A_log.float())
+        * F.softplus(a[valid].float() + layer.dt_bias.float())
+    )
+    beta_f = torch.sigmoid(b[valid].float().view(-1, key.shape[1], num_heads))
+    S_new, o_f = _gdp_step_torch(S, q_n, k_n, v_f, alpha_f, beta_f)
+    ssm_states[idx] = S_new.to(ssm_states.dtype)
+    out[valid] = o_f.to(query.dtype)
+    return out
+
+
+def gdp_prefill_torch(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Pure PyTorch fallback for GDP prefill on GPUs without FlashInfer Cake/cuDNN GDP."""
+    import torch.nn.functional as F
+
+    num_tokens, num_heads, head_k_dim = query.shape
+    head_v_dim = value.shape[-1]
+    out = torch.zeros(
+        (num_tokens, num_heads, head_v_dim), dtype=query.dtype, device=query.device
+    )
+    q_all = F.normalize(query.float(), p=2, dim=-1) * (head_k_dim**-0.5)
+    k_all = F.normalize(key.float(), p=2, dim=-1)
+    v_all = value.float()
+    g_all = alpha.float().view(num_tokens, num_heads)
+    b_all = beta.float().view(num_tokens, key.shape[1], num_heads)
+    cu = query_start_loc.tolist()
+    slots = cache_indices.tolist()
+    for req_i in range(len(cu) - 1):
+        s0, s1 = cu[req_i], cu[req_i + 1]
+        slot = slots[req_i]
+        if s1 <= s0 or slot < 0:
+            continue
+        S = ssm_states[slot : slot + 1].float()
+        for t in range(s0, s1):
+            S, o_t = _gdp_step_torch(
+                S,
+                q_all[t : t + 1],
+                k_all[t : t + 1],
+                v_all[t : t + 1],
+                g_all[t : t + 1],
+                b_all[t : t + 1],
+            )
+            out[t] = o_t[0].to(query.dtype)
+        ssm_states[slot : slot + 1] = S.to(ssm_states.dtype)
+    return out
+
+
 def _gdp_prefill_backend(device: torch.device) -> str:
     """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    parts, Cake on SM90, and a PyTorch reference fallback on other GPUs (e.g. SM120)."""
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
     if major == 9:
         return "cake"
-    raise NotImplementedError(
-        f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
-    )
+    return "torch"
 
 
 class GDPTrackPlan(msgspec.Struct, frozen=True):
@@ -384,16 +668,33 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
-            layer=layer,
-            query=query,
-            key=key,
-            value=value,
-            a=a,
-            b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-        )
+        if self.prefill_backend == "torch":
+            _use_triton = (
+                query.is_cuda
+                and (query.shape[-1] & (query.shape[-1] - 1) == 0)
+                and (value.shape[-1] & (value.shape[-1] - 1) == 0)
+            )
+            out = (gdp_decode_triton if _use_triton else gdp_decode_torch)(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+        else:
+            out = gdp_decode_flashinfer(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
