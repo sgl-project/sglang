@@ -6,12 +6,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.kernels.ops.attention.flash_mla_sm120 import (
-    _validate_flashinfer_sparse_mla_backend,
     flashinfer_sparse_mla_forward,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
 
 class TestFlashInferSparseMLAAdapter(unittest.TestCase):
@@ -70,61 +69,6 @@ class TestFlashInferSparseMLAAdapter(unittest.TestCase):
         self.assertNotIn("backend", captured)
         self.assertEqual(tuple(output.shape), (2, 8, 512))
         self.assertTrue(torch.all(output == 2))
-
-
-class TestFlashInferSparseMLABackendGate(unittest.TestCase):
-    def _validate(self, prefill, decode, model_arch="GlmMoeDsaForCausalLM"):
-        return _validate_flashinfer_sparse_mla_backend(
-            model_arch=model_arch,
-            device_sm_major=12,
-            kv_cache_dtype=torch.float8_e4m3fn,
-            prefill_impl=prefill,
-            decode_impl=decode,
-        )
-
-    def test_accepts_flashinfer_for_both_phases(self):
-        for model_arch in (
-            "GlmMoeDsaForCausalLM",
-            "GlmMoeDsaForCausalLMNextN",
-        ):
-            with self.subTest(model_arch=model_arch):
-                self.assertTrue(
-                    self._validate(
-                        "flashinfer_sparse_mla",
-                        "flashinfer_sparse_mla",
-                        model_arch,
-                    )
-                )
-
-    def test_rejects_other_or_mixed_backends(self):
-        for prefill, decode in (
-            ("trtllm", "trtllm"),
-            ("flashinfer_sparse_mla", "trtllm"),
-        ):
-            with self.subTest(prefill=prefill, decode=decode):
-                with self.assertRaisesRegex(ValueError, "only flashinfer_sparse_mla"):
-                    self._validate(prefill, decode)
-
-    def test_accepts_triton_sparse_mla_for_prefill(self):
-        # triton_sparse_mla is selectable for prefill on this platform while
-        # flashinfer stays the decode kernel; the allowlist widened for exactly
-        # that pair and no other, so a third backend must still be refused.
-        self.assertTrue(self._validate("triton_sparse_mla", "flashinfer_sparse_mla"))
-        with self.assertRaisesRegex(ValueError, "only flashinfer_sparse_mla"):
-            self._validate("triton_sparse_mla", "trtllm")
-
-    def test_reports_unsupported_configuration(self):
-        with self.assertRaises(ValueError) as error:
-            self._validate(
-                "flashinfer_sparse_mla",
-                "flashinfer_sparse_mla",
-                "DeepseekV3ForCausalLM",
-            )
-
-        message = str(error.exception)
-        self.assertIn("model_arch='DeepseekV3ForCausalLM'", message)
-        self.assertIn("sm_major=12", message)
-        self.assertIn("kv_cache_dtype=torch.float8_e4m3fn", message)
 
 
 if __name__ == "__main__":

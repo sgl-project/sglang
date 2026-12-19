@@ -26,15 +26,22 @@ class TestBootstrapAddrValidation(CustomTestCase):
         manager._empty_bootstrap_allowlist_error_logged = False
         manager._empty_bootstrap_allowlist_log_lock = threading.Lock()
         manager.prefill_info_table = {}
-        manager.kv_args = SimpleNamespace(page_size=16, state_types=[])
+        manager.kv_args = SimpleNamespace(
+            page_size=16, state_types=[], watermark_policy=None
+        )
         manager.kv_cache_dtype_str = "auto"
         manager.kv_layout = None
+        manager.spec_kv_layout = None
         manager.dsv41_spec_layout = None
+        manager.transfer_backend = None
         manager.attn_tp_size = 1
         manager.attn_cp_size = 1
         manager.dcp_size = 1
+        manager.pp_size = 1
+        manager.pp_rank = 0
         manager.is_mla_backend = False
         manager.is_hybrid_mla_backend = False
+        manager._check_prefill_state_entries = Mock()
         manager._resolve_rank_mapping = Mock()
         return manager
 
@@ -145,15 +152,19 @@ class TestBootstrapAddrValidation(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             metrics_reporter=SimpleNamespace(enable_metrics=False)
         )
-        queue._ensure_retry_count = {}
         queue._ensure_last_attempt_time = {}
-        decode_req = SimpleNamespace(req=SimpleNamespace(), kv_receiver=None)
+        decode_req = SimpleNamespace(
+            req=SimpleNamespace(),
+            kv_receiver=Mock(),
+            awaiting_prefill_dp_rank=True,
+            prefill_info_attempts=0,
+        )
 
-        ready, remaining = queue._ensure_prefill_info({"attacker:8998": [decode_req]})
+        ready = queue._ensure_prefill_info({"attacker:8998": [decode_req]})
 
         self.assertEqual(ready, {})
-        self.assertEqual(remaining, [])
-        self.assertEqual(queue._ensure_retry_count, {})
+        self.assertFalse(decode_req.awaiting_prefill_dp_rank)
+        self.assertEqual(decode_req.prefill_info_attempts, 0)
         self.assertEqual(queue._ensure_last_attempt_time, {})
         prepare_abort.assert_called_once_with(
             decode_req.req,
@@ -168,22 +179,31 @@ class TestBootstrapAddrValidation(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             metrics_reporter=SimpleNamespace(enable_metrics=False)
         )
-        queue._ensure_retry_count = {}
         queue._ensure_last_attempt_time = {}
         queue._max_ensure_retries = 15
         queue._ensure_retry_interval = 1.0
         requests = [
-            SimpleNamespace(req=SimpleNamespace(), kv_receiver=None),
-            SimpleNamespace(req=SimpleNamespace(), kv_receiver=None),
+            SimpleNamespace(
+                req=SimpleNamespace(),
+                kv_receiver=Mock(),
+                awaiting_prefill_dp_rank=True,
+                prefill_info_attempts=0,
+            ),
+            SimpleNamespace(
+                req=SimpleNamespace(),
+                kv_receiver=Mock(),
+                awaiting_prefill_dp_rank=True,
+                prefill_info_attempts=0,
+            ),
         ]
 
-        ready, remaining = queue._ensure_prefill_info(
+        ready = queue._ensure_prefill_info(
             {"Prefill-A:8998": requests[:1], "prefill-a:8998": requests[1:]}
         )
 
         self.assertEqual(ready, {})
-        self.assertEqual(remaining, requests)
-        self.assertEqual(queue._ensure_retry_count, {"prefill-a:8998": 1})
+        self.assertEqual([r.prefill_info_attempts for r in requests], [1, 1])
+        self.assertIn("prefill-a:8998", queue._ensure_last_attempt_time)
         queue.kv_manager.try_ensure_parallel_info.assert_called_once_with(
             "prefill-a:8998"
         )
@@ -196,17 +216,22 @@ class TestBootstrapAddrValidation(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             metrics_reporter=SimpleNamespace(enable_metrics=False)
         )
-        queue._ensure_retry_count = {}
         queue._ensure_last_attempt_time = {}
         queue._max_ensure_retries = 3
         queue._ensure_retry_interval = 0
-        decode_req = SimpleNamespace(req=SimpleNamespace(), kv_receiver=None)
+        decode_req = SimpleNamespace(
+            req=SimpleNamespace(),
+            kv_receiver=Mock(),
+            awaiting_prefill_dp_rank=True,
+            prefill_info_attempts=0,
+        )
 
         for _ in range(queue._max_ensure_retries):
-            _, remaining = queue._ensure_prefill_info({"prefill-a:8998": [decode_req]})
+            ready = queue._ensure_prefill_info({"prefill-a:8998": [decode_req]})
 
-        self.assertEqual(remaining, [])
-        self.assertEqual(queue._ensure_retry_count, {})
+        self.assertEqual(ready, {})
+        self.assertFalse(decode_req.awaiting_prefill_dp_rank)
+        decode_req.kv_receiver.abort.assert_called_once()
         self.assertEqual(queue._ensure_last_attempt_time, {})
         self.assertEqual(
             queue.kv_manager.try_ensure_parallel_info.call_count,

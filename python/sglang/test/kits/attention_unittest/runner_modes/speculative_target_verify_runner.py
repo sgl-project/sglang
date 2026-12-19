@@ -1,10 +1,9 @@
-from dataclasses import replace
 from typing import Literal
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPVerifyInput
@@ -52,11 +51,6 @@ from ..attention_methods.gdn_attention import (
     GDN_TREE_ATOL,
     GDNAttentionCase,
     _clone_gdn_cache,
-)
-from ..attention_methods.gdn_attention import (
-    _make_forward_batch as _make_gdn_forward_batch,
-)
-from ..attention_methods.gdn_attention import (
     _restore_gdn_cache,
     build_gdn_attention_fixture,
     expected_gdn_verify_output_from_inputs,
@@ -80,11 +74,6 @@ from ..attention_methods.kda_attention import (
 from ..attention_methods.kda_attention import (
     KDAAttentionCase,
     _clone_kda_cache,
-)
-from ..attention_methods.kda_attention import (
-    _make_forward_batch as _make_kda_forward_batch,
-)
-from ..attention_methods.kda_attention import (
     _restore_kda_cache,
     build_kda_attention_fixture,
     expected_kda_verify_output_from_inputs,
@@ -109,11 +98,6 @@ from ..attention_methods.lightning_attention import (
 from ..attention_methods.lightning_attention import (
     LightningAttentionCase,
     _clone_lightning_cache,
-)
-from ..attention_methods.lightning_attention import (
-    _make_forward_batch as _make_lightning_forward_batch,
-)
-from ..attention_methods.lightning_attention import (
     _restore_lightning_cache,
     build_lightning_attention_fixture,
     expected_lightning_verify_output_from_inputs,
@@ -123,6 +107,7 @@ from ..attention_methods.lightning_attention import (
     prepare_lightning_runner_inputs,
     run_lightning_forward,
 )
+from ..attention_methods.linear_fixture import make_linear_forward_batch
 from ..attention_methods.mamba2_attention import DEFAULT_DEVICE as MAMBA2_DEFAULT_DEVICE
 from ..attention_methods.mamba2_attention import DEFAULT_DTYPE as MAMBA2_DEFAULT_DTYPE
 from ..attention_methods.mamba2_attention import (
@@ -260,29 +245,6 @@ def _make_custom_masks(
     return masks_by_req, torch.cat(flattened_masks, dim=0)
 
 
-def _make_flashinfer_dflash_swa_builtin_masks(
-    case,
-    *,
-    device: str,
-) -> list[torch.Tensor]:
-    """Mirror FlashInfer DFLASH verify's production no-custom-mask path."""
-    draft_token_num = _check_target_verify_case(case)
-    window = int(case.sliding_window_size)
-    masks_by_req = []
-    q_idx = torch.arange(
-        draft_token_num,
-        dtype=torch.int32,
-        device=device,
-    ).unsqueeze(1)
-    for prefix_len in case.prefix_lens:
-        seq_len = prefix_len + draft_token_num
-        prefix_start = max(0, int(prefix_len) - window)
-        k_idx = torch.arange(seq_len, dtype=torch.int32, device=device).unsqueeze(0)
-        masks_by_req.append((k_idx >= prefix_start) & (k_idx <= prefix_len + q_idx))
-
-    return masks_by_req
-
-
 def _expected_case_and_masks_for_spec_verify(
     case,
     *,
@@ -290,16 +252,6 @@ def _expected_case_and_masks_for_spec_verify(
     spec_kind: SpecVerifyKind,
     device: str,
 ):
-    if (
-        spec_kind == "dflash"
-        and case.backend == "flashinfer"
-        and getattr(case, "sliding_window_size", None) is not None
-    ):
-        reference_case = replace(case, sliding_window_size=None)
-        return reference_case, _make_flashinfer_dflash_swa_builtin_masks(
-            case, device=device
-        )
-
     masks_by_req, _ = _make_custom_masks(case, topk=topk, device=device)
     return case, masks_by_req
 
@@ -349,8 +301,8 @@ def _make_spec_verify_input(
             and getattr(case, "sliding_window_size", None) is not None
         ):
             # Production DFLASH disables custom verify masks for FlashInfer
-            # backends. SWA metadata clips the cached prefix; the backend causal
-            # path handles the draft block.
+            # backends. The window read clips the cached prefix; the kernel's
+            # causal window masks each query to its own window.
             custom_mask = None
         return DFlashVerifyInput(
             draft_token=batch.input_ids,
@@ -737,7 +689,7 @@ def run_gdn_eagle_verify_cuda_graph_case(
         make_replay_case=lambda base, name, _pad_prefix_lens: (
             make_gdn_case_with_prefix_lens(base, name, base.prefix_lens)
         ),
-        make_forward_batch=_make_gdn_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=gdn_fixture_inputs,
         make_capture_inputs=make_gdn_random_inputs,
         make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: gdn_fixture_inputs(
@@ -1077,7 +1029,7 @@ def run_kda_eagle_verify_cuda_graph_case(
         make_replay_case=lambda base, name, _pad_prefix_lens: (
             make_kda_case_with_prefix_lens(base, name, base.prefix_lens)
         ),
-        make_forward_batch=_make_kda_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=kda_fixture_inputs,
         make_capture_inputs=make_kda_random_inputs,
         make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: kda_fixture_inputs(
@@ -1207,7 +1159,7 @@ def run_lightning_eagle_verify_cuda_graph_case(
         make_replay_case=lambda base, name, _pad_prefix_lens: (
             make_lightning_case_with_prefix_lens(base, name, base.prefix_lens)
         ),
-        make_forward_batch=_make_lightning_forward_batch,
+        make_forward_batch=make_linear_forward_batch,
         fixture_inputs=lightning_fixture_inputs,
         make_capture_inputs=make_lightning_random_inputs,
         make_replay_inputs=lambda _case, fixture, *_args, **_kwargs: (

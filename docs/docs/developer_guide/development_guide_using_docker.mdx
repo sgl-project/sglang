@@ -55,10 +55,12 @@ Now when you run `sglang.launch_server` in the VSCode terminal or start debuggin
 
 The following startup command is an example for internal development by the SGLang team. You can **modify or add directory mappings as needed**, especially for model weight downloads, to prevent repeated downloads by different Docker containers.
 
-❗️ **Note on RDMA**
+<Note>
+**Note on RDMA**
 
-    1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them but keeping them there does not harm. Thus, we enable these two flags by default in the commands below.
-    2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them, though keeping them enabled does not harm. Both flags are included by default in the commands below.
+2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+</Note>
 
 ```bash Command
 # Change the name to yours
@@ -111,7 +113,7 @@ docker exec -it sglang_zhyncs /bin/zsh
 ```bash Command
 # Change batch size, input, output and add `disable-cuda-graph` (for easier analysis)
 # e.g. DeepSeek V3
-nsys profile -o deepseek_v3 python3 -m sglang.benchmark.one_batch --batch-size 1 --input 128 --output 256 --model deepseek-ai/DeepSeek-V3 --trust-remote-code --tp 8 --disable-cuda-graph
+nsys profile -o deepseek_v3 python3 -m sglang.benchmark.model_batch --batch-size 1 --input 128 --output 256 --model deepseek-ai/DeepSeek-V3 --trust-remote-code --tp 8 --disable-decode-cuda-graph --disable-prefill-cuda-graph
 ```
 
 ## Evaluation

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Tuple
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -109,9 +109,15 @@ def build_detailed_annotation_suffix(forward_batch: ForwardBatch) -> str:
     if mode == ForwardMode.EXTEND or mode == ForwardMode.DRAFT_EXTEND_V2:
         # Both are extend-shaped, multi-query context
         nqs = [int(q) for q in ext_seq]
-        nkvs = [int(p) + int(q) for p, q in zip(ext_prefix, ext_seq)]
+        prefixes = [int(p) for p in ext_prefix]
+        nkvs = [p + q for p, q in zip(prefixes, nqs)]
         sq, sk, sqsq, sqsk = _agg(nqs, nkvs)
-        return f"c_sq={sq} c_sqsq={sqsq} c_sqsk={sqsk} c_sk={sk}"
+        # Per-request lengths: the sums alone cannot place a sliding window
+        # when requests in one forward have different cached prefixes.
+        return (
+            f"c_sq={sq} c_sqsq={sqsq} c_sqsk={sqsk} c_sk={sk} "
+            f"ext=[{','.join(map(str, nqs))}] prefix=[{','.join(map(str, prefixes))}]"
+        )
 
     if mode == ForwardMode.MIXED:
         # A running-decode request appears as a length-1 extend; everything

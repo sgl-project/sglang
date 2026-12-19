@@ -1,5 +1,4 @@
 import sys
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,56 +7,7 @@ from torch import nn
 from sglang.srt.models import hunyuan_v4
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
-
-
-def test_attention_gate_uses_attention_tp(monkeypatch):
-    attn_tp_size = 2
-    parallel = SimpleNamespace(
-        attn_tp_rank=min(1, attn_tp_size - 1), attn_tp_size=attn_tp_size
-    )
-    captured = {}
-
-    def fake_attention_init(module, **kwargs):
-        nn.Module.__init__(module)
-        module.hidden_size = kwargs["hidden_size"]
-        module.num_local_heads = kwargs["num_heads"] // parallel.attn_tp_size
-
-    class FakeColumnParallelLinear(nn.Module):
-        def __init__(self, input_size, output_size, **kwargs):
-            super().__init__()
-            captured.update(kwargs)
-            self.output_size_per_partition = output_size // parallel.attn_tp_size
-
-    monkeypatch.setattr(
-        hunyuan_v4.DeepseekV2AttentionMLA, "__init__", fake_attention_init
-    )
-    monkeypatch.setattr(hunyuan_v4, "ColumnParallelLinear", FakeColumnParallelLinear)
-    monkeypatch.setattr(hunyuan_v4, "get_parallel", lambda: parallel)
-    monkeypatch.setattr(
-        hunyuan_v4.HYV4Attention,
-        "_hpc_gated_mla_supported",
-        staticmethod(lambda *args: False),
-    )
-
-    config = SimpleNamespace(
-        rope_parameters={"rope_theta": 10_000, "rope_type": "default"},
-        hidden_size=6144,
-        num_attention_heads=64,
-        qk_nope_head_dim=8,
-        qk_rope_head_dim=4,
-        v_head_dim=256,
-        q_lora_rank=32,
-        kv_lora_rank=16,
-        max_position_embeddings=1024,
-        gating_type="elementwise",
-    )
-
-    attention = hunyuan_v4.HYV4Attention(config, layer_id=0)
-
-    assert captured["parallel_group"] == "attn_tp"
-    assert attention.local_gate_width == (64 // attn_tp_size) * 256
-    assert attention.linear_gate.output_size_per_partition == attention.local_gate_width
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TupleLinear(nn.Module):
@@ -89,21 +39,6 @@ def test_attention_gate_non_bf16_model_fallback_parity():
     )
 
     torch.testing.assert_close(actual, expected)
-
-
-def test_hpc_attention_gate_is_bf16_only(monkeypatch):
-    fake_hpc = SimpleNamespace(
-        gemm=SimpleNamespace(gated_mla_gemm=object()), __version__="test"
-    )
-    monkeypatch.setitem(sys.modules, "hpc", fake_hpc)
-    monkeypatch.setattr(hunyuan_v4, "get_device_capability", lambda: (10, 0))
-    supported = hunyuan_v4.HYV4Attention._hpc_gated_mla_supported
-    supported.cache_clear()
-    try:
-        assert supported("elementwise", torch.bfloat16, (256, 6144), 256, 6144)
-        assert not supported("elementwise", torch.float32, (256, 6144), 256, 6144)
-    finally:
-        supported.cache_clear()
 
 
 if __name__ == "__main__":

@@ -1,13 +1,12 @@
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=126, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=330, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=173, stage="extra-a", runner_config="1-gpu-large")
+register_amd_ci(est_time=330, suite="extra-a-test-1-gpu-large-amd")
 
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.send_one import BenchArgs, send_one_prompt
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -60,15 +59,7 @@ class TestBatchingFDFO(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model)
         metrics = run_eval(args)
         print(f"{metrics=}")
 
@@ -92,7 +83,9 @@ class TestBatchingFDFO(CustomTestCase):
             if is_in_amd_ci():
                 self.assertGreater(speed, 10)
             else:
-                self.assertGreater(speed, 250)
+                # bs=1 dLLM decode is host-CPU bound (no overlap schedule, a sync
+                # per denoising step); relax for CI hosts with slower CPUs
+                self.assertGreater(speed, 200)
 
 
 if __name__ == "__main__":

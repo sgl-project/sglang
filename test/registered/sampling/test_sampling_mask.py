@@ -16,14 +16,17 @@ from sglang.srt.layers.sampler import Sampler, _SamplingMaskCapture
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
     Qwen3ThinkingBudgetLogitProcessor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
+    SamplingFacts,
 )
+from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
@@ -34,8 +37,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=250, stage="base-b", runner_config="2-gpu-large")
-register_amd_ci(est_time=320, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=220, stage="extra-a", runner_config="2-gpu-large")
+register_amd_ci(est_time=320, suite="extra-a-test-1-gpu-small-amd")
 
 _MAX_NEW_TOKENS = 4
 _TOP_P = 0.99
@@ -56,6 +59,12 @@ _INVALID_SAMPLING_MASK_ERROR = (
 
 class TestSamplingMaskCapture(CustomTestCase):
     def setUp(self):
+        # The renorm policy (sampling_renorm.py) reads the published parallel /
+        # exec config on every call; the sampler's own get_exec is patched per
+        # test below for the sampling backend only.
+        override = get_context().override_server_args(tp_size=1)
+        override.install()
+        self.addCleanup(override.restore)
         self.sampler = Sampler.__new__(Sampler)
         torch.nn.Module.__init__(self.sampler)
         self.sampler.sampling_mask_max_tokens = 4096
@@ -65,7 +74,7 @@ class TestSamplingMaskCapture(CustomTestCase):
     def test_default_sampling_does_not_construct_capture_helpers(self):
         """Requests without masks must bypass capture-only allocations."""
         probs = torch.tensor([[0.6, 0.4]])
-        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seed=None)
+        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seeds=None)
         with patch.object(
             sampler_module, "partial", side_effect=AssertionError("capture helper")
         ):
@@ -84,14 +93,16 @@ class TestSamplingMaskCapture(CustomTestCase):
         if requested_rows is None:
             requested_rows = range(batch_size)
         sampling_info = SimpleNamespace(
-            sampling_seed=None,
-            need_top_k_sampling=True,
-            need_top_p_sampling=top_p < 1.0,
-            need_min_p_sampling=min_p > 0.0,
+            sampling_seeds=None,
+            facts=SamplingFacts(
+                need_top_k=True,
+                need_top_p=top_p < 1.0,
+                need_min_p=min_p > 0.0,
+                max_top_k=top_k,
+            ),
             top_ks=torch.full((batch_size,), top_k, dtype=torch.int32, device="cuda"),
             top_ps=torch.full((batch_size,), top_p, device="cuda"),
             min_ps=torch.full((batch_size,), min_p, device="cuda"),
-            max_top_k=top_k,
             sampling_mask_batch_indices=torch.tensor(requested_rows, device="cuda"),
         )
         with patch.object(
@@ -157,6 +168,34 @@ class TestSamplingMaskCapture(CustomTestCase):
                     places=6,
                 )
 
+    def test_min_p_capture_preserves_original_top_p_nucleus(self):
+        """Token 3 must survive joint filtering: its original preceding mass
+        is 0.80 < 0.82, while its top-k-normalized mass exceeds 0.82."""
+        backends = ("pytorch",) if is_hip() else ("pytorch", "flashinfer")
+        for backend in backends:
+            with self.subTest(backend=backend):
+                probs = torch.tensor(
+                    [[0.35, 0.25, 0.20, 0.05, 0.03, 0.03, 0.03, 0.03, 0.03]],
+                    device="cuda",
+                )
+                sampled, capture = self._sample(
+                    probs, backend, top_k=4, top_p=0.82, min_p=0.1
+                )
+                output = self.sampler._build_sampling_mask_output(
+                    sampled,
+                    capture,
+                    support_capture_indices=torch.tensor([0], device="cuda"),
+                )
+                self.assertEqual(output.statuses.tolist(), [SamplingMaskStatus.OK])
+                self.assertEqual(output.lengths.tolist(), [4])
+                support = output.token_ids[0, :4].tolist()
+                self.assertEqual(set(support), {0, 1, 2, 3})
+                self.assertIn(sampled.item(), support)
+                expected_probs = probs[0, support] / probs[0, :4].sum()
+                torch.testing.assert_close(
+                    output.support_logprobs[0, :4], expected_probs.log()
+                )
+
     def test_hard_exclusion_replay_in_mixed_batch(self):
         backends = ["pytorch"] if is_hip() else ["pytorch", "flashinfer"]
         for backend in backends:
@@ -172,25 +211,23 @@ class TestSamplingMaskCapture(CustomTestCase):
                     top_ps=torch.full((2,), 0.9, device="cuda"),
                     top_ks=torch.full((2,), 3, dtype=torch.int32, device="cuda"),
                     min_ps=torch.zeros(2, device="cuda"),
-                    is_all_greedy=False,
-                    is_any_greedy=False,
-                    need_top_p_sampling=True,
-                    need_top_k_sampling=True,
-                    need_min_p_sampling=False,
+                    facts=SamplingFacts(
+                        need_top_p=True,
+                        need_top_k=True,
+                        custom_logit_processor=True,
+                    ),
                     vocab_size=5,
-                    has_custom_logit_processor=True,
                     custom_params=[{"token_ids": [2]}, None],
-                    custom_logit_processor={
-                        0: ProcessorEntry(
+                    custom_logit_processors=[
+                        ProcessorRows(
                             processor=DisallowedTokensLogitsProcessor(),
-                            rows=[0],
-                            indices=torch.tensor([0], device="cuda"),
+                            rows_host=[0],
+                            rows=torch.tensor([0], device="cuda"),
                         )
-                    },
-                    return_sampling_masks=[True, True],
+                    ],
                     sampling_mask_batch_indices=torch.tensor([0, 1], device="cuda"),
                 )
-                logits = self.sampler._preprocess_logits(logits, info)
+                logits = _adjust_after_watermark(logits, info)
                 with patch(
                     "sglang.srt.layers.sampler.get_exec",
                     return_value=SimpleNamespace(

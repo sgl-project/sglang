@@ -54,9 +54,11 @@ def build_shared_experts(*, ep_a2a=True, width=16, shared=1, quant_config=None):
         is_megamoe=lambda: False,
         is_flashinfer_megamoe=lambda: False,
         is_deepep=lambda: ep_a2a,
+        is_ascend_ops=lambda: False,
         is_mooncake=lambda: False,
         is_ascend_fuseep=lambda: False,
         is_mori=lambda: False,
+        is_ep_a2a=lambda: ep_a2a,
     )
     config = SimpleNamespace(
         hidden_size=width,
@@ -167,6 +169,11 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                                     parallel_scope(tp_group=tp, attn_tp_group=attn),
                                     patch.object(
                                         linear,
+                                        "is_allocation_symmetric",
+                                        return_value=True,
+                                    ),
+                                    patch.object(
+                                        linear,
                                         "use_symmetric_memory",
                                         return_value=nullcontext(),
                                     ) as allocation,
@@ -183,6 +190,11 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                                         allocation.call_args.args[0],
                                         attn if auto_attn else tp,
                                     )
+                                    if not auto_attn:
+                                        self.assertEqual(
+                                            allocation.call_args.kwargs["disabled"],
+                                            layer.tp_group is None,
+                                        )
                                 else:
                                     allocation.assert_not_called()
 
@@ -204,16 +216,14 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                 attn_tp = 4 // dp
                 attn = SimpleNamespace(world_size=attn_tp, rank_in_group=rank % attn_tp)
                 shared = SimpleNamespace(world_size=2, rank_in_group=rank % 2)
-                for ep, requested, enabled, expected_size in (
-                    (False, None, False, 4),
-                    (True, None, False, 1),
-                    (True, 1, False, 1),
-                    (True, 2, False, 2),
-                    (True, None, True, attn_tp),
+                for ep, requested, expected_size in (
+                    (False, None, 4),
+                    (True, None, 1),
+                    (True, 1, 1),
+                    (True, 2, 2),
                 ):
                     with parallel_scope(
                         shared_experts_tp_size=requested,
-                        enable_shared_experts_attn_tp=enabled,
                         shared_experts_tp_group=shared,
                         attn_tp_group=attn,
                     ):
@@ -225,7 +235,7 @@ class TestKimiMLPParallelGroups(CustomTestCase):
                         )
                         self.assertIs(
                             owner._shared_experts_tp_group,
-                            shared if requested == 2 else attn if comm else None,
+                            shared if comm else None,
                         )
                         self.assertFalse(module._dense_attn_tp)
                         for name in ("gate_up_proj", "down_proj"):

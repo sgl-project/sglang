@@ -27,22 +27,19 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
 
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -944,15 +941,13 @@ class Llama4ForConditionalGeneration(nn.Module):
                         expert_id=expert_id,
                     )
             else:
-                # Multiple experts case - load each expert's weights
-                for expert_id in range(num_experts):
-                    weight_loader(
-                        param,
-                        weight_chunk[expert_id].T,
-                        param_name,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
+                # Multiple experts case
+                FusedMoE.load_stacked_expert_weights(
+                    param=param,
+                    loaded_weight=weight_chunk.transpose(-1, -2),
+                    weight_name=param_name,
+                    shard_id=shard_id,
+                )
 
         return True
 

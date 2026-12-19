@@ -37,6 +37,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl, is_hip_runtime
+from sglang.kernels.ops.attention.linear.kda_verify_gfx950_flydsl import (
+    kda_verify_gfx950,
+    kda_verify_gfx950_supported,
+)
 
 # V-tile width of the fused verify kernel. Tuned on B200 at T=5 with
 # benchmark/kernels/bench_kda_verify_sweep.py; any power of two is
@@ -45,6 +49,12 @@ KDA_VERIFY_BLOCK_V = 4
 # gfx950 V-tile width for the measured GLM TP4 shapes: wider tiles share the q/k
 # convolution across more lanes
 KDA_VERIFY_BLOCK_V_HIP = 16
+# How the kernel iterates over the T steps. NVIDIA unrolls the loop (tl.static_range).
+# ROCm keeps a real loop (tl.range), like the unfused reference kernel: when unrolled,
+# LLVM fuses a different multiply of h * exp(g) + k * v into the FMA than it does in
+# the reference, so the results differ in the last bit and num_warps=1 is no longer
+# bit-exact with the reference. The loop is not slower on gfx950.
+_verify_step_range = tl.range if is_hip_runtime() else tl.static_range
 
 
 @triton.jit
@@ -124,6 +134,8 @@ def fused_kda_conv_gating_verify_kernel(
     stride_beta_slot: tl.constexpr = 0,
     MAX_CACHE_LEN: tl.constexpr = 0,
     CACHE_RING: tl.constexpr = False,
+    ring_indices=None,
+    SEPARATE_RING_INDEX: tl.constexpr = False,
 ):
     # PDL: overlap prologue with the tail of the producer qkv-projection GEMM;
     # every global load (conv_state_indices, mixed_qkv, weights) happens after
@@ -135,7 +147,8 @@ def fused_kda_conv_gating_verify_kernel(
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
 
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -218,7 +231,7 @@ def fused_kda_conv_gating_verify_kernel(
     b_A_log = tl.load(A_log + i_hv).to(tl.float32)
     b_dt_bias = tl.load(dt_bias + i_hv * K + o_k, mask=mask_k, other=0.0).to(tl.float32)
 
-    for t in tl.static_range(T):
+    for t in _verify_step_range(T):
         # ---- inline causal conv (reference: bias + c0*w0 + c1*w1 + c2*w2 + x*w3,
         # then silu; accumulation order and dtypes mirror the unfused kernel) ----
         x_q = tl.load(x + (bos + t) * stride_x_tok + q_ch, mask=mask_k, other=0.0)
@@ -338,8 +351,11 @@ def fused_kda_conv_gating_verify_kernel(
         # t < MAX_CACHE_LEN guard drops absorb-overflow steps instead of
         # smashing the next slot's ring.
         if CACHE_RING:
-            if h0_idx >= 0 and t < MAX_CACHE_LEN:
+            if SEPARATE_RING_INDEX:
+                ring_slot = tl.load(ring_indices + i_n).to(tl.int64)
+            else:
                 ring_slot = h0_idx.to(tl.int64)
+            if ring_slot >= 0 and t < MAX_CACHE_LEN:
                 tl.store(
                     replayssm_rawv
                     + ring_slot * stride_rawv_slot
@@ -414,6 +430,11 @@ def fused_kda_conv_gating_verify_kernel(
     # tile in a later wave would read what i_v == 0 had overwritten.
 
 
+# The gfx950 FlyDSL kernel replaces the Triton ring path when it supports the call.
+KDA_VERIFY_GFX950 = True
+KDA_VERIFY_GFX950_BLOCK_V = None
+
+
 def fused_kda_conv_gating_verify(
     mixed_qkv: torch.Tensor,
     conv_weight: torch.Tensor,
@@ -455,6 +476,7 @@ def fused_kda_conv_gating_verify(
     replayssm_rawk: Optional[torch.Tensor] = None,
     replayssm_g: Optional[torch.Tensor] = None,
     replayssm_beta: Optional[torch.Tensor] = None,
+    ring_indices: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Chain-verify fast path. Returns ``o`` of shape [1, seq_len, HV, V],
     matching the unfused ``target_verify`` output layout."""
@@ -497,6 +519,19 @@ def fused_kda_conv_gating_verify(
         and 3 <= B <= 16
     ):
         BV = KDA_VERIFY_BLOCK_V_HIP
+    if (
+        is_hip_runtime()
+        and cache_ring
+        and num_warps == 1
+        and T == 6
+        and H == HV == 16
+        and K == V == 128
+        and conv_weight.dtype == torch.float32
+        and B <= 16
+    ):
+        # ReplaySSM ring on MI355X, us per call vs the unfused pair: B2 12.5 vs 13.1,
+        # B6 16.1 vs 18.3, B12 23.0 vs 24.7, B16 25.3 vs 26.9.
+        BV = 8 if B <= 4 else 16 if B <= 8 else 32
     NV = triton.cdiv(V, BV)
 
     a2 = a.reshape(seq_len, HV * K)
@@ -551,7 +586,60 @@ def fused_kda_conv_gating_verify(
         max_cache_len = 0
         stride_rawv_slot = stride_rawk_slot = stride_g_slot = stride_beta_slot = 0
 
-    grid = (NV, B * HV)
+    if (
+        KDA_VERIFY_GFX950
+        and is_hip_runtime()
+        and cache_ring
+        and intermediate_states_buffer is None
+        and kda_verify_gfx950_supported(
+            mixed_qkv=mixed_qkv,
+            conv_weight=conv_weight,
+            conv_bias=conv_bias,
+            conv_state=conv_state,
+            intermediate_conv_window=intermediate_conv_window,
+            a=a2,
+            b=b2,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            ssm_states=ssm_states,
+            T=T,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=V,
+            lower_bound=lower_bound,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    ):
+        o_gfx950 = kda_verify_gfx950(
+            mixed_qkv=mixed_qkv,
+            conv_weight=conv_weight,
+            conv_state=conv_state,
+            conv_state_indices=conv_state_indices,
+            intermediate_conv_window=intermediate_conv_window,
+            intermediate_state_indices=intermediate_state_indices,
+            a2=a2,
+            b2=b2,
+            A_log=A_log.reshape(-1),
+            dt_bias=dt_bias.reshape(-1),
+            ssm_states=ssm_states,
+            cache_indices=cache_indices,
+            scale=scale,
+            T=T,
+            num_q_heads=H,
+            num_v_heads=HV,
+            lower_bound=lower_bound,
+            replayssm_rawv=replayssm_rawv,
+            replayssm_rawk=replayssm_rawk,
+            replayssm_g=replayssm_g,
+            replayssm_beta=replayssm_beta,
+            ring_indices=ring_indices,
+            block_v=KDA_VERIFY_GFX950_BLOCK_V,
+        )
+        if o_gfx950 is not None:
+            return o_gfx950.view(1, seq_len, HV, V)
+
+    grid = (B * HV, NV)
     # PDL (sm90+): chain behind the producer qkv-projection GEMM and signal the
     # downstream o_norm / o_proj. Scheduling only — bit-exactness unaffected.
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
@@ -622,6 +710,8 @@ def fused_kda_conv_gating_verify(
         stride_beta_slot=stride_beta_slot,
         MAX_CACHE_LEN=max_cache_len,
         CACHE_RING=cache_ring,
+        ring_indices=ring_indices if ring_indices is not None else cache_indices,
+        SEPARATE_RING_INDEX=ring_indices is not None,
         # num_warps=1 matches the reference kernels' reduction order exactly;
         # higher values must be re-validated for bit-exactness before use.
         num_warps=num_warps,

@@ -1,10 +1,13 @@
 export const config = {
   modelName: "GLM-5.3-Flash",
 
-  supportedHardware: ["b300", "gb300", "h100", "h200", "b200", "gb200", "mi355x", "tpu7x"],
+  supportedHardware: ["b300", "gb300", "h100", "h200", "b200", "gb200", "mi355x", "tpu7x", "a3", "a5"],
 
   // One TPU7x (Ironwood) host: 4 chips, 8 TensorCores, served by sglang-torchtpu.
-  hardware: [{ id: "tpu7x", label: "TPU7x", vram: "192GB", vendor: "tpu" }],
+  hardware: [{ id: "tpu7x", label: "TPU7x", vram: "192GB", vendor: "tpu" },
+    { id: "a3", label: "A3 Series", vram: "64GB/die", vendor: "npu", npuDevices: 16 },
+    { id: "a5", label: "950PR/DT series", vram: "128GB", vendor: "npu", npuDevices: 8 },
+  ],
 
   matchDims: [
     {
@@ -25,20 +28,22 @@ export const config = {
       id: "quant",
       title: "Quantization",
       options: [
-        { id: "fp8", label: "FP8" },
-        {
+        { showWhen: (s) => s.hw === "a3", id: "w8a8", label: "W8A8 (ModelSlim)", disabled: (s) => s.hw !== "a3", disableReason: "The W8A8 checkpoint is the A3 recipe." },
+        { showWhen: (s) => s.hw === "a5", id: "w8a8-mxfp8", label: "W8A8_MXFP8 (ModelSlim)", disabled: (s) => s.hw !== "a5", disableReason: "The W8A8_MXFP8 checkpoint is the 950PR/DT series recipe." },
+        { showWhen: (s) => !["a3", "a5"].includes(s.hw), id: "fp8", label: "FP8" },
+        { showWhen: (s) => !["a3", "a5"].includes(s.hw),
           id: "mxfp4",
           label: "MXFP4",
           disabled: (s) => s.hw !== "mi355x",
           disableReason: "The MXFP4 recipe is qualified on MI355X only.",
         },
-        {
+        { showWhen: (s) => !["a3", "a5"].includes(s.hw),
           id: "nvfp4",
           label: "NVFP4 (RDXA)",
           disabled: (s) => !["gb300", "gb200", "b200", "b300"].includes(s.hw),
           disableReason: "The NVFP4 W4A4 kernels are Blackwell-only; Hopper cannot serve this checkpoint.",
         },
-        {
+        { showWhen: (s) => !["a3", "a5"].includes(s.hw),
           id: "nvfp4-nvda",
           label: "NVFP4 (NVDA)",
           disabled: (s) => !["gb300", "gb200", "b200", "b300"].includes(s.hw),
@@ -49,6 +54,7 @@ export const config = {
   ],
 
   isRecommendedSelection(s) {
+    if (["a3", "a5"].includes(s.hw)) return false;
     const pairing = s.hw === "mi355x" ? "fp8-tilelang"
       : s.hw === "tpu7x" ? "fp8-pallas"
       : ["h100", "h200"].includes(s.hw) ? "bf16-tilelang" : "fp8-trtllm";
@@ -62,7 +68,19 @@ export const config = {
 
   overlayDims: [
     {
+      id: "pdMode", title: "NPU PD mode", default: "unified",
+      showWhen: (s) => ["a3", "a5"].includes(s.hw),
+      options: [
+        { id: "unified", label: "Unified" },
+        { id: "prefill", label: "Prefill" },
+        { id: "decode", label: "Decode" },
+        { id: "router", label: "Router" },
+      ],
+    },
+
+    {
       id: "kvDsaPair",
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       title: "KV Cache + DSA Backend",
       default: "fp8-trtllm",
       options: [
@@ -134,7 +152,8 @@ export const config = {
     },
     {
       id: "bcg",
-      title: "Breakable Cuda Graph",
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
+      title: "Breakable CUDA Graph",
       default: "off",
       options: [
         { id: "off", label: "Off" },
@@ -150,6 +169,7 @@ export const config = {
     },
     {
       id: "mmTransport",
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       title: "VLM Transport",
       default: "auto",
       options: [
@@ -164,10 +184,21 @@ export const config = {
           stripPrefixes: ["--mm-feature-transport"],
           flags: ["--mm-feature-transport cpu"],
         },
+        {
+          id: "cuda-ipc",
+          label: "CUDA IPC",
+          subtitle: "Lower TTFT",
+          disabled: (s) => ["mi355x", "tpu7x"].includes(s.hw),
+          disableReason: "CUDA IPC transport requires NVIDIA GPUs.",
+          stripPrefixes: ["--mm-feature-transport"],
+          flags: ["--mm-feature-transport cuda_ipc"],
+          hints: ["Measured on H200: lower median TTFT than CPU transport on image requests; the IPC pool reserves 1 GiB on the base GPU by default."],
+        },
       ],
     },
     {
       id: "hicache",
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       title: "HiCache",
       default: "off",
       options: [
@@ -204,6 +235,7 @@ export const config = {
     // detection (v0.5.20+).
     {
       id: "parsers",
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       title: "Parsers",
       default: "auto",
       options: [
@@ -227,6 +259,8 @@ export const config = {
   ],
 
   modelNames: {
+    "a3|w8a8": "GLM-5.3-Flash",
+    "a5|w8a8-mxfp8": "GLM-5.3-Flash",
     default: "zai-org/GLM-5.3-Flash",
     nvfp4: "RadixArk/GLM-5.3-Flash-NVFP4",
     "mi355x|mxfp4": "OneNexus/GLM-5.3-Flash-MXFP4",
@@ -235,7 +269,7 @@ export const config = {
 
   // MI355X uses a ROCm environment and TPU7x an sglang-torchtpu install; the
   // Docker images below are NVIDIA-only.
-  runModes: (s) => ["mi355x", "tpu7x"].includes(s.hw) ? ["python"] : ["python", "docker"],
+  runModes: (s) => ["mi355x", "tpu7x", "a3", "a5"].includes(s.hw) ? ["python"] : ["python", "docker"],
 
   placeholders: {
     HOST_IP: { target: "command", label: "Bind host", default: "0.0.0.0" },
@@ -255,7 +289,7 @@ export const config = {
 `# Low Latency speed rows whose notes mention SGLANG_SIMULATE_ACC_LEN=3 were served
 # with it to pin the accept length; that number is throughput evidence only. Never
 # run accuracy against it.
-python3 -m sglang.bench_serving \\
+python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -289,6 +323,7 @@ sgl-eval run gsm8k \\
   // template parser detection (#38297) that `--*-parser auto` needs; the old
   // glm-5.3-flash dev image (2026-09-03) predates #38297 and misdetects.
   dockerImages: {
+    a3: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051",
     gb300: "lmsysorg/sglang:latest",
     h100: "lmsysorg/sglang:latest",
     h200: "lmsysorg/sglang:latest",
@@ -303,6 +338,7 @@ sgl-eval run gsm8k \\
 
   playgroundFeatures: {
     attention: {
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       knobs: [
         { id: "tp", label: "TP", values: [
           null, 1, 2, 4,
@@ -354,6 +390,7 @@ sgl-eval run gsm8k \\
     },
 
     moe: {
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       backend: {
         options: [
           { id: null, label: "Inherited" },
@@ -362,15 +399,15 @@ sgl-eval run gsm8k \\
             label: "flashinfer_trtllm",
             flags: ["--moe-runner-backend flashinfer_trtllm"],
             disable: { hw: ["h100", "h200", "mi355x", "tpu7x"] },
-            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300; Hopper uses DeepGemm, MI355X uses AITER and TPU7x its own Pallas MoE kernel.",
+            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300. Hopper uses DeepGEMM, MI355X uses AITER and TPU7x uses its own Pallas MoE kernel.",
           },
           {
             id: "deep_gemm",
-            label: "DeepGemm",
+            label: "DeepGEMM",
             flags: ["--moe-runner-backend deep_gemm"],
             disable: [
-              { when: { hw: ["mi355x"] }, reason: "DeepGemm is a CUDA backend; MI355X uses AITER." },
-              { when: { hw: ["tpu7x"] }, reason: "DeepGemm is a CUDA backend; TPU7x uses its own Pallas MoE kernel." },
+              { when: { hw: ["mi355x"] }, reason: "DeepGEMM is a CUDA backend. MI355X uses AITER." },
+              { when: { hw: ["tpu7x"] }, reason: "DeepGEMM is a CUDA backend. TPU7x uses its own Pallas MoE kernel." },
             ],
           },
           {
@@ -411,6 +448,7 @@ sgl-eval run gsm8k \\
     },
 
     parsers: {
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       items: [
         { id: "reasoning", label: "Reasoning Parser", flag: "--reasoning-parser auto" },
         { id: "toolCall", label: "Tool Call Parser", flag: "--tool-call-parser auto" },
@@ -427,6 +465,7 @@ sgl-eval run gsm8k \\
     // so a Low Latency base derives onto that chip instead of showing
     // "Inherited from base", and re-picking it is a no-op.
     speculative: {
+      showWhen: (s) => !["a3", "a5"].includes(s.hw),
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off", label: "Off (greedy)" },
@@ -462,7 +501,7 @@ sgl-eval run gsm8k \\
             "--speculative-draft-model-path incoai/GLM-5.3-Flash-DFlash2",
             "--speculative-draft-attention-backend fa4",
           ],
-          note: "⚠️ The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
+          note: "The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
           disable: [
             { when: { hw: ["mi355x", "tpu7x"] }, reason: "The FA4 draft-attention path is CUDA-only." },
             {
@@ -476,6 +515,220 @@ sgl-eval run gsm8k \\
 
   },
 
+  // Ascend recipes are transcribed from the linked tutorial. PD roles own their
+  // worker topology; changing a GPU overlay must never rewrite these commands.
+  resolveRecipe: (cell, s) => {
+    if (!(["a3", "a5"].includes(s.hw)) || !["prefill", "decode", "router"].includes(s.pdMode)) return cell;
+    const router = { port: 30000, command: config.npuRouterCommand };
+    if (s.pdMode === "router") return { ...cell, pd: true, pdMode: "router",
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
+      commands: { python: config.npuRouterCommand, docker: `docker run --network host --rm ${s.hw === "a5" ? "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B051" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${config.npuRouterCommand}` }, router };
+    const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === s.pdMode);
+    if (!recipe) return cell;
+    const flags = recipe.flags.map((flag) => flag.startsWith("--port ")
+      ? "--port " + (recipe.pdMode === "decode" ? 30100 : 30000) : flag);
+    if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
+      "--node-rank <node-rank>", "--dist-init-addr <node0-ip>:20000");
+    const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
+      commands: { python: command } };
+  },
+
+  npuRouterCommand: "sgl-router \\\n  --model-id GLM-5.3-Flash \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --request-timeout-secs 7200 \\\n  --stale-request-timeout-secs 7200",
+
+  npuPdRecipes: [
+    {
+      hw: "a3",
+      pdMode: "prefill",
+      nnodes: 1,
+      env: [
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "STREAMS_PER_DEVICE=32",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "HCCL_SOCKET_IFNAME=\"<network-interface>\"",
+        "GLOO_SOCKET_IFNAME=\"<network-interface>\"",
+        "ASCEND_MF_STORE_URL=\"tcp://<prefill-head-ip>:24707\"",
+        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200",
+        "SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200",
+        "SGLANG_HOST_IP=\"<this-node-ip>\"",
+        "HCCL_BUFFSIZE=1200",
+        "DEEPEP_HCCL_BUFFSIZE=1200",
+        "DEEPEP_NORMAL_LONG_SEQ_ROUND=128",
+        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=1024",
+        "DEEP_NORMAL_MODE_USE_INT8_QUANT=1",
+        "TASK_QUEUE_ENABLE=2",
+        "HCCL_IF_BASE_PORT=61000"
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8\"",
+        "--trust-remote-code",
+        "--tp-size 4",
+        "--pp-size 4",
+        "--attn-dp-size 4",
+        "--quantization modelslim",
+        "--device npu",
+        "--attention-backend ascend",
+        "--enable-multimodal",
+        "--served-model-name GLM-5.3-Flash",
+        "--disaggregation-mode prefill",
+        "--disaggregation-bootstrap-port 8998",
+        "--disaggregation-transfer-backend ascend",
+        "--enable-dp-lm-head",
+        "--moe-dense-tp 1",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode normal",
+        "--load-balance-method round_robin",
+        "--mem-fraction-static 0.78",
+        "--page-size 128",
+        "--max-running-requests 16",
+        "--chunked-prefill-size 4096",
+        "--max-prefill-tokens 8192",
+        "--watchdog-timeout 9000",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    },
+    {
+      hw: "a3",
+      pdMode: "decode",
+      nnodes: 1,
+      env: [
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "STREAMS_PER_DEVICE=32",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "HCCL_SOCKET_IFNAME=\"<network-interface>\"",
+        "GLOO_SOCKET_IFNAME=\"<network-interface>\"",
+        "ASCEND_MF_STORE_URL=\"tcp://<prefill-head-ip>:24707\"",
+        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200",
+        "SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200",
+        "SGLANG_HOST_IP=\"<this-node-ip>\"",
+        "HCCL_BUFFSIZE=512",
+        "DEEPEP_HCCL_BUFFSIZE=512",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=16",
+        "SGLANG_ENABLE_SPEC_V2=1",
+        "SGLANG_SPEC_ENABLE_OVERLAP_REFLOW=1",
+        "SGLANG_NPU_USE_MULTI_STREAM=1",
+        "TASK_QUEUE_ENABLE=0",
+        "HCCL_IF_BASE_PORT=61010"
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8\"",
+        "--trust-remote-code",
+        "--tp-size 16",
+        "--pp-size 1",
+        "--attn-dp-size 16",
+        "--quantization modelslim",
+        "--device npu",
+        "--attention-backend ascend",
+        "--enable-multimodal",
+        "--served-model-name GLM-5.3-Flash",
+        "--disaggregation-mode decode",
+        "--disaggregation-transfer-backend ascend",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode low_latency",
+        "--load-balance-method round_robin",
+        "--mem-fraction-static 0.75",
+        "--page-size 128",
+        "--max-running-requests 32",
+        "--cuda-graph-bs-decode 1 2",
+        "--speculative-draft-model-path \"/models/GLM-5.3-Flash-w8a8\"",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--watchdog-timeout 9000",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    },
+    {
+      hw: "a5",
+      pdMode: "prefill",
+      nnodes: 1,
+      env: [
+        "HCCL_BUFFSIZE=256",
+        "ASCEND_MF_STORE_URL=\"tcp://<prefill-head-ip>:24670\"",
+        "ASCEND_MF_TRANSFER_PROTOCOL=device_urma",
+        "SGLANG_HOST_IP=\"<this-node-ip>\""
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--trust-remote-code",
+        "--tp-size 8",
+        "--pp-size 1",
+        "--attn-dp-size 2",
+        "--quantization modelslim",
+        "--load-format auto",
+        "--device npu",
+        "--attention-backend ascend",
+        "--served-model-name GLM-5.3-Flash",
+        "--disaggregation-mode prefill",
+        "--disaggregation-bootstrap-port 8998",
+        "--disaggregation-transfer-backend ascend",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 16384",
+        "--mem-fraction-static 0.83",
+        "--page-size 64",
+        "--max-running-requests 16",
+        "--speculative-draft-model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--speculative-draft-kv-cache-dtype bf16",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 4",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 5",
+        "--pre-warm-nccl",
+        "--watchdog-timeout 1200",
+        "--cuda-graph-bs-decode 1 8 64",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    },
+    {
+      hw: "a5",
+      pdMode: "decode",
+      nnodes: 1,
+      env: [
+        "HCCL_BUFFSIZE=256",
+        "ASCEND_MF_STORE_URL=\"tcp://<prefill-head-ip>:24670\"",
+        "ASCEND_MF_TRANSFER_PROTOCOL=device_urma",
+        "SGLANG_HOST_IP=\"<this-node-ip>\""
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--trust-remote-code",
+        "--tp-size 8",
+        "--pp-size 1",
+        "--attn-dp-size 2",
+        "--quantization modelslim",
+        "--load-format auto",
+        "--device npu",
+        "--attention-backend ascend",
+        "--served-model-name GLM-5.3-Flash",
+        "--disaggregation-mode decode",
+        "--disaggregation-bootstrap-port 8998",
+        "--disaggregation-transfer-backend ascend",
+        "--chunked-prefill-size 16384",
+        "--max-prefill-tokens 16384",
+        "--mem-fraction-static 0.83",
+        "--page-size 64",
+        "--max-running-requests 16",
+        "--speculative-draft-model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--speculative-draft-kv-cache-dtype bf16",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 4",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 5",
+        "--pre-warm-nccl",
+        "--watchdog-timeout 1200",
+        "--cuda-graph-bs-decode 1 8 64",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    }
+  ],
+
   cells: [
     // The first cell seeds both widgets on a fresh page load.
     {
@@ -483,7 +736,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -656,6 +909,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend trtllm",
         "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend flashinfer_trtllm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -736,6 +990,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend trtllm",
         "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend flashinfer_trtllm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -906,6 +1161,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend trtllm",
         "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend flashinfer_trtllm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -1033,7 +1289,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1047,6 +1303,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend tilelang",
         "--kv-cache-dtype bfloat16",
         "--moe-runner-backend deep_gemm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -1083,7 +1340,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache)
           ? (s.kvDsaPair === "bf16-q8-prefill" ? "in-progress" : "verified")
           : "unverified",
@@ -1096,6 +1353,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend tilelang",
         "--kv-cache-dtype bfloat16",
         "--moe-runner-backend deep_gemm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -1105,7 +1363,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" : (s.hicache === "off" ? "in-progress" : "unverified"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -1127,7 +1385,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
@@ -1146,7 +1404,7 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: true,
       verificationStatus: (s) =>
-        s.bcg !== "off" ? "unverified" :
+        s.bcg !== "off" || s.mmTransport === "cuda-ipc" ? "unverified" :
         ["off", "l2"].includes(s.hicache) ? "in-progress" : "unverified",
       env: [],
       flags: [
@@ -1192,6 +1450,7 @@ sgl-eval run gsm8k \\
         "--dsa-decode-backend trtllm",
         "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend flashinfer_trtllm",
+        "--mamba-full-memory-ratio 0.9",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -1260,5 +1519,87 @@ sgl-eval run gsm8k \\
         "--port {{PORT}}",
       ],
     },
+
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
+    {
+      match: {
+        hw: "a3",
+        strategy: "low-latency",
+        quant: "w8a8"
+      },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      env: [
+        "HCCL_BUFFSIZE=1536"
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8\"",
+        "--trust-remote-code",
+        "--tp-size 16",
+        "--quantization modelslim",
+        "--attention-backend ascend",
+        "--device npu",
+        "--chunked-prefill-size 4096",
+        "--max-prefill-tokens 8192",
+        "--mem-fraction-static 0.78",
+        "--page-size 128",
+        "--served-model-name GLM-5.3-Flash",
+        "--cuda-graph-bs-decode 16",
+        "--max-running-requests 16",
+        "--load-balance-method round_robin",
+        "--enable-multimodal",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--speculative-draft-model-path \"/models/GLM-5.3-Flash-w8a8\"",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--watchdog-timeout 9000",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    },
+    {
+      match: {
+        hw: "a5",
+        strategy: "low-latency",
+        quant: "w8a8-mxfp8"
+      },
+      nnodes: 1,
+      verified: true,
+      verificationStatus: "verified",
+      env: [
+        "HCCL_BUFFSIZE=256"
+      ],
+      flags: [
+        "--model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--trust-remote-code",
+        "--tp-size 8",
+        "--quantization modelslim",
+        "--attention-backend ascend",
+        "--device npu",
+        "--chunked-prefill-size 8192",
+        "--max-prefill-tokens 8192",
+        "--mem-fraction-static 0.83",
+        "--page-size 64",
+        "--served-model-name GLM-5.3-Flash",
+        "--load-format auto",
+        "--max-running-requests 16",
+        "--pre-warm-nccl",
+        "--speculative-draft-model-path \"/models/GLM-5.3-Flash-w8a8-mxfp8\"",
+        "--speculative-draft-kv-cache-dtype bf16",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 4",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 5",
+        "--watchdog-timeout 1200",
+        "--cuda-graph-bs-decode 1 8 64",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}"
+      ]
+    },
+
   ],
 };

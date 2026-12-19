@@ -60,6 +60,9 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     is_layerwise_offloaded_module,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
+    leave_use_dtype,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot import (
     restore_weight_snapshot,
 )
@@ -191,6 +194,8 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     and returns an HTTP error.
     """
     with torch.inference_mode():
+        # updates must land in the load-dtype originals, not in a use's copies
+        leave_use_dtype(module)
         restore_weight_snapshot(module)
         model_params = dict(module.named_parameters())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
@@ -770,6 +775,32 @@ class WeightsUpdater:
                     lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
                 )
                 updated += len(layer_sections)
+
+            # The synced adapter replaces whatever set_lora applied, so layers
+            # omitted from the payload must not keep a stale merged delta.
+            if updated:
+                synced = {id(layer) for _, _, layer in plain_pairs} | {
+                    id(layer) for layer in fused_sections
+                }
+                for layer in {id(v): v for v in layer_dict.values()}.values():
+                    if id(layer) in synced:
+                        continue
+                    if getattr(layer, "merged", False):
+                        layer.unmerge_lora_weights()
+                    if hasattr(layer, "disable_lora"):
+                        layer.disable_lora = True
+
+        if updated:
+            lora_pipeline.is_lora_merged[target_module] = any(
+                getattr(layer, "merged", False) for layer in layer_dict.values()
+            )
+            for state in (
+                lora_pipeline.cur_adapter_name,
+                lora_pipeline.cur_adapter_path,
+                lora_pipeline.cur_adapter_strength,
+                lora_pipeline.cur_adapter_config,
+            ):
+                state.pop(target_module, None)
 
         gc.collect()
         torch.cuda.empty_cache()
