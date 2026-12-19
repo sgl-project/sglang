@@ -2688,6 +2688,103 @@ class TestRefreshGraphKernelMetadata(CustomTestCase):
 
 
 class TestApplyDsv4GraphMetadata(CustomTestCase):
+    def _verify_backend(self):
+        metadata = SimpleNamespace(
+            block_tables=torch.full((2, 4), -1, dtype=torch.int32),
+            block_tables_swa=torch.full((2, 4), -1, dtype=torch.int32),
+            swa_loc=torch.zeros(4, dtype=torch.int64),
+        )
+        backend = _replay_backend(
+            is_hybrid_swa=True,
+            _dsv4_is_v41_model=True,
+            _dsv4_has_c4=False,
+            _dsv4_has_low_ratio=True,
+            _is_dspark_algorithm=True,
+            _dsv4_graph_tokens_per_req=2,
+            _graph_table_high_water={},
+            graph_metadata={
+                2: metadata,
+                "block_tables": metadata.block_tables,
+                "swa_page_table": torch.full_like(metadata.block_tables, -1),
+            },
+            req_to_token=torch.arange(32, dtype=torch.int32).view(2, 16),
+            full_to_swa_index_mapping=torch.arange(32, dtype=torch.int64) + 32,
+            token_to_kv_pool=SimpleNamespace(
+                translate_loc_from_full_to_swa=lambda slots: slots + 32
+            ),
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            req_pool_indices=_i32([1, 0]),
+            seq_lens=_i32([3, 1]),
+            seq_lens_cpu=_i32([5, 3]),
+            out_cache_loc=_i32([19, 20, 1, 2]),
+            ragged_verify_layout=None,
+            spec_info=SimpleNamespace(
+                spec_input_type=dsv4.SpecInputType.DFLASH_VERIFY, draft_token_num=2
+            ),
+            forward_mode=_replay_mode(target_verify=True, decode=False),
+        )
+        return backend, batch, metadata
+
+    def test_dspark_capture_covers_new_page_in_both_tables(self):
+        backend, batch, metadata = self._verify_backend()
+        backend._apply_dsv4_graph_metadata(
+            metadata_key=2, forward_batch=batch, in_capture=True
+        )
+        self.assertEqual(metadata.block_tables[0].tolist(), [4, 5, 0, 0])
+        self.assertEqual(metadata.block_tables_swa[0].tolist(), [12, 13, 0, 0])
+
+    def test_dflash_capture_outside_v41_keeps_existing_width(self):
+        backend, batch, metadata = self._verify_backend()
+        backend._dsv4_is_v41_model = False
+        backend._is_dspark_algorithm = False
+        backend._apply_dsv4_graph_metadata(
+            metadata_key=2, forward_batch=batch, in_capture=True
+        )
+        self.assertEqual(metadata.block_tables[0].tolist(), [4, 0, 0, 0])
+
+    def test_dspark_replay_uses_final_lengths_and_keeps_table_addresses(self):
+        backend, batch, metadata = self._verify_backend()
+        for method in (
+            "_refresh_cycle_state_block_table",
+            "_refresh_graph_seq_metadata",
+            "_refresh_v4_compress_page_tables",
+            "_refresh_graph_dsv41_index_page_tables",
+            "_refresh_graph_verify_rows",
+            "_refresh_graph_explicit_state_block_tables",
+            "_refresh_graph_kernel_metadata",
+        ):
+            setattr(backend, method, MagicMock())
+
+        def pointers():
+            return (
+                metadata.block_tables.data_ptr(),
+                metadata.block_tables_swa.data_ptr(),
+                backend.graph_metadata["swa_page_table"].data_ptr(),
+            )
+
+        original = pointers()
+        for mirrorless, prefix, expected in (
+            (True, 13, [12, 13, 14, 15]),
+            (False, 2, [12, -1, -1, -1]),
+            (False, 3, [12, 13, -1, -1]),
+            (True, 13, [12, 13, 14, 15]),
+        ):
+            batch.seq_lens[0] = prefix
+            batch.seq_lens_cpu = None if mirrorless else batch.seq_lens + 2
+            backend._apply_dsv4_graph_metadata(
+                metadata_key=2, forward_batch=batch, in_capture=False
+            )
+            self.assertEqual(pointers(), original)
+            self.assertEqual(
+                backend.graph_metadata["swa_page_table"][0].tolist(), expected
+            )
+            ctx = backend._refresh_graph_verify_rows.call_args.args[0]
+            self.assertEqual(ctx.live_seq_lens.tolist(), [prefix, 1])
+            self.assertEqual(ctx.final_seq_lens_cpu.tolist(), [prefix + 2, 3])
+        self.assertEqual(backend._refresh_graph_kernel_metadata.call_count, 4)
+
     def test_capture_fills_page_tables(self):
         block_tables = torch.zeros(4, 3, dtype=torch.int32)
         block_tables_swa = torch.zeros(4, 3, dtype=torch.int32)

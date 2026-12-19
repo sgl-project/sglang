@@ -4621,6 +4621,16 @@ class DeepseekV4AscendAttnBackend(
             )
             if forward_mode.is_target_verify() and not is_dflash_verify:
                 max_len += self.speculative_num_draft_tokens
+            elif (
+                in_capture
+                and forward_mode.is_target_verify()
+                and self._dsv4_is_v41_model
+                and self._is_dspark_algorithm
+            ):
+                max_len = min(
+                    max_len + spec_info.draft_token_num,
+                    metadata.block_tables.shape[1] * self.page_size,
+                )
             elif forward_mode.is_decode_or_idle() and spec_info is not None:
                 max_len += self.speculative_step_id + 1
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
