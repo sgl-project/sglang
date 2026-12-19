@@ -20,6 +20,28 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+class TestLoaderExtraConfig(CustomTestCase):
+    def test_omitted_options_are_a_mapping(self):
+        for value in (None, "", "null", "{}", {}):
+            with self.subTest(value=value):
+                config = LoadConfig(model_loader_extra_config=value)
+                self.assertEqual(config.model_loader_extra_config, {})
+
+    def test_explicit_options_survive_json_and_dict_input(self):
+        options = {"enable_multithread_load": False}
+        for value in (options, json.dumps(options)):
+            config = LoadConfig(model_loader_extra_config=value)
+            self.assertEqual(config.model_loader_extra_config, options)
+
+    def test_reject_non_object_options(self):
+        for value in ("[]", '["a"]', "true", "0", '"path"'):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "model_loader_extra_config"),
+            ):
+                LoadConfig(model_loader_extra_config=value)
+
+
 class TestDefaultCheckpointSelection(CustomTestCase):
     def setUp(self):
         server_args = patch.object(loader_mod, "get_server_args", return_value=None)
