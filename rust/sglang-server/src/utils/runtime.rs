@@ -1507,6 +1507,7 @@ mod tests {
         let registration = serde_json::json!({
             "attn_tp_size": 2, "attn_tp_rank": 1,
             "attn_cp_size": 1, "attn_cp_rank": 0,
+            "attn_dcp_size": 1,
             "attn_dp_size": 1, "attn_dp_rank": 0,
             "pp_size": 1, "pp_rank": 0,
             "system_dp_size": 1, "system_dp_rank": 0,
