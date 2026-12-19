@@ -80,9 +80,8 @@ class ReasoningToggleConfig:
 
 
 class _GenerationTagExtension(jinja2.ext.Extension):
-    """Parse-only support for the ``{% generation %}`` blocks emitted by
-    transformers chat templates (assistant token masking). Needed so the
-    toggle-default parser below can build an AST for templates that use it."""
+    """Keep the body of Transformers ``{% generation %}`` blocks for template
+    detection without tracking the assistant token mask."""
 
     tags = {"generation"}
 
@@ -886,7 +885,7 @@ def detect_inline_system_support(chat_template: Optional[str]) -> bool:
         env = jinja2.sandbox.ImmutableSandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=[jinja2.ext.loopcontrols],
+            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension],
         )
         rendered = env.from_string(chat_template).render(
             messages=[
