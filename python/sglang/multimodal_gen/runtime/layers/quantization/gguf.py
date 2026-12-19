@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import GGUFTensorMeta
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
 from sglang.srt.layers.quantization.gguf import (
     DEQUANT_TYPES,
@@ -30,6 +31,33 @@ from sglang.srt.layers.quantization.gguf import (
     apply_gguf_embedding,
     dequantize_gguf_weight,
 )
+from sglang.srt.layers.quantization.gguf_dequant_torch import TORCH_DEQUANT_TYPES
+
+
+def _platform_label(platform: Any) -> str:
+    """Return a readable platform name (distinguishing ROCm from CUDA)."""
+    device_type = getattr(platform, "device_type", None)
+    device_name = getattr(platform, "device_name", None)
+    if (
+        device_type == "cuda"
+        and isinstance(device_name, str)
+        and device_name
+        and device_name != "cuda"
+    ):
+        return device_name
+    return str(device_type or device_name or platform)
+
+
+def get_supported_gguf_dequant_types(
+    platform: Any = None,
+) -> set[gguf.GGMLQuantizationType] | frozenset[gguf.GGMLQuantizationType]:
+    """Return packed GGML types executable on the target diffusion platform."""
+    platform = current_platform if platform is None else platform
+    if platform.is_cuda():
+        return DEQUANT_TYPES
+    if platform.is_mps() or getattr(platform, "device_type", None) == "cpu":
+        return TORCH_DEQUANT_TYPES
+    return frozenset()
 
 
 class GGUFConfig(QuantizationConfig):
@@ -77,6 +105,31 @@ class GGUFConfig(QuantizationConfig):
     def from_config(cls, config: dict[str, Any]) -> GGUFConfig:
         raise ValueError("GGUFConfig must be constructed from a GGUF checkpoint")
 
+    def validate_supported_types(self, platform: Any = None) -> None:
+        """Fail fast when any packed tensor uses a GGML type unsupported here."""
+        platform = current_platform if platform is None else platform
+        platform_label = _platform_label(platform)
+        supported = get_supported_gguf_dequant_types(platform)
+        supported_names = ", ".join(
+            sorted(weight_type.name for weight_type in supported)
+        )
+        for name, metadata in self.tensor_meta.items():
+            if not metadata.is_packed:
+                continue
+            try:
+                weight_type = metadata.weight_type
+            except ValueError as exc:
+                raise ValueError(
+                    f"GGUF tensor {name} uses unsupported GGML type code "
+                    f"{metadata.ggml_type} on {platform_label}"
+                ) from exc
+            if weight_type not in supported:
+                raise ValueError(
+                    f"GGUF tensor {name} uses unsupported type {weight_type.name} "
+                    f"on {platform_label} (supported packed types: "
+                    f"{supported_names or 'none'})"
+                )
+
     def get_quant_method(
         self, layer: nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
@@ -98,10 +151,11 @@ class GGUFConfig(QuantizationConfig):
             if unquantized_method is None:
                 return None
             return unquantized_method()
+        supported = TORCH_DEQUANT_TYPES if current_platform.is_mps() else DEQUANT_TYPES
         for shard_type in {m.weight_type for m in metadata.shards} or {weight_type}:
-            if shard_type not in DEQUANT_TYPES:
+            if shard_type not in supported:
                 raise ValueError(
-                    f"GGUF tensor {prefix}.weight uses unsupported type {shard_type}"
+                    f"GGUF tensor {prefix}.weight uses unsupported type {shard_type.name} on {_platform_label(current_platform)}"
                 )
         # The parameters may live below the prefix (an nn.Sequential child).
         self.selected.update({prefix, metadata.param_name.rsplit(".", 1)[0]})
@@ -290,5 +344,6 @@ __all__ = [
     "GGUFConfig",
     "GGUFEmbeddingMethod",
     "GGUFLinearMethod",
+    "get_supported_gguf_dequant_types",
     "GGUFMixedLinearMethod",
 ]
