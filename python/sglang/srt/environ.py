@@ -1415,6 +1415,8 @@ class Envs:
     SGLANG_AITER_MLA_AUTO_KV_SPLITS = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
+    # Prebuilt gfx942 DeepSeek-R1 decode RMSNorm + fp8 quant kernels (bit-identical to the aiter path).
+    SGLANG_ROCM_DSR1_NORM_QUANT_GFX942 = EnvBool(True)
 
     # DSV4 Aiter flags
     SGLANG_OPT_USE_AITER_SILU_MUL = EnvBool(False)

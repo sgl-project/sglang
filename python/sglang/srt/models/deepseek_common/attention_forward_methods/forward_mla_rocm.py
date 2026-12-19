@@ -93,6 +93,11 @@ from sglang.srt.utils.aiter import (
 _use_aiter = use_aiter()
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _use_aiter_gfx95 = use_aiter_gfx95()
+if _use_aiter:
+    from sglang.kernels.ops.layernorm.dsr1_norm_quant_gfx942 import (
+        takes_quantized_input,
+        try_qk_rmsnorm_quant,
+    )
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -794,6 +799,23 @@ class DeepseekMLARocmForwardMixin:
                         q = view_aiter_fused_rms_transposed_fp8_scale_tuple(q)
                     elif _use_aiter_bpreshuffle_gfx95:
                         q = materialize_bpreshuffle_fp8_scale_tuple(q)
+            elif (
+                _use_aiter
+                and self.q_a_layernorm.variance_epsilon
+                == self.kv_a_layernorm.variance_epsilon
+                and takes_quantized_input(self.q_b_proj, self.use_dsa)
+                and (
+                    qk := try_qk_rmsnorm_quant(
+                        q,
+                        self.q_a_layernorm.weight,
+                        k_nope,
+                        self.kv_a_layernorm.weight,
+                        self.q_a_layernorm.variance_epsilon,
+                    )
+                )
+                is not None
+            ):
+                q, k_nope = qk
             elif _use_aiter:
                 q, k_nope = fused_qk_rmsnorm_bf16(
                     q,
