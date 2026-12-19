@@ -285,6 +285,12 @@ class SchedulerBatchResultProcessor:
             start_len=start_len,
         )
 
+        if req.deduplicated_routes is not None:
+            start, rows = req.deduplicated_routes
+            offset = start - start_len
+            req.routed_experts[offset : offset + len(rows)] = rows
+            req.deduplicated_routes = None
+
         expected_rows = max(0, seqlen - 1 - start_len)
         if (
             req.routed_experts is not None

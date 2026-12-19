@@ -675,6 +675,7 @@ class Req(ReqDllmMixin):
         self.routed_experts: Optional[torch.Tensor] = (
             None  # cpu tensor: shape (seqlen, topk)
         )
+        self.deduplicated_routes: Optional[tuple[int, torch.Tensor]] = None
 
         self.return_indexer_topk = return_indexer_topk
         self.indexer_topk: Optional[torch.Tensor] = (
@@ -1549,6 +1550,7 @@ class Req(ReqDllmMixin):
 
         self.prefix_len = 0
         self.routed_experts = None
+        self.deduplicated_routes = None
         self.indexer_topk = None
         self.last_node = None
         self.kv_rotation_base = None
