@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Collection,
     Dict,
     Generator,
     Iterable,
@@ -983,18 +984,41 @@ def download_safetensors_index_file_from_hf(
 def filter_safetensors_files_by_weight_name(
     hf_weights_files: List[str],
     is_unused_weight: Optional[Callable[[str], bool]],
+    *,
+    required_shards: Collection[str] = (),
 ) -> List[str]:
-    """Keep shards containing at least one weight required by the model."""
+    """Keep shards containing or expected to contain a weight used by the model."""
     if is_unused_weight is None:
         return hf_weights_files
     kept = []
     for path in hf_weights_files:
+        # A missing indexed tensor must not make its shard disappear from validation.
+        if path in required_shards:
+            kept.append(path)
+            continue
         with safetensors.safe_open(path, framework="pt") as weights:
             names = weights.keys()
             if any(not is_unused_weight(name) for name in names):
                 kept.append(path)
     # Preserve the model's existing missing-weight validation on empty selection.
     return kept or hf_weights_files
+
+
+def load_safetensors_weight_map(
+    hf_folder: str, index_file: Optional[str]
+) -> Optional[Dict[str, str]]:
+    """Return the checkpoint index's tensor names mapped to local shard paths."""
+    if index_file is None:
+        return None
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return None
+    with open(index_path) as f:
+        weight_map = json.load(f)["weight_map"]
+    shard_paths = {
+        shard: os.path.join(hf_folder, shard) for shard in set(weight_map.values())
+    }
+    return {name: shard_paths[shard] for name, shard in weight_map.items()}
 
 
 # For models like Mistral-7B-v0.3, there are both sharded
@@ -1010,8 +1034,8 @@ def filter_duplicate_safetensors_files(
 ) -> List[str]:
     # model.safetensors.index.json is a mapping from keys in the
     # torch state_dict to safetensors file holding that weight.
-    index_file_name = os.path.join(hf_folder, index_file)
-    if not os.path.isfile(index_file_name):
+    weight_map = load_safetensors_weight_map(hf_folder, index_file)
+    if weight_map is None:
         # NOTE: this is a trick of handling mistral model
         # skip the unsupported consolidated.safetensors file
         if len(hf_weights_files) == 2:
@@ -1024,11 +1048,7 @@ def filter_duplicate_safetensors_files(
 
     # Iterate through the weight_map (weight_name: safetensors files)
     # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
+    weight_files_in_index = set(weight_map.values())
     # Fail fast if the index references shard files that are not on disk (e.g. an
     # incomplete or interrupted download). For subfolder-scoped loads, only
     # validate the indexed shards that match the requested source patterns.
@@ -1395,12 +1415,68 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+class _SafetensorsShardKeys:
+    """Enforce shard assignments while each loader already has the shard keys."""
+
+    def __init__(
+        self,
+        weight_map: Optional[Dict[str, str]],
+        expected_weights: Optional[Dict[str, set[str]]],
+    ):
+        self.weight_map = weight_map
+        self.expected_weights = expected_weights or {}
+        self.missing: dict[str, str] = {}
+        self.misplaced: dict[str, str] = {}
+
+    def iter_keys(self, keys: List[str], shard: str) -> Iterable[str]:
+        if not self.weight_map:
+            yield from keys
+            return
+
+        expected = self.expected_weights.get(shard)
+        if expected:
+            self.missing.update((name, shard) for name in expected.difference(keys))
+
+        for name in keys:
+            indexed_shard = self.weight_map.get(name, shard)
+            if indexed_shard == shard:
+                yield name
+            else:
+                self.misplaced.setdefault(name, shard)
+                logger.warning(
+                    "Skipping Safetensors tensor %s in %s because the checkpoint "
+                    "index assigns it to %s.",
+                    name,
+                    shard,
+                    indexed_shard,
+                )
+
+    def validate(self) -> None:
+        """Report mismatches after all shards have had a chance to show a copy."""
+        if not self.missing:
+            return
+
+        name = min(self.missing)
+        message = (
+            f"Safetensors checkpoint index mismatch: tensor {name!r} is missing "
+            f"from its assigned shard {self.missing[name]!r}."
+        )
+        if name in self.misplaced:
+            message += f" Found it in {self.misplaced[name]!r} instead."
+        if len(self.missing) > 1:
+            message += f" {len(self.missing)} indexed tensors are missing in total."
+        raise RuntimeError(message)
+
+
 def safetensors_weights_iterator(
     hf_weights_files: List[str],
     disable_mmap: bool = False,
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    *,
+    weight_map: Optional[Dict[str, str]] = None,
+    expected_weights: Optional[Dict[str, set[str]]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files."""
     enable_tqdm = (
@@ -1413,6 +1489,7 @@ def safetensors_weights_iterator(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
 
+    shard_keys = _SafetensorsShardKeys(weight_map, expected_weights)
     for st_file in tqdm(
         hf_weights_files,
         desc="Loading safetensors checkpoint shards",
@@ -1423,16 +1500,17 @@ def safetensors_weights_iterator(
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
-                for name in sorted(result.keys()):
+                for name in shard_keys.iter_keys(sorted(result), st_file):
                     yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                for name in f.keys():
+                for name in shard_keys.iter_keys(f.keys(), st_file):
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
         prefetch_handle.stop()
+    shard_keys.validate()
 
 
 def get_pp_stage_load_group() -> LoadGroup:
@@ -1632,6 +1710,9 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    *,
+    weight_map: Optional[Dict[str, str]] = None,
+    expected_weights: Optional[Dict[str, set[str]]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1664,6 +1745,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1
+    shard_keys = _SafetensorsShardKeys(weight_map, expected_weights)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         file_iter = iter(hf_weights_files)
@@ -1706,7 +1788,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 inflight_bytes -= size
                 fill_window()
 
-                for name in sorted(state_dict.keys()):
+                for name in shard_keys.iter_keys(sorted(state_dict), st_file):
                     yield name, state_dict[name]
                 del state_dict
                 if drop_cache_after_load:
@@ -1716,6 +1798,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 pbar.update(1)
     if prefetch_handle is not None:
         prefetch_handle.stop()
+    shard_keys.validate()
 
 
 def _load_pt_file(bin_file: str) -> dict:
