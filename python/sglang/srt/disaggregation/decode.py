@@ -2198,6 +2198,108 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         return preallocated_reqs, failed_reqs
 
+    def _publish_batched_swa_destinations(
+        self,
+        ready: List[Any],
+        storage: Any,
+    ) -> bool:
+        """Batch GPU->CPU page-index readbacks for non-staging SWA destinations
+        into a single D2H transfer on ``self._publish_stream``, then route each
+        entry through ``_send_kv_metadata`` so counters and page-move refresh
+        retries stay identical to ``_publish_destination``."""
+        kv_args = self.kv_manager.kv_args
+        state_sub_pools = getattr(kv_args, "state_sub_pools", None) or []
+        if (
+            self.scheduler.enable_hisparse
+            or self.transfer_queue.enable_staging
+            or kv_args.state_types != [StateType.SWA]
+            or len(state_sub_pools) != 1
+        ):
+            return False
+
+        page_size = self.token_to_kv_pool_allocator.page_size
+        sub_pool = state_sub_pools[0]
+        if sub_pool is None:
+            sub_pool = window_sub_pool_of(self.token_to_kv_pool_allocator)
+
+        parts: List[torch.Tensor] = []
+        raw_kvs: List[torch.Tensor] = []
+        spans: List[Tuple[int, int, int, int]] = []
+        offset = 0
+        with torch.cuda.stream(self._publish_stream):
+            for entry in ready:
+                raw_kv = self.req_to_token_pool.req_to_token[
+                    entry.decode_req.req.kv.req_pool_idx
+                ][entry.total_prefix_len : entry.fill_len]
+                raw_kvs.append(raw_kv)
+                kv_indices = (
+                    self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        raw_kv
+                    )
+                )
+                kv_pages = (kv_indices[::page_size] // page_size).to(torch.int32)
+                swa_pages = storage.resume_units(
+                    sub_pool,
+                    entry.decode_req.req,
+                    token_start=entry.total_prefix_len,
+                    token_boundary=entry.fill_len,
+                ).unit_ids.to(torch.int32)
+                kv_len = kv_pages.numel()
+                swa_len = swa_pages.numel()
+                if kv_len:
+                    parts.append(kv_pages)
+                if swa_len:
+                    parts.append(swa_pages)
+                kv_end = offset + kv_len
+                swa_end = kv_end + swa_len
+                spans.append((offset, kv_end, kv_end, swa_end))
+                offset = swa_end
+
+            flat_cpu = (
+                torch.cat(parts).cpu().numpy()
+                if parts
+                else np.empty((0,), dtype=np.int32)
+            )
+
+        for entry, raw_kv, (k0, k1, s0, s1) in zip(ready, raw_kvs, spans):
+            page_indices = flat_cpu[k0:k1].copy()
+            state_indices = [flat_cpu[s0:s1].copy()]
+            self.published_destinations += 1
+            if entry.total_prefix_len > 0:
+                self.prefix_destinations += 1
+                self.prefix_destination_tokens += entry.total_prefix_len
+
+            def refresh(_entry=entry, _raw_kv=raw_kv):
+                fresh_kv = (
+                    self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+                        _raw_kv
+                    )
+                )
+                fresh_swa = storage.resume_units(
+                    sub_pool,
+                    _entry.decode_req.req,
+                    token_start=_entry.total_prefix_len,
+                    token_boundary=_entry.fill_len,
+                ).unit_ids.cpu().numpy()
+                return fresh_kv, [fresh_swa]
+
+            with torch.cuda.stream(self._publish_stream):
+                self._send_kv_metadata(
+                    entry.decode_req,
+                    raw_kv,
+                    page_size,
+                    state_indices,
+                    metadata_buffer_preassigned=True,
+                    non_blocking=False,
+                    receive_rows=(entry.total_prefix_len, entry.fill_len),
+                    refresh=refresh,
+                    precomputed_page_indices=page_indices,
+                    decode_prefix_len=entry.total_prefix_len,
+                )
+            storage.end_receive_hold(entry.decode_req.req)
+            self.note_destinations_queued(1)
+        return True
+
     def publish_pending_destinations(self) -> None:
         """Send the destinations allocated by an earlier `move_preallocated`,
         one iteration later. A forward still running is kept off the peer's
@@ -2221,6 +2323,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             op=dist.ReduceOp.MIN,
         )
         storage = self._storage()
+        ready = []
         for entry, poll in zip(pending, polls):
             if poll == KVPoll.Failed:
                 # Aborted before its destination was published: nothing to send,
@@ -2236,19 +2339,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 # A page move since the allocation rebinds these ids on the
                 # schedule stream: read them back after it.
                 self._publish_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self._publish_stream):
-                self._publish_destination(
-                    decode_req=entry.decode_req,
-                    dst_kv_indices=entry.dst_kv_indices,
-                    prefix_len=entry.prefix_len,
-                    total_prefix_len=entry.total_prefix_len,
-                    fill_len=entry.fill_len,
-                    metadata_buffer_preassigned=True,
-                )
-            # The publish recorded the rows' transfer: the hold has done its part.
-            storage.end_receive_hold(entry.decode_req.req)
-            # The publish counted it again; the transfer queue has held it since.
-            self.note_destinations_queued(1)
+            ready.append(entry)
+
+        if ready and not self._publish_batched_swa_destinations(ready, storage):
+            for entry in ready:
+                with torch.cuda.stream(self._publish_stream):
+                    self._publish_destination(
+                        decode_req=entry.decode_req,
+                        dst_kv_indices=entry.dst_kv_indices,
+                        prefix_len=entry.prefix_len,
+                        total_prefix_len=entry.total_prefix_len,
+                        fill_len=entry.fill_len,
+                        metadata_buffer_preassigned=True,
+                    )
+                # The publish recorded the rows' transfer: the hold has done its part.
+                storage.end_receive_hold(entry.decode_req.req)
+                # The publish counted it again; the transfer queue has held it since.
+                self.note_destinations_queued(1)
         # Order the publish stream's writes (e.g. request-state clears) before
         # later schedule-stream work, which the forwards wait on.
         torch.cuda.current_stream().wait_stream(self._publish_stream)
@@ -2605,6 +2712,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         receive_rows: Optional[Tuple[int, int]] = None,
         refresh: Optional[Callable[[], Tuple[Any, Optional[List]]]] = None,
         reset_state: Optional[Callable[[], None]] = None,
+        precomputed_page_indices: Optional[np.ndarray] = None,
         **metadata_kwargs,
     ) -> None:
         """Send ``decode_req``'s destination, or hold it until the forward in
@@ -2648,9 +2756,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             readback_ready = torch.cuda.Event()
             readback_ready.record()
         else:
-            page_indices = self._transfer_page_indices(
-                decode_req, kv_indices, page_size
-            )
+            if precomputed_page_indices is not None:
+                page_indices = precomputed_page_indices
+            else:
+                page_indices = self._transfer_page_indices(
+                    decode_req, kv_indices, page_size
+                )
             device_pages, device_state_indices = page_indices, state_indices
             if (
                 reset_state is not None
