@@ -17,10 +17,14 @@ Engine extension (adding a new playground axis) lives in [engine-axis.md](engine
 the HuggingFace org (`deepseek-ai`, `Qwen`, `moonshotai`, ...); the file
 name is a short hyphenated model id (`deepseek-v4`, `qwen3.5`, ...).
 
-**Shape**: must be a single `export const config = { ... }` literal. Do not
-use function calls, spreads, fragment refs, or IIFE — Mintlify re-evaluates
-this export at hydration time with module-level identifiers out of scope,
-and any non-literal value crashes with `ReferenceError`.
+**Shape**: write a single `export const config = { ... }` literal. Mintlify
+re-evaluates this export at hydration time with module-level identifiers out
+of scope, so anything that reads a module-level name (a helper call, a
+spread, a fragment ref) crashes with `ReferenceError`. A self-contained IIFE
+does hydrate — the `commandBuilder` configs and the wrapped-legacy configs
+are written that way — but a new model config has no use for one. Never give
+a new config `resolveCommand`: that field exists only for pages carried over
+from the retired per-model pickers (see the `cookbook-migrate-model` skill).
 
 **Required fields** (engine reads these — see the `_deployment.jsx` header for
 the full contract):
@@ -347,9 +351,10 @@ option id stops notes tagged with the old id from matching "This setup" (they
 still show under "Whole page").
 
 **Mintlify constraints** — Module-level statements are stripped. The config
-MUST be a single `export const config = { ... }` literal — no function calls,
-spreads, fragment refs, or IIFE (Mintlify re-evaluates the export at hydration
-with module-level identifiers out of scope; any non-literal crashes with
+MUST be self-contained — for a new model, a single
+`export const config = { ... }` literal with no calls to, spreads of, or refs
+to anything at module scope (Mintlify re-evaluates the export at hydration
+with module-level identifiers out of scope; reading one crashes with
 `ReferenceError`). In MDX, capitalized JSX tags get rebound — use the built-in
 Mintlify components (`<Accordion>`, `<Tabs>`, `<Card>`, ...) as documented.
 Avoid `!(x in y)` anywhere (Mintlify's AST walker crashes on it) — use

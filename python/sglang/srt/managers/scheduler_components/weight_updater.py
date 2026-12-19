@@ -60,6 +60,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
+from sglang.srt.managers.mm_schedule import drop_held_video_tails
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
@@ -67,6 +68,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
+)
+from sglang.srt.model_executor.runner_utils.pool import (
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
@@ -167,6 +171,8 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Flush the cache the old weights produced. A flush refused because
         requests are still running or queued fails the update call."""
+        # Held encoder rows came from the old weights, flush or not.
+        drop_held_video_tails()
         if recv_req.flush_cache and not self.flush_cache(
             empty_cache=recv_req.torch_empty_cache
         ):
@@ -585,6 +591,8 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
+            # A retraction backup may still read the KV arena on the device.
+            torch.get_device_module().synchronize()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
@@ -600,6 +608,7 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            sync_graph_pool_reader_events()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 

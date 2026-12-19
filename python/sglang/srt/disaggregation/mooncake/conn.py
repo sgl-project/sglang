@@ -70,6 +70,7 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake import tp_up_gather
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
@@ -80,6 +81,10 @@ from sglang.srt.disaggregation.mooncake.buffers import (
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
+)
+from sglang.srt.disaggregation.mooncake.tp_up_gather import (
+    StateSendFailure,
+    is_cuda_fatal,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
     MooncakeRemoteBuffers,
@@ -106,9 +111,13 @@ from sglang.srt.disaggregation.utils import (
     compute_mamba_state_slice_byte_blocks,
     draft_kv_ring_row_pairs,
     is_elided_entry,
+    pp_local_result_key,
     resolve_dcp_dst_entry_indices,
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
+)
+from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
+    TransferIntent,
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
@@ -131,7 +140,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -259,6 +268,12 @@ def _uses_flat_entry_layout(
     return mla_backend or force_flat or has_layer_ids or is_single_region_swa
 
 
+def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
+    """Entries a pool that pairs by position registers for num_layers layers when
+    it holds nothing but each layer's K and V (one region with MLA)."""
+    return (1 if mla_backend else 2) * num_layers
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
@@ -300,9 +315,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._peer_sessions: Dict[Tuple[str, int], str] = {}
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_room_queue_sharding = (
+            envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.get()
+        )
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
+        # PP and CP-TP group sharing keep the per-token TP-up path.
+        self._gathers_tp_up_state = (
+            is_cuda()
+            and self.pp_size == 1
+            and not get_parallel().enable_cp_tp_group_sharing
+        )
+        self._tp_up_scratch = tp_up_gather.GatherScratchPool(
+            engine=self.engine, gpu_id=self.kv_args.gpu_id
+        )
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
         )
@@ -502,8 +529,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
         # Join workers before touching their sockets: ZMQ sockets aren't
         # thread-safe, so don't close server_socket while a worker may poll it.
+        workers_alive = False
         for t in self._worker_threads:
             t.join(timeout=3.0)
+            workers_alive |= t.is_alive()
         self._worker_threads = []
 
         # Drop the queues so their buffered tasks/senders are released too.
@@ -536,6 +565,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         except Exception:
             logger.exception("Failed to destroy mooncake zmq context during teardown")
 
+        try:
+            if workers_alive:
+                self._tp_up_scratch.abandon()
+            else:
+                self._tp_up_scratch.close()
+        except Exception:
+            logger.exception("Failed to release TP-up gather scratch on teardown")
         # Deregister memory from the transfer engine, staging buffers included.
         try:
             self.transport.close()
@@ -883,6 +919,47 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
         return 0
 
+    def _send_raw_blocks(self, mooncake_session_id, transfer_blocks) -> int:
+        # A gather scratch has no transport buffer key, so this calls the engine
+        # the way the transport does for keyed writes.
+        if not transfer_blocks:
+            return 0
+        src_addrs, dst_addrs, lengths = zip(*transfer_blocks)
+        # The decode side is blocked on this KV, so it rides the foreground lane.
+        return self.engine.batch_transfer_sync(
+            mooncake_session_id,
+            list(src_addrs),
+            list(dst_addrs),
+            list(lengths),
+            TransferIntent.FOREGROUND,
+        )
+
+    def _gathers_state_to(self, dst_attn_tp_size: int) -> bool:
+        return self.attn_tp_size < dst_attn_tp_size and self._gathers_tp_up_state
+
+    def _gathers_head_slices_of(
+        self, i: int, st: StateType, peer: KVArgsRegisterInfo
+    ) -> bool:
+        if st not in (StateType.SWA, StateType.DRAFT_RING):
+            return False
+        if self.is_mla_backend or self.is_hybrid_mla_backend:
+            return False
+        if not self._gathers_state_to(peer.dst_attn_tp_size):
+            return False
+        # An unpaged ring holds replicated MLA draft rows, sent whole by one rank.
+        if st == StateType.DRAFT_RING and not self.kv_args.draft_kv_ring_paged:
+            return False
+        # The gather kernel copies one width for every entry.
+        src_lens = self.kv_args.state_item_lens[i]
+        dst_lens = (
+            peer.dst_state_item_lens[i] if i < len(peer.dst_state_item_lens) else []
+        )
+        return (
+            len(src_lens) == len(dst_lens)
+            and len(set(src_lens)) == 1
+            and len(set(dst_lens)) == 1
+        )
+
     def _state_stride_mismatch(
         self,
         *,
@@ -1199,7 +1276,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             registered_attn_tp_size = self.attn_tp_size
             if registration_info.dst_attn_tp_size != registered_attn_tp_size:
                 (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
-            if registration_info.dst_attn_tp_size != registered_attn_tp_size:
+            if (
+                registration_info.dst_attn_tp_size != registered_attn_tp_size
+                and not self._gathers_head_slices_of(
+                    state_types.index(StateType.DRAFT_RING),
+                    StateType.DRAFT_RING,
+                    registration_info,
+                )
+            ):
                 return False, (
                     "A DFLASH MHA draft KV ring needs the same attention TP size: "
                     f"prefill={registered_attn_tp_size}, "
@@ -1223,6 +1307,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
+                continue
+            if self._gathers_head_slices_of(i, st, registration_info):
+                # A decode item is a head slice of a prefill item; a ring's
+                # heads are the draft's, so check they split.
+                if st == StateType.DRAFT_RING:
+                    try:
+                        tp_up_gather.state_total_heads(
+                            st=st,
+                            src_item=self.kv_args.state_item_lens[i][0],
+                            dst_item=dst_item_lens[0],
+                            tokens_per_item=1,
+                            src_tp=self.attn_tp_size,
+                            dst_tp=registration_info.dst_attn_tp_size,
+                            target_total_heads=0,
+                            ring_heads_per_rank=self.kv_args.draft_kv_ring_head_num,
+                        )
+                    except RuntimeError as e:
+                        return False, f"{st} head-sliced ring layout: {e}"
                 continue
             try:
                 mismatch = self._state_stride_mismatch(
@@ -2755,6 +2857,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
+                if has_heterogeneous_attn_tp and self._gathers_head_slices_of(
+                    i, st, target_rank_registration_info
+                ):
+                    # A local gather error fails this request and its remaining
+                    # state, not the worker or the session; a failed write
+                    # returns its rc, and a sticky CUDA fault reaches the worker.
+                    try:
+                        gather_rc = self._send_state_head_slices(
+                            req=req,
+                            st=st,
+                            src_indices=list(indices),
+                            dst_indices=list(dst_indices),
+                            src_data_ptrs=list(self.kv_args.state_data_ptrs[i]),
+                            src_item_lens=src_item_lens,
+                            dst_data_ptrs=list(
+                                target_rank_registration_info.dst_state_data_ptrs[i]
+                                if i
+                                < len(target_rank_registration_info.dst_state_data_ptrs)
+                                else []
+                            ),
+                            dst_item_lens=dst_item_lens,
+                            dst_tp_rank=target_rank_registration_info.dst_tp_rank,
+                            dst_attn_tp_size=(
+                                target_rank_registration_info.dst_attn_tp_size
+                            ),
+                        )
+                    except Exception as exc:
+                        if is_cuda_fatal(exc):
+                            raise
+                        logger.exception(
+                            "TP-up %s state gather failed for room %s", st, req.room
+                        )
+                        # An earlier transport failure keeps its own rc.
+                        return rc or StateSendFailure.REQUEST_LOCAL
+                    rc = gather_rc or rc
+                    continue
                 if st == StateType.DRAFT_RING and getattr(
                     self.kv_args, "draft_kv_ring_paged", False
                 ):
@@ -3160,6 +3298,111 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         return self._transfer_copies(req.mooncake_session_id, copies)
+
+    def _send_state_head_slices(
+        self,
+        *,
+        req: TransferInfo,
+        st: StateType,
+        src_indices: List[int],
+        dst_indices: List[int],
+        src_data_ptrs: List[int],
+        src_item_lens: List[int],
+        dst_data_ptrs: List[int],
+        dst_item_lens: List[int],
+        dst_tp_rank: int,
+        dst_attn_tp_size: int,
+    ) -> int:
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            compute_head_slice_params,
+            resolve_total_kv_heads,
+        )
+
+        if len(src_indices) != len(dst_indices):
+            if st == StateType.DRAFT_RING:
+                raise RuntimeError(
+                    f"draft ring row count mismatch: {len(src_indices)} vs "
+                    f"{len(dst_indices)}"
+                )
+            n = min(len(src_indices), len(dst_indices))
+            src_indices, dst_indices = src_indices[:n], dst_indices[:n]
+        if st == StateType.DRAFT_RING:
+            src_indices, dst_indices = draft_kv_ring_row_pairs(src_indices, dst_indices)
+            tokens_per_item = 1
+        else:
+            if self.kv_args.swa_kv_cache_layout != "nhd":
+                raise RuntimeError(
+                    f"TP-up SWA gather needs NHD pages, got "
+                    f"{self.kv_args.swa_kv_cache_layout}"
+                )
+            tokens_per_item = self.kv_args.page_size
+        if not src_indices:
+            return 0
+        src_k, src_v, dst_k, dst_v, num_layers = self.get_mha_kv_ptrs_with_pp(
+            src_data_ptrs, dst_data_ptrs
+        )
+        _, _, dst_kl, dst_vl, _ = self.get_mha_kv_ptrs_with_pp(
+            src_item_lens, dst_item_lens
+        )
+        src_ptrs, dst_ptrs, dst_lens = src_k + src_v, dst_k + dst_v, dst_kl + dst_vl
+        if (
+            len(src_ptrs) != len(src_data_ptrs)
+            or 2 * num_layers != len(src_data_ptrs)
+            or len(dst_data_ptrs) != len(src_data_ptrs)
+        ):
+            raise RuntimeError(
+                f"TP-up gather: unpaired {st} entries "
+                f"{len(src_data_ptrs)} -> {len(dst_data_ptrs)}"
+            )
+        src_item, dst_item = src_item_lens[0], dst_lens[0]
+        if any(x != src_item for x in src_item_lens) or any(
+            x != dst_item for x in dst_lens
+        ):
+            raise RuntimeError(f"TP-up gather: non-uniform {st} item lens")
+        total_heads = tp_up_gather.state_total_heads(
+            st=st,
+            src_item=src_item,
+            dst_item=dst_item,
+            tokens_per_item=tokens_per_item,
+            src_tp=self.attn_tp_size,
+            dst_tp=dst_attn_tp_size,
+            target_total_heads=resolve_total_kv_heads(self.kv_args, self.attn_tp_size),
+            ring_heads_per_rank=(
+                self.kv_args.draft_kv_ring_head_num if st == StateType.DRAFT_RING else 0
+            ),
+        )
+        src_heads = max(1, total_heads // self.attn_tp_size)
+        src_head_start, num_heads, dst_head_start, _ = compute_head_slice_params(
+            src_attn_tp_size=self.attn_tp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            src_tp_rank=self.kv_args.engine_rank,
+            dst_tp_rank=dst_tp_rank,
+            total_kv_heads=total_heads,
+        )
+        if num_heads != max(1, total_heads // dst_attn_tp_size) or dst_head_start:
+            raise RuntimeError(
+                f"TP-up gather: decode rank {dst_tp_rank} gets heads from "
+                f"{dst_head_start}, {num_heads} of {total_heads}"
+            )
+        logger.info_once(
+            f"Head-sliced TP-up {st} send: attention TP {self.attn_tp_size} -> "
+            f"{dst_attn_tp_size}, {total_heads} KV heads"
+        )
+        return tp_up_gather.send_head_slices(
+            self._tp_up_scratch,
+            self._send_raw_blocks,
+            req.mooncake_session_id,
+            src_ptrs=src_ptrs,
+            dst_ptrs=dst_ptrs,
+            src_items=np.asarray(src_indices, dtype=np.int64),
+            dst_items=np.asarray(dst_indices, dtype=np.int64),
+            tokens_per_item=tokens_per_item,
+            src_heads=src_heads,
+            head_bytes=src_item // (tokens_per_item * src_heads),
+            src_head_start=src_head_start,
+            num_heads=num_heads,
+            dst_item=dst_item,
+        )
 
     def _send_swa_state_slice(
         self,
@@ -3585,13 +3828,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 ):
                                     break
                                 if state_rc != 0:
-                                    with self.session_lock:
-                                        self.session_failures[
-                                            req.mooncake_session_id
-                                        ] += 1
-                                        self.failed_sessions.add(
-                                            req.mooncake_session_id
-                                        )
+                                    # A request-local failure never reached the session.
+                                    if state_rc is not StateSendFailure.REQUEST_LOCAL:
+                                        with self.session_lock:
+                                            self.session_failures[
+                                                req.mooncake_session_id
+                                            ] += 1
+                                            self.failed_sessions.add(
+                                                req.mooncake_session_id
+                                            )
                                     self.conclude_failure(
                                         bootstrap_room=kv_chunk.room,
                                         failure_reason=(
@@ -3976,6 +4221,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         t = self._start_heartbeat_checker_thread()
         self._worker_threads.append(t)
 
+    # Set only after every PP stage votes for local results.
+    pp_local_result_last_stage_layers: Optional[range] = None
+
+    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        if self.pp_local_result_last_stage_layers is not None:
+            # Replicate before WaitingForInput so admission sees the same choice.
+            self.request_status[pp_local_result_key(bootstrap_room)] = int(
+                self.pp_rank == self.pp_size - 1
+                or self.decode_pulls_last_pp_stage(
+                    bootstrap_room, self.pp_local_result_last_stage_layers
+                )
+            )
+        return super()._on_transfer_info_ready(bootstrap_room)
+
+    def kv_layout_shows_pulled_layers(self, stage_layers: range) -> bool:
+        """Whether this stage registers a layout decode_pulls_last_pp_stage can
+        read on a peer: entries paired by layer id, or by position with exactly
+        each layer's. Appended draft entries, compressed MLA's buffer groups and a
+        page envelope are not."""
+        if self.kv_args.kv_layer_ids:
+            return True
+        return len(self.kv_args.kv_data_ptrs) == _positional_kv_entries(
+            self.is_mla_backend, len(stage_layers)
+        )
+
     def decode_pulls_last_pp_stage(
         self, bootstrap_room: int, last_stage_layers: range
     ) -> bool:
@@ -4000,9 +4270,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # peer with exactly every layer's pointers runs no PP and pulls
                 # every stage. Any other count (extra per-layer or draft pointers)
                 # keeps the aux here.
-                ptrs_per_layer = 1 if self.is_mla_backend else 2
-                pulls_last = (
-                    len(peer.dst_kv_ptrs) == ptrs_per_layer * last_stage_layers.stop
+                pulls_last = len(peer.dst_kv_ptrs) == _positional_kv_entries(
+                    self.is_mla_backend, last_stage_layers.stop
                 )
             if not pulls_last:
                 return False
@@ -4068,9 +4337,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.note_send_enqueued(bootstrap_room)
 
     def _queue_transfer_chunk(self, kv_chunk: TransferKVChunk) -> None:
-        # DP attention routes a room to rank bootstrap_room % dp_size,
-        # so rooms on one rank share a residue; mix all bits first.
-        shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        if self.enable_room_queue_sharding:
+            # DP attention routes a room to rank bootstrap_room % dp_size,
+            # so rooms on one rank share a residue; mix all bits first.
+            shard_idx = _mix_room_id(kv_chunk.room) % len(self.transfer_queues)
+        else:
+            # NOTE(shangming): sharding according to the dst_infos to make sure
+            # requests with the same dst_sessions will be added into the same
+            # queue, which enables early abort with failed sessions.
+            dst_infos = self.transfer_infos.get(kv_chunk.room, {})
+            session_port_sum = sum(
+                int(session.rsplit(":", 1)[1]) for session in dst_infos
+            )
+            shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def get_session_id(self):
