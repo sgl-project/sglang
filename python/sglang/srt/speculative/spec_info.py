@@ -67,6 +67,8 @@ class SpeculativeAlgorithm(Enum):
         if name is None:
             return cls.NONE
         upper = name.upper()
+        if upper == "DSPINE":
+            return cls.DFLASH
         try:
             return cls[upper]
         except KeyError:
@@ -193,6 +195,10 @@ class SpeculativeAlgorithm(Enum):
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
+
+    def supports_watermark_block_verify(self) -> bool:
+        """Whether this algorithm supports both Gumbel and SynthID block verification."""
+        return self.is_dflash()
 
     def supports_sampling_barrier(self) -> bool:
         # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
@@ -367,7 +373,6 @@ class SpeculativeAlgorithm(Enum):
     def create_worker(
         self, server_args: ServerArgs
     ) -> Optional[Union[Type[BaseSpecWorker], Type[TpModelWorker], Type[NGRAMWorker]]]:
-
         cfg = resolving_view(server_args)
         assert not self.is_none(), (
             "Cannot create worker for NONE speculative algorithm."

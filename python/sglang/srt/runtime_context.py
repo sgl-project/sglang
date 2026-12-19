@@ -698,6 +698,10 @@ class Resources(_FlagGroupBase):
     # from, as its target runner decided: a root, or False for the per-rank JSON
     # cache (owning accessor in model_executor.runner.flashinfer_autotune).
     flashinfer_autotune_root: Any = None
+    # With autotune cache reuse off, the run that names this process's fresh
+    # managed store, drawn once so every lookup in the process finds the same
+    # store (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_run_id: str | None = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
@@ -2140,6 +2144,14 @@ def process_model_config():
     from sglang.srt.arg_groups.model_override_base import model_config_of
 
     return model_config_of(get_server_args())
+
+
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
 
 
 def published_quantization() -> Optional[str]:
