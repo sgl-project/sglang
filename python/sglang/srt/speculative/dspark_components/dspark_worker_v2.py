@@ -103,6 +103,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
+    is_gfx942_supported,
     is_hip,
     is_npu,
 )
@@ -771,8 +772,18 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.gpu_id,
             group=self._draft_graph_group,
         )
-        if is_cuda_alike() and capture_decode_cuda_graph:
-            if available_mem < 1.0:
+        if is_cuda_alike() and capture_decode_cuda_graph and available_mem < 1.0:
+            # gfx942 skips the gate. The figure is the driver's estimate, every buffer
+            # rounded up to 2 MB, and reads under 1 GB while the capture still fits:
+            # 0.15-0.26 GB at decode bs 2-4 on MiniMax-M3.1; bs 8-32 went through too.
+            if is_gfx942_supported():
+                logger.info(
+                    "Capture DSpark draft cuda graph with %.2f GB GPU memory "
+                    "available after target backend initialization "
+                    "(free-memory gate not applied on gfx942).",
+                    available_mem,
+                )
+            else:
                 capture_decode_cuda_graph = False
                 logger.warning(
                     "Disable DSpark draft cuda graph because only %.2f GB GPU "
