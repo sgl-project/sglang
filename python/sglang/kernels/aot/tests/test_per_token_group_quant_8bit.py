@@ -179,6 +179,56 @@ def test_per_token_group_quant_with_column_major(
         raise
 
 
+def test_group_size_zero_raises_instead_of_sigfpe():
+    """group_size == 0 is rejected before the host launcher divides by it.
+
+    fp8 and int8 share sgl_per_token_group_quant_8bit. enable_v2 hits the v2
+    launcher, whose divisibility check is itself a modulo by group_size.
+    """
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+
+    import sgl_kernel
+
+    x = torch.randn(8, 256, dtype=torch.float16, device="cuda")
+    scale = torch.empty(8, 2, dtype=torch.float32, device="cuda")
+    cases = [
+        (
+            sgl_kernel.sgl_per_token_group_quant_fp8,
+            torch.empty(8, 256, dtype=torch.float8_e4m3fn, device="cuda"),
+            {},
+        ),
+        (
+            sgl_kernel.sgl_per_token_group_quant_int8,
+            torch.empty(8, 256, dtype=torch.int8, device="cuda"),
+            {},
+        ),
+        (
+            sgl_kernel.sgl_per_token_group_quant_8bit,
+            torch.empty(8, 256, dtype=torch.float8_e4m3fn, device="cuda"),
+            {"enable_v2": True},
+        ),
+    ]
+    for quantize, output_q, extra in cases:
+        with pytest.raises(RuntimeError, match="group_size must be positive"):
+            quantize(x, output_q, scale, 0, 1e-10, -448.0, 448.0, **extra)
+
+
+def test_positive_group_size_still_quantizes():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+
+    import sgl_kernel
+
+    x = torch.randn(8, 256, dtype=torch.float16, device="cuda")
+    output_q = torch.empty(8, 256, dtype=torch.float8_e4m3fn, device="cuda")
+    scale = torch.empty(8, 2, dtype=torch.float32, device="cuda")
+    sgl_kernel.sgl_per_token_group_quant_fp8(
+        x, output_q, scale, 128, 1e-10, -448.0, 448.0
+    )
+    assert torch.isfinite(scale).all()
+
+
 def test_int8_oracle_rejects_magnitude_error():
     """The int8 comparison must fail when the two quantized outputs differ by 2 or more."""
     a = torch.tensor([10, -20, 30, 127], dtype=torch.int8)
