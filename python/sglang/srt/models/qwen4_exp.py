@@ -2356,6 +2356,8 @@ ALL_DECODER_LAYER_TYPES = {
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
+    _dflash_capture_source: Optional[str] = None
+    _dflash_completed_layer_ids: tuple[int, ...] = ()
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
@@ -2509,6 +2511,22 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     )
 
                 prepared_norm = norms.output
+                if (
+                    self._dflash_capture_source == "layer_output_mean"
+                    and i in self._dflash_completed_layer_ids
+                ):
+                    if shards_rows:
+                        raise ValueError(
+                            "Qwen4Exp DFlash aux hidden state capture does not "
+                            "support context-parallel row sharding."
+                        )
+                    aux_hidden_states.capture(
+                        hidden_states.unflatten(
+                            -1, (self.hc_count, self.hidden_size)
+                        ).mean(dim=-2)
+                        if self.hc_count > 1
+                        else hidden_states
+                    )
         except Exception:
             # Callers may catch a failed forward and reuse the model.
             for i in range(self.start_layer, self.end_layer):
@@ -2691,6 +2709,38 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+
+    def set_dflash_layers_to_capture(
+        self, layer_ids: list[int], *, source: str = "post_next_hc_mix"
+    ) -> None:
+        if not self.pp_group.is_last_rank:
+            return
+        if not layer_ids:
+            raise ValueError(
+                "DFLASH requires non-empty layer_ids for aux hidden capture."
+            )
+        if source not in ("layer_output_mean", "post_next_hc_mix"):
+            raise ValueError(
+                "Qwen4Exp DFlash aux hidden source must be 'layer_output_mean' "
+                f"or 'post_next_hc_mix', got {source!r}."
+            )
+        num_layers = len(self.model.layers)
+        for layer_id in layer_ids:
+            if layer_id < 0 or layer_id >= num_layers:
+                raise ValueError(
+                    f"DFLASH layer_ids {list(layer_ids)} out of range [0, {num_layers})."
+                )
+        self.capture_aux_hidden_states = True
+        self.model._dflash_capture_source = source
+        self.model._dflash_completed_layer_ids = ()
+        self.model.capture_final_mix = False
+        for layer in self.model.layers:
+            layer._is_layer_to_capture = False
+        if source == "layer_output_mean":
+            self.model._dflash_completed_layer_ids = tuple(layer_ids)
+            self.model.layers_to_capture = list(layer_ids)
+        else:
+            self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
