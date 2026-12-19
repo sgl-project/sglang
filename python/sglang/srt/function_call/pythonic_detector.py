@@ -235,7 +235,7 @@ class PythonicDetector(BaseFormatDetector):
                 f"Constant has no JSON representation: {type(val.value).__name__}"
             )
         elif isinstance(val, ast.Dict):
-             result = {}
+            result = {}
             for k, v in zip(val.keys, val.values):
                 if k is None or not isinstance(k, ast.Constant):
                     raise ValueError("Dictionary keys must be literal constants")
