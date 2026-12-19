@@ -83,16 +83,20 @@ def _move_unregistered_tensors(module: torch.nn.Module, device: str) -> None:
             attrs[attr_name] = moved_value
 
 
+def _release_hooks(obj: object) -> None:
+    for hook in ("release_cuda_graphs", "release_workspaces"):
+        release = getattr(obj, hook, None)
+        if callable(release):
+            release()
+
+
 def _release_device_state(module: torch.nn.Module) -> None:
     # A use's dtype copies hold the originals, which would stay on the GPU.
     leave_use_dtype(module)
     # Graph pools, captured outputs and reusable workspaces stay on the GPU
     # after the weights move.
     for submodule in module.modules():
-        for hook in ("release_cuda_graphs", "release_workspaces"):
-            release = getattr(submodule, hook, None)
-            if callable(release):
-                release()
+        _release_hooks(submodule)
 
 
 def _is_layerwise_offload_managed(module: torch.nn.Module) -> bool:
@@ -170,6 +174,10 @@ class MemoryOccupationController:
             ) from e
 
     def _offload_active_modules_to_cpu(self) -> dict[str, str]:
+        if isinstance(self.pipeline, ComposedPipelineBase):
+            for stage in self.pipeline.stages:
+                _release_hooks(stage)
+
         restore_map: dict[str, str] = {}
         for name, module in get_updatable_modules(self.pipeline).items():
             # also for modules already offloaded between uses
