@@ -2377,11 +2377,12 @@ class ModelRunner:
         ):
             state = self.token_to_kv_pool_allocator.state
             if state.ckpt_pool is not None:
-                # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
+                self.token_to_kv_pool.layer_router.wait_for_part(STATE_PART)
+                state_ids = self.runner_ids.state_ids(pool.state_sub_pool)
                 state.ckpt_pool.load_to_active(
                     state.pool,
                     forward_batch.mamba_cow_src_indices,
-                    forward_batch.mamba_cow_dst_indices,
+                    state_ids.ids(forward_batch.mamba_cow_dst_indices),
                 )
             else:
                 # mamba_pool is a pure PHYSICAL store; translate both COW slot ids.

@@ -846,6 +846,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get()
             # drafts keep their eager GDN extend; only the target's is captured
             and not self.is_draft_worker
+            # Captured extend scatters both snapshots into the active pool.
+            and not getattr(self.req_to_token_pool, "tracks_in_ckpt_pool", False)
             and self._prefill_graph_extend_supported()
         )
 
@@ -1670,9 +1672,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ].transpose(1, 2)
                 # Conv states use SGLANG_MAMBA_CONV_DTYPE, which can differ from the
                 # activation dtype (e.g. --dtype float16), and index_put rejects a mismatch.
-                conv_states[forward_metadata.conv_states_mask_indices] = (
-                    mixed_qkv_to_track.to(conv_states.dtype)
-                )
+                if getattr(self.req_to_token_pool, "tracks_in_ckpt_pool", False):
+                    local_layer = self.state_layer_indices[layer.layer_id]
+                    dst_conv = self.req_to_token_pool.mamba_ckpt_pool.conv[0][
+                        local_layer
+                    ]
+                    dst_conv[forward_metadata.conv_states_mask_indices] = (
+                        mixed_qkv_to_track.to(dst_conv.dtype)
+                    )
+                else:
+                    conv_states[forward_metadata.conv_states_mask_indices] = (
+                        mixed_qkv_to_track.to(conv_states.dtype)
+                    )
 
             mixed_qkv = self._convolve_prefill(
                 layer,
@@ -1871,6 +1882,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ssm_states,
                     forward_metadata,
                     h_track_buf=h_track_buf,
+                    layer_id=layer.layer_id,
                 )
 
         return core_attn_out

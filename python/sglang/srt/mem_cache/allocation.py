@@ -27,7 +27,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_size,
     get_cp_sharded_padded_cache_transfer_indices,
 )
-from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, EvictParams
 from sglang.srt.mem_cache.capacity import capacity_decision
 from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
@@ -333,6 +333,13 @@ def alloc_tracking_slots(
     A shortfall evicts cached states from the tree once; a candidate that still
     gets no slot is False, and its boundary writes no snapshot.
     """
+    if candidates and getattr(state, "tracks_in_ckpt_pool", False):
+        # The active pool can be full even when every tracking slot fits.
+        missing = len(candidates) - state.ckpt_pool.available_size()
+        if missing > 0 and tree_cache is not None and tree_cache.supports_mamba():
+            tree_cache.evict(EvictParams(num_tokens=0, mamba_num=missing))
+        return [storage.take_tracking_slot(req, pos) for req, pos in candidates]
+
     short = bool(candidates) and (
         envs.SGLANG_TEST_MAMBA_LAZY_POOL_FULL.get()
         or not state.slots.slots_fit(len(candidates))

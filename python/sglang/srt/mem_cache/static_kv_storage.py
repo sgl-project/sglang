@@ -617,8 +617,8 @@ class StaticKVStorage:
 
     def take_tracking_slot(self, req, position: int) -> bool:
         """Give ``req`` a tracking slot at ``position`` of its ping-pong pair;
-        False when no state slot is free (the boundary then writes no snapshot)."""
-        slot = self._allocator.state_slots.alloc(1)
+        False when no slot is free (the boundary then writes no snapshot)."""
+        slot = self._allocator.state.track_allocator.alloc(1)
         if slot is None:
             return False
         self.requests.set_mamba_ping_pong_slot(req, position, slot[0])
@@ -627,7 +627,7 @@ class StaticKVStorage:
     def release_tracking_slot(self, req, position: int) -> None:
         """Give back the tracking slot at ``position`` of ``req``'s pair and
         empty that position."""
-        self._allocator.state_slots.free(
+        self._allocator.state.track_allocator.free(
             req.kv.mamba_ping_pong_track_buffer[position].unsqueeze(0)
         )
         self.requests.set_mamba_ping_pong_slot(req, position, -1)
@@ -676,6 +676,12 @@ class StaticKVStorage:
         """Whether the tree's state checkpoints live in a quantized pool of
         their own rather than in state slots."""
         return self._allocator.state.ckpt_pool is not None
+
+    def tracks_checkpoints(self, sub_pool: str) -> bool:
+        """Whether ping-pong tracking slots live directly in the quantized
+        checkpoint pool (zero-copy donation to the radix tree)."""
+        state = getattr(self._allocator, "state", None)
+        return bool(state is not None and state.tracks_in_ckpt_pool)
 
     def take_checkpoint_slot(self, sub_pool: str) -> Optional[torch.Tensor]:
         return self._allocator.state.ckpt_pool.alloc(1)

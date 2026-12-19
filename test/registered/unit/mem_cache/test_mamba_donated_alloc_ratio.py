@@ -477,7 +477,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
     BUDGET_GB = 8.0
 
     @classmethod
-    def _cache_params(cls):
+    def _cache_params(cls, temporal_dtype=torch.float32):
         from sglang.srt.configs.mamba_utils import (
             Mamba2CacheParams,
             Mamba2StateDType,
@@ -498,7 +498,7 @@ class TestPPMambaPoolSizing(CustomTestCase):
         )
         return Mamba2CacheParams(
             shape=shape,
-            dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
+            dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=temporal_dtype),
             layers=list(cls.MAMBA_LAYERS),
         )
 
@@ -509,13 +509,16 @@ class TestPPMambaPoolSizing(CustomTestCase):
         return cls.BUDGET_GB * (0.5 / 1.5) * (1 << 30)
 
     @classmethod
-    def _pool_size(cls, pp_rank, pp_size, fused_state_entry=None):
+    def _pool_size(
+        cls, pp_rank, pp_size, fused_state_entry=None, dp_size=1, **overrides
+    ):
         from sglang.srt import runtime_context as rc
         from sglang.srt.distributed.utils import get_pp_indices
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
         from sglang.srt.runtime_context import get_schedule
 
-        params = cls._cache_params()
+        nvfp4 = overrides.get("mamba_checkpoint_format") == "nvfp4"
+        params = cls._cache_params(torch.bfloat16 if nvfp4 else torch.float32)
         start, end = get_pp_indices(cls.TOTAL_LAYERS, pp_rank, pp_size)
         fake = SimpleNamespace(
             mambaish_config=SimpleNamespace(mamba2_cache_params=params),
@@ -528,24 +531,73 @@ class TestPPMambaPoolSizing(CustomTestCase):
             server_args=SimpleNamespace(),
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             layer_info=SimpleNamespace(start_layer=start, end_layer=end),
-            attn_dp_size=1,
+            attn_dp_size=dp_size,
             pp_size=pp_size,
-            hybrid_gdn_config=None,
+            hybrid_gdn_config=object() if nvfp4 else None,
+            is_draft_worker=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
         )
         for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
             setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
-        with rc.get_context().override_server_args(
+        fake._uses_nvfp4_direct_tracking = MethodType(
+            KVCacheConfigurator._uses_nvfp4_direct_tracking, fake
+        )
+        args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
             max_running_requests=None,
             mamba_full_memory_ratio=0.5,
             enable_linear_replayssm_spec=False,
-        ):
+        )
+        args.update(overrides)
+        with rc.get_context().override_server_args(**args):
             KVCacheConfigurator._handle_max_mamba_cache(fake, cls.BUDGET_GB)
             return get_schedule().max_mamba_cache_size
+
+    def test_dflash_keeps_bf16_tracking(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+        from sglang.srt.runtime_context import get_context
+
+        override = get_context().override_server_args(
+            mamba_checkpoint_format="nvfp4",
+            mamba_radix_cache_strategy="extra_buffer_lazy",
+            mamba_checkpoint_size=64,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        worker = SimpleNamespace(
+            is_draft_worker=False,
+            hybrid_gdn_config=object(),
+            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+        )
+        uses_direct = KVCacheConfigurator._uses_nvfp4_direct_tracking
+        self.assertTrue(uses_direct(worker, active_slots=16))
+        worker.spec_algorithm = SimpleNamespace(
+            is_none=lambda: False, is_dflash=lambda: True
+        )
+        self.assertFalse(uses_direct(worker, active_slots=16))
+
+    def test_nvfp4_direct_tracking_auto_size(self):
+        def size(**overrides):
+            return self._pool_size(
+                0,
+                1,
+                mamba_checkpoint_format="nvfp4",
+                mamba_radix_cache_strategy="extra_buffer_lazy",
+                **overrides,
+            )
+
+        budget = size()
+        self.assertGreater(budget, 4)
+        self.assertEqual(size(max_running_requests=4), 4)
+        self.assertEqual(size(max_running_requests=8, dp_size=2), 4)
+        self.assertEqual(size(max_running_requests=128), budget)
+        self.assertEqual(size(max_running_requests=4, max_mamba_cache_size=6), 6)
+        self.assertEqual(size(max_running_requests=4, mamba_checkpoint_size=1), budget)
+        with patch.dict("os.environ", {"SGLANG_DISABLE_NVFP4_DIRECT_TRACK": "1"}):
+            self.assertEqual(size(max_running_requests=4), budget)
 
     def test_a_fused_state_entry_is_priced_per_slot(self):
         """With a draft state block fused into every state slot, the unified
@@ -941,7 +993,10 @@ class TestBidirMambaCacheBoundaries(CustomTestCase):
             ),
         )
         component._state = lambda: (
-            SimpleNamespace(copy_state=lambda **kw: copied.append(kw)),
+            SimpleNamespace(
+                copy_state=lambda **kw: copied.append(kw),
+                tracks_checkpoints=lambda _: False,
+            ),
             "mamba",
         )
         req_state = Req(

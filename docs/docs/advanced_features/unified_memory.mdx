@@ -125,7 +125,7 @@ Refused at startup:
 - `--enable-two-batch-overlap`
 - `--enable-lmcache`, `--enable-unified-cache-external-linker`
 - `--enable-kv-cache-sharding`
-- `--enable-int8-mamba-checkpoint`
+- `--mamba-checkpoint-format int8` or `--mamba-checkpoint-format nvfp4` (including the legacy `--enable-int8-mamba-checkpoint` flag)
 - `--enable-prefill-weight-versions`
 - FP4 KV cache (`--kv-cache-dtype nvfp4` or `fp4_mx_block16`)
 - `--cp-kv-layout` values that keep each rank's KV sharded and padded
