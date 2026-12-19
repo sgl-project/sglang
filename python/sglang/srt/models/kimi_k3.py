@@ -4856,6 +4856,26 @@ class KimiK3ForConditionalGeneration(nn.Module):
             use_gpu_preprocessing=use_gpu_preprocessing,
         )
 
+    @staticmethod
+    def _resolve_vision_dp_group():
+        """Select the process group for image-wise ViT DP sharding.
+
+        Under prefill CP (attn_cp_size > 1), attn_tp_size shrinks by
+        attn_cp_size and collapses to 1 under topologies like TP2xCP2, which
+        would otherwise bypass ViT DP sharding. When attn_dp_size == 1, every
+        rank in tp_group holds replicated vision weights and the same image
+        batch, so shard across tp_group. When attn_dp_size > 1 and
+        attn_tp_size == 1 (e.g. TP4xDP2xCP2), shard across attn_cp_group only
+        so collectives never cross attention-DP boundaries.
+        """
+        parallel = get_parallel()
+        if parallel.attn_cp_size > 1:
+            if parallel.attn_dp_size == 1:
+                return parallel.tp_group
+            if parallel.attn_tp_size == 1:
+                return parallel.attn_cp_group
+        return None
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if self.vision_tower is None:
             # The tokenizer refuses images first; this only names a missed path.
@@ -5031,6 +5051,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 load_local_pixel_values=materialize_item_features,
                 pixel_values_device=device,
                 pixel_values_dtype=target_dtype,
+                dp_group=self._resolve_vision_dp_group(),
             )
             return self.mm_projector(image_embeds)
 
