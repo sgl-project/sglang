@@ -78,16 +78,19 @@ def softmax(
     if logits.is_cuda and _use_jit_softmax():
         from sglang.kernels.ops.sampling import softmax_jit
 
-        if softmax_jit.can_softmax(logits, out):
+        if softmax_jit.can_softmax(
+            logits,
+            out,
+            temperatures=temperatures,
+            rows_per_request=rows_per_request,
+        ):
             return softmax_jit.softmax(
                 logits, temperatures, rows_per_request=rows_per_request, out=out
             )
     if temperatures is not None and rows_per_request > 1:
         temperatures = temperatures.repeat_interleave(rows_per_request, dim=0)
     if temperatures is not None and logits.is_cuda and torch.version.hip is not None:
-        from sglang.kernels.ops.sampling.softmax_triton import (
-            temperature_softmax,
-        )
+        from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
 
         probs = temperature_softmax(logits, temperatures)
     else:
