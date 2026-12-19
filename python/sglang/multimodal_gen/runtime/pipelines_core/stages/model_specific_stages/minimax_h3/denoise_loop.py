@@ -518,6 +518,7 @@ def minimax_h3_denoise_loop(
     rollout_ctx=None,
     renoise_generator: torch.Generator | None = None,
     on_denoised: Callable[[int, torch.Tensor], None] | None = None,
+    sampler: str = "euler",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run the full denoise loop; returns final (video_rows, audio_rows).
 
@@ -540,6 +541,18 @@ def minimax_h3_denoise_loop(
         raise ValueError("sigma schedules need at least 2 entries")
     if renoise_generator is not None and rollout_ctx is not None:
         raise ValueError("re-noising sampling does not support rollout")
+    if sampler not in ("euler", "res_multistep"):
+        raise ValueError("MiniMax H3 sampler must be euler or res_multistep")
+    video_res = audio_res = None
+    if sampler == "res_multistep":
+        if renoise_generator is not None or rollout_ctx is not None:
+            raise ValueError("RES sampling does not support re-noising or rollout")
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.sampling import (
+            MiniMaxH3RESHistory,
+        )
+
+        video_res = MiniMaxH3RESHistory(sigmas_video)
+        audio_res = MiniMaxH3RESHistory(sigmas_audio)
     n_cond = positive.video_target_start
     if keyframe_cond_rows is None:
         if n_cond != 0:
@@ -666,6 +679,15 @@ def minimax_h3_denoise_loop(
                 mv_audio_t = v_audio[audio_target_slice].float()
 
                 video_target = video_rows[video_target_slice]
+                video_res_updated = False
+                if video_res is not None:
+                    torch.mul(
+                        video_sigma_t[step], mv_video_t, out=video_denoised_scratch
+                    )
+                    video_denoised_scratch.add_(video_target)
+                    video_res_updated = video_res.update(
+                        video_target, video_denoised_scratch, step
+                    )
                 if rollout_ctx is not None:
                     (
                         updated,
@@ -696,7 +718,7 @@ def minimax_h3_denoise_loop(
                         sigma_next=s_n_v,
                         generator=renoise_generator,
                     )
-                else:
+                elif not video_res_updated:
                     _minimax_h3_update_target_rows_(
                         video_target,
                         mv_video_t,
@@ -715,6 +737,15 @@ def minimax_h3_denoise_loop(
                     )
 
                 audio_target = audio_rows[audio_target_slice]
+                audio_res_updated = False
+                if audio_res is not None:
+                    torch.mul(
+                        audio_sigma_t[step], mv_audio_t, out=audio_denoised_scratch
+                    )
+                    audio_denoised_scratch.add_(audio_target)
+                    audio_res_updated = audio_res.update(
+                        audio_target, audio_denoised_scratch, step
+                    )
                 if renoise_generator is not None:
                     _minimax_h3_renoise_target_rows_(
                         audio_target,
@@ -723,7 +754,7 @@ def minimax_h3_denoise_loop(
                         sigma_next=sigmas_audio[step + 1],
                         generator=renoise_generator,
                     )
-                else:
+                elif not audio_res_updated:
                     _minimax_h3_update_target_rows_(
                         audio_target,
                         mv_audio_t,

@@ -51,6 +51,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
     conditions: list[dict[str, Any]] | None = None
     target: dict[str, Any] | None = None
     audio_flow_shift: float | None = None
+    sampler: str = "euler"
     output_mode: str | None = field(
         default=None,
         metadata={"batch_sig_exclude": True},
@@ -65,6 +66,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "conditions",
                 "target",
                 "audio_flow_shift",
+                "sampler",
                 "audio_guidance_scale",
                 "quality",
                 "output_mode",
@@ -230,6 +232,15 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 if field_name in self.target
             }
         super()._validate()
+        if self.sampler not in ("euler", "res_multistep"):
+            raise ValueError("MiniMax H3 sampler must be euler or res_multistep")
+        if (
+            self.sampler == "res_multistep"
+            and type(self) is not MiniMaxH3SamplingParams
+        ):
+            raise ValueError("RES sampling requires the base MiniMax H3 checkpoint")
+        if self.sampler == "res_multistep" and self.rollout:
+            raise ValueError("MiniMax H3 RES sampling does not support rollout")
         optional_positive_finite_float(self.flow_shift, "flow_shift")
         optional_positive_finite_float(self.audio_flow_shift, "audio_flow_shift")
         if self.enable_frame_interpolation:
