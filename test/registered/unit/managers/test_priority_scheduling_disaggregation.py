@@ -20,6 +20,7 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
+from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader  # noqa: E402
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
@@ -427,6 +428,55 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             [call.args[0] for call in queue._pre_alloc.call_args_list],
             [reqs[0].req, reqs[2].req],
         )
+
+    def test_prealloc_admits_overlap_loaded_adapter_in_a_later_round(self):
+        """A decode worker finishes adapter loads it started in an earlier round."""
+        entry = self._new_decode_req("new", 0)
+        entry.req.lora_id = "adapter"
+        queue = self._new_queue([entry])
+        queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        queue._uses_swa_reservation = MagicMock(return_value=False)
+        queue._send_kv_metadata = MagicMock()
+        scheduler = queue.scheduler
+        scheduler.enable_priority_scheduling = False
+        scheduler.enable_decode_hicache = False
+        scheduler.enable_lora = True
+        scheduler.enable_lora_overlap_loading = True
+        scheduler.lora_drainer = None
+        scheduler.can_schedule_lora_req = Scheduler.can_schedule_lora_req.__get__(
+            scheduler
+        )
+
+        resident = {}
+        events = []
+
+        def new_event():
+            event = MagicMock()
+            events.append(event)
+            return event
+
+        loader = LoRAOverlapLoader.__new__(LoRAOverlapLoader)
+        loader.lora_manager = SimpleNamespace(
+            validate_lora_batch=lambda loras: True,
+            fetch_new_loras=lambda new, _live: resident.update(dict.fromkeys(new, 0)),
+            memory_pool=SimpleNamespace(uid_to_buffer_id=resident),
+        )
+        loader.device_module = SimpleNamespace(Event=new_event)
+        loader.load_stream = None
+        loader.load_stream_context = MagicMock()
+        loader.lora_to_overlap_load_event = {}
+        scheduler.lora_overlap_loader = loader
+
+        # Round 1 starts the copy; the request waits for it.
+        preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertEqual((preallocated, failed), ([], []))
+        self.assertIn("adapter", loader.lora_to_overlap_load_event)
+
+        # Round 2 waits for that copy and admits the request.
+        preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertEqual((preallocated, failed), ([entry], []))
+        self.assertEqual(loader.lora_to_overlap_load_event, {})
+        events[0].synchronize.assert_called_once_with()
 
     def test_prealloc_queue_schedules_higher_priority_values_first_by_default(self):
         reqs = [

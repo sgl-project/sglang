@@ -5551,6 +5551,11 @@ class Scheduler(
                     ),
                 )
 
+            if self.enable_lora_overlap_loading:
+                # Every TP rank and PP stage must admit the same requests, so
+                # adapter loads finish here, at the same point on every rank.
+                self.lora_overlap_loader.finish_pending_loads()
+
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
         has_mamba_state = mamba_allocator is not None
         # State-aware admission binds copy-on-write slots with the request row.
