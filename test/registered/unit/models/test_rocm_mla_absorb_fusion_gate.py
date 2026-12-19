@@ -18,9 +18,11 @@ import torch
 
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     forward_mla_rocm,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -240,6 +242,600 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
         for table, expected in ((cos, torch.cos), (sin, torch.sin)):
             self.assertEqual(table.stride(), (rope.rotary_dim, 1))
             torch.testing.assert_close(table[position], expected(position * inv_freq))
+
+
+class TestKimiK3OutputGateFusionHip(CustomTestCase):
+    """Runtime lifecycle of Kimi-K3 MLA output gate fusion on gfx950."""
+
+    def test_skip_empty_fork_and_single_consume_including_noncontig_gate(self):
+        """A precomputed gate skips stream forks and is consumed at most once."""
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+        from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+            consume_mla_output_gate_hip,
+            has_mono_output_gate_hip,
+            mono_output_gate_hip,
+        )
+
+        class _GateStub(KimiK3MLAAttention):
+            def __init__(self, *, o_proj, g_proj, gate_alt_stream, mono_pre=None):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_hidden_states = None
+                self._gate_pending_stream = None
+                self._gate_alt_stream = gate_alt_stream
+                self._gate_bs_limit = 64
+                self.o_proj = o_proj
+                self.g_proj = g_proj
+                if mono_pre is not None:
+                    self.__dict__["_mono_pre"] = mono_pre
+
+        tokens, heads, v_dim = 8, 12, 128
+        gate = torch.randn(tokens, heads * v_dim, dtype=torch.bfloat16)
+        fake_stream = mock.MagicMock()
+        attn = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=None,
+            gate_alt_stream=fake_stream,
+            mono_pre={"gate": gate},
+        )
+        attn._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+
+        with (
+            mock.patch("sglang.srt.models.kimi_k3._is_gfx95", True),
+            mock.patch(
+                "sglang.srt.models.kimi_k3.has_mono_output_gate_hip",
+                has_mono_output_gate_hip,
+                create=True,
+            ),
+            mock.patch(
+                "sglang.srt.models.kimi_k3.mono_output_gate_hip",
+                mono_output_gate_hip,
+                create=True,
+            ),
+            model_capture_mode(),
+        ):
+            attn._fork_output_gate(attn._gate_hidden_states)
+            self.assertIsNone(attn._gate_pending_stream)
+            self.assertEqual(fake_stream.wait_stream.call_count, 0)
+
+            got = consume_mla_output_gate_hip(
+                attn, tokens=tokens, heads=heads, v_dim=v_dim
+            )
+        self.assertIs(got, gate)
+        self.assertIsNone(attn._gate_hidden_states)
+        self.assertIsNone(
+            consume_mla_output_gate_hip(attn, tokens=tokens, heads=heads, v_dim=v_dim)
+        )
+
+        # Non-unit inner stride from g_proj must be made contiguous and consumed once.
+        noncontig_gate = torch.randn(
+            heads * v_dim, tokens, dtype=torch.bfloat16
+        ).transpose(0, 1)
+        self.assertNotEqual(noncontig_gate.stride(-1), 1)
+        g_proj_calls = []
+
+        def fake_g_proj(hidden):
+            g_proj_calls.append(hidden)
+            return noncontig_gate, None
+
+        fake_g_proj.weight = torch.empty(heads * v_dim, 7168, dtype=torch.bfloat16)
+        attn2 = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=fake_g_proj,
+            gate_alt_stream=None,
+        )
+        attn2._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+        got2 = consume_mla_output_gate_hip(
+            attn2, tokens=tokens, heads=heads, v_dim=v_dim
+        )
+        self.assertEqual(len(g_proj_calls), 1)
+        self.assertIsNotNone(got2)
+        self.assertEqual(got2.stride(-1), 1)
+        self.assertTrue(torch.equal(got2, noncontig_gate))
+        self.assertIsNone(attn2._gate_hidden_states)
+
+        # Incompatible g_proj output width must be rejected before invoking g_proj.
+        g_proj_bad = mock.MagicMock()
+        g_proj_bad.weight = torch.empty(heads * v_dim + 16, 7168, dtype=torch.bfloat16)
+        attn3 = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=g_proj_bad,
+            gate_alt_stream=None,
+        )
+        attn3._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+        self.assertIsNone(
+            consume_mla_output_gate_hip(attn3, tokens=tokens, heads=heads, v_dim=v_dim)
+        )
+        self.assertEqual(g_proj_bad.call_count, 0)
+        self.assertIsNotNone(attn3._gate_hidden_states)
+
+
+class TestMlaValueProjectionRequest(CustomTestCase):
+    """The request that lets the DSA Triton sparse MLA merge its split reduce
+    with the v absorb and the output gate (_mla_value_projection)."""
+
+    _ROWS, _HEADS, _V_DIM = 8, 12, 128
+
+    def setUp(self):
+        from sglang.srt.models.kimi_k3_amd import kimi_k3_hip
+
+        override = get_context().override_server_args(
+            enable_amd_monokernel=True, dsa_decode_backend="triton"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        for target, name, value in ((forward_mla_rocm, "_use_aiter_gfx95", True),):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, value in (
+            ("_is_gfx95", True),
+            ("has_mono_output_gate_hip", kimi_k3_hip.has_mono_output_gate_hip),
+            ("mono_output_gate_hip", kimi_k3_hip.mono_output_gate_hip),
+        ):
+            patcher = mock.patch(
+                f"sglang.srt.models.kimi_k3.{name}", value, create=True
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _attn(self, *, mono_gate=None, g_proj=None, **overrides):
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+
+        attn = _Attn()
+        fields = dict(
+            use_dsa=True,
+            current_attention_backend="dsa",
+            dcp_size=1,
+            use_deep_gemm_bmm=False,
+            w_vc=torch.empty(
+                self._HEADS, self._V_DIM, 512, dtype=torch.bfloat16
+            ).transpose(1, 2),
+            w_scale=1.0,
+            num_local_heads=self._HEADS,
+            kv_lora_rank=512,
+            kv_b_proj=SimpleNamespace(set_lora=False),
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=g_proj,
+            use_output_gate=True,
+            _gate_hidden_states=torch.empty(self._ROWS, 64, dtype=torch.bfloat16),
+            _gate_pending_stream=None,
+            _gate_alt_stream=None,
+        )
+        fields.update(overrides)
+        for name, value in fields.items():
+            setattr(attn, name, value)
+        if mono_gate is not None:
+            attn.__dict__["_mono_pre"] = {"gate": mono_gate}
+        return attn
+
+    def _request(self, attn):
+        return forward_mla_rocm._mla_value_projection(
+            attn, _batch(ForwardMode.TARGET_VERIFY), self._ROWS
+        )
+
+    def test_off_where_core_works_between_attention_and_absorb(self):
+        """DCP merges the ranks' latents after attention, and a kv_b LoRA corrects
+        v from the latent: a projection inside attention would skip either one
+        without a trace."""
+        self.assertIsNotNone(self._request(self._attn()))
+        self.assertIsNone(self._request(self._attn(dcp_size=2)))
+        lora = SimpleNamespace(set_lora=True)
+        self.assertIsNone(self._request(self._attn(kv_b_proj=lora)))
+
+    def test_takes_only_a_monokernel_gate_and_only_once(self):
+        """The output gate is applied exactly once: a monokernel gate moves into the
+        request and out of the o_proj wrapper's reach; without one the request
+        carries none, and g_proj still runs beside attention, not before it."""
+        gate = torch.randn(self._ROWS, self._HEADS * self._V_DIM).bfloat16()
+        attn = self._attn(mono_gate=gate)
+        request = self._request(attn)
+        self.assertIs(request.gate, gate)
+        self.assertIsNone(attn._gate_hidden_states)
+        self.assertEqual(request.out.shape, (self._ROWS, self._HEADS, self._V_DIM))
+        self.assertFalse(request.projected)
+
+        g_proj = mock.MagicMock()
+        attn = self._attn(g_proj=g_proj)
+        hidden = attn._gate_hidden_states
+        request = self._request(attn)
+        self.assertIsNone(request.gate)
+        self.assertIs(attn._gate_hidden_states, hidden)
+        self.assertEqual(g_proj.call_count, 0)
+
+    def test_no_request_for_weights_the_tiles_do_not_cover(self):
+        """A v_head_dim not a multiple of 32, a kv_lora_rank not a multiple of 64,
+        or a w_vc not shaped like the latent makes no request, before it can take
+        the gate: rocm_absorb_v_bmm's bmm and the o_proj wrapper's gate run."""
+        heads = self._HEADS
+        for rank, k, v_dim in ((512, 512, 48), (96, 96, 128), (256, 512, 128)):
+            w_vc = torch.empty(heads, v_dim, k, dtype=torch.bfloat16).transpose(1, 2)
+            gate = torch.randn(self._ROWS, heads * v_dim).bfloat16()
+            attn = self._attn(mono_gate=gate, w_vc=w_vc, kv_lora_rank=rank)
+            hidden = attn._gate_hidden_states
+            self.assertIsNone(self._request(attn), (rank, k, v_dim))
+            self.assertIs(attn._gate_hidden_states, hidden)
+
+    def test_gate_applied_once_on_both_sides_of_the_row_limit(self):
+        """The gate is applied exactly once whether attention serves the request,
+        declines it, or no request is made past the row limit."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+        heads, k, v_dim = self._HEADS, 512, self._V_DIM
+        limit = _vab.REDUCE_MAX_TOKENS
+        torch.manual_seed(0)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        gates = []
+
+        def absorb(latent, weight, out, gate=None):
+            torch.bmm(latent.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            gates.append(gate)
+            return out
+
+        for rows, served in (
+            (limit - 1, True),
+            (limit, True),
+            (limit, False),
+            (limit + 1, None),
+        ):
+            gates.clear()
+            gate = torch.randn(rows, heads * v_dim).bfloat16()
+            latent = torch.randn(rows, heads, k).bfloat16()
+            want = torch.bmm(latent.transpose(0, 1), w_vc).transpose(0, 1)
+            want = want.flatten(1, 2) * torch.sigmoid(gate)
+            attn = self._attn(
+                mono_gate=gate,
+                w_vc=w_vc,
+                w_kc=torch.empty(1, dtype=torch.bfloat16),
+                _gate_hidden_states=torch.empty(rows, 64, dtype=torch.bfloat16),
+                _cached_output_gate=None,
+                _return_pre_o_proj=False,
+                _orig_o_proj_forward=lambda x, *args, **kwargs: x,
+            )
+            request = forward_mla_rocm._mla_value_projection(
+                attn, _batch(ForwardMode.TARGET_VERIFY), rows
+            )
+            with mock.patch.object(_vab, "mla_v_absorb", absorb):
+                if served is None:
+                    self.assertIsNone(request)
+                    x = forward_mla_rocm.rocm_absorb_v_bmm(attn, latent)
+                else:
+                    self.assertIs(request.gate, gate)
+                    if served:
+                        absorb(latent, request.weight, request.out, request.gate)
+                        request.projected = True
+                    x = forward_mla_rocm._finish_mla_value_projection(
+                        attn, latent.flatten(1, 2), request
+                    )
+            self.assertEqual(len(gates), 1, (rows, served))
+            self.assertIs(gates[0], gate)
+            self.assertIsNone(attn._gate_hidden_states)
+            got = attn._gated_o_proj_forward(x)
+            self.assertTrue(torch.equal(got, want), (rows, served))
+
+    def test_request_travels_from_the_attention_core_to_the_kernel_and_back(self):
+        """The attention request reaches the kernel; output gating runs exactly once."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla as tsm
+        from sglang.srt.layers.attention import dsa_backend
+
+        rows, heads, k, v_dim = self._ROWS, self._HEADS, 512, self._V_DIM
+        torch.manual_seed(1)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        latent = torch.randn(rows, heads, k).bfloat16()
+        gate = torch.randn(rows, heads * v_dim).bfloat16()
+        absorbed = torch.bmm(latent.transpose(0, 1), w_vc).transpose(0, 1)
+        want = absorbed.flatten(1, 2) * torch.sigmoid(gate)
+
+        def project(request):
+            torch.bmm(
+                latent.transpose(0, 1), request.weight, out=request.out.transpose(0, 1)
+            )
+            request.out.mul_(torch.sigmoid(request.gate).view_as(request.out))
+            request.projected = True
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            head_dim=k + 64,
+            v_head_dim=k,
+            scaling=0.1,
+            is_cross_attention=False,
+        )
+        backend = mock.MagicMock()
+        backend.dsa_decode_impl = "triton"
+        backend.use_mha = False
+        backend.attn_dcp_size = 1
+        backend.dsa_shards_index_k = False
+        backend.use_fused_topk = True
+        backend.forward_metadata.dcp_gathered_prefill = False
+        backend.forward_metadata.max_seq_len_k = 100
+        backend._resolve_kpool_tail_backend = lambda topk, impl: impl
+        backend._pad_topk_indices = lambda topk, n: topk
+        backend._get_fused_topk_page_table = lambda topk: topk
+        backend.dsa_index_kpool = 0
+        backend.hisparse_coordinator = None
+        batch = _batch(ForwardMode.TARGET_VERIFY)
+        seen = []
+
+        def cpu_absorb(x, weight, out, gate=None):
+            torch.bmm(x.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            return out
+
+        for kernel_projects in (True, False):
+            seen.clear()
+
+            def kernel(**kwargs):
+                request = kwargs["value_projection"]
+                seen.append(request)
+                if kernel_projects:
+                    project(request)
+                    return request.out.unsqueeze(0)
+                return latent.flatten(1, 2).view(1, rows, heads, k)
+
+            def attn_mqa(q, k_, v_, fb, **kwargs):
+                request = kwargs["value_projection"]
+                result = dsa_backend.DeepseekSparseAttnBackend.forward_extend(
+                    backend,
+                    q,
+                    None,
+                    None,
+                    layer,
+                    fb,
+                    q_rope=kwargs["q_rope"],
+                    topk_indices=kwargs["topk_indices"],
+                    value_projection=request,
+                    save_kv_cache=False,
+                )
+                return result
+
+            attn = self._attn(mono_gate=gate, w_vc=w_vc)
+            attn.attn_mqa = attn_mqa
+            attn._orig_o_proj_forward = lambda x, *args, **kwargs: x
+            attn._return_pre_o_proj = False
+            attn._cached_output_gate = None
+            attn.o_proj = lambda x: (attn._gated_o_proj_forward(x), None)
+            attn.o_proj.weight = torch.empty(1, dtype=torch.bfloat16)
+            attn.next_skip_topk = None
+            attn.save_kv_cache = False
+            attn.rotary_emb = None
+            q_nope_out = torch.zeros(rows, heads, k, dtype=torch.bfloat16)
+            q_pe = torch.zeros(rows, heads, 64, dtype=torch.bfloat16)
+            topk = torch.zeros(rows, 4, dtype=torch.int32)
+            with (
+                mock.patch.object(tsm, "triton_sparse_mla_fwd", kernel),
+                mock.patch.object(_vab, "mla_v_absorb", cpu_absorb),
+                mock.patch.object(dsa_backend, "_IS_GFX95", False),
+                mock.patch.object(attn, "is_dcp_mla_decode_phase", lambda fb: False),
+            ):
+                out = attn.forward_absorb_rocm_core(
+                    q_pe, None, q_nope_out, None, batch, None, None, topk, None
+                )
+            self.assertEqual(len(seen), 1, kernel_projects)
+            self.assertIs(seen[0].gate, gate)
+            self.assertEqual(seen[0].projected, kernel_projects)
+            self.assertTrue(torch.equal(out, want), kernel_projects)
+
+    def test_finish_without_the_absorb_runs_the_bmm_and_the_gate_it_took(self):
+        """A latent mla_v_absorb does not take (fp32 here) gets the bmm and the
+        gate the request took, as rocm_absorb_v_bmm and the o_proj wrapper would
+        have applied them."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as _vab
+
+        rows, heads, k, v_dim = self._ROWS, self._HEADS, 512, self._V_DIM
+        torch.manual_seed(0)
+        w_vc = torch.randn(heads, v_dim, k).bfloat16().transpose(1, 2)
+        attn = SimpleNamespace(
+            num_local_heads=heads,
+            kv_lora_rank=k,
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+        )
+        latent = torch.randn(rows, heads * k)
+        absorbed = torch.bmm(
+            latent.view(rows, heads, k).bfloat16().transpose(0, 1), w_vc
+        )
+        absorbed = absorbed.transpose(0, 1).flatten(1, 2)
+        for gate in (None, torch.randn(rows, heads * v_dim).bfloat16()):
+            request = _vab.MlaValueProjection(
+                weight=w_vc,
+                out=torch.empty(rows, heads, v_dim, dtype=torch.bfloat16),
+                gate=gate,
+            )
+            got = forward_mla_rocm._finish_mla_value_projection(attn, latent, request)
+            want = absorbed if gate is None else absorbed * torch.sigmoid(gate)
+            self.assertTrue(torch.equal(got, want))
+
+    def test_monokernel_absorb_leaves_gate_for_wrapper_off_gfx95(self):
+        """Off gfx950, absorb leaves the gate intact for the output wrapper."""
+        from sglang.kernels.ops.attention.dsa import mla_v_absorb as vab
+
+        torch.manual_seed(12)
+        rows, heads, v_dim = self._ROWS, self._HEADS, self._V_DIM
+        latent = torch.randn(rows, heads, 512).bfloat16()
+        weight = torch.randn(heads, v_dim, 512).bfloat16().transpose(1, 2)
+        gate = torch.randn(rows, heads * v_dim).bfloat16()
+        attn = self._attn(
+            mono_gate=gate,
+            w_vc=weight,
+            _cached_output_gate=None,
+            _return_pre_o_proj=False,
+            _orig_o_proj_forward=lambda output: output,
+        )
+        hidden = attn._gate_hidden_states
+
+        def absorb(latent, weight, out, gate=None):
+            torch.bmm(latent.transpose(0, 1), weight, out=out.transpose(0, 1))
+            if gate is not None:
+                out.mul_(torch.sigmoid(gate).view_as(out))
+            return out
+
+        with (
+            mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", False),
+            mock.patch.object(vab, "mla_v_absorb", absorb),
+        ):
+            absorbed = forward_mla_rocm.rocm_absorb_v_bmm(attn, latent)
+        self.assertIs(attn._gate_hidden_states, hidden)
+        expected = torch.bmm(latent.transpose(0, 1), weight).transpose(0, 1)
+        torch.testing.assert_close(absorbed, expected.flatten(1, 2), rtol=0, atol=0)
+        output = attn._gated_o_proj_forward(absorbed)
+        torch.testing.assert_close(
+            output, expected.flatten(1, 2) * torch.sigmoid(gate), rtol=0, atol=0
+        )
+        self.assertIsNone(attn._gate_hidden_states)
+
+
+class TestDeclinedGateIsCachedNotRecomputed(CustomTestCase):
+    def test_declined_gate_is_cached_once_and_g_proj_runs_once(self):
+        """A gate the absorb cannot take (fp32 here) is kept on the layer, and the real
+        o_proj wrapper applies it once without running g_proj again."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+        from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+            consume_mla_output_gate_hip,
+        )
+
+        tokens, heads, v_dim = 8, 12, 128
+
+        class _Proj:
+            def __init__(self):
+                self.weight = torch.empty(heads * v_dim, 4, dtype=torch.bfloat16)
+                self.calls = 0
+
+            def __call__(self, x):
+                self.calls += 1
+                return (torch.zeros(x.shape[0], heads * v_dim, dtype=torch.float32),)
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self, proj):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_hidden_states = torch.empty(tokens, 4, dtype=torch.bfloat16)
+                self._gate_pending_stream = None
+                self._gate_alt_stream = None
+                self._gate_bs_limit = 64
+                self.o_proj = SimpleNamespace(
+                    weight=torch.empty(1, dtype=torch.bfloat16)
+                )
+                self.g_proj = proj
+
+        proj = _Proj()
+        attn = _Attn(proj)
+        with mock.patch.object(kimi_k3, "_is_gfx95", False):
+            gate = consume_mla_output_gate_hip(
+                attn, tokens=tokens, heads=heads, v_dim=v_dim
+            )
+        self.assertIsNone(gate)
+        self.assertEqual(proj.calls, 1)
+        self.assertIsNotNone(attn._cached_output_gate)
+        self.assertEqual(attn._cached_output_gate.dtype, torch.float32)
+
+        cached = attn._cached_output_gate
+        x = torch.randn(tokens, heads * v_dim).bfloat16()
+        attn._return_pre_o_proj = False
+        attn._orig_o_proj_forward = lambda value, *args, **kwargs: value
+        out = attn._gated_o_proj_forward(x)
+        torch.testing.assert_close(out, x * torch.sigmoid(cached))
+        self.assertEqual(proj.calls, 1)
+        self.assertIsNone(attn._cached_output_gate)
+        self.assertIsNone(attn._gate_hidden_states)
+
+
+class TestOutputGateStreamJoin(CustomTestCase):
+    def test_failed_gate_projection_still_joins_and_clears_the_pending_stream(self):
+        """A g_proj that raises on the side stream must still join it and clear the
+        pending fork, so the next forward does not wait on a stale stream."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        alt = mock.MagicMock(name="alt_stream")
+        current = mock.MagicMock(name="current_stream")
+
+        def failing_proj(_hidden):
+            raise RuntimeError("g_proj failed")
+
+        stub = SimpleNamespace(_gate_pending_stream=alt, g_proj=failing_proj)
+        with (
+            mock.patch.object(kimi_k3, "_is_gfx95", False),
+            mock.patch.object(torch.cuda, "current_stream", return_value=current),
+            mock.patch.object(torch.cuda, "stream", return_value=mock.MagicMock()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "g_proj failed"):
+                KimiK3MLAAttention._compute_output_gate(stub, torch.zeros(1))
+        current.wait_stream.assert_called_once_with(alt)
+        self.assertIsNone(stub._gate_pending_stream)
+
+
+class TestGateStateDoesNotOutliveForward(CustomTestCase):
+    def test_a_forward_that_fails_before_o_proj_leaves_no_gate_for_the_next(self):
+        """A gate cached by a forward that raises before o_proj must not reach the next forward."""
+        from sglang.srt.models import kimi_k3
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        base = KimiK3MLAAttention.__mro__[1]
+        stale = torch.full((2, 4), 0.5)
+        seen = []
+
+        def fake_forward(self, positions, hidden_states, *args, **kwargs):
+            seen.append(self._cached_output_gate)
+            if len(seen) == 1:
+                self._cached_output_gate = stale
+                raise RuntimeError("attention failed before o_proj")
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_alt_stream = None
+                self._gate_bs_limit = 0
+                self._gate_pending_stream = None
+                self._cached_output_gate = None
+
+        attn = _Attn()
+        hidden = torch.zeros(2, 4)
+        with (
+            mock.patch.object(kimi_k3, "_is_gfx95", False),
+            mock.patch.object(base, "forward", fake_forward),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "before o_proj"):
+                attn.forward(hidden, hidden, None, None)
+            attn.forward(hidden, hidden, None, None)
+        self.assertIsNone(seen[1])
+        self.assertIsNone(attn._cached_output_gate)
+        self.assertIs(attn._gate_hidden_states, None)
+
+
+class TestUngatedForwardLeavesNoGateState(CustomTestCase):
+    def test_ungated_forward_neither_reads_nor_raises_on_gate_state(self):
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+
+        base = KimiK3MLAAttention.__mro__[1]
+
+        class _Attn(KimiK3MLAAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = False
+
+        attn = _Attn()
+        x = torch.zeros(1)
+        with mock.patch.object(base, "forward", lambda self, *a, **k: "done"):
+            self.assertEqual(attn.forward(x, x, None, None), "done")
+
+        def failing(self, *args, **kwargs):
+            raise RuntimeError("attention failed")
+
+        with (
+            mock.patch.object(base, "forward", failing),
+            self.assertRaisesRegex(RuntimeError, "attention failed"),
+        ):
+            attn.forward(x, x, None, None)
 
 
 if __name__ == "__main__":

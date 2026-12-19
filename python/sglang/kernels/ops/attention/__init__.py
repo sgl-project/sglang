@@ -371,6 +371,14 @@ register_op(
     capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 9))}),
     target="sglang.kernels.ops.attention.qprep_bf16_fp8_sm90:q8kv8_qprep_fwd",
 )
+for _fn in ("mla_v_absorb", "mla_reduce_v_absorb"):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.TRITON,
+        spec.HIP_ONLY,
+        module="dsa.mla_v_absorb",
+    )
+del _fn
 register_op(
     "attention.topk_index_reduce",
     KernelBackend.TORCH,
