@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -10,6 +11,7 @@ import torch
 
 from sglang.srt.hardware_backend.npu.eplb.placement_scoring import (
     MIN_RANK_LOAD_SAVING,
+    RankLoads,
     estimate_migration_gain,
     score_dispatch_migration,
     window_p95_index,
@@ -40,26 +42,45 @@ class MigrationPlacement(NamedTuple):
     static_dispatch: torch.Tensor | None = None  # [layer, logical expert, source rank]
 
 
-@dataclass(frozen=True)
-class RecordedWindow:
+class RecordedWindow(NamedTuple):
     """Recorder snapshot buffers. Only planner rank 0 keeps the reduced tensors."""
 
     slot_counts: torch.Tensor | None = None  # [step, layer, physical slot]
     source_totals: torch.Tensor | None = None  # [source group, layer, physical slot]
     active_sources: torch.Tensor | None = None  # [step, layer]
 
-    def select_layers(self, rows: torch.Tensor) -> RecordedWindow:
-        """Keep the same layer order across all available statistics."""
-        assert self.slot_counts is not None
-        return RecordedWindow(
-            slot_counts=self.slot_counts.index_select(1, rows),
-            source_totals=self.source_totals.index_select(1, rows)
-            if self.source_totals is not None
-            else None,
-            active_sources=self.active_sources.index_select(1, rows)
-            if self.active_sources is not None
-            else None,
+    def solver_counts(
+        self, current: torch.Tensor, num_logical_experts: int, spec: PlanningSpec
+    ) -> torch.Tensor:
+        """Return logical counts at the time resolution required by the solver."""
+        from sglang.srt.eplb.eplb_algorithms import EplbAlgorithm
+        from sglang.srt.eplb.expert_distribution import (
+            _convert_global_physical_count_to_logical_count,
         )
+
+        slots = self.slot_counts
+        assert slots is not None
+        if spec.dispatch_mode == "unique":
+            return slots.gather(-1, current.argsort(dim=-1).expand_as(slots))
+
+        # The scalar DeepSeek solvers sum over steps. Static dispatch already
+        # has the same totals grouped by source. Merge replicas just once.
+        # Vector solvers and random dispatch need the original step axis.
+        if spec.dispatch_mode == "static" and spec.algorithm in (
+            EplbAlgorithm.deepseek,
+            EplbAlgorithm.deepseek_hierarchical,
+        ):
+            assert self.source_totals is not None
+            slots = self.source_totals.sum(dim=0, keepdim=True)
+        return _convert_global_physical_count_to_logical_count(
+            slots, current.size(0), num_logical_experts, current
+        )
+
+    def map_counts(
+        self, transform: Callable[[torch.Tensor], torch.Tensor]
+    ) -> RecordedWindow:
+        """Apply the same copy or layer selection to every recorded tensor."""
+        return RecordedWindow(*(transform(t) if t is not None else None for t in self))
 
 
 @dataclass(frozen=True)
@@ -97,19 +118,25 @@ class PlanningSpec:
         return physical, logical
 
 
-def _rank_peaks_and_eligible_layers(slot_counts, spec, layer_ids):
+def _summarize_rank_loads(slot_counts, spec, layer_ids):
     """Measure each step's busiest rank and rule out layers that cannot improve."""
-    steps, layers, _ = slot_counts.shape
-    rank_load = slot_counts.reshape(steps, layers, -1, spec.local_experts).sum(axis=3)
+    steps, layers, slots = slot_counts.shape
+    ranks = slots // spec.local_experts
+    rank_load = slot_counts.reshape(steps, layers, ranks, spec.local_experts).sum(
+        axis=3
+    )
     peaks = rank_load.max(axis=2)
+    step_totals = rank_load.sum(axis=2)
     if spec.nodes == 1:
         # No placement can lower a step's peak below the average rank load.
-        total = rank_load.sum(axis=(0, 2))
-        headroom = peaks.sum(axis=0) * rank_load.shape[2] - total
+        total = step_totals.sum(axis=0)
+        headroom = peaks.sum(axis=0) * ranks - total
         layer_ids = tuple(
             i for i in layer_ids if headroom[i] > MIN_RANK_LOAD_SAVING * total[i]
         )
-    return peaks, layer_ids
+    elif not peaks.any():
+        layer_ids = ()
+    return RankLoads(peaks, step_totals), layer_ids
 
 
 def plan_migration(
@@ -127,12 +154,8 @@ def plan_migration(
     `physical` maps slots to experts; `logical` lists the slots for each expert.
     Inputs use model layer IDs. The result contains only the rows to install.
     """
-    from sglang.srt.eplb.expert_distribution import (
-        _convert_global_physical_count_to_logical_count,
-    )
-
     assert window.slot_counts is not None
-    observed_peaks, eligible_layers = _rank_peaks_and_eligible_layers(
+    observed, eligible_layers = _summarize_rank_loads(
         window.slot_counts.numpy(), spec, layer_ids
     )
     if not eligible_layers:
@@ -154,25 +177,15 @@ def plan_migration(
         layer_for_row = tuple(sorted(eligible_layers))
         row_for_layer = {layer: row for row, layer in enumerate(layer_for_row)}
         layer_index = torch.tensor(layer_for_row, dtype=torch.long, device="cpu")
-        window = window.select_layers(layer_index)
+        window = window.map_counts(lambda t: t.index_select(1, layer_index))
         current = current.index_select(0, layer_index)
-        observed_peaks = observed_peaks[:, layer_for_row]
+        observed = observed.select(layer_for_row)
         narrowed_rows = {
             row_for_layer[layer] for layer in narrowed_layers if layer in row_for_layer
         }
         eligible_rows = tuple(row_for_layer[layer] for layer in eligible_layers)
 
-    slot_counts = window.slot_counts
-    assert slot_counts is not None
-    if spec.dispatch_mode == "unique":
-        logical_to_slot = current.argsort(dim=-1)
-        counts = slot_counts.gather(
-            -1, logical_to_slot.unsqueeze(0).expand_as(slot_counts)
-        )
-    else:
-        counts = _convert_global_physical_count_to_logical_count(
-            slot_counts, current.size(0), num_logical_experts, current
-        )
+    counts = window.solver_counts(current, num_logical_experts, spec)
     physical, logical = spec.compute(counts)
     if physical.shape != current.shape:
         raise ValueError("EPLB plan changed physical capacity")
@@ -190,7 +203,7 @@ def plan_migration(
             spec.local_experts,
             current,
             eligible_rows,
-            observed_peaks=observed_peaks,
+            observed=observed,
         )
         # Refinement uses a cheaper score. Retry the base layout if final admission fails.
         fallbacks = {
@@ -217,7 +230,7 @@ def plan_migration(
             counts,
             spec.local_experts,
             eligible_rows,
-            observed_peaks=observed_peaks,
+            observed=observed,
         )
     moved = (physical != current).any(dim=1).tolist()
     candidates = tuple(
@@ -233,7 +246,7 @@ def plan_migration(
             ranks_per_node,
             window=window,
             counts=counts,
-            observed_peaks=observed_peaks,
+            observed=observed,
             fallbacks=fallbacks,
             narrowed_rows=narrowed_rows,
         )
@@ -264,7 +277,7 @@ def plan_migration(
         counts,
         spec.local_experts,
         known_gains,
-        observed_peaks=observed_peaks,
+        observed=observed,
         charge_transfers=spec.nodes == 1 and spec.dispatch_mode == "unique",
     )
     if not layers_to_move:
@@ -487,7 +500,7 @@ def _balance_recorded_steps(
     current,
     layer_ids,
     *,
-    observed_peaks,
+    observed,
 ):
     """Refine replica placement, spending extra searches on layers with headroom."""
     layers, capacity = physical.shape
@@ -499,7 +512,7 @@ def _balance_recorded_steps(
     ids = physical.numpy()
     samples = counts.numpy()
     order = np.tile(slots, (layers, 1, 1))
-    totals = samples.sum(axis=2)
+    totals = observed.total
     eligible = np.intersect1d(
         np.flatnonzero(np.count_nonzero(totals, axis=0) >= 2), layer_ids
     )
@@ -551,16 +564,12 @@ def _balance_recorded_steps(
     for batch, candidates in exchange(shortlist, alternate):
         for layer, candidate in zip(batch, candidates, strict=True):
             target = ids[layer, candidate]
-            before_peak = observed_peaks[:, layer]
+            layer_loads = observed.select(layer)
             layer_counts = samples[:, layer]
-            if not estimate_migration_gain(
-                layer_counts, target, before_peak=before_peak
-            ):
+            if not estimate_migration_gain(layer_counts, target, layer_loads):
                 continue
             primary = ids[layer, order[layer]]
-            primary_gain = estimate_migration_gain(
-                layer_counts, primary, before_peak=before_peak
-            )
+            primary_gain = estimate_migration_gain(layer_counts, primary, layer_loads)
             if primary_gain:
                 # Only an alternative to an admissible primary spends the shared budget.
                 peak, mass, _ = sampled_rank_load(layer, candidate)
@@ -592,7 +601,7 @@ def _balance_recorded_steps(
 
 
 def _prefer_fewer_moves(
-    old, physical, logical, counts, local_experts, layer_ids, *, observed_peaks
+    old, physical, logical, counts, local_experts, layer_ids, *, observed
 ):
     """Save remote rows within 2% of the reference peak on the recorded load."""
     layers, capacity = old.shape
@@ -635,7 +644,7 @@ def _prefer_fewer_moves(
         ):
             # Keep the aligned plan unless the cheaper move also passes admission.
             gain = estimate_migration_gain(
-                samples[:, layer], candidate, before_peak=observed_peaks[:, layer]
+                samples[:, layer], candidate, observed.select(layer)
             )
             if gain:
                 result[layer] = candidate
@@ -661,7 +670,7 @@ def _admit_dispatch_layers(
     *,
     window,
     counts,
-    observed_peaks,
+    observed,
     fallbacks,
     narrowed_rows,
 ):
@@ -683,13 +692,9 @@ def _admit_dispatch_layers(
     physical_counts = window.slot_counts.numpy()
     logical_counts = counts.numpy()
     current_layout = current.numpy()
-    dispatch_by_rank = static_dispatch.numpy() if static_dispatch is not None else None
-    source_totals = window.source_totals
-    source_counts = source_totals.numpy() if source_totals is not None else None
-    active_sources = window.active_sources
-    active_source_counts = (
-        active_sources.numpy() if active_sources is not None else None
-    )
+
+    def layer_counts(tensor, row):
+        return tensor.numpy()[:, row] if tensor is not None else None
 
     def score(row, target, inverse):
         if row not in narrowed_rows and torch.equal(target, current[row]):
@@ -697,21 +702,17 @@ def _admit_dispatch_layers(
         return score_dispatch_migration(
             logical_counts[:, row],
             physical_counts[:, row],
-            observed_peaks[:, row],
+            observed.select(row),
             current_layout[row],
             inverse.numpy(),
             spec.local_experts,
             ranks_per_node,
-            static_dispatch=dispatch_by_rank[row]
-            if dispatch_by_rank is not None
+            static_dispatch=static_dispatch[row].numpy()
+            if static_dispatch is not None
             else None,
-            source_totals=source_counts[:, row] if source_counts is not None else None,
+            source_totals=layer_counts(window.source_totals, row),
             score_locality=spec.score_locality,
-            active_sources=(
-                active_source_counts[:, row]
-                if active_source_counts is not None
-                else None
-            ),
+            active_sources=layer_counts(window.active_sources, row),
         )
 
     gains = {}
@@ -745,7 +746,7 @@ def _select_layers_for_migration(
     local_experts,
     known_gains,
     *,
-    observed_peaks,
+    observed,
     charge_transfers,
 ):
     """Order admitted layers by load saved per estimated migration cost."""
@@ -759,7 +760,7 @@ def _select_layers_for_migration(
         gain = known_gains.get(layer)
         if gain is None:
             gain = estimate_migration_gain(
-                load[:, layer], target, before_peak=observed_peaks[:, layer]
+                load[:, layer], target, observed.select(layer)
             )
         if not gain:
             continue
@@ -771,7 +772,7 @@ def _select_layers_for_migration(
             # A single host with one copy per expert has no replica or
             # cross-node locality benefit. Scale the existing admission floor
             # by the same bottleneck cost used to order the transfers.
-            ideal = load[:, layer].sum() / len(live)
+            ideal = observed.total[:, layer].sum() / len(live)
             if (
                 gain * _LAYER_INSTALL_OVERHEAD_ROWS
                 <= MIN_RANK_LOAD_SAVING * ideal * cost

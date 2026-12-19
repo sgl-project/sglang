@@ -163,15 +163,19 @@ class TestAsyncEplbPlanning(unittest.TestCase):
 
         # Ideal rank load is 400. Six saved assignments clear the five
         # needed for one receive, but not the eight needed for four.
+        counts = torch.full((1, 3, 8), 100)
+        spec = PlanningSpec(8, 4, None, 1, EplbAlgorithm.deepseek)
+        observed, _ = placement._summarize_rank_loads(counts.numpy(), spec, (0, 1, 2))
+
         def selected(charge):
             return placement._select_layers_for_migration(
                 (0, 1, 2),
                 old,
                 target,
-                torch.full((1, 3, 8), 100),
+                counts,
                 4,
                 {0: 6, 1: 6, 2: 10},
-                observed_peaks=None,
+                observed=observed,
                 charge_transfers=charge,
             )
 
@@ -242,6 +246,36 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         self.assertEqual(plan.physical_to_logical.shape, (1, 4))
         self.assertEqual(solve.call_args.args[1].size(1), 1)
         self.assertEqual(search.call_args.args[-1], (0,))
+
+    def test_empty_multi_node_window_skips_solver(self):
+        spec = PlanningSpec(4, 2, None, 2, EplbAlgorithm.deepseek)
+        current = torch.arange(4).view(1, 4)
+        with patch.object(PlanningSpec, "compute") as compute:
+            for steps in (0, 2):
+                window = RecordedWindow(torch.zeros(steps, 1, 4, dtype=torch.int32))
+                self.assertIsNone(
+                    plan_migration(
+                        window, current, spec, 1, (0,), num_logical_experts=4
+                    )
+                )
+            compute.assert_not_called()
+
+    def test_only_static_scalar_solvers_can_merge_steps(self):
+        current = torch.tensor([[0, 1, 2, 0]])
+        slots = torch.tensor([[[2, 1, 0, 3]], [[0, 1, 5, 2]]], dtype=torch.int32)
+        window = RecordedWindow(slots, slots.long())
+        per_step = torch.tensor([[[5, 1, 0]], [[2, 1, 5]]], dtype=torch.int32)
+
+        for algorithm, mode, expected in (
+            (EplbAlgorithm.deepseek, "static", per_step.sum(0, keepdim=True)),
+            (EplbAlgorithm.deepseek_vec, "static", per_step),
+            (EplbAlgorithm.deepseek, "random", per_step),
+        ):
+            with self.subTest(algorithm=algorithm, mode=mode):
+                spec = PlanningSpec(4, 2, None, 1, algorithm, mode)
+                torch.testing.assert_close(
+                    window.solver_counts(current, 3, spec), expected
+                )
 
     def test_static_admission_preserves_seeded_picks_when_matching_slots(self):
         from sglang.srt.eplb import expert_location as el

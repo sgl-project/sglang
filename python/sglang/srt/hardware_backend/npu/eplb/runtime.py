@@ -255,28 +255,26 @@ class NpuEplbRuntime:
                     assert device_window is not None
                     host_window = self._copy_window_to_host(device_window)
                     device_window = None
-                    slot_counts = host_window.slot_counts
-                    assert slot_counts is not None
-                    if slot_counts.any().item():
-                        placement = plan_migration(
-                            host_window,
-                            self.metadata.physical_to_logical_map_cpu,
-                            self.spec,
-                            self.ranks_per_node,
-                            self.layer_ids,
-                            num_logical_experts=self.metadata.num_logical_experts,
-                            narrowed_layers=self.narrowed_replica_layers,
+                    current = self.metadata.physical_to_logical_map_cpu
+                    placement = plan_migration(
+                        host_window,
+                        current,
+                        self.spec,
+                        self.ranks_per_node,
+                        self.layer_ids,
+                        num_logical_experts=self.metadata.num_logical_experts,
+                        narrowed_layers=self.narrowed_replica_layers,
+                    )
+                    if (
+                        placement is not None
+                        and self.staging_rows < self.spec.local_experts
+                    ):
+                        placement = split_placement(
+                            placement,
+                            current,
+                            self.spec.local_experts,
+                            self.staging_rows,
                         )
-                        if (
-                            placement is not None
-                            and self.staging_rows < self.spec.local_experts
-                        ):
-                            placement = split_placement(
-                                placement,
-                                self.metadata.physical_to_logical_map_cpu,
-                                self.spec.local_experts,
-                                self.staging_rows,
-                            )
                 except Exception as exc:
                     error = str(exc)
             return broadcast_placement(
@@ -296,19 +294,7 @@ class NpuEplbRuntime:
         self.device_module.set_device(self.device)
         with self.device_module.stream(self._migration_stream):
             self._migration_stream.wait_event(self._owner_ready)
-            return RecordedWindow(
-                slot_counts=window.slot_counts.cpu(),
-                source_totals=(
-                    window.source_totals.cpu()
-                    if window.source_totals is not None
-                    else None
-                ),
-                active_sources=(
-                    window.active_sources.cpu()
-                    if window.active_sources is not None
-                    else None
-                ),
-            )
+            return window.map_counts(torch.Tensor.cpu)
 
     def prepare(self, placement: PlacementRows | None) -> tuple[int, ...]:
         if placement is None:

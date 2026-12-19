@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 
@@ -16,7 +17,19 @@ def window_p95_index(active_steps: int) -> int:
     return math.ceil(0.95 * active_steps) - 1
 
 
-def estimate_migration_gain(logical_counts, candidate_rank_experts, *, before_peak):
+class RankLoads(NamedTuple):
+    """Observed per-step load across ranks, for all layers or one selected layer."""
+
+    peak: np.ndarray
+    total: np.ndarray
+
+    def select(self, layers) -> RankLoads:
+        return RankLoads(self.peak[:, layers], self.total[:, layers])
+
+
+def estimate_migration_gain(
+    logical_counts, candidate_rank_experts, observed: RankLoads
+):
     """Compare the recorded rank peak with an even split across candidate replicas."""
     replicas = np.bincount(
         candidate_rank_experts.ravel(), minlength=logical_counts.shape[-1]
@@ -31,7 +44,7 @@ def estimate_migration_gain(logical_counts, candidate_rank_experts, *, before_pe
             per_replica[:, candidate_rank_experts].sum(axis=-1).max(axis=1)
         )
     return _peak_gain(
-        before_peak, after_peak, logical_counts.sum(axis=1), len(candidate_rank_experts)
+        observed.peak, after_peak, observed.total, len(candidate_rank_experts)
     )
 
 
@@ -51,11 +64,12 @@ def _static_rank_peak_bound(slots, destinations, sources, ranks):
     limits = capacity[destinations, columns]
     # A replicated expert can contribute the same slot to multiple ranks.
     # Bound the scratch gather even on long recorder windows.
-    steps = max(1, (64 * 1024) // len(columns))
+    steps = max(1, (64 * 1024) // max(len(columns), slots.shape[1]))
     peak = np.empty(len(slots), dtype=np.int64)
     for start in range(0, len(slots), steps):
         block = slice(start, start + steps)
-        loads = slots[block, columns]
+        # Keep each step contiguous for the per-rank reduction below.
+        loads = np.take(slots[block], columns, axis=1)
         np.minimum(loads, limits, out=loads)
         totals = np.add.reduceat(loads, starts, axis=1, dtype=np.int64)
         peak[block] = totals.max(axis=1)
@@ -186,7 +200,7 @@ def _replica_rank_probabilities(inverse, ranks, local_experts):
 def score_dispatch_migration(
     logical_counts,
     physical_counts,
-    before_peak,
+    observed: RankLoads,
     current_layout,
     candidate_replicas,
     local_experts,
@@ -202,9 +216,9 @@ def score_dispatch_migration(
     Source totals group physical-slot counts by rank for static dispatch and
     by node otherwise. Active sources count contributing ranks in each step.
     """
+    before_peak, totals = observed
     ranks = physical_counts.shape[1] // local_experts
     slot_ranks = np.arange(len(current_layout)) // local_experts
-    totals = logical_counts.sum(1)
     remote_saved = 0
     deterministic_dispatch = static_dispatch is not None or len(current_layout) == len(
         candidate_replicas
