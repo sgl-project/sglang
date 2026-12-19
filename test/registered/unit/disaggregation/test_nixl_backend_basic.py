@@ -165,6 +165,71 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
         self.assertEqual(agent.initialize_xfer_calls, [])
 
 
+class TestNixlMhaStateTypeForwarded(CustomTestCase):
+    """Bug regression: PR #56706 taught get_mha_kv_ptrs_with_pp to place a
+    sliding-window state list by its own prefill_swa_start_layer and
+    hidden_swa_kv_layers, and updated the mooncake/common callers to pass
+    state_type. The NIXL MHA branch of _send_kvcache_generic was missed, so it
+    called get_mha_kv_ptrs_with_pp without state_type: an SWA state list was
+    paired by the full-attention layer offset and read V from the wrong KV
+    layers (silent corruption under NIXL PD, SWA hybrid, pp_size > 1)."""
+
+    def test_mha_branch_forwards_state_type_to_ptr_helper(self):
+        mgr = object.__new__(NixlKVManager)
+        agent = StagingFakeAgent()
+        # src holds one K/V layer; dst holds three, so get_mha_kv_ptrs_with_pp
+        # takes its pp_size > 1 branch where start_layer and the V offset move
+        # with state_type.
+        attach_nixl_transport(
+            mgr,
+            agent,
+            kv=[0x10000, 0x11000],
+            peers=("decode",),
+            peer_kv=[0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000],
+        )
+        mgr.is_mla_backend = False
+        mgr.enable_unified_memory = False
+        mgr.pp_size = 2
+        mgr.kv_args = SimpleNamespace(
+            prefill_start_layer=0,
+            prefill_swa_start_layer=2,
+            hidden_full_kv_layers=2,
+            hidden_swa_kv_layers=2,
+            hidden_kv_layers=4,
+        )
+        # Short-circuit the transport: the assertion is about which layer offset
+        # the helper was called with, not the posted writes.
+        mgr._transfer_copies = MagicMock(return_value=[])
+
+        seen = {}
+        orig = CommonKVManager.get_mha_kv_ptrs_with_pp
+
+        def spy(self_, src_kv_ptrs, dst_kv_ptrs, state_type=None):
+            result = orig(self_, src_kv_ptrs, dst_kv_ptrs, state_type)
+            seen["state_type"] = state_type
+            seen["dst_k"] = list(result[2])
+            seen["dst_v"] = list(result[3])
+            return result
+
+        with patch.object(CommonKVManager, "get_mha_kv_ptrs_with_pp", spy):
+            mgr._send_kvcache_generic(
+                peer_name="decode",
+                src_keys=mgr._local_keys.kv,
+                dst_keys=mgr._peers["decode"].keys.kv,
+                item_lens=[16, 16],
+                prefill_data_indices=np.array([0, 1], dtype=np.int32),
+                dst_data_indices=np.array([0, 1, 2], dtype=np.int32),
+                state_type=StateType.SWA,
+                force_flat=False,
+            )
+
+        # The branch must forward state_type; without it the helper defaults to
+        # None, pairs by the full-attention offset (dst_k=[0], dst_v=[2]).
+        self.assertEqual(seen["state_type"], StateType.SWA)
+        self.assertEqual(seen["dst_k"], [2])
+        self.assertEqual(seen["dst_v"], [4])
+
+
 class TestNixlDraftRingTransfer(CustomTestCase):
     def _manager(self, paged=True):
         mgr = object.__new__(NixlKVManager)
