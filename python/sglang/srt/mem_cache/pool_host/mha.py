@@ -732,18 +732,13 @@ class MHATokenToKVPoolHost(HostKVCache):
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
     ):
-        if io_backend == "kernel_ascend":
-            # NPU pools use contiguous multi-layer tensors and intentionally do
-            # not build the CUDA-style k_data_ptrs/v_data_ptrs arrays.
-            device_kv_buffers = None
-        else:
+        if io_backend == "kernel":
             device_k_data_ptrs = self.device_k_data_ptrs
             device_v_data_ptrs = self.device_v_data_ptrs
-            device_kv_buffers = self.device_k_buffers + self.device_v_buffers
-        if io_backend == "kernel":
             if self.layout == "layer_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_all_layer(
+                        layer_major=getattr(self, "_use_layer_major_backup", False),
                         page_size=self.page_size,
                         k_ptr_dst=self.k_data_ptrs,
                         v_ptr_dst=self.v_data_ptrs,
@@ -839,6 +834,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
         elif io_backend == "direct":
+            device_kv_buffers = self.device_k_buffers + self.device_v_buffers
             if self.layout == "layer_first":
                 transfer_kv_direct(
                     src_layers=device_kv_buffers,
@@ -1477,6 +1473,8 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
 class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
     """Layer-first MHA host pool with page-granular HiSparse allocation."""
 
+    _use_layer_major_backup = True
+
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -1542,6 +1540,18 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             raise ValueError(
                 "MiniMax M3 HiSparse host transfers require the kernel backend."
             )
+        if host_indices.numel() == 0 and device_indices.numel() == 0:
+            return
+        if (
+            getattr(device_pool, "layer_transfer_counter", None) is None
+            and device_pool.end_layer - device_pool.start_layer == self.layer_num
+            and getattr(device_pool, "k_data_ptrs", None) is self.device_k_data_ptrs
+            and getattr(device_pool, "v_data_ptrs", None) is self.device_v_data_ptrs
+        ):
+            super().backup_from_device_all_layer(
+                device_pool, host_indices, device_indices, io_backend
+            )
+            return
         for layer_id in range(device_pool.start_layer, device_pool.end_layer):
             host_layer = layer_id - device_pool.start_layer
             transfer_kv_per_layer(

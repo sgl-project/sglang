@@ -328,6 +328,34 @@ SGL_HICACHE_KERNEL void hicache_transfer_all_layer(const __grid_constant__ Hicac
   }
 }
 
+// Layer-major variant of hicache_transfer_all_layer: keeps neighboring host
+// writes within the same layer to avoid PCIe/TLB thrashing on fragmented slots.
+template <typename T, int64_t kElementSize, uint32_t kUnroll, uint32_t kBlockQuota, uint32_t kBlockSize>
+SGL_HICACHE_KERNEL void hicache_backup_layer_major(const __grid_constant__ HicacheKernelParams params) {
+  using namespace device;
+  static_assert(kBlockSize % kCopyGroupThreads == 0);
+
+  constexpr uint32_t kLanesPerWorker = copy_lanes_per_worker<kUnroll>();
+  constexpr uint32_t kWorkersPerBlock = kBlockSize / kLanesPerWorker;
+  const uint32_t worker = blockIdx.x * kWorkersPerBlock + threadIdx.x / kLanesPerWorker;
+  const uint32_t workers = gridDim.x * kWorkersPerBlock;
+
+  for (uint32_t layer = 0; layer < params.num_layers; ++layer) {
+    const auto k_cache_src = static_cast<const void* const*>(params.k_cache_src)[layer];
+    const auto v_cache_src = static_cast<const void* const*>(params.v_cache_src)[layer];
+    auto k_cache_dst = static_cast<void* const*>(params.k_cache_dst)[layer];
+    auto v_cache_dst = static_cast<void* const*>(params.v_cache_dst)[layer];
+    for (uint32_t i = worker; i < params.length; i += workers) {
+      const auto src_off = static_cast<const T*>(params.indices_src)[i] * params.kv_cache_src_stride;
+      const auto dst_off = static_cast<const T*>(params.indices_dst)[i] * params.kv_cache_dst_stride;
+      const auto vec_k = load_vec<kElementSize, kLanesPerWorker>(pointer::offset(k_cache_src, src_off));
+      const auto vec_v = load_vec<kElementSize, kLanesPerWorker>(pointer::offset(v_cache_src, src_off));
+      store_vec<kElementSize, kLanesPerWorker>(pointer::offset(k_cache_dst, dst_off), vec_k);
+      store_vec<kElementSize, kLanesPerWorker>(pointer::offset(v_cache_dst, dst_off), vec_v);
+    }
+  }
+}
+
 /**
  * \brief Read one layer out of page-unified host pages into a per-layer device buffer.
  *
@@ -482,7 +510,8 @@ struct HiCacheKernel {
       const tvm::ffi::TensorView v_ptr_src,
       const tvm::ffi::TensorView indices_src,
       const int64_t kv_src_stride_bytes,
-      const int64_t kv_dst_stride_bytes) {
+      const int64_t kv_dst_stride_bytes,
+      const bool layer_major) {
     using namespace host;
 
     auto N = SymbolicSize{"num_layers"};
@@ -528,6 +557,13 @@ struct HiCacheKernel {
         .length = length,
         .num_layers = static_cast<uint32_t>(N.unwrap()),
     };
+    if (layer_major) {
+      const auto kernel = use_int32
+                              ? hicache_backup_layer_major<int32_t, kElementSize, kUnroll, kBlockQuota, kBlockSize>
+                              : hicache_backup_layer_major<int64_t, kElementSize, kUnroll, kBlockQuota, kBlockSize>;
+      LaunchKernel(num_blocks, kBlockSize, device)(kernel, params);
+      return;
+    }
     const auto kernel = use_int32 ? kernel_all<int32_t> : kernel_all<int64_t>;
     LaunchKernel(num_blocks, kBlockSize, device)(kernel, params);
   }

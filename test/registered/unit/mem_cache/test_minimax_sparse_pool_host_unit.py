@@ -4,9 +4,12 @@ from unittest.mock import patch
 import psutil
 import torch
 
+from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseMHAMainPool
 from sglang.srt.mem_cache.memory_pool import MHATokenToKOnlyPool, MiniMaxSparseKVPool
+from sglang.srt.mem_cache.pool_host import mha as mha_pool_host
 from sglang.srt.mem_cache.pool_host.base import HICACHE_HOST_MEMORY_RESERVE_BYTES
 from sglang.srt.mem_cache.pool_host.mha import (
+    HiSparseMHATokenToKVPoolHost,
     MHATokenToKOnlyPoolHost,
     MHATokenToKVPoolHost,
 )
@@ -478,6 +481,220 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
     )
     def test_device_to_host_direct_page_first_direct(self):
         self._run_device_to_host_copy(io_backend="direct", layout="page_first_direct")
+
+    @staticmethod
+    def _make_hisparse_mha_device_pool(page_size=1, size=512):
+        return HiSparseMHAMainPool(
+            size=size,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=128,
+            layer_num=4,
+            device="cuda",
+            enable_memory_saver=False,
+            start_layer=3,
+            end_layer=7,
+        )
+
+    def _make_hisparse_mha_pools(self, page_size=1, size=512):
+        device_pool = self._make_hisparse_mha_device_pool(page_size, size)
+        host_pool = HiSparseMHATokenToKVPoolHost(
+            buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=2.0,
+            page_size=page_size,
+            device_capacity_tokens=device_pool.size,
+            start_layer=device_pool.start_layer,
+            end_layer=device_pool.end_layer,
+        )
+        self.addCleanup(host_pool.destroy)
+        return device_pool, host_pool
+
+    @staticmethod
+    def _hisparse_mha_layers(pool):
+        for layer_id in range(pool.start_layer, pool.end_layer):
+            yield pool.get_key_buffer(layer_id), pool.get_value_buffer(layer_id)
+
+    def _assert_hisparse_backup(self, device_pool, host_pool, dev_idx, host_idx):
+        torch.cuda.synchronize()
+        host_idx = host_idx.cpu()
+        for layer, (key, value) in enumerate(self._hisparse_mha_layers(device_pool)):
+            for host, device in (
+                (host_pool.k_buffer, key),
+                (host_pool.v_buffer, value),
+            ):
+                expected = device[dev_idx].cpu().view(torch.uint8)
+                actual = host[layer, host_idx].view(torch.uint8)
+                self.assertTrue(torch.equal(actual, expected))
+
+    def test_hisparse_mha_all_layer_backup_scattered_and_nonzero_start_layer(self):
+        """Check both copied and untouched slots with nonzero start_layer."""
+        for page_size, n_tokens in ((1, 8), (64, 64), (1, 8192)):
+            with self.subTest(page_size=page_size, n_tokens=n_tokens):
+                device_pool, host_pool = self._make_hisparse_mha_pools(
+                    page_size, size=max(512, 2 * n_tokens)
+                )
+                if is_cuda():
+                    self.assertTrue(host_pool.can_use_jit)
+                for key, value in self._hisparse_mha_layers(device_pool):
+                    key.normal_()
+                    value.normal_()
+                host_pool.kv_buffer.view(torch.uint8).fill_(0x5A)
+                gen = torch.Generator().manual_seed(42 + page_size)
+                dev_idx, host_idx = [
+                    (torch.randperm(pool.size - 1, generator=gen)[:n_tokens] + 1).to(
+                        "cuda"
+                    )
+                    for pool in (device_pool, host_pool)
+                ]
+
+                with (
+                    patch(
+                        "sglang.srt.mem_cache.pool_host.mha.transfer_kv_per_layer"
+                    ) as per_layer,
+                    patch.object(
+                        MHATokenToKVPoolHost,
+                        "backup_from_device_all_layer",
+                        autospec=True,
+                        side_effect=MHATokenToKVPoolHost.backup_from_device_all_layer,
+                    ) as batched,
+                    patch.object(
+                        mha_pool_host,
+                        "jit_transfer_hicache_all_layer",
+                        wraps=mha_pool_host.jit_transfer_hicache_all_layer,
+                    ) as jit_transfer,
+                ):
+                    host_pool.backup_from_device_all_layer(
+                        device_pool, host_idx, dev_idx, "kernel"
+                    )
+                batched.assert_called_once()
+                per_layer.assert_not_called()
+                if host_pool.can_use_jit:
+                    jit_transfer.assert_called_once()
+                    self.assertIs(jit_transfer.call_args.kwargs["layer_major"], True)
+                _, _, dst, src, _ = batched.call_args.args
+                self.assertIs(dst, host_idx)
+                self.assertIs(src, dev_idx)
+                self._assert_hisparse_backup(device_pool, host_pool, dev_idx, host_idx)
+                unselected = torch.ones(host_pool.size, dtype=torch.bool)
+                unselected[host_idx.cpu()] = False
+                untouched = host_pool.kv_buffer[:, :, unselected].view(torch.uint8)
+                self.assertTrue((untouched == 0x5A).all().item())
+
+    def test_hisparse_mha_all_layer_backup_empty_indices_noop(self):
+        device_pool, host_pool = self._make_hisparse_mha_pools()
+        empty = torch.empty(0, device="cuda", dtype=torch.int64)
+        non_empty = torch.tensor([1], device="cuda")
+
+        with self.subTest("both_empty"):
+            with (
+                patch(
+                    "sglang.srt.mem_cache.pool_host.mha.transfer_kv_per_layer"
+                ) as per_layer,
+                patch.object(
+                    MHATokenToKVPoolHost, "backup_from_device_all_layer"
+                ) as batched,
+            ):
+                host_pool.backup_from_device_all_layer(
+                    device_pool, empty, empty, "kernel"
+                )
+            per_layer.assert_not_called()
+            batched.assert_not_called()
+
+        for name, h_idx, d_idx in (
+            ("empty_host_nonempty_device", empty, non_empty),
+            ("nonempty_host_empty_device", non_empty, empty),
+        ):
+            with self.subTest(name):
+                with self.assertRaises((RuntimeError, ValueError, AssertionError)):
+                    host_pool.backup_from_device_all_layer(
+                        device_pool, h_idx, d_idx, "kernel"
+                    )
+
+    def test_hisparse_mha_all_layer_backup_async_stream_ordering(self):
+        """Overwrite the device slots as soon as the backup event completes."""
+        device_pool, host_pool = self._make_hisparse_mha_pools()
+        dev_idx = torch.tensor([5, 17, 42, 99, 131, 200], device="cuda")
+        host_idx = torch.tensor([11, 23, 64, 105, 180, 240], device="cuda")
+        # Match the layer-first host layout: [K/V, layer, token, head, dim].
+        expected = torch.randn(
+            2,
+            host_pool.layer_num,
+            dev_idx.numel(),
+            host_pool.head_num,
+            host_pool.head_dim,
+            dtype=torch.bfloat16,
+            device="cpu",
+            pin_memory=True,
+        )
+        layers = list(self._hisparse_mha_layers(device_pool))
+        backup_stream = torch.cuda.Stream()
+        ready_event = torch.cuda.Event()
+        done_event = torch.cuda.Event()
+
+        for layer, (key, value) in enumerate(layers):
+            key[dev_idx] = expected[0, layer].to("cuda", non_blocking=True)
+            value[dev_idx] = expected[1, layer].to("cuda", non_blocking=True)
+
+        ready_event.record()
+        with torch.cuda.stream(backup_stream):
+            backup_stream.wait_event(ready_event)
+            host_pool.backup_from_device_all_layer(
+                device_pool, host_idx, dev_idx, "kernel"
+            )
+            done_event.record()
+
+        torch.cuda.current_stream().wait_event(done_event)
+        for key, value in layers:
+            key.index_fill_(0, dev_idx, 0)
+            value.index_fill_(0, dev_idx, 0)
+        torch.cuda.synchronize()
+
+        for key, value in layers:
+            self.assertTrue((key[dev_idx] == 0).all().item())
+            self.assertTrue((value[dev_idx] == 0).all().item())
+        actual = host_pool.kv_buffer[:, :, host_idx.cpu()]
+        self.assertTrue(
+            torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+        )
+
+    def test_hisparse_mha_all_layer_backup_falls_back_on_different_device_pool(self):
+        """A same-shape pool must use its own buffers, not the cached pointer tables."""
+        pool_a, host_pool = self._make_hisparse_mha_pools()
+        pool_b = self._make_hisparse_mha_device_pool()
+        for key, value in self._hisparse_mha_layers(pool_a):
+            key.fill_(1.0)
+            value.fill_(2.0)
+        for key, value in self._hisparse_mha_layers(pool_b):
+            key.normal_()
+            value.normal_()
+
+        dev_idx = torch.tensor([3, 19, 47, 88], device="cuda")
+        host_idx = torch.tensor([7, 25, 61, 102], device="cuda")
+        with patch.object(
+            MHATokenToKVPoolHost, "backup_from_device_all_layer"
+        ) as batched:
+            host_pool.backup_from_device_all_layer(pool_b, host_idx, dev_idx, "kernel")
+        batched.assert_not_called()
+        self._assert_hisparse_backup(pool_b, host_pool, dev_idx, host_idx)
+
+    def test_hisparse_mha_all_layer_backup_falls_back_with_layer_transfer_counter(self):
+        device_pool, host_pool = self._make_hisparse_mha_pools()
+        counter = _FakeLayerTransferCounter()
+        device_pool.register_layer_transfer_counter(counter)
+        dev_idx = torch.tensor([1, 2, 3], device="cuda")
+        host_idx = torch.tensor([4, 5, 6], device="cuda")
+
+        with patch.object(
+            MHATokenToKVPoolHost, "backup_from_device_all_layer"
+        ) as batched:
+            host_pool.backup_from_device_all_layer(
+                device_pool, host_idx, dev_idx, "kernel"
+            )
+        torch.cuda.synchronize()
+        batched.assert_not_called()
+        # Both get_key_buffer and get_value_buffer wait on the local layer ID.
+        self.assertEqual(counter.waited_layers, [0, 0, 1, 1, 2, 2, 3, 3])
 
 
 if __name__ == "__main__":
