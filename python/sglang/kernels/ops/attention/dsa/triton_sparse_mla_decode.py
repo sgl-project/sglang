@@ -18,18 +18,19 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _FP8_MAX,
     _LOG2E,
     _PREFERRED_BLOCK_K,
+    _block_k_for_shared_memory,
     _cu_count,
     _gfx950_sparse_mla_kv_splits,
     _gfx950_sparse_mla_num_warps,
     _is_gfx950_sparse_mla_fp8,
     _kv_splits_heuristic,
+    _max_shared_memory,
     _next_pow2,
     _no_async_copy,
     _page_offsets_fit_i32,
     _prepare_mla_kv_format,
     _reduce_d_chunk,
     _row_strides,
-    _sparse_mla_block_k,
     _sparse_mla_fused_kernel,
     _sparse_mla_reduce_kernel,
     _sparse_mla_split_k_kernel,
@@ -38,6 +39,21 @@ from sglang.srt.utils import is_gfx95_supported
 
 _SplitKWorkspace = list[tuple[torch.Tensor, torch.Tensor]]
 _splitk_bufs: dict[tuple[torch.device, int], _SplitKWorkspace] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _decode_block_k(device: int, kv_dim: int, element_size: int) -> int:
+    """Cache the decode tile by device and KV layout across sparse layers."""
+    block_k = _block_k_for_shared_memory(
+        kv_dim, element_size, _max_shared_memory(device)
+    )
+    # SM12x needs a smaller tile. ROCm also uses torch.cuda for device queries.
+    if (
+        torch.version.cuda is not None
+        and torch.cuda.get_device_capability(device)[0] == 12
+    ):
+        return min(block_k, 32)
+    return block_k
 
 
 @functools.lru_cache(maxsize=1)
@@ -163,7 +179,7 @@ def triton_sparse_mla_decode_splitk(
     q_rope, stride_qr_t, stride_qr_h = _row_strides(q_rope)
 
     BLOCK_H = 16
-    BLOCK_K = _sparse_mla_block_k(kv)
+    BLOCK_K = _decode_block_k(kv.get_device(), kv_dim, kv.element_size())
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
 
