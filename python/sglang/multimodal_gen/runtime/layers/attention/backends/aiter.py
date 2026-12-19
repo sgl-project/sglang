@@ -24,10 +24,60 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
     USE_AITER_GFX942,
+    USE_AITER_GFX1201,
     USE_AITER_GFX1250,
 )
 
 logger = logging.getLogger(__name__)
+
+_aiter_flash_attn_gfx1201 = None
+_aiter_fp8_quant_gfx1201 = None
+if USE_AITER_GFX1201:
+    try:
+        from aiter.ops.flydsl import flydsl_flash_attn_func as _aiter_flash_attn_gfx1201
+        from aiter.ops.flydsl import flydsl_fp8_quant as _aiter_fp8_quant_gfx1201
+    except ImportError:
+        pass
+
+# flydsl_flash_attn_func pads Q rows to BLOCK_M (128 or 256) and cross-attention
+# K/V rows to BLOCK_N (32 or 64); self-attention K/V take Q's padding. AITER raises
+# ValueError past its buffer limits, so bound the padded extents with the largest
+# tiles: at worst a shape within one tile of a limit stays on generic AITER.
+_GFX1201_MAX_BLOCK_M = 256
+_GFX1201_MAX_BLOCK_N = 64
+_GFX1201_BUFFER_BYTES = 1 << 32
+_GFX1201_INT32_MAX = (1 << 31) - 1
+
+
+def _flydsl_gfx1201_fits(query, key, value, *, fp8: bool) -> bool:
+    batch, seq_q, heads, head_dim = query.shape
+    seq_kv = key.shape[1]
+    q_rows = -(-seq_q // _GFX1201_MAX_BLOCK_M) * _GFX1201_MAX_BLOCK_M
+    kv_rows = (
+        q_rows
+        if seq_kv == seq_q
+        else -(-seq_kv // _GFX1201_MAX_BLOCK_N) * _GFX1201_MAX_BLOCK_N
+    )
+    row = heads * head_dim
+    if not fp8:
+        # one BF16/FP16 V batch must stay below the V# byte count
+        return kv_rows * row * value.element_size() < _GFX1201_BUFFER_BYTES
+    # flydsl_fp8_quant pads the head dim to the next power of two
+    native_dim = 1 << (head_dim - 1).bit_length()
+    if any(
+        t.numel() // head_dim * native_dim * t.element_size() >= _GFX1201_BUFFER_BYTES
+        for t in (query, key, value)
+    ):
+        return False
+    # the FP8 consumer indexes padded Q/O and K/V elements with Int32
+    return batch * max(q_rows, kv_rows) * row <= _GFX1201_INT32_MAX
+
+
+def _is_gfx1201_device(device: torch.device) -> bool:
+    return (
+        torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1201"
+    )
+
 
 if USE_AITER_GFX1250:
     # The BSHD entry point aiter.flash_attn_func itself dispatches to on gfx1250,
@@ -506,6 +556,34 @@ class AITerImpl(AttentionImpl):
         support the current shapes, in which case the caller falls back to the
         (compilable) BF16 path.
         """
+        if USE_AITER_GFX1201 and query.is_cuda and _is_gfx1201_device(query.device):
+            if (
+                _aiter_fp8_quant_gfx1201 is None
+                or not self._can_use_flydsl_gfx1201(query, key, value)
+                or query.dtype != torch.bfloat16
+                # With BLOCK_N=32, D992 exceeds gfx1201's 64 KiB LDS.
+                or query.shape[-1] > 960
+                or not _flydsl_gfx1201_fits(query, key, value, fp8=True)
+            ):
+                return None
+            head_dim = query.shape[-1]
+            q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale = _aiter_fp8_quant_gfx1201(
+                query,
+                key,
+                value,
+                # AITER's FWHT rotation requires a power-of-two head dimension.
+                rotation=head_dim & (head_dim - 1) == 0,
+            )
+            return _aiter_flash_attn_gfx1201(
+                q_fp8,
+                k_fp8,
+                v_fp8,
+                causal=self.causal,
+                softmax_scale=self.softmax_scale,
+                q_descale=q_scale,
+                k_descale=k_scale,
+                v_descale=v_scale,
+            )
         if query.dtype != _fp8_dtype:
             q_fp8, q_scale = _per_tensor_quant_fp8(query)
             k_fp8, k_scale = _per_tensor_quant_fp8(key)
@@ -558,6 +636,7 @@ class AITerImpl(AttentionImpl):
         Performs attention using one of:
           - _fmha_fp8_prefill_attention (FP8, SGLANG_DIFFUSION_AITER_FP8_ATTN=1 when eligible)
           - flash_attn_func (BF16, default or FP8 fallback for unsupported shapes)
+          - flydsl_flash_attn_func (gfx1201 BF16/FP16 or opt-in FP8)
 
         Args:
             query: Query tensor of shape [batch_size, seq_len, num_heads, head_dim]
@@ -577,9 +656,32 @@ class AITerImpl(AttentionImpl):
             if output is not None:
                 return output
 
-        if USE_AITER_GFX1250 or not _AITER_ENABLE_CK:
+        if USE_AITER_GFX1201 or USE_AITER_GFX1250 or not _AITER_ENABLE_CK:
             return self._forward_bf16_eager(query, key, value)
         return self._forward_bf16(query, key, value)
+
+    def _can_use_flydsl_gfx1201(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> bool:
+        # Shared FMHA constraints; operand dtype and LDS limits differ between
+        # the BF16/FP16 consumer and the FP8 quantizer/consumer path below.
+        return (
+            USE_AITER_GFX1201
+            and _aiter_flash_attn_gfx1201 is not None
+            and query.is_cuda
+            and _is_gfx1201_device(query.device)
+            and query.dtype == key.dtype == value.dtype
+            and query.shape[-1] >= 64
+            and query.shape[-1] % 32 == 0
+            and query.shape[2:] == key.shape[2:] == value.shape[2:]
+            and (not self.causal or query.shape[1] == key.shape[1])
+            and self.dropout_p == 0.0
+            and 0.0 < self.softmax_scale < float("inf")
+            and not (
+                torch.is_grad_enabled()
+                and any(x.requires_grad for x in (query, key, value))
+            )
+        )
 
     def _forward_bf16(
         self,
@@ -588,6 +690,22 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            # The FlyDSL kernel does not return the softmax LSE.
+            not return_lse
+            and self._can_use_flydsl_gfx1201(query, key, value)
+            and query.dtype in (torch.bfloat16, torch.float16)
+            # With BLOCK_N=32, D512 exceeds gfx1201's 64 KiB LDS.
+            and query.shape[-1] <= 480
+            and _flydsl_gfx1201_fits(query, key, value, fp8=False)
+        ):
+            return _aiter_flash_attn_gfx1201(
+                query,
+                key,
+                value,
+                causal=self.causal,
+                softmax_scale=self.softmax_scale,
+            )
         if (
             _ROCM_MHA_V4_ENABLED
             and _MHA_V4 is not None
@@ -607,6 +725,7 @@ class AITerImpl(AttentionImpl):
             causal=self.causal,
             return_attn_probs=False,
             return_lse=return_lse,
+            softmax_scale=self.softmax_scale,
             how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
         )
         return tuple(output[:2]) if return_lse else output
@@ -630,11 +749,17 @@ class AITerImpl(AttentionImpl):
         attn_metadata: AttentionMetadata = None,
     ) -> bool:
         # The FlyDSL BSHD kernel writes its epilogue through any token stride.
-        # Same arguments as _forward_bf16, which reaches it through
-        # aiter.flash_attn_func, so the result is unchanged.
+        # Same arguments as _forward_bf16, softmax_scale included, which reaches
+        # it through aiter.flash_attn_func, so the result is unchanged.
         if not USE_AITER_GFX1250 or _use_fp8_attn:
             return False
         if query.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        # flydsl_flash_attn_batch_fwd returns None for these scales. Decline in
+        # the probe as well: pipelined callers do not re-check the write.
+        if self.softmax_scale is not None and not (
+            0.0 < self.softmax_scale < float("inf")
+        ):
             return False
         if out is None:
             return True
@@ -645,6 +770,7 @@ class AITerImpl(AttentionImpl):
                 query,
                 key,
                 value,
+                softmax_scale=self.softmax_scale,
                 causal=self.causal,
                 dropout_p=self.dropout_p,
                 return_lse=False,

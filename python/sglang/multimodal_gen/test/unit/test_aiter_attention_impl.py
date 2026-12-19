@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """AITer attention impl construction guards (ROCm-only; skipped elsewhere)."""
 
+import contextlib
 import sys
 import types
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 HEAD_SIZE = 128
 
@@ -225,6 +227,8 @@ class TestBF16AttentionUnderCompile(unittest.TestCase):
         q = torch.randn(1, 8, 4, HEAD_SIZE)
         compiled_forward = torch.compile(impl.forward, backend="eager")
         with (
+            patch.object(aiter_backend, "_use_fp8_attn", False),
+            patch.object(aiter_backend, "USE_AITER_GFX1201", False),
             patch.object(aiter_backend, "USE_AITER_GFX1250", gfx1250),
             patch.object(aiter_backend, "_AITER_ENABLE_CK", enable_ck),
             patch.object(aiter_backend.aiter, "flash_attn_func", fake_flash_attn_func),
@@ -241,6 +245,135 @@ class TestBF16AttentionUnderCompile(unittest.TestCase):
 
     def test_ck_flash_attn_stays_inside_the_compiled_graph(self):
         self.assertEqual(self._compiled_call(gfx1250=False, enable_ck=True), [True])
+
+
+def _scaled_sdpa(q, k, v, scale, causal=False):
+    return F.scaled_dot_product_attention(
+        q.float().transpose(1, 2),
+        k.float().transpose(1, 2),
+        v.float().transpose(1, 2),
+        scale=scale,
+        is_causal=causal,
+    ).transpose(1, 2)
+
+
+def _recording_flash(calls):
+    def fake(q, k, v, softmax_scale=None, causal=False, out=None, **kwargs):
+        calls.append(softmax_scale)
+        result = _scaled_sdpa(q, k, v, softmax_scale, causal).to(q.dtype)
+        if out is None:
+            return result
+        out.copy_(result)
+        return out
+
+    return fake
+
+
+@contextlib.contextmanager
+def _gfx1250_dispatch(backend, *, flash, batch_fwd):
+    with (
+        patch.object(backend, "USE_AITER_GFX1250", True),
+        patch.object(backend, "USE_AITER_GFX1201", False),
+        patch.object(backend, "_use_fp8_attn", False),
+        patch.object(backend, "_ROCM_MHA_V4_ENABLED", False),
+        patch.object(backend.aiter, "flash_attn_func", flash),
+        patch.object(backend, "flydsl_flash_attn_batch_fwd", batch_fwd, create=True),
+    ):
+        yield
+
+
+def test_gfx1250_forward_and_forward_into_use_the_configured_scale():
+    impl = _impl_cls()(num_heads=4, head_size=HEAD_SIZE, softmax_scale=0.07)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    torch.manual_seed(0)
+    q, k, v = (
+        torch.randn(1, 16, 4, HEAD_SIZE, dtype=torch.bfloat16) for _ in range(3)
+    )
+    out = torch.empty(1, 16, 8, HEAD_SIZE, dtype=torch.bfloat16)[:, :, :4]
+    calls = []
+    fake = _recording_flash(calls)
+    with _gfx1250_dispatch(backend, flash=fake, batch_fwd=fake):
+        result = impl.forward(q, k, v)
+        assert impl.forward_into(q, k, v, None, None) is True
+        assert impl.forward_into(q, k, v, out, None) is True
+    assert calls == [0.07, 0.07]
+    reference = _scaled_sdpa(q, k, v, 0.07)
+    torch.testing.assert_close(result.float(), reference, atol=0.008, rtol=0.02)
+    torch.testing.assert_close(out.float(), reference, atol=0.008, rtol=0.02)
+
+
+@pytest.mark.parametrize("scale", [0.0, float("inf")])
+def test_gfx1250_forward_into_declines_unsupported_scales(scale):
+    impl = _impl_cls()(num_heads=4, head_size=HEAD_SIZE, softmax_scale=scale)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    def unsupported_launch(*args, **kwargs):
+        pytest.fail("Unsupported softmax scale reached the gfx1250 FlyDSL kernel")
+
+    q = torch.randn(1, 16, 4, HEAD_SIZE, dtype=torch.bfloat16)
+    out = torch.empty(1, 16, 8, HEAD_SIZE, dtype=torch.bfloat16)[:, :, :4]
+    with _gfx1250_dispatch(
+        backend, flash=unsupported_launch, batch_fwd=unsupported_launch
+    ):
+        assert impl.forward_into(q, q, q, None, None) is False
+        assert impl.forward_into(q, q, q, out, None) is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a ROCm GPU")
+@torch.no_grad()
+def test_gfx1250_forward_and_forward_into_match_scaled_sdpa():
+    impl = _impl_cls()(num_heads=4, head_size=HEAD_SIZE, softmax_scale=0.07)
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    if not backend.USE_AITER_GFX1250:
+        pytest.skip("forward_into writes through the gfx1250 kernel only")
+    torch.manual_seed(0)
+    q, k, v = (
+        torch.randn(1, 512, 4, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    out = torch.empty(1, 512, 8, HEAD_SIZE, device="cuda", dtype=torch.bfloat16)[
+        :, :, :4
+    ]
+    with patch.object(backend, "_use_fp8_attn", False):
+        result = impl.forward(q, k, v)
+        assert impl.forward_into(q, k, v, out, None) is True
+    reference = _scaled_sdpa(q, k, v, 0.07)
+    torch.testing.assert_close(result.float(), reference, atol=0.008, rtol=0.02)
+    torch.testing.assert_close(out.float(), reference, atol=0.008, rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    "q_shape,kv_shape,fp8,expected",
+    [
+        # BF16/FP16: one V batch stays below 2^32 bytes, after Q tile padding.
+        pytest.param((1, 524032, 32, 128), None, False, True, id="bf16-v-below"),
+        pytest.param((1, 524288, 32, 128), None, False, False, id="bf16-v-at"),
+        pytest.param((1, 524033, 32, 128), None, False, False, id="bf16-v-padded"),
+        pytest.param((2, 524032, 32, 128), None, False, True, id="bf16-v-per-batch"),
+        # FP8 quantizer: the head dim pads from 160 to 256.
+        pytest.param(
+            (4, 65536, 32, 160), (4, 128, 32, 160), True, False, id="fp8-quant-at"
+        ),
+        pytest.param(
+            (4, 65536, 32, 160), (4, 128, 32, 160), False, True, id="bf16-cross"
+        ),
+        pytest.param(
+            (4, 65535, 32, 160), (4, 128, 32, 160), True, True, id="fp8-quant-below"
+        ),
+        # FP8 consumer: padded Q/K/V elements stay within Int32.
+        pytest.param((1, 524032, 32, 128), None, True, True, id="fp8-int32-below"),
+        pytest.param((1, 524033, 32, 128), None, True, False, id="fp8-int32-past"),
+    ],
+)
+def test_flydsl_gfx1201_size_limits(q_shape, kv_shape, fp8, expected):
+    _impl_cls()
+    from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
+
+    q = torch.empty(q_shape, dtype=torch.bfloat16, device="meta")
+    kv = torch.empty(kv_shape or q_shape, dtype=torch.bfloat16, device="meta")
+    assert backend._flydsl_gfx1201_fits(q, kv, kv, fp8=fp8) is expected
 
 
 if __name__ == "__main__":
