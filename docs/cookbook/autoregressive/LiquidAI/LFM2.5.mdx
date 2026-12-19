@@ -68,7 +68,7 @@ import { benchmarks } from "/src/snippets/configs/LiquidAI/lfm2.5-benchmarks.jsx
 
 <Deployment config={config} benchmarks={benchmarks} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> (top of the command box):</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li style={{marginBottom: "0.2rem"}}><strong>Python / Docker</strong> — bare <code>sglang serve …</code> for an existing SGLang env, or a <code>docker run … sglang serve …</code> wrap against the dev image from the <a href="#install">Install SGLang</a> panel above.</li>
@@ -91,7 +91,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
 
-<div style={{fontSize: "0.85em", lineHeight: "1.55", color: "#6b7280", margin: "0.5rem 0 1rem 0"}}>
+<div className="sg-muted-note">
   <p style={{margin: "0 0 0.3rem 0"}}><strong>Panel controls</strong> reuse <strong>Python / Docker</strong> · <strong>Copy</strong> · <strong>cURL</strong> · <strong>Env</strong> from the Deploy panel, plus one extra:</p>
   <ul style={{margin: 0, paddingLeft: "1.25rem"}}>
     <li><strong>Submit ↗</strong> — opens a pre-filled GitHub issue so you can land your override combo as a new verified cookbook cell. Shown only while the badge says <strong>Not Verified</strong>; click it once you've actually run the command on your hardware and confirmed it works.</li>

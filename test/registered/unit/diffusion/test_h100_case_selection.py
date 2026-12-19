@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-_PLANNER_DIR = Path(__file__).resolve().parents[5] / "scripts/ci/utils/diffusion"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_PLANNER_DIR = _REPO_ROOT / "scripts/ci/utils/diffusion"
 
 
 @pytest.mark.parametrize(
@@ -38,7 +43,6 @@ def test_h100_plan_and_coverage_match_registered_work(
 ):
     monkeypatch.syspath_prepend(str(_PLANNER_DIR))
     verifier = runpy.run_path(str(_PLANNER_DIR / "verify_diffusion_coverage.py"))
-    repo_root = Path(__file__).resolve().parents[5]
     env = {**os.environ, "GITHUB_OUTPUT": str(tmp_path / "outputs")}
     env.pop("DIFFUSION_PR_FILES", None)
     if changed is not None:
@@ -58,8 +62,8 @@ def test_h100_plan_and_coverage_match_registered_work(
         line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines()
     )
     families = tuple(json.loads(outputs["h100-pr-families"]))
-    expected = verifier["get_expected_cases"](repo_root, families)
-    full = verifier["get_expected_cases"](repo_root)
+    expected = verifier["get_expected_cases"](_REPO_ROOT, families)
+    full = verifier["get_expected_cases"](_REPO_ROOT)
     assert deferred <= set.union(*full.values())
     for suite, key in [("1-gpu", "plan-1gpu"), ("2-gpu", "plan-2gpu")]:
         parts = json.loads(outputs[key])["partitions"]
@@ -70,3 +74,7 @@ def test_h100_plan_and_coverage_match_registered_work(
         assert expected[suite] == set(scheduled) | {
             f"standalone:{p}" for p in standalone
         }
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
