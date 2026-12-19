@@ -83,9 +83,10 @@ class Qwen3ASRProcessor(ProcessorMixin):
                 feat_lengths = inputs["feature_attention_mask"].sum(dim=-1)
                 audio_token_counts = self._get_feat_extract_output_lengths(feat_lengths)
                 expanded = []
+                # Feature rows follow the placeholders across the entire batch.
+                audio_idx = 0
                 for seq_idx in range(input_ids.shape[0]):
                     ids = input_ids[seq_idx].tolist()
-                    audio_idx = 0
                     new_ids = []
                     for tid in ids:
                         if tid == audio_pad_id and audio_idx < len(audio_token_counts):
