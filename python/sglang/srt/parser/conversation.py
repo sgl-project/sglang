@@ -931,6 +931,10 @@ register_conv_template(
     )
 )
 
+# PaddleOCR-VL (0.9B) prompt, ending in "Assistant: ". PaddleOCR-VL 1.5 and later
+# end it in "Assistant:\n" instead and drift or loop when given this one, so it
+# is only used with an explicit --chat-template paddle-ocr; otherwise every
+# release gets the chat_template.jinja it ships.
 register_conv_template(
     Conversation(
         name="paddle-ocr",
@@ -1137,7 +1141,6 @@ MODEL_TYPE_TO_TEMPLATE = {
     "deepseek-ocr": "deepseek-ocr",
     "unlimited-ocr": "unlimited-ocr",
     "unlimited_ocr": "unlimited-ocr",
-    "paddleocr_vl": "paddle-ocr",
     "whisper": "whisper",
 }
 
@@ -1263,14 +1266,6 @@ def match_unlimited_ocr(model_path: str):
     if model_type in ("unlimited-ocr", "unlimited_ocr"):
         return "unlimited-ocr"
     return None
-
-
-@register_conv_template_matching_function
-def match_paddle_ocr(model_path: str):
-    if "paddleocr" in model_path.lower():
-        return "paddle-ocr"
-    model_type = get_model_type(model_path)
-    return MODEL_TYPE_TO_TEMPLATE.get(model_type)
 
 
 @register_conv_template_matching_function
