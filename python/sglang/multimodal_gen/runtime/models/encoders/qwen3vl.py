@@ -32,6 +32,12 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import default_weight_loader
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    Qwen3VLTextModel as SrtQwen3VLTextModel,
+)
+from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_text import (
+    SrtTextWeightLoader,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
 )
@@ -40,12 +46,16 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_rope import (
     apply_qwen_vl_text_rope,
     build_qwen_vl_text_rope,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.common import add_prefix
 from sglang.srt.layers.layernorm import RMSNorm
 
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 import logging
+from collections.abc import Mapping
 from typing import Iterable, Optional, Tuple, Union
 
 try:
@@ -677,6 +687,17 @@ class Qwen3VLTextModel(nn.Module):
         return hidden_states
 
 
+def _runs_on_srt_layers(quant_config, use_tensor_parallel: bool) -> bool:
+    """srt's Qwen3 kernels serve BF16 / FP16 checkpoints on CUDA. Quantized
+    checkpoints, FP32 and other platforms keep the in-tree stack."""
+    return (
+        quant_config is None
+        and use_tensor_parallel
+        and current_platform.is_cuda()
+        and torch.get_default_dtype() in (torch.bfloat16, torch.float16)
+    )
+
+
 class Qwen3VLModel(QwenVLModelBase):
     base_model_prefix = ""
     _checkpoint_conversion_mapping = {}
@@ -706,12 +727,19 @@ class Qwen3VLModel(QwenVLModelBase):
             prefix=add_prefix("visual", prefix),
             replicated=vision_replicated,
         )
-        self.language_model = Qwen3VLTextModel(
-            config.text_config,
-            quant_config=quant_config,
-            use_tensor_parallel=use_tensor_parallel,
-            prefix=add_prefix("language_model", prefix),
-        )
+        if _runs_on_srt_layers(quant_config, use_tensor_parallel):
+            self.language_model = SrtQwen3VLTextModel(
+                config.text_config,
+                prefix=add_prefix("language_model", prefix),
+                deepstack_visual_indexes=config.vision_config.deepstack_visual_indexes,
+            )
+        else:
+            self.language_model = Qwen3VLTextModel(
+                config.text_config,
+                quant_config=quant_config,
+                use_tensor_parallel=use_tensor_parallel,
+                prefix=add_prefix("language_model", prefix),
+            )
         self.rope_deltas = None  # cache rope_deltas here
         self.config = config
 
@@ -1109,6 +1137,7 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
     # Reference: fix gemma3 grad acc #37208
     accepts_loss_kwargs = False
     config: Qwen3VLConfig
+    weight_updates_use_load_weights = True
 
     def __init__(self, config):
         super().__init__(config)
@@ -1120,12 +1149,30 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
         self.lm_head = nn.Linear(
             config.text_config.hidden_size, config.text_config.vocab_size, bias=False
         )
+        self._lm_head_from_embedding = False
         if getattr(config, "tie_word_embeddings", False) or getattr(
             config.text_config, "tie_word_embeddings", False
         ):
             # Tied checkpoints may omit lm_head.weight, as Hugging Face does.
             # Keep one registered parameter so strict native loading stays safe.
-            self.lm_head.weight = self.model.get_input_embeddings().weight
+            table = self.model.get_input_embeddings()
+            if isinstance(self.model.language_model, SrtQwen3VLTextModel) and (
+                table.tp_size > 1 or table.weight.shape != self.lm_head.weight.shape
+            ):
+                # srt's table is padded and split over the encoder's TP ranks,
+                # and may be replaced by a whole one; the head then loads the
+                # table's checkpoint tensor itself
+                self._lm_head_from_embedding = True
+            else:
+                self.lm_head.weight = table.weight
+
+    @property
+    def updates_need_full_tensor(self) -> frozenset[str]:
+        """Parameters a live update must send whole, not as a rank's shard: the
+        head copied from the table loads the table's whole checkpoint tensor."""
+        if self._lm_head_from_embedding:
+            return frozenset({"model.language_model.embed_tokens.weight"})
+        return frozenset()
 
     @torch.no_grad()
     def forward(
@@ -1201,15 +1248,41 @@ class Qwen3VLForConditionalGeneration(TextEncoder):
             rope_deltas=outputs.rope_deltas,
         )
 
-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], params: Mapping | None = None
+    ):
+        """Load checkpoint tensors; a live weight update passes the parameters
+        to write as ``params``."""
         loaded_params: set[str] = set()
 
-        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        params_dict = (
+            dict(self.named_parameters(remove_duplicate=False))
+            if params is None
+            else params
+        )
+        load_text = (
+            SrtTextWeightLoader(params_dict)
+            if isinstance(self.model.language_model, SrtQwen3VLTextModel)
+            else None
+        )
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
             if "visual." in name:
                 name = name.replace(".attn.qkv.", ".attn.qkv_proj.")
+            if load_text is not None and name.startswith("model.language_model."):
+                if (param_name := load_text(name, loaded_weight)) is not None:
+                    loaded_params.add(param_name)
+                if (
+                    self._lm_head_from_embedding
+                    and name == "model.language_model.embed_tokens.weight"
+                ):
+                    default_weight_loader(
+                        params_dict["lm_head.weight"],
+                        loaded_weight.to(self.lm_head.weight.dtype),
+                    )
+                    loaded_params.add("lm_head.weight")
+                continue
 
             try:
                 param = params_dict[name]

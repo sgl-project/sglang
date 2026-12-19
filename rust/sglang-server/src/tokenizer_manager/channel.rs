@@ -25,22 +25,50 @@ pub struct ToSchedulerTx {
 }
 
 /// Cumulative generation requests, and their input tokens, pushed onto the
-/// request ring. The scheduler counts the ones it takes in and publishes that
-/// count in each load snapshot (`total_received_*`), so pushed minus received
-/// is what a snapshot does not show yet, however old it is.
+/// request ring, plus the requests the frontend accepted and has not pushed
+/// yet with the input ids each had at acceptance ([`Unpushed`]). The
+/// scheduler counts the ones it takes in and publishes that count in each
+/// load snapshot (`total_received_*`), so accepted minus received is what a
+/// snapshot does not show yet, however old it is.
+///
+/// A token-in request counts its input ids from acceptance, before its media
+/// is fetched and expanded; a text request counts none until it is
+/// tokenized. Its push counts the final ids and ends the acceptance count, so
+/// the total moves by the difference (negative after a truncation), and what
+/// was pushed is exactly what the scheduler counts as received.
 #[derive(Debug, Default)]
 pub struct PushedCounters {
     reqs: AtomicU64,
     tokens: AtomicU64,
+    /// The requests accepted and not pushed yet, also counted in `reqs`.
+    unpushed_reqs: AtomicU64,
 }
 
 impl PushedCounters {
-    /// `(requests, input tokens)` pushed so far.
+    /// `(requests, input tokens)` pushed so far plus those accepted and not
+    /// pushed yet.
     pub fn get(&self) -> (u64, u64) {
         (
             self.reqs.load(Ordering::SeqCst),
             self.tokens.load(Ordering::SeqCst),
         )
+    }
+
+    /// The generation requests the frontend accepted and has not pushed yet.
+    pub fn unpushed_requests(&self) -> u64 {
+        self.unpushed_reqs.load(Ordering::SeqCst)
+    }
+
+    /// Count a generation request the frontend accepted, with the
+    /// `input_tokens` it has so far, until the returned [`Unpushed`] is
+    /// dropped.
+    pub fn accept(self: &Arc<Self>, input_tokens: u64) -> Unpushed {
+        self.unpushed_reqs.fetch_add(1, Ordering::SeqCst);
+        self.add(1, input_tokens);
+        Unpushed {
+            counters: self.clone(),
+            tokens: input_tokens,
+        }
     }
 
     fn add(&self, reqs: u64, tokens: u64) {
@@ -51,6 +79,26 @@ impl PushedCounters {
     fn sub(&self, reqs: u64, tokens: u64) {
         self.reqs.fetch_sub(reqs, Ordering::SeqCst);
         self.tokens.fetch_sub(tokens, Ordering::SeqCst);
+    }
+}
+
+/// A generation request the frontend accepted and has not pushed to the
+/// scheduler yet, counted in [`PushedCounters`] with the input tokens it was
+/// accepted with while it lives: it travels with the request through media
+/// fetch, preprocessing and tokenization, and takes back exactly what its
+/// acceptance counted when the request is dropped (refused, aborted, its
+/// client gone) or at its push, which counts the final ids instead
+/// ([`ToSchedulerTx::try_push_generation`]).
+#[derive(Debug)]
+pub struct Unpushed {
+    counters: Arc<PushedCounters>,
+    tokens: u64,
+}
+
+impl Drop for Unpushed {
+    fn drop(&mut self) {
+        self.counters.sub(1, self.tokens);
+        self.counters.unpushed_reqs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -83,13 +131,27 @@ impl ToSchedulerTx {
     /// [`try_push`](Self::try_push) for a generation request of
     /// `input_tokens`, counted in [`PushedCounters`]. Counted before the push
     /// and taken back if it fails, so a count read after a snapshot is never
-    /// behind what that snapshot received.
-    pub fn try_push_generation(&self, msg: SchedulerRequest, input_tokens: u64) -> bool {
+    /// behind what that snapshot received. The request's `unpushed` count, if
+    /// it has one, ends after that, so the request is counted throughout and
+    /// its tokens move from those it was accepted with to `input_tokens`.
+    pub fn try_push_generation(
+        &self,
+        msg: SchedulerRequest,
+        input_tokens: u64,
+        unpushed: Option<Unpushed>,
+    ) -> bool {
+        debug_assert!(
+            unpushed
+                .as_ref()
+                .is_none_or(|unpushed| Arc::ptr_eq(&unpushed.counters, &self.pushed)),
+            "an accepted request is counted where it is pushed"
+        );
         self.pushed.add(1, input_tokens);
         let pushed = self.try_push(msg);
         if !pushed {
             self.pushed.sub(1, input_tokens);
         }
+        drop(unpushed);
         pushed
     }
 
@@ -283,17 +345,24 @@ mod tests {
     }
 
     /// A generation push counts its request and tokens; one the full ring
-    /// refuses is not counted, and neither is a plain push.
+    /// refuses is not counted, and neither is a plain push. An accepted
+    /// request counts from its acceptance with the ids it had then; its push
+    /// leaves exactly its final ids counted, fewer (truncated) or more
+    /// (expanded), and a refused one leaves nothing.
     #[test]
     fn generation_push_counts_only_what_the_ring_takes() {
-        let (tx, rx) = to_scheduler(1);
+        let (tx, rx) = to_scheduler(2);
         let pushed = tx.pushed();
-        assert!(tx.try_push_generation(msg(b"a"), 7));
-        assert!(!tx.try_push_generation(msg(b"b"), 5));
-        assert_eq!(pushed.get(), (1, 7));
-        rx.drain(1);
+        let (a, b, c) = (pushed.accept(4), pushed.accept(9), pushed.accept(3));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(tx.try_push_generation(msg(b"a"), 7, Some(a)));
+        assert!(tx.try_push_generation(msg(b"b"), 6, Some(b)));
+        assert_eq!(pushed.get(), (3, 16));
+        assert!(!tx.try_push_generation(msg(b"c"), 5, Some(c)));
+        assert_eq!(pushed.get(), (2, 13));
+        rx.drain(2);
         assert!(tx.try_push(msg(b"control")));
-        assert_eq!(pushed.get(), (1, 7));
+        assert_eq!(pushed.get(), (2, 13));
     }
 
     #[test]
