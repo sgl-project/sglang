@@ -468,6 +468,27 @@ class TestIntegrationScenarios(CustomTestCase):
         self.assertEqual(events[0].event_type, "tool_call")
         self.assertEqual(events[0].content, '{"query": "SGLang"}')
 
+    def test_built_in_tool_call_split_before_call_token(self):
+        """Analysis-channel tool arguments must not stream as reasoning
+        when <|call|> arrives in a later chunk."""
+        header = "<|channel|>analysis to=browser.search<|message|>"
+        payload = '{"query": "SGLang"}'
+
+        parser = HarmonyParser()
+        self.assertEqual(parser.parse(header + payload), [])
+        events = parser.parse("<|call|>")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].event_type, "tool_call")
+        self.assertEqual(events[0].content, payload)
+
+        # Plain analysis reasoning still streams incrementally.
+        parser = HarmonyParser()
+        events = parser.parse("<|channel|>analysis<|message|>thinking")
+        self.assertEqual(
+            [(e.event_type, e.content) for e in events],
+            [("reasoning", "thinking")],
+        )
+
     def test_streaming_property_canonical(self):
         """Test streaming property: chunked parsing produces same semantic content as one-shot parsing."""
         full_text = (
