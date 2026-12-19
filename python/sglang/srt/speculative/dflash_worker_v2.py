@@ -820,6 +820,23 @@ class DFlashWorkerV2(BaseSpecWorker):
                     prefix_gru=prefix_gru,
                     embed_proj=embed_proj,
                 )
+        self._sp_preprojects_aux = False
+        if self._hosts_draft:
+            target_model = self.target_worker.model_runner.model
+            target_lp = getattr(target_model, "logits_processor", None)
+            if (
+                hasattr(target_model, "set_dflash_aux_projector")
+                and hasattr(self.draft_model, "supports_row_local_target_projection")
+                and self.draft_model.supports_row_local_target_projection()
+                and type(self)._split_target_hidden
+                is DFlashWorkerV2._split_target_hidden
+                and not getattr(target_lp, "keep_last_hidden_states", False)
+                and getattr(target_lp, "expected_aux_hidden_states", None) is None
+            ):
+                target_model.set_dflash_aux_projector(
+                    self.draft_model.project_target_hidden_local
+                )
+                self._sp_preprojects_aux = True
         self._block_verification = get_spec().speculative_use_block_verification
         if (
             self._block_verification
@@ -3581,6 +3598,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_hidden, extra_hidden = self._split_target_hidden(
                 logits_output.hidden_states
             )
+            aux_preprojected = (
+                self._sp_preprojects_aux
+                and target_hidden is not None
+                and target_hidden.shape[-1] == self.draft_model.config.hidden_size
+            )
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=target_hidden,
                 cache_loc=draft_cache_loc,
@@ -3593,6 +3615,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 positions=positions,
                 extend_lens=ctx_lens,
+                projected=aux_preprojected,
                 corrector_locs=(
                     self.corrector_context.extend_locs(
                         batch,
