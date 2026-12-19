@@ -6,6 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import (
     cache_once,
+    device_guard,
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
@@ -63,7 +64,8 @@ def hc_combine(
     Mirrors ``GatedResidual._combine_compute`` in
     ``sglang.srt.layers.hyperconnection``. All math is accumulated in fp32.
 
-    Supported dtypes: torch.bfloat16, torch.float16.
+    Supported dtypes: torch.bfloat16, torch.float16. The 2-D operands passed
+    to the kernel, including ``out``, must be contiguous and 16-byte aligned.
 
     Parameters
     ----------
@@ -90,6 +92,53 @@ def hc_combine(
     module = _jit_hc_combine_module(hc_count, hidden_size, residual.dtype)
     module.hc_combine(y, r, n, inject_weight, out)
     return out.reshape(residual.shape)
+
+
+@cache_once
+def _jit_hc_combine_norm_sm90_module(device: torch.device) -> Module:
+    if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
+        raise RuntimeError("hc_combine_norm_sm90 requires a Hopper CUDA device")
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "hc_combine_norm_sm90",
+        *args,
+        cuda_files=["elementwise/hc_combine_norm_sm90.cuh"],
+        cuda_wrappers=[("run", f"hc_combine_norm_sm90::run<{args}>")],
+    )
+
+
+def hc_combine_norm_sm90(
+    block_output: torch.Tensor,
+    residual: torch.Tensor,
+    normed_residual: torch.Tensor,
+    inject_weight: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Hopper decode: HC combine followed by per-branch Gemma RMSNorm.
+
+    Takes contiguous, 16-byte aligned BF16 tensors of shapes [M, 2048],
+    [M, 8192], [M, 8192], [4, 8192], [8192], with 0 <= M <= 8. Both
+    outputs have the shape of residual. The norm consumes the BF16-rounded
+    combined value, just as if the two JIT kernels ran separately.
+    """
+    if not residual.is_cuda:
+        raise RuntimeError("hc_combine_norm_sm90 requires CUDA tensors")
+    with device_guard(residual):
+        module = _jit_hc_combine_norm_sm90_module(residual.device)
+        combined = torch.empty_like(residual)
+        normalized = torch.empty_like(residual)
+        module.run(
+            block_output,
+            residual,
+            normed_residual,
+            inject_weight,
+            norm_weight,
+            combined,
+            normalized,
+            eps,
+        )
+    return combined, normalized
 
 
 _SPLIT = 8

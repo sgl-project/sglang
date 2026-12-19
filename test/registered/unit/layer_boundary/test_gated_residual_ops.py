@@ -9,6 +9,7 @@ from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual.gated import GatedResidualState
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models import qwen4_exp
 from sglang.srt.models.qwen4_exp import _build_qwen4_exp_stages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -194,6 +195,61 @@ class TestGatedResidualOps(CustomTestCase):
                 self.assertIs(batch.residual_stream.residual, result)
                 self.assertIsNone(batch.residual_stream.pending)
                 self.assertIsNone(state.normed)
+
+    def test_terminal_ffn_norm_follows_the_returned_rows(self):
+        """A local FFN's prepared norm cannot follow an all-gather of just the residual."""
+
+        def combine_and_normalize(hidden, residuals, norm):
+            combined = _combine(hidden, residuals)
+            return combined, norm(combined) if norm is not None else None
+
+        def next_norm(rows):
+            return _normalize(rows, 3)
+
+        def gather(rows):
+            return torch.cat([rows + rank for rank in range(4)])
+
+        parallel = fixture.parallel_of(
+            attn_dp=1, attn_tp=4, moe_dense_tp_size=1, disable_attn_tp_gather=True
+        )
+        layer = qwen4_exp.Qwen4ExpLayerExtensionMixin()
+        layer.mlp_hyper_connection = SimpleNamespace(
+            combine=_combine, combine_and_normalize=combine_and_normalize
+        )
+        state = _state()
+        state.ffn_combine = layer._ffn_combine
+        local = _expand(self.hidden[:1])
+        with (
+            fixture.planning(parallel),
+            patch.object(qwen4_exp, "get_parallel", return_value=parallel),
+            patch.object(qwen4_exp, "get_moe_a2a_backend") as backend,
+            patch("sglang.srt.layers.layer_boundary.ops.attn_tp_gather", gather),
+        ):
+            backend.return_value.is_none.return_value = True
+            with layer_stack():
+                _, layer.ffn_boundary = _build_qwen4_exp_stages(
+                    SimpleNamespace(model_type="qwen4_exp_text", num_experts=None),
+                    0,
+                    state.residual_ops(),
+                )
+            # Four rows are sharded and gathered. One unpadded row stays whole.
+            for rows in (4, 1):
+                with self.subTest(rows=rows):
+                    state.normed = _normalize(local, 2)
+                    batch = SimpleNamespace(
+                        input_ids=torch.arange(rows),
+                        forward_mode=ForwardMode.DECODE,
+                        residual_stream=ResidualStream(local),
+                    )
+                    with layer.hc_norms(None, next_norm, batch) as norms:
+                        with layer.ffn_boundary.exit(batch) as ffn_exit:
+                            block_output = self.output[:1]
+                        result = ffn_exit.finish(block_output)
+                    self.assertEqual(result.shape[0], rows)
+                    if rows == 4:
+                        self.assertIsNone(norms.output)
+                    else:
+                        torch.testing.assert_close(norms.output, next_norm(result))
 
     def test_the_ffn_input_is_read_from_the_updated_streams(self):
         state = _state()

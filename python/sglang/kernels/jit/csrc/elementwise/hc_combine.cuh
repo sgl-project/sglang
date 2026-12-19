@@ -163,16 +163,19 @@ struct HcCombineKernel {
     TensorMatcher({M, kHiddenSize})  // block_output
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(block_output);
     TensorMatcher({M, kHcCount * kHiddenSize})  // residual, normed_residual, output
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(residual)
         .verify(normed_residual)
         .verify(output);
     TensorMatcher({kHcCount, kHcCount * kHiddenSize})  // inject_weight
         .with_dtype<DType>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(inject_weight);
 
     const auto params = HcCombineParams{
