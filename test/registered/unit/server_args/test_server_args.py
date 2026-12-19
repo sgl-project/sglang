@@ -731,6 +731,24 @@ class TestPrepareServerArgs(CustomTestCase):
                 chunked_prefill_size=-1,
             ).check_server_args()
 
+    def test_mm_feature_shm_budget_mb_validation(self):
+        for valid in (-1, 0, 256):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=valid,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+        with self.assertRaises(AssertionError):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=-2,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+
     def test_instanttensor_device_check_allows_cuda_and_other_loaders(self):
         for device, load_format in (
             ("cuda", "instanttensor"),
