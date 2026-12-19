@@ -3,7 +3,7 @@
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -12,7 +12,9 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.minimax_vl import (
     MiniMaxM3VLConfig,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.models import minimax_m3
 from sglang.srt.models.dspark_minimax import DSparkMiniMaxDraftModel
 from sglang.srt.models.minimax_m3 import (
@@ -368,6 +370,93 @@ class TestMiniMaxM31Forward(CustomTestCase):
         self.assertFalse(stored_by_fusion(0.5, fp8))
         # a bf16 index cache ignores the scale on both paths
         self.assertTrue(stored_by_fusion(0.5, torch.bfloat16))
+
+
+class TestMiniMaxM31PrefillAutotune(CustomTestCase):
+    """The startup hook that tunes prefill-sized GEMMs and the routed MoE."""
+
+    @staticmethod
+    def _linear(n, k, *, mxfp8=True, cutedsl=True):
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        method = Mock(spec=Fp8LinearMethod)
+        method.use_mxfp8 = mxfp8
+        method.mxfp8_dense_backend = Mock()
+        method.mxfp8_dense_backend.is_flashinfer_cutedsl.return_value = cutedsl
+        layer = nn.Module()
+        layer.weight = torch.empty(n, k)
+        layer.weight_scale_inv_swizzled = torch.empty(n * k // 32)
+        layer.quant_method = method
+        return layer
+
+    @staticmethod
+    def _moe(*, deferred=True):
+        moe = Mock(spec=minimax_m3.MiniMaxM3MoE)
+        moe.gate = SimpleNamespace(weight=torch.empty(4, 32))
+        moe.supports_deferred_finalize = deferred
+        return moe
+
+    @staticmethod
+    def _tune(*modules, backend=MoeA2ABackend.NONE, enabled=True, vl=False):
+        cls = (
+            MiniMaxM3SparseForConditionalGeneration
+            if vl
+            else minimax_m3.MiniMaxM3SparseForCausalLM
+        )
+        model = SimpleNamespace(
+            model=SimpleNamespace(modules=lambda: iter(modules)),
+            wants_prefill_autotune=partial(cls.wants_prefill_autotune, None),
+        )
+        with (
+            envs.SGLANG_MINIMAX_M3_PREFILL_AUTOTUNE.override(enabled),
+            patch.object(minimax_m3, "get_moe_a2a_backend", return_value=backend),
+            patch.object(
+                minimax_m3,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED,
+            ),
+        ):
+            return cls.autotune_prefill_kernels(model, 256, dtype=torch.bfloat16)
+
+    def test_tunes_each_layout_once_and_one_moe_layer(self):
+        same_a, same_b = self._linear(64, 32), self._linear(64, 32)
+        other = self._linear(32, 64)
+        skipped = [
+            self._linear(64, 64, mxfp8=False),
+            self._linear(64, 64, cutedsl=False),
+        ]
+        moes = [self._moe(), self._moe()]
+        count = self._tune(same_a, same_b, other, *skipped, *moes)
+        self.assertEqual(count, 3)
+        same_a.quant_method.apply.assert_called_once()
+        same_b.quant_method.apply.assert_not_called()
+        self.assertEqual(other.quant_method.apply.call_args.args[1].shape, (256, 64))
+        for layer in skipped:
+            layer.quant_method.apply.assert_not_called()
+        calls = moes[0]._forward_router_experts.call_args_list
+        self.assertEqual([c.kwargs["defer_finalize"] for c in calls], [True, False])
+        self.assertEqual(calls[0].args[0].shape, (256, 32))
+        moes[1]._forward_router_experts.assert_not_called()
+
+    def test_disabled_skips_all_layouts(self):
+        layer = self._linear(64, 32)
+        self.assertEqual(self._tune(layer, enabled=False), 0)
+        layer.quant_method.apply.assert_not_called()
+
+    def test_megamoe_skips_experts_but_tunes_fused_projection(self):
+        layer, moe = self._linear(64, 32), self._moe()
+        layer._qm = layer.quant_method
+        del layer.quant_method
+        count = self._tune(layer, moe, backend=MoeA2ABackend.MEGAMOE, vl=True)
+        self.assertEqual(count, 1)
+        layer._qm.apply.assert_called_once()
+        moe._forward_router_experts.assert_not_called()
+
+    def test_skips_unsupported_deferred_finalize(self):
+        moe = self._moe(deferred=False)
+        self.assertEqual(self._tune(moe), 1)
+        moe._forward_router_experts.assert_called_once()
+        self.assertFalse(moe._forward_router_experts.call_args.kwargs["defer_finalize"])
 
 
 class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
