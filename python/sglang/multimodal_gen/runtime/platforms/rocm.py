@@ -347,7 +347,13 @@ class RocmPlatform(Platform):
     def _replace_groupnorm(module: torch.nn.Module, aiter_gn_cls: type) -> int:
         count = 0
         for name, child in module.named_children():
-            if isinstance(child, torch.nn.GroupNorm) and child.affine:
+            # A GroupNorm with a wrapped forward (e.g. the spatial-parallel
+            # decoder's full-height gather) keeps its wrapper.
+            if (
+                isinstance(child, torch.nn.GroupNorm)
+                and child.affine
+                and "forward" not in vars(child)
+            ):
                 replacement = aiter_gn_cls(
                     num_groups=child.num_groups,
                     num_channels=child.num_channels,
