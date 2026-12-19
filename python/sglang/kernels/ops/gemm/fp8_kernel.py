@@ -13,12 +13,14 @@ from sglang.srt.runtime_context import get_context, get_exec, get_platform
 from sglang.srt.utils import (
     get_device_name,
     is_cuda,
+    is_gfx120x_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
+_is_gfx120x = is_gfx120x_supported()
 _is_gfx1250 = is_gfx1250_supported()
 logger = logging.getLogger(__name__)
 
@@ -651,13 +653,26 @@ def w8a8_block_fp8_matmul_triton(
     else:
         # Default config
         # Block-wise quant: BLOCK_SIZE_K must be divisible by block_size[1]
+        # On RDNA 4 (gfx1200/gfx1201, 64 KB LDS/CU), num_stages=1 avoids LDS
+        # pressure on small/medium block-128 FP8 GEMMs (up to 1.76x faster).
+        num_stages = (
+            1
+            if (
+                _is_gfx120x
+                and block_size[0] == 128
+                and block_size[1] == 128
+                and N <= 8192
+                and K <= 8192
+            )
+            else 3
+        )
         config = {
             "BLOCK_SIZE_M": 64,
             "BLOCK_SIZE_N": block_size[0],
             "BLOCK_SIZE_K": block_size[1],
             "GROUP_SIZE_M": 32,
             "num_warps": 4,
-            "num_stages": 3,
+            "num_stages": num_stages,
         }
 
     # Split-K accumulates K in SPLIT_K separate fp32 partials, so its results
