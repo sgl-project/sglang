@@ -51,12 +51,14 @@ from sglang.srt.mem_cache.allocation_sizing import (
     get_spec_decode_headroom,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DSV41_SM90_INDEX_SIDE_BYTES,
     collect_sources_by_ratio,
     get_compress_state_write_pad,
     get_draft_swa_ring_size,
     get_dsv4_indexer_bytes_per_token,
     get_swa_ring_size,
     resolve_compress_state_ring_size,
+    sm90_decode_index_source,
     uses_draft_swa_ring,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -1506,6 +1508,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
+    sm90_index_side_bytes = 0
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
@@ -1567,6 +1570,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # as the pool, so a ratio budgeted here is one it allocates.
         self.stage_owner_layers = collect_sources_by_ratio(
             cfg.compress_ratios, cfg.hf_config.kv_source_layer_ids, stage
+        )
+        owner = sm90_decode_index_source(kvc)
+        self.sm90_index_side_bytes = (
+            DSV41_SM90_INDEX_SIDE_BYTES if owner in stage else 0
         )
         self.operator_swa_ratio = _operator_swa_full_tokens_ratio()
         self.swa_ratio = (
@@ -1920,6 +1927,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 index_slots - full_tokens // ratio
             ) * self.low_ratio_index_bytes
             padding_bytes += (main_padding + index_padding) * num_layers
+            if ratio == 1:
+                padding_bytes += (
+                    index_slots - full_tokens
+                ) * self.sm90_index_side_bytes
         return padding_bytes
 
     def _get_bytes_per_full_token(self) -> float:
@@ -1928,9 +1939,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         swa_ratio = (
             0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
         )
-        return swa_ratio * self.bytes_per_swa_token + sum(
-            self._compressed_bytes_per_full_token(ratio) * len(layers)
-            for ratio, layers in self.stage_owner_layers.items()
+        return (
+            self.sm90_index_side_bytes
+            + swa_ratio * self.bytes_per_swa_token
+            + sum(
+                self._compressed_bytes_per_full_token(ratio) * len(layers)
+                for ratio, layers in self.stage_owner_layers.items()
+            )
         )
 
     def _get_swa_fixed_bytes(self) -> float:

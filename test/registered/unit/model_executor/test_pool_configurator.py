@@ -1341,6 +1341,35 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         )
         return main, index, state
 
+    def test_sm90_shared_index_cache_prices_all_physical_slots(self):
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            DSV41_SM90_INDEX_SIDE_BYTES,
+        )
+
+        with self._planner("v41", "fp4", 256, 128, [1, 1], [0]) as planner:
+            for tokens in (0, 256, 512):
+                with self.subTest(tokens=tokens):
+                    # One source has a packed 68-byte index row for each physical
+                    # slot. The derived table must include its reserved pages.
+                    _, index_bytes, _ = self._allocated_bytes(
+                        planner, tokens, "v41", "fp4"
+                    )
+                    previous = planner._get_low_ratio_kv_padding_bytes(tokens)
+                    with patch.object(
+                        planner, "sm90_index_side_bytes", DSV41_SM90_INDEX_SIDE_BYTES
+                    ):
+                        growth = (
+                            planner._get_bytes_per_full_token()
+                            - planner.bytes_per_full_token
+                        )
+                        padding = (
+                            planner._get_low_ratio_kv_padding_bytes(tokens) - previous
+                        )
+                    self.assertEqual(growth, DSV41_SM90_INDEX_SIDE_BYTES)
+                    self.assertEqual(
+                        tokens * growth + padding, index_bytes // 68 * growth
+                    )
+
     def test_low_ratio_coefficient_matches_allocated_growth(self):
         for layout, option in (("v4", None), ("v41", "fp8"), ("v41", None)):
             with (

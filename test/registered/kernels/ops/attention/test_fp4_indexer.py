@@ -898,5 +898,175 @@ def test_expand_index_page_table_matches_cpu(bs, n, bpp):
         assert torch.equal(out.cpu(), expand(table.cpu()))
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 decode",
+)
+@pytest.mark.parametrize("ratio", [1, 2])
+@pytest.mark.parametrize("masked", [False, True])
+def test_sm90_index_k_replay(ratio, masked):
+    from sglang.kernels.ops.attention.dsv4 import sm90_index_k
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    batch, width, rope_dim = 8, 259, 64
+    raw, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    device = raw.device
+    angle = torch.randn(batch, rope_dim // 2, device=device)
+    freqs = torch.polar(torch.ones_like(angle), angle)
+    page_scales = table[:, PAGE_SIZE * 64 :].view(-1, PAGE_SIZE, 4)
+    page_scales.add_(torch.tensor([0, 3, 5, 7], device=device, dtype=torch.uint8))
+    req = torch.arange(batch, device=device, dtype=torch.int32)
+    mapping = torch.zeros((batch, width * ratio), device=device, dtype=torch.int32)
+    mapping[:, ::ratio] = (slots * ratio).int()
+    mask = torch.rand(batch, width, device=device) > 0.3 if masked else None
+    if masked:
+        mask[-1].zero_()
+    side = table.new_empty((table.shape[0], PAGE_SIZE * 132))
+    physical = torch.arange(table.shape[0] * PAGE_SIZE, device=device)
+
+    def run():
+        sm90_index_k.expand_keys(table, side, physical, PAGE_SIZE)
+        query, scales = sm90_index_k.prepare_query(raw, freqs, rope_dim)
+        return sm90_index_k.score(
+            query,
+            scales,
+            weights,
+            req,
+            mapping,
+            lens,
+            side,
+            PAGE_SIZE,
+            width,
+            ratio,
+            mask,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    for _ in range(2):
+        graph.replay()
+        q = rope_tail_fake_quant_fp4(raw, freqs, rope_dim)
+        expected = _reference_logits(q, weights, slots[req.long()], lens, table)
+        visible = torch.arange(width, device=device)[None, :] < lens[:, None]
+        if mask is not None:
+            expected.masked_fill_(~mask, -torch.inf)
+        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+        # Reuse physical slots, change request order and advance ragged lengths
+        # without changing graph pointers. Include a completely zero query.
+        table[:, : PAGE_SIZE * 64].bitwise_xor_(0x88)
+        req.copy_(req.roll(1))
+        lens.copy_(lens.roll(2))
+        if masked:
+            mask.logical_not_()
+        raw[0].zero_()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 decode",
+)
+def test_sm90_index_k_reserved_and_reused_slots():
+    from sglang.kernels.ops.attention.dsv4.sm90_index_k import expand_keys
+
+    page = PAGE_SIZE
+    source = torch.zeros((2, page * 68), device="cuda", dtype=torch.uint8)
+    side = source.new_full((2, page * 132), 0xAB)
+    payload = side[:, : page * 128].view(2, page, 128)
+    scales = side[:, page * 128 :].view(2, page, 4)
+    slots = torch.tensor([-1, 0, 1, page], device=side.device)
+    for byte, values, exponents in [
+        (0x71, (0.5, 6.0), [123, 124, 125, 126]),
+        (0x8E, (-4.0, -0.0), [127, 125, 128, 126]),
+    ]:
+        scale = torch.tensor(exponents, device=side.device)
+        source[:, page * 64 :].view(2, page, 4)[:] = scale
+        source[:, : page * 64].fill_(byte)
+        expand_keys(source, side, slots, page, skip_zero=True)
+        reference = torch.tensor(values, device=side.device).repeat(64)
+        factors = torch.exp2((scale - scale.max() + 6).float())
+        reference *= factors.repeat_interleave(32)
+        expected = reference.to(torch.float8_e4m3fn).float()
+        for p, pos in [(0, 1), (1, 0)]:
+            torch.testing.assert_close(
+                payload[p, pos].view(torch.float8_e4m3fn).float(), expected
+            )
+            assert scales[p, pos].tolist() == [max(exponents)] * 4
+        untouched = torch.ones((2, page), device=side.device, dtype=torch.bool)
+        untouched[0, 1] = untouched[1, 0] = False
+        assert (payload[untouched] == 0xAB).all() and (scales[untouched] == 0xAB).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 decode",
+)
+def test_sm90_shared_index_k_decode():
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+    from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    batch, width = 8, 259
+    raw, weights, slots, lens, table = _make_logits_case(batch, 32, width)
+    # Shift the physical pages by one to leave the reserved slot untouched.
+    table = torch.cat((torch.zeros_like(table[:1]), table))
+    mapping = (slots + PAGE_SIZE).int()
+    pool = SimpleNamespace(
+        sm90_index_source=2,
+        sm90_decode_index_layers={2, 4},
+        get_index_k_with_scale_buffer=lambda layer: table,
+        get_index_k_page_size=lambda ratio: PAGE_SIZE,
+        sm90_index_side=table.new_zeros((table.shape[0], PAGE_SIZE * 132)),
+    )
+    freqs = torch.ones(width, 32, dtype=torch.complex64, device=raw.device)
+    inputs = SimpleNamespace(
+        compress_ratio=1,
+        req_rows=torch.arange(batch, device=raw.device, dtype=torch.int32),
+        positions=lens.clamp_min(1) - 1,
+        layer_id=4,
+        is_verify=False,
+        x=weights,
+        q_lora=raw,
+        freqs_cis=freqs,
+        paged_metadata=SimpleNamespace(max_compressed_seq_len=width),
+        indexer=SimpleNamespace(
+            n_local_heads=32,
+            index_head_dim=128,
+            rope_head_dim=64,
+            wq_b=lambda x: (x, None),
+            head_weights=lambda x: x,
+        ),
+    )
+    visible = torch.arange(width, device=raw.device) <= inputs.positions[:, None]
+    physical = torch.arange(table.shape[0] * PAGE_SIZE, device=raw.device)
+    for mask in (None, torch.rand_like(visible, dtype=torch.float32) > 0.3):
+        DeepSeekV4TokenToKVPool.update_sm90_index_side(pool, physical)
+        with patch.object(
+            scoring, "get_platform", return_value=SimpleNamespace(is_sm90=True)
+        ):
+            actual = scoring.decode_scores(
+                inputs=inputs,
+                token_to_kv_pool=pool,
+                req_to_token=mapping,
+                candidate_mask=mask,
+                compute_topk_plan=False,
+            )
+        q = rope_tail_fake_quant_fp4(raw, freqs[inputs.positions], 64)
+        expected = _reference_logits(
+            q, weights, mapping.long(), inputs.positions + 1, table
+        )
+        if mask is not None:
+            expected.masked_fill_(~mask, -torch.inf)
+        torch.testing.assert_close(
+            actual.scores[visible], expected[visible], atol=0, rtol=0
+        )
+        table[:, : PAGE_SIZE * 64].bitwise_xor_(0x88)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
