@@ -395,6 +395,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `MOONCAKE_EGM_NUMA_NODES` | Host NUMA nodes for the EGM pool: `auto` or a comma-separated list. When unset, each rank uses the host NUMA node of its own GPU. | Not set |
 | `ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE` | Enable Ascend NPU transfers via Mooncake. | `false` |
 | `ASCEND_NPU_PHY_ID` | Physical Ascend NPU id used for Mooncake transfers. `-1` auto-detects. | `-1` |
+| `SGLANG_MOONCAKE_ASCEND_REGISTER_ALLOCATION` | On Ascend Mooncake deployments, register allocation-based spans through the last referenced byte. Use for runtimes that reject interior device pointers. Transfer descriptors retain their per-layer addresses. | `false` |
 
 ## Attention & Kernels
 
