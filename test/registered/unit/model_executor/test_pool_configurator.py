@@ -135,6 +135,36 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertLessEqual(used, available)
         self.assertGreater(used, available * 0.99)
 
+    def test_dcp_replicated_heads_are_priced(self):
+        """--dcp-size replicates KV heads per rank; both sub-pools must be
+        sized for the replicated head count the allocator builds, or the
+        pools take dcp_size times their budget and startup OOMs."""
+        for compress, expected_swa_per_token in ((False, 1024), (True, 512)):
+            with self.subTest(compress=compress):
+                mr = self._make_swa_runner(full_layers=12, swa_layers=12)
+                mr.is_hybrid_swa_compress = compress
+                mc = mr.model_config
+                # 8 KV heads total: tp4 shards to 2/rank, dcp2 replicates
+                # back to 4/rank. The compress SWA pool keeps its own
+                # TP-sharded head count (2/rank).
+                mc.get_num_kv_heads = lambda tp, dcp=1: max(1, 8 // (tp // dcp))
+                mc.get_swa_num_kv_heads = lambda tp: max(1, 8 // tp)
+                available = 100_000_000
+                with mock_cpu_env(tp_size=4), get_parallel().override(
+                    attn_dcp_size=2
+                ):
+                    cfg = _make_configurator(mr)
+                    config = cfg.calculate_pool_sizes(available, 1)
+                # 4 heads * (64 + 64) dims * 2 bytes.
+                self.assertEqual(cfg._full_per_token, 1024)
+                self.assertEqual(cfg._swa_per_token, expected_swa_per_token)
+                used = (
+                    config.full_max_total_num_tokens * cfg._full_per_token * 12
+                    + config.swa_max_total_num_tokens * cfg._swa_per_token * 12
+                )
+                self.assertLessEqual(used, available)
+                self.assertGreater(used, available * 0.99)
+
     def test_step5_budget_leaves_room_for_request_slot_rings(self):
         from sglang.srt.configs.step5 import Step5Config
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
