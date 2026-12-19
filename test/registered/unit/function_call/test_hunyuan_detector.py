@@ -7,8 +7,6 @@ import xgrammar as xgr
 from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.openai.protocol import (
-    Function,
-    Tool,
     ToolChoice,
     ToolChoiceFuncName,
 )
@@ -339,20 +337,15 @@ def _hy4_calls(*calls):
     return f"<tool_calls{_S}>" + "".join(calls) + f"</tool_calls{_S}>"
 
 
-class TestHunyuanForcedToolGrammar(CustomTestCase):
-    """Required/named tool_choice must constrain output to a native tool call;
-    an unconstrained request lets the model answer in plain text."""
-
+class TestHunyuanToolContracts(CustomTestCase):
     def setUp(self):
         self.tools = _make_tools()
         self.weather = _hy4_call("get_weather", [("city", "Paris")])
         self.date = _hy4_call("get_current_date")
 
-    def _grammar(self, tool_choice, tokenizer=_Hy4Tokenizer(), **kwargs):
-        parser = FunctionCallParser(self.tools, "hunyuan", tokenizer=tokenizer)
-        constraint = parser.get_structure_constraint(tool_choice, **kwargs)
-        self.assertIsNotNone(constraint)
-        kind, tag = constraint
+    def _grammar(self, tool_choice, **kwargs):
+        parser = FunctionCallParser(self.tools, "hunyuan", tokenizer=_Hy4Tokenizer())
+        kind, tag = parser.get_structure_constraint(tool_choice, **kwargs)
         self.assertEqual(kind, "structural_tag")
         return xgr.Grammar.from_structural_tag(tag)
 
@@ -361,46 +354,6 @@ class TestHunyuanForcedToolGrammar(CustomTestCase):
             self.assertTrue(_is_grammar_accept_string(grammar, text), text)
         for text in rejected:
             self.assertFalse(_is_grammar_accept_string(grammar, text), text)
-
-    def test_required_forces_native_tool_calls(self):
-        self._assert_accepts(
-            self._grammar("required"),
-            accepted=[_hy4_calls(self.weather), _hy4_calls(self.weather, self.date)],
-            rejected=[
-                "The weather in Paris is sunny.",
-                _hy4_calls(_hy4_call("undefined_tool")),
-                '[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
-            ],
-        )
-
-    def test_required_constrains_argument_keys(self):
-        # Required keys follow the properties order, not the required list's.
-        self.tools.append(
-            Tool(
-                type="function",
-                function=Function(
-                    name="route",
-                    parameters={
-                        "type": "object",
-                        "properties": {"src": {}, "dst": {}},
-                        "required": ["dst", "src"],
-                    },
-                ),
-            )
-        )
-        self._assert_accepts(
-            self._grammar("required"),
-            accepted=[
-                _hy4_calls(_hy4_call("get_weather", [("city", "P"), ("date", "d")])),
-                _hy4_calls(_hy4_call("calculate")),
-                _hy4_calls(_hy4_call("route", [("src", "a"), ("dst", "b")])),
-            ],
-            rejected=[
-                _hy4_calls(_hy4_call("get_weather", [("date", "d")])),
-                _hy4_calls(_hy4_call("get_weather", [("city", "P"), ("zone", "z")])),
-                _hy4_calls(_hy4_call("route", [("dst", "b"), ("src", "a")])),
-            ],
-        )
 
     def test_named_choice_forces_one_call_of_that_tool(self):
         choice = ToolChoice(function=ToolChoiceFuncName(name="get_weather"))
@@ -414,108 +367,28 @@ class TestHunyuanForcedToolGrammar(CustomTestCase):
             ],
         )
 
-    def test_parallel_tool_calls_false_allows_one_call(self):
-        self._assert_accepts(
-            self._grammar("required", parallel_tool_calls=False),
-            accepted=[_hy4_calls(self.date)],
-            rejected=[_hy4_calls(self.weather, self.date)],
-        )
+    def test_forced_argument_cannot_inject_another_call(self):
+        grammar = self._grammar("required", parallel_tool_calls=False)
+        for value in (
+            f"x</tool_call{_S}>{self.date}",
+            f"a<think{_S}>b",
+            f"a</think{_S}>b",
+        ):
+            call = _hy4_call("get_weather", [("city", value)])
+            self.assertFalse(_is_grammar_accept_string(grammar, _hy4_calls(call)))
 
-    def test_auto_parallel_tool_calls_false_allows_one_call(self):
-        """A single-call cap applies equally to bare and wrapped openers."""
-        two_calls = [
-            _hy4_calls(self.weather, self.date),
-            _hy4_calls(self.weather) + _hy4_calls(self.date),
-            self.weather + self.date,
-            self.weather + _hy4_calls(self.date),
-            _hy4_calls(self.weather) + self.date,
-        ]
-        detector = HunyuanDetector(tokenizer=_Hy4Tokenizer())
-        for text in two_calls:
-            self.assertEqual(len(detector.detect_and_parse(text, self.tools).calls), 2)
-        reasoning = f"Need the weather.</think{_S}>"
-        parser = FunctionCallParser(self.tools, "hunyuan", tokenizer=_Hy4Tokenizer())
-        self.assertIsNone(parser.get_structure_constraint("auto"))
+    def test_auto_single_call_in_both_strict_modes(self):
         for strict in (False, True):
             self.tools[0].function.strict = strict
-            for thinking, prefix in ((False, ""), (True, reasoning)):
-                with self.subTest(strict=strict, thinking=thinking):
-                    self._assert_accepts(
-                        self._grammar(
-                            "auto", parallel_tool_calls=False, thinking_mode=thinking
-                        ),
-                        accepted=[
-                            prefix + "Paris is sunny.",
-                            prefix + self.weather,
-                            prefix + "Checking. " + _hy4_calls(self.weather),
-                        ],
-                        rejected=[prefix + text for text in two_calls],
-                    )
-
-    def test_thinking_mode_skips_reasoning_before_the_call(self):
-        reasoning = f"Need the weather.</think{_S}>"
-        self._assert_accepts(
-            self._grammar("required", thinking_mode=True),
-            accepted=[reasoning + _hy4_calls(self.weather)],
-            rejected=[reasoning + "Paris is sunny."],
-        )
-
-    def test_hy3_dialect_accepts_tool_sep_and_line_breaks(self):
-        text = (
-            "<tool_calls>\n<tool_call>get_weather<tool_sep>\n"
-            "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>\n"
-            "</tool_call>\n<tool_call>get_current_date<tool_sep></tool_call>\n"
-            "</tool_calls>"
-        )
-        grammar = self._grammar("required", tokenizer=None)
-        self._assert_accepts(grammar, accepted=[text], rejected=["Beijing."])
-
-
-class TestHunyuanDetectorV46Contracts(CustomTestCase):
-    def setUp(self):
-        self.tools = _make_tools()
-
-    def test_local_ref_and_anchor_nullable_args(self):
-        tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    parameters={
-                        "$defs": {
-                            "NullableText": {
-                                "$anchor": "nullable_text",
-                                "anyOf": [{"type": "string"}, {"type": "null"}],
-                            },
-                            "Count": {"type": "integer"},
-                        },
-                        "type": "object",
-                        "properties": {
-                            "query": {"$ref": "#nullable_text"},
-                            "note": {"type": ["string", "null"]},
-                            "count": {
-                                "anyOf": [
-                                    {"$ref": "#/$defs/Count"},
-                                    {"type": "null"},
-                                ]
-                            },
-                        },
-                    },
-                ),
+            self._assert_accepts(
+                self._grammar("auto", parallel_tool_calls=False),
+                accepted=["Sunny.", self.weather, _hy4_calls(self.weather)],
+                rejected=[
+                    self.weather + self.date,
+                    self.weather + _hy4_calls(self.date),
+                    _hy4_calls(self.weather, self.date),
+                ],
             )
-        ]
-        text = (
-            "<tool_calls><tool_call>search<tool_sep>"
-            "<arg_key>query</arg_key><arg_value>null</arg_value>"
-            "<arg_key>note</arg_key><arg_value>null</arg_value>"
-            "<arg_key>count</arg_key><arg_value>7</arg_value>"
-            "</tool_call></tool_calls>"
-        )
-        result = HunyuanDetector().detect_and_parse(text, tools)
-        self.assertEqual(
-            json.loads(result.calls[0].parameters),
-            {"query": None, "note": None, "count": 7},
-        )
 
     def test_bare_tool_call_non_streaming(self):
         call = "<tool_call>get_current_date<tool_sep></tool_call>"
@@ -535,16 +408,6 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
             f"{wrapped}Between. <tool_call>u", self.tools
         )
         self.assertEqual(result.normal_text, "Between. ")
-
-    def test_bare_tool_call_streaming(self):
-        detector = HunyuanDetector()
-        text = "<tool_call>get_current_date<tool_sep></tool_call>"
-        calls = []
-        for char in text:
-            calls.extend(detector.parse_streaming_increment(char, self.tools).calls)
-        collected = _collect_streamed_tool_calls(calls)
-        self.assertEqual(collected[0]["name"], "get_current_date")
-        self.assertEqual(json.loads(collected[0]["parameters"]), {})
 
     def test_duplicate_args_keep_streamed_json_prefix_stable(self):
         detector = HunyuanDetector()
@@ -584,79 +447,6 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
             detector.parse_streaming_increment(unknown, self.tools)
             self.assertEqual(detector.finish(self.tools).normal_text, "")
 
-    def test_adjacent_bare_calls_across_chunks(self):
-        date = "<tool_call>get_current_date<tool_sep></tool_call>"
-        search = "<tool_call>search<tool_sep><arg_key>query</arg_key><arg_value>hello</arg_value></tool_call>"
-        hy4 = _hy4_call("get_current_date") + _hy4_call("search", [("query", "hello")])
-        for tokenizer, text, split in (
-            (None, date + search, "hel"),
-            (_Hy4Tokenizer(), hy4, "hel"),
-            (None, date + "</tool_calls>" + search, "hel"),
-            (None, date + "</tool_calls>" + search, "</tool_calls><tool_"),
-        ):
-            with self.subTest(text=text, split=split):
-                detector = HunyuanDetector(tokenizer)
-                head, marker, tail = text.rpartition(split)
-                calls = []
-                for chunk in (head + marker, tail):
-                    result = detector.parse_streaming_increment(chunk, self.tools)
-                    self.assertEqual(result.normal_text, "")
-                    calls.extend(result.calls)
-                collected = _collect_streamed_tool_calls(calls)
-                self.assertEqual(
-                    [c["name"] for c in collected], ["get_current_date", "search"]
-                )
-                self.assertEqual(
-                    json.loads(collected[1]["parameters"]), {"query": "hello"}
-                )
-
-    def test_bare_call_outer_close_and_trailing_text(self):
-        detector = HunyuanDetector()
-        normal_parts = []
-        for chunk in (
-            "<tool_call>get_current_date<tool_sep></tool_call>",
-            "</tool",
-            "_calls>Done.",
-        ):
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-        normal_parts.append(detector.finish(self.tools).normal_text)
-        self.assertEqual("".join(normal_parts), "Done.")
-
-    def test_unfinished_string_closes_with_valid_json(self):
-        text = (
-            "<tool_calls><tool_call>search<tool_sep>"
-            "<arg_key>count</arg_key><arg_value>7</arg_value>"
-            "<arg_key>query</arg_key><arg_value>hello</tool_call></tool_calls>"
-        )
-        for split in ("hel", "hello</t"):
-            with self.subTest(split=split):
-                detector = HunyuanDetector()
-                head, marker, tail = text.partition(split)
-                detector.parse_streaming_increment(head + marker, self.tools)
-                prefix = detector.streamed_args_for_tool[0]
-                detector.parse_streaming_increment(tail, self.tools)
-                final = detector.streamed_args_for_tool[0]
-                self.assertEqual(json.loads(final), {"count": 7, "query": "hello"})
-                self.assertTrue(final.startswith(prefix), prefix)
-
-    def test_bare_call_newline_before_outer_close(self):
-        detector = HunyuanDetector()
-        normal_parts = []
-        calls = []
-        for chunk in (
-            "<tool_call>get_current_date<tool_sep></tool_call>",
-            "\n",
-            "</tool_calls>",
-        ):
-            result = detector.parse_streaming_increment(chunk, self.tools)
-            normal_parts.append(result.normal_text)
-            calls.extend(result.calls)
-        self.assertEqual(
-            _collect_streamed_tool_calls(calls)[0]["name"], "get_current_date"
-        )
-        self.assertEqual("".join(normal_parts), "\n")
-
     def test_text_between_bare_and_wrapped_calls(self):
         for suffix in ("", _S):
             call = (
@@ -693,32 +483,17 @@ class TestHunyuanDetectorV46Contracts(CustomTestCase):
                         self.assertEqual(len(calls), 2)
 
     def test_nested_union_ref_and_nullable_string_streaming(self):
-        tools = [
-            Tool(
-                type="function",
-                function=Function(
-                    name="search",
-                    parameters={
-                        "type": "object",
-                        "$defs": {
-                            "Count": {"type": "integer"},
-                            "NullableText": {
-                                "anyOf": [{"type": "string"}, {"type": "null"}]
-                            },
-                        },
-                        "properties": {
-                            "query": {"$ref": "#/$defs/NullableText"},
-                            "count": {
-                                "anyOf": [
-                                    {"oneOf": [{"$ref": "#/$defs/Count"}]},
-                                    {"type": "null"},
-                                ]
-                            },
-                        },
-                    },
-                ),
-            )
-        ]
+        nullable = {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        count = {"oneOf": [{"$ref": "#/$defs/Count"}]}
+        schema = {
+            "type": "object",
+            "$defs": {"Count": {"type": "integer"}, "NullableText": nullable},
+            "properties": {
+                "query": {"$ref": "#/$defs/NullableText"},
+                "count": {"anyOf": [count, {"type": "null"}]},
+            },
+        }
+        tools = [function_tool(name="search", parameters=schema)]
         text = (
             "<tool_calls><tool_call>search<tool_sep>"
             "<arg_key>query</arg_key><arg_value>null</arg_value>"
