@@ -37,7 +37,7 @@ from sglang.srt.layers.moe.mega_moe_sm90 import (
 from sglang.srt.layers.moe.utils import MoeA2ABackend, get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, side_stream_reserved_sms
 from sglang.srt.utils import get_device_sm, is_hip, is_sm100_supported
 
 if TYPE_CHECKING:
@@ -127,8 +127,11 @@ def _mega_moe_mma_type(experts) -> str:
     return "fp8xfp8" if experts.w13_weight.dtype == torch.float8_e4m3fn else "fp8xfp4"
 
 
-@functools.lru_cache(maxsize=4)
-def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
+@functools.lru_cache(maxsize=8)
+def _mega_moe_max_num_sms_cached(
+    min_reserved_num_sms: int,
+    side_stream_reserved: int,
+) -> Optional[int]:
     if _device_sm < 100:
         # The SM90 MegaMoE implementation does not use the whole-grid clustered
         # launch that needs a residency margin.
@@ -137,32 +140,67 @@ def _mega_moe_max_num_sms(min_reserved_num_sms: int = 0) -> Optional[int]:
     # Physical count, not deep_gemm.get_num_sms(): two-batch overlap and the DSA
     # indexer reconfigure that process-wide, so reserving on top would compound.
     num_sms = torch.cuda.get_device_properties(device="cuda").multi_processor_count
+    env_reserved_num_sms = max(envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), 0)
     reserved_num_sms = max(
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS.get(), min_reserved_num_sms, 0
+        env_reserved_num_sms + side_stream_reserved,
+        min_reserved_num_sms,
     )
     return max(2, num_sms - reserved_num_sms)
 
 
-def _mega_moe_target_num_sms(
-    current_num_sms: int, min_reserved_num_sms: int = 0
-) -> int:
-    max_num_sms = _mega_moe_max_num_sms(min_reserved_num_sms)
-    if max_num_sms is None:
-        return current_num_sms
+def _mega_moe_max_num_sms(
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
+) -> Optional[int]:
+    if _device_sm < 100:
+        return None
+    side_stream_reserved = side_stream_reserved_sms() if include_side_streams else 0
+    return _mega_moe_max_num_sms_cached(min_reserved_num_sms, side_stream_reserved)
+
+
+_mega_moe_max_num_sms.cache_clear = _mega_moe_max_num_sms_cached.cache_clear
+
+
+def _clamp_mega_moe_num_sms(current_num_sms: int, max_num_sms: int) -> int:
     # Stay under an outer context's budget instead of claiming SMs back from it.
     target_num_sms = min(max_num_sms, current_num_sms)
     # Round down: the clustered launch needs an even CTA count.
     return target_num_sms - (target_num_sms % 2)
 
 
+def _mega_moe_target_num_sms(
+    current_num_sms: int,
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
+) -> int:
+    max_num_sms = _mega_moe_max_num_sms(
+        min_reserved_num_sms,
+        include_side_streams=include_side_streams,
+    )
+    if max_num_sms is None:
+        return current_num_sms
+    return _clamp_mega_moe_num_sms(current_num_sms, max_num_sms)
+
+
 @contextmanager
-def _configure_mega_moe_deep_gemm_num_sms(deep_gemm, min_reserved_num_sms: int = 0):
-    if _mega_moe_max_num_sms(min_reserved_num_sms) is None:
+def _configure_mega_moe_deep_gemm_num_sms(
+    deep_gemm,
+    min_reserved_num_sms: int = 0,
+    *,
+    include_side_streams: bool = True,
+):
+    max_num_sms = _mega_moe_max_num_sms(
+        min_reserved_num_sms,
+        include_side_streams=include_side_streams,
+    )
+    if max_num_sms is None:
         yield
         return
 
     current_num_sms = deep_gemm.get_num_sms()
-    target_num_sms = _mega_moe_target_num_sms(current_num_sms, min_reserved_num_sms)
+    target_num_sms = _clamp_mega_moe_num_sms(current_num_sms, max_num_sms)
     if target_num_sms == current_num_sms:
         yield
         return
@@ -239,10 +277,12 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
-    # Allocate the symmetric buffer at the full (min_reserved_num_sms=0) SM budget
-    # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
-    # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
-    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
+    # Allocate the symmetric buffer at the full (no per-launch or side-stream
+    # deduction) SM budget so pre-pool allocation does not freeze the
+    # side-stream SM registry, and launching fp8_fp4_mega_moe with a lower
+    # active SM cap during CUDA graph capture reuses this buffer instead of
+    # triggering a fresh NVSHMEM allocation.
+    with _configure_mega_moe_deep_gemm_num_sms(deep_gemm, include_side_streams=False):
         key = (
             id(group),
             num_max_tokens_per_rank,

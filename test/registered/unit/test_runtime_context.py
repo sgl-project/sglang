@@ -55,7 +55,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
     publish,
     publish_role,
+    reserve_side_stream_sms,
     reset_context,
+    restore_context,
+    side_stream_reserved_sms,
+    snapshot_context,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
@@ -1095,6 +1099,45 @@ class TestResources(_IsolatedServerArgs):
             set_global_expert_location_metadata("again")
         reset_context()
         self.assertIsNone(get_global_expert_location_metadata())
+
+    def test_side_stream_sm_reservations_lifecycle(self):
+        reset_context()
+        self.assertEqual(get_context().resources.side_stream_sm_reservations, {})
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+
+        reserve_side_stream_sms("l2_transfer", 4)
+        reserve_side_stream_sms("hisparse_prefetch", 4)
+        # Overwriting by name replaces rather than stacking; 0 removes the entry.
+        reserve_side_stream_sms("l2_transfer", 6)
+        reserve_side_stream_sms("hisparse_prefetch", 0)
+        self.assertEqual(
+            get_context().resources.side_stream_sm_reservations, {"l2_transfer": 6}
+        )
+        for bad in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                reserve_side_stream_sms("bad", bad)
+
+        snap = snapshot_context()
+        with patch("builtins.sum", wraps=sum) as mock_sum:
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(side_stream_reserved_sms(), 6)
+            self.assertEqual(mock_sum.call_count, 1)
+        self.assertEqual(get_context().resources.side_stream_sm_total, 6)
+        with self.assertRaises(RuntimeError):
+            reserve_side_stream_sms("late", 2)
+        with self.assertRaises(RuntimeError):
+            reserve_side_stream_sms("l2_transfer", 0)
+
+        # snapshot/restore preserves unfrozen state; reset_context clears & unfreezes.
+        restore_context(snap)
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+        reserve_side_stream_sms("hisparse_staging", 4)
+        self.assertEqual(side_stream_reserved_sms(), 10)
+
+        reset_context()
+        self.assertIsNone(get_context().resources.side_stream_sm_total)
+        self.assertEqual(side_stream_reserved_sms(), 0)
 
 
 class TestNamedStreams(_IsolatedServerArgs):

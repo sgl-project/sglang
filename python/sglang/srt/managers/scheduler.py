@@ -399,6 +399,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.l2_transfer import register_l2_transfer_side_stream_sms
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
@@ -1279,6 +1280,9 @@ class Scheduler(
         # Lands the retraction backend on the disagg bag before the draft
         # worker's HiCache plan reads it.
         kv_cache_builder.resolve_decode_retraction_backup(tp_worker=self.tp_worker)
+        # Re-register L2 transfer SM demand now that backup-only host-pool
+        # retraction is resolved, before CUDA graph capture freezes the registry.
+        register_l2_transfer_side_stream_sms()
         if self.draft_worker is not None:
             pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
             self.draft_worker.alloc_memory_pool(

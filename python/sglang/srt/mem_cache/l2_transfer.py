@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
@@ -78,6 +79,128 @@ def controller_virtual_ids(
     ids = transfer.device_indices if indices is None else indices
     dcp_size = host_dcp_size(transfer)
     return ids // dcp_size if dcp_size > 1 else ids
+
+
+def _aot_block_quota_override() -> int | None:
+    """Parse SGLANG_HICACHE_BLOCK_QUOTA matching sgl_kernel.kvcacheio."""
+    raw = os.environ.get("SGLANG_HICACHE_BLOCK_QUOTA")
+    if raw is None:
+        return None
+    try:
+        quota = int(raw)
+    except ValueError:
+        return None
+    return quota if quota > 0 else None
+
+
+def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
+    """SMs (CTAs) one L2 transfer stream launches concurrently for ``io_backend``.
+
+    Derived from the HiCache kernel constants without triggering JIT builds so
+    callers can reserve side-stream SMs before host pools are constructed.
+    ``direct`` uses copy-engine DMA and reserves 0 SMs.
+    """
+    if io_backend != "kernel":
+        return 0
+    from sglang.kernels.arch import current_arch
+    from sglang.kernels.ops.kvcache.hicache import (
+        DEFAULT_BLOCK_QUOTA,
+        TMA_BLOCK_QUOTA,
+        hicache_block_quota_from_env,
+    )
+
+    arch = current_arch()
+    quota = TMA_BLOCK_QUOTA if arch.is_sm_at_least(9) else DEFAULT_BLOCK_QUOTA
+    aot_override = _aot_block_quota_override()
+    if aot_override is not None:
+        quota = max(quota, aot_override)
+    if is_load and arch.cuda is not None:
+        load_override = hicache_block_quota_from_env(
+            envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA
+        )
+        if load_override is not None:
+            # Keep at least the stock quota because MLA and page_unified
+            # host pools ignore SGLANG_HICACHE_LOAD_BLOCK_QUOTA.
+            quota = max(quota, load_override)
+    return quota
+
+
+def l2_transfer_side_stream_sms(
+    io_backend: str,
+    *,
+    enable_load: bool = True,
+    enable_backup: bool = True,
+) -> int:
+    """Total side-stream SMs needed by an ``L2TransferEngine`` for active directions."""
+    sms = 0
+    if enable_load:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=True)
+    if enable_backup:
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=False)
+    return sms
+
+
+def register_l2_transfer_side_stream_sms() -> None:
+    """Reserve side-stream SMs for configured L2 KV transfer engines.
+
+    ``HiCacheController`` / ``L2TransferEngine`` are built after CUDA graph
+    capture, so persistent kernels (e.g. MegaMoE) need these reservations
+    registered before graph capture.
+    """
+    from sglang.srt.disaggregation.utils import decode_offloads_kvcache
+    from sglang.srt.runtime_context import (
+        get_disagg,
+        get_memory,
+        get_schedule,
+        reserve_side_stream_sms,
+    )
+
+    try:
+        memory = get_memory()
+    except ValueError:
+        # RuntimeContext may be unpublished in standalone unit tests.
+        return
+    io_backend = memory.hicache_io_backend
+    try:
+        disagg = get_disagg()
+        has_decode_offload = decode_offloads_kvcache()
+        has_host_pool_retraction = (
+            disagg.disaggregation_decode_retraction_backup == "host_pool"
+        )
+    except ValueError:
+        has_decode_offload = False
+        has_host_pool_retraction = False
+    try:
+        runs_ahead = get_schedule().runs_ahead_of_forwards
+    except ValueError:
+        runs_ahead = True
+
+    if memory.enable_hierarchical_cache:
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=True, enable_backup=True
+            ),
+        )
+    elif has_host_pool_retraction and runs_ahead:
+        # Backup-only host-pool retraction shares tree_cache.cache_controller;
+        # when the scheduler runs ahead of forwards (overlap or PP), earlier
+        # pages submit to D2H without waiting for the in-flight forward stream.
+        reserve_side_stream_sms(
+            "l2_transfer",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=False, enable_backup=True
+            ),
+        )
+    if has_decode_offload:
+        # DecodeKVCacheOffloadManager owns a separate HiCacheController that
+        # only submits async D2H writes.
+        reserve_side_stream_sms(
+            "l2_transfer_decode_offload",
+            l2_transfer_side_stream_sms(
+                io_backend, enable_load=False, enable_backup=True
+            ),
+        )
 
 
 class L2TransferEngine:
