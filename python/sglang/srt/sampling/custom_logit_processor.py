@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from abc import ABC, abstractmethod
 from array import array
 from functools import lru_cache
@@ -314,10 +315,13 @@ def _page_guard(
         return None
     st = req.page_guard_state
     if st is None:
+        doc = req.uocr_doc
+        forced_markers = 0 if doc is None else doc.forced_markers
         st = PageGuardState(
             expected=sum(1 for t in req.origin_input_ids if t == page_token_id)
             - context_pages
             - lookahead
+            + forced_markers
         )
         req.page_guard_state = st
     if st.expected <= 0:
@@ -430,6 +434,46 @@ def _page_guard_action(
     )
 
 
+def _scan_ngram_continuations(
+    sequence, ngram_size: int, search_start: int, search_end: int
+) -> Set[int]:
+    """Continuation tokens of every ``sequence[i:i+n-1]`` equal to the tail prefix.
+
+    ``i`` runs over ``[search_start, search_end)``. A per-position Python slice
+    comparison costs milliseconds per decode step at batch 32; the same
+    comparison as one bytes scan is several times cheaper. Tokens are packed as
+    4-byte little-endian ints, so a bytes match is a token match; matches at a
+    non-4-byte offset are byte-level coincidences and are skipped.
+    """
+    if ngram_size == 1:
+        return set(sequence[search_start:search_end])
+    if isinstance(sequence, array):
+        # Both serving prompt buffers and req.output_ids are array("q"); their
+        # tobytes() is a memcpy. A list would pay an element-wise pack.
+        width = sequence.itemsize
+        buf = sequence.tobytes()
+        needle = sequence[search_end:].tobytes()
+    else:
+        width = 8
+        packed = array("q", sequence)
+        buf = packed.tobytes()
+        needle = packed[search_end:].tobytes()
+    span = width * (ngram_size - 1)
+    # A match must start at or before the last searched position.
+    limit = (search_end - 1) * width + span
+    banned: Set[int] = set()
+    pos = buf.find(needle, search_start * width, limit)
+    while pos != -1:
+        if pos % width == 0:
+            banned.add(
+                int.from_bytes(
+                    buf[pos + span : pos + span + width], sys.byteorder, signed=True
+                )
+            )
+        pos = buf.find(needle, pos + 1, limit)
+    return banned
+
+
 def _ngram_banned_tokens(
     req, output_ids, params: Dict[str, Any], *, vocab_size: int
 ) -> List[int]:
@@ -460,15 +504,9 @@ def _ngram_banned_tokens(
     if search_end <= search_start:
         return []
 
-    if ngram_size > 1:
-        current_prefix = sequence[-(ngram_size - 1) :]
-    else:
-        current_prefix = array("q")
-
-    banned_tokens: Set[int] = set()
-    for idx in range(search_start, search_end):
-        if ngram_size == 1 or sequence[idx : idx + ngram_size - 1] == current_prefix:
-            banned_tokens.add(sequence[idx + ngram_size - 1])
+    banned_tokens = _scan_ngram_continuations(
+        sequence, ngram_size, search_start, search_end
+    )
 
     whitelist_ids = params.get("whitelist_token_ids") or []
     try:

@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.unlimited_ocr_dash.route import (
     kbar_all_plan,
     kbar_tail_plan,
     prefill_row2req,
+    prefill_score_geometry,
 )
 from sglang.srt.configs.model_config import get_unlimited_ocr_v2_sparse_config
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -91,6 +92,9 @@ class UnlimitedOCRV2Metadata:
         "seq_lens",
         "context_lens",
         "cu_seqlens_q",
+        "cu_seqlens_q_host",
+        "prefix_lens_host",
+        "seq_lens_host",
         "max_query_len",
         "max_seq_len",
         "max_block",
@@ -103,6 +107,7 @@ class UnlimitedOCRV2Metadata:
         # Per-step caches shared by all layers (built lazily on first use).
         "kbar_plan",
         "row2req",
+        "score_geom",
         "image_allow",
         "win",
         # Fixed-address routing storage selected by the graph entry points.
@@ -119,10 +124,14 @@ class UnlimitedOCRV2Metadata:
         self.query_allow = None
         self.kbar_plan = None
         self.row2req = None
+        self.score_geom = None
         self.image_allow = None
         self.win = None
         self.use_decode_twin = False
         self.use_prefill_twin = False
+        self.cu_seqlens_q_host = None
+        self.prefix_lens_host = None
+        self.seq_lens_host = None
 
 
 class UnlimitedOCRV2AttnBackend(AttentionBackend):
@@ -130,6 +139,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
 
     # max_seq_len drives the eager block-table width (graphs pin it instead).
     needs_cpu_seq_lens = True
+    # DASH has no FIA node in its decode graph, so the runner's host-side
+    # actual_seq_lengths_kv rebind has no consumer.
+    npu_graph_skips_length_update = True
     # Document KV reuse whose queued edits run before each forward.
     doc_reuse: Optional[uocr_doc_reuse.DocReuse] = None
 
@@ -564,19 +576,28 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
     # ------------------------------------------------------------------
     def _index_pages(self) -> int:
         buf = self.kv_pool.get_index_k_buffer(0)
-        return buf.shape[0] // self.block_size
+        # Page-major [pages, page_size, ...] here, so dim 0 is a page count;
+        # flatten first, then divide, exactly as index_kv_view reshapes.
+        return buf.numel() // (self.block_size * self.idx_head_dim)
 
     def index_kv_view(self, layer_id: int) -> torch.Tensor:
         """Index side cache as ``[num_pages, block_size, idx_head_dim]``."""
         buf = self.kv_pool.get_index_k_buffer(layer_id)
+        # The NPU pool hands back [pages, block, 1, dim] already.
+        if buf.dim() == 4:
+            return buf.reshape(-1, self.block_size, self.idx_head_dim)
         return buf.view(-1, self.block_size, self.idx_head_dim)
 
     def main_kv_view(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Main K/V as ``[num_pages, block_size, num_kv_heads, head_dim]``."""
         k, v = self.kv_pool.get_kv_buffer(layer_id)
-        heads, dim = k.shape[1], k.shape[2]
+        # The NPU paged pool already returns [pages, block, heads, dim].
+        if k.dim() == 4:
+            heads, dim = k.shape[2], k.shape[3]
+        else:
+            heads, dim = k.shape[1], k.shape[2]
         shape = (-1, self.block_size, heads, dim)
-        return k.view(shape), v.view(shape)
+        return k.reshape(shape), v.reshape(shape)
 
     # ------------------------------------------------------------------
     # page2d RoPE
@@ -920,6 +941,7 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             md.max_seq_len = self.model_config.context_len
         else:
             md.max_seq_len = int(seq_lens_cpu.max().item())
+            md.seq_lens_host = seq_lens_cpu.tolist()
         if _uses_static_width(
             use_decode_twin=md.use_decode_twin,
             use_prefill_twin=md.use_prefill_twin,
@@ -963,6 +985,19 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
         else:
             md.decode_query_len = 0
             md.max_query_len = int(max(forward_batch.extend_seq_lens_cpu))
+            # Host-side geometry for the prefill attention loop: the batch already
+            # carries these as Python ints, so the per-layer loop never syncs.
+            seq_host = forward_batch.extend_seq_lens_cpu
+            prefix_host = forward_batch.extend_prefix_lens_cpu
+            if seq_host is not None and prefix_host is not None:
+                cu = [0]
+                for n in seq_host:
+                    cu.append(cu[-1] + n)
+                md.cu_seqlens_q_host = cu
+                md.prefix_lens_host = prefix_host
+            else:
+                md.cu_seqlens_q_host = None
+                md.prefix_lens_host = None
             if md.use_prefill_twin:
                 # FULL prefill graph twins: its kernels read context_lens /
                 # cu_seqlens_q by pointer, so these must be the `_p_*` buffers.
@@ -1365,6 +1400,18 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             plan=md.kbar_plan,
         )
         img = self._image_allow_prefill(md) if router.image_only else None
+        # The full prefill graph replays kernels that recompute geometry from
+        # pointers, so it must not read tensors built here.
+        if not md.use_prefill_twin and md.score_geom is None:
+            md.score_geom = prefill_score_geometry(
+                row2req=md.row2req,
+                cu_seqlens_q=md.cu_seqlens_q,
+                context_lens=md.context_lens,
+                seq_lens=md.seq_lens,
+                W=min(int(md.max_block), int(md.block_table.shape[1])),
+                block_size=self.block_size,
+                local_blocks=self.local_blocks,
+            )
         width, _, _ = route_prefill(
             idx_q=idx_q,
             k_bar=k_bar,
@@ -1387,6 +1434,10 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             q_chunk=self.q_chunk,
             out_slots=router.out_slots,
             score_buf=self._prefill_score_scratch(md),
+            cu_seqlens_q_host=md.cu_seqlens_q_host,
+            context_lens_host=(None if md.use_prefill_twin else md.prefix_lens_host),
+            seq_lens_host=None if md.use_prefill_twin else md.seq_lens_host,
+            score_geom=md.score_geom,
         )
         return width
 
@@ -1482,6 +1533,9 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 # Allocate split-K scratch at maximum row/chunk geometry before
                 # capture; shrinking batches may need more chunks.
                 cg_rows=self.cg_max_bs if md.use_decode_twin else None,
+                # The router writes its real budget, then -1 padding up to the
+                # next power of two; the padding slots must not be read.
+                real_topk=self.routers[layer_id].budget_remote,
             )
         else:
             dash_sparse_attn(
@@ -1500,6 +1554,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 out_view,
                 local_blocks=self.local_blocks,
                 sparse_block_size=self.block_size,
+                cu_seqlens_q_host=md.cu_seqlens_q_host,
+                prefix_lens_host=md.prefix_lens_host,
             )
         return out
 

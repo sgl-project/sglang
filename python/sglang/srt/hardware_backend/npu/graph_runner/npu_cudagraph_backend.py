@@ -508,6 +508,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
                 needs_cpu_seq_lens = False
+            # A backend without an FIA node declares that the host rebind has no
+            # consumer (DASH keeps its lengths in device buffers).
+            if getattr(attn_backend, "npu_graph_skips_length_update", False):
+                needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
             if is_multi_layer_draft_extend or (

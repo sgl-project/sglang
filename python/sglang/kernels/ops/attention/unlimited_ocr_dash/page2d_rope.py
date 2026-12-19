@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from sglang.kernels.spec import PlatformInfo
+
 
 def _rope2d_torch(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, head_dim: int
@@ -29,6 +31,11 @@ def _get_rope_kernel():
     if _rope_kernel is None:
         import triton
         import triton.language as tl
+
+        # Triton resolves kernel source names through the defining module, not
+        # the enclosing function; bind them so the lazy kernels compile.
+        globals().setdefault("triton", triton)
+        globals().setdefault("tl", tl)
 
         @triton.jit
         def _k(
@@ -101,6 +108,12 @@ def apply_page2d_rope(
         and x.shape[1] % head_dim == 0
     ):
         return _rope2d_torch(x, cos, sin, head_dim)
+    if PlatformInfo.detect().device_type == "npu":
+        from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_rope import (
+            apply_page2d_rope as _npu_page2d_rope,
+        )
+
+        return _npu_page2d_rope(x, cos, sin, head_dim)
     n_heads = x.shape[1] // head_dim
     out = torch.empty_like(x)
     _get_rope_kernel()[(t * n_heads,)](
@@ -123,6 +136,11 @@ def _get_rope_kernel_pair():
     if _rope_kernel_pair is None:
         import triton
         import triton.language as tl
+
+        # Triton resolves kernel source names through the defining module, not
+        # the enclosing function; bind them so the lazy kernels compile.
+        globals().setdefault("triton", triton)
+        globals().setdefault("tl", tl)
 
         @triton.jit
         def _row(
@@ -157,6 +175,8 @@ def _get_rope_kernel_pair():
             u = u + 0x7FFF + ((u >> 16) & 1)
             o = (u & 0xFFFF0000).to(tl.float32, bitcast=True).to(x.dtype)
             tl.store(o_ptr + base + d, o)
+
+        globals().setdefault("_row", _row)
 
         @triton.jit
         def _k2(
@@ -234,6 +254,12 @@ def apply_page2d_rope_pair(
             apply_page2d_rope(x, cos, sin, head_dim),
             apply_page2d_rope(y, cos, sin, head_dim),
         )
+    if PlatformInfo.detect().device_type == "npu":
+        from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_rope import (
+            apply_page2d_rope_pair as _npu_page2d_rope_pair,
+        )
+
+        return _npu_page2d_rope_pair(x, y, cos, sin, head_dim)
     nx = x.shape[1] // head_dim
     ny = y.shape[1] // head_dim
     ox = torch.empty_like(x)
@@ -254,3 +280,192 @@ def apply_page2d_rope_pair(
         HALF=head_dim // 2,
     )
     return ox, oy
+
+
+_rope_kernel_quad = None
+
+
+def _get_rope_kernel_quad():
+    """Two independent pairs, one launch: the main and index branches share t.
+
+    Decode launches are floor-bound (a ~17-program kernel still costs ~18 us),
+    so the second branch is nearly free inside this kernel.
+    """
+    global _rope_kernel_quad
+    if _rope_kernel_quad is None:
+        import triton
+        import triton.language as tl
+
+        globals().setdefault("triton", triton)
+        globals().setdefault("tl", tl)
+
+        @triton.jit
+        def _row(
+            x_ptr,
+            o_ptr,
+            base,
+            cos_ptr,
+            sin_ptr,
+            crow,
+            HD: tl.constexpr,
+            HALF: tl.constexpr,
+        ):
+            d = tl.arange(0, HD)
+            x = tl.load(x_ptr + base + d)
+            other = tl.where(d < HALF, d + HALF, d - HALF)
+            xo = tl.load(x_ptr + base + other)
+            rot = tl.where(d < HALF, -xo, xo)
+            c = tl.load(cos_ptr + crow + d)
+            s = tl.load(sin_ptr + crow + d)
+            # Same integer-domain rounding schedule as the pair kernel.
+            v = x.to(tl.float32) * c.to(tl.float32)
+            u = v.to(tl.uint32, bitcast=True)
+            u = u + 0x7FFF + ((u >> 16) & 1)
+            t1 = (u & 0xFFFF0000).to(tl.float32, bitcast=True)
+            v = rot.to(tl.float32) * s.to(tl.float32)
+            u = v.to(tl.uint32, bitcast=True)
+            u = u + 0x7FFF + ((u >> 16) & 1)
+            t2 = (u & 0xFFFF0000).to(tl.float32, bitcast=True)
+            v = t1 + t2
+            u = v.to(tl.uint32, bitcast=True)
+            u = u + 0x7FFF + ((u >> 16) & 1)
+            o = (u & 0xFFFF0000).to(tl.float32, bitcast=True).to(x.dtype)
+            tl.store(o_ptr + base + d, o)
+
+        # Both helpers are the same body; Triton resolves `_row` by name from
+        # this module, so whichever build ran first owns the binding.
+        globals().setdefault("_row", _row)
+
+        @triton.jit
+        def _k4(
+            x1_ptr,
+            o1_ptr,
+            y1_ptr,
+            p1_ptr,
+            x2_ptr,
+            o2_ptr,
+            y2_ptr,
+            p2_ptr,
+            cos1_ptr,
+            sin1_ptr,
+            cos2_ptr,
+            sin2_ptr,
+            nx1,
+            ny1,
+            nx2,
+            ny2,
+            sx1,
+            sy1,
+            sc1,
+            sx2,
+            sy2,
+            sc2,
+            HD1: tl.constexpr,
+            HALF1: tl.constexpr,
+            HD2: tl.constexpr,
+            HALF2: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            total = nx1 + ny1 + nx2 + ny2
+            row = pid // total
+            h = pid % total
+            if h < nx1:
+                _row(
+                    x1_ptr, o1_ptr, row * sx1 + h * HD1,
+                    cos1_ptr, sin1_ptr, row * sc1, HD1, HALF1,
+                )
+            elif h < nx1 + ny1:
+                _row(
+                    y1_ptr, p1_ptr, row * sy1 + (h - nx1) * HD1,
+                    cos1_ptr, sin1_ptr, row * sc1, HD1, HALF1,
+                )
+            elif h < nx1 + ny1 + nx2:
+                _row(
+                    x2_ptr, o2_ptr, row * sx2 + (h - nx1 - ny1) * HD2,
+                    cos2_ptr, sin2_ptr, row * sc2, HD2, HALF2,
+                )
+            else:
+                _row(
+                    y2_ptr, p2_ptr, row * sy2 + (h - nx1 - ny1 - nx2) * HD2,
+                    cos2_ptr, sin2_ptr, row * sc2, HD2, HALF2,
+                )
+
+        _rope_kernel_quad = _k4
+    return _rope_kernel_quad
+
+
+def apply_page2d_rope_quad(
+    x1: torch.Tensor,
+    y1: torch.Tensor,
+    cos1: torch.Tensor,
+    sin1: torch.Tensor,
+    head_dim1: int,
+    x2: torch.Tensor,
+    y2: torch.Tensor,
+    cos2: torch.Tensor,
+    sin2: torch.Tensor,
+    head_dim2: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate two independent pairs in one launch; falls back to two pair calls."""
+    t = x1.shape[0]
+    if not (
+        _rope_pair_ok(x1, y1, cos1, sin1, head_dim1, t)
+        and _rope_pair_ok(x2, y2, cos2, sin2, head_dim2, t)
+    ):
+        o1, p1 = apply_page2d_rope_pair(x1, y1, cos1, sin1, head_dim1)
+        o2, p2 = apply_page2d_rope_pair(x2, y2, cos2, sin2, head_dim2)
+        return o1, p1, o2, p2
+    if PlatformInfo.detect().device_type == "npu":
+        from sglang.kernels.ops.attention.unlimited_ocr_dash.npu_rope import (
+            apply_page2d_rope_quad as _npu_page2d_rope_quad,
+        )
+
+        return _npu_page2d_rope_quad(
+            x1,
+            y1,
+            cos1,
+            sin1,
+            head_dim1,
+            x2,
+            y2,
+            cos2,
+            sin2,
+            head_dim2,
+        )
+    nx1 = x1.shape[1] // head_dim1
+    ny1 = y1.shape[1] // head_dim1
+    nx2 = x2.shape[1] // head_dim2
+    ny2 = y2.shape[1] // head_dim2
+    o1 = torch.empty_like(x1)
+    p1 = torch.empty_like(y1)
+    o2 = torch.empty_like(x2)
+    p2 = torch.empty_like(y2)
+    _get_rope_kernel_quad()[(t * (nx1 + ny1 + nx2 + ny2),)](
+        x1,
+        o1,
+        y1,
+        p1,
+        x2,
+        o2,
+        y2,
+        p2,
+        cos1,
+        sin1,
+        cos2,
+        sin2,
+        nx1,
+        ny1,
+        nx2,
+        ny2,
+        x1.stride(0),
+        y1.stride(0),
+        cos1.stride(0),
+        x2.stride(0),
+        y2.stride(0),
+        cos2.stride(0),
+        HD1=head_dim1,
+        HALF1=head_dim1 // 2,
+        HD2=head_dim2,
+        HALF2=head_dim2 // 2,
+    )
+    return o1, p1, o2, p2

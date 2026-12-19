@@ -43,6 +43,7 @@ from sglang.kernels.ops.elementwise.window_unpartition_add import (
     can_use_window_unpartition_add,
     window_unpartition_add,
 )
+from sglang.kernels.spec import PlatformInfo
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
@@ -56,7 +57,13 @@ from sglang.srt.models.deepseek import DeepseekForCausalLM
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM, DeepseekV3ForCausalLM
 from sglang.srt.models.step3_vl import get_abs_pos
 from sglang.srt.models.transformers import maybe_prefix
-from sglang.srt.utils import cdiv, cpu_has_amx_support, get_compiler_backend, is_cpu
+from sglang.srt.utils import (
+    cdiv,
+    cpu_has_amx_support,
+    get_compiler_backend,
+    is_cpu,
+    is_npu,
+)
 
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -404,11 +411,15 @@ class MLPBlock(nn.Module):
 
 
 _REL_POS_CACHE: dict = {}
+# Interpolated absolute position tables depend only on (weights, dtype, target
+# size), so every page after the first can reuse them.
+_ABS_POS_CACHE: dict = {}
 
 
 def clear_sam_rel_pos_cache() -> None:
     # sampled tables contain weight values, so in-place checkpoint reloads invalidate them
     _REL_POS_CACHE.clear()
+    _ABS_POS_CACHE.clear()
 
 
 def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
@@ -418,6 +429,41 @@ def _cached_rel_pos(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Te
     if hit is None:
         hit = get_rel_pos(q_size, k_size, rel_pos)
         _REL_POS_CACHE[key] = hit
+    return hit
+
+
+def _cached_abs_pos_sam(abs_pos: torch.Tensor, tgt_size: int) -> torch.Tensor:
+    """Bicubic interpolation of ``pos_embed`` to ``tgt_size``, cached per shape."""
+    if abs_pos.size(1) == tgt_size:
+        return abs_pos
+    key = (
+        abs_pos.data_ptr(),
+        tuple(abs_pos.shape),
+        abs_pos.dtype,
+        abs_pos.device,
+        tgt_size,
+    )
+    hit = _ABS_POS_CACHE.get(key)
+    if hit is None:
+        hit = get_abs_pos_sam(abs_pos, tgt_size)
+        _ABS_POS_CACHE[key] = hit
+    return hit
+
+
+def _cached_clip_abs_pos(position_embedding: nn.Embedding, position_ids, size: int):
+    """Cached CLIP absolute positions for ``size`` tokens."""
+    weight = position_embedding.weight
+    key = (
+        weight.data_ptr(),
+        position_ids.data_ptr(),
+        weight.dtype,
+        weight.device,
+        size,
+    )
+    hit = _ABS_POS_CACHE.get(key)
+    if hit is None:
+        hit = get_abs_pos(position_embedding(position_ids), size)
+        _ABS_POS_CACHE[key] = hit
     return hit
 
 
@@ -545,8 +591,9 @@ class Attention(nn.Module):
         return x
 
     # A batch-8 1024px bias is 3 GiB; past this cap the query axis is chunked.
-    # 64 MiB keeps the peak allocation low on long multi-page batches.
-    _REL_POS_BIAS_MAX_BYTES = 64 * 1024 * 1024
+    # A3 measurements favor fewer large FIA calls; the 256-row floor still
+    # bounds the batch-8 chunk count and peak allocation.
+    _REL_POS_BIAS_MAX_BYTES = 512 * 1024 * 1024
     # Do not go below this many query rows per chunk; launch overhead dominates.
     _REL_POS_MIN_Q_CHUNK = 256
 
@@ -555,6 +602,16 @@ class Attention(nn.Module):
         B, heads, q_len, _ = q.shape
         k_h, k_w = rel_h.size(3), rel_w.size(4)
         bias_bytes = B * heads * q_len * k_h * k_w * rel_h.element_size()
+        scale = 1.0 / (q.shape[-1] ** 0.5)
+        # FIA multiplies qk by ``scale`` and then adds pse, so its bias arrives
+        # pre-divided. Scaling the two decomposed terms (KH and KW wide) costs a
+        # pass over that instead of the materialized [B, H, Q, KH*KW] bias;
+        # head_dim is a power of two, so the rounding is identical.
+        prescaled = q.device.type == "npu"
+        if prescaled:
+            inv_scale = 1.0 / scale
+            rel_h = rel_h * inv_scale
+            rel_w = rel_w * inv_scale
 
         def bias_for(s: int, e: int) -> torch.Tensor:
             rel_h_chunk = rel_h[:, :, s:e]
@@ -564,8 +621,8 @@ class Attention(nn.Module):
             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
 
         if bias_bytes <= self._REL_POS_BIAS_MAX_BYTES:
-            return torch.nn.functional.scaled_dot_product_attention(
-                q, k, v, attn_mask=bias_for(0, q_len)
+            return _attn_with_bias(
+                q, k, v, bias_for(0, q_len), scale=scale, prescaled=prescaled
             )
 
         n_chunks = cdiv(bias_bytes, self._REL_POS_BIAS_MAX_BYTES)
@@ -573,10 +630,29 @@ class Attention(nn.Module):
         out = torch.empty_like(q)
         for s in range(0, q_len, q_chunk):
             e = min(s + q_chunk, q_len)
-            out[:, :, s:e] = torch.nn.functional.scaled_dot_product_attention(
-                q[:, :, s:e], k, v, attn_mask=bias_for(s, e)
+            out[:, :, s:e] = _attn_with_bias(
+                q[:, :, s:e], k, v, bias_for(s, e), scale=scale, prescaled=prescaled
             )
         return out
+
+
+def _attn_with_bias(q, k, v, bias, *, scale: float, prescaled: bool = False):
+    """SDPA on other devices; npu_fusion_attention with the bias folded into pse."""
+    if q.device.type != "npu":
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
+
+    import torch_npu
+
+    return torch_npu.npu_fusion_attention(
+        q,
+        k,
+        v,
+        q.shape[1],
+        "BNSD",
+        pse=bias if prescaled else bias / scale,
+        scale=scale,
+        keep_prob=1.0,
+    )[0]
 
 
 def window_partition(
@@ -734,6 +810,16 @@ class PatchEmbed(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Ascend's internal-format conv reads the C-to-16 padding: this 3-channel
+        # stem becomes an HBM-bound 68 ms call, the fused operator is 0.2 ms.
+        if (
+            PlatformInfo.detect().device_type == "npu"
+            and self.proj.kernel_size == self.proj.stride
+            and self.proj.padding == (0, 0)
+        ):
+            from sgl_kernel_npu.operators.multimodal.patch_embed import patch_embed
+
+            return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
         # B C H W -> B H W C
         x = x.permute(0, 2, 3, 1)
@@ -862,7 +948,7 @@ class ImageEncoderViT(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.patch_embed(x)
         if self.pos_embed is not None:
-            x = x + get_abs_pos_sam(self.pos_embed, x.size(1))
+            x = x + _cached_abs_pos_sam(self.pos_embed, x.size(1))
 
         for blk in self.blocks:
             x = blk(x)
@@ -958,8 +1044,8 @@ class CLIPVisionEmbeddings(nn.Module):
         class_embeds = self.class_embedding.expand(batch_size, 1, -1)
         embeddings = torch.cat([class_embeds, patch_embeds], dim=1)
 
-        embeddings = embeddings + get_abs_pos(
-            self.position_embedding(self.position_ids), embeddings.size(1)
+        embeddings = embeddings + _cached_clip_abs_pos(
+            self.position_embedding, self.position_ids, embeddings.size(1)
         )
         return embeddings
 
@@ -990,20 +1076,47 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        xq, xk, xv = torch.split(xqkv, 1, dim=2)
-        xq = xq.squeeze(2).permute(0, 2, 1, 3)
-        xk = xk.squeeze(2).permute(0, 2, 1, 3)
-        xv = xv.squeeze(2).permute(0, 2, 1, 3)
-        output = torch.nn.functional.scaled_dot_product_attention(
-            xq, xk, xv, attn_mask=None
-        )
-        output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        return self.out_proj(output)
+        if x.device.type == "npu":
+            # Token-major BSND is the QKV projection's natural layout. FIA also
+            # returns BSND, so the output goes directly to out_proj without a
+            # BNSD round trip. Numerics match SDPA on the OCR CLIP shapes.
+            import torch_npu
+
+            xq, xk, xv = xqkv.unbind(2)
+            output = torch_npu.npu_fusion_attention(
+                xq,
+                xk,
+                xv,
+                self.num_heads,
+                "BSND",
+                scale=self.head_dim**-0.5,
+                keep_prob=1.0,
+            )[0]
+            output = output.reshape(bsz, seqlen, -1)
+        else:
+            xq, xk, xv = torch.split(xqkv, 1, dim=2)
+            xq = xq.squeeze(2).permute(0, 2, 1, 3)
+            xk = xk.squeeze(2).permute(0, 2, 1, 3)
+            xv = xv.squeeze(2).permute(0, 2, 1, 3)
+            output = torch.nn.functional.scaled_dot_product_attention(
+                xq, xk, xv, attn_mask=None
+            )
+            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
+        output = self.out_proj(output)
+        return output
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
-def quick_gelu(x):
+def _quick_gelu(x):
     return x * torch.sigmoid(1.702 * x)
+
+
+# TorchAir captures these on one stream and refuses to replay on another, which
+# the Ascend prefill path does; keep the elementwise op eager there.
+quick_gelu = (
+    _quick_gelu
+    if is_npu()
+    else torch.compile(dynamic=True, backend=get_compiler_backend())(_quick_gelu)
+)
 
 
 class NoTPFeedForward(nn.Module):

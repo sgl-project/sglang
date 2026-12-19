@@ -39,6 +39,8 @@ def dash_sparse_attn(
     output: torch.Tensor,
     local_blocks: int = 0,
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
+    cu_seqlens_q_host: Optional[list[int]] = None,
+    prefix_lens_host: Optional[list[int]] = None,
 ) -> None:
     if q.device.type == "mps":
         return mps.dash_sparse_attn(
@@ -73,6 +75,8 @@ def dash_sparse_attn(
         output,
         local_blocks=local_blocks,
         sparse_block_size=sparse_block_size,
+        cu_seqlens_q_host=cu_seqlens_q_host,
+        prefix_lens_host=prefix_lens_host,
     )
 
 
@@ -92,6 +96,7 @@ def dash_sparse_attn_decode(
     sparse_block_size: int = SPARSE_BLOCK_SIZE,
     chunk_width: Optional[int] = None,
     cg_rows: Optional[int] = None,
+    real_topk: Optional[int] = None,
 ) -> None:
     if q.device.type == "mps":
         total_q = q.shape[0]
@@ -127,6 +132,7 @@ def dash_sparse_attn_decode(
         sparse_block_size=sparse_block_size,
         chunk_width=chunk_width,
         cg_rows=cg_rows,
+        real_topk=real_topk,
     )
 
 
@@ -193,6 +199,10 @@ def route_prefill(
     q_chunk: int = 2048,
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
+    cu_seqlens_q_host: Optional[list[int]] = None,
+    context_lens_host: Optional[list[int]] = None,
+    seq_lens_host: Optional[list[int]] = None,
+    score_geom: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     if idx_q.device.type == "mps":
         M = _route._check_out_slots(out_slots, topm, out_idx)
@@ -239,6 +249,10 @@ def route_prefill(
         q_chunk=q_chunk,
         out_slots=out_slots,
         score_buf=score_buf,
+        cu_seqlens_q_host=cu_seqlens_q_host,
+        context_lens_host=context_lens_host,
+        seq_lens_host=seq_lens_host,
+        score_geom=score_geom,
     )
 
 
@@ -529,3 +543,25 @@ def apply_page2d_rope_pair(
             _page2d_rope.apply_page2d_rope(y, cos, sin, head_dim),
         )
     return _page2d_rope.apply_page2d_rope_pair(x, y, cos, sin, head_dim)
+
+
+def apply_page2d_rope_quad(
+    x1: torch.Tensor,
+    y1: torch.Tensor,
+    cos1: torch.Tensor,
+    sin1: torch.Tensor,
+    head_dim1: int,
+    x2: torch.Tensor,
+    y2: torch.Tensor,
+    cos2: torch.Tensor,
+    sin2: torch.Tensor,
+    head_dim2: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate the main and index branches in one launch (two pair calls off-NPU)."""
+    if x1.device.type == "mps":
+        o1, p1 = apply_page2d_rope_pair(x1, y1, cos1, sin1, head_dim1)
+        o2, p2 = apply_page2d_rope_pair(x2, y2, cos2, sin2, head_dim2)
+        return o1, p1, o2, p2
+    return _page2d_rope.apply_page2d_rope_quad(
+        x1, y1, cos1, sin1, head_dim1, x2, y2, cos2, sin2, head_dim2
+    )

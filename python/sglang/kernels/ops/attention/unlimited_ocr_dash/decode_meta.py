@@ -132,17 +132,21 @@ def _decode_allow_kernel(
     """Build ``allow = same_page | open_row``; needs a full-row reduction, so two scans.
 
     Scans stop at the live sequence length because fixed-width graph tables may
-    contain stale columns from other requests.
+    contain stale columns from other requests; the dead tail of the row is still
+    written, as ``open_row`` only.
     """
     r = tl.program_id(0)
     qp = tl.load(q_page_ptr + r).to(tl.int32)
     seq = tl.load(seq_ptr + r).to(tl.int32)
     off_c = tl.arange(0, CHUNK)
     off_b = tl.arange(0, BS)
+    # Blocks the sequence actually covers; one program scanning the static width
+    # spends most of its time on dead columns.
+    live = tl.minimum(max_block, (seq + BS - 1) // BS)
 
     # Count matches explicitly; Python ``not`` does not negate a Triton scalar.
     n_same = tl.zeros((), dtype=tl.int32)
-    for c0 in tl.range(0, W, CHUNK):
+    for c0 in tl.range(0, tl.minimum(W, live), CHUNK):
         w = c0 + off_c
         in_w = (w < W) & (w * BS < seq)
         pages = tl.load(bt_ptr + r * stride_bt_r + w, mask=in_w, other=0).to(tl.int64)
@@ -156,9 +160,19 @@ def _decode_allow_kernel(
         n_same += tl.sum(same.to(tl.int32), axis=0)
 
     open_row = (qp < 0) | (n_same == 0)
+    # The torch path pads the per-request table with -1, so columns past the
+    # live width are open-row only. Fill them first, then overwrite what the
+    # sequence covers.
+    open_vec = tl.zeros([CHUNK], dtype=tl.int32) + open_row.to(tl.int32)
     for c0 in tl.range(0, max_block, CHUNK):
         w = c0 + off_c
-        in_out = w < max_block
+        tl.store(
+            out_ptr + r * stride_out_r + w,
+            open_vec.to(tl.int8),
+            mask=w < max_block,
+        )
+    for c0 in tl.range(0, live, CHUNK):
+        w = c0 + off_c
         in_w = (w < W) & (w * BS < seq)
         pages = tl.load(bt_ptr + r * stride_bt_r + w, mask=in_w, other=0).to(tl.int64)
         pages = tl.minimum(tl.maximum(pages, 0), num_blocks - 1)
@@ -168,12 +182,10 @@ def _decode_allow_kernel(
         blk_min = tl.min(tl.where(ip >= 0, ip, _INT16_MAX_C), axis=1)
         blk_min = tl.where(blk_max >= 0, blk_min, -1)
         same = in_w & (blk_min >= 0) & (blk_min <= qp) & (qp <= blk_max) & (qp >= 0)
-        # Columns past the live width are open-row only; the torch path pads the
-        # per-request table with -1, so `same` is False there.
         tl.store(
             out_ptr + r * stride_out_r + w,
             (same | open_row).to(tl.int8),
-            mask=in_out,
+            mask=w < max_block,
         )
 
 
