@@ -58,6 +58,12 @@ from sglang.benchmark.steady_state import (
     calculate_steady_state_metrics,
     print_steady_state_metrics,
 )
+from sglang.benchmark.accuracy import (
+    cli_accuracy_mode,
+    run_accuracy_eval,
+    validate_accuracy_dataset_path,
+    write_accuracy_result,
+)
 from sglang.benchmark.traffic_args import (
     TrafficArgs,
     dataset_specific_args,
@@ -837,6 +843,60 @@ def run_benchmark(
     ):
         print(f"{args.dataset_name} dataset is unsupported for embeddings benchmark")
         sys.exit(1)
+
+    accuracy_mode = cli_accuracy_mode(
+        args.dataset_name,
+        eval_accuracy=getattr(args, "eval_accuracy", False),
+        accuracy_only=getattr(args, "accuracy_only", False),
+    )
+    if accuracy_mode == "refuse":
+        want_accuracy = bool(
+            getattr(args, "eval_accuracy", False)
+            or getattr(args, "accuracy_only", False)
+        )
+        if want_accuracy:
+            from sglang.benchmark.accuracy import ACCURACY_DATASET_NAMES
+
+            print(
+                f"Dataset '{args.dataset_name}' does not support accuracy "
+                f"evaluation; choose one of {sorted(ACCURACY_DATASET_NAMES)}."
+            )
+        else:
+            print(
+                f"Dataset '{args.dataset_name}' is for accuracy evaluation; "
+                "pass --eval-accuracy or --accuracy-only."
+            )
+        sys.exit(1)
+
+    if accuracy_mode == "score_and_exit":
+        try:
+            validate_accuracy_dataset_path(
+                args.dataset_name, getattr(args, "dataset_path", None)
+            )
+            result = run_accuracy_eval(args, base_url=base_url)
+        except ValueError as exc:
+            print(str(exc))
+            sys.exit(1)
+        out_path = write_accuracy_result(result, getattr(args, "accuracy_output", None))
+        print("\n{s:{c}^{n}}".format(s=" Accuracy Evaluation Result ", n=50, c="="))
+        print("{:<40} {:<10}".format("Dataset:", result.dataset))
+        print("{:<40} {:<10}".format("Eval:", result.eval_name or ""))
+        print("{:<40} {:<10.3f}".format("Accuracy:", result.accuracy))
+        print("{:<40} {:<10}".format("Num samples:", result.num_samples))
+        if result.latency is not None:
+            print("{:<40} {:<10.2f}".format("Latency (s):", result.latency))
+        if result.output_throughput is not None:
+            print(
+                "{:<40} {:<10.2f}".format(
+                    "Output throughput (tok/s):", result.output_throughput
+                )
+            )
+        print("{:<40} {:<10}".format("Result file:", out_path))
+        print("=" * 50)
+        # --eval-accuracy and --accuracy-only both stop after scoring; do not
+        # fall through into the throughput benchmark path.
+        return
+
 
     if args.dataset_name in ["image", "mmmu"]:
         args.apply_chat_template = True
