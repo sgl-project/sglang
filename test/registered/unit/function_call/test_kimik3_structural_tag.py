@@ -16,6 +16,8 @@ from sglang.srt.function_call.kimik3_format import (
     ARGUMENT_CLOSE,
     CALL_CLOSE,
     MESSAGE_CLOSE,
+    RESPONSE_CLOSE,
+    RESPONSE_OPEN,
     THINK_CLOSE,
     TOOLS_CLOSE,
     TOOLS_OPEN,
@@ -275,6 +277,77 @@ def test_named_tool_choice_forces_only_the_selected_tool():
 
     assert _accepts(grammar, _tools_section(forecast_call))
     assert not _accepts(grammar, _tools_section(_valid_weather_call()))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_named_tool_choice_respects_parallel_tool_calls(strict):
+    tools = [_tool(strict=strict), _tool("forecast", strict=strict)]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    first = _call(
+        "forecast",
+        1,
+        _argument("city", "string", "London"),
+        _argument("days", "number", "2"),
+    )
+    second = _call(
+        "forecast",
+        2,
+        _argument("city", "string", "Paris"),
+        _argument("days", "number", "3"),
+    )
+
+    parallel = _grammar(tools, tool_choice=choice, parallel_tool_calls=True)
+    assert _accepts(parallel, _tools_section(first))
+    assert _accepts(parallel, _tools_section(first, second))
+    assert not _accepts(parallel, _tools_section(first, _valid_weather_call(index=2)))
+    assert not _accepts(parallel, _tools_section(first) + _tools_section(second))
+
+    single = _grammar(tools, tool_choice=choice, parallel_tool_calls=False)
+    assert _accepts(single, _tools_section(first))
+    assert not _accepts(single, _tools_section(first, second))
+
+
+def test_named_tool_choice_rejects_response_prose_but_allows_empty_close():
+    tools = [_tool(), _tool("forecast")]
+    choice = ToolChoice(function=ToolChoiceFuncName(name="forecast"))
+    call = _tools_section(
+        _call(
+            "forecast",
+            1,
+            _argument("city", "string", "London"),
+            _argument("days", "number", "2"),
+        )
+    )
+
+    grammar = _grammar(tools, tool_choice=choice, thinking_mode=False)
+    assert _accepts(grammar, call + MESSAGE_CLOSE)
+    assert _accepts(grammar, RESPONSE_CLOSE + call + MESSAGE_CLOSE)
+    for bad in (
+        RESPONSE_CLOSE + MESSAGE_CLOSE,
+        " " + RESPONSE_CLOSE + call,
+        "Checking." + RESPONSE_CLOSE + call,
+        f"{RESPONSE_OPEN}Checking.{RESPONSE_CLOSE}{call}",
+    ):
+        assert not _accepts(grammar, bad)
+
+    thinking = _grammar(tools, tool_choice=choice, thinking_mode=True)
+    assert _accepts(thinking, "plan" + THINK_CLOSE + call + MESSAGE_CLOSE)
+    assert not _accepts(
+        thinking, f"plan{THINK_CLOSE}{RESPONSE_OPEN}Hi{RESPONSE_CLOSE}{call}"
+    )
+
+
+def test_call_index_regex_is_bounded():
+    tools = [_tool()]
+    choices = ["required", ToolChoice(function=ToolChoiceFuncName(name="weather"))]
+    for choice in choices:
+        grammar = _grammar(tools, tool_choice=choice)
+        for valid in (1, 9999):
+            assert _accepts(grammar, _tools_section(_valid_weather_call(index=valid)))
+        for invalid in ("0", "01", "10000", "1111111111"):
+            assert not _accepts(
+                grammar, _tools_section(_valid_weather_call(index=invalid))
+            )
 
 
 def test_non_strict_tool_keeps_xtml_structure_and_loose_parameters():

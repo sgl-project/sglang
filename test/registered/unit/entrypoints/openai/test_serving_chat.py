@@ -5777,6 +5777,49 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 )
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
+    def test_kimi_k3_named_tool_choice_prompt_narrowing(self):
+        weather = {"type": "function", "function": {"name": "get_weather"}}
+        audit = {"type": "function", "function": {"name": "write_audit_log"}}
+        choice = {"type": "function", "function": {"name": "write_audit_log"}}
+
+        kwargs = self._template_kwargs(tools=[weather, audit], tool_choice=choice)
+        self.assertEqual(kwargs.get("tool_choice"), "required")
+        self.assertEqual(
+            [t["function"]["name"] for t in kwargs["tools"]], ["write_audit_log"]
+        )
+
+        # Explicit chat_template_kwargs["tool_choice"] is preserved.
+        override = self._template_kwargs(
+            tools=[weather, audit],
+            tool_choice=choice,
+            chat_template_kwargs={"tool_choice": "auto"},
+        )
+        self.assertEqual(override.get("tool_choice"), "auto")
+        self.assertEqual(
+            [t["function"]["name"] for t in override["tools"]], ["write_audit_log"]
+        )
+
+        # Message-level target tool is preserved and top-level distractors dropped.
+        messages = [
+            {"role": "system", "content": "", "tools": [audit]},
+            {"role": "user", "content": "hi"},
+        ]
+        for top_level_tools in (None, [weather]):
+            request = ChatCompletionRequest(
+                model="x",
+                messages=messages,
+                tools=top_level_tools,
+                tool_choice=choice,
+            )
+            self.chat._process_messages(request, is_multimodal=False)
+            call_args = self.tm.tokenizer.apply_chat_template.call_args
+            self.assertEqual(call_args.kwargs.get("tool_choice"), "required")
+            self.assertIsNone(call_args.kwargs["tools"])
+            self.assertEqual(
+                [t["function"]["name"] for t in call_args.args[0][0]["tools"]],
+                ["write_audit_log"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
