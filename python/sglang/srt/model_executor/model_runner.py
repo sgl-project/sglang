@@ -809,6 +809,24 @@ class ModelRunner:
         # The replica count that shares this KV budget is the deployment's, not
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
+        if (
+            self.device == "npu"
+            and not self.is_draft_worker
+            and self.model_config.hf_text_config.model_type == "glm_moe_dsa"
+        ):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                configure_arch35_prefill_capacity,
+            )
+
+            configure_arch35_prefill_capacity(
+                self.model,
+                eager_prefill=(
+                    self.server_args.disable_prefill_cuda_graph
+                    and self.spec_algorithm.is_none()
+                    and not self.server_args.enable_two_batch_overlap
+                    and not get_exec().moe.is_ep_offset_joiner
+                ),
+            )
         own_state = megakernel_state(self.model)
         self.kv_cache_configurator = KVCacheConfigurator(
             device=self.device,

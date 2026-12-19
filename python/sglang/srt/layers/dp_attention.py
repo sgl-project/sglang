@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -41,7 +42,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu, is_xpu
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -57,6 +58,9 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# Leave headroom below the observed ~260 MiB HCCL AllGather hang on Ascend 950DT.
+_NPU_ATTN_TP_ALLGATHER_MAX_BYTES = 256 * 1024 * 1024
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1339,9 +1343,7 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
                 cp_local_tokens = output.new_empty(
                     (output.shape[0] // parallel.attn_cp_size, *output.shape[1:])
                 )
-                parallel.attn_tp_group.all_gather_into_tensor(
-                    cp_local_tokens, scattered_local_tokens
-                )
+                attn_tp_all_gather_into_tensor(cp_local_tokens, scattered_local_tokens)
             parallel.attn_cp_group.all_gather_into_tensor(output, cp_local_tokens)
         else:
             attn_tp_all_gather_into_tensor(output, scattered_local_tokens)
@@ -1523,9 +1525,77 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    """Gather attention-TP rows in rank-major order."""
     if push_all_gather_into_tensor(output, input):
         return output
-    return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
+
+    parallel = get_parallel()
+    group = parallel.attn_tp_group
+
+    if not is_npu():
+        return group.all_gather_into_tensor(output, input)
+
+    original = output
+    tp_size = parallel.attn_tp_size
+    local_rows = input.shape[0] if input.ndim else 0
+
+    if tp_size <= 1 or local_rows == 0 or input.numel() == 0:
+        group.all_gather_into_tensor(output, input)
+        return output
+
+    expected_rows = local_rows * tp_size
+
+    # The collective only checks element counts, and callers may preallocate
+    # the leading TP dim explicitly, e.g. [tp, rows, width]. That buffer is the
+    # same rank-major layout as [tp * rows, width], so view it as rows.
+    row_shape = (expected_rows, *input.shape[1:])
+    if (
+        output.is_contiguous()
+        and output.ndim > input.ndim
+        and output.numel() == math.prod(row_shape)
+    ):
+        output = output.view(row_shape)
+
+    if (
+        output.ndim != input.ndim
+        or tuple(output.shape[1:]) != tuple(input.shape[1:])
+        or output.shape[0] < expected_rows
+        or output.dtype != input.dtype
+        or output.device != input.device
+    ):
+        raise ValueError(
+            "Invalid Attention-TP AllGather buffers: "
+            f"input={tuple(input.shape)} {input.dtype} {input.device}, "
+            f"output={tuple(output.shape)} {output.dtype} {output.device}, "
+            f"tp_size={tp_size}"
+        )
+
+    aggregate_row_bytes = tp_size * math.prod(input.shape[1:]) * input.element_size()
+    chunk_rows = max(1, _NPU_ATTN_TP_ALLGATHER_MAX_BYTES // aggregate_row_bytes)
+
+    target = output.narrow(0, 0, expected_rows)
+    if chunk_rows >= local_rows:
+        group.all_gather_into_tensor(target, input)
+        return original
+
+    # One reusable scratch allocation for all chunks of this call.
+    scratch = torch.empty(
+        (tp_size * chunk_rows, *input.shape[1:]),
+        dtype=input.dtype,
+        device=input.device,
+    )
+
+    target = target.unflatten(0, (tp_size, local_rows))
+    for start in range(0, local_rows, chunk_rows):
+        n_rows = min(chunk_rows, local_rows - start)
+        local_chunk = input.narrow(0, start, n_rows).contiguous()
+        gathered = scratch.narrow(0, 0, tp_size * n_rows)
+        group.all_gather_into_tensor(gathered, local_chunk)
+        target[:, start : start + n_rows].copy_(
+            gathered.unflatten(0, (tp_size, n_rows))
+        )
+
+    return original
 
 
 def attn_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):

@@ -3701,6 +3701,13 @@ class KVCacheConfigurator:
         # sized orders of magnitude too small while GPU memory sits idle.
         gc.collect()
         solo_join = get_exec().moe.is_ep_offset_joiner  # No WORLD peers to poll.
+        if self.device == "npu" and not (self.is_draft_worker or solo_join):
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                prepare_arch35_workspace,
+            )
+
+            # A resident provider buffer is included in the free-memory probe.
+            prepare_arch35_workspace(self.model, self.device)
         available_gpu_memory = get_available_gpu_memory(
             self.device,
             self.gpu_id,

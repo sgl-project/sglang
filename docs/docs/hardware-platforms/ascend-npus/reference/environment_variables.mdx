@@ -63,6 +63,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>128</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_REDUCESCATTER_ALLREDUCE_FALLBACK</code></td>
+      <td>Overrides the AllReduce-and-slice workaround for HCCL EI0006. <br/> Use <code>1</code> to force it on NPU or <code>0</code> to disable it. <br/> Each rank reduces the full input when active.</td>
+      <td>Automatic on Arch35 with EP enabled for per-rank inputs over 128 MiB</td>
+    </tr>
+    <tr>
       <td><code>SGLANG_SCHEDULER_SKIP_ALL_GATHER</code></td>
       <td>Skips the scheduler's cross-DP-rank metadata all-gather on every step. <br/> Safe only when every DP rank sees the same forward mode and token <br/> counts (balanced DP load); there is no startup guard for uneven load.</td>
       <td><code>false</code></td>
