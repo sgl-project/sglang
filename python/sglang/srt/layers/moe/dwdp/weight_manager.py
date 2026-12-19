@@ -130,10 +130,23 @@ class DWDPWeightManager:
             self.prefetch_layer(self._moe_layer_indices[1])
 
     def release(self) -> None:
+        if self._weight_buffer is None and self._transport is None:
+            return
         if self._weight_buffer is not None:
-            self._weight_buffer.release()
+            # Prefetch copies may still be in flight on the copy stream (and
+            # compute may still be reading the slots); unmapping the VMM
+            # reservations underneath them is a sticky illegal-memory-access.
+            # Teardown is not on the hot path, so synchronize the device
+            # before releasing anything, as upstream TensorRT-LLM does.
+            torch.cuda.synchronize(self._weight_buffer.device_id)
+        try:
+            if self._weight_buffer is not None:
+                self._weight_buffer.release()
+        finally:
             self._weight_buffer = None
-        if self._transport is not None:
-            self._transport.release()
-            self._transport = None
-        self._peer_views.clear()
+            try:
+                if self._transport is not None:
+                    self._transport.release()
+            finally:
+                self._transport = None
+                self._peer_views.clear()
