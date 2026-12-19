@@ -365,7 +365,7 @@ def select_new_output_ids(
         # this chunk's snapshot, so later tokens wait for their own chunk.
         return output_ids[num_consumed_tokens:completion_tokens]
     if finish_reason_type == "abort":
-        # The abort chunk re-sends already-streamed tokens.
+        # The abort chunk carries only unsent tokens; guard against a re-send.
         return output_ids[: max(completion_tokens - num_consumed_tokens, 0)]
     return output_ids
 

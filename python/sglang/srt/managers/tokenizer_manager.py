@@ -345,6 +345,11 @@ _INCREMENTAL_STREAMING_META_INFO_KEYS = (
     "output_token_sampling_mask",
     "output_token_sampling_logprobs",
 )
+# Each is set next to its list in meta_info and holds that list's whole length.
+_INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS = {
+    "output_token_logprobs_length": "output_token_logprobs",
+    "output_token_sampling_mask_length": "output_token_sampling_mask",
+}
 
 
 @dataclasses.dataclass
@@ -486,6 +491,58 @@ def _slice_streaming_output_meta_info(
         streaming_meta_info_keys.update(customized_info_keys)
     for key in meta_info.keys() & streaming_meta_info_keys:
         meta_info[key] = meta_info[key][last_output_offset:]
+
+
+def _whole_output_meta_info_lists(state: ReqState) -> Dict[str, List[Any]]:
+    """Every incremental meta_info list (each a ReqState field of the same
+    name, plus the customized info) as accumulated over the whole output."""
+    return {
+        **{key: getattr(state, key) for key in _INCREMENTAL_STREAMING_META_INFO_KEYS},
+        **state.customized_info_accumulated,
+    }
+
+
+def _whole_output_record(out: Dict[str, Any], state: ReqState) -> Dict[str, Any]:
+    """The finished-request log and metrics record of an incremental stream:
+    the whole output from the request state, not the client's last delta. A
+    list the last chunk lacks (an abort chunk is not built from scheduler
+    output) is added when the state has it, with its length key."""
+    record = {**out, "output_ids": state.output_ids}
+    if "text" in out:
+        record["text"] = state.get_text()
+    meta_info = dict(out["meta_info"])
+    for key, values in _whole_output_meta_info_lists(state).items():
+        if key in meta_info or values:
+            meta_info[key] = values
+    for length_key, key in _INCREMENTAL_STREAMING_META_INFO_LENGTH_KEYS.items():
+        if key in meta_info:
+            meta_info[length_key] = len(meta_info[key])
+    record["meta_info"] = meta_info
+    return record
+
+
+def _incremental_delta(
+    *,
+    state: ReqState,
+    meta_info: Dict[Any, Any],
+    delta_output_ids: List[int],
+    delta_text: Optional[str],
+) -> Dict[str, Any]:
+    """One incremental streaming chunk: ``delta_output_ids`` (and, on a text
+    stream, ``delta_text``), with meta_info's incremental lists sliced from
+    ``state.last_output_offset``; then moves that offset to the end of the
+    output. ``delta_text`` None means a token-id row (BatchTokenIDOutput),
+    whose chunk has no text key; the abort chunk passes "" on either stream."""
+    _slice_streaming_output_meta_info(
+        meta_info,
+        state.last_output_offset,
+        state.customized_info_accumulated.keys(),
+    )
+    state.last_output_offset = len(state.output_ids)
+    out = {"output_ids": delta_output_ids, "meta_info": meta_info}
+    if delta_text is not None:
+        out = {"text": delta_text, **out}
+    return out
 
 
 def _build_flat_top_logprobs_fields(
@@ -3217,7 +3274,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if "output_ids" in out:
             out["output_ids"] = [id for chunk in out_list for id in chunk["output_ids"]]
         if "text" in out:
-            out["text"] = "".join(chunk["text"] for chunk in out_list)
+            if self.skip_tokenizer_init:
+                # Token-id chunks have no text; the abort chunk after them has "".
+                texts = (chunk.get("text", "") for chunk in out_list)
+            else:
+                texts = (chunk["text"] for chunk in out_list)
+            out["text"] = "".join(texts)
         if "meta_info" in out:
             meta_info_list = [chunk["meta_info"] for chunk in out_list]
             meta_info = dict(meta_info_list[-1])
@@ -3371,7 +3433,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 out["text"] = state.get_text()
 
             # Flattened so the downstream finished/logging/metrics logic is shared.
-            if out.get("beam_results"):
+            is_beam = bool(out.get("beam_results"))
+            if is_beam:
                 if not finished:
                     # Intermediate beam output; skip until finished.
                     continue
@@ -3384,15 +3447,27 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     out["meta_info"]["response_sent_to_client_ts"] = (
                         state.time_stats.get_response_sent_to_client_realtime()
                     )
+                record = out
+                # An incremental chunk is a delta; the log and metrics record
+                # the whole output, however the request finished.
+                if (
+                    incremental_stream
+                    and not is_beam
+                    and (
+                        self.request_logger.log_requests
+                        or self.request_metrics_exporter_manager.exporter_enabled()
+                    )
+                ):
+                    record = _whole_output_record(out, state)
                 self.request_logger.log_finished_request(
                     obj,
-                    out,
+                    record,
                     request=request,
                 )
 
                 if self.request_metrics_exporter_manager.exporter_enabled():
                     asyncio.create_task(
-                        self.request_metrics_exporter_manager.write_record(obj, out)
+                        self.request_metrics_exporter_manager.write_record(obj, record)
                     )
 
                 # Check if this was an abort/error created by scheduler
@@ -4143,24 +4218,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 incremental = is_stream and self.incremental_streaming_output
                 delta_text = recv_obj.output_strs[i]
                 delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
                 state.append_text(delta_text)
                 state.output_ids.extend(delta_output_ids)
 
                 if is_stream:
                     if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
+                        # Every row is queued here with its text and ids, so
+                        # an abort has nothing left to send (_handle_abort_req).
+                        out_dict = _incremental_delta(
+                            state=state,
+                            meta_info=meta_info,
+                            delta_output_ids=delta_output_ids,
+                            delta_text=delta_text,
                         )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "text": delta_text,
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
                     elif state.finished:
                         out_dict = {
                             "text": state.get_text(),
@@ -4190,22 +4260,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 is_stream = getattr(state.obj, "stream", False)
                 incremental = is_stream and self.incremental_streaming_output
                 delta_output_ids = list(row_output_ids(recv_obj, i))
-                output_offset = state.last_output_offset
                 state.output_ids.extend(delta_output_ids)
 
                 if is_stream:
                     if incremental:
-                        output_token_ids = delta_output_ids
-                        _slice_streaming_output_meta_info(
-                            meta_info,
-                            output_offset,
-                            state.customized_info_accumulated.keys(),
+                        out_dict = _incremental_delta(
+                            state=state,
+                            meta_info=meta_info,
+                            delta_output_ids=delta_output_ids,
+                            delta_text=None,
                         )
-                        state.last_output_offset = len(state.output_ids)
-                        out_dict = {
-                            "output_ids": output_token_ids,
-                            "meta_info": meta_info,
-                        }
                     elif state.finished:
                         out_dict = {
                             "output_ids": state.output_ids.copy(),
@@ -5104,15 +5168,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 state,
                 state.obj.top_logprobs_num,
                 _requested_token_ids(state.obj),
-                state.obj.return_text_in_logprobs
-                and not get_serving().skip_tokenizer_init,
+                state.obj.return_text_in_logprobs and not self.skip_tokenizer_init,
                 finished=True,
             )
         if is_generate and state.obj.return_sampling_mask:
             _add_sampling_mask_to_meta_info(meta_info, state, None, finished=True)
 
         output_ids = state.output_ids
-        text = state.get_text()
+        incremental = is_stream and self.incremental_streaming_output
+        # An incremental abort's text is "" (below), so skip the join.
+        text = "" if incremental else state.get_text()
         if drop_output:
             output_ids, text = [], ""
             meta_info["routed_experts"] = ""
@@ -5141,13 +5206,33 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 else:
                     meta_info["output_token_sampling_mask_length"] = 0
         meta_info["completion_tokens"] = len(output_ids)
-        if is_stream and self.incremental_streaming_output:
-            output_ids = [output_ids[-1]] if len(output_ids) > 0 else []
-        out = {
-            "text": text,
-            "output_ids": output_ids,
-            "meta_info": meta_info,
-        }
+        if incremental:
+            # _handle_batch_output queues each row's text and ids in one chunk
+            # and moves the offset past them, so nothing is left unsent here:
+            # the abort chunk brings no ids, empty text and no logprobs.
+            if state.last_output_offset != len(output_ids):
+                logger.error(
+                    "Incremental stream rid=%s has %d unsent output ids at abort; "
+                    "they are not sent.",
+                    recv_obj.rid,
+                    len(output_ids) - state.last_output_offset,
+                )
+                # Skip the unsent rows, so the meta_info lists are empty too.
+                state.last_output_offset = len(output_ids)
+            # The abort chunk keeps "text": "" on a token-id stream too: it is
+            # often the only chunk a client sees, and the OpenAI layer reads it.
+            out = _incremental_delta(
+                state=state,
+                meta_info=meta_info,
+                delta_output_ids=[],
+                delta_text="",
+            )
+        else:
+            out = {
+                "text": text,
+                "output_ids": output_ids,
+                "meta_info": meta_info,
+            }
         if state.prompt_token_ids is not None:
             out["prompt_token_ids"] = state.prompt_token_ids
         del self.rid_to_state[recv_obj.rid]

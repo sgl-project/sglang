@@ -3971,8 +3971,8 @@ class OpenAIServingChat(OpenAIServingBase):
                         if get_serving().incremental_streaming_output:
                             accumulated = output_ids.setdefault(index, [])
                             if finish_reason_type == "abort":
-                                # The abort chunk re-sends the last token plus any coalesced deltas;
-                                # keep only what brings the total up to completion_tokens.
+                                # The abort chunk carries only deltas still queued; the trim to
+                                # completion_tokens guards against a re-sent token.
                                 keep = completion_tokens[index] - len(accumulated)
                                 chunk_output_ids = chunk_output_ids[: max(keep, 0)]
                             accumulated.extend(chunk_output_ids)
