@@ -88,10 +88,9 @@ __global__ void per_token_group_quant_8bit_kernel(
     y_s = exp2f(ceilf(log2f(fmaxf(y_s, 1e-10f))));
   }
 
-  // TODO can optimize
   scale_element_t y_s_quant;
   if constexpr (SCALE_UE8M0) {
-    y_s_quant = (uint8_t)(((int)log2f(y_s)) + 127);
+    y_s_quant = static_cast<uint8_t>((*reinterpret_cast<uint32_t*>(&y_s)) >> 23);
   } else {
     y_s_quant = y_s;
   }
