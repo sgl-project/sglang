@@ -27,6 +27,8 @@ QWEN3_6_27B_64K_PREFIX_ENVS = {
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     "ASCEND_USE_FIA": "1",
+    # Keep HCCL deterministic to avoid the temperature=0 GPQA drift.
+    "HCCL_DETERMINISTIC": "true",
     "GDN_ATTN_BACKEND_TRITON": "1",
 }
 
