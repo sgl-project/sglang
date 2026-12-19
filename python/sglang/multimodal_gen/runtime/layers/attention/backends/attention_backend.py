@@ -135,6 +135,16 @@ class UlyssesQKVFormat(ABC):
 
 
 class AttentionImpl(ABC, Generic[T]):
+    @classmethod
+    def has_native_varlen_kernel(cls) -> bool:
+        """Whether the underlying kernel consumes ``cu_seqlens`` itself.
+
+        False means ``forward_varlen`` emulates segments by slicing and calling
+        fixed-length attention per segment, so callers that would repack to
+        reach it should keep their own masked path.
+        """
+        return False
+
     @abstractmethod
     def __init__(
         self,
@@ -223,6 +233,8 @@ class AttentionImpl(ABC, Generic[T]):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
         cu_seqlens_host: tuple[int, ...] | None = None,
+        cu_seqlens_k: torch.Tensor | None = None,
+        max_seqlen_k: int | None = None,
     ) -> torch.Tensor:
         raise NotImplementedError(
             f"{type(self).__name__} does not implement packed varlen attention"
