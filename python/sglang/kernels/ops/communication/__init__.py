@@ -114,3 +114,8 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         module="sp_collective_gemm",
     )
 del _fn
+
+# Dim-0 all-gather of the TP group: one-shot pushes into symmetric memory, raw bytes.
+register_op(
+    "communication.push_all_gather", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103
+)
