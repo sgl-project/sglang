@@ -540,6 +540,7 @@ for _op in (
     register_op(_op, KernelBackend.JIT, _CONVROT_INT8, module="convrot_int8")
 del _op
 register_op("gemm.sm120_fp8_gemv", KernelBackend.JIT, spec.CUDA_SM12X)
+register_op("gemm.sm120_fp8_block128_gemv", KernelBackend.JIT, _SM120)
 register_op(
     "gemm.nvfp4_moe_mtp_mma", KernelBackend.JIT, _SM120, module="sm120_nvfp4_moe"
 )
