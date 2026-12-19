@@ -138,7 +138,7 @@ class StreamingSession:
             ) * self.cache.page_size
             rewind = aligned_prefix_len < slot.kv.kv_committed_len
             # Replaying position 129 needs S128, not the live state at 129.
-            # A retry can already hold the trimmed row but lose its pending copy.
+            # A prefix probe can trim the row before admission stages the copy.
             if (
                 slot.kv.holds_mamba
                 and (rewind or req.kv is slot.kv)

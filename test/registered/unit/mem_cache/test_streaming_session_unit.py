@@ -506,11 +506,13 @@ def test_rewind_checks_each_windows_required_history(monkeypatch, cursor, miss):
         assert cache.req_to_token_pool.free_slots == []
 
 
+@pytest.mark.parametrize("probe_first", [False, True])
 @pytest.mark.parametrize(
     "consumed, depth, empty, quantized, expected",
     [
         (128, None, False, False, 128),  # No rewind, no checkpoint needed.
         (384, 256, False, False, 384),  # Never discard a newer aligned state.
+        (129, 128, False, False, 128),
         (200, 128, False, False, 128),
         (200, 128, True, False, None),
         (200, 128, False, True, None),
@@ -519,7 +521,7 @@ def test_rewind_checks_each_windows_required_history(monkeypatch, cursor, miss):
     ],
 )
 def test_npu_mamba_checkpoint_on_page_rewind(
-    monkeypatch, consumed, depth, empty, quantized, expected
+    monkeypatch, probe_first, consumed, depth, empty, quantized, expected
 ):
     from sglang.srt.session import streaming_session
 
@@ -544,19 +546,24 @@ def test_npu_mamba_checkpoint_on_page_rewind(
     previous.kv.mamba_last_track_idx = 0 if depth else None
     cache.session.take(previous)
     req = _FakeReq("session-a", None, consumed + 1, 0)
-    params = SimpleNamespace(req=req, key=list(range(consumed)), cow_mamba=False)
-    result = cache.session.try_match_prefix(params)
+    params = SimpleNamespace(
+        req=req, key=list(range(consumed)), cow_mamba=not probe_first
+    )
     if expected is None:
+        result = cache.session.try_match_prefix(params)
         assert result is None and not req.kv.holds_mamba
     else:
-        assert result.device_prefix_len == expected
-        assert req.kv.kv_committed_len == expected
-        assert req.kv.mamba_cow_src_index is None
-        params.cow_mamba = True
-        for _ in range(2):
-            # Scheduler._drop_unadmitted_match clears a staged copy on retry.
-            req.kv.mamba_cow_src_index = None
+        if probe_first:
+            # A probe trims the row without staging the checkpoint copy.
             result = cache.session.try_match_prefix(params)
+            assert result.device_prefix_len == req.kv.kv_committed_len == expected
+            assert req.kv.mamba_cow_src_index is None
+            params.cow_mamba = True
+
+        # Retry admission with the borrowed record and its pending copy intact.
+        for _ in range(2):
+            result = cache.session.try_match_prefix(params)
+            assert req.kv is previous.kv
             assert result.device_prefix_len == req.kv.kv_committed_len == expected
             if expected < consumed:
                 assert req.kv.mamba_cow_src_index.tolist() == [7]
