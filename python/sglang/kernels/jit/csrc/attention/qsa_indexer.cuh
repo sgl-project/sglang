@@ -202,9 +202,14 @@ struct QsaIndexQPrepParams {
   const int32_t* axis_map;        // [rotary_dim / 2]
   const int64_t* positions;       // [num_axes, tokens] (row stride may exceed tokens)
   const int64_t* cache_loc;       // [tokens]
-  void* key_state_buffer;         // [slots, kHeadDim]
-  int64_t* rope_position_buffer;  // [slots, 3]
+  void* key_state_buffer;         // [units, ring_size, kHeadDim], strided
+  int64_t* rope_position_buffer;  // [units, ring_size, 3], strided
   int64_t positions_stride;
+  int64_t key_unit_stride;
+  int64_t key_slot_stride;
+  int64_t rope_unit_stride;
+  int64_t rope_slot_stride;
+  int64_t ring_size;
   int32_t num_axes;
   int32_t num_q_heads;
   int32_t q_heads_padded;
@@ -232,6 +237,8 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
 
   const int64_t qk_row = static_cast<int64_t>(token) * (params.num_q_heads + 1) * kHeadDim;
   const int64_t loc = params.cache_loc[token];
+  const int64_t unit = params.ring_size == 1 ? loc : loc / params.ring_size;
+  const int64_t ring_slot = params.ring_size == 1 ? 0 : loc % params.ring_size;
   int64_t pos[3];
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
@@ -261,24 +268,35 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
     kv.load(
         static_cast<const T*>(params.qk) + qk_row + params.num_q_heads * kHeadDim,
         lane);  // offset is in vector units
-    kv.store(static_cast<T*>(params.key_state_buffer) + loc * kHeadDim, lane);
+    kv.store(
+        static_cast<T*>(params.key_state_buffer) + unit * params.key_unit_stride + ring_slot * params.key_slot_stride,
+        lane);
   }
   if (warp == 1 && lane < 3) {
-    params.rope_position_buffer[loc * 3 + lane] = pos[lane];
+    params.rope_position_buffer[unit * params.rope_unit_stride + ring_slot * params.rope_slot_stride + lane] =
+        pos[lane];
   }
 
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
 struct QsaIndexKCompressParams {
-  const void* key_state_buffer;         // [slots, kHeadDim]
+  const void* key_state_buffer;         // [units, ring_size, kHeadDim], strided (ring_size = 1 for flat packed prefill)
   const int32_t* group_locs;            // [groups, compress_ratio]
-  const int64_t* rope_position_buffer;  // [slots, 3]
+  const int64_t* rope_position_buffer;  // [units, ring_size, 3], strided (ring_size = 1 for flat packed prefill)
   const float* cos_sin_cache;           // [positions_capacity, rotary_dim]
   const int32_t* axis_map;              // [rotary_dim / 2]
   const void* weight;                   // [kHeadDim]
   const int32_t* write_locs;            // [groups]
-  void* compressed_k_buffer;            // [compressed_slots, kHeadDim]
+  void* compressed_k_buffer;            // [pages, page_size, kHeadDim], strided
+  int64_t compressed_page_size;
+  int64_t compressed_page_stride;
+  int64_t compressed_slot_stride;
+  int64_t key_unit_stride;
+  int64_t key_slot_stride;
+  int64_t rope_unit_stride;
+  int64_t rope_slot_stride;
+  int64_t ring_size;
   int32_t compress_ratio;
   int32_t rotary_dim;
   int32_t num_groups;
@@ -315,9 +333,13 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
   {
     float acc[kPerLane];
     for (int32_t r = 0; r < params.compress_ratio; ++r) {
+      const int64_t loc = locs[r];
+      const int64_t unit = params.ring_size == 1 ? loc : loc / params.ring_size;
+      const int64_t ring_slot = params.ring_size == 1 ? 0 : loc % params.ring_size;
       vec_t v;
       v.load(
-          static_cast<const T*>(params.key_state_buffer) + static_cast<int64_t>(locs[r]) * kHeadDim,
+          static_cast<const T*>(params.key_state_buffer) + unit * params.key_unit_stride +
+              ring_slot * params.key_slot_stride,
           lane);  // offset is in vector units
 #pragma unroll
       for (int i = 0; i < kPerLane; ++i) {
@@ -355,14 +377,19 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
     __syncwarp();
   }
 
+  const int64_t unit = params.ring_size == 1 ? loc0 : loc0 / params.ring_size;
+  const int64_t ring_slot = params.ring_size == 1 ? 0 : loc0 % params.ring_size;
   int64_t pos[3];
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
-    pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+    pos[a] = params.rope_position_buffer[unit * params.rope_unit_stride + ring_slot * params.rope_slot_stride + a];
   }
 
-  TOut* out_row =
-      static_cast<TOut*>(params.compressed_k_buffer) + static_cast<int64_t>(params.write_locs[group]) * kHeadDim;
+  const int64_t c_idx = params.write_locs[group];
+  const int64_t compressed_page = params.compressed_page_size == 1 ? c_idx : c_idx / params.compressed_page_size;
+  const int64_t compressed_slot = params.compressed_page_size == 1 ? 0 : c_idx % params.compressed_page_size;
+  TOut* out_row = static_cast<TOut*>(params.compressed_k_buffer) + compressed_page * params.compressed_page_stride +
+                  compressed_slot * params.compressed_slot_stride;
   qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
       smem_rows[warp], out_row, params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
 
@@ -408,9 +435,25 @@ void qsa_index_q_prep(
   TensorMatcher({rotary_dim / 2}).with_dtype<int32_t>().with_device(device).verify(axis_map);
   TensorMatcher({num_axes, tokens}).with_dtype<int64_t>().with_device(device).with_strides({-1, 1}).verify(positions);
   TensorMatcher({tokens}).with_dtype<int64_t>().with_device(device).verify(cache_loc);
-  auto slots = SymbolicSize{"state_slots"};
-  TensorMatcher({slots, D}).with_dtype<T>().with_device(device).verify(key_state_buffer);
-  TensorMatcher({slots, 3}).with_dtype<int64_t>().with_device(device).verify(rope_position_buffer);
+  auto units = SymbolicSize{"request_units"};
+  auto ring_size = SymbolicSize{"ring_size"};
+  TensorMatcher({units, ring_size, D})
+      .with_dtype<T>()
+      .with_device(device)
+      .with_strides({-1, -1, 1})
+      .verify(key_state_buffer);
+  TensorMatcher({units, ring_size, 3})
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .with_strides({-1, -1, 1})
+      .verify(rope_position_buffer);
+  CHECK_HOST(ring_size.unwrap() > 0) << "QSA ring must have at least one slot";
+  constexpr int64_t kKeyAlignment = sizeof(device::AlignedVector<T, kHeadDim / device::kWarpThreads>);
+  CHECK_HOST(
+      reinterpret_cast<uintptr_t>(key_state_buffer.data_ptr()) % kKeyAlignment == 0 &&
+      key_state_buffer.stride(0) * sizeof(T) % kKeyAlignment == 0 &&
+      key_state_buffer.stride(1) * sizeof(T) % kKeyAlignment == 0)
+      << "QSA key_state_buffer base, unit stride and slot stride must be aligned to " << kKeyAlignment << " bytes";
 
   const int64_t num_tokens = tokens.unwrap();
   const int64_t q_heads_padded = heads_padded.unwrap();
@@ -432,6 +475,11 @@ void qsa_index_q_prep(
       .key_state_buffer = key_state_buffer.data_ptr(),
       .rope_position_buffer = static_cast<int64_t*>(rope_position_buffer.data_ptr()),
       .positions_stride = positions.stride(0),
+      .key_unit_stride = key_state_buffer.stride(0),
+      .key_slot_stride = key_state_buffer.stride(1),
+      .rope_unit_stride = rope_position_buffer.stride(0),
+      .rope_slot_stride = rope_position_buffer.stride(1),
+      .ring_size = ring_size.unwrap(),
       .num_axes = static_cast<int32_t>(num_axes),
       .num_q_heads = static_cast<int32_t>(num_q_heads),
       .q_heads_padded = static_cast<int32_t>(q_heads_padded),
@@ -463,18 +511,47 @@ void qsa_index_k_compress(
   device.set_options<kDLGPU>();
   constexpr int64_t D = kHeadDim;
 
-  auto slots = SymbolicSize{"state_slots"};
-  TensorMatcher({slots, D}).with_dtype<T>().with_device(device).verify(key_state_buffer);
+  auto units = SymbolicSize{"request_units"};
+  auto ring_size = SymbolicSize{"ring_size"};
+  TensorMatcher({units, ring_size, D})
+      .with_dtype<T>()
+      .with_device(device)
+      .with_strides({-1, -1, 1})
+      .verify(key_state_buffer);
   auto groups = SymbolicSize{"groups"};
   TensorMatcher({groups, compress_ratio}).with_dtype<int32_t>().with_device(device).verify(group_locs);
-  TensorMatcher({slots, 3}).with_dtype<int64_t>().with_device(device).verify(rope_position_buffer);
+  TensorMatcher({units, ring_size, 3})
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .with_strides({-1, -1, 1})
+      .verify(rope_position_buffer);
+  CHECK_HOST(ring_size.unwrap() > 0) << "QSA ring must have at least one slot";
+  constexpr int64_t kKeyAlignment = sizeof(device::AlignedVector<T, kHeadDim / device::kWarpThreads>);
+  CHECK_HOST(
+      reinterpret_cast<uintptr_t>(key_state_buffer.data_ptr()) % kKeyAlignment == 0 &&
+      key_state_buffer.stride(0) * sizeof(T) % kKeyAlignment == 0 &&
+      key_state_buffer.stride(1) * sizeof(T) % kKeyAlignment == 0)
+      << "QSA key_state_buffer base, unit stride and slot stride must be aligned to " << kKeyAlignment << " bytes";
   auto cache_rows = SymbolicSize{"cos_sin_cache_rows"};
   TensorMatcher({cache_rows, rotary_dim}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
   TensorMatcher({rotary_dim / 2}).with_dtype<int32_t>().with_device(device).verify(axis_map);
   TensorMatcher({D}).with_dtype<T>().with_device(device).verify(weight);
   TensorMatcher({groups}).with_dtype<int32_t>().with_device(device).verify(write_locs);
-  auto compressed_slots = SymbolicSize{"compressed_slots"};
-  TensorMatcher({compressed_slots, D}).with_dtype<TOut>().with_device(device).verify(compressed_k_buffer);
+  auto compressed_pages = SymbolicSize{"compressed_pages"};
+  auto compressed_page_size = SymbolicSize{"compressed_page_size"};
+  TensorMatcher({compressed_pages, compressed_page_size, D})
+      .with_dtype<TOut>()
+      .with_device(device)
+      .with_strides({-1, -1, 1})
+      .verify(compressed_k_buffer);
+  CHECK_HOST(compressed_page_size.unwrap() > 0) << "QSA compressed page must have at least one slot";
+  constexpr int64_t kCompressedAlignment = sizeof(device::AlignedVector<TOut, kHeadDim / device::kWarpThreads>);
+  CHECK_HOST(
+      reinterpret_cast<uintptr_t>(compressed_k_buffer.data_ptr()) % kCompressedAlignment == 0 &&
+      compressed_k_buffer.stride(0) * sizeof(TOut) % kCompressedAlignment == 0 &&
+      compressed_k_buffer.stride(1) * sizeof(TOut) % kCompressedAlignment == 0)
+      << "QSA compressed_k_buffer base, page stride and slot stride must be aligned to " << kCompressedAlignment
+      << " bytes";
 
   const int64_t num_groups = groups.unwrap();
   CHECK_HOST(num_groups > 0) << "qsa_index_k_compress: no groups";
@@ -492,6 +569,14 @@ void qsa_index_k_compress(
       .weight = weight.data_ptr(),
       .write_locs = static_cast<const int32_t*>(write_locs.data_ptr()),
       .compressed_k_buffer = compressed_k_buffer.data_ptr(),
+      .compressed_page_size = compressed_page_size.unwrap(),
+      .compressed_page_stride = compressed_k_buffer.stride(0),
+      .compressed_slot_stride = compressed_k_buffer.stride(1),
+      .key_unit_stride = key_state_buffer.stride(0),
+      .key_slot_stride = key_state_buffer.stride(1),
+      .rope_unit_stride = rope_position_buffer.stride(0),
+      .rope_slot_stride = rope_position_buffer.stride(1),
+      .ring_size = ring_size.unwrap(),
       .compress_ratio = static_cast<int32_t>(compress_ratio),
       .rotary_dim = static_cast<int32_t>(rotary_dim),
       .num_groups = static_cast<int32_t>(num_groups),
