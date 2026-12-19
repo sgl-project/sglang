@@ -92,6 +92,54 @@ def selective_state_update_ref(
     return out
 
 
+@pytest.mark.parametrize(
+    ("provide_out", "provide_bias", "tie_hdim", "provide_d"),
+    [
+        (False, True, True, True),
+        (True, False, True, True),
+        (True, False, False, True),
+        (False, False, True, False),
+        (True, True, True, True),
+        (True, True, True, False),
+        (False, False, False, False),
+    ],
+)
+def test_selective_state_update_optional_inputs(
+    provide_out, provide_bias, tie_hdim, provide_d
+):
+    device = get_device()
+    if device not in ["cuda", "xpu"]:
+        pytest.skip("Test only supports CUDA and XPU devices")
+
+    torch.manual_seed(0)
+    batch, heads, dim, dstate = 2, 4, 32, 16
+    state = torch.randn(batch, heads, dim, dstate, device=device)
+    state_ref = state.clone()
+    x = torch.randn(batch, heads, dim, device=device)
+    if tie_hdim:
+        dt = torch.randn(batch, heads, 1, device=device).expand_as(x)
+        A = (-torch.rand(heads, 1, 1, device=device)).expand(heads, dim, dstate)
+    else:
+        dt = torch.randn_like(x)
+        A = -torch.rand(heads, dim, dstate, device=device)
+    B = torch.randn(batch, 1, dstate, device=device)
+    C = torch.randn_like(B)
+    D = torch.randn(heads, dim, device=device) if provide_d else None
+    dt_bias = torch.randn(heads, 1, device=device).expand(heads, dim)
+    kwargs = {"D": D, "dt_softplus": True}
+    if provide_bias:
+        kwargs["dt_bias"] = dt_bias
+    if provide_out:
+        out = torch.empty_like(x)
+        assert selective_state_update(state, x, dt, A, B, C, out=out, **kwargs) is None
+    else:
+        out = selective_state_update(state, x, dt, A, B, C, **kwargs)
+
+    expected = selective_state_update_ref(state_ref, x, dt, A, B, C, **kwargs)
+    torch.testing.assert_close(out, expected, rtol=3e-4, atol=1e-3)
+    torch.testing.assert_close(state, state_ref, rtol=3e-4, atol=1e-3)
+
+
 @pytest.mark.parametrize("capacity", [4, 8])
 @pytest.mark.parametrize("tree", [False, True])
 def test_verify_intermediate_state_row_stride(capacity, tree):
