@@ -132,6 +132,67 @@ def _run_tokenize(
 
 
 class TestTokenizerManagerEpdTokenization(CustomTestCase):
+    @patch("sglang.srt.managers.tokenizer_manager.get_disagg")
+    def test_count_video_prompt_without_dispatch(self, disagg):
+        tm = _TokenizerManagerStub()
+        obj = GenerateReqInput(
+            text="describe", video_data=["clip"], image_data=["image"]
+        )
+        disagg.return_value = SimpleNamespace(
+            language_only=False, language_model_only=False
+        )
+        process = tm.mm_processor.process_mm_data_async
+        process.return_value = SimpleNamespace(
+            mm_items=[object()], input_ids=list(range(41))
+        )
+        for prefer_ids, prompt in ((False, "describe"), (True, [1, 2])):
+            with self.subTest(prefer_ids=prefer_ids):
+                tm.mm_processor.prefer_tokenized_input = prefer_ids
+                tm.mm_processor.generates_input_ids_from_raw_prompt = False
+                self.assertEqual(
+                    asyncio.run(TokenizerManager.count_video_prompt_tokens(tm, obj)), 41
+                )
+                process.assert_awaited_with(
+                    image_data=obj.image_data,
+                    audio_data=None,
+                    input_text=prompt,
+                    request_obj=obj,
+                )
+        tm._validate_mm_limits.assert_called_with(obj)
+        tm.mm_receiver.recv_mm_data.assert_not_awaited()
+        tm._create_tokenized_object.assert_not_called()
+
+    @patch("sglang.srt.managers.tokenizer_manager.get_disagg")
+    def test_video_count_never_falls_back_to_placeholder_length(self, disagg):
+        tm = _TokenizerManagerStub()
+        obj = GenerateReqInput(input_ids=[1, 2], video_data=["clip"])
+        disagg.return_value = SimpleNamespace(
+            language_only=False, language_model_only=False
+        )
+        process = tm.mm_processor.process_mm_data_async
+        for result in (
+            None,
+            SimpleNamespace(mm_items=[], input_ids=[1, 2]),
+            SimpleNamespace(mm_items=[object()], input_ids=None),
+            SimpleNamespace(mm_items=[object()], input_ids=[]),
+        ):
+            process.return_value = result
+            with self.assertRaisesRegex(ValueError, "expand"):
+                asyncio.run(TokenizerManager.count_video_prompt_tokens(tm, obj))
+        process.reset_mock()
+        tm._validate_mm_limits.side_effect = ValueError("Video count exceeds limit")
+        with self.assertRaisesRegex(ValueError, "exceeds limit"):
+            asyncio.run(TokenizerManager.count_video_prompt_tokens(tm, obj))
+        disagg.return_value.language_only = True
+        with self.assertRaisesRegex(ValueError, "local"):
+            asyncio.run(TokenizerManager.count_video_prompt_tokens(tm, obj))
+        disagg.return_value.language_only = False
+        tm.mm_processor = None
+        with self.assertRaisesRegex(ValueError, "local"):
+            asyncio.run(TokenizerManager.count_video_prompt_tokens(tm, obj))
+        process.assert_not_awaited()
+        tm.mm_receiver.recv_mm_data.assert_not_awaited()
+
     def test_non_epd_skips_redundant_raw_prompt_tokenization(self):
         tm = _TokenizerManagerStub()
         out = _run_tokenize(
