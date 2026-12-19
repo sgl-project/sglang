@@ -589,12 +589,14 @@ def _relative_prefill_kernel(*, key_splits: int, **signature):
     prefill graph capture (no cached prefix) reaches only the low ones, while the
     first prefix-cache hit with few new rows picks a high one; compiling that
     mid-serving stalls every TP rank for seconds. The first use is normally that
-    capture, so the extra levels compile before serving."""
+    capture, so the extra levels compile before serving. The signature counts as
+    compiled only once every level has, so a retry after a failed compile sweeps
+    the remaining levels again."""
     key = tuple(sorted(signature.items()))
     if key not in _relative_prefill_signatures_compiled:
-        _relative_prefill_signatures_compiled.add(key)
         for level in _PREFILL_KEY_SPLIT_LEVELS:
             _tilelang_qsa_mqa_prefill_relative_kernel(key_splits=level, **signature)
+        _relative_prefill_signatures_compiled.add(key)
     return _tilelang_qsa_mqa_prefill_relative_kernel(key_splits=key_splits, **signature)
 
 

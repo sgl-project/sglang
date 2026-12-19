@@ -67,6 +67,29 @@ class TestQSAPrefillKeySplitCompile(CustomTestCase):
             sorted(set(self._levels(**bf16))), list(mqa._PREFILL_KEY_SPLIT_LEVELS)
         )
 
+    def test_failed_sweep_is_retried(self):
+        compile_level = mqa._tilelang_qsa_mqa_prefill_relative_kernel
+
+        def failing_kernel(**kwargs):
+            if kwargs["key_splits"] == 8:
+                raise RuntimeError("compile failed")
+            return compile_level(**kwargs)
+
+        with patch.object(
+            mqa, "_tilelang_qsa_mqa_prefill_relative_kernel", failing_kernel
+        ):
+            with self.assertRaises(RuntimeError):
+                mqa._relative_prefill_kernel(key_splits=1, **_SIGNATURE)
+        self.compiled.clear()
+
+        kernel = mqa._relative_prefill_kernel(key_splits=1, **_SIGNATURE)
+
+        self.assertEqual(kernel, ("kernel", 1))
+        self.assertEqual(
+            sorted(set(self._levels(**_SIGNATURE))),
+            list(mqa._PREFILL_KEY_SPLIT_LEVELS),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
