@@ -1238,9 +1238,10 @@ mod tests {
         );
     }
 
-    /// The engine's V4 encoder reads only `chat_template_kwargs.thinking`
-    /// (`serving_chat.py`); `enable_thinking` alone leaves chat mode, while
-    /// `reasoning_effort` sets both keys through the normalization above.
+    /// The engine's V4 encoder reads `chat_template_kwargs.thinking`, with the
+    /// checkpoint template's `enable_thinking` folded into it when `thinking`
+    /// is unset (`serving_chat.py`); `reasoning_effort` sets both keys through
+    /// the normalization above.
     #[test]
     fn v4_thinking_kwarg_overrides_chat_default() {
         let mut req = request(json!([{"role":"user","content":"ABCD"}]));
@@ -1249,7 +1250,7 @@ mod tests {
         assert!(out.ends_with("<｜Assistant｜><think>"), "got: {out}");
         req["chat_template_kwargs"] = json!({"enable_thinking": true});
         let out = deepseek_v4().render(&req).unwrap();
-        assert!(out.ends_with("<｜Assistant｜></think>"), "got: {out}");
+        assert!(out.ends_with("<｜Assistant｜><think>"), "got: {out}");
         req["chat_template_kwargs"] = JsonValue::Null;
         req["reasoning_effort"] = json!("high");
         let out = deepseek_v4().render(&req).unwrap();

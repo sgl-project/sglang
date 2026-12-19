@@ -286,17 +286,37 @@ fn convert(body: Map<String, Value>) -> Result<ConversationRequest, String> {
         .map_err(|error| error.to_string())
 }
 
-/// `serving_chat.py`: kwargs `thinking` wins, then what `reasoning` and the
-/// effort imply, then the server's default kwargs and `SGLANG_DEFAULT_THINKING`.
+/// `serving_chat.py`: kwargs `thinking_mode` (`"thinking"` / `"chat"`) wins,
+/// then kwargs `thinking`, then what `reasoning` and the effort imply, then
+/// kwargs `enable_thinking`, then the server's default kwargs and
+/// `SGLANG_DEFAULT_THINKING`. The two aliases are the checkpoint template's;
+/// the engine folds them into `thinking` after `normalize_reasoning_inputs`
+/// (`serving_deepseek_recipe.thinking_kwargs_as_thinking`) and before the
+/// server's defaults, so a null kwargs `thinking` blocks the defaults.
 pub(crate) fn thinking(request: &Value, defaults: &HashMap<String, Value>) -> bool {
-    if let Some(thinking) = request["chat_template_kwargs"].get("thinking") {
-        return minijinja::Value::from_serialize(thinking).is_true();
+    let kwargs = &request["chat_template_kwargs"];
+    match kwargs["thinking_mode"].as_str() {
+        Some("thinking") => return true,
+        Some("chat") => return false,
+        _ => {}
     }
-    if let Some(thinking) = requested_thinking(request) {
+    let is_true = |v: &Value| minijinja::Value::from_serialize(v).is_true();
+    let explicit = kwargs.get("thinking");
+    if let Some(thinking) = explicit.filter(|v| !v.is_null()) {
+        return is_true(thinking);
+    }
+    let implied = requested_thinking(request);
+    if let Some(thinking) = implied.filter(|_| explicit.is_none()) {
         return thinking;
     }
+    if let Some(enable) = kwargs.get("enable_thinking").filter(|v| !v.is_null()) {
+        return is_true(enable);
+    }
+    if explicit.is_some() {
+        return implied.unwrap_or(false);
+    }
     if let Some(thinking) = defaults.get("thinking") {
-        return minijinja::Value::from_serialize(thinking).is_true();
+        return is_true(thinking);
     }
     std::env::var("SGLANG_DEFAULT_THINKING")
         .is_ok_and(|v| ["true", "1", "yes", "y"].contains(&v.to_lowercase().as_str()))
