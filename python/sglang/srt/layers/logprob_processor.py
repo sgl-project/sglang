@@ -149,6 +149,10 @@ def get_top_logprobs(
     )
 
 
+# Limit the batched int64 index to 1 MiB each on the host and device.
+_MAX_BATCHED_TOKEN_IDS = (1 << 20) // 8
+
+
 def get_token_ids_logprobs_raw(
     logprobs: torch.Tensor,
     token_ids_logprobs_list: List[Optional[List[int]]],
@@ -159,6 +163,20 @@ def get_token_ids_logprobs_raw(
     vals, idxs = [], []
     pin_memory = is_pin_memory_available(logprobs.device)
     if stage == LogprobStage.DECODE:
+        # Equal-width requests can share one upload and gather even when
+        # each row asks for different tokens.
+        batch_size = len(token_ids_logprobs_list)
+        width = len(token_ids_logprobs_list[0] or []) if batch_size > 1 else 0
+        if 0 < batch_size * width <= _MAX_BATCHED_TOKEN_IDS and all(
+            ids is not None and len(ids) == width for ids in token_ids_logprobs_list
+        ):
+            indices = torch.tensor(
+                token_ids_logprobs_list, dtype=torch.long, pin_memory=pin_memory
+            ).to(logprobs.device, non_blocking=True)
+            values = logprobs.gather(1, indices)
+            rows = list(values.unbind()) if no_copy_to_cpu else values.tolist()
+            return rows, list(token_ids_logprobs_list)
+
         for i, token_ids in enumerate(token_ids_logprobs_list):
             if token_ids is None:
                 # The CPU copy expects a tensor in every entry under no_copy_to_cpu.
