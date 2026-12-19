@@ -76,10 +76,23 @@ class Llama32Detector(BaseFormatDetector):
                 try:
                     dict_end = idx
                     brace_count = 0
+                    # Braces inside Python string literals are argument data.
+                    quote = None
+                    escaped = False
                     for i in range(idx, action_text_len):
-                        if action_text[i] == "{":
+                        char = action_text[i]
+                        if quote is not None:
+                            if escaped:
+                                escaped = False
+                            elif char == "\\":
+                                escaped = True
+                            elif char == quote:
+                                quote = None
+                        elif char in ("'", '"'):
+                            quote = char
+                        elif char == "{":
                             brace_count += 1
-                        elif action_text[i] == "}":
+                        elif char == "}":
                             brace_count -= 1
                             if brace_count == 0:
                                 dict_end = i + 1

@@ -57,6 +57,20 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, "The weather is nice today.")
 
+    def test_python_dict_braces_in_string_arguments(self):
+        for query in ("find {", "find }", 'don\'t count "}"', 'ignore "{" here'):
+            with self.subTest(query=query):
+                first = {"name": "search", "arguments": {"query": query}}
+                second = '{"name":"get_weather","arguments":{"city":"Paris"}}'
+                text = f"<|python_tag|>{first!r};{second}"
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(
+                    [c.name for c in result.calls], ["search", "get_weather"]
+                )
+                self.assertEqual(
+                    json.loads(result.calls[0].parameters), first["arguments"]
+                )
+
     def test_multiple_json_objects(self):
         text = '<|python_tag|>{"name": "get_weather", "arguments": {"city": "Beijing"}};{"name": "search", "arguments": {"query": "restaurants"}}'
         result = self.detector.detect_and_parse(text, self.tools)
