@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import (
     CacheOperation,
 )
@@ -492,6 +493,26 @@ class HybridCacheController(BaseHiCacheController):
         self._register_thread_trace_info("Prefetch")
         super().prefetch_io_aux_func()
 
+    def _init_prefetch_read_thread(self) -> None:
+        self._register_thread_trace_info("Prefetch")
+
+    def _start_prefetch_io_pool(self) -> None:
+        if envs.SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS.get() > 1:
+            self._reject_shared_host_layout(
+                entry.host_pool for entry in self.mem_pool_host.entries
+            )
+        super()._start_prefetch_io_pool()
+
+    @staticmethod
+    def _reject_shared_host_layout(host_pools) -> None:
+        # The IO thread holds its layout lease while waiting on the read threads,
+        # so a read thread taking its own lease deadlocks with a compaction.
+        if any(uses_shared_host_layout(pool) for pool in host_pools):
+            raise ValueError(
+                "SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS > 1 does not support "
+                "host pools that share one page-envelope backing."
+            )
+
     def _prefetch_producers_alive(self) -> bool:
         thread = self.pp_prefetch_command_thread
         return thread is not None and thread.is_alive()
@@ -605,6 +626,8 @@ class HybridCacheController(BaseHiCacheController):
     def register_host_pool_entry(self, entry: PoolEntry) -> None:
         if not isinstance(self.mem_pool_host, HostPoolGroup):
             raise TypeError("Dynamic HiCache sidecars require HostPoolGroup.")
+        if self._prefetch_io_pool is not None:
+            self._reject_shared_host_layout((entry.host_pool,))
         storage_attached = self.enable_storage and self.storage_backend is not None
         if storage_attached and getattr(self.storage_host_pool, "dcp_size", 1) > 1:
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
@@ -2002,6 +2025,8 @@ class HybridCacheController(BaseHiCacheController):
         batch_host_indices: torch.Tensor,
         extra_info: HiCacheStorageExtraInfo,
         kv_derived_transfers: List[PoolTransfer],
+        *,
+        read_sidecars: Optional[Callable[[], bool]] = None,
     ) -> int:
         """Add hybrid request/caller metadata before the inherited KV read."""
         extra_info = HiCacheStorageExtraInfo(
@@ -2014,6 +2039,7 @@ class HybridCacheController(BaseHiCacheController):
             batch_host_indices,
             extra_info,
             kv_derived_transfers,
+            read_sidecars=read_sidecars,
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:

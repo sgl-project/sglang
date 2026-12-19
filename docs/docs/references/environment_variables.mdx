@@ -297,6 +297,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_HICACHE_FILE_BACKEND_EVICTION_RATIO` | Target fraction to evict down to when the file-backend max size is reached. | `0.9` |
 | `SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE` | Minimum free space to keep on the file-backend volume (accepts SI/IEC suffixes). | `0` |
 | `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR` | Storage directory for the HiCache NIXL backend. | Not set |
+| `SGLANG_HICACHE_STORAGE_PREFETCH_IO_THREADS` | Threads per rank that read the storage batches of one HiCache prefetch in parallel when it spans more than one batch. 1 reads the batches one at a time. Of the built-in backends, values above 1 work only with `file` and `mooncake`, and not when hybrid SWA host pools share one backing (as they can with `file`); other setups raise an error. | `1` |
 
 
 ## Function Calling / Tool Use

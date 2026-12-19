@@ -2300,6 +2300,7 @@ class TestShardedStorageAttach(CustomTestCase):
                     operation = SimpleNamespace(
                         request_id="request",
                         prefix_keys=None,
+                        pool_transfers=None,
                         hash_value=[f"k{i}" for i in range(page_count)],
                         host_indices=rows,
                         is_terminated=(

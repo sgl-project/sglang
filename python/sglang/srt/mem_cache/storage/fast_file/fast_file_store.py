@@ -89,6 +89,8 @@ class HiCacheFastFile(HiCacheFile):
 
     _NAMESPACE_FORMAT_VERSION = 1
     _WRITE_LOCK_STRIPES = 256
+    # Batch reads already fan out over read_workers.
+    supports_concurrent_reads = False
     _DIRECT_IO_LAYOUTS = ("page_first", "page_first_direct")
 
     def __init__(

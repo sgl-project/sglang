@@ -630,6 +630,7 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
+    supports_concurrent_reads = True
     replica_num: int = 1
     dfs_replica_num: int = 0
     _use_custom_replica_config: bool = False
