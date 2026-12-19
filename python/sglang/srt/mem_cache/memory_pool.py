@@ -202,6 +202,27 @@ def check_linear_lossless_verify(
         )
 
 
+def spec_conv_window_bytes_per_req(
+    cache_params,
+    speculative_num_draft_tokens: int,
+    *,
+    speculative_eagle_topk: Optional[int] = None,
+) -> int:
+    """Physical verify conv storage per row, shared by snapshot and replay."""
+    d = int(speculative_num_draft_tokens)
+    shape = cache_params.shape
+    conv_itemsize = cache_params.dtype.conv.itemsize
+    if not shape.disable_conv_window_dedup and conv_window_dedup_enabled(
+        _is_npu, _is_cpu, speculative_eagle_topk, cache_params.is_kda
+    ):
+        # One shared [dim, D + Kconv - 2] buffer per (layer, slot); step t is an
+        # overlapping as_strided view at columns [t, t + Kconv - 1).
+        conv_numel = sum(dim * (d + width - 1) for dim, width in shape.conv)
+    else:
+        conv_numel = sum(dim * width * d for dim, width in shape.conv)
+    return conv_numel * conv_itemsize * len(cache_params.layers)
+
+
 def spec_intermediate_bytes_per_req(
     cache_params,
     speculative_num_draft_tokens: int,
@@ -227,17 +248,9 @@ def spec_intermediate_bytes_per_req(
     d = int(speculative_num_draft_tokens)
     shape = cache_params.shape
     num_layers = len(cache_params.layers)
-    is_kda = cache_params.is_kda
-
-    conv_itemsize = cache_params.dtype.conv.itemsize
-    if not shape.disable_conv_window_dedup and conv_window_dedup_enabled(
-        _is_npu, _is_cpu, speculative_eagle_topk, is_kda
-    ):
-        # One shared [dim, D + Kconv - 2] buffer per (layer, slot); step t is an
-        # overlapping as_strided view at columns [t, t + Kconv - 1).
-        conv_numel = sum(dim * (d + width - 1) for dim, width in shape.conv)
-    else:
-        conv_numel = sum(dim * width * d for dim, width in shape.conv)
+    conv_bytes = spec_conv_window_bytes_per_req(
+        cache_params, d, speculative_eagle_topk=speculative_eagle_topk
+    )
 
     hv, v_dim, k_dim = shape.temporal
     if enable_linear_lossless_verify:
@@ -246,7 +259,7 @@ def spec_intermediate_bytes_per_req(
     else:
         ssm_bytes = hv * v_dim * k_dim * d * cache_params.dtype.temporal.itemsize
 
-    return (conv_numel * conv_itemsize + ssm_bytes) * num_layers
+    return conv_bytes + ssm_bytes * num_layers
 
 
 def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
