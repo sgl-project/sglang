@@ -7,9 +7,10 @@ from typing import Iterable, Optional, Protocol, Sequence
 import msgspec
 
 from ..config import (
+    DEFAULT_MAX_CONTEXTS,
     MAX_WATERMARK_CONTEXT_WINDOW,
-    MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
     parse_watermark_key,
+    validate_max_contexts,
 )
 
 _MASK32 = 0xFFFFFFFF
@@ -139,7 +140,7 @@ class WatermarkDetector:
         key_b: Optional[str] = None,
         mixing_probability: float = 0.5,
         context_window: int = 4,
-        max_contexts: int = MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
+        max_contexts: int = DEFAULT_MAX_CONTEXTS,
     ) -> None:
         if (
             isinstance(mixing_probability, bool)
@@ -155,9 +156,7 @@ class WatermarkDetector:
         self.context_window = _validate_int_range(
             "context_window", context_window, MAX_WATERMARK_CONTEXT_WINDOW
         )
-        self.max_contexts = _validate_int_range(
-            "max_contexts", max_contexts, MAX_WATERMARKED_CONTEXTS_PER_REQUEST
-        )
+        self.max_contexts = validate_max_contexts(max_contexts)
 
     def detect_tokens(
         self,
@@ -237,11 +236,13 @@ def detect(
     prompt_token_ids: Iterable[int] = (),
     mixing_probability: float = 0.5,
     context_window: int = 4,
+    max_contexts: int = DEFAULT_MAX_CONTEXTS,
 ) -> WatermarkDetection:
     detector = WatermarkDetector(
         key,
         key_b=key_b,
         mixing_probability=mixing_probability,
         context_window=context_window,
+        max_contexts=max_contexts,
     )
     return detector.detect_tokens(token_ids, prompt_token_ids=prompt_token_ids)

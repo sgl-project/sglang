@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import stat
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,11 +14,19 @@ logger = logging.getLogger(__name__)
 
 _MAX_CONFIG_BYTES = 4096
 MAX_WATERMARK_CONTEXT_WINDOW = 64
-MAX_WATERMARKED_CONTEXTS_PER_REQUEST = 4096
+DEFAULT_MAX_CONTEXTS = 4096
+# Keep the original constant available to callers that use the default budget.
+MAX_WATERMARKED_CONTEXTS_PER_REQUEST = DEFAULT_MAX_CONTEXTS
 
 
 class WatermarkConfigError(ValueError):
     pass
+
+
+def validate_max_contexts(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+        raise WatermarkConfigError("watermark max_contexts must be a positive integer")
+    return int(value)
 
 
 def _redact(secret: Any) -> str:
@@ -29,6 +38,7 @@ class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
     key: str | None = None
     key_b: str | None = None
     context_window: int | None = None
+    max_contexts: int | None = None
     mixing_probability: float | None = None
     max_probability: float | None = None
     default_enabled: bool | None = None
@@ -44,6 +54,7 @@ class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
             f"WatermarkServerConfig(key={_redact(self.key)}, "
             f"key_b={_redact(self.key_b)}, "
             f"context_window={self.context_window!r}, "
+            f"max_contexts={self.max_contexts!r}, "
             f"mixing_probability={self.mixing_probability!r}, "
             f"max_probability={self.max_probability!r}, "
             f"default_enabled={self.default_enabled!r}, "
@@ -60,6 +71,7 @@ _GUMBEL_CONFIG_FIELDS = (
     "key",
     "key_b",
     "context_window",
+    "max_contexts",
     "mixing_probability",
     "max_probability",
 )
@@ -149,6 +161,8 @@ def load_watermark_config(source: str, *, algorithm: str) -> WatermarkServerConf
         raise WatermarkConfigError(
             "watermark config context_window must be an integer from 1 to 64"
         )
+    if raw.get("max_contexts") is not None:
+        validate_max_contexts(raw["max_contexts"])
     for name in ("mixing_probability", "max_probability"):
         value = raw.get(name)
         if value is not None and (
