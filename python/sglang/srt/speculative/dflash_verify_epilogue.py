@@ -7,11 +7,13 @@ import torch
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.dflash import (
     _compute_dflash_accept_bonus_triton_unchecked,
+    _prepare_dflash_mamba_commit,
 )
 from sglang.srt.layers.logits_processor import (
     VERIFY_DFLASH_GREEDY,
     LogitsProcessorOutput,
 )
+from sglang.srt.model_executor.runner_backend_utils.replay_hooks import has_replay_hooks
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_logits_variant,
 )
@@ -28,6 +30,8 @@ class DFlashVerifyEpilogue:
         block_size: int,
         device,
         logits_processor,
+        fold_kda: bool = False,
+        track_interval: int | None = None,
     ) -> None:
         self.max_bs = max_bs
         self.block_size = block_size
@@ -41,15 +45,52 @@ class DFlashVerifyEpilogue:
         self.bonus_tokens = ints(max_bs, dtype=torch.int64)
         self.accept_tokens = ints(max_bs, block_size, dtype=torch.int64)
         self.new_seq_lens = ints(max_bs, dtype=torch.int64)
+        self.fold_kda = fold_kda
+        self.track_interval = track_interval
+        if fold_kda:
+            self.last_steps = ints(max_bs, dtype=torch.int64)
+            self.track_steps = ints(max_bs, dtype=torch.int64)
         self.captured_bs: set[int] = set()
         self._logged_first_serve = False
 
-    def can_replay(self, forward_batch, *, padded: bool) -> bool:
+    def supports_runner(self, runner) -> bool:
+        # An elastic EP rank fault can rerun the entire forward, outside
+        # the graph backend's retry hooks. Neither pass may advance state.
+        if runner.model_runner.enable_elastic_ep:
+            return False
+        if not self.fold_kda:
+            return True
+        # Only the stock, single-batch mapping of requests to state slots.
         return (
+            not runner.require_mlp_tp_gather
+            and not runner.enable_two_batch_overlap
+            and runner.attn_backend is runner.model_runner.attn_backend
+        )
+
+    def can_replay(self, forward_batch, *, padded: bool) -> bool:
+        bs = forward_batch.batch_size
+        if not (
             forward_batch.forward_mode.is_target_verify()
             and getattr(forward_batch.spec_info, "fold_greedy_accept", False)
-            and forward_batch.batch_size > 0
-        )
+            and bs > 0
+        ):
+            return False
+        if not self.fold_kda:
+            return True
+        # State writes cannot be discarded. Only an exact, locally captured
+        # bucket may commit, and a retry would fold the same prefix twice.
+        if (
+            padded
+            or not self.captured(bs)
+            or forward_batch.spec_info.draft_token.numel() != bs * self.block_size
+            or has_replay_hooks()
+        ):
+            return False
+        # Never consume stale translated checkpoint slots from a previous step.
+        ids = forward_batch.mamba_track_indices
+        if self.track_interval is None:
+            return ids is None
+        return ids is not None and ids.shape == (bs,)
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if get_capture_logits_variant() != VERIFY_DFLASH_GREEDY:
@@ -65,8 +106,49 @@ class DFlashVerifyEpilogue:
         ):
             raise RuntimeError("Invalid DFLASH greedy graph capture")
         self._record(out, forward_batch)
-        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self.fold_kda:
+            self._record_kda_commit(runner, forward_batch, capturing=capturing)
+        if capturing:
             self.captured_bs.add(forward_batch.batch_size)
+
+    def _record_kda_commit(self, runner, forward_batch, *, capturing: bool) -> None:
+        bs = forward_batch.batch_size
+        backend = runner.attn_backend
+        tracking = self.track_interval is not None
+        # The backend refreshes these physical slots and request units in
+        # place during replay prep. Never capture a live batch's logical ids.
+        checkpoint_ids = runner._verify_checkpoint_ids
+        assert (checkpoint_ids is not None) == tracking
+        slots = backend.forward_state_slots(
+            bs, checkpoint_ids[:bs] if tracking else None
+        )
+        last, track = self.last_steps[:bs], self.track_steps[:bs]
+        _prepare_dflash_mamba_commit(
+            forward_batch.seq_lens[:bs],
+            self.accept_lens[:bs],
+            last,
+            track,
+            self.track_interval or 1,
+            tracking,
+        )
+        if not capturing:
+            # Warm the real kernels without touching the dummy batch's state.
+            # Step -1 means zero ring entries and no conv or checkpoint scatter.
+            last.fill_(-1)
+            track.fill_(-1)
+        if tracking:
+            # The checkpoint conv scatter has a separate destination and
+            # cannot infer a null working slot from that destination alone.
+            track.masked_fill_(slots.working < 0, -1)
+        backend.update_mamba_state_after_mtp_verify(
+            last_correct_step_indices=last,
+            mamba_track_indices=slots.track,
+            mamba_steps_to_track=track if tracking else None,
+            model=runner.model_runner.model,
+            req_pool_indices=forward_batch.req_pool_indices[:bs],
+            state_slots=slots,
+        )
 
     def _record(self, out: LogitsProcessorOutput, forward_batch) -> None:
         bs = forward_batch.batch_size
@@ -93,7 +175,11 @@ class DFlashVerifyEpilogue:
 
     def read_accept(self, bs: int, dsts: tuple) -> BlockAccept:
         if not self._logged_first_serve:
-            logger.info("DFLASH verify epilogue serves its first round: bs=%d", bs)
+            logger.info(
+                "DFLASH verify epilogue serves its first round: bs=%d fold_kda=%s",
+                bs,
+                self.fold_kda,
+            )
             self._logged_first_serve = True
         srcs = (
             self.num_correct_drafts[:bs],

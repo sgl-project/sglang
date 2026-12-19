@@ -408,6 +408,140 @@ def test_dflash_verify_epilogue_padded_replay():
             torch.testing.assert_close(a, e, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("tracking", [False, True])
+def test_dflash_verify_epilogue_kda_replay(tracking):
+    """Real KDA fold and conv rollback, including remapped checkpoint slots."""
+    from types import SimpleNamespace
+
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+        MambaAttnBackendBase,
+    )
+    from sglang.srt.layers.logits_processor import (
+        VERIFY_DFLASH_GREEDY,
+        LogitsProcessorOutput,
+    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        capture_logits_variant,
+    )
+    from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
+
+    bs, width, nslots = 3, 4, 8
+
+    def rand(*shape):
+        return torch.randn(2, *shape, device="cuda")
+
+    actual = SimpleNamespace(
+        temporal=rand(nslots, 1, 64, 64),
+        conv=[rand(nslots, 64, 3)],
+        intermediate_conv_window=[rand(bs, width, 64, 3)],
+        replayssm_rawk=rand(nslots, 1, 16, 64),
+        replayssm_rawv=rand(nslots, 1, 16, 64),
+        replayssm_g=-rand(nslots, 1, 16, 64).abs(),
+        replayssm_beta=rand(nslots, 1, 16).sigmoid(),
+    )
+    expected = SimpleNamespace(**vars(actual))
+    expected.temporal = actual.temporal.clone()
+    expected.conv = [actual.conv[0].clone()]
+    working = torch.arange(1, bs + 1, device="cuda")
+    track = working + bs if tracking else None
+    md = SimpleNamespace(
+        mamba_cache_indices=working, mamba_track_indices=track, request_units=None
+    )
+
+    class Linear:
+        forward_state_slots = MambaAttnBackendBase.forward_state_slots
+        forward_metadata = md
+
+    class Backend:
+        forward_state_slots = HybridLinearAttnBackend.forward_state_slots
+        update_mamba_state_after_mtp_verify = (
+            HybridLinearAttnBackend.update_mamba_state_after_mtp_verify
+        )
+
+        def __init__(self, state):
+            self.linear_attn_backend = Linear()
+            self.linear_attn_backend.state_pool = SimpleNamespace(
+                get_speculative_mamba2_params_all_layers=lambda: state,
+                replayssm_is_kda=True,
+                replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
+                replayssm_request_ring=False,
+            )
+
+    eager = Backend(expected)
+    runner = SimpleNamespace(
+        model_runner=SimpleNamespace(is_draft_worker=False, model=None),
+        ragged_verify_mode=False,
+        attn_backend=Backend(actual),
+        _verify_checkpoint_ids=torch.zeros_like(track) if tracking else None,
+    )
+    epilogue = DFlashVerifyEpilogue(
+        max_bs=bs,
+        block_size=width,
+        device="cuda",
+        logits_processor=None,
+        fold_kda=True,
+        track_interval=8 if tracking else None,
+    )
+    candidates = torch.arange(bs * width, device="cuda").view(bs, width)
+    prefix = torch.tensor([7, 10, 14], device="cuda", dtype=torch.int32)
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        batch_size=bs,
+        input_ids=candidates.flatten(),
+        seq_lens=prefix,
+        req_pool_indices=torch.arange(bs, device="cuda"),
+    )
+    logits = torch.zeros(bs * width, 32, device="cuda")
+    out = LogitsProcessorOutput(next_token_logits=logits)
+    graph = torch.cuda.CUDAGraph()
+    with capture_logits_variant(VERIFY_DFLASH_GREEDY):
+        epilogue.capture_hook(runner, out, batch, bs * width)
+        with torch.cuda.graph(graph):
+            epilogue.capture_hook(runner, out, batch, bs * width)
+
+    def check_state():
+        for a, e in (
+            (actual.temporal, expected.temporal),
+            (actual.conv[0], expected.conv[0]),
+        ):
+            torch.testing.assert_close(a, e, atol=0, rtol=0)
+
+    check_state()  # Warmup and capture must leave every slot intact.
+    for row in range(bs):
+        working.copy_(working.roll(1))
+        if row == bs - 1:
+            # A null working row with a real checkpoint destination must
+            # skip both scatters, even when its accepted prefix crosses 8.
+            working[-1] = -1
+            prefix[-1] = 15
+        if tracking:
+            track.copy_(track.roll(-1))
+        target = candidates.roll(-1, dims=1)
+        target[row, 0] = 30
+        target[(row + 1) % bs, 2] = 31
+        logits.zero_().scatter_(1, target.reshape(-1, 1), 1.0)
+        graph.replay()
+        lens = torch.tensor([1, 3, 4], device="cuda").roll(row)
+        torch.testing.assert_close(epilogue.accept_lens.long(), lens)
+        crossing = (prefix.long() + lens) // 8 * 8 - prefix - 1
+        eager.update_mamba_state_after_mtp_verify(
+            last_correct_step_indices=lens - 1,
+            mamba_track_indices=track,
+            mamba_steps_to_track=(
+                crossing.clamp_min(-1).masked_fill(working < 0, -1)
+                if tracking
+                else None
+            ),
+            model=None,
+            req_pool_indices=batch.req_pool_indices,
+        )
+        check_state()
+        prefix.add_(1)
+
+
 @pytest.mark.parametrize("block_size", [2, 3, 5, 8, 16])
 @pytest.mark.parametrize("bs", [1, 7, 64])
 @pytest.mark.parametrize("accept", ["greedy", "sampled", "reject_all", "accept_all"])

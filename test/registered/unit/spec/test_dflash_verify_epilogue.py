@@ -36,7 +36,10 @@ def _verify_batch():
     return SimpleNamespace(
         batch_size=_BUCKET,
         forward_mode=ForwardMode.TARGET_VERIFY,
-        spec_info=SimpleNamespace(fold_greedy_accept=True),
+        spec_info=SimpleNamespace(
+            fold_greedy_accept=True,
+            draft_token=torch.zeros(_BUCKET * _BLOCK, dtype=torch.int64),
+        ),
         seq_lens=torch.full((_BUCKET,), 10, dtype=torch.int64),
         input_ids=torch.zeros(_BUCKET * _BLOCK, dtype=torch.int64),
     )
@@ -103,6 +106,95 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
                 self.assertIsNone(select())
         self.assertIsNone(select(layout=object()))
         self.assertEqual(select(padded=True), VERIFY_DFLASH_GREEDY)
+
+    def test_kda_requires_opt_in_and_a_replayssm_kda_backend(self):
+        from unittest.mock import Mock
+
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        worker = SimpleNamespace(_need_mamba_verify_commit=True, block_size=_BLOCK)
+        backend = Mock(spec=HybridLinearAttnBackend)
+        pool = SimpleNamespace(replayssm_is_kda=True)
+        backend.linear_attn_backend = SimpleNamespace(state_pool=pool)
+        wrapper = Mock(spec=HybridAttnBackend)
+        wrapper.target_verify_backend.return_value = backend
+        enabled = DFlashWorkerV2._can_capture_kda_commit
+        with envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.override(False):
+            self.assertFalse(enabled(worker, backend))
+        with envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.override(True):
+            self.assertTrue(enabled(worker, backend))
+            self.assertTrue(enabled(worker, wrapper))
+            self.assertFalse(enabled(worker, object()))
+            pool.replayssm_is_kda = False
+            self.assertFalse(enabled(worker, wrapper))
+
+    def test_kda_requires_stable_runner_and_slot_mapping(self):
+        epilogue = ve.DFlashVerifyEpilogue(
+            max_bs=8,
+            block_size=_BLOCK,
+            device="cpu",
+            logits_processor=None,
+            fold_kda=True,
+        )
+        model = SimpleNamespace(enable_elastic_ep=False, attn_backend=object())
+        runner = SimpleNamespace(
+            model_runner=model,
+            attn_backend=model.attn_backend,
+            require_mlp_tp_gather=False,
+            enable_two_batch_overlap=False,
+        )
+        self.assertTrue(epilogue.supports_runner(runner))
+        for obj, field, value in (
+            (model, "enable_elastic_ep", True),
+            (runner, "attn_backend", object()),
+            (runner, "enable_two_batch_overlap", True),
+            (runner, "require_mlp_tp_gather", True),
+        ):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self.assertFalse(epilogue.supports_runner(runner))
+
+    def test_kda_rejects_padding_retries_and_stale_checkpoint_slots(self):
+        batch = _verify_batch()
+        for tracking in (False, True):
+            epilogue = ve.DFlashVerifyEpilogue(
+                max_bs=8,
+                block_size=_BLOCK,
+                device="cpu",
+                logits_processor=None,
+                fold_kda=True,
+                track_interval=8 if tracking else None,
+            )
+            runner = SimpleNamespace(
+                _dflash_epilogue=epilogue, _verify_logits_processor=None
+            )
+            ids = torch.arange(_BUCKET)
+
+            def select(padded=False):
+                return DecodeCudaGraphRunner._resolve_logits_variant(
+                    runner, batch, padded=padded
+                )
+
+            batch.mamba_track_indices = ids if tracking else None
+            self.assertIsNone(select())
+            epilogue.captured_bs.add(_BUCKET)
+            self.assertEqual(select(), VERIFY_DFLASH_GREEDY)
+            self.assertIsNone(select(padded=True))
+            with patch.object(
+                batch.spec_info, "draft_token", batch.input_ids[:-_BLOCK]
+            ):
+                self.assertIsNone(select())
+            with patch.object(ve, "has_replay_hooks", return_value=True):
+                self.assertIsNone(select())
+            with patch.object(batch.spec_info, "fold_greedy_accept", False):
+                self.assertIsNone(select())
+            batch.mamba_track_indices = ids[:-1]
+            self.assertIsNone(select())
+            batch.mamba_track_indices = None if tracking else ids
+            self.assertIsNone(select())
 
     def test_ordinary_graphs_capture_no_accept_work(self):
         with patch.object(self.epilogue, "_record") as record:

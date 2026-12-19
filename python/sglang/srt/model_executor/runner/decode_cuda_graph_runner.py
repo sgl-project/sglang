@@ -458,17 +458,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
+        epilogue = getattr(model_runner, "dflash_verify_epilogue", None)
         if (
-            self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            epilogue is not None
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
             and not model_runner.is_draft_worker
             and not self.ragged_verify_mode
             and not get_foundry_adapter().enabled
+            and epilogue.supports_runner(self)
         ):
-            self._dflash_epilogue = getattr(
-                model_runner, "dflash_verify_epilogue", None
-            )
-            if self._dflash_epilogue is not None:
-                self.logits_graph_variants += (VERIFY_DFLASH_GREEDY,)
+            self._dflash_epilogue = epilogue
+            self.logits_graph_variants += (VERIFY_DFLASH_GREEDY,)
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
             if self.ragged_verify_mode
