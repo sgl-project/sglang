@@ -30,6 +30,7 @@ from sglang.srt.managers.cache_controller import (
     check_dcp_l3_extra_pool,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
@@ -72,6 +73,7 @@ logger = logging.getLogger(__name__)
 _NO_POOL_VERDICT = -1
 
 _HYBRID_HOST_SALT: Optional[int] = None
+_M31_V17_FREE_PAGE_NO_FENCE = os.getenv("M31_V17_FREE_PAGE_NO_FENCE", "0") != "0"
 
 
 def _host_salt() -> int:
@@ -1321,8 +1323,14 @@ class HybridCacheController(BaseHiCacheController):
             self.mem_pool_device_allocator,
         )
         start_class = None
+        has_independent_extra_alloc = any(
+            p.indices_from_pool is None and p.device_indices is None
+            for p in (extra_pools or ())
+        )
+        op_needs_fence = not _M31_V17_FREE_PAGE_NO_FENCE or has_independent_extra_alloc
         if caller_owned:
             assert len(device_indices) == len(host_indices)
+            op_needs_fence = True
         elif not need_load_kv:
             device_indices = torch.empty((0,), dtype=torch.int64, device=self.device)
         elif self.kv_storage is not None:
@@ -1330,6 +1338,7 @@ class HybridCacheController(BaseHiCacheController):
             device_indices = take_owner_rows(len(host_indices))
             if device_indices is None:
                 return None
+            op_needs_fence = True
         else:
             if isinstance(full_allocator, PageInterleavePoolAllocator):
                 # Loaded pages keep their host copies' owners; host slots share
@@ -1338,8 +1347,14 @@ class HybridCacheController(BaseHiCacheController):
                 device_indices = full_allocator.alloc_cyclic(
                     start_class=start_class, need_size=len(host_indices)
                 )
+                op_needs_fence = True
             else:
                 device_indices = full_allocator.alloc(len(host_indices))
+                op_needs_fence |= (
+                    type(full_allocator) is not PagedTokenToKVPoolAllocator
+                    or full_allocator.need_sort
+                    or getattr(full_allocator, "last_alloc_used_dirty", True)
+                )
             if device_indices is None:
                 return None
 
@@ -1364,6 +1379,7 @@ class HybridCacheController(BaseHiCacheController):
                     full_allocator.free(device_indices)
             return None
 
+        self._load_queue_needs_fence |= op_needs_fence
         self.load_queue.append(
             CacheOperation(
                 host_indices,
@@ -1747,6 +1763,7 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         *,
         kv_event_metadata: Optional[dict] = None,
+        d2h_event=None,
     ) -> int:
         operation = StorageOperation(
             host_indices,
@@ -1756,6 +1773,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             kv_event_metadata=kv_event_metadata,
         )
+        operation.d2h_event = d2h_event
         self.backup_queue.put(operation)
         return operation.id
 
@@ -2249,6 +2267,10 @@ class HybridCacheController(BaseHiCacheController):
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
                     continue
+                d2h_ev = getattr(operation, "d2h_event", None)
+                if d2h_ev is not None:
+                    d2h_ev.synchronize()
+                    operation.d2h_event = None
                 self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
             except Empty:

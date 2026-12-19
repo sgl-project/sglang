@@ -260,7 +260,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
-from sglang.srt.managers.req import Req
+from sglang.srt.managers.req import LOAD_BACK_REFUSAL_LIMIT, Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -346,6 +346,7 @@ from sglang.srt.managers.scheduler_components.post_capture_transient import (
     measure_post_capture_transient,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import (
+    CLIP_MAX_NEW_TOKENS,
     AddReqResult,
     PrefillAdder,
     mamba_prefill_chunk_grid,
@@ -387,8 +388,13 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    _req_radix_key,
+    checkpoint_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -473,6 +479,36 @@ from sglang.srt.utils import (
     set_random_seed,
     suppress_other_loggers,
     triton_load_watch,
+)
+
+# V17.1 Optimization A: Zero-HOL chunked prefill fast-lane packing (TP4-deterministic).
+_M31_V17_ZERO_HOL_CHUNK = os.getenv("M31_V17_ZERO_HOL_CHUNK", "0") != "0"
+_M31_V17_HOL_RESERVE_RATIO = min(
+    0.90, max(0.05, float(os.getenv("M31_V17_HOL_RESERVE_RATIO", "0.5")))
+)
+_M31_V17_HOL_MAX_FAST_REQS = max(
+    1, int(os.getenv("M31_V17_HOL_MAX_FAST_REQS", "2"))
+)
+_M31_V17_HOL_MAX_REQ_WORK = max(
+    0, int(os.getenv("M31_V17_HOL_MAX_REQ_WORK", "0"))
+)
+_M31_V17_HOL_SCAN_WINDOW = max(
+    1, int(os.getenv("M31_V17_HOL_SCAN_WINDOW", "64"))
+)
+
+# V17.1 Optimization B: TP4-safe PDI lookahead H2D preload + clean-page fence skip.
+_M31_V17_PDI_PRELOAD = os.getenv("M31_V17_PDI_PRELOAD", "0") != "0"
+_M31_V17_PDI_PRELOAD_MAX_REQS = max(
+    1, int(os.getenv("M31_V17_PDI_PRELOAD_MAX_REQS", "2"))
+)
+_M31_V17_PDI_PRELOAD_MAX_TOKENS = max(
+    1, int(os.getenv("M31_V17_PDI_PRELOAD_MAX_TOKENS", "262144"))
+)
+_M31_V17_PDI_PRELOAD_SCAN_WINDOW = max(
+    1, int(os.getenv("M31_V17_PDI_PRELOAD_SCAN_WINDOW", "16"))
+)
+_M31_V17_PDI_PRELOAD_ALLOW_EVICT = (
+    os.getenv("M31_V17_PDI_PRELOAD_ALLOW_EVICT", "1") != "0"
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
@@ -1585,6 +1621,7 @@ class Scheduler(
             or tracks_exact_state_depth(self.model_config),
         )
         self.forward_sleep_time = None
+        self._pending_preload_consumer_index: int = -1
 
     def init_pause_state(self):
         self.pause_state = PauseState()
@@ -1656,6 +1693,129 @@ class Scheduler(
 
         self._prefill_decode_interval_remaining -= 1
         return True
+
+    def _maybe_preload_waiting_host_cache(self, running_batch: ScheduleBatch) -> None:
+        """During a PDI-deferred decode step, start async H2D load_back for the
+        highest-priority waiting requests with host DRAM hits so DMA overlaps
+        with decode. 100% TP4-rank-deterministic and LayerDoneCounter-safe.
+        """
+        if (
+            not _M31_V17_PDI_PRELOAD
+            or self._pending_preload_consumer_index >= 0
+            or not self.enable_hierarchical_cache
+            or not isinstance(self.tree_cache, UnifiedRadixCache)
+            or running_batch.batch_is_full
+            or len(self.waiting_queue) == 0
+            or self.dllm_config is not None
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return
+        tc = self.tree_cache
+        cc = tc.cache_controller
+        if (
+            cc is None
+            or tc.buffer_pipeline is not None
+            or tc.linker is not None
+            or tc.supports_mamba()
+            or tc.supports_swa()
+            or shares_memory(self.token_to_kv_pool_allocator)
+        ):
+            return
+        if len(cc.ack_load_queue) >= cc.layer_done_counter.num_counters - 1:
+            return
+
+        running_bs = len(running_batch.reqs)
+        needed_slots = 2 if self.chunked_req is not None else 1
+        if (
+            self.get_num_allocatable_reqs(
+                running_bs,
+                running_batch=running_batch,
+                num_held_rows=(
+                    int(self.chunked_req.kv.holds_kv)
+                    if self.chunked_req is not None
+                    else 0
+                ),
+            )
+            < needed_slots
+        ):
+            return
+        if self.chunked_req is not None and not _M31_V17_ZERO_HOL_CHUNK:
+            rem_chunk = (
+                len(self.chunked_req.full_untruncated_fill_ids)
+                - self.chunked_req.prefix_len
+            )
+            if self.chunked_prefill_size and rem_chunk > self.chunked_prefill_size:
+                return
+
+        ratio = self.new_token_ratio_tracker.current
+        running_decode_tokens = sum(
+            min(
+                max(r.sampling_params.max_new_tokens - len(r.output_ids), 0),
+                CLIP_MAX_NEW_TOKENS,
+            )
+            * (1.0 if r.sampling_params.ignore_eos else ratio)
+            for r in running_batch.reqs
+            if not r.finished()
+        )
+        decode_reserve = max(
+            int(running_decode_tokens),
+            running_bs * self.page_size * 2,
+        )
+        avail_hbm = self.token_to_kv_pool_allocator.available_size()
+        can_evict = _M31_V17_PDI_PRELOAD_ALLOW_EVICT and (
+            not tc.is_write_back or tc._can_fence_write_back_on_streams()
+        )
+        if can_evict:
+            rem_hbm_budget = avail_hbm + tc.evictable_size() - decode_reserve
+        else:
+            step_decode_need = max(
+                running_batch.new_tokens_required_next_decode() * 2,
+                running_bs * self.page_size * 2,
+            )
+            rem_hbm_budget = avail_hbm - step_decode_need
+        if rem_hbm_budget < max(self.page_size, tc.load_back_threshold):
+            return
+
+        rem_preload_tokens = min(_M31_V17_PDI_PRELOAD_MAX_TOKENS, rem_hbm_budget)
+        loaded_reqs = 0
+        min_hit = max(1, tc.load_back_threshold)
+        for req in self.waiting_queue[:_M31_V17_PDI_PRELOAD_SCAN_WINDOW]:
+            if loaded_reqs >= _M31_V17_PDI_PRELOAD_MAX_REQS:
+                break
+            if rem_preload_tokens < min_hit:
+                break
+            if (
+                req.positional_embed_overrides is not None
+                or req.load_back_refusals >= LOAD_BACK_REFUSAL_LIMIT
+                or req.is_dllm()
+                or req.bidir_prefix_len >= 0
+            ):
+                continue
+            if self.enable_hicache_storage and tc.has_ongoing_prefetch(
+                req.cache_request_handle
+            ):
+                continue
+            req.refresh_fill_ids()
+            token_ids = req.full_untruncated_fill_ids
+            max_prefix_len = req._compute_max_prefix_len(len(token_ids))
+            if max_prefix_len < self.page_size:
+                continue
+            key = _req_radix_key(tc, req, token_ids, max_prefix_len)
+            match_res = tc.match_prefix(MatchPrefixParams(key=key))
+            host_hit = match_res.host_hit_length
+            if host_hit < min_hit or host_hit > rem_preload_tokens:
+                continue
+            best_node = match_res.best_match_node
+            if best_node in tc.ongoing_load_back:
+                continue
+            if tc.load_back(best_node, req=None):
+                loaded_reqs += 1
+                rem_preload_tokens -= host_hit
+
+        if loaded_reqs > 0:
+            producer_id = tc.ready_to_load_host_cache()
+            if producer_id >= 0:
+                self._pending_preload_consumer_index = producer_id
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
         # A DP peer below prefill_decode_interval_min_bs does not defer and runs
@@ -4999,6 +5159,10 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
+            if self._pending_preload_consumer_index >= 0:
+                cc = getattr(self.tree_cache, "cache_controller", None)
+                if cc is None or len(cc.ack_load_queue) == 0:
+                    self._pending_preload_consumer_index = -1
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
 
@@ -5097,6 +5261,7 @@ class Scheduler(
         elif self._should_defer_prefill(running_batch):
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
+            self._maybe_preload_waiting_host_cache(running_batch)
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run
@@ -5326,6 +5491,155 @@ class Scheduler(
             pending += prefill_work(self.tree_cache, req)
         return min(pending, budget)
 
+    def _plan_zero_hol_chunk_fast_lane(
+        self,
+        *,
+        resumed_req: Req,
+        running_batch: ScheduleBatch,
+        adder: PrefillAdder,
+        chunk_tokens: int,
+    ) -> Tuple[int, Optional[set]]:
+        """Reserve exact compute budget for up to M31_V17_HOL_MAX_FAST_REQS
+        short-new-token waiting requests alongside `resumed_req` so a long
+        chunked prefill never HOL-blocks cache-hit requests. 100% TP4-deterministic.
+        """
+        if (
+            chunk_tokens <= 0
+            or self.dllm_config is not None
+            or self.enable_lora
+            or running_batch.batch_is_full
+            or len(self.waiting_queue) == 0
+        ):
+            return chunk_tokens, None
+
+        remaining = len(resumed_req.full_untruncated_fill_ids) - resumed_req.prefix_len
+        if remaining <= chunk_tokens:
+            return chunk_tokens, None
+
+        running_bs = len(running_batch.reqs)
+        avail_fast_slots = (
+            self.get_num_allocatable_reqs(
+                running_bs,
+                running_batch=running_batch,
+                num_held_rows=int(resumed_req.kv.holds_kv),
+            )
+            - 1
+        )
+        if adder.prefill_max_requests is not None:
+            avail_fast_slots = min(avail_fast_slots, adder.prefill_max_requests - 1)
+        max_fast_reqs = min(avail_fast_slots, _M31_V17_HOL_MAX_FAST_REQS)
+        if max_fast_reqs <= 0:
+            return chunk_tokens, None
+
+        budget = adder.chunk_budget(resumed_req)
+        align = math.lcm(
+            self.truncation_align_size or 1,
+            adder.mamba_chunk_grid if adder.mamba_chunk_grid > 1 else 1,
+        )
+        if not adder.exact_chunk_fill or adder.kv_shard_granule > 0:
+            align = math.lcm(align, self.page_size)
+        min_chunk = max(
+            self.page_size,
+            align,
+            budget - int(budget * _M31_V17_HOL_RESERVE_RATIO),
+        )
+        min_chunk = ((min_chunk + align - 1) // align) * align
+        if min_chunk >= chunk_tokens:
+            return chunk_tokens, None
+
+        max_reserve = budget - min_chunk
+        max_req_work = (
+            min(_M31_V17_HOL_MAX_REQ_WORK, max_reserve)
+            if _M31_V17_HOL_MAX_REQ_WORK > 0
+            else max_reserve
+        )
+
+        check_kv_est = not adder.memory_budget.prices_by_demand
+        est_rem_total = 0
+        if check_kv_est:
+            est_rem_total = (
+                adder.rem_total_tokens
+                - adder.ceil_paged_tokens(remaining)
+                - adder._admitted_decode_tokens(resumed_req)
+                - adder.per_req_token_overhead
+                - adder._request_slot_reserve_for_req(resumed_req)
+            )
+            if est_rem_total <= 0:
+                return chunk_tokens, None
+
+        bounded_active = self.schedule_planner.bounded_lpm_active
+        scan_iter = (
+            self.schedule_planner.admission_candidates(self.waiting_queue)
+            if bounded_active
+            else self.waiting_queue
+        )
+        resumed_pool_mode = resumed_req.token_indices_to_pool is not None
+        has_bidir = resumed_req.bidir_prefix_len >= 0
+        has_embeds = resumed_req.input_embeds is not None
+        first_priority = None
+        reserved = 0
+        selected_rids = set()
+        scanned = 0
+        for req in scan_iter:
+            if bounded_active and not self.schedule_planner.allows_admission(req):
+                break
+            if scanned >= _M31_V17_HOL_SCAN_WINDOW:
+                break
+            scanned += 1
+            if self.enable_priority_scheduling:
+                if first_priority is None:
+                    first_priority = req.priority
+                elif req.priority != first_priority:
+                    break
+            if req.beam_group is not None:
+                continue
+            if (
+                (req.token_indices_to_pool is not None) != resumed_pool_mode
+                or (req.bidir_prefix_len >= 0 and has_embeds)
+                or (req.input_embeds is not None and has_bidir)
+            ):
+                continue
+            if self.enable_hicache_storage and self.tree_cache.has_ongoing_prefetch(
+                req.cache_request_handle
+            ):
+                continue
+            work = prefill_work(self.tree_cache, req)
+            if work > max_req_work:
+                continue
+            seq_len = len(req.origin_input_ids) + len(req.output_ids)
+            cached = seq_len - work
+            charge = (
+                work if adder.exact_chunk_fill else adder.ceil_paged_tokens(work)
+            ) + PrefillAdder._replay_len(req, cached)
+            if reserved + charge > max_reserve:
+                continue
+            if check_kv_est:
+                req_kv_est = (
+                    max(0, seq_len - req.prefix_len)
+                    + adder._swa_new_tokens(req)
+                    + adder.per_req_token_overhead
+                    + adder._request_slot_reserve_for_req(req)
+                )
+                if req_kv_est >= est_rem_total:
+                    continue
+                est_rem_total -= req_kv_est
+            selected_rids.add(req.rid)
+            reserved += charge
+            if req.bidir_prefix_len >= 0:
+                has_bidir = True
+            if req.input_embeds is not None:
+                has_embeds = True
+            if len(selected_rids) >= max_fast_reqs or reserved >= max_reserve:
+                break
+
+        if not selected_rids:
+            return chunk_tokens, None
+
+        new_chunk_tokens = max(min_chunk, ((budget - reserved) // align) * align)
+        if new_chunk_tokens >= chunk_tokens:
+            return chunk_tokens, None
+        return new_chunk_tokens, selected_rids
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5466,6 +5780,7 @@ class Scheduler(
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        hol_fast_lane_rids = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
@@ -5477,6 +5792,15 @@ class Scheduler(
                     self.page_size,
                     processed_tokens=self.processed_tokens_counter,
                 )
+                if _M31_V17_ZERO_HOL_CHUNK:
+                    chunk_tokens, hol_fast_lane_rids = (
+                        self._plan_zero_hol_chunk_fast_lane(
+                            resumed_req=resumed_req,
+                            running_batch=running_batch,
+                            adder=adder,
+                            chunk_tokens=chunk_tokens,
+                        )
+                    )
             if (
                 adder.add_chunked_req(
                     resumed_req, chunk_tokens, self.truncation_align_size
@@ -5485,6 +5809,7 @@ class Scheduler(
             ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+                hol_fast_lane_rids = None
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5547,6 +5872,10 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
+            if hol_fast_lane_rids is not None and req.rid not in hol_fast_lane_rids:
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
@@ -5675,6 +6004,15 @@ class Scheduler(
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                if (
+                    hol_fast_lane_rids is not None
+                    and res == AddReqResult.OTHER
+                    and not added
+                    and adder.budget_state() == AddReqResult.CONTINUE
+                ):
+                    if bounded_active:
+                        self.schedule_planner.mark_admission_skipped(req)
+                    continue
                 break
 
         for req in unschedulable:
@@ -5756,9 +6094,11 @@ class Scheduler(
 
         if self.enable_hierarchical_cache or self.enable_unified_cache_external_linker:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
-            )
+            consumer_index = self.tree_cache.ready_to_load_host_cache()
+            if consumer_index < 0 and self._pending_preload_consumer_index >= 0:
+                consumer_index = self._pending_preload_consumer_index
+            self._pending_preload_consumer_index = -1
+            new_batch.hicache_consumer_index = consumer_index
 
         new_batch.prepare_for_extend()
         self.sampling_params_pool.admit(new_batch.reqs)
@@ -5938,6 +6278,10 @@ class Scheduler(
             getattr(self, "token_to_kv_pool_allocator", None)
         )
         launch = None if forward_steps is None else forward_steps.forward_launched()
+        alloc = getattr(self, "token_to_kv_pool_allocator", None)
+        full_alloc = getattr(alloc, "full_attn_allocator", alloc)
+        if hasattr(full_alloc, "note_step_launched"):
+            full_alloc.note_step_launched()
         self.invariant_checker.run(CheckPhase.LAUNCH, batch)
         return launch
 
@@ -5970,6 +6314,14 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        alloc = getattr(self, "token_to_kv_pool_allocator", None)
+        full_alloc = getattr(alloc, "full_attn_allocator", alloc)
+        if hasattr(full_alloc, "note_step_processed"):
+            full_alloc.note_step_processed(
+                forward_synced=(
+                    result is not None and getattr(result, "copy_done", None) is not None
+                )
+            )
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""

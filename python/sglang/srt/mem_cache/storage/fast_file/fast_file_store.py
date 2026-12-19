@@ -75,6 +75,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_M31_V17_SSD_PARALLEL_WRITES = os.getenv("M31_V17_SSD_PARALLEL_WRITES", "0") != "0"
+_M31_V17_SSD_WRITE_WORKERS = max(1, int(os.getenv("M31_V17_SSD_WRITE_WORKERS", "4")))
+
 _DEFAULT_STORAGE_DIR = "/tmp/hicache"
 _DEFAULT_READ_WORKERS = 1
 _DEFAULT_METADATA_TTL_S = 5.0
@@ -165,6 +168,12 @@ class HiCacheFastFile(HiCacheFile):
             self._read_executor = ThreadPoolExecutor(
                 max_workers=self.read_workers,
                 thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
+            )
+        self._write_executor: Optional[ThreadPoolExecutor] = None
+        if _M31_V17_SSD_PARALLEL_WRITES and _M31_V17_SSD_WRITE_WORKERS > 1:
+            self._write_executor = ThreadPoolExecutor(
+                max_workers=_M31_V17_SSD_WRITE_WORKERS,
+                thread_name_prefix=f"HiCacheFastFileWrite-{storage_config.tp_rank}",
             )
         if not self._vector_io_supported:
             logger.warning(
@@ -593,10 +602,17 @@ class HiCacheFastFile(HiCacheFile):
                     if ok
                 )
                 return results, sum(results), num_bytes
-            sized = [
-                self._write_page_buffers(storage_key, buffers)
-                for storage_key, buffers in zip(storage_keys, page_buffers)
-            ]
+            if self._write_executor is not None and len(storage_keys) > 1:
+                futs = [
+                    self._write_executor.submit(self._write_page_buffers, sk, bufs)
+                    for sk, bufs in zip(storage_keys, page_buffers)
+                ]
+                sized = [f.result() for f in futs]
+            else:
+                sized = [
+                    self._write_page_buffers(storage_key, buffers)
+                    for storage_key, buffers in zip(storage_keys, page_buffers)
+                ]
         else:
             op = self._staged_read_page if read else self._staged_write_page
             offsets = [host_indices[i * page_size].item() for i in range(len(keys))]
@@ -605,9 +621,16 @@ class HiCacheFastFile(HiCacheFile):
                     op, [pool_name] * len(keys), keys, [host_pool] * len(keys), offsets
                 )
             else:
-                sized = [
-                    op(pool_name, key, host_pool, o) for key, o in zip(keys, offsets)
-                ]
+                if self._write_executor is not None and len(keys) > 1:
+                    futs = [
+                        self._write_executor.submit(op, pool_name, key, host_pool, o)
+                        for key, o in zip(keys, offsets)
+                    ]
+                    sized = [f.result() for f in futs]
+                else:
+                    sized = [
+                        op(pool_name, key, host_pool, o) for key, o in zip(keys, offsets)
+                    ]
         results = [ok for ok, _ in sized]
         pages = sum(1 for _, num_bytes in sized if num_bytes)
         return results, pages, sum(num_bytes for _, num_bytes in sized)
@@ -840,4 +863,8 @@ class HiCacheFastFile(HiCacheFile):
         self._read_executor = None
         if executor is not None:
             executor.shutdown(wait=True)
+        w_executor = self._write_executor
+        self._write_executor = None
+        if w_executor is not None:
+            w_executor.shutdown(wait=True)
         self._evictor.close()

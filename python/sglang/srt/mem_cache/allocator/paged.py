@@ -15,6 +15,8 @@ limitations under the License.
 
 from __future__ import annotations
 
+from collections import deque
+import os
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -30,6 +32,7 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+_M31_V17_FREE_PAGE_NO_FENCE = os.getenv("M31_V17_FREE_PAGE_NO_FENCE", "0") != "0"
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
@@ -208,6 +211,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         out_pages = self.free_pages[:num_pages]
         self.free_pages = self.free_pages[num_pages:]
+        self.last_alloc_used_dirty = (
+            self.need_sort
+            or (self._consumed_pages + num_pages > self._clean_upto_pages)
+        )
+        self._consumed_pages += num_pages
 
         out_indices = (
             out_pages[:, None] * self.page_size
@@ -288,6 +296,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
 
         self.free_pages = self.free_pages[num_new_pages:]
+        self._consumed_pages += num_new_pages
         return out_indices
 
     def alloc_decode(
@@ -360,6 +369,8 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         for a in allocators:
             a.free_pages = a.free_pages[num_new_pages:]
+            if hasattr(a, "_consumed_pages"):
+                a._consumed_pages += num_new_pages
         return out_indices
 
     def free(self, free_index: torch.Tensor):
@@ -418,7 +429,24 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 # the latest also covers writes guarded by earlier events.
                 self._staged_guard_event = self._reuse_guard_event
         else:
-            self.free_pages = torch.cat((*page_ids, self.free_pages))
+            if _M31_V17_FREE_PAGE_NO_FENCE:
+                self.free_pages = torch.cat((self.free_pages, *page_ids))
+                self._pushed_pages += sum(ids.numel() for ids in page_ids)
+            else:
+                self.free_pages = torch.cat((*page_ids, self.free_pages))
+
+    def note_step_launched(self) -> None:
+        if _M31_V17_FREE_PAGE_NO_FENCE and not self.need_sort:
+            self._launched_watermarks.append(self._pushed_pages)
+
+    def note_step_processed(self, *, forward_synced: bool) -> None:
+        if not (_M31_V17_FREE_PAGE_NO_FENCE and not self.need_sort):
+            return
+        if not self._launched_watermarks:
+            return
+        watermark = self._launched_watermarks.popleft()
+        if forward_synced and watermark > self._clean_upto_pages:
+            self._clean_upto_pages = watermark
 
     def free_group_begin(self):
         super().free_group_begin()
@@ -445,6 +473,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.num_staged_pages = 0
         self._reuse_guard_event = None
         self._staged_guard_event = None
+        self._consumed_pages = 0
+        self._pushed_pages = len(self.free_pages)
+        self._clean_upto_pages = len(self.free_pages)
+        self._launched_watermarks: deque[int] = deque()
+        self.last_alloc_used_dirty = False
 
     def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
         return self._kvcache.get_cpu_copy(
