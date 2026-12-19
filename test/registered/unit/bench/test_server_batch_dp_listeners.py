@@ -1,6 +1,7 @@
 """Unit tests for server_batch against fake servers: spreading a /generate over
 per-DP-rank listeners, and connecting with --base-url alone."""
 
+import argparse
 import io
 import json
 import os
@@ -407,6 +408,75 @@ class TestConnectWithBaseUrl(CustomTestCase):
             server_batch.cli_main()
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--model-path is required unless --base-url", stderr.getvalue())
+
+
+class TestUniformDpCapacityAdmission(unittest.TestCase):
+    def test_cli_uniform_input_representations_obey_per_rank_capacity(self):
+        for cap, expected in ((1500, 0), (2000, 1)):
+            for input_list in ([], ["--input-len-list", "900"]):
+                for listeners in (
+                    [],
+                    ["http://localhost:30000", "http://localhost:30001"],
+                ):
+                    with self.subTest(
+                        cap=cap, input_list=input_list, listeners=listeners
+                    ):
+                        self.assertEqual(
+                            self._admit(cap, input_list, listeners), expected
+                        )
+
+    def test_unknown_or_disabled_capacity_can_still_admit(self):
+        self.assertEqual(self._admit(1500, router=True), 1)
+        self.assertEqual(self._admit(1500, ["--skip-token-capacity-check"]), 1)
+
+    @staticmethod
+    def _admit(capacity, extra_args=(), listeners=(), *, router=False):
+        states = [
+            {
+                "dp_size": 2,
+                "effective_max_running_requests_per_dp": 4,
+                "memory_usage": {"token_capacity": capacity},
+            }
+            for _ in range(2)
+        ]
+        info = {"internal_states": states}
+        if router:
+            info = {"router_manager": {"ready": True}}
+
+        parser = argparse.ArgumentParser()
+        server_batch.ServerBatchArgs.add_cli_args(parser)
+        args = server_batch.ServerBatchArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    "--base-url",
+                    "http://localhost:30000",
+                    "--local-tokenizer-path",
+                    "unused",
+                    "--skip-warmup",
+                    "--dataset-name",
+                    "random-ids",
+                    "--batch-size",
+                    "3",
+                    "--input-len",
+                    "900",
+                    "--output-len",
+                    "100",
+                    *extra_args,
+                ]
+            )
+        )
+        endpoint = SimpleNamespace(base_url=args.base_url, close=lambda: None)
+        with (
+            patch.object(server_batch, "acquire_endpoint", return_value=endpoint),
+            patch.object(server_batch, "get_server_info", return_value=info),
+            patch.object(server_batch, "dp_listener_urls", return_value=listeners),
+            patch.object(server_batch, "get_tokenizer"),
+            patch.object(server_batch, "run_one_case") as run_case,
+        ):
+            server_batch.run_benchmark_internal(
+                SimpleNamespace(admin_api_key=None), args
+            )
+        return run_case.call_count
 
 
 if __name__ == "__main__":
