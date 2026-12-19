@@ -16,6 +16,7 @@ from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import build_flat_top_logprobs_arrays
 from sglang.srt.managers.req import Req
+from sglang.srt.model_executor.forward_batch_info import extend_scoring_positions
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
@@ -234,6 +235,7 @@ class SchedulerLogprobResultProcessor:
         req: Req,
         extend_input_len: int,
         extend_logprob_start_len: int,
+        prefix_len: int,
     ) -> int:
         """Calculate the number of input logprobs based on whether position-based scoring is used.
 
@@ -243,16 +245,20 @@ class SchedulerLogprobResultProcessor:
         """
         positions = self._scoring_positions(req)
 
-        if positions is not None:
-            # Count pre-computed scoring positions within the extend range
-            return sum(
-                1
-                for idx in positions
-                if extend_logprob_start_len <= idx < extend_input_len
-            )
-        else:
-            # Regular request: all tokens in the range
+        if positions is None:
             return extend_input_len - extend_logprob_start_len
+        if req.token_indices_to_pool is not None:
+            # Forward's prefix_len: overlap scheduling advances req.prefix_len first.
+            return len(
+                extend_scoring_positions(
+                    positions,
+                    prefix_len=prefix_len,
+                    extend_logprob_start_len=extend_logprob_start_len,
+                    extend_len=extend_input_len,
+                )
+            )
+        # MIS passes the original delimiter indices to the forward.
+        return sum(extend_logprob_start_len <= i < extend_input_len for i in positions)
 
     def _scoring_positions(self, req: Req):
         """Position-based scoring readout indices for a prefill-only request, else None.
@@ -435,7 +441,8 @@ class SchedulerLogprobResultProcessor:
         # Only add input logprobs if there are input tokens to process
         # Note: For prefill-only requests with default logprob_start_len, this will be 0,
         # meaning we only compute output logprobs (which is the intended behavior)
-        if num_input_logprobs > 0:
+        # A last chunk without scoring positions still finalizes the earlier chunks'.
+        if num_input_logprobs > 0 or req.input_token_logprobs is not None:
             self.add_input_logprob_return_values(
                 i,
                 req,
