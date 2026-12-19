@@ -106,7 +106,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import (
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
+        handle_flashinfer_autotune_mode,
         validate_experimental_sgl_marlin,
+        validate_flashinfer_autotune_mode_post_moe,
         validate_metrics_server_port,
         validate_prefill_decode_interval,
         validate_response_store,
@@ -114,6 +116,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_uocr_document_config,
     )
 
+    run_hook(handle_flashinfer_autotune_mode, server_args)
     run_hook(validate_prefill_decode_interval, server_args)
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
@@ -370,6 +373,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 
     run_hook(handle_speculative_decoding, server_args)
+    run_hook(validate_flashinfer_autotune_mode_post_moe, server_args)
     run_post_process_pass(server_args, resolve_ascend_ops_speculative_draft)
 
     from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
