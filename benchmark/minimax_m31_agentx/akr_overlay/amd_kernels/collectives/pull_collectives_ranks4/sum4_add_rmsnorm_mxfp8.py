@@ -458,7 +458,7 @@ def _pre_rowq_ptrs_int8(tx, lane, wave, row, arg_srcs, rr, wr, resr, slab_cm: in
 def compile_sum4_ptrs_int8_add_rmsnorm_mxfp8(slab_cm: int | None = None):
     import os as _os
     if slab_cm is None:
-        slab_cm = int(_os.getenv("M31_V18_RS_SUM_CM", "0"))
+        slab_cm = int(_os.getenv("M31_V18_RS_SUM_CM", "2"))
     SCM = slab_cm
     name = f"sum4_ptrs_int8_cm{SCM}_add_rmsnorm_mxfp8_rowmajor_h6144_ranks4"
 

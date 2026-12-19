@@ -10,7 +10,7 @@ from .shared_quant import shared_quant
 # the one-launch MXFP4 + MXFP8 input quant wins at these rows only in the reduced (summed) mode
 SHARED_QUANT_REDUCED_ONLY = (4032, 4096)
 # first row of the combined routed / shared launch (below it the small-tile host folds the shared tiles in)
-SHARED_PERSISTENT_FROM = int(_v11_os.getenv("M31_V11_PERSISTENT_FROM", "449"))
+SHARED_PERSISTENT_FROM = int(_v11_os.getenv("M31_V11_PERSISTENT_FROM", "513"))
 
 # One side stream per device (``shared_parallel_for``), shared by every layer's SharedWeights: torch's caching
 # allocator keeps one block pool per stream, and per-layer streams hold ~20 GiB of shared-expert outputs per rank

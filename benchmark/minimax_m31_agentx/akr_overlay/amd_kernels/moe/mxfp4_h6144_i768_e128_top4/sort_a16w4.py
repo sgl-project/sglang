@@ -27,16 +27,17 @@ SORT_TOKEN_TIERS = (64, 128, 192, 256, 384, 448, 512, 640, 768)
 @functools.cache
 @launcher
 def compile_a16w4_sort(
-    *, E: int, topk: int, block_m: int, max_tokens: int, rank: bool = True
+    *, E: int, topk: int, block_m: int, max_tokens: int, rank: bool = True, pair_meta: bool = False
 ):
     """Histogram, padded-count scan and placement, with no cross-CTA state."""
     assert E == 128
     assert (block_m & (block_m - 1)) == 0
+    assert (not pair_meta) or block_m == 32
     threads = 512 if max_tokens >= 256 else 256
     assert threads >= E
     bm_shift = block_m.bit_length() - 1
     PPT = (max_tokens * topk + threads - 1) // threads
-    tag = f"e{E}_top{topk}_bm{block_m}_ppt{PPT}_t{threads}" + ("_rank" if rank else "")
+    tag = f"e{E}_top{topk}_bm{block_m}_ppt{PPT}_t{threads}" + ("_rank" if rank else "") + ("_pm" if pair_meta else "")
     COUNT = E + threads * PPT if rank else E
     CURSOR = E if rank else E + threads * PPT
     MS = max_sorted_rows(max_tokens, E, topk, block_m)
@@ -140,6 +141,58 @@ def compile_a16w4_sort(
                     scan[0][e_t] = start if const_expr(rank) else end
                     if const_expr(not rank):
                         cursor[e_t] = start
+                if const_expr(pair_meta):
+                    mb0 = pair_start >> bm_shift
+                    mb1 = (pair_start + p0) >> bm_shift
+                    n4_0 = (c0 + 15) >> 6
+                    rem0 = c0 & 63
+                    n3_0 = ((rem0 >= 33) & (rem0 <= 48)).select(fx.Int32(1), fx.Int32(0))
+                    n2_0 = ((rem0 >= 17) & (rem0 <= 32)).select(fx.Int32(1), fx.Int32(0))
+                    n1_0 = ((rem0 >= 1) & (rem0 <= 16)).select(fx.Int32(1), fx.Int32(0))
+                    n4_1 = (c1 + 15) >> 6
+                    rem1 = c1 & 63
+                    n3_1 = ((rem1 >= 33) & (rem1 <= 48)).select(fx.Int32(1), fx.Int32(0))
+                    n2_1 = ((rem1 >= 17) & (rem1 <= 32)).select(fx.Int32(1), fx.Int32(0))
+                    n1_1 = ((rem1 >= 1) & (rem1 <= 16)).select(fx.Int32(1), fx.Int32(0))
+                    pcnt = (n4_0 + n4_1) | ((n3_0 + n3_1) << 8) | ((n2_0 + n2_1) << 16) | ((n1_0 + n1_1) << 24)
+                    pend = wave_incl_scan_i32(pcnt)
+                    pstart = pend - pcnt
+                    ptot = fx.Int32(fx.rocdl.readlane(T.i32, pend, fx.Int32(63)))
+                    tot4 = ptot & 0xFF
+                    tot3 = (ptot >> 8) & 0xFF
+                    tot2 = (ptot >> 16) & 0xFF
+                    tot1 = (ptot >> 24) & 0xFF
+                    off4 = fx.Int32(0)
+                    off3 = tot4
+                    off2 = off3 + tot3
+                    off1 = off2 + tot2
+                    total_pairs = off1 + tot1
+                    s4_0 = pstart & 0xFF
+                    s3_0 = (pstart >> 8) & 0xFF
+                    s2_0 = (pstart >> 16) & 0xFF
+                    s1_0 = (pstart >> 24) & 0xFF
+                    s4_1 = s4_0 + n4_0
+                    s3_1 = s3_0 + n3_0
+                    s2_1 = s2_0 + n2_0
+                    s1_1 = s1_0 + n1_0
+                    for ej, mbj, n4j, n3j, n2j, n1j, s4j, s3j, s2j, s1j in (
+                        (lane * 2, mb0, n4_0, n3_0, n2_0, n1_0, s4_0, s3_0, s2_0, s1_0),
+                        (lane * 2 + 1, mb1, n4_1, n3_1, n2_1, n1_1, s4_1, s3_1, s2_1, s1_1),
+                    ):
+                        k4 = fx.Int32(0)
+                        while k4 < n4j:
+                            blk[off4 + s4j + k4] = ej | ((mbj + k4 * 2) << 8) | fx.Int32(4 << 20)
+                            k4 = k4 + fx.Int32(1)
+                        tail_mb = mbj + n4j * 2
+                        if n3j != 0:
+                            blk[off3 + s3j] = ej | (tail_mb << 8) | fx.Int32(3 << 20)
+                        if n2j != 0:
+                            blk[off2 + s2j] = ej | (tail_mb << 8) | fx.Int32(2 << 20)
+                        if n1j != 0:
+                            blk[off1 + s1j] = ej | (tail_mb << 8) | fx.Int32(1 << 20)
+                    if lane == 63:
+                        num_valid[1] = total_pairs
+                        smem.nvs.ptr[1] = total_pairs
                 if lane == 63:
                     num_valid[0] = pair_end
                     smem.nvs.ptr[0] = pair_end
@@ -157,8 +210,9 @@ def compile_a16w4_sort(
                 r = valid.select(rows[k], fx.Int32(MS))
                 tab[r] = ((p // topk) & 0x00FFFFFF) | ((p % topk) << 24)
                 tab[r + TAB] = w.bitcast(fx.Int32)
-                first = valid & ((r & (block_m - 1)) == 0)
-                blk[first.select(r >> bm_shift, fx.Int32(threads + k * threads) + tx)] = e
+                if const_expr(not pair_meta):
+                    first = valid & ((r & (block_m - 1)) == 0)
+                    blk[first.select(r >> bm_shift, fx.Int32(threads + k * threads) + tx)] = e
             fx.gpu.barrier()
 
             tiles = []
@@ -166,7 +220,8 @@ def compile_a16w4_sort(
                 t = tx + j * threads
                 tiles.append((t, lds_load16(t), lds_load16(t + CH * threads)))
             blk_e = fx.Int32(blk[tx])
-            buffer_ops.buffer_store(blk_e, e_r, tx, mask=tx < (nv >> bm_shift), cache_modifier=1)
+            n_e_out = fx.Int32(smem.nvs.ptr[1]) if const_expr(pair_meta) else (nv >> bm_shift)
+            buffer_ops.buffer_store(blk_e, e_r, tx, mask=tx < n_e_out, cache_modifier=1)
             for t, vi, vw in tiles:
                 in_rows = t * 4 < nv
                 buffer_ops.buffer_store(vi, ids_r, t * 4, mask=in_rows, cache_modifier=1)
@@ -191,7 +246,7 @@ def compile_a16w4_sort(
     return launch_sort_pairs_mxfp4_a16w4
 
 
-def moe_sort_a16w4(topk_ids, topk_weights, E, block_m, *, rank=None):
+def moe_sort_a16w4(topk_ids, topk_weights, E, block_m, *, rank=None, pair_meta=False):
     n_tokens, topk = topk_ids.shape
     if rank is None:
         rank = n_tokens >= SORT_RANK_FROM
@@ -200,11 +255,11 @@ def moe_sort_a16w4(topk_ids, topk_weights, E, block_m, *, rank=None):
     sorted_ids = torch.empty(ms, dtype=torch.int32, device=dev)
     sorted_w = torch.empty(ms, dtype=torch.float32, device=dev)
     sorted_eids = torch.empty(ms // block_m, dtype=torch.int32, device=dev)
-    num_valid = torch.empty(1, dtype=torch.int32, device=dev)
+    num_valid = torch.empty(2, dtype=torch.int32, device=dev)
     assert n_tokens <= 768, f"sort_a16w4 supports n_tokens <= 768, got {n_tokens}"
     launch = compile_a16w4_sort(
         E=E, topk=topk, block_m=block_m,
-        max_tokens=next(t for t in SORT_TOKEN_TIERS if n_tokens <= t), rank=rank,
+        max_tokens=next(t for t in SORT_TOKEN_TIERS if n_tokens <= t), rank=rank, pair_meta=pair_meta,
     )
     _run_compiled(
         launch,

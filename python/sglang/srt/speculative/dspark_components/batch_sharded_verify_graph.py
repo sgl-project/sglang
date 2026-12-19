@@ -66,9 +66,15 @@ class LocalVerifyGraphs:
         self.lens = torch.zeros(m, device=device, dtype=torch.int32)
         self.bonus = torch.zeros(m, device=device, dtype=torch.int64)
         self._expose_probs = os.getenv("M31_V12_REUSE_PROBS", "1") != "0"
+        self._zero_copy_tp = os.getenv("M31_V18_ZERO_COPY_TP", "1") != "0"
+        self._tp_views: dict[tuple[int, int], torch.Tensor] = {}
         self.target_probs = (
-            torch.zeros((m, self.stride, self.vocab), device=device, dtype=torch.float32)
-            if self._expose_probs else None
+            None
+            if self._zero_copy_tp
+            else (
+                torch.zeros((m, self.stride, self.vocab), device=device, dtype=torch.float32)
+                if self._expose_probs else None
+            )
         )
 
     def split_key(self, bs: int) -> int:
@@ -97,7 +103,7 @@ class LocalVerifyGraphs:
             facts=SamplingFacts(need_top_p=True),
         )
         prepared_tp = None
-        if self.target_probs is not None:
+        if self._expose_probs:
             from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
             prepared_tp = build_speculative_verify_target_probs(
                 next_token_logits=self.target[: nb * self.stride],
@@ -107,7 +113,8 @@ class LocalVerifyGraphs:
                 max_top_k=None,
                 uniform_top_k_value=None,
             )
-            self.target_probs[:nb].copy_(prepared_tp)
+            if (not self._zero_copy_tp) and self.target_probs is not None:
+                self.target_probs[:nb].copy_(prepared_tp)
         lengths, bonus, _ = accept_sampling_triton(
             candidates=self.ids[:nb],
             target_logits=self.target[: nb * self.stride],
@@ -123,6 +130,7 @@ class LocalVerifyGraphs:
         )
         self.lens[:nb].copy_(lengths)
         self.bonus[:nb].copy_(bonus)
+        return prepared_tp
 
     def capture(self):
         bounds = self.bucket_bounds()
@@ -139,9 +147,11 @@ class LocalVerifyGraphs:
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=self.pool, stream=stream):
-                self._local(bs, nb)
+                tp_out = self._local(bs, nb)
             current.wait_stream(stream)
             self.graphs[key] = graph
+            if self._zero_copy_tp and tp_out is not None:
+                self._tp_views[key] = tp_out
 
     def can_run(self, *, candidates, target_logits, draft_block, sampling_info, gamma, target_shard=False):
         bs = candidates.shape[0]
@@ -209,5 +219,8 @@ class LocalVerifyGraphs:
                 final,
             ],
         )
-        self.graphs[self.bucket_key(bs)].replay()
+        key = self.bucket_key(bs)
+        if self._zero_copy_tp:
+            self.target_probs = self._tp_views.get(key)
+        self.graphs[key].replay()
         return self.lens[:n], self.bonus[:n]

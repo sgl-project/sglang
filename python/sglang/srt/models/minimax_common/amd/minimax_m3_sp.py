@@ -290,7 +290,7 @@ def _project(codes, scales, weights):
     )
 
 
-def _dense(mlp, q, s):
+def _dense(mlp, q, s, between=None):
     from amd_kernels.gemm.mxfp8_common.gemm import mxfp8_linear
 
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
@@ -300,6 +300,8 @@ def _dense(mlp, q, s):
     x = swiglu_no_interleaved_with_alpha_and_limit(
         _project(q, s, mlp._m31_sp_up), mlp.swiglu_alpha, mlp.swiglu_limit
     )
+    if between is not None:
+        between()
     return mxfp8_linear(x, *mlp._m31_sp_down)
 
 
@@ -587,15 +589,22 @@ class Prefill:
 
         n_lanes = len(cuts)
         lanes = self.quad if n_lanes == 4 else (self.tri if n_lanes == 3 else self.dual)
-        default_shift = "1" if n_lanes >= 3 else "2"
-        shift = max(0, min(4, int(os.getenv("M31_V5_SP_SHIFT", os.getenv("M31_V4_SP_PHASE_SHIFT", default_shift)))))
+        dbo6 = (
+            os.getenv("M31_V18_SP_DBO6", "1") != "0"
+            and n_lanes == 2
+            and all((s.stop - s.start) > 4096 for s in cuts)
+        )
+        dbo6_attn = dbo6 and (os.getenv("M31_V18_SP_DBO6_ATTN", "0") != "0")
+        dbo6_moe = dbo6 and (os.getenv("M31_V18_SP_DBO6_MOE", "1") != "0")
+        default_shift = "4" if (dbo6_attn and dbo6_moe) else ("3" if (dbo6_attn or dbo6_moe) else ("1" if n_lanes >= 3 else "2"))
+        shift = max(0, min(5, int(os.getenv("M31_V5_SP_SHIFT", os.getenv("M31_V4_SP_PHASE_SHIFT", default_shift)))))
         use_pack_out = os.getenv("M31_V6_SP_PACK_OUT", "1") != "0"
-        if ("full_dbo", n_lanes, shift, use_pack_out) not in self.seen:
+        if ("full_dbo", n_lanes, shift, use_pack_out, dbo6) not in self.seen:
             logger.info(
-                "M31_V6_SP_FULL_DBO active lanes=%d tokens=%d cuts=%s shift=%d pack_out=%s",
-                n_lanes, len(x), tuple(s.stop - s.start for s in cuts), shift, use_pack_out,
+                "M31_V6_SP_FULL_DBO active lanes=%d tokens=%d cuts=%s shift=%d pack_out=%s dbo6=%s",
+                n_lanes, len(x), tuple(s.stop - s.start for s in cuts), shift, use_pack_out, dbo6,
             )
-            self.seen.add(("full_dbo", n_lanes, shift, use_pack_out))
+            self.seen.add(("full_dbo", n_lanes, shift, use_pack_out, dbo6))
         stream = torch.cuda.current_stream(x.device)
         aux = AuxHiddenStateList()
         captures = set(model.layers_to_capture)
@@ -637,6 +646,8 @@ class Prefill:
                         qkv = attn._fused_qkv_index
                         projected = _project(*pair, (qkv.weight, qkv.weight_scale_inv))[:n_i]
                         prepared = attn.forward_prepare(pos_i, None, fb_i, sp_qkv=projected)
+                        if dbo6_attn:
+                            switch()
                         send_buf = None
                         if use_pack_out and n_i >= 1024:
                             send_buf = torch.empty((padded_i, 2112), dtype=torch.uint8, device=x.device)
@@ -663,11 +674,14 @@ class Prefill:
                         if layer.is_layer_sparse:
                             weights = mlp._mxfp4_weights
                             features, res = ph.attention_moe(*args, weights, **kw)
-                            partial = mlp._mxfp4_moe(features, weights, return_partials=True)
+                            partial = mlp._mxfp4_moe(
+                                features, weights, return_partials=True,
+                                between=(switch if dbo6_moe else None),
+                            )
                             del features
                         else:
                             q, s, res = ph.attention_dense(*args, **kw)
-                            partial = _dense(mlp, q, s)
+                            partial = _dense(mlp, q, s, between=(switch if dbo6_moe else None))
                             del q, s
                         del out_i, handoff_in, send_buf
                         last = li + 1 == model.end_layer

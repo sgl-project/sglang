@@ -217,7 +217,7 @@ class IndexSplit4RankOwned(IndexSplit4):
 
         super().__init__(rank, group, device, max_rows, max_width)
         self.query_len = query_len  # 1 + the draft length
-        nbytes = min(max_rows, decode_score.TK_MAX_ROWS) * max_width * 4
+        nbytes = max(256, min(max_rows, decode_score.TK_MAX_ROWS) * max_width * 4)
         ptr, handle = hip_ipc.allocate_shared_buffer_and_handle(nbytes)
         peers = _exchange(handle, rank, group)
         self.mark_ptrs = [ptr if r == rank else hip_ipc.open_mem_handle(peers[r]) for r in range(WORLD)]

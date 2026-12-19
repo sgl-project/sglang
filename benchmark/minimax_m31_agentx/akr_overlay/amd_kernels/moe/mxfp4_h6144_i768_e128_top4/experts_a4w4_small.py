@@ -51,7 +51,17 @@ def a4w4_experts(x_quant, w13, w2, scales, topk_weights, topk_ids, *, shared, kw
     else:
         from .gemm1_a4w4_small import compile_gemm1_shared_first
         from .gemm2_a4w4_small import compile_gemm2_shared_first as get_gemm2_sf
-        ids, wt, eids, nv = moe_sort_a16w4(topk_ids, topk_weights, 128, bm)
+        _fused_min_s = 129 if os.getenv("M31_V16_FUSED_BM32_256", "1") != "0" else 257
+        _sh_tn_s = shared_g2_columns_for(n)
+        _use_compact_pm = (
+            _ENABLE_V16_FUSED_MOE
+            and kw == 4 and tn == 256 and _sh_tn_s == 256
+            and _fused_min_s <= n <= 512 and bm == 32
+            and os.getenv("M31_V18_MOE_PAIR", "1") != "0"
+            and os.getenv("M31_V18_MOE_COMPACT_PAIR", "1") != "0"
+            and os.getenv("M31_V18_MOE_WCM", "2") != "cond"
+        )
+        ids, wt, eids, nv = moe_sort_a16w4(topk_ids, topk_weights, 128, bm, pair_meta=_use_compact_pm)
         rows = ids.numel()
 
     q = torch.empty((rows, 384), device=xq.device, dtype=torch.uint8)

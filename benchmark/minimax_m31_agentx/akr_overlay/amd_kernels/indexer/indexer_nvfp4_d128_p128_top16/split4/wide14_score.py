@@ -107,7 +107,7 @@ UNIT_MAX = 208
 HALF_MAX = 400
 # the fused top-k (one waiting workgroup per row, the standalone four-wave selector's body) up to this many rows: the
 # waiting workgroups slow the call as their count grows (128K M 40-128 -0.7..-1.0 us vs two launches)
-TK_MAX_ROWS = int(os.getenv("M31_V16_TK_MAX_ROWS", "768"))
+TK_MAX_ROWS = int(os.getenv("M31_V16_TK_MAX_ROWS", "0"))
 TK_MAX_WGS = int(os.getenv("M31_V16_TK_MAX_WGS", "255"))
 # the fused tail's empty score word: a signaling-NaN payload, which no scorer arithmetic writes (MFMA, max and select
 # give quiet NaNs at most)

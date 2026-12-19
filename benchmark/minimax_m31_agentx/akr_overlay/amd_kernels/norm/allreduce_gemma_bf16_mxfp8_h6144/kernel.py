@@ -51,7 +51,7 @@ def compile_allreduce_gemma_bf16_mxfp8(rpw: int, shuffled: bool, quantized: bool
     R = rpw
     name = (f"allreduce_gemma_bf16_{'mxfp8' if quantized else 'out'}_{'tiled' if shuffled else 'rowmajor'}_h6144_r{R}"
             + ("_owner" if owner else "")
-            + ("_p1i8" if use_int8_p1 else ""))
+            + ("_p1i8" if use_int8_p1 else "") + "_sc1")
 
     @fx.struct
     class Shared:
@@ -98,7 +98,7 @@ def compile_allreduce_gemma_bf16_mxfp8(rpw: int, shuffled: bool, quantized: bool
             reducer = grp == 0
             puller = grp != 0
             cr = buffer_ops.create_buffer_resource_from_addr(arg_cnt, num_records_bytes=MAX_ROWS * 4)
-            e = fx.Int32(buffer_ops.buffer_load(cr, row0, vec_width=1, dtype=fx.Int32, is_scalar=True)) + 1
+            e = fx.Int32(buffer_ops.buffer_load(cr, row0, vec_width=1, dtype=fx.Int32, cache_modifier=0x10)) + 1
             xs = load_ptrs(arg_xs)
             nb = H * 2
             off = tx * 4
@@ -341,7 +341,7 @@ def compile_allreduce_gemma_bf16_mxfp8(rpw: int, shuffled: bool, quantized: bool
                         tail(bf16x8(xv_pack), row, None, part)
                     fx.rocdl.s_waitcnt(lgkmcnt=0)
                     fx.gpu.barrier()
-            buffer_ops.buffer_store(e, cr, row0, mask=tx == 0)
+            buffer_ops.buffer_store(e, cr, row0, mask=tx == 0, cache_modifier=0x10)
 
     @flyc.jit
     def launch_allreduce_gemma_bf16_mxfp8(

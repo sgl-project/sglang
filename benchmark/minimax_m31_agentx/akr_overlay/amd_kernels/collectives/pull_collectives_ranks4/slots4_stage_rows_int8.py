@@ -30,9 +30,9 @@ TINY_F32 = 1.17549435e-38
 
 def compile_slots4_stage_rows_int8(wgs: int | None = None, load_cm: int | None = None):
     if wgs is None:
-        wgs = int(os.getenv("M31_V18_RS_STAGE_WGS", "256"))
+        wgs = int(os.getenv("M31_V18_RS_STAGE_WGS", "512"))
     if load_cm is None:
-        load_cm = int(os.getenv("M31_V18_RS_STAGE_CM", "0"))
+        load_cm = int(os.getenv("M31_V18_RS_STAGE_CM", "2"))
     WGS = wgs
     LCM = load_cm
     name = f"slots4_shared_stage_rows_int8_w{WGS}_cm{LCM}_h6144_ranks4"

@@ -46,20 +46,12 @@ class _DevicePointer:
 
 
 def _alloc_pool(nbytes: int, device: torch.device) -> tuple[int, bytes, torch.Tensor]:
-    """A hipMalloc pool (coarse-grained, freed by collective close) -> (pointer, IPC handle bytes, the pool as a uint8 tensor)."""
-    hip = _hip()
-    ptr = ctypes.c_void_p()
+    """Uncached IPC pool (freed by collective close) so eager materialize_published never hits stale clean L2 lines."""
     with torch.cuda.device(device):
-        rc = hip.hipMalloc(ctypes.byref(ptr), nbytes)
-    assert rc == 0, f"hipMalloc({nbytes}) failed: {rc}"
-    handle = _IpcHandle()
-    rc = hip.hipIpcGetMemHandle(ctypes.byref(handle), ptr)
-    assert rc == 0, f"hipIpcGetMemHandle failed: {rc}"
-    pool = torch.as_tensor(_DevicePointer(ptr.value, nbytes), device=device)
-    assert pool.data_ptr() == ptr.value
-    # the raw 64 bytes (a c_char field reads back only up to its first NUL)
-    raw = ctypes.string_at(ctypes.addressof(handle), ctypes.sizeof(handle))
-    return ptr.value, raw, pool
+        ptr, raw = ops.allocate_shared_buffer_and_handle(nbytes)
+    pool = torch.as_tensor(_DevicePointer(ptr, nbytes), device=device)
+    assert pool.data_ptr() == ptr
+    return ptr, raw, pool
 
 
 def _open_pool(handle: bytes, device: torch.device) -> int:

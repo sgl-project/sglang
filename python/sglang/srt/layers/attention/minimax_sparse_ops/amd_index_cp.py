@@ -255,9 +255,9 @@ class IndexStep:
         if (
             os.getenv("M31_SEVEN_TOPK", "1") != "0"
             and (
-                (self.cp.query_len == 8 and 24 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "768")))
-                or (self.cp.query_len == 4 and 4 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "768")))
-                or (self.cp.query_len == 8 and self.rows in (8, 16))
+                (self.cp.query_len == 8 and 24 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "0")))
+                or (self.cp.query_len == 4 and 4 <= self.rows <= int(os.getenv("M31_V16_TK_MAX_ROWS", "0")))
+                or (self.cp.query_len == 8 and self.rows in (8, 16) and int(os.getenv("M31_V16_TK_MAX_ROWS", "0")) > 0)
             )
             and 0 < self.width <= self.cp.max_width
             and self.width <= 16384

@@ -180,17 +180,30 @@ def compile_fused_bm32(
     pf2_r1: int = 2,
     pf2_r2: int = 2,
     w_cm: int = 2,
+    ws_cm: int = 2,
+    sh_cm: int = 0,
+    inc_bb: bool = True,
+    pair_mb: bool = True,
+    compact_pair: bool = True,
+    pf2_pair: bool = True,
+    lds48: bool = True,
     out_cm: int = 1,
     dyn_skip: bool = True,
     nb_outer: bool = False,
     wcm_mode: str = "fixed",
 ):
     assert bm in (16, 32) and sh_bm == 32
+    use_cp = bool(compact_pair and pair_mb and dyn_skip and bm == 32 and wcm_mode == "fixed")
+    use_lds48 = bool(lds48 and pair_mb and bm == 32)
     ds_tag = "_ds" if (dyn_skip and bm == 32) else ""
     nb_tag = "_nbo" if nb_outer else ""
     wm_tag = f"_{wcm_mode}" if wcm_mode != "fixed" else ""
-    name = f"m31_moe_fused_bm{bm}_sh{sh_bm}{ds_tag}{nb_tag}{wm_tag}_p{pf1_r1}{pf1_r2}{pf2_r1}{pf2_r2}_w{w_cm}_o{out_cm}_v18"
-    lds_bytes = 24576  # max(par2 24 KiB, D4 16 KiB) -> occ up to 4!
+    ib_tag = "_ib" if inc_bb else ""
+    pm_tag = ("_cpm" if use_cp else "_pm") if (pair_mb and bm == 32) else ""
+    pf_tag = "_pf2" if (pf2_pair and pair_mb and bm == 32) else ""
+    l_tag = "_l48" if use_lds48 else ""
+    name = f"m31_moe_fused_bm{bm}_sh{sh_bm}{ds_tag}{nb_tag}{wm_tag}{ib_tag}{pm_tag}{pf_tag}{l_tag}_p{pf1_r1}{pf1_r2}{pf2_r1}{pf2_r2}_w{w_cm}_ws{ws_cm}_sh{sh_cm}_o{out_cm}_v186"
+    lds_bytes = 49152 if use_lds48 else 24576  # 3*48=144 <= 160 KiB MI350X LDS/CU (0 occ loss at Occ=3)
 
     @fx.struct
     class Shared:
@@ -224,7 +237,7 @@ def compile_fused_bm32(
         q16_8 = q16 * 8
 
         def load_bb(k_idx):
-            return [[_load8_cm(wr, wd[ni][gu], k_idx * 2048, 256, cm=1) for gu in range_constexpr(2)] for ni in range_constexpr(2)]
+            return [[_load8_cm(wr, wd[ni][gu], k_idx * 2048, 256, cm=sh_cm) for gu in range_constexpr(2)] for ni in range_constexpr(2)]
 
         def load_sb(c2):
             return [buffer_ops.buffer_load(ws, swd[gu], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256) for gu in range_constexpr(2)]
@@ -235,11 +248,10 @@ def compile_fused_bm32(
         sb_cur, sb_nxt = load_sb(0), load_sb(1)
         sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(2)]
         for k in range_constexpr(12):
-            if const_expr(k > 0 and k % 4 == 0):
-                sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=(k // 4) * 16)) for mi in range_constexpr(2)]
-            bb = bb_cur
-            if const_expr(k + 1 < 12):
-                bb_cur = load_bb(k + 1)
+            if const_expr(not inc_bb):
+                bb = bb_cur
+                if const_expr(k + 1 < 12):
+                    bb_cur = load_bb(k + 1)
             if const_expr(k > 0 and k % 2 == 0):
                 sb_cur = sb_nxt
                 if const_expr((k // 2) + 1 < 6):
@@ -252,9 +264,14 @@ def compile_fused_bm32(
                 elif const_expr(k + 1 < 12):
                     aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, cm=0)
                 sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
+                if const_expr(k % 4 == 3 and k + 1 < 12):
+                    sa_v4[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=((k + 1) // 4) * 16))
                 for ni in range_constexpr(2):
                     for gu in range_constexpr(2):
-                        acc[mi][ni][gu] = _mfma_fp8_nat(aa_cur, bb[ni][gu], acc[mi][ni][gu], sa, sb[gu], (k % 2) * 2 + ni, True)
+                        b_op = bb_cur[ni][gu] if const_expr(inc_bb) else bb[ni][gu]
+                        acc[mi][ni][gu] = _mfma_fp8_nat(aa_cur, b_op, acc[mi][ni][gu], sa, sb[gu], (k % 2) * 2 + ni, True)
+                        if const_expr(inc_bb and mi == 1 and k + 1 < 12):
+                            bb_cur[ni][gu] = _load8_cm(wr, wd[ni][gu], (k + 1) * 2048, 256, cm=sh_cm)
                 if const_expr(mi == 0):
                     aa_cur = aa_step
 
@@ -293,12 +310,12 @@ def compile_fused_bm32(
     # ---------- Class 1: Routed GEMM1 (mr=1 and mr=2, SC1 stores + signal) ----------
     def _make_routed_g1(active_mr: int, pf: int, wcm: int = w_cm):
         @flyc.jit
-        def run_rg1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows):
+        def run_rg1(base, mb, nb, expert_in, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows):
             tx = fx.thread_idx.x
             lane, wave = tx % 64, tx // 64
             l16, q16 = lane % 16, lane // 16
             kk = wave
-            expert = fx.Int32(EIDS[mb])
+            expert = expert_in if const_expr(use_cp) else fx.Int32(EIDS[mb])
             col = nb * 32
             ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=m * (H // 2))
             sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=m * (H // 32))
@@ -325,7 +342,7 @@ def compile_fused_bm32(
                 return aa, bb
 
             def load_sb(c2):
-                return [buffer_ops.buffer_load(ws, swd[ni], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256)
+                return [buffer_ops.buffer_load(ws, swd[ni], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256, cache_modifier=ws_cm)
                         for ni in range_constexpr(2)]
 
             acc = [[[None] * 2 for _ in range(2)] for _ in range(active_mr)]
@@ -365,9 +382,6 @@ def compile_fused_bm32(
                 sb_cur, sb_nxt = load_sb(0), load_sb(1)
                 ring = [load_step(k) for k in range_constexpr(pf)]
                 for k in range_constexpr(12):
-                    if const_expr(k > 0 and k % 4 == 0):
-                        sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=(k // 4) * 16))
-                                 for mi in range_constexpr(2)]
                     if const_expr(k > 0 and k % 2 == 0):
                         sb_cur = sb_nxt
                         if const_expr((k // 2) + 1 < 6):
@@ -378,6 +392,8 @@ def compile_fused_bm32(
                     sb = sb_cur
                     for mi in range_constexpr(2):
                         sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
+                        if const_expr(k % 4 == 3 and k + 1 < 12):
+                            sa_v4[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=((k + 1) // 4) * 16))
                         for ni in range_constexpr(2):
                             for gu in range_constexpr(2):
                                 acc[mi][ni][gu] = _mfma_fp4_nat(aa[mi], bb[ni][gu], acc[mi][ni][gu], sa, sb[ni], (k % 2) * 2 + gu, True)
@@ -415,8 +431,203 @@ def compile_fused_bm32(
 
         return run_rg1
 
+    def _make_routed_g1_paired(active_mr: int, wcm: int = w_cm):
+        assert active_mr in (3, 4)
+
+        @flyc.jit
+        def run_rg1_p(base, mb, nb, expert_in, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows):
+            tx = fx.thread_idx.x
+            lane, wave = tx % 64, tx // 64
+            l16, q16 = lane % 16, lane // 16
+            kk = wave
+            expert = expert_in if const_expr(use_cp) else fx.Int32(EIDS[mb])
+            col = nb * 32
+            ar = buffer_ops.create_buffer_resource(A, max_size=False, num_records_bytes=m * (H // 2))
+            sr = buffer_ops.create_buffer_resource(AS, max_size=False, num_records_bytes=m * (H // 32))
+            wr = buffer_ops.create_buffer_resource(
+                W13, max_size=False, num_records_bytes=I * H,
+                base_byte_offset=fx.Int64(expert) * (I * H),
+            )
+            ws = buffer_ops.create_buffer_resource(WS13, max_size=False, num_records_bytes=E * I * (H // 16))
+            qr = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * (I // 2))
+            ss = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
+            wd0 = (((col // 16) * 2) * 48 * 1024 + q16 * 256 + l16 * 16) // 4 + kk * 12 * 256
+            swd0 = ((expert * 48 + col // 16) * 24) * 64 + q16 * 16 + l16 + kk * 6 * 64
+            q16_8 = q16 * 8
+
+            def load_w(k_idx):
+                return [[buffer_ops.buffer_load(
+                    wr, wd0, vec_width=4, dtype=fx.Int32,
+                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + k_idx * 1024, cache_modifier=wcm,
+                ) for gu in range_constexpr(2)] for ni in range_constexpr(2)]
+
+            def load_sb(c2):
+                return [buffer_ops.buffer_load(
+                    ws, swd0, vec_width=1, dtype=fx.Int32,
+                    soffset_bytes=ni * 6144 + c2 * 256, cache_modifier=ws_cm,
+                ) for ni in range_constexpr(2)]
+
+            # Issue W13[0..1] + S13[0..1] before IDS loads to overlap weight HBM latency with token lookup
+            bb_cur = load_w(0)
+            bb_nxt = load_w(1) if const_expr(pf2_pair) else None
+            sb_cur, sb_nxt = load_sb(0), load_sb(1)
+            tok = [fx.Int32(IDS[mb * bm + mi * 16 + l16]) & 0xFFFFFF for mi in range_constexpr(active_mr)]
+            ad = [(tok[mi] * (H // 2) + kk * 768 + q16 * 16) // 4 for mi in range_constexpr(active_mr)]
+            sd = [tok[mi] * 48 + kk * 12 for mi in range_constexpr(active_mr)]
+            aa_next0 = buffer_ops.buffer_load(ar, ad[0], vec_width=4, dtype=fx.Int32, soffset_bytes=0)
+            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0))
+                     for mi in range_constexpr(active_mr)]
+            acc = [[[None] * 2 for _ in range(2)] for _ in range(active_mr)]
+            for k in range_constexpr(12):
+                if const_expr(k > 0 and k % 2 == 0):
+                    sb_cur = sb_nxt
+                    if const_expr((k // 2) + 1 < 6):
+                        sb_nxt = load_sb((k // 2) + 1)
+                sb = sb_cur
+                aa_cur = aa_next0
+                for mi in range_constexpr(active_mr):
+                    if const_expr(mi + 1 < active_mr):
+                        aa_step = buffer_ops.buffer_load(ar, ad[mi + 1], vec_width=4, dtype=fx.Int32, soffset_bytes=k * 64)
+                    elif const_expr(k + 1 < 12):
+                        aa_next0 = buffer_ops.buffer_load(ar, ad[0], vec_width=4, dtype=fx.Int32, soffset_bytes=(k + 1) * 64)
+                    sa = _ubfe8(sa_v4[mi][k % 4], q16_8)
+                    if const_expr(k % 4 == 3 and k + 1 < 12):
+                        sa_v4[mi] = Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=((k + 1) // 4) * 16))
+                    for ni in range_constexpr(2):
+                        for gu in range_constexpr(2):
+                            acc[mi][ni][gu] = _mfma_fp4_nat(aa_cur, bb_cur[ni][gu], acc[mi][ni][gu], sa, sb[ni], (k % 2) * 2 + gu, True)
+                            if const_expr(pf2_pair and mi == active_mr - 1 and k + 2 < 12):
+                                bb_cur[ni][gu] = buffer_ops.buffer_load(
+                                    wr, wd0, vec_width=4, dtype=fx.Int32,
+                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 2) * 1024, cache_modifier=wcm,
+                                )
+                            elif const_expr((not pf2_pair) and mi == active_mr - 1 and k + 1 < 12):
+                                bb_cur[ni][gu] = buffer_ops.buffer_load(
+                                    wr, wd0, vec_width=4, dtype=fx.Int32,
+                                    soffset_bytes=(ni * 2 + gu) * (48 * 1024) + (k + 1) * 1024, cache_modifier=wcm,
+                                )
+                    if const_expr(mi + 1 < active_mr):
+                        aa_cur = aa_step
+                if const_expr(pf2_pair and k + 1 < 12):
+                    bb_cur, bb_nxt = bb_nxt, bb_cur
+
+            if const_expr(use_lds48):
+                # 1-Pass 4-Wave Parallel K-split Reduce (36/48 KiB LDS, bit-exact (((w0+w1)+w2)+w3))
+                for mi in range_constexpr(active_mr):
+                    if kk != mi:
+                        s_slot = mi * 3 + (kk < mi).select(kk, kk - 1)
+                        for ni in range_constexpr(2):
+                            for gu in range_constexpr(2):
+                                j = ni * 2 + gu
+                                llvm.StoreOp(_raw(acc[mi][ni][gu]), _lds_ptr(base, ((s_slot * 4 + j) * 64 + lane) * 16), alignment=16)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                for mi in range_constexpr(active_mr):
+                    if kk == mi:
+                        vals_m = []
+                        for ni in range_constexpr(2):
+                            for gu in range_constexpr(2):
+                                j = ni * 2 + gu
+                                w_terms = []
+                                for kw_i in range_constexpr(4):
+                                    if const_expr(kw_i == mi):
+                                        w_terms.append(Vec(acc[mi][ni][gu]))
+                                    else:
+                                        s_k = mi * 3 + (kw_i if kw_i < mi else kw_i - 1)
+                                        w_terms.append(Vec(llvm.load(
+                                            T.vec(4, T.f32),
+                                            _lds_ptr(base, ((s_k * 4 + j) * 64 + lane) * 16),
+                                            alignment=16,
+                                        )))
+                                vals_m.append(((w_terms[0] + w_terms[1]) + w_terms[2]) + w_terms[3])
+                        _swiglu_quant_store_routed_sc1(vals_m, mb * bm + mi * 16, col, l16, q16, tok[mi], m, qr, ss)
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                fx.gpu.barrier()
+                if tx == 0:
+                    global_atomic_add_agent(ready_base + fx.Int64(mb) * READY_STRIDE, 1)
+            else:
+                # 2-Pass 24 KiB LDS fallback
+                flat0 = [acc[mi][ni][gu] for mi in range(2) for ni in range(2) for gu in range(2)]
+                if kk != 0:
+                    s0 = kk - 1
+                    for j in range_constexpr(4):
+                        llvm.StoreOp(_raw(flat0[j]), _lds_ptr(base, ((s0 * 4 + j) * 64 + lane) * 16), alignment=16)
+                if kk != 1:
+                    s1 = 3 + (kk < 1).select(kk, kk - 1)
+                    for j in range_constexpr(4):
+                        llvm.StoreOp(_raw(flat0[4 + j]), _lds_ptr(base, ((s1 * 4 + j) * 64 + lane) * 16), alignment=16)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                if kk == 0:
+                    vals0 = [Vec(flat0[j]) for j in range_constexpr(4)]
+                    for k_w in range_constexpr(1, 4):
+                        for j in range_constexpr(4):
+                            other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, (((k_w - 1) * 4 + j) * 64 + lane) * 16), alignment=16))
+                            vals0[j] = vals0[j] + other
+                    _swiglu_quant_store_routed_sc1(vals0, mb * bm, col, l16, q16, tok[0], m, qr, ss)
+                if kk == 1:
+                    vals1 = []
+                    for j in range_constexpr(4):
+                        t0 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((3 * 4 + j) * 64 + lane) * 16), alignment=16))
+                        t1 = Vec(flat0[4 + j])
+                        t2 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((4 * 4 + j) * 64 + lane) * 16), alignment=16))
+                        t3 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((5 * 4 + j) * 64 + lane) * 16), alignment=16))
+                        vals1.append(((t0 + t1) + t2) + t3)
+                    _swiglu_quant_store_routed_sc1(vals1, mb * bm + 16, col, l16, q16, tok[1], m, qr, ss)
+                fx.gpu.barrier()
+                if const_expr(active_mr == 3):
+                    flat2 = [acc[2][ni][gu] for ni in range(2) for gu in range(2)]
+                    if kk != 0:
+                        for j in range_constexpr(4):
+                            llvm.StoreOp(_raw(flat2[j]), _lds_ptr(base, (((wave - 1) * 4 + j) * 64 + lane) * 16), alignment=16)
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    fx.gpu.barrier()
+                    if kk == 0:
+                        vals2 = [Vec(v) for v in flat2]
+                        for k_w in range_constexpr(1, 4):
+                            for j in range_constexpr(4):
+                                other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, (((k_w - 1) * 4 + j) * 64 + lane) * 16), alignment=16))
+                                vals2[j] = vals2[j] + other
+                        _swiglu_quant_store_routed_sc1(vals2, mb * bm + 32, col, l16, q16, tok[2], m, qr, ss)
+                else:
+                    flat2 = [acc[mi][ni][gu] for mi in range(2, 4) for ni in range(2) for gu in range(2)]
+                    if kk != 0:
+                        s0b = kk - 1
+                        for j in range_constexpr(4):
+                            llvm.StoreOp(_raw(flat2[j]), _lds_ptr(base, ((s0b * 4 + j) * 64 + lane) * 16), alignment=16)
+                    if kk != 1:
+                        s1b = 3 + (kk < 1).select(kk, kk - 1)
+                        for j in range_constexpr(4):
+                            llvm.StoreOp(_raw(flat2[4 + j]), _lds_ptr(base, ((s1b * 4 + j) * 64 + lane) * 16), alignment=16)
+                    fx.rocdl.s_waitcnt(lgkmcnt=0)
+                    fx.gpu.barrier()
+                    if kk == 0:
+                        vals2 = [Vec(flat2[j]) for j in range_constexpr(4)]
+                        for k_w in range_constexpr(1, 4):
+                            for j in range_constexpr(4):
+                                other = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, (((k_w - 1) * 4 + j) * 64 + lane) * 16), alignment=16))
+                                vals2[j] = vals2[j] + other
+                        _swiglu_quant_store_routed_sc1(vals2, mb * bm + 32, col, l16, q16, tok[2], m, qr, ss)
+                    if kk == 1:
+                        vals3 = []
+                        for j in range_constexpr(4):
+                            t0 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((3 * 4 + j) * 64 + lane) * 16), alignment=16))
+                            t1 = Vec(flat2[4 + j])
+                            t2 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((4 * 4 + j) * 64 + lane) * 16), alignment=16))
+                            t3 = Vec(llvm.load(T.vec(4, T.f32), _lds_ptr(base, ((5 * 4 + j) * 64 + lane) * 16), alignment=16))
+                            vals3.append(((t0 + t1) + t2) + t3)
+                        _swiglu_quant_store_routed_sc1(vals3, mb * bm + 48, col, l16, q16, tok[3], m, qr, ss)
+                fx.rocdl.s_waitcnt(vmcnt=0)
+                fx.gpu.barrier()
+                if tx == 0:
+                    global_atomic_add_agent(ready_base + fx.Int64(mb) * READY_STRIDE, 1)
+
+        return run_rg1_p
+
     run_rg1_r1 = _make_routed_g1(1, pf1_r1, w_cm)
     run_rg1_r2 = _make_routed_g1(2, pf1_r2, w_cm) if bm == 32 else None
+    run_rg1_r3 = _make_routed_g1_paired(3, w_cm) if (pair_mb and bm == 32) else None
+    run_rg1_r4 = _make_routed_g1_paired(4, w_cm) if (pair_mb and bm == 32) else None
     run_rg1_r1_c0 = _make_routed_g1(1, pf1_r1, 0) if wcm_mode == "cond" else None
     run_rg1_r2_c0 = _make_routed_g1(2, pf1_r2, 0) if (wcm_mode == "cond" and bm == 32) else None
 
@@ -446,7 +657,7 @@ def compile_fused_bm32(
         # Pre-wait weight & scale streaming (0 touches to Q8/S8!)
         sb_all = [[buffer_ops.buffer_load(sw, swd_u[jp], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256)
                    for jp in range_constexpr(2)] for c2 in range_constexpr(3)]
-        bb_cur = [_load8_cm(wr, wd[j], 0, 256, 1) for j in range_constexpr(4)]
+        bb_cur = [_load8_cm(wr, wd[j], 0, 256, sh_cm) for j in range_constexpr(4)]
         wait_ready_from(sh_addr, 24, 24, got0)
         sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=4, dtype=fx.Int32, soffset_bytes=0)) for mi in range_constexpr(2)]
         sa_v2 = [Vec(buffer_ops.buffer_load(sr, sd[mi], vec_width=2, dtype=fx.Int32, soffset_bytes=16)) for mi in range_constexpr(2)]
@@ -454,9 +665,10 @@ def compile_fused_bm32(
         acc = [[None] * 4 for _ in range(2)]
         aa_next0 = _load8_cm(ar, ad[0], 0, 16, 0)
         for k in range_constexpr(6):
-            bb = bb_cur
-            if const_expr(k + 1 < 6):
-                bb_cur = [_load8_cm(wr, wd[j], (k + 1) * 2048, 256, 1) for j in range_constexpr(4)]
+            if const_expr(not inc_bb):
+                bb = bb_cur
+                if const_expr(k + 1 < 6):
+                    bb_cur = [_load8_cm(wr, wd[j], (k + 1) * 2048, 256, sh_cm) for j in range_constexpr(4)]
             sb_cur = sb_all[k // 2]
             aa_cur = aa_next0
             for mi in range_constexpr(2):
@@ -466,7 +678,10 @@ def compile_fused_bm32(
                     aa_next0 = _load8_cm(ar, ad[0], (k + 1) * 128, 16, 0)
                 sa_m = _ubfe8(sa_words[mi][k], q16_8)
                 for j in range_constexpr(4):
-                    acc[mi][j] = _mfma_fp8_nat(aa_cur, bb[j], acc[mi][j], sa_m, sb_cur[j // 2], (k % 2) * 2 + j % 2, False)
+                    b_op = bb_cur[j] if const_expr(inc_bb) else bb[j]
+                    acc[mi][j] = _mfma_fp8_nat(aa_cur, b_op, acc[mi][j], sa_m, sb_cur[j // 2], (k % 2) * 2 + j % 2, False)
+                    if const_expr(inc_bb and mi == 1 and k + 1 < 6):
+                        bb_cur[j] = _load8_cm(wr, wd[j], (k + 1) * 2048, 256, sh_cm)
                 if const_expr(mi == 0):
                     aa_cur = aa_step
         for mi in range_constexpr(2):
@@ -487,13 +702,13 @@ def compile_fused_bm32(
     # ---------- Class 3: Routed GEMM2 (mr=1 and mr=2, pre-wait W2/S2/WT, 1-barrier D4 -> slots4) ----------
     def _make_routed_g2(active_mr: int, pf: int, wcm: int = w_cm):
         @flyc.jit
-        def run_rg2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows):
+        def run_rg2(base, mb, nb, expert_in, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows):
             tx = fx.thread_idx.x
             lane, wave = tx % 64, tx // 64
             l16, q16 = lane % 16, lane // 16
             ready_addr = ready_base + fx.Int64(mb) * READY_STRIDE
             got0 = poll_ready(ready_addr)
-            expert = fx.Int32(EIDS[mb])
+            expert = expert_in if const_expr(use_cp) else fx.Int32(EIDS[mb])
             ar = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * (I // 2))
             sr = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
             wr = buffer_ops.create_buffer_resource(
@@ -509,7 +724,7 @@ def compile_fused_bm32(
             q16_8 = q16 * 8
 
             # Pre-wait streaming of W2, S2, WT (ZERO touches to Q/S before wait_ready_from!)
-            sb_all = [[buffer_ops.buffer_load(sw, swd_u[jp], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256)
+            sb_all = [[buffer_ops.buffer_load(sw, swd_u[jp], vec_width=1, dtype=fx.Int32, soffset_bytes=c2 * 256, cache_modifier=ws_cm)
                        for jp in range_constexpr(2)] for c2 in range_constexpr(3)]
             w_rows = [[fx.Float32(WT[mb * bm + mi * 16 + q16 * 4 + ii]) for ii in range_constexpr(4)]
                       for mi in range_constexpr(active_mr)]
@@ -562,8 +777,137 @@ def compile_fused_bm32(
 
         return run_rg2
 
+    def _make_routed_g2_paired(active_mr: int, wcm: int = w_cm):
+        assert active_mr in (3, 4)
+
+        @flyc.jit
+        def run_rg2_p(base, mb, nb, expert_in, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows):
+            tx = fx.thread_idx.x
+            lane, wave = tx % 64, tx // 64
+            l16, q16 = lane % 16, lane // 16
+            ready_addr = ready_base + fx.Int64(mb) * READY_STRIDE
+            got0 = poll_ready(ready_addr)
+            expert = expert_in if const_expr(use_cp) else fx.Int32(EIDS[mb])
+            ar = buffer_ops.create_buffer_resource(Q, max_size=False, num_records_bytes=rows * (I // 2))
+            sr = buffer_ops.create_buffer_resource(S, max_size=False, num_records_bytes=rows * (I // 32))
+            wr = buffer_ops.create_buffer_resource(
+                W2, max_size=False, num_records_bytes=H * I // 2,
+                base_byte_offset=fx.Int64(expert) * (H * I // 2),
+            )
+            sw = buffer_ops.create_buffer_resource(WS2, max_size=False, num_records_bytes=E * H * (I // 32))
+            out = buffer_ops.create_buffer_resource(OUT, max_size=False, num_records_bytes=m * 4 * H * 2)
+            # Single base VGPRs + constant soffset_bytes (-10 VGPRs vs arrays)
+            ad0 = ((mb * bm + l16) * (I // 2) + q16 * 16) // 4
+            sd0 = (mb * bm + l16) * 6
+            wd0 = ((nb * 16 + wave * 4) * 6 * 1024 + q16 * 256 + l16 * 16) // 4
+            swd0 = ((expert * 192 + nb * 8 + wave * 2) * 3) * 64 + q16 * 16 + l16
+            q16_8 = q16 * 8
+
+            # Pre-wait streaming of S2 + W2[k=0, k=1] (0 touches to Q/S before wait_ready_from!)
+            sb_all = [[buffer_ops.buffer_load(
+                sw, swd0, vec_width=1, dtype=fx.Int32, soffset_bytes=jp * 768 + c2 * 256, cache_modifier=ws_cm,
+            ) for jp in range_constexpr(2)] for c2 in range_constexpr(3)]
+            bb_cur = [buffer_ops.buffer_load(
+                wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144, cache_modifier=wcm,
+            ) for j in range_constexpr(4)]
+            bb_nxt = [buffer_ops.buffer_load(
+                wr, wd0, vec_width=4, dtype=fx.Int32, soffset_bytes=j * 6144 + 1024, cache_modifier=wcm,
+            ) for j in range_constexpr(4)] if const_expr(pf2_pair) else None
+            wait_ready_from(ready_addr, 24, 24, got0)
+
+            # Deferred sa_v2 (-8 VGPRs): load only sa_v4 initially, reload sa_v2 in-place at k==3!
+            sa_v4 = [Vec(buffer_ops.buffer_load(sr, sd0, vec_width=4, dtype=fx.Int32, soffset_bytes=mi * 384))
+                     for mi in range_constexpr(active_mr)]
+            sa_v2 = [None] * active_mr
+            aa_next0 = buffer_ops.buffer_load(ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=0)
+            acc = [[None] * 4 for _ in range(active_mr)]
+            w_rows_pref = None
+            for k in range_constexpr(6):
+                sb_u = sb_all[k // 2]
+                aa_cur = aa_next0
+                if const_expr(k == 5):
+                    # bb_nxt is dead -> issue WT loads with 0 peak VGPR increase, overlapped with k=5 MFMAs
+                    w_rows_pref = [[fx.Float32(WT[mb * bm + mi * 16 + q16 * 4 + ii]) for ii in range_constexpr(4)]
+                                   for mi in range_constexpr(active_mr)]
+                for mi in range_constexpr(active_mr):
+                    if const_expr(mi + 1 < active_mr):
+                        aa_step = buffer_ops.buffer_load(ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=(mi + 1) * 6144 + k * 64)
+                    elif const_expr(k + 1 < 6):
+                        aa_next0 = buffer_ops.buffer_load(ar, ad0, vec_width=4, dtype=fx.Int32, soffset_bytes=(k + 1) * 64)
+                    sa = _ubfe8(sa_v4[mi][k] if const_expr(k < 4) else sa_v2[mi][k - 4], q16_8)
+                    if const_expr(k == 3):
+                        sa_v2[mi] = Vec(buffer_ops.buffer_load(sr, sd0, vec_width=2, dtype=fx.Int32, soffset_bytes=mi * 384 + 16))
+                    for j in range_constexpr(4):
+                        acc[mi][j] = _mfma_fp4_nat(aa_cur, bb_cur[j], acc[mi][j], sa, sb_u[j // 2], (k % 2) * 2 + j % 2, False)
+                        if const_expr(pf2_pair and mi == active_mr - 1 and k + 2 < 6):
+                            bb_cur[j] = buffer_ops.buffer_load(
+                                wr, wd0, vec_width=4, dtype=fx.Int32,
+                                soffset_bytes=j * 6144 + (k + 2) * 1024, cache_modifier=wcm,
+                            )
+                        elif const_expr((not pf2_pair) and mi == active_mr - 1 and k + 1 < 6):
+                            bb_cur[j] = buffer_ops.buffer_load(
+                                wr, wd0, vec_width=4, dtype=fx.Int32,
+                                soffset_bytes=j * 6144 + (k + 1) * 1024, cache_modifier=wcm,
+                            )
+                    if const_expr(mi + 1 < active_mr):
+                        aa_cur = aa_step
+                if const_expr(pf2_pair and k + 1 < 6):
+                    bb_cur, bb_nxt = bb_nxt, bb_cur
+
+            row, t16 = tx // 16, tx % 16
+            swz_r = ((row >> 1) & 3) * 8
+
+            if const_expr(use_lds48):
+                # 1-Pass D4 epilogue (24/32 KiB LDS, 1 barrier instead of 3!) + pre-barrier IDS load
+                for mi in range_constexpr(active_mr):
+                    for j in range_constexpr(4):
+                        _d4_pack_and_store_lds(base, acc[mi][j], w_rows_pref[mi], mi * 16, wave, j, l16, q16, True)
+                packed_all = [fx.Int32(IDS[mb * bm + mi * 16 + row]) for mi in range_constexpr(active_mr)]
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                for mi in range_constexpr(active_mr):
+                    packed = packed_all[mi]
+                    token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
+                    for c in range_constexpr(2):
+                        col_dw = t16 * 4 + c * 64
+                        col_sw = col_dw ^ swz_r
+                        pk4 = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, ((mi * 16 + row) * 128 + col_sw) * 4), alignment=16))
+                        buffer_ops.buffer_store(pk4, out, ((token * 4 + slot) * H + nb * 256 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
+            else:
+                for mi in range_constexpr(2):
+                    for j in range_constexpr(4):
+                        _d4_pack_and_store_lds(base, acc[mi][j], w_rows_pref[mi], mi * 16, wave, j, l16, q16, True)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                for mi in range_constexpr(2):
+                    packed = fx.Int32(IDS[mb * bm + mi * 16 + row])
+                    token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
+                    for c in range_constexpr(2):
+                        col_dw = t16 * 4 + c * 64
+                        col_sw = col_dw ^ swz_r
+                        pk4 = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, ((mi * 16 + row) * 128 + col_sw) * 4), alignment=16))
+                        buffer_ops.buffer_store(pk4, out, ((token * 4 + slot) * H + nb * 256 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
+                fx.gpu.barrier()
+                for mi in range_constexpr(active_mr - 2):
+                    for j in range_constexpr(4):
+                        _d4_pack_and_store_lds(base, acc[2 + mi][j], w_rows_pref[2 + mi], mi * 16, wave, j, l16, q16, True)
+                fx.rocdl.s_waitcnt(lgkmcnt=0)
+                fx.gpu.barrier()
+                for mi in range_constexpr(active_mr - 2):
+                    packed = fx.Int32(IDS[mb * bm + (2 + mi) * 16 + row])
+                    token, slot = packed & 0xFFFFFF, packed.shrui(fx.Int32(24))
+                    for c in range_constexpr(2):
+                        col_dw = t16 * 4 + c * 64
+                        col_sw = col_dw ^ swz_r
+                        pk4 = Vec(llvm.load(T.vec(4, T.i32), _lds_ptr(base, ((mi * 16 + row) * 128 + col_sw) * 4), alignment=16))
+                        buffer_ops.buffer_store(pk4, out, ((token * 4 + slot) * H + nb * 256 + t16 * 8 + c * 128) // 2, mask=token < m, cache_modifier=out_cm)
+
+        return run_rg2_p
+
     run_rg2_r1 = _make_routed_g2(1, pf2_r1, w_cm)
     run_rg2_r2 = _make_routed_g2(2, pf2_r2, w_cm) if bm == 32 else None
+    run_rg2_r3 = _make_routed_g2_paired(3, w_cm) if (pair_mb and bm == 32) else None
+    run_rg2_r4 = _make_routed_g2_paired(4, w_cm) if (pair_mb and bm == 32) else None
     run_rg2_r1_c0 = _make_routed_g2(1, pf2_r1, 0) if wcm_mode == "cond" else None
     run_rg2_r2_c0 = _make_routed_g2(2, pf2_r2, 0) if (wcm_mode == "cond" and bm == 32) else None
 
@@ -585,118 +929,202 @@ def compile_fused_bm32(
             run_sh_g1(base, bid, A8, AS8, W13_8, WS13_8, Q8, S8, ready_base, m, n_sh_mb)
         if (bid >= nsh) & (bid < nsh + nr):
             rb = bid - nsh
-            total_b = fx.Int32(NV[0]) // bm
             xcd = rb % 8
             pos = rb // 8
-            base_b = total_b // 8
-            rem = total_b % 8
-            my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
-            if const_expr(nb_outer):
-                active_c1 = (my_b > 0) & (pos < my_b * 24)
-                safe_b = (my_b > 0).select(my_b, fx.Int32(1))
-                nb = pos // safe_b
-                mb_local = pos - nb * safe_b
-            else:
+            if const_expr(use_cp):
+                total_p = fx.Int32(NV[1])
                 mb_local = pos // 24
                 nb = pos % 24
-                active_c1 = mb_local < my_b
-            if active_c1:
-                mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
-                if const_expr(wcm_mode == "cond"):
-                    e_cur = fx.Int32(EIDS[mb])
-                    has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, fx.Int32(0))]) == e_cur)
-                    has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
-                    is_multi = has_p | has_n
-                    if const_expr(dyn_skip and bm == 32):
+                pair_idx = mb_local * 8 + xcd
+                if pair_idx < total_p:
+                    meta = fx.Int32(EIDS[pair_idx])
+                    exp_p = meta & 0xFF
+                    mb = (meta >> 8) & 0xFFF
+                    mr = (meta >> 20) & 0x7
+                    if mr == 4:
+                        run_rg1_r4(base, mb, nb, exp_p, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    elif mr == 3:
+                        run_rg1_r3(base, mb, nb, exp_p, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    elif mr == 2:
+                        run_rg1_r2(base, mb, nb, exp_p, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    else:
+                        run_rg1_r1(base, mb, nb, exp_p, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+            else:
+                total_b = fx.Int32(NV[0]) // bm
+                base_b = total_b // 8
+                rem = total_b % 8
+                my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
+                if const_expr(nb_outer):
+                    active_c1 = (my_b > 0) & (pos < my_b * 24)
+                    safe_b = (my_b > 0).select(my_b, fx.Int32(1))
+                    nb = pos // safe_b
+                    mb_local = pos - nb * safe_b
+                else:
+                    mb_local = pos // 24
+                    nb = pos % 24
+                    active_c1 = mb_local < my_b
+                if active_c1:
+                    mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
+                    z0 = fx.Int32(0)
+                    if const_expr(wcm_mode == "cond"):
+                        e_cur = fx.Int32(EIDS[mb])
+                        has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, z0)]) == e_cur)
+                        has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
+                        is_multi = has_p | has_n
+                        if const_expr(dyn_skip and bm == 32):
+                            tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
+                            if tok16 < m:
+                                if is_multi:
+                                    run_rg1_r2_c0(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg1_r2(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                if is_multi:
+                                    run_rg1_r1_c0(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg1_r1(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        elif const_expr(bm == 32):
+                            if is_multi:
+                                run_rg1_r2_c0(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg1_r2(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        else:
+                            if is_multi:
+                                run_rg1_r1_c0(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg1_r1(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    elif const_expr(pair_mb and dyn_skip and bm == 32):
+                        e_cur1 = fx.Int32(EIDS[mb])
+                        prev_same1 = fx.Int32(0)
+                        p_idx1 = mb - fx.Int32(1)
+                        keep1 = p_idx1 >= 0
+                        while keep1:
+                            same1 = fx.Int32(EIDS[p_idx1]) == e_cur1
+                            prev_same1 = prev_same1 + same1.select(fx.Int32(1), fx.Int32(0))
+                            p_idx1 = p_idx1 - fx.Int32(1)
+                            keep1 = same1 & (p_idx1 >= 0)
+                        if (prev_same1 & fx.Int32(1)) == 0:
+                            nxt1 = (mb + 1 < total_b).select(mb + 1, mb)
+                            if (mb + 1 < total_b) & (fx.Int32(EIDS[nxt1]) == e_cur1):
+                                if (fx.Int32(IDS[(mb + 1) * 32 + 16]) & 0xFFFFFF) < m:
+                                    run_rg1_r4(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg1_r3(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            else:
+                                if (fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF) < m:
+                                    run_rg1_r2(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg1_r1(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                    elif const_expr(dyn_skip and bm == 32):
                         tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
                         if tok16 < m:
-                            if is_multi:
-                                run_rg1_r2_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                            else:
-                                run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            run_rg1_r2(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
                         else:
-                            if is_multi:
-                                run_rg1_r1_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                            else:
-                                run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                            run_rg1_r1(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
                     elif const_expr(bm == 32):
-                        if is_multi:
-                            run_rg1_r2_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                        else:
-                            run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        run_rg1_r2(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
                     else:
-                        if is_multi:
-                            run_rg1_r1_c0(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                        else:
-                            run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                elif const_expr(dyn_skip and bm == 32):
-                    tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
-                    if tok16 < m:
-                        run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                    else:
-                        run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                elif const_expr(bm == 32):
-                    run_rg1_r2(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
-                else:
-                    run_rg1_r1(base, mb, nb, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
+                        run_rg1_r1(base, mb, nb, z0, A, AS, W13, WS13, Q, S, IDS, EIDS, ready_base, m, rows)
         if (bid >= nsh + nr) & (bid < nsh + nr + nsh):
             run_sh_g2(base, bid - nsh - nr, Q8, S8, W2_8, WS2_8, OUT8, ready_base, m, n_sh_mb)
         if bid >= nsh + nr + nsh:
             rb = bid - nsh - nr - nsh
-            total_b = fx.Int32(NV[0]) // bm
             xcd = rb % 8
             pos = rb // 8
-            base_b = total_b // 8
-            rem = total_b % 8
-            my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
-            if const_expr(nb_outer):
-                active_c3 = (my_b > 0) & (pos < my_b * 24)
-                safe_b = (my_b > 0).select(my_b, fx.Int32(1))
-                nb = pos // safe_b
-                mb_local = pos - nb * safe_b
-            else:
+            if const_expr(use_cp):
+                total_p = fx.Int32(NV[1])
                 mb_local = pos // 24
                 nb = pos % 24
-                active_c3 = mb_local < my_b
-            if active_c3:
-                mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
-                if const_expr(wcm_mode == "cond"):
-                    e_cur = fx.Int32(EIDS[mb])
-                    has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, fx.Int32(0))]) == e_cur)
-                    has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
-                    is_multi = has_p | has_n
-                    if const_expr(dyn_skip and bm == 32):
+                pair_idx = mb_local * 8 + xcd
+                if pair_idx < total_p:
+                    meta = fx.Int32(EIDS[pair_idx])
+                    exp_p = meta & 0xFF
+                    mb = (meta >> 8) & 0xFFF
+                    mr = (meta >> 20) & 0x7
+                    if mr == 4:
+                        run_rg2_r4(base, mb, nb, exp_p, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    elif mr == 3:
+                        run_rg2_r3(base, mb, nb, exp_p, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    elif mr == 2:
+                        run_rg2_r2(base, mb, nb, exp_p, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    else:
+                        run_rg2_r1(base, mb, nb, exp_p, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+            else:
+                total_b = fx.Int32(NV[0]) // bm
+                base_b = total_b // 8
+                rem = total_b % 8
+                my_b = base_b + (xcd < rem).select(fx.Int32(1), fx.Int32(0))
+                if const_expr(nb_outer):
+                    active_c3 = (my_b > 0) & (pos < my_b * 24)
+                    safe_b = (my_b > 0).select(my_b, fx.Int32(1))
+                    nb = pos // safe_b
+                    mb_local = pos - nb * safe_b
+                else:
+                    mb_local = pos // 24
+                    nb = pos % 24
+                    active_c3 = mb_local < my_b
+                if active_c3:
+                    mb = xcd * base_b + (xcd < rem).select(xcd, rem) + mb_local
+                    z0 = fx.Int32(0)
+                    if const_expr(wcm_mode == "cond"):
+                        e_cur = fx.Int32(EIDS[mb])
+                        has_p = (mb > 0) & (fx.Int32(EIDS[(mb > 0).select(mb - 1, z0)]) == e_cur)
+                        has_n = (mb + 1 < total_b) & (fx.Int32(EIDS[(mb + 1 < total_b).select(mb + 1, mb)]) == e_cur)
+                        is_multi = has_p | has_n
+                        if const_expr(dyn_skip and bm == 32):
+                            tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
+                            if tok16 < m:
+                                if is_multi:
+                                    run_rg2_r2_c0(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg2_r2(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                if is_multi:
+                                    run_rg2_r1_c0(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg2_r1(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        elif const_expr(bm == 32):
+                            if is_multi:
+                                run_rg2_r2_c0(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg2_r2(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        else:
+                            if is_multi:
+                                run_rg2_r1_c0(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                run_rg2_r1(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    elif const_expr(pair_mb and dyn_skip and bm == 32):
+                        e_cur3 = fx.Int32(EIDS[mb])
+                        prev_same3 = fx.Int32(0)
+                        p_idx3 = mb - fx.Int32(1)
+                        keep3 = p_idx3 >= 0
+                        while keep3:
+                            same3 = fx.Int32(EIDS[p_idx3]) == e_cur3
+                            prev_same3 = prev_same3 + same3.select(fx.Int32(1), fx.Int32(0))
+                            p_idx3 = p_idx3 - fx.Int32(1)
+                            keep3 = same3 & (p_idx3 >= 0)
+                        if (prev_same3 & fx.Int32(1)) == 0:
+                            nxt3 = (mb + 1 < total_b).select(mb + 1, mb)
+                            if (mb + 1 < total_b) & (fx.Int32(EIDS[nxt3]) == e_cur3):
+                                if (fx.Int32(IDS[(mb + 1) * 32 + 16]) & 0xFFFFFF) < m:
+                                    run_rg2_r4(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg2_r3(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            else:
+                                if (fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF) < m:
+                                    run_rg2_r2(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                                else:
+                                    run_rg2_r1(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                    elif const_expr(dyn_skip and bm == 32):
                         tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
                         if tok16 < m:
-                            if is_multi:
-                                run_rg2_r2_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                            else:
-                                run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            run_rg2_r2(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
                         else:
-                            if is_multi:
-                                run_rg2_r1_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                            else:
-                                run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                            run_rg2_r1(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
                     elif const_expr(bm == 32):
-                        if is_multi:
-                            run_rg2_r2_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                        else:
-                            run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        run_rg2_r2(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
                     else:
-                        if is_multi:
-                            run_rg2_r1_c0(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                        else:
-                            run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                elif const_expr(dyn_skip and bm == 32):
-                    tok16 = fx.Int32(IDS[mb * 32 + 16]) & 0xFFFFFF
-                    if tok16 < m:
-                        run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                    else:
-                        run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                elif const_expr(bm == 32):
-                    run_rg2_r2(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
-                else:
-                    run_rg2_r1(base, mb, nb, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
+                        run_rg2_r1(base, mb, nb, z0, Q, S, W2, WS2, OUT, IDS, WT, EIDS, ready_base, m, rows)
 
     @flyc.jit
     def launch_fused_bm32(
@@ -724,7 +1152,6 @@ def a4w4_experts_fused(xq, xs, w13, w2, scales, ids, wt, eids, nv, q8, s8, sw, *
                        q, s, out, hq, hs, sh_out, stream):
     n = xq.shape[0]
     n_sh_mb = (n + 31) // 32
-    b_pad = ((rows // bm + 7) // 8) * 8
     ready_ptr = _fused_ready_counters(xq.device).data_ptr()
     _nb_outer = os.getenv("M31_V18_MOE_NB_OUTER", "0") != "0"
     _wcm_env = os.getenv("M31_V18_MOE_WCM", "2")
@@ -732,7 +1159,26 @@ def a4w4_experts_fused(xq, xs, w13, w2, scales, ids, wt, eids, nv, q8, s8, sw, *
         _w_cm, _wcm_mode = 2, "cond"
     else:
         _w_cm, _wcm_mode = int(_wcm_env), "fixed"
-    fn = compile_fused_bm32(bm=bm, sh_bm=32, dyn_skip=(bm == 32), w_cm=_w_cm, nb_outer=_nb_outer, wcm_mode=_wcm_mode)
+    _ws_cm = int(os.getenv("M31_V18_MOE_WSCM", "2"))
+    _sh_cm = int(os.getenv("M31_V18_MOE_SHCM", "0"))
+    _inc_bb = os.getenv("M31_V18_MOE_INC_BB", "1") != "0"
+    _pair_mb = os.getenv("M31_V18_MOE_PAIR", "1") != "0"
+    _compact_pair = os.getenv("M31_V18_MOE_COMPACT_PAIR", "1") != "0"
+    _pf2_pair = os.getenv("M31_V18_MOE_PF2_PAIR", "0") != "0"
+    _lds48 = os.getenv("M31_V18_MOE_LDS48", "0") != "0"
+    _out_cm = int(os.getenv("M31_V18_MOE_OUTCM_384", "2")) if n >= 384 else 1
+    _use_cp = bool(_compact_pair and _pair_mb and bm == 32 and _wcm_mode == "fixed")
+    if _use_cp:
+        _act = min(E, n * 4)
+        _p_max = _act + (n * 4 - _act) // 64
+        b_pad = ((_p_max + 7) // 8) * 8
+    else:
+        b_pad = ((rows // bm + 7) // 8) * 8
+    fn = compile_fused_bm32(
+        bm=bm, sh_bm=32, dyn_skip=(bm == 32), w_cm=_w_cm, ws_cm=_ws_cm, sh_cm=_sh_cm,
+        inc_bb=_inc_bb, pair_mb=_pair_mb, compact_pair=_compact_pair, pf2_pair=_pf2_pair,
+        lds48=_lds48, out_cm=_out_cm, nb_outer=_nb_outer, wcm_mode=_wcm_mode,
+    )
     _run_compiled(
         fn,
         xq.view(-1), xs.view(torch.uint8).view(-1), w13.view(-1), scales.w13.view(-1), q.view(-1), s.view(-1),

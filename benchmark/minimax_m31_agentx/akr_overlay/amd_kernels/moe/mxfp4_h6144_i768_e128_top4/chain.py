@@ -110,7 +110,7 @@ def route(x, w):
     return _prepare(x, w)[1:]
 
 
-def mxfp4_moe_experts(x_quant, topk_weights, topk_ids, w):
+def mxfp4_moe_experts(x_quant, topk_weights, topk_ids, w, *, between=None):
     """The routed experts from 513 rows on the MXFP4 input ``x_quant`` = (codes, scales), already routed
     (``topk_weights`` include the routed scale) -> the BF16 [M, 4, H] slots."""
     n = x_quant[0].shape[0]
@@ -119,12 +119,15 @@ def mxfp4_moe_experts(x_quant, topk_weights, topk_ids, w):
         raise ValueError("below 513 rows the routed experts run with the shared expert folded in")
     if "bm128" in variant:
         from .experts_a4w4_bm128 import a4w4_experts
-    else:
-        from .experts_a4w4 import a4w4_experts
-    return a4w4_experts(x_quant, w.w13, w.w2, w.a4w4_scales, topk_weights, topk_ids)
+        out = a4w4_experts(x_quant, w.w13, w.w2, w.a4w4_scales, topk_weights, topk_ids)
+        if between is not None:
+            between()
+        return out
+    from .experts_a4w4 import a4w4_experts
+    return a4w4_experts(x_quant, w.w13, w.w2, w.a4w4_scales, topk_weights, topk_ids, between=between)
 
 
-def mxfp4_moe(x, w, *, return_partials=False):
+def mxfp4_moe(x, w, *, return_partials=False, between=None):
     """Normed BF16 [M, 6144], or a ``MoeInput`` / ``MoeInputCompact`` (routed and quantized before a sequence-parallel
     gather) -> the routed experts plus the MXFP8 shared expert.
 
@@ -136,7 +139,7 @@ def mxfp4_moe(x, w, *, return_partials=False):
     if isinstance(x, MoeInputCompact):
         x = x.expand()
     if isinstance(x, MoeInput):
-        return _mxfp4_moe_prepared(x, w, return_partials=return_partials)
+        return _mxfp4_moe_prepared(x, w, return_partials=return_partials, between=between)
     variant_for(x.shape[0])
     if x.ndim != 2 or x.shape[1] != H or x.dtype != torch.bfloat16 or not x.is_contiguous():
         raise ValueError("expected contiguous BF16 [M,6144]")
@@ -206,14 +209,14 @@ WARM_UP_TOKENS = (2, 8, 9, 12, 15, 16, 17, 33, 64, 65, 128, 129, 192, 193, 256, 
                   32768)
 
 
-def _mode(x, w, *, return_partials=False):
+def _mode(x, w, *, return_partials=False, between=None):
     """What a call fixes about its kernels besides the token count (``amd_kernels.warm_up``)."""
     from .prepared_input import MoeInput, MoeInputCompact
     kind = "compact" if isinstance(x, MoeInputCompact) else "prepared" if isinstance(x, MoeInput) else "bf16"
     return kind, w.shared_weights is not None, w.router_weight_lines is not None, bool(return_partials)
 
 
-def _inputs(mode, n, x, w, *, return_partials=False):
+def _inputs(mode, n, x, w, *, return_partials=False, between=None):
     """One warm-up call of the mode at ``n`` tokens (zeros: the dispatch depends on shapes only)."""
     from .prepared_input import prepare_mxfp4_moe
     xn = torch.zeros((n, H), device=w.router_weight.device, dtype=torch.bfloat16)
