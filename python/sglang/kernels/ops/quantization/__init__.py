@@ -113,6 +113,12 @@ for _mod, _fn in _TRITON_KERNELS:
 del _mod, _fn
 
 register_op(
+    "quantization.dequant_rowwise_fp8_weight",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rowwise_fp8_dequant",
+)
+register_op(
     "quantization.mxfp8_quantize_swizzled",
     KernelBackend.TRITON,
     spec.CUDA_ONLY,

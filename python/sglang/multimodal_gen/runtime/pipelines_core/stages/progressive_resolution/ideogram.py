@@ -324,8 +324,10 @@ class Ideogram4ProgressiveDenoisingStage(
                 "ideogram4_neg_attn_mask": neg_attn_mask,
                 "ideogram4_neg_attn_mask_meta": build_varlen_mask_meta(neg_attn_mask),
                 "ideogram4_neg_llm_features": neg_llm_features,
-                # the LLM conditioning follows the new sequence length
+                # the LLM conditioning and per-step RoPE/cond caches follow the
+                # new sequence length
                 "ideogram4_llm_cond": {},
+                "ideogram4_step_cache": {"positive": {}, "negative": {}},
             }
         )
 

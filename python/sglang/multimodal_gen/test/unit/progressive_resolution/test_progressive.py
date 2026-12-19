@@ -570,6 +570,10 @@ class TestIdeogram4OnResolutionChange(unittest.TestCase):
             "ideogram4_neg_attn_mask_meta": None,
             "ideogram4_neg_llm_features": neg_llm_features,
             "ideogram4_llm_cond": {"positive": torch.zeros(1)},
+            "ideogram4_step_cache": {
+                "positive": {"cos": torch.zeros(1)},
+                "negative": {},
+            },
         }
 
     def test_resolution_change_doubles_image_tokens(self):
@@ -630,8 +634,11 @@ class TestIdeogram4OnResolutionChange(unittest.TestCase):
             ctx.extra["ideogram4_neg_llm_features"].shape,
             (B, new_num_img, self._LLM_DIM),
         )
-        # LLM conditioning projected at the old sequence length is dropped
+        # LLM conditioning and step caches projected at the old sequence length are dropped
         self.assertEqual(ctx.extra["ideogram4_llm_cond"], {})
+        self.assertEqual(
+            ctx.extra["ideogram4_step_cache"], {"positive": {}, "negative": {}}
+        )
 
     def test_resolution_change_preserves_text_without_unconditional_features(self):
         B = 1
