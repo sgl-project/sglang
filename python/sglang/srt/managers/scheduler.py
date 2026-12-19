@@ -3298,6 +3298,7 @@ class Scheduler(
             get_max_running_requests=self.get_max_running_requests,
             max_total_num_tokens=self.max_total_num_tokens,
             get_stats=lambda: self.metrics_reporter.stats,
+            metrics_collector=self.metrics_collector,
             local_relay=self._hosts_rust_server()
             and get_serving().grpc_port is not None,
         )
