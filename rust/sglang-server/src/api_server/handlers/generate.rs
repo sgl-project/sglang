@@ -14,9 +14,7 @@ use crate::multi_modality::worker::MediaError;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission};
 use crate::utils::error::Error;
 
-use super::handle::{
-    CoreHandle, ExpectedResponse, LastOutput, RuntimeCall, translate_runtime_error,
-};
+use super::handle::{CoreHandle, ExpectedResponse, LastOutput, RuntimeCall};
 use crate::api_server::core::{
     BodySnapshot, CoreError, CoreEvent, InFlight, LoggedHeaders, OpenAiRequest, RawBody,
     ReceivedAs, RequestMetrics, RequestRecord, prefetch,
@@ -515,6 +513,7 @@ impl CoreCall {
             .expect("new response channel has room for its terminal error");
         Self::new(
             RuntimeCall {
+                mm_queue_full_shed: false,
                 rid,
                 response_rx,
                 abort_tx,
@@ -592,6 +591,7 @@ impl CoreCall {
         assert!(admission.try_accept(), "test calls start already admitted");
         Self::new(
             RuntimeCall {
+                mm_queue_full_shed: false,
                 rid,
                 response_rx,
                 abort_tx,
@@ -613,7 +613,7 @@ impl CoreCall {
     }
 
     fn generation_event(&self, item: ResponseItem) -> CoreEvent {
-        let mut event = generation_event(item);
+        let mut event = generation_event(item, &self.runtime);
         let output = match &mut event {
             CoreEvent::Delta(output) | CoreEvent::Finished(output) => Some(output),
             // A status abort's output ends a native stream as a normal frame.
@@ -657,7 +657,7 @@ pub(crate) async fn recv_indexed(
     (index, call, items)
 }
 
-fn generation_event(item: ResponseItem) -> CoreEvent {
+fn generation_event(item: ResponseItem, runtime: &RuntimeCall) -> CoreEvent {
     match item {
         ResponseItem::Frame(output) => CoreEvent::Delta(output.into()),
         ResponseItem::Done(output) => {
@@ -675,7 +675,7 @@ fn generation_event(item: ResponseItem) -> CoreEvent {
                 CoreEvent::Finished(output.into())
             }
         }
-        ResponseItem::Error(error) => CoreEvent::Failed(translate_runtime_error(error)),
+        ResponseItem::Error(error) => CoreEvent::Failed(runtime.translate_error(error)),
         ResponseItem::Control(_)
         | ResponseItem::Data(_)
         | ResponseItem::TokenIds(_)
@@ -981,6 +981,48 @@ mod tests {
     use crate::tokenizer_manager::wiring::TmEvent;
     use bytes::Bytes;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn only_full_mm_queues_opt_into_shedding() {
+        use crate::utils::error::QueueStage::{Mm, Scheduler, Tokenizer};
+        for (enabled, stage, expected) in [
+            (false, Mm, 503),
+            (true, Mm, 429),
+            (true, Tokenizer, 503),
+            (true, Scheduler, 503),
+        ] {
+            let mut harness = Harness::unbounded(8);
+            Arc::get_mut(&mut harness.handle.inner)
+                .unwrap()
+                .metadata
+                .mm_queue_full_shed = enabled;
+            let mut call = harness
+                .handle
+                .generate(public_request("full"), ReceivedAs::without_headers())
+                .await
+                .unwrap();
+            let request = accept_intake(harness.intake_rx.recv().unwrap());
+            request
+                .sink
+                .try_send(ResponseItem::Error(Error::QueueFull(stage)))
+                .unwrap();
+            let Some(CoreEvent::Failed(error)) = call.recv().await else {
+                panic!("expected a terminal queue refusal");
+            };
+            assert_eq!(
+                error.http_status().as_u16(),
+                expected,
+                "{stage:?}, shed={enabled}"
+            );
+            assert_eq!(error.kind(), CoreErrorKind::ResourceExhausted);
+            let message = if expected == 429 {
+                "mm queue full"
+            } else {
+                "to_scheduler channel full"
+            };
+            assert_eq!(error.to_string(), message);
+        }
+    }
 
     #[tokio::test]
     async fn external_encoder_rejects_raw_media_before_prefetch() {
