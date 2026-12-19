@@ -554,6 +554,33 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
 
         torch.testing.assert_close(actual, expected)
 
+    def test_inplace_gate_up_interleave_matches_out_of_place(self):
+        generator = torch.Generator().manual_seed(0)
+        for gran in (8, 16):
+            for chunk in (1, 3, 8):
+                source = torch.randint(
+                    -128, 127, (20, 128, 24), dtype=torch.int8, generator=generator
+                )
+                expected = mega_moe._interleave_mega_moe_gate_up(
+                    source.clone(), gran=gran
+                )
+                target = source.clone()
+                actual = mega_moe._interleave_mega_moe_gate_up(
+                    target, gran=gran, inplace=True, chunk=chunk
+                )
+                self.assertEqual(actual.data_ptr(), target.data_ptr())
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        # Non-contiguous inputs keep the out-of-place path.
+        strided = torch.randint(
+            -128, 127, (20, 24, 128), dtype=torch.int8, generator=generator
+        ).transpose(1, 2)
+        actual = mega_moe._interleave_mega_moe_gate_up(strided, gran=16, inplace=True)
+        self.assertNotEqual(actual.data_ptr(), strided.data_ptr())
+        torch.testing.assert_close(
+            actual, mega_moe._interleave_mega_moe_gate_up(strided, gran=16)
+        )
+
     def test_draft_layers_keep_their_own_w4a4_choice(self):
         """Draft MegaMoE layers must not follow the target's MMA type once built.
 

@@ -881,9 +881,19 @@ def _mega_moe_global_tokens_hint(buf) -> Optional[int]:
     return min(int(sum(counts)), buf.group.size() * buf.num_max_tokens_per_rank)
 
 
-def _interleave_mega_moe_gate_up(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
+def _interleave_mega_moe_gate_up(
+    t: torch.Tensor, gran: int = 8, *, inplace: bool = False, chunk: int = 8
+) -> torch.Tensor:
     # Match DeepGEMM's L1 gate/up layouts. FP8 activations use contiguous
     # gran-8 chunks; packed MXFP4 activations use even/odd gran-16 chunks.
+    if inplace and t.is_contiguous() and t.size(0) > chunk:
+        # The interleave only permutes rows within each expert, so experts can be
+        # rewritten chunk by chunk: the transient memory is two chunk-sized
+        # buffers instead of two copies of the whole tensor.
+        for start in range(0, t.size(0), chunk):
+            block = t[start : start + chunk]
+            block.copy_(_interleave_mega_moe_gate_up(block, gran=gran))
+        return t
     num_groups, n, *rest = t.shape
     half = n // 2
     gate = t[:, :half].reshape(num_groups, half // gran, gran, *rest)
@@ -990,7 +1000,12 @@ def build_mega_moe_experts_weights(experts) -> None:
     else:
         gran = 16 if mma_type == "mxf4xmxf4" else 8
         w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
-        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
+        # `w13` is not read again (the parameter is rebound below), so interleave it
+        # in place. Out of place, the stacked result and the final copy are two
+        # extra copies of the layer's L1 weight; with FP4 experts the scales of the
+        # layers not yet processed are still fp32 at this point, so this transient
+        # is the post-load memory peak and can OOM on the first layer.
+        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran, inplace=True)
     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
     w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
 
