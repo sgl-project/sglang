@@ -49,6 +49,12 @@ class SpecAuxHiddenStateConfig(msgspec.Struct, kw_only=True):
     # Route the DFLASH-family capture to the model's DSPARK hook when it has one.
     is_dspark: bool = False
 
+    @property
+    def draft_hf_config(self):
+        if self.draft_model_config is None:
+            return None
+        return self.draft_model_config.hf_config
+
 
 def resolve_spec_aux_hidden_state_config(
     *,
