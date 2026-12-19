@@ -72,6 +72,21 @@ class MarkovGreedyStep:
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
         if _is_npu:
+            from sglang.srt.platforms import current_platform
+
+            mxfp8_bias = current_platform.maybe_project_mxfp8_draft_linear(
+                prev_embeds, weight=w2_weight
+            )
+            if mxfp8_bias is not None:
+                try:
+                    from sgl_kernel_npu.operators.sample import (
+                        markov_greedy_add_argmax_triton,
+                    )
+                except ImportError:
+                    return torch.argmax(base_logits + mxfp8_bias, dim=-1)
+                return markov_greedy_add_argmax_triton(
+                    base_logits=base_logits, bias=mxfp8_bias
+                )
             from sgl_kernel_npu.operators.sample import (
                 markov_greedy_step_triton as npu_markov_greedy_step_triton,
             )

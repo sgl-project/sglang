@@ -160,6 +160,16 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
                 load_config=target_runner.load_config,
             )
             self.draft_model_runner.model.set_embed_and_head(embed, head)
+            from sglang.srt.speculative.draft_worker_common import (
+                prewarm_draft_model_lm_head,
+            )
+
+            prewarm_draft_model_lm_head(
+                self.draft_model_runner.model,
+                memory_saver_adapter=getattr(
+                    self.draft_model_runner, "memory_saver_adapter", None
+                ),
+            )
         else:
             logger.debug(
                 "Draft model %s does not implement set_embed_and_head; "
