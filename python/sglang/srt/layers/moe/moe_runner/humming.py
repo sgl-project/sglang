@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -28,6 +29,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import is_sm120
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
@@ -43,6 +45,47 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _tune_sm120_humming_buckets(
+    buckets: list[tuple[int, int, dict[str, Any]]],
+    *,
+    is_fp8_w13: bool,
+) -> list[tuple[int, int, dict[str, Any]]]:
+    """Disable Stream-K on SM120 Humming MoE (avoiding unordered BF16 atomicAdd
+    partial reductions) and use a 2-CTA/SM (8, 128, 64) tile (83.9 KiB <= 99 KiB
+    SMEM) for E=256, N=1024 W8A16 w13 up to valid_shape_m=384."""
+    out: list[tuple[int, int, dict[str, Any]]] = []
+    for lo, hi, cfg in buckets:
+        c = copy.deepcopy(cfg)
+        c["use_stream_k"] = False
+        c.pop("num_sms", None)
+        if is_fp8_w13 and hi > 8 and lo < 384:
+            tuned = copy.deepcopy(c)
+            tuned["block_shape"] = (8, 128, 64)
+            tuned["warp_shape"] = (8, 64, 32)
+            tuned["num_stages"] = 4
+            tuned["num_ctas_per_sm"] = 2
+            tuned["use_tma"] = False
+            tuned["use_warp_spec"] = False
+            for k in [k for k in tuned if k.startswith("use_tma_")]:
+                tuned.pop(k, None)
+            if hi <= 384:
+                if lo < 8:
+                    out.append((lo, 8, c))
+                    out.append((8, hi, tuned))
+                else:
+                    out.append((lo, hi, tuned))
+            else:
+                if lo < 8:
+                    out.append((lo, 8, c))
+                    out.append((8, 384, tuned))
+                else:
+                    out.append((lo, 384, tuned))
+                out.append((384, hi, c))
+        else:
+            out.append((lo, hi, c))
+    return out
 
 
 try:
@@ -205,6 +248,21 @@ class HummingRunnerCore(MoeRunnerCore):
             gemm_type=humming_gemm_type,
             sublayer_name="w2",
         )
+        if is_sm120():
+            meta_w13 = getattr(self.layer, "humming_metas", {}).get("w13")
+            is_fp8_w13 = bool(
+                meta_w13 is not None
+                and getattr(meta_w13.a_dtype, "num_bits", 0) == 16
+                and getattr(meta_w13.b_dtype, "num_bits", 0) == 8
+                and getattr(self.layer, "num_experts", 0) == 256
+                and getattr(meta_w13, "shape_n", 0) == 1024
+            )
+            w13_tuning_config = _tune_sm120_humming_buckets(
+                w13_tuning_config, is_fp8_w13=is_fp8_w13
+            )
+            w2_tuning_config = _tune_sm120_humming_buckets(
+                w2_tuning_config, is_fp8_w13=False
+            )
         self.humming_gemm_configs[humming_gemm_type.value] = {
             "compute_config": compute_config,
             "w13_tuning_config": w13_tuning_config,

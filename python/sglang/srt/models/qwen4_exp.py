@@ -161,6 +161,31 @@ def _ple_table_is_fp8(
         return False
     if quant_config.get_name() == "fp8":
         return True
+    if quant_config.get_name() == "humming":
+        full_cfg = getattr(quant_config, "full_config", None) or {}
+        if full_cfg.get("quant_method") == "fp8":
+            return True
+        if (
+            full_cfg.get("quant_method") in ("modelopt", "modelopt_mixed")
+            and str(full_cfg.get("quant_algo", "")).upper() == "MIXED_PRECISION"
+        ):
+            qlayers = full_cfg.get("quantized_layers") or {}
+            candidates = [prefix]
+            if prefix.startswith("model."):
+                candidates.append("model.language_model." + prefix[len("model.") :])
+            elif prefix.startswith("language_model.model."):
+                tail = prefix[len("language_model.model.") :]
+                candidates.extend(["model.language_model." + tail, "model." + tail])
+            for cand in candidates:
+                info = qlayers.get(cand)
+                if info and str(info.get("quant_algo", "")).upper() == "FP8":
+                    return True
+            for key, info in qlayers.items():
+                if (
+                    "ngram_embedding" in key
+                    and str(info.get("quant_algo", "")).upper() == "FP8"
+                ):
+                    return True
     if isinstance(quant_config, ModelOptMixedPrecisionConfig):
         return quant_config.resolve_quant_algo(prefix) == "FP8"
     return False

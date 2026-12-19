@@ -883,7 +883,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
 
     @classmethod
     def override_quantization_method(cls, hf_quant_config, user_quant):
-        if hf_quant_config is None:
+        if hf_quant_config is None or user_quant == "humming":
             return None
         if hf_quant_config.get("quant_method", "") == "modelopt_mixed":
             return "modelopt_mixed"
