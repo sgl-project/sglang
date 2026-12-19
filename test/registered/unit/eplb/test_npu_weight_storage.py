@@ -44,6 +44,15 @@ class TestNpuExpertWeightStorage(CustomTestCase):
         torch.ops.npu.copy_memory_(out, weight.view(torch.uint8), True)
         return out
 
+    def test_publication_requires_the_original_forward_stream(self):
+        worker = runtime.NpuEplbRuntime.__new__(runtime.NpuEplbRuntime)
+        worker._owner_stream = torch.npu.Stream()
+        worker._owner_ready = torch.npu.Event()
+        with torch.npu.stream(worker._owner_stream):
+            worker.record_source_ready()
+        with self.assertRaisesRegex(RuntimeError, "owning stream"):
+            worker.record_source_ready()
+
     def test_sparse_updates_clear_prior_replica_columns(self):
         # Both layers have a hole before the second replica. Compact one layer
         # per epoch. The first update must not hide the other layer's third column.

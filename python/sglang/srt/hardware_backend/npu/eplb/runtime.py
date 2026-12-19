@@ -348,7 +348,13 @@ class NpuEplbRuntime:
         return steps
 
     def _check_stream(self):
-        if self.device_module.current_stream() != self._owner_stream:
+        # Check identity without constructing another torch_npu Stream wrapper.
+        # Event.record still needs the native stream captured by the planner.
+        current = torch.accelerator.current_stream()
+        if (
+            current.device != self._owner_stream.device
+            or current.stream_id != self._owner_stream.stream_id
+        ):
             raise RuntimeError("EPLB target forwards changed their owning stream")
 
     def record_source_ready(self) -> None:

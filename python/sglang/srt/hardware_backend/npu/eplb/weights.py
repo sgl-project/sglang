@@ -562,7 +562,7 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
             def scatter_writeback():
                 # The staging stream allocated indices. Their last use is on
                 # the forward stream, after this callback may have returned.
-                indices.record_stream(torch.npu.current_stream())
+                indices.record_stream(torch.accelerator.current_stream())
                 for weight, update in zip(weights, updates, strict=True):
                     torch_npu.npu_scatter_nd_update_(weight, indices, update)
 
