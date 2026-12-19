@@ -281,6 +281,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     _draft_glue_logged = 0
     _batched_small_copy = False
+    # Set once the eager-fallback warning below has fired; class default so
+    # runners built without __init__ still have it.
+    _eager_fallback_warned = False
 
     dllm_input_preparation = None
     dllm_attention = None
@@ -960,6 +963,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self.uocr_graph_io.record_tail if self.uocr_graph_io is not None else None
         )
 
+    def _warn_eager_fallback_once(self, cuda_graph_bs: int) -> None:
+        """Warn once when a decode batch first exceeds the graph ceiling.
+
+        Past the largest captured shape, decode runs eagerly with no other
+        signal; under sustained load the slower steps keep the batch above
+        the ceiling, so the server may not recover on its own (#33483).
+        """
+        if self._eager_fallback_warned or cuda_graph_bs <= self.max_bs:
+            return
+        self._eager_fallback_warned = True
+        logger.warning(
+            "Decode batch size %d exceeds the largest captured CUDA graph "
+            "batch size %d; this batch will run without CUDA graphs "
+            "(eager decode). Raise --cuda-graph-max-bs-decode or lower "
+            "--max-running-requests to keep decode on the CUDA graph path.",
+            cuda_graph_bs,
+            self.max_bs,
+        )
+
     def can_run_graph(self, forward_batch: ForwardBatch):
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
@@ -1016,6 +1038,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.disable_padding
             else cuda_graph_bs <= self.max_bs
         )
+        if not self.disable_padding and cuda_graph_bs > self.max_bs:
+            self._warn_eager_fallback_once(cuda_graph_bs)
 
         if self.require_mlp_sync:
             is_bs_supported = (
