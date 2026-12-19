@@ -646,6 +646,14 @@ def _fused_moe_kernel_sequence(
     topk = topk_ids.shape[1]
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
 
+    apply_router_weight = not no_combine or no_combine_keep_router_weight
+    weight_before_down = activation == "silu_rounded_weighted"
+    if weight_before_down:
+        if apply_router_weight_on_input:
+            raise ValueError("Weighted SwiGLU cannot also weight the expert input")
+        # Route weights need route-major rows. Down TMA sorts and pads by expert.
+        down_moe_use_tma = False
+
     # LoRA hooks consume and update route-major intermediate buffers. The TMA
     # down path keeps those buffers in expert-sorted, block-padded order, which
     # is incompatible with the hook contract.
@@ -694,6 +702,8 @@ def _fused_moe_kernel_sequence(
 
     use_fused_moe_sum_all_reduce = (
         get_exec().moe.enable_fused_moe_sum_all_reduce
+        # BF16 atomics lose the required FP32 sum across weighted routes.
+        and not weight_before_down
         and (not no_combine)
         and (not defer_sum)
         and (topk > 2)
@@ -823,7 +833,7 @@ def _fused_moe_kernel_sequence(
     if fuse_swiglu_interleaved:
         # silu(gate) * up was already applied by the up-GEMM epilogue.
         pass
-    elif activation == "silu_rounded" and is_gated:
+    elif (activation == "silu_rounded" or weight_before_down) and is_gated:
         if _is_cuda:
             silu_and_mul_with_activation_rounding(
                 intermediate_cache1.view(-1, N), intermediate_cache2
@@ -831,6 +841,8 @@ def _fused_moe_kernel_sequence(
         else:
             gate, up = intermediate_cache1.view(-1, N).chunk(2, dim=-1)
             intermediate_cache2.copy_(F.silu(gate) * up)
+        if weight_before_down and apply_router_weight:
+            intermediate_cache2.mul_(topk_weights.reshape(-1, 1))
     elif activation == "silu" and is_gated:
         # - gemm1_alpha != None: GPT-OSS-style swiglu(alpha, limit)
         # - gemm1_alpha == None and gemm1_limit != None: silu+clamp+mul(limit-only)
@@ -1041,8 +1053,9 @@ def _fused_moe_kernel_sequence(
         sorted_token_ids,
         expert_ids,
         num_tokens_post_padded,
-        not apply_router_weight_on_input
-        and (not no_combine or no_combine_keep_router_weight),
+        apply_router_weight
+        and not apply_router_weight_on_input
+        and not weight_before_down,
         1,
         down_config or config,
         compute_type=compute_type,

@@ -579,6 +579,7 @@ class ExecMamba(msgspec.Struct):
         Arg(
             help="Skip decode checkpoint tracking. The caller owns prompt checkpoint publication.",
             no_cli=True,
+            resolvable=True,
         ),
     ] = False
     decode_state_free_radix = Derived(

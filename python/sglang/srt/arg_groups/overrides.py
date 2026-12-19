@@ -533,6 +533,22 @@ def _mamba_radix_cache_resolution(view: Any) -> dict:
         return {}
 
     declared: Dict[str, Any] = {"uses_mamba_radix_cache": True}
+    if model_arch == "EkaV1ForCausalLM" and (
+        view.enable_deterministic_inference or view.rl_on_policy_target is not None
+    ):
+        # Prompt checkpoints must survive decode in a separate BF16 slot.
+        if view.mamba_radix_cache_strategy == "no_buffer":
+            return {"disable_radix_cache": True}
+        if view.enable_int8_mamba_checkpoint:
+            raise ValueError(
+                "Deterministic EKA-1 prefix reuse requires BF16 checkpoints. "
+                "Disable --enable-int8-mamba-checkpoint."
+            )
+        declared["disable_mamba_decode_tracking"] = True
+        if view.mamba_radix_cache_strategy == "auto":
+            declared["mamba_radix_cache_strategy"] = "extra_buffer"
+        return declared
+
     if view.mamba_radix_cache_strategy == "auto":
         wants_overlap = not view.disable_overlap_schedule
         wants_paging = view.page_size is not None and view.page_size > 1

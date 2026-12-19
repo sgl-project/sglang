@@ -254,6 +254,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "disable_overlap_schedule",
                     "num_continuous_decode_steps",
                     "disable_radix_cache",
+                    "disable_mamba_decode_tracking",
                     "uses_mamba_radix_cache",
                     "decode_state_free_radix_default",
                     "mamba_radix_cache_strategy",
@@ -694,6 +695,63 @@ class TestGoldenModelOverrides(_IsolatedPublish):
 
         set_global_server_args_for_scheduler(server_args)
         return get_server_args()
+
+    def _construct_eka(self, **options):
+        with (
+            override_platform(is_cuda=True),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+            envs.SGLANG_MAMBA_SSM_DTYPE.override(None),
+            envs.SGLANG_MAMBA_CONV_DTYPE.override("bfloat16"),
+        ):
+            return self._construct(
+                "EkaV1ForCausalLM",
+                "eka_v1",
+                config_extra={"num_hidden_layers": 52},
+                **options,
+            )
+
+    def test_eka_deterministic_prompt_checkpoints(self):
+        for options, strategy in (
+            ({}, "extra_buffer"),
+            ({"disable_overlap_schedule": True}, "extra_buffer"),
+            ({"rl_on_policy_target": "fsdp"}, "extra_buffer"),
+            ({"mamba_radix_cache_strategy": "extra_buffer_lazy"}, "extra_buffer_lazy"),
+            ({"mamba_radix_cache_strategy": "no_buffer"}, None),
+            ({"disable_radix_cache": True}, None),
+        ):
+            with self.subTest(options=options):
+                sa = self._construct_eka(
+                    enable_deterministic_inference="rl_on_policy_target" not in options,
+                    **options,
+                )
+                self.assertEqual(
+                    self._resolved(sa, "disable_radix_cache"), strategy is None
+                )
+                if strategy is not None:
+                    self.assertTrue(self._resolved(sa, "disable_mamba_decode_tracking"))
+                    self.assertEqual(
+                        self._resolved(sa, "mamba_radix_cache_strategy"), strategy
+                    )
+
+    def test_eka_incompatible_overrides(self):
+        """Final config overrides must agree with the BF16 MLA and state layouts."""
+        for options, error in (
+            ({"cuda_graph_backend_prefill": "breakable"}, "eager prefill"),
+            ({"json_model_override_args": '{"use_mla":false}'}, "MLA"),
+            ({"json_model_override_args": '{"mamba_num_groups":4}'}, "groups"),
+            (
+                {
+                    "enable_deterministic_inference": True,
+                    "enable_int8_mamba_checkpoint": True,
+                },
+                "int8-mamba-checkpoint",
+            ),
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                self._construct_eka(**options)
 
     def test_explicit_extra_buffer_without_mamba_state_fails_fast(self):
         with self.assertRaisesRegex(ValueError, "needs mamba state"):
