@@ -19,6 +19,7 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import (
     _is_complete_json,
     get_schema_properties,
+    infer_type_from_json_schema,
 )
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,9 @@ class DotsToolDetector(BaseFormatDetector):
                 resolved = self._resolve_param_type(alternative, defs, depth + 1)
                 if resolved is not None:
                     return resolved
+        if isinstance(schema.get("enum"), list):
+            # Use the shared homogeneous-enum rule after resolving local refs.
+            return infer_type_from_json_schema({"enum": schema["enum"]})
         return None
 
     @staticmethod
