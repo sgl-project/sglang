@@ -152,6 +152,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import (
     is_cuda,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_hip,
     is_xpu,
     print_warning_once,
@@ -199,6 +200,7 @@ def prepare_kv_for_attention(
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_gfx942 = _is_hip and is_gfx942_supported()
 _is_xpu = is_xpu()
 
 if _is_hip:
@@ -4542,6 +4544,15 @@ class DeepseekSparseAttnBackend(
                 ),
                 dim=-1,
             )
+
+        if _is_gfx942:
+            from sglang.kernels.ops.attention.dsa import dsa_sparse_gfx942
+
+            out = dsa_sparse_gfx942.try_sparse_decode(
+                q_all, kv_cache, page_table_1.unsqueeze(1), sm_scale, v_head_dim
+            )
+            if out is not None:
+                return out.squeeze(0)
 
         # The kernel adds a singleton batch axis; attention padding expects
         # the token axis first, as in q_all.
