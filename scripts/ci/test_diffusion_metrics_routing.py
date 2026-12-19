@@ -342,7 +342,7 @@ class TestDiffusionMetricsRouting(unittest.TestCase):
             (
                 "clip",
                 ["python/sglang/srt/models/clip.py"],
-                "fast_hunyuan_video",
+                "fast_hunyuan_video wan2_2_animate_2_14b_ref2v",
                 "false",
             ),
             (

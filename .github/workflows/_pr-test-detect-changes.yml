@@ -221,6 +221,7 @@ jobs:
             diffusion_smoke_siglip: &diffusion_smoke_siglip
               - "python/sglang/srt/models/siglip.py"
             diffusion_smoke_wan_animate: &diffusion_smoke_wan_animate
+              - "python/sglang/srt/models/clip.py"
               - "python/sglang/srt/multimodal/audio_from_video.py"
               - "python/sglang/srt/layers/attention/merge_state.py"
             # HunyuanImage3 has no CI server case; diffusion-unit-1-gpu-h100 covers it.
