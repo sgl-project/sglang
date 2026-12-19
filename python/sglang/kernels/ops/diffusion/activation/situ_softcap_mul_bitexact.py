@@ -5,11 +5,12 @@ The eager formula is ``4*tanh(gate/4)*sigmoid(gate) * 25*tanh(hidden/25)``.
 Each of its nine elementwise operations rounds to BF16. The operands may be
 separate projections or strided halves of one packed FFN projection.
 Large inputs use exact per-device tables for the two independent factors;
-small inputs and cold CUDA graph captures retain the direct fused formula.
+small inputs and cold CUDA/HIP graph captures retain the direct fused formula.
 
-Verified on H200 for dense and packed rows with widths 128 and 8192,
-including [1, 6620, 8192], [1, 4109, 8192], [1, 2524, 8192] and
-[2, 65, 8192], plus every BF16 encoding of each operand.
+Verified on H200 (CUDA) and gfx1151 (ROCm) for dense and packed rows with
+widths 128, 3072 and 8192, including [1, 6620, 8192], [1, 4109, 8192],
+[1, 4129, 3072], [1, 2524, 8192] and [2, 65, 8192], plus every BF16 encoding
+of each operand.
 """
 
 from __future__ import annotations
@@ -19,13 +20,10 @@ import threading
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
-from sglang.kernels.numerics import (
-    mul_rn_f32,
-    round_bf16_to_fp32,
-)
-from sglang.kernels.ops.diffusion.common.platform import is_cuda
+from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.ops.diffusion.common.platform import is_cuda, is_hip
 from sglang.srt.utils.custom_op import register_custom_op
 
 _SITU_TABLES: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -42,7 +40,7 @@ def _get_situ_tables(device):
         tables = _SITU_TABLES.get(device)
         if tables is None:
             # Enumerate bit patterns, not evenly spaced floating-point values.
-            # Generate with the live aten CUDA formula, including BF16 rounding.
+            # Generate with the live aten device formula, including BF16 rounding.
             values = (
                 torch.arange(65536, device=device, dtype=torch.int32)
                 .to(torch.int16)
@@ -133,12 +131,14 @@ def _situ_kernel(
 
 
 def can_use_fused_situ_softcap_mul(*, device: torch.device, dtype: torch.dtype) -> bool:
-    return is_cuda() and device.type == "cuda" and dtype == torch.bfloat16
+    # ROCm also reports device.type == "cuda"; both backends use the same BF16
+    # rounding path, with GCN arithmetic in kernels/numerics.py on AMD.
+    return (is_cuda() or is_hip()) and device.type == "cuda" and dtype == torch.bfloat16
 
 
 def _valid_situ_inputs(hidden: torch.Tensor, gate: torch.Tensor) -> bool:
     return (
-        is_cuda()
+        (is_cuda() or is_hip())
         and hidden.is_cuda
         and gate.is_cuda
         and hidden.device == gate.device
@@ -168,7 +168,9 @@ def fused_situ_softcap_mul_bitexact(
 ) -> torch.Tensor:
     """Evaluate SiTU for BF16 ``[B, S, D]`` operands with packed or dense rows."""
     if not _valid_situ_inputs(hidden, gate):
-        raise ValueError("SiTU requires matching CUDA BF16 tensors with dense rows.")
+        raise ValueError(
+            "SiTU requires matching CUDA/ROCm BF16 tensors with dense rows."
+        )
     out = torch.empty_like(hidden, memory_format=torch.contiguous_format)
     with torch.cuda.device(hidden.device):
         tables = _get_situ_tables(hidden.device) if hidden.numel() >= 65536 else None
