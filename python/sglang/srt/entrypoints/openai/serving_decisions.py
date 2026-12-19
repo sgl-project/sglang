@@ -41,11 +41,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-EncodedQuestion = Tuple[List[int], List[int], List[ImageData]]
+# Prompt ids, label ids, image data, and, when a candidate is scored through
+# several surface forms, the label ids that answer each candidate.
+EncodedQuestion = Tuple[
+    List[int], List[int], List[ImageData], Optional[List[List[int]]]
+]
 
 # Version of the server-owned prompt wording and answer labels.
 # Any change to a rendering /v1/decisions can produce needs a new version.
 PROMPT_FORMAT_VERSION = 1
+
+# Single-token surface forms of a yes or no answer, grouped by candidate.
+# Models differ in casing and leading space, especially across modalities, so
+# every form that is one token after the prompt is scored and summed per group.
+# This changes which tokens are scored, not the prompt wording or the primary
+# answer labels, so PROMPT_FORMAT_VERSION does not move.
+YES_NO_LABEL_VARIANTS = (
+    ("yes", "Yes", " yes", " Yes"),
+    ("no", "No", " no", " No"),
+)
 
 # Parser defaults that name the chat template kwarg toggling reasoning.
 _PARSER_TOGGLE_MODES = (
@@ -310,6 +324,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                     labels=labels,
                     chat_template_kwargs=chat_template_kwargs,
                     images=request.images,
+                    variants=(YES_NO_LABEL_VARIANTS if view.kind == "yes_no" else None),
                 )
             except ValueError as e:
                 raise ValueError(f"question {question.id!r}: {e}") from e
@@ -322,6 +337,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         chat_template_kwargs: Dict[str, Any],
         images: List[ChatCompletionMessageContentImageURL],
         system: Optional[str] = None,
+        variants: Optional[List[Tuple[str, ...]]] = None,
     ) -> EncodedQuestion:
         tokenizer = self.tokenizer_manager.tokenizer
         image_data = []
@@ -404,14 +420,25 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"the context length on this server (at most {max_req_input_len} "
                 "prompt tokens)"
             )
-        label_ids = _encode_labels(
-            tokenizer=tokenizer,
-            prompt=prompt,
-            prompt_ids=prompt_ids,
-            labels=labels,
-            added_tokens=self.added_tokens,
-        )
-        return prompt_ids, label_ids, image_data
+        if variants is None:
+            label_ids = _encode_labels(
+                tokenizer=tokenizer,
+                prompt=prompt,
+                prompt_ids=prompt_ids,
+                labels=labels,
+                added_tokens=self.added_tokens,
+            )
+            label_groups = None
+        else:
+            label_ids, label_groups = _encode_label_groups(
+                tokenizer=tokenizer,
+                prompt=prompt,
+                prompt_ids=prompt_ids,
+                labels=labels,
+                added_tokens=self.added_tokens,
+                variants=variants,
+            )
+        return prompt_ids, label_ids, image_data, label_groups
 
     def _apply_chat_template(
         self,
@@ -454,7 +481,12 @@ class OpenAIServingDecisions(OpenAIServingBase):
         lora_path: Optional[str] = None,
         read_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        prompts, label_token_ids, image_data = await _encode_all(adapted_request)
+        (
+            prompts,
+            label_token_ids,
+            label_groups,
+            image_data,
+        ) = await _encode_all(adapted_request)
         if self.question_encoder is None:
             result = await self.tokenizer_manager.score_prompts(
                 prompts=prompts,
@@ -475,7 +507,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 temperature=temperature,
                 lora_path=lora_path,
             )
-        return prompts, label_token_ids, result
+        return prompts, label_token_ids, label_groups, result
 
     async def _handle_non_streaming_request(
         self,
@@ -489,7 +521,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
             else None
         )
         # Checkpoint temperatures vary by question type, so calibrate after scoring.
-        prompts, label_token_ids, result = await self._score(
+        prompts, label_token_ids, label_groups, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
             read_kwargs=request.read_kwargs,
@@ -499,21 +531,26 @@ class OpenAIServingDecisions(OpenAIServingBase):
         answers = {}
         for i, question in enumerate(request.questions):
             probabilities = result.scores[i]
+            token_logprobs = result.token_logprobs[i]
             if self.question_encoder is not None:
                 probabilities = self.question_encoder.calibrate(
                     "noul" if question.type == "yes_no" else question.type,
                     probabilities,
-                    result.token_logprobs[i],
+                    token_logprobs,
                     temperature=request.temperature,
                 )
+            if label_groups[i] is not None:
+                token_logprobs = grouped_logprobs(token_logprobs, label_groups[i])
+                probabilities = label_softmax(token_logprobs, request.temperature)
             answer = _build_answer(
                 question=question,
                 view=_decision_view(question),
                 probabilities=probabilities,
-                token_logprobs=result.token_logprobs[i],
+                token_logprobs=token_logprobs,
             )
             if request.return_prompt_token_ids:
                 answer.prompt_token_ids = prompts[i]
+                # The exact scored ids, primary labels first, for /v1/score replay.
                 answer.label_token_ids = label_token_ids[i]
             answers[question.id] = answer
         response = DecisionResponse(
@@ -538,16 +575,24 @@ def render_text(value: Optional[DecisionText]) -> str:
 
 async def _encode_all(
     encoded: Iterator[EncodedQuestion],
-) -> Tuple[List[List[int]], List[List[int]], List[List[ImageData]]]:
+) -> Tuple[
+    List[List[int]],
+    List[List[int]],
+    List[Optional[List[List[int]]]],
+    List[List[ImageData]],
+]:
     """Collect prompt and label ids, letting other requests run between questions."""
-    prompts, label_token_ids, image_data = [], [], []
-    for prompt_ids, label_ids, images in encoded:
+    prompts, label_token_ids, label_groups, image_data = [], [], [], []
+    for encoded_question in encoded:
+        # Checkpoint encoders return no candidate groups.
+        prompt_ids, label_ids, images, *groups = encoded_question
         prompts.append(prompt_ids)
         label_token_ids.append(label_ids)
+        label_groups.append(groups[0] if groups else None)
         image_data.append(images)
         # Yield between questions to keep other requests moving.
         await asyncio.sleep(0)
-    return prompts, label_token_ids, image_data
+    return prompts, label_token_ids, label_groups, image_data
 
 
 def _has_media_marker(
@@ -675,6 +720,12 @@ def _encode_labels(
 ) -> List[int]:
     """Check that each label adds exactly one distinct token after the prompt."""
     text, text_ids, _ = label_context(tokenizer, prompt, prompt_ids, added_tokens)
+    return _primary_label_ids(tokenizer, text, text_ids, labels)
+
+
+def _primary_label_ids(
+    tokenizer: Any, text: str, text_ids: List[int], labels: List[str]
+) -> List[int]:
     label_ids = []
     for label in labels:
         token_id = label_token_id(tokenizer, text, text_ids, label)
@@ -685,6 +736,61 @@ def _encode_labels(
             )
         label_ids.append(token_id)
     return label_ids
+
+
+def _encode_label_groups(
+    tokenizer: Any,
+    prompt: str,
+    prompt_ids: List[int],
+    labels: List[str],
+    added_tokens: Dict[int, str],
+    variants: List[Tuple[str, ...]],
+) -> Tuple[List[int], List[List[int]]]:
+    """Primary label ids, then the single-token surface variants of each label.
+
+    Variants are checked after the prompt like the primary labels and are
+    deduplicated by token id across all groups, so each group holds disjoint
+    full-vocabulary events. Returns the ids in scored order and, per candidate,
+    the indices of the ids that answer it.
+    """
+    text, text_ids, _ = label_context(tokenizer, prompt, prompt_ids, added_tokens)
+    label_ids = _primary_label_ids(tokenizer, text, text_ids, labels)
+    groups = [[index] for index in range(len(label_ids))]
+    seen = set(label_ids)
+    for group, forms in zip(groups, variants):
+        for label in forms:
+            token_id = label_token_id(tokenizer, text, text_ids, label)
+            if token_id is None or token_id in seen:
+                continue
+            seen.add(token_id)
+            group.append(len(label_ids))
+            label_ids.append(token_id)
+    return label_ids, groups
+
+
+def _logsumexp(values: List[float]) -> float:
+    finite = [value for value in values if value != float("-inf")]
+    if not finite:
+        return float("-inf")
+    maximum = max(finite)
+    return maximum + math.log(math.fsum(math.exp(value - maximum) for value in finite))
+
+
+def grouped_logprobs(
+    token_logprobs: List[float], groups: List[List[int]]
+) -> List[float]:
+    """Full-vocabulary logprob of each candidate, summing its surface forms."""
+    return [_logsumexp([token_logprobs[index] for index in group]) for group in groups]
+
+
+def label_softmax(logprobs: List[float], temperature: float = 1.0) -> List[float]:
+    """Softmax over candidate logprobs, centered before scaling by temperature."""
+    maximum = max(logprobs)
+    if maximum == float("-inf"):
+        return [1.0 / len(logprobs)] * len(logprobs)
+    weights = [math.exp((logprob - maximum) / temperature) for logprob in logprobs]
+    total = math.fsum(weights)
+    return [weight / total for weight in weights]
 
 
 def label_mass(token_logprobs: List[float]) -> float:

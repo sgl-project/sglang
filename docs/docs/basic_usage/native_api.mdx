@@ -316,7 +316,7 @@ terminate_process(score_process)
 
 ## v1/decisions (typed decisions on a chat model)
 
-Answer typed questions about an input with per-option probabilities, without generating. The server renders each question with the model's chat template and thinking turned off, assigns one-token answer labels, and scores them through the same path as `v1/score`.
+Answer typed questions about an input with per-option probabilities, without generating. The server renders each question with the model's chat template and thinking turned off, assigns one-token answer labels, and scores them through the same path as `v1/score`. For yes or no questions, single-token surface variants of the answer (for example `Yes` or ` yes`) are scored and summed into their answer, so casing and leading space do not split the label mass.
 
 Parameters:
 - `input`: Text, object, or array the questions are about
