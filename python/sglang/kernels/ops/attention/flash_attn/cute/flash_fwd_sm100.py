@@ -711,7 +711,7 @@ class FlashAttentionForwardSm100:
         learnable_sink: Optional[cute.Tensor] = None,
         descale_tensors: Optional[DescaleTensors] = None,
         blocksparse_tensors: Optional[BlockSparseTensors] = None,
-        aux_data: AuxData = AuxData(),
+        aux_data: Optional[AuxData] = None,
         mBias: Optional[
             cute.Tensor
         ] = None,  # (b, s_q, h, rel_extent_padded) or (total_q, h, rel_extent_padded)
@@ -736,6 +736,8 @@ class FlashAttentionForwardSm100:
         5. Grid and work scheduling computation
         6. Kernel launch with appropriate parameters
         """
+        if cutlass.const_expr(aux_data is None):
+            aux_data = AuxData()
         # setup static attributes before smem/grid/tma computation
         self.q_dtype = mQ.element_type
         self.k_dtype = mK.element_type
