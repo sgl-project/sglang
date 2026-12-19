@@ -16,6 +16,7 @@ from sglang.kernels.ops.attention.dsv4.candidate_scores import (
 )
 from sglang.kernels.ops.attention.dsv4.candidate_table import CANDIDATE_BLOCK_SIZE
 from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    SM90_VERIFY_FP8_MIN_CONTEXT,
     finish_paged_indexer_topk,
     finish_prefill_indexer_topk,
     flat_selection_slots,
@@ -26,7 +27,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, get_spec
 from sglang.srt.utils.device import async_h2d
 
 from .types import DecodeInputs, PrefillInputs, RowShard
@@ -594,7 +595,40 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
+    group_opt = envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE
+    rows = getattr(metadata, "rows_per_request", 1) if inputs.is_verify else 1
+    # DSpark with five draft tokens verifies six rows including the anchor.
+    # Keep both explicit settings of the existing BF16 experiment intact.
+    use_fp8 = (
+        inputs.is_verify
+        and candidate_mask is None
+        and get_platform().is_sm90
+        and rows == 6
+        and bs % rows == 0
+        and bs // rows >= 16
+        and ratio in (1, 2)
+        and lmax * ratio >= SM90_VERIFY_FP8_MIN_CONTEXT
+        and indexer.n_local_heads == 32
+        and indexer.index_head_dim == 128
+        and inputs.q_lora.dtype == torch.bfloat16
+        and get_spec().speculative_algorithm == "DSPARK"
+        and not group_opt.is_set()
+    )
+    freqs = inputs.freqs_cis[pos]
+    fp8_query = None
+    if use_fp8:
+        from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+            prepare_verify_query,
+        )
+
+        projected, _ = indexer.wq_b(inputs.q_lora)
+        q, fp8_query = prepare_verify_query(
+            projected.view(bs, indexer.n_local_heads, indexer.index_head_dim),
+            freqs,
+            indexer.rope_head_dim,
+        )
+    else:
+        q = indexer.queries(inputs.q_lora, freqs)
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:
@@ -612,12 +646,10 @@ def decode_scores(
             lmax,
             ratio,
             candidate_mask,
-            rows_per_request=(
-                metadata.rows_per_request
-                if inputs.is_verify
-                and envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE.get()
-                else 1
-            ),
+            rows_per_request=rows
+            if use_fp8 or (inputs.is_verify and group_opt.get())
+            else 1,
+            fp8_query=fp8_query,
         )
         return PagedDecodeScores(
             bs=bs,

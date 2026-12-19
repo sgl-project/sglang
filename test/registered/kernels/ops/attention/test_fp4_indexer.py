@@ -613,6 +613,159 @@ def test_fp4_paged_logits_balanced_matches_per_row_replay(heads, ratio, masked):
         )
 
 
+@pytest.mark.parametrize(
+    "override,expect_fp8,expect_rows",
+    [
+        ({}, True, 6),
+        (dict(flag=True), False, 6),
+        (dict(flag=False), False, 1),
+        (dict(verify=False), False, 1),
+        (dict(sm90=False), False, 1),
+        (dict(algorithm="EAGLE"), False, 1),
+        (dict(masked=True), False, 1),
+        (dict(rows=5, batch=100), False, 1),
+        (dict(batch=97), False, 1),
+        (dict(batch=90), False, 1),
+        (dict(dtype=torch.float16), False, 1),
+        (dict(width=32767), False, 1),
+    ],
+)
+def test_sm90_verify_dispatch(override, expect_fp8, expect_rows):
+    from sglang.kernels.ops.attention.dsv4 import fp4_rope_fake_quant
+    from sglang.srt.layers.attention.dsv4.v41_indexer import scoring
+
+    rows, batch = override.get("rows", 6), override.get("batch", 96)
+    width = override.get("width", 32768)
+    sm90, flag = override.get("sm90", True), override.get("flag")
+    q = torch.empty(batch, 32, 128, dtype=override.get("dtype", torch.bfloat16))
+    fp8_query = (
+        torch.empty_like(q, dtype=torch.uint8),
+        torch.empty(batch, 32, 1, dtype=torch.uint8),
+    )
+    indexer = SimpleNamespace(
+        queries=lambda x, freqs: q,
+        wq_b=lambda x: (q, None),
+        head_weights=lambda x: x,
+        n_local_heads=32,
+        index_head_dim=128,
+        rope_head_dim=64,
+    )
+    inputs = SimpleNamespace(
+        indexer=indexer,
+        is_verify=override.get("verify", True),
+        compress_ratio=1,
+        layer_id=0,
+        req_rows=torch.arange(batch) // rows,
+        positions=torch.zeros(batch, dtype=torch.long),
+        x=torch.empty(batch, 32),
+        q_lora=q,
+        freqs_cis=torch.empty(1, 32),
+        paged_metadata=SimpleNamespace(
+            max_compressed_seq_len=width, rows_per_request=rows
+        ),
+    )
+    pool = SimpleNamespace(
+        get_index_k_with_scale_buffer=lambda layer: torch.empty(1, 68)
+    )
+    group = scoring.envs.SGLANG_OPT_DSV41_VERIFY_INDEXER_BF16_K_REUSE
+    with (
+        patch.object(
+            scoring,
+            "get_platform",
+            return_value=SimpleNamespace(is_sm90=sm90, is_sm120=not sm90),
+        ),
+        patch.object(
+            scoring,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_algorithm=override.get("algorithm", "DSPARK")
+            ),
+        ),
+        patch.object(group, "get", return_value=bool(flag)),
+        patch.object(group, "is_set", return_value=flag is not None),
+        patch.object(
+            fp4_rope_fake_quant, "prepare_verify_query", return_value=(q, fp8_query)
+        ) as prepare,
+        patch.object(
+            scoring, "fp4_index_logits_paged", return_value=torch.empty(batch, 32)
+        ) as score,
+    ):
+        scoring.decode_scores(
+            inputs=inputs,
+            token_to_kv_pool=pool,
+            req_to_token=torch.empty(batch, width),
+            candidate_mask=torch.empty(batch, width, dtype=torch.bool)
+            if override.get("masked")
+            else None,
+            compute_topk_plan=False,
+        )
+    assert prepare.call_count == int(expect_fp8)
+    assert (score.call_args.kwargs["fp8_query"] is fp8_query) == expect_fp8
+    assert score.call_args.kwargs["rows_per_request"] == expect_rows
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="Hopper FP8 verify",
+)
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_sm90_verify_fp8_replay(ratio):
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        prepare_verify_query,
+        rope_tail_fake_quant_fp4,
+    )
+
+    rows, group, width = 12, 6, 32768 // ratio + 3
+    raw, weights, slots, _, table = _make_logits_case(rows, 32, width)
+    device = raw.device
+    raw.view(rows, 32, 4, 32).mul_(
+        torch.tensor([1, 4, 32, 256], device=device)[None, None, :, None]
+    )
+    raw[0, 0].zero_()
+    angles = torch.randn(rows, 32, device=device)
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    request = torch.arange(rows, device=device, dtype=torch.int32) // group
+    mapping = torch.zeros(2, width * ratio, device=device, dtype=torch.int32)
+    mapping[:, ::ratio] = (slots[::group] * ratio).int()
+    lengths = torch.full_like(request, width)
+    q, (q8, scales) = prepare_verify_query(raw, freqs, 64)
+    ref = rope_tail_fake_quant_fp4(raw, freqs, 64)
+    restored = q8.view(torch.float8_e4m3fn).float() * torch.exp2(scales.float() - 127)
+    torch.testing.assert_close(q, ref, atol=0, rtol=0)
+    torch.testing.assert_close(restored, ref.float(), atol=0, rtol=0)
+    args = (weights, request, mapping, lengths, table, PAGE_SIZE, width, ratio)
+
+    def score():
+        return fp4_index_logits_paged(
+            q, *args, rows_per_request=group, fp8_query=(q8, scales)
+        )
+
+    score()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = score()
+    for long_group in (0, 1):
+        # Poison the unused representation to prove replay selects by live
+        # length for each request, even when both share the same graph.
+        long = request == long_group
+        lengths.copy_(
+            torch.where(long, width, 643) - torch.arange(rows, device=device) % group
+        )
+        q.copy_(ref)
+        q[long] = 0
+        q8.copy_(prepare_verify_query(raw, freqs, 64)[1][0])
+        q8[~long] = 0
+        graph.replay()
+        expected = fp4_index_logits_paged(ref, *args)
+        visible = torch.arange(width, device=device)[None, :] < lengths[:, None]
+        torch.testing.assert_close(actual[visible], expected[visible], atol=0, rtol=0)
+        assert torch.equal(
+            actual.masked_fill(~visible, -torch.inf).topk(512).indices,
+            expected.masked_fill(~visible, -torch.inf).topk(512).indices,
+        )
+
+
 @triton.jit
 def _decode_index_k_kernel(table, slots, valid, k_low, k_high, page_size, row_stride):
     rows = tl.program_id(0) * 64 + tl.arange(0, 64)

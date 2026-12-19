@@ -22,6 +22,7 @@ def rope_tail_fake_quant_fp4_row(
     AMAX_FLOOR: tl.constexpr,
     INVERSE: tl.constexpr,
     COMPRESSED_KV: tl.constexpr,
+    RETURN_BLOCK_CODES: tl.constexpr = False,
 ):
     """One row of rope_tail_fake_quant_fp4 as an fp32 [D] vector: x_row_ptr points
     at the row, f_row_ptr at the token's [RD // 2, 2] real view of the complex freqs."""
@@ -51,7 +52,10 @@ def rope_tail_fake_quant_fp4_row(
 
     # ---- FP4 round-trip, with a separate scale format for compressed KV.
     q, scale = fp4_quant_blocks(v, D, BLK, AMAX_FLOOR, COMPRESSED_KV)
-    return tl.reshape(q * scale[:, None], (D,))
+    if RETURN_BLOCK_CODES:
+        return tl.reshape(q, (D,)), scale
+    else:
+        return tl.reshape(q * scale[:, None], (D,))
 
 
 @triton.jit
@@ -154,3 +158,69 @@ def rope_tail_fake_quant_fp4(
         num_warps=4,
     )
     return out
+
+
+@triton.jit
+def _prepare_verify_query_kernel(
+    x,
+    freq,
+    bf16,
+    q8,
+    scales,
+    H: tl.constexpr,
+    FREQ_STRIDE: tl.constexpr,
+    RD: tl.constexpr,
+    AMAX_FLOOR: tl.constexpr,
+):
+    row = tl.program_id(0)
+    codes, group_scale = rope_tail_fake_quant_fp4_row(
+        x + row * 128,
+        freq + row // H * FREQ_STRIDE,
+        128,
+        RD,
+        32,
+        AMAX_FLOOR,
+        False,
+        False,
+        RETURN_BLOCK_CODES=True,
+    )
+    tl.store(
+        bf16 + row * 128 + tl.arange(0, 128),
+        tl.reshape(tl.reshape(codes, (4, 32)) * group_scale[:, None], (128,)),
+    )
+    group_exp = ((group_scale.to(tl.int32, bitcast=True) >> 23) & 255) - 127
+    exponent = tl.maximum(tl.max(group_exp, 0) - 6, -126)
+    factors = tl.exp2((group_exp - exponent).to(tl.float32))
+    norm = tl.reshape(tl.reshape(codes, (4, 32)) * factors[:, None], (128,))
+    tl.store(scales + row, exponent + 127)
+    tl.store(
+        q8 + row * 128 + tl.arange(0, 128),
+        norm.to(tl.float8e4nv).to(tl.uint8, bitcast=True),
+    )
+
+
+def prepare_verify_query(x: torch.Tensor, freqs: torch.Tensor, rope_dim: int):
+    """Reuse the four FP4 producer scales to encode one E4M3 query per head."""
+    x = x.contiguous()
+    batch, heads, dim = x.shape
+    assert dim == 128 and x.dtype == torch.bfloat16
+    assert 0 < rope_dim <= dim and rope_dim % 2 == 0
+    assert freqs.is_complex() and freqs.shape == (batch, rope_dim // 2)
+    bf16 = torch.empty_like(x)
+    q8 = torch.empty_like(x, dtype=torch.uint8)
+    scales = torch.empty((batch, heads, 1), device=x.device, dtype=torch.uint8)
+    if batch:
+        freq = torch.view_as_real(freqs.contiguous())
+        _prepare_verify_query_kernel[(batch * heads,)](
+            x,
+            freq,
+            bf16,
+            q8,
+            scales,
+            heads,
+            freq.stride(0),
+            rope_dim,
+            FP4_AMAX_FLOOR,
+            num_warps=1,
+        )
+    return bf16, (q8, scales)
