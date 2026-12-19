@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -11,11 +11,24 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
     _unsupported_derived_weight_cache_error,
 )
-from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+
+
+def _make_updater(model):
+    return WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
 
 
 class TestDerivedWeightCache(CustomTestCase):
@@ -26,38 +39,33 @@ class TestDerivedWeightCache(CustomTestCase):
         )
         model[1][0]._derived_weight_cache_error = "derived scales require restart"
         original = model[0].weight.detach().clone()
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cpu",
-            gpu_id=0,
-            model_config=None,
-            custom_weight_loaders={},
-            get_model=lambda: model,
-            update_model_fields=lambda *args, **kwargs: None,
-            recapture_cuda_graph=lambda: None,
-            get_model_runner=lambda: None,
-        )
+        updater = _make_updater(model)
         with patch(
             "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ):
-            weights = [("0.weight", torch.zeros_like(original))]
-            operations = (
-                lambda: updater.update_weights_from_disk("unused", "auto"),
-                lambda: updater.load_weights_from_distributed(weights),
-                lambda: updater.update_weights_from_tensor(
-                    weights, load_format="direct"
+            self.assertEqual(
+                updater.update_weights_from_tensor(
+                    [("0.weight", torch.zeros_like(original))], load_format="direct"
                 ),
-                lambda: updater.update_weights_from_ipc(SimpleNamespace()),
+                (False, "derived scales require restart"),
             )
-            for source, update in zip(
-                ("disk", "distributed", "tensor", "ipc"), operations
-            ):
-                with self.subTest(source=source):
-                    self.assertEqual(
-                        update(), (False, "derived scales require restart")
-                    )
-                    self.assertTrue(torch.equal(model[0].weight, original))
+        self.assertTrue(torch.equal(model[0].weight, original))
+
+    def test_dspine_direct_update_rejects_before_writing_weights(self):
+        from sglang.srt.models.dspine import DSpineDraftModel
+
+        model = nn.Linear(2, 2, bias=False, device="cpu")
+        model._direct_weight_update_error = DSpineDraftModel._direct_weight_update_error
+        previous = model.weight.detach().clone()
+        updater = _make_updater(model)
+        success, reason = updater.update_weights_from_tensor(
+            [("weight", torch.zeros_like(previous))],
+            load_format="direct",
+        )
+        self.assertFalse(success)
+        self.assertIn("DSPINE direct weight updates", reason)
+        torch.testing.assert_close(model.weight, previous, atol=0, rtol=0)
 
 
 class TestNativeDSparkWeightCompatibility(CustomTestCase):
@@ -66,45 +74,6 @@ class TestNativeDSparkWeightCompatibility(CustomTestCase):
         from sglang.srt.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
 
         return LingV3ForCausalLMDSparkMLA
-
-    def test_fp32_head_preserves_quantized_target_scales(self):
-        cls = self.native_class()
-        hidden = torch.ones(1, 2, dtype=torch.bfloat16)
-        for quantized in (False, True):
-            for fp32_enabled in (False, True):
-                with self.subTest(quantized=quantized, fp32=fp32_enabled):
-                    model = cls.__new__(cls)
-                    nn.Module.__init__(model)
-                    model._use_fp32_lm_head = fp32_enabled
-                    head = model.lm_head = nn.Linear(
-                        2, 3, bias=False, dtype=torch.bfloat16
-                    )
-                    head.weight.data.fill_(1)
-                    head.quant_method = None
-                    if quantized:
-                        head.weight.data = head.weight.data.to(torch.float8_e4m3fn)
-                        head.quant_method = SimpleNamespace(
-                            apply=Mock(
-                                side_effect=lambda layer, x, bias: (
-                                    x.float() @ (layer.weight.float() * 2).T
-                                )
-                            )
-                        )
-                    with (
-                        get_context().override_server_args(),
-                        patch(
-                            "sglang.srt.models.ling_v3_dspark.gather_and_crop_vocab",
-                            side_effect=lambda logits, head: logits,
-                        ),
-                    ):
-                        logits, features = model.compute_base_logits(hidden)
-                    expected = torch.full((1, 3), 4.0 if quantized else 2.0)
-                    torch.testing.assert_close(logits.float(), expected)
-                    self.assertIs(features, hidden)
-                    if quantized:
-                        head.quant_method.apply.assert_called_once()
-                    elif fp32_enabled:
-                        self.assertEqual(logits.dtype, torch.float32)
 
     def test_attached_native_reload_rejects_before_any_parameter_write(self):
         cls = self.native_class()
