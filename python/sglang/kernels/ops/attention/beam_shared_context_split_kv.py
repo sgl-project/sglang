@@ -323,7 +323,7 @@ def _merge_splits_kernel(
         + row * stride_out_row
         + heads[:, None] * stride_out_head
         + dims[None, :],
-        accumulator / total[:, None],
+        accumulator / tl.where(total == 0.0, 1.0, total)[:, None],
         mask=mask,
     )
 

@@ -314,5 +314,58 @@ class TestBeamSharedContextAttention(CustomTestCase):
                     )
 
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_merge_splits_all_empty_and_nan_preservation(self):
+        from sglang.kernels.ops.attention.beam_shared_context_split_kv import (
+            _merge_splits_kernel,
+        )
+
+        num_splits, groups, beam_width, q_heads, head_dim = 4, 2, 1, 8, 64
+        row_indices = torch.arange(
+            groups * beam_width, dtype=torch.int32, device="cuda"
+        ).view(groups, beam_width)
+        partial_output = torch.zeros(
+            (num_splits, groups * beam_width, q_heads, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        # Row 1 carries a genuine NaN partial that must not be silenced to zero.
+        partial_output[:, 1, :, :] = float("nan")
+        partial_lse = torch.full(
+            (num_splits, groups * beam_width, q_heads),
+            float("-inf"),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        output = torch.empty(
+            (groups * beam_width, q_heads, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        _merge_splits_kernel[(groups * beam_width,)](
+            partial_output,
+            partial_lse,
+            row_indices,
+            output,
+            num_splits,
+            partial_output.stride(0),
+            partial_output.stride(1),
+            partial_output.stride(2),
+            partial_lse.stride(0),
+            partial_lse.stride(1),
+            row_indices.stride(0),
+            row_indices.stride(1),
+            output.stride(0),
+            output.stride(1),
+            BEAM_WIDTH=beam_width,
+            Q_HEADS=q_heads,
+            HEAD_DIM=head_dim,
+            BLOCK_H=8,
+            BLOCK_D=64,
+        )
+        self.assertTrue(torch.equal(output[0], torch.zeros_like(output[0])))
+        self.assertTrue(output[1].isnan().all())
+
+
 if __name__ == "__main__":
     unittest.main()
