@@ -1183,7 +1183,7 @@ class TestNixlHeteroTpReplicatedKV(CustomTestCase):
             mgr, self.agent, kv=self.SRC_PTRS, peers=(peer,), peer_kv=self.DST_PTRS
         )
         mgr.attn_tp_size = 1  # prefill attention TP = 1 (DP attention)
-        mgr._slice_src = None
+        mgr._slice_src = {}
         mgr._slice_dst = {}
         mgr.kv_args = SimpleNamespace(
             gpu_id=0,
@@ -1217,7 +1217,8 @@ class TestNixlHeteroTpReplicatedKV(CustomTestCase):
         )
 
         # num_groups must be 2 (one per unique KV head), not decode_tp//prefill_tp=4.
-        self.assertEqual(mgr._slice_src.num_groups, 2)
+        dst_geom = mgr._slice_dst["decode_0"]
+        self.assertEqual(mgr._slice_src[dst_geom.src_layout].num_groups, 2)
 
         # Every source run must lie inside a registered base region
         # [ptr, ptr+REGION_LEN), gaps between its blocks included. Pre-fix,
@@ -1233,6 +1234,89 @@ class TestNixlHeteroTpReplicatedKV(CustomTestCase):
                 f"run [{addr:#x}, {end:#x}) escapes all registered source "
                 f"regions {[(hex(lo), hex(hi)) for lo, hi in regions]}",
             )
+
+    def test_mixed_decode_tp_peers_get_distinct_src_dlists_and_indices(self):
+        """A single prefill rank serving decode peers with different attention
+        TP sizes (e.g. TP=2 and TP=4 in a mixed pool) must prepare and dispatch
+        one source dlist per slice geometry instead of reusing the first peer's
+        singleton dlist across incompatible TP sizes."""
+        total_kv_heads = 8
+        page_size = 1
+        head_bytes = 128
+        num_slots = 4
+        src_item_len = total_kv_heads * head_bytes  # TP=1 holds all 8 heads
+        src_ptrs = [0x10000, 0x20000]
+        dst_ptrs = [0x30000, 0x40000]
+        peers = ("d_tp2_r0", "d_tp2_r1", "d_tp4_r2")
+
+        mgr = object.__new__(NixlKVManager)
+        agent = DlistCaptureAgent()
+        attach_nixl_transport(mgr, agent, kv=src_ptrs, peers=peers, peer_kv=dst_ptrs)
+        mgr.attn_tp_size = 1
+        mgr._slice_src = {}
+        mgr._slice_dst = {}
+        mgr.kv_args = SimpleNamespace(
+            gpu_id=0,
+            engine_rank=0,
+            page_size=page_size,
+            prefill_start_layer=0,
+            total_kv_head_num=total_kv_heads,
+            kv_head_num=total_kv_heads,
+            kv_item_lens=[src_item_len, src_item_len],
+            kv_data_ptrs=list(src_ptrs),
+            kv_data_lens=[num_slots * src_item_len, num_slots * src_item_len],
+        )
+
+        def make_peer(name, decode_tp, decode_rank):
+            dst_heads = total_kv_heads // decode_tp
+            return SimpleNamespace(
+                agent_name=name,
+                decode_tp_size=decode_tp,
+                decode_tp_rank=decode_rank,
+                dst_kv_item_len=dst_heads * head_bytes,
+                dst_kv_ptrs=dst_ptrs,
+                dst_num_slots=num_slots,
+                gpu_id=0,
+            )
+
+        # Register two TP=2 peers and one TP=4 peer on the same prefill rank.
+        mgr._init_hetero_tp_prep_handle("d_tp2_r0", make_peer("d_tp2_r0", 2, 0))
+        mgr._init_hetero_tp_prep_handle("d_tp2_r1", make_peer("d_tp2_r1", 2, 1))
+        mgr._init_hetero_tp_prep_handle("d_tp4_r2", make_peer("d_tp4_r2", 4, 2))
+
+        # Exactly two source dlists must be prepared: one for TP=2 (4 heads =
+        # 512B, 2 groups) and one for TP=4 (2 heads = 256B, 4 groups); the
+        # second TP=2 peer reuses the first TP=2 source dlist.
+        src_calls = [arr for name, arr, _ in agent.calls if name == ""]
+        self.assertEqual(len(src_calls), 2)
+        self.assertEqual(int(src_calls[0][0][1]), 4 * head_bytes)
+        self.assertEqual(int(src_calls[0][0][4]), num_slots * 2)
+        self.assertEqual(int(src_calls[1][0][1]), 2 * head_bytes)
+        self.assertEqual(int(src_calls[1][0][4]), num_slots * 4)
+
+        # Dispatching send_kvcache_slice to the TP=4 peer must use the TP=4
+        # source layout and index within 4 groups (not the TP=2 layout where
+        # head_group_idx=2 would collide with slot 1 group 0 or exceed count).
+        writes = []
+
+        def record_write(**kwargs):
+            writes.append(kwargs)
+            return [SimpleNamespace(xfer=object(), result=None, error=None)]
+
+        mgr.transport.write_prepared = record_write
+        mgr.send_kvcache_slice(
+            "d_tp2_r1", np.array([1], dtype=np.int32), np.array([0], dtype=np.int32)
+        )
+        mgr.send_kvcache_slice(
+            "d_tp4_r2", np.array([1], dtype=np.int32), np.array([0], dtype=np.int32)
+        )
+
+        self.assertEqual(len(writes), 2)
+        self.assertNotEqual(writes[0]["src_layout"], writes[1]["src_layout"])
+        # TP=2 rank 1 (group 1 of 2) on slot 1: layer 0 idx = 1*2 + 1 = 3.
+        self.assertEqual(writes[0]["src_indices"].tolist(), [3, num_slots * 2 + 3])
+        # TP=4 rank 2 (group 2 of 4) on slot 1: layer 0 idx = 1*4 + 2 = 6.
+        self.assertEqual(writes[1]["src_indices"].tolist(), [6, num_slots * 4 + 6])
 
 
 class ReloadFakeAgent:
