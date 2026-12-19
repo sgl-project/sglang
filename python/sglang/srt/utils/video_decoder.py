@@ -348,16 +348,14 @@ class DecordBackend(VideoDecoderBackend):
             raise ImportError(f"Could not load decord: {e}") from e
 
         self._tmp_path = None
-        if isinstance(source, bytes):
-            import tempfile
-
-            fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
-            try:
-                os.write(fd, source)
-            finally:
-                os.close(fd)
-            self._tmp_path = source = tmp_path
         try:
+            if isinstance(source, bytes):
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                    self._tmp_path = f.name
+                    f.write(source)
+                source = self._tmp_path
             self._decoder = VideoReader(source, ctx=cpu(0))
         except BaseException:
             # The wrapper never holds a backend that failed to open.
