@@ -10,6 +10,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="extra-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-large")
 
 _SUPPORTED = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (
     9,
@@ -185,6 +186,169 @@ class TestGDPKernels(CustomTestCase):
                 self.assertLess(_rel(scratch[scratch_rows[i], t], state), TOL)
         # The accepted prefix is committed after verify, not by the kernel.
         self.assertTrue(torch.equal(pool, self.pool))
+
+
+def _cake_launches_merged_body(cu_cpu, num_heads):
+    from flashinfer import cake_gdp_backend as cake
+
+    sm_count = torch.cuda.get_device_properties(0).multi_processor_count
+    plan = cake._sm90_plan(
+        "sm_90a", tuple(cu_cpu), cu_cpu[-1], num_heads, N, sm_count, True, False, False
+    )
+    return plan[0] == cake.cake_jit.ROUTE_BODY_P3
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+    "FlashInfer's Cake GDP prefill runs on SM90",
+)
+class TestGDPCakePrefillSegments(CustomTestCase):
+    """With host lengths, no Cake launch may run the merged body (slow on H200),
+    and the segmented result must match the V6 recurrence bitwise."""
+
+    def _run(self, gdp, seq_lens, num_heads, *, host_lens, pool, slots):
+        total = sum(seq_lens)
+        gen = torch.Generator(device="cuda").manual_seed(total + num_heads)
+        q = torch.randn(total, num_heads, K, device="cuda", generator=gen)
+        k = torch.randn(total, N, num_heads, K, device="cuda", generator=gen)
+        v = torch.randn(total, N, num_heads, V, device="cuda", generator=gen)
+        alpha = torch.rand(total, num_heads, device="cuda", generator=gen) * 0.1 + 0.9
+        beta = torch.rand(total * N, num_heads, device="cuda", generator=gen)
+        cu = [0]
+        for length in seq_lens:
+            cu.append(cu[-1] + length)
+        out = gdp.gdp_prefill_flashinfer(
+            query=q.bfloat16(),
+            key=k.bfloat16(),
+            value=v.bfloat16(),
+            alpha=alpha,
+            beta=beta,
+            ssm_states=pool,
+            cache_indices=slots,
+            query_start_loc=torch.tensor(cu, device="cuda", dtype=torch.int32),
+            backend="cake",
+            seq_lens_cpu=seq_lens if host_lens else None,
+        )
+        return out, (q.bfloat16(), k.bfloat16(), v.bfloat16(), alpha, beta), cu
+
+    def _v6_reference(self, inputs, cu, pool, slots, step=2048):
+        # Each row alone in sequential 2048-token launches, all V6-class.
+        from flashinfer import chunk_gated_delta_product
+
+        q, k, v, alpha, beta = inputs
+        num_heads = q.shape[1]
+        outs = []
+        for row in range(len(cu) - 1):
+            for s in range(cu[row], cu[row + 1], step):
+                e = min(s + step, cu[row + 1])
+                outs.append(
+                    chunk_gated_delta_product(
+                        q=q[s:e],
+                        k=k[s:e].reshape(-1, num_heads, K),
+                        v=v[s:e].reshape(-1, num_heads, V),
+                        g=alpha[s:e],
+                        beta=beta[s * N : e * N],
+                        num_householder=N,
+                        initial_state=pool,
+                        output_final_state=True,
+                        output_state=pool,
+                        cu_seqlens=torch.tensor([0, e - s], device="cuda").int(),
+                        use_qk_l2norm_in_kernel=True,
+                        state_indices=slots[row : row + 1],
+                        backend="cake",
+                    )[0]
+                )
+        return torch.cat(outs)
+
+    def test_long_sequences_skip_merged_body_and_match_v6(self):
+        import flashinfer
+
+        from sglang.srt.layers.attention.linear import gdp_backend as gdp
+
+        cases = [
+            ([4096], 5),
+            ([8150], 5),
+            ([8200], 5),
+            ([11776], 5),
+            ([4096, 8192, 64], 5),
+            ([8192], 10),
+        ]
+        real_call = flashinfer.chunk_gated_delta_product
+        for seq_lens, num_heads in cases:
+            with self.subTest(seq_lens=seq_lens, num_heads=num_heads):
+                rows = len(seq_lens)
+                init = torch.randn(2 * rows + 1, num_heads, V, K, device="cuda") * 0.05
+                slots = torch.arange(2 * rows, 0, -2, device="cuda", dtype=torch.int32)
+                launches = []
+
+                def spy(*args, **kwargs):
+                    cu_cpu = kwargs["cu_seqlens"].tolist()
+                    launches.append(_cake_launches_merged_body(cu_cpu, num_heads))
+                    return real_call(*args, **kwargs)
+
+                pool = init.clone()
+                flashinfer.chunk_gated_delta_product = spy
+                try:
+                    out, inputs, cu = self._run(
+                        gdp, seq_lens, num_heads, host_lens=True, pool=pool, slots=slots
+                    )
+                finally:
+                    flashinfer.chunk_gated_delta_product = real_call
+                self.assertNotIn(True, launches)
+
+                uncut_pool = init.clone()
+                uncut, _, _ = self._run(
+                    gdp,
+                    seq_lens,
+                    num_heads,
+                    host_lens=False,
+                    pool=uncut_pool,
+                    slots=slots,
+                )
+                if not _cake_launches_merged_body(cu, num_heads):
+                    # FlashInfer already avoids the merged body: one launch, as before.
+                    self.assertEqual(len(launches), 1)
+                    self.assertTrue(torch.equal(out, uncut))
+                    self.assertTrue(torch.equal(pool, uncut_pool))
+                    continue
+                self.assertGreater(len(launches), 1)
+                ref_pool = init.clone()
+                ref = self._v6_reference(inputs, cu, ref_pool, slots)
+                self.assertTrue(torch.equal(out, ref))
+                self.assertTrue(torch.equal(pool, ref_pool))
+                # The merged body warms each cut up from a zero state.
+                self.assertLess(_rel(out, uncut), TOL)
+                self.assertLess(_rel(pool, uncut_pool), TOL)
+
+    def test_half_state_pool_stays_one_call(self):
+        import flashinfer
+
+        from sglang.srt.layers.attention.linear import gdp_backend as gdp
+
+        real_call = flashinfer.chunk_gated_delta_product
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append(1)
+            return real_call(*args, **kwargs)
+
+        init = (torch.randn(3, 5, V, K, device="cuda") * 0.05).half()
+        slots = torch.tensor([2], device="cuda", dtype=torch.int32)
+        pool = init.clone()
+        flashinfer.chunk_gated_delta_product = spy
+        try:
+            out, _, _ = self._run(
+                gdp, [8192], 5, host_lens=True, pool=pool, slots=slots
+            )
+        finally:
+            flashinfer.chunk_gated_delta_product = real_call
+        self.assertEqual(len(calls), 1)
+        uncut_pool = init.clone()
+        uncut, _, _ = self._run(
+            gdp, [8192], 5, host_lens=False, pool=uncut_pool, slots=slots
+        )
+        self.assertTrue(torch.equal(out, uncut))
+        self.assertTrue(torch.equal(pool, uncut_pool))
 
 
 if __name__ == "__main__":

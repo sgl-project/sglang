@@ -20,7 +20,10 @@ last update. The conv input row is packed Householder-major as
 
 from __future__ import annotations
 
-from typing import Optional
+import functools
+import itertools
+import math
+from typing import Optional, Sequence
 
 import msgspec
 import torch
@@ -94,9 +97,62 @@ def gdp_prefill_flashinfer(
     cache_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     backend: str,
+    seq_lens_cpu: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
     """FlashInfer ``chunk_gated_delta_product``; reads and writes the pool
-    slots in place."""
+    slots in place. ``seq_lens_cpu`` lets the Cake path keep long sequences
+    off FlashInfer's merged split body (see ``_cake_prefill_rounds``)."""
+    num_tokens, n, num_heads, _ = key.shape
+    # As _hopper_state in FlashInfer 0.7.7: a BF16/FP16 pool (or output_state_indices,
+    # never passed here) runs the V6 pool programs, never the merged body.
+    if (
+        backend == "cake"
+        and seq_lens_cpu is not None
+        and ssm_states.dtype == torch.float32
+    ):
+        rounds = _cake_prefill_rounds(
+            seq_lens=tuple(seq_lens_cpu),
+            num_heads=num_heads,
+            num_householder=n,
+            device=query.device,
+        )
+        if rounds is not None:
+            return _gdp_prefill_cake_rounds(
+                rounds,
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+    return _chunk_gated_delta_product(
+        query=query,
+        key=key,
+        value=value,
+        alpha=alpha,
+        beta=beta,
+        ssm_states=ssm_states,
+        cache_indices=cache_indices,
+        cu_seqlens=query_start_loc,
+        backend=backend,
+    )
+
+
+def _chunk_gated_delta_product(
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    backend: str,
+    cu_seqlens_cpu: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     from flashinfer import chunk_gated_delta_product
 
     num_tokens, n, num_heads, head_k_dim = key.shape
@@ -110,12 +166,151 @@ def gdp_prefill_flashinfer(
         initial_state=ssm_states,
         output_final_state=True,
         output_state=ssm_states,
-        cu_seqlens=query_start_loc.to(torch.int32),
+        cu_seqlens=cu_seqlens.to(torch.int32),
         use_qk_l2norm_in_kernel=True,
         state_indices=cache_indices.to(torch.int32).contiguous(),
         backend=backend,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
     return out[0] if isinstance(out, tuple) else out
+
+
+class _CakePrefillRound(msgspec.Struct, frozen=True):
+    """One Cake launch: segment ``r`` of each row it runs, laid end to end."""
+
+    token_range: Optional[tuple[int, int]]  # the tokens are one contiguous slice
+    tokens: Optional[torch.Tensor]  # else their indices into the extend
+    rows: torch.Tensor  # indices into cache_indices
+    cu_seqlens: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
+
+
+@functools.lru_cache(maxsize=256)
+def _cake_prefill_rounds(
+    *,
+    seq_lens: tuple[int, ...],
+    num_heads: int,
+    num_householder: int,
+    device: torch.device,
+) -> Optional[tuple[_CakePrefillRound, ...]]:
+    """V6-class launches for a call FlashInfer would run merged, else None."""
+    from flashinfer.cake_gdp_backend import cake_jit as route
+
+    # Only a row of ROUTE_MIN_CHUNKS_P3 chunks can be merged-class; skip the planner.
+    if all(
+        route.split_chunks(length, num_householder) < route.ROUTE_MIN_CHUNKS_P3
+        for length in seq_lens
+    ):
+        return None
+    sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    cu = (0, *itertools.accumulate(seq_lens))
+    # Workaround measured on H200 with flashinfer 0.7.7: the merged body is 2-2.5x
+    # slower than V6 launches over the same tokens; re-check on a FlashInfer bump.
+    if not _cake_runs_merged_body(
+        route, cu=cu, num_heads=num_heads, n=num_householder, sm_count=sm_count
+    ):
+        return None
+    segments = [
+        _cake_row_segments(
+            route,
+            start=start,
+            length=length,
+            num_heads=num_heads,
+            n=num_householder,
+            sm_count=sm_count,
+        )
+        for start, length in zip(cu, seq_lens)
+    ]
+    return tuple(
+        _cake_round(segments, r, device=device)
+        for r in range(max(len(row) for row in segments))
+    )
+
+
+def _cake_runs_merged_body(route, *, cu, num_heads, n, sm_count) -> bool:
+    """Mirrors ``flashinfer.cake_gdp_backend._sm90_plan`` for a gated FP32 call."""
+    v6_plan = route.prefill_v6_sm90_plan(
+        cu, num_heads=num_heads, num_householder=n, sm_count=sm_count
+    )
+    if v6_plan.split:
+        return False
+    body = route.prefill_batch_body(cu, n, num_heads, sm_count)
+    return body == route.ROUTE_BODY_P3
+
+
+def _cake_row_segments(
+    route, *, start, length, num_heads, n, sm_count
+) -> list[tuple[int, int]]:
+    """``(first extend token, length)`` of each V6-class segment of one row."""
+    chunks = route.split_chunks(length, n)
+    if route.prefill_body_class(chunks, num_heads, n, sm_count) != route.ROUTE_BODY_P3:
+        return [(start, length)]
+    # Cutting at whole V6 chunks (64 expanded rows) keeps the chunking of an
+    # uncut V6 launch, so the segments reproduce it bitwise.
+    align = route.SPLIT_CHUNK_ROWS // math.gcd(route.SPLIT_CHUNK_ROWS, n)
+    max_tokens = route.ROUTE_MIN_CHUNKS_P3 * route.SPLIT_CHUNK_ROWS // n
+    max_tokens -= max_tokens % align
+    while route.split_chunks(max_tokens, n) >= route.ROUTE_MIN_CHUNKS_P3:
+        max_tokens -= align
+    count = -(-length // max_tokens)
+    step = -(-(-(-length // count)) // align) * align
+    return [(start + s, min(step, length - s)) for s in range(0, length, step)]
+
+
+def _cake_round(
+    segments: list[list[tuple[int, int]]], r: int, *, device: torch.device
+) -> _CakePrefillRound:
+    rows = [i for i, row in enumerate(segments) if len(row) > r]
+    pieces = [segments[i][r] for i in rows]
+    cu = [0, *itertools.accumulate(length for _, length in pieces)]
+    contiguous = all(
+        (s + length) == pieces[j + 1][0] for j, (s, length) in enumerate(pieces[:-1])
+    )
+    tokens = None
+    if not contiguous:
+        tokens = torch.cat([torch.arange(s, s + length) for s, length in pieces])
+    return _CakePrefillRound(
+        token_range=(pieces[0][0], pieces[0][0] + cu[-1]) if contiguous else None,
+        tokens=None if tokens is None else tokens.to(device),
+        rows=torch.tensor(rows, dtype=torch.int64).to(device),
+        cu_seqlens=torch.tensor(cu, dtype=torch.int32).to(device),
+        cu_seqlens_cpu=torch.tensor(cu, dtype=torch.int32),
+    )
+
+
+def _gdp_prefill_cake_rounds(
+    rounds: tuple[_CakePrefillRound, ...],
+    *,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+) -> torch.Tensor:
+    num_tokens, n, num_heads, _ = key.shape
+    beta = beta.view(num_tokens, n, num_heads)
+    out = query.new_empty(num_tokens, num_heads, value.shape[-1])
+    for r in rounds:
+        where = slice(*r.token_range) if r.token_range is not None else r.tokens
+        out[where] = _chunk_gated_delta_product(
+            query=_take_tokens(query, where),
+            key=_take_tokens(key, where),
+            value=_take_tokens(value, where),
+            alpha=_take_tokens(alpha, where),
+            beta=_take_tokens(beta, where).flatten(0, 1),
+            ssm_states=ssm_states,
+            cache_indices=cache_indices.index_select(0, r.rows),
+            cu_seqlens=r.cu_seqlens,
+            backend="cake",
+            cu_seqlens_cpu=r.cu_seqlens_cpu,
+        )
+    return out
+
+
+def _take_tokens(x: torch.Tensor, where) -> torch.Tensor:
+    return x[where] if isinstance(where, slice) else x.index_select(0, where)
 
 
 def gdp_decode_flashinfer(
@@ -221,10 +416,12 @@ class GDPTrackPlan(msgspec.Struct, frozen=True):
     post_dst: Optional[torch.Tensor]
     first_tokens: Optional[torch.Tensor]  # None: no split row, one pass
     first_cu_seqlens: Optional[torch.Tensor]
+    first_seq_lens: Optional[tuple[int, ...]]
     split_src: Optional[torch.Tensor]
     split_dst: Optional[torch.Tensor]
     second_tokens: Optional[torch.Tensor]
     second_cu_seqlens: Optional[torch.Tensor]
+    second_seq_lens: Optional[tuple[int, ...]]
 
 
 def build_gdp_track_plan(
@@ -262,6 +459,7 @@ def build_gdp_track_plan(
             split[row] = cut
 
     first_tokens = first_cu = second_tokens = second_cu = None
+    first_lens = second_lens = None
     if split:
         first, first_lens, second, second_lens = [], [], [], []
         for row, length in enumerate(extend_lens):
@@ -291,10 +489,12 @@ def build_gdp_track_plan(
         post_dst=post_dst,
         first_tokens=first_tokens,
         first_cu_seqlens=first_cu,
+        first_seq_lens=None if first_lens is None else tuple(first_lens),
         split_src=split_src,
         split_dst=split_dst,
         second_tokens=second_tokens,
         second_cu_seqlens=second_cu,
+        second_seq_lens=None if second_lens is None else tuple(second_lens),
     )
 
 
@@ -460,6 +660,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 ssm_states,
                 cache_indices,
                 query_start_loc,
+                seq_lens_cpu=self._extend_seq_lens_cpu(forward_batch),
             )
         else:
             out = self._prefill_split(
@@ -468,6 +669,18 @@ class GDPAttnBackend(MambaAttnBackendBase):
         if plan is not None and plan.post_src is not None:
             ssm_states[plan.post_dst] = ssm_states[plan.post_src]
         return out.unsqueeze(0)
+
+    def _extend_seq_lens_cpu(self, forward_batch: ForwardBatch) -> Optional[list]:
+        """Host lengths matching ``query_start_loc`` row for row, else None."""
+        seq_lens = forward_batch.extend_seq_lens_cpu
+        query_start_loc = self.forward_metadata.query_start_loc
+        if (
+            seq_lens is None
+            or len(seq_lens) != query_start_loc.numel() - 1
+            or forward_batch.tbo_parent_token_range is not None
+        ):
+            return None
+        return seq_lens
 
     def _forward_target_verify(self, layer, forward_batch, mixed_qkv, a, b):
         metadata = self.forward_metadata
@@ -510,7 +723,16 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
 
     def _prefill(
-        self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
+        self,
+        query,
+        key,
+        value,
+        alpha,
+        beta,
+        ssm_states,
+        cache_indices,
+        cu_seqlens,
+        seq_lens_cpu=None,
     ) -> torch.Tensor:
         return gdp_prefill_flashinfer(
             query=query,
@@ -522,6 +744,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=cu_seqlens,
             backend=self.prefill_backend,
+            seq_lens_cpu=seq_lens_cpu,
         )
 
     def _prefill_split(
@@ -529,7 +752,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
     ) -> torch.Tensor:
         beta = beta.view(query.shape[0], self.num_householder, -1)
 
-        def run(tokens, slots, cu_seqlens):
+        def run(tokens, slots, cu_seqlens, seq_lens):
             return self._prefill(
                 query.index_select(0, tokens),
                 key.index_select(0, tokens),
@@ -539,14 +762,21 @@ class GDPAttnBackend(MambaAttnBackendBase):
                 ssm_states,
                 slots,
                 cu_seqlens,
+                seq_lens_cpu=seq_lens,
             )
 
         out = query.new_empty(query.shape[0], value.shape[2], value.shape[3])
         out[plan.first_tokens] = run(
-            plan.first_tokens, cache_indices, plan.first_cu_seqlens
+            plan.first_tokens,
+            cache_indices,
+            plan.first_cu_seqlens,
+            plan.first_seq_lens,
         )
         ssm_states[plan.split_dst] = ssm_states[plan.split_src]
         out[plan.second_tokens] = run(
-            plan.second_tokens, plan.split_src, plan.second_cu_seqlens
+            plan.second_tokens,
+            plan.split_src,
+            plan.second_cu_seqlens,
+            plan.second_seq_lens,
         )
         return out
