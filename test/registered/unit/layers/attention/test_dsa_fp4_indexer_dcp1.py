@@ -246,6 +246,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             published_topology(),
             patch.object(dsa_indexer_hip, "_is_gfx95", True),
             patch.object(dsa_indexer_hip, "_prefill_mqa_logits_fn", return_value=None),
+            patch.object(dsa_indexer_hip, "fp4_topk_lanes", return_value=None),
             get_exec().kernel.override(enable_dsa_fp4_indexer=True),
         ):
             with self.assertRaisesRegex(ValueError, "NoPE DSA indexer"):
@@ -359,6 +360,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
         indexer.softmax_scale = 128**-0.5
         indexer.scale_fmt = "ue8m0"
         indexer.fp4_index_k = True
+        indexer._fp4_topk = None
         indexer.use_dsa_indexer_fusion = False
         indexer.use_aiter_fused_fp8_writer = False
         indexer.use_gfx950_fused_indexer = False
@@ -618,7 +620,9 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
                 SimpleNamespace(num_init_tokens=1, num_local_tokens=0), logits, lengths
             )
 
-        indexer = SimpleNamespace(index_topk=topk, _mask_init_and_local_tokens=mask)
+        indexer = SimpleNamespace(
+            index_topk=topk, _fp4_topk=None, _mask_init_and_local_tokens=mask
+        )
         from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import (
             DSAIndexerMetadata,
         )

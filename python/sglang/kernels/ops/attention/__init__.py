@@ -227,6 +227,21 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+# gfx950 only, which the HIP capability cannot express: the entry point raises
+# on any other device (hip_gfx950.loader.require_gfx950).
+register_op(
+    "attention.dsa_topk_from_logits_gfx950",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.hip_gfx950.topk:topk_from_logits",
+)
+# gfx950 only, as dsa_topk_from_logits_gfx950.
+register_op(
+    "attention.dsa_fp4_paged_mqa_topk_gfx950",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.hip_gfx950.fp4_logits:fp4_paged_mqa_topk",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
