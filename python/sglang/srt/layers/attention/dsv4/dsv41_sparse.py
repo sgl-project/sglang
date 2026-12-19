@@ -15,6 +15,7 @@ from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
     fused_head_scores,
     reduce_head_scores,
 )
+from sglang.kernels.ops.attention.dsv4.rope import rope_rows
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.gemm.router_gemv_hip import rocm_gemv_split_k_max_tokens
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
@@ -48,7 +49,7 @@ def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
             x, freqs, rope_dim, compressed_kv=compressed_kv, positions=positions
         )
     if positions is not None:
-        freqs = freqs[positions]
+        freqs = rope_rows(freqs, positions)
     quant = fake_quant_compressed_kv if compressed_kv else fake_quant_fp4
     return quant(rope_tail(x, freqs, rope_dim))
 

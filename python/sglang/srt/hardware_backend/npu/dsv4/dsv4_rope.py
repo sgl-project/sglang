@@ -12,6 +12,8 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.ops.attention.dsv4.rope import rope_rows
+
 
 class Dsv4NpuRoPE:
     """Interleaved cos/sin tables, layout [c0,c0,c1,c1,...] / [s0,s0,s1,s1,...]."""
@@ -130,8 +132,9 @@ class Dsv4NpuRoPE:
         # or MTP decode reuses the previous step's RoPE when only positions change.
         cache_dtype = dtype if cache_dtype is None else cache_dtype
         cos_cache, sin_cache = self.ensure_tables(cache_dtype, allow_build=allow_build)
-        cos = cos_cache.index_select(0, positions)
-        sin = sin_cache.index_select(0, positions)
+        clamped = positions.clamp(max=cos_cache.shape[0] - 1)
+        cos = cos_cache.index_select(0, clamped)
+        sin = sin_cache.index_select(0, clamped)
         if inverse:
             sin = -sin
         if cos.dtype != dtype:
@@ -198,7 +201,7 @@ def draft_query_rope(q, positions, freqs_cis, rope_dim, norm_weight, eps, q_out)
             return q_out
         tail = q[..., -rope_dim:]
         pairs = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)))
-        rotated = pairs * freqs_cis[positions][:, None, :]
+        rotated = pairs * rope_rows(freqs_cis, positions)[:, None, :]
         tail.copy_(torch.view_as_real(rotated).flatten(-2))
     else:
         if norm_weight is not None:
