@@ -236,6 +236,57 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
     return f
 
 
+def _extract_gsp_warmup_requests(
+    input_requests: List[DatasetRow],
+    args: TrafficArgs,
+) -> List[DatasetRow]:
+    """Pick one representative warmup row per distinct generated-shared-prefix group.
+
+    In token-id mode with uniform system prompt lengths and questions, slice each
+    representative row down to ``gsp_system_prompt_len`` so warmup primes only
+    the shared prefix without leaking ``question_0`` into measured cache hits.
+    """
+    unique_rows: List[DatasetRow] = []
+    seen_keys = set()
+    sys_len = getattr(args, "gsp_system_prompt_len", 0)
+    question_len = getattr(args, "gsp_question_len", 0)
+    range_ratio = getattr(args, "gsp_range_ratio", 1.0)
+    num_groups = getattr(args, "gsp_num_groups", 0)
+
+    for row in input_requests:
+        prompt = row.prompt
+        if row.routing_key is not None:
+            key: Any = ("routing_key", row.routing_key)
+        elif isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
+            key_len = max(int(sys_len * range_ratio), 1) if sys_len > 0 else 1
+            key = tuple(prompt[: min(key_len, len(prompt))])
+            if range_ratio == 1.0 and question_len > 0 and 0 < sys_len < len(prompt):
+                row = replace(
+                    row,
+                    prompt=prompt[:sys_len],
+                    prompt_len=sys_len,
+                    text_prompt_len=sys_len,
+                )
+        elif isinstance(prompt, str):
+            prefix = prompt.split("\n\n", 1)[0] if "\n\n" in prompt else ""
+            key = prefix if prefix else prompt[:256]
+        elif isinstance(prompt, list) and prompt and isinstance(prompt[0], str):
+            first_turn = prompt[0]
+            prefix = first_turn.split("\n\n", 1)[0] if "\n\n" in first_turn else ""
+            key = prefix if prefix else first_turn[:256]
+        else:
+            key = id(row)
+
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique_rows.append(row)
+        if num_groups > 0 and len(unique_rows) >= num_groups:
+            break
+
+    return unique_rows
+
+
 async def benchmark(
     api_url: str,
     base_url: str,
@@ -284,61 +335,96 @@ async def benchmark(
             return await request_func(request_func_input=request_func_input, pbar=pbar)
 
     # Warmup
-    print(f"Starting warmup with {args.warmup_requests} sequences...")
-
-    # Handle the data structure difference for the warmup request
-    if is_mooncake:
-        # Mooncake rows are raw trace records: warm up with the first
-        # record's first round, built as the replay below builds it.
-        test_request = next(mooncake_session_rows(input_requests[0], tokenizer, 1))
-    else:
-        # For all other datasets, input_requests is a list of DatasetRow objects
-        test_request = input_requests[0]
-
     lora_name = args.lora_name[0] if args.lora_name else None
 
-    # Create the test input once
-    test_input = RequestFuncInput(
-        model=model_id,
-        prompt=test_request.prompt,
-        api_url=api_url,
-        prompt_len=test_request.prompt_len,
-        output_len=min(test_request.output_len, 32),
-        lora_name=lora_name,
-        image_data=test_request.image_data,
-        extra_request_body=extra_request_body,
-        args=args,
-    )
+    def _make_warmup_input(req: DatasetRow) -> RequestFuncInput:
+        return RequestFuncInput(
+            model=model_id,
+            prompt=req.prompt,
+            api_url=api_url,
+            prompt_len=req.prompt_len,
+            output_len=min(req.output_len, 32),
+            lora_name=lora_name,
+            image_data=req.image_data,
+            extra_request_body={
+                **extra_request_body,
+                **(req.extra_request_body or {}),
+            },
+            routing_key=req.routing_key,
+            args=args,
+        )
 
-    # Run warmup requests
     warmup_tasks = []
     # Keep warmup at the same concurrency as the measured run. Otherwise,
     # --warmup-requests also becomes an unbounded warmup burst.
-    for _ in range(args.warmup_requests):
-        warmup_tasks.append(
-            asyncio.create_task(
-                limited_request_func(
-                    request_func_input=test_input,
-                    pbar=None,
+    if (
+        args.warmup_requests > 0
+        and not is_mooncake
+        and args.dataset_name == "generated-shared-prefix"
+    ):
+        gsp_rows = _extract_gsp_warmup_requests(input_requests, args)
+        group_inputs = [_make_warmup_input(r) for r in gsp_rows]
+        num_warmup = max(args.warmup_requests, len(group_inputs))
+        print(
+            f"Starting warmup with {num_warmup} sequences ({len(group_inputs)} prefix groups)..."
+        )
+        # Wave 1: warm every distinct prefix group once and await completion so
+        # shared prefixes settle in RadixCache/HiCache before duplicates run.
+        wave1_tasks = [
+            asyncio.create_task(limited_request_func(request_func_input=inp, pbar=None))
+            for inp in group_inputs
+        ]
+        wave1_outputs = await asyncio.gather(*wave1_tasks)
+        wave2_outputs = []
+        remaining = num_warmup - len(group_inputs)
+        if remaining > 0 and group_inputs:
+            wave2_tasks = [
+                asyncio.create_task(
+                    limited_request_func(
+                        request_func_input=group_inputs[i % len(group_inputs)],
+                        pbar=None,
+                    )
+                )
+                for i in range(remaining)
+            ]
+            wave2_outputs = await asyncio.gather(*wave2_tasks)
+        warmup_outputs = list(wave1_outputs) + list(wave2_outputs)
+    else:
+        num_warmup = args.warmup_requests
+        print(f"Starting warmup with {num_warmup} sequences...")
+        # Handle the data structure difference for the warmup request
+        if is_mooncake:
+            # Mooncake rows are raw trace records: warm up with the first
+            # record's first round, built as the replay below builds it.
+            test_request = next(mooncake_session_rows(input_requests[0], tokenizer, 1))
+        else:
+            # For all other datasets, input_requests is a list of DatasetRow objects
+            test_request = input_requests[0]
+
+        test_input = _make_warmup_input(test_request)
+        for _ in range(num_warmup):
+            warmup_tasks.append(
+                asyncio.create_task(
+                    limited_request_func(
+                        request_func_input=test_input,
+                        pbar=None,
+                    )
                 )
             )
-        )
+        warmup_outputs = await asyncio.gather(*warmup_tasks)
 
-    warmup_outputs = await asyncio.gather(*warmup_tasks)
     if is_multi_turn:
         warmup_outputs = [x for output in warmup_outputs for x in output]
 
     # Check if at least one warmup request succeeded
-    if args.warmup_requests > 0 and not any(
-        output.success for output in warmup_outputs
-    ):
+    if num_warmup > 0 and not any(output.success for output in warmup_outputs):
         raise ValueError(
             "Warmup failed - Please make sure benchmark arguments "
             f"are correctly specified. Error: {warmup_outputs[0].error}"
         )
     else:
         print(
-            f"Warmup completed with {args.warmup_requests} sequences. Starting main benchmark run..."
+            f"Warmup completed with {num_warmup} sequences. Starting main benchmark run..."
         )
 
     # Flush cache after warmup so the measured run does not benefit from
