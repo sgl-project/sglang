@@ -398,6 +398,30 @@ class TestLayerRunnerDispatch(CustomTestCase):
                     topk.bind_runner_backend(MoeRunnerBackend.FLASHINFER_TRTLLM)
                     self.assertEqual(topk.topk_config.output_format, output_format)
 
+    def test_map_topk_ids_cpu_eager_fallback(self):
+        from sglang.srt.layers.moe.token_dispatcher import standard as standard_mod
+
+        topk_ids = torch.tensor([[0, 2, -1, 1]], dtype=torch.int64)
+        mapping = torch.tensor([-1, -1, 0], dtype=torch.int32)
+        mapping_list = mapping.tolist()
+        expected = torch.tensor(
+            [
+                [-1 if idx < 0 else mapping_list[idx] for idx in row]
+                for row in topk_ids.tolist()
+            ],
+            dtype=torch.int32,
+        )
+
+        with patch.object(
+            standard_mod,
+            "map_topk_ids_to_local_experts",
+            side_effect=AssertionError("Triton kernel must not be called on CPU"),
+        ):
+            out = standard_mod._map_topk_ids_to_local_experts(topk_ids, mapping)
+
+        self.assertEqual(out.dtype, mapping.dtype)
+        self.assertTrue(torch.equal(out, expected))
+
 
 if __name__ == "__main__":
     import pytest

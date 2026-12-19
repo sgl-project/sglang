@@ -311,3 +311,9 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
 del _name
 
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
+register_op(
+    "moe.map_topk_ids_to_local_experts",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="map_local_experts",
+)
