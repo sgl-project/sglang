@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, Union
 
 from fastapi import HTTPException, Request
@@ -36,6 +37,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     InputJsonDelta,
     McpToolReference,
     McpToolsetReference,
+    MessageContentBlock,
     MessageDeltaEvent,
     MessageStartEvent,
     MessageStopEvent,
@@ -47,6 +49,7 @@ from sglang.srt.entrypoints.anthropic.protocol import (
     ToolDefinition,
     ToolReferenceBlock,
     ToolUseBlock,
+    VideoBlock,
     is_server_tool,
 )
 from sglang.srt.entrypoints.openai.protocol import (
@@ -59,6 +62,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.multimodal.inline_video import MP4_DATA_URI, inline_mp4_part
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.observability.req_time_stats import monotonic_time
 
 if TYPE_CHECKING:
@@ -140,7 +145,7 @@ def _anthropic_usage_from_openai(
 
 
 def _extract_system_text(
-    content: Union[str, list[AnthropicContentBlock]],
+    content: Union[str, list[MessageContentBlock]],
 ) -> Optional[str]:
     """Flatten a system message's content to a trimmed string, or ``None``."""
     if isinstance(content, str):
@@ -286,7 +291,7 @@ def _declare_inline_tools(
     return request.model_copy(update={"tools": tools, "messages": messages})
 
 
-def _referenced_tool_names(block: AnthropicContentBlock) -> list[Optional[str]]:
+def _referenced_tool_names(block: MessageContentBlock) -> list[Optional[str]]:
     if block.type == "tool_addition" and block.tool.type == "tool_reference":
         return [block.tool.name or block.tool.tool_name]
     if block.type == "tool_reference":
@@ -531,7 +536,12 @@ class AnthropicServing:
                         continue
 
                     item_type = item.get("type")
-                    if item_type == "text":
+                    if item_type == "video":
+                        video = VideoBlock.model_validate(raw_item)
+                        tool_content_parts.append(
+                            inline_mp4_part(MP4_DATA_URI + video.source.data)
+                        )
+                    elif item_type == "text":
                         text = item.get("text", "")
                         if text:
                             tool_text_parts.append(text)
@@ -584,7 +594,7 @@ class AnthropicServing:
             return [tool_text], tool_text
 
         def _convert_assistant_thinking_blocks(
-            blocks: list[AnthropicContentBlock],
+            blocks: list[MessageContentBlock],
         ) -> tuple[Optional[str], Optional[str]]:
             """Reconstruct prior-turn thinking as ``(reasoning_content, text)``.
 
@@ -754,6 +764,11 @@ class AnthropicServing:
                     if use_join and tool_calls:
                         _flush_asst()
                     content_parts.append({"type": "text", "text": block.text})
+
+                elif block.type == "video":
+                    content_parts.append(
+                        inline_mp4_part(MP4_DATA_URI + block.source.data)
+                    )
 
                 elif block.type == "image" and block.source:
                     image_part = _convert_anthropic_image_source_to_openai_part(
@@ -1755,6 +1770,53 @@ class AnthropicServing:
             content=error_resp.model_dump(),
         )
 
+    async def _count_video_tokens(
+        self, request: ChatCompletionRequest, raw_request: Request, video_count: int
+    ) -> int:
+        """Expand media placeholders locally without submitting a generation request."""
+        chat = self.openai_serving_chat
+        manager = chat.tokenizer_manager
+        processor = manager.mm_processor
+        if processor is None or manager.mm_needs_remote_encoder:
+            raise ValueError(
+                "Counting video tokens requires a local multimodal processor"
+            )
+
+        # Use the same template, media options and prompt representation as Messages.
+        obj, _ = chat._convert_to_internal_request(request, raw_request)
+        if len(obj.video_data or []) != video_count:
+            raise ValueError("Chat template did not preserve all input videos")
+
+        with media_budget():
+            manager._validate_mm_limits(obj)
+            prompt = obj.input_ids if obj.input_ids is not None else obj.text
+            if (
+                isinstance(prompt, str)
+                and processor.prefer_tokenized_input
+                and not getattr(processor, "generates_input_ids_from_raw_prompt", False)
+            ):
+                prompt, _, _ = await manager._tokenize_texts(prompt)
+            result = await processor.process_mm_data_async(
+                image_data=obj.image_data,
+                audio_data=obj.audio_data,
+                input_text=prompt,
+                request_obj=obj,
+            )
+            if result is None:
+                raise ValueError("The processor did not produce video inputs")
+            try:
+                ids = result.padded_input_ids
+                if ids is None:
+                    ids = result.input_ids
+                if not result.mm_items or ids is None or len(ids) == 0:
+                    raise ValueError("The processor did not return expanded token IDs")
+                # Match normal usage reporting (some templates exclude the
+                # assistant generation prefix from the reported prompt).
+                return chat._reported_prompt_tokens({"prompt_tokens": len(ids)})
+            finally:
+                # No scheduler will acknowledge the processor's CUDA IPC leases.
+                manager._cancel_cuda_ipc_features((SimpleNamespace(mm_inputs=result),))
+
     async def handle_count_tokens(
         self,
         request: AnthropicCountTokensRequest,
@@ -1789,19 +1851,26 @@ class AnthropicServing:
             )
 
         try:
-            is_multimodal = (
-                self.openai_serving_chat.tokenizer_manager.model_config.is_multimodal
+            video_count = sum(
+                part.type == "video_url"
+                for message in chat_request.messages
+                if isinstance(message.content, list)
+                for part in message.content
             )
-            processed = self.openai_serving_chat._process_messages(
-                chat_request, is_multimodal
-            )
-
-            if isinstance(processed.prompt_ids, list):
-                input_tokens = len(processed.prompt_ids)
+            if video_count:
+                input_tokens = await self._count_video_tokens(
+                    chat_request, raw_request, video_count
+                )
             else:
-                # prompt_ids is a string (multimodal case) — tokenize it
-                tokenizer = self.openai_serving_chat.tokenizer_manager.tokenizer
-                input_tokens = len(tokenizer.encode(processed.prompt_ids))
+                chat = self.openai_serving_chat
+                manager = chat.tokenizer_manager
+                processed = chat._process_messages(
+                    chat_request, manager.model_config.is_multimodal
+                )
+                ids = processed.prompt_ids
+                if isinstance(ids, str):
+                    ids = manager.tokenizer.encode(ids)
+                input_tokens = len(ids)
 
             return JSONResponse(
                 content=AnthropicCountTokensResponse(
@@ -1815,6 +1884,12 @@ class AnthropicServing:
                 status_code=400,
                 error_type="invalid_request_error",
                 message=str(e),
+            )
+        except HTTPException as e:
+            return self._error_response(
+                status_code=e.status_code,
+                error_type=ERROR_TYPE_MAP.get(e.status_code, "api_error"),
+                message=_scrub_error_message(str(e.detail), e.status_code),
             )
         except Exception as e:
             logger.exception("Error counting tokens: %s", e)

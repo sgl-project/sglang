@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, Optional, Union
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Discriminator,
     Field,
     NonNegativeInt,
@@ -64,6 +65,29 @@ class ImageBlock(BaseModel):
     # Kept loosely typed for compat with both base64 and URL sources; the
     # serving layer normalises to OpenAI ``image_url`` parts.
     source: Optional[Union[dict[str, Any], str]] = None
+
+
+class VideoSource(BaseModel):
+    type: Literal["base64"]
+    media_type: Literal["video/mp4"]
+    data: str = Field(min_length=1, pattern=r"\S")
+
+
+class VideoBlock(BaseModel):
+    type: Literal["video"]
+    source: VideoSource
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_video_source(cls, block):
+        # Check before Pydantic discards unknown fields, including in tool results.
+        if not isinstance(block, dict):
+            return block
+        keys = ("url", "video_url", "file_id", "file_url", "file_data")
+        for part in (block, block.get("source")):
+            if isinstance(part, dict) and any(part.get(k) is not None for k in keys):
+                raise ValueError("Inline video cannot specify another video source")
+        return block
 
 
 class ToolUseBlock(BaseModel):
@@ -143,6 +167,14 @@ class SearchResultBlock(BaseModel):
     title: Optional[str] = None
     content: Optional[list[dict[str, Any]]] = None
 
+    @field_validator("content")
+    @classmethod
+    def reject_video(cls, parts):
+        # Search results are flattened to text, so a video would disappear.
+        if parts and any(part.get("type") == "video" for part in parts):
+            raise ValueError("search_result content cannot contain video")
+        return parts
+
 
 class ThinkingBlock(BaseModel):
     type: Literal["thinking"] = "thinking"
@@ -155,28 +187,61 @@ class RedactedThinkingBlock(BaseModel):
     data: Optional[str] = None
 
 
+_NonToolResultBlock = Union[
+    TextBlock,
+    ImageBlock,
+    ToolUseBlock,
+    ToolReferenceBlock,
+    ToolAdditionBlock,
+    ToolRemovalBlock,
+    SearchResultBlock,
+    ThinkingBlock,
+    RedactedThinkingBlock,
+]
 AnthropicContentBlock = Annotated[
-    Union[
-        TextBlock,
-        ImageBlock,
-        ToolUseBlock,
-        ToolResultBlock,
-        ToolReferenceBlock,
-        ToolAdditionBlock,
-        ToolRemovalBlock,
-        SearchResultBlock,
-        ThinkingBlock,
-        RedactedThinkingBlock,
-    ],
+    Union[_NonToolResultBlock, ToolResultBlock], Field(discriminator="type")
+]
+
+
+# Only direct tool results in a message can carry video. Keep the system,
+# response and nested tool_result schemas unchanged.
+_ToolResultPart = Annotated[
+    Union[AnthropicContentBlock, VideoBlock], Field(discriminator="type")
+]
+
+
+class MessageToolResultBlock(ToolResultBlock):
+    # Accept ToolResultBlock instances from existing Python callers too.
+    model_config = ConfigDict(from_attributes=True)
+    content: Optional[Union[str, list[_ToolResultPart]]] = None
+
+
+MessageContentBlock = Annotated[
+    Union[_NonToolResultBlock, MessageToolResultBlock, VideoBlock],
     Field(discriminator="type"),
 ]
 
 
 class AnthropicMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
-    content: Union[str, list[AnthropicContentBlock]]
+    content: Union[str, list[MessageContentBlock]]
     clear_at: Optional[Literal["next_user_message", "never"]] = None
     output_config: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def validate_video_role(self):
+        if self.role == "user" or isinstance(self.content, str):
+            return self
+        for block in self.content:
+            if isinstance(block, VideoBlock) or (
+                isinstance(block, ToolResultBlock)
+                and isinstance(block.content, list)
+                and any(isinstance(part, VideoBlock) for part in block.content)
+            ):
+                raise ValueError(
+                    "Video is only allowed in user messages and their tool results"
+                )
+        return self
 
 
 # ---------- Tools (discriminated by ``type`` family) ----------

@@ -112,6 +112,7 @@ from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.multimodal.inline_video import inline_mp4_part
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import (
     ResponseTemplateReasoningDetector,
@@ -307,10 +308,11 @@ def _should_emit_normal_text_as_message(
 
 
 _RESPONSE_OUTPUT = TypeAdapter(ResponsesResponse.model_fields["output"].annotation)
+_VIDEO_PART_TYPES = ("input_video", "video_url")
 _TOOL_OUTPUT_MEDIA_PART_TYPES = (
     "input_image",
     "image_url",
-    "video_url",
+    *_VIDEO_PART_TYPES,
     "audio_url",
     "input_audio",
 )
@@ -2101,6 +2103,19 @@ class OpenAIServingResponses(OpenAIServingChat):
         if part_type in ("input_text", "output_text"):
             return {"type": "text", "text": content_part.get("text", "")}
 
+        if part_type == "input_video":
+            if any(
+                content_part.get(key) is not None
+                for key in ("file_id", "file_url", "file_data", "source", "url", "data")
+            ):
+                raise _MediaInputValidationError(
+                    "input_video must use video_url as its only video source"
+                )
+            try:
+                return inline_mp4_part(content_part.get("video_url"))
+            except ValueError as exc:
+                raise _MediaInputValidationError(str(exc)) from exc
+
         if part_type == "input_image":
             image_url = content_part.get("image_url")
             if isinstance(image_url, dict):
@@ -2139,15 +2154,15 @@ class OpenAIServingResponses(OpenAIServingChat):
     @classmethod
     def _tool_output_for_chat(cls, output: Any, *, keep_media: bool = True) -> Any:
         """``output`` may be a string or an array of content parts (OpenAI allows
-        both). Text-only arrays flatten to a string; arrays with images keep
-        their parts so the chat template renders the images. Without
-        ``keep_media`` (a text-only model, where media validation would reject
-        the images) every array flattens to its text."""
+        both). Preserve video even on text-only models so the existing media
+        validator can report it. Images still follow the keep_media setting."""
         if not isinstance(output, list):
             return output
         parts = [p for p in output if isinstance(p, dict)]
-        if not keep_media or not any(
-            p.get("type") in ("input_image", "image_url") for p in parts
+        if not any(
+            p.get("type") in _VIDEO_PART_TYPES
+            or (keep_media and p.get("type") in ("input_image", "image_url"))
+            for p in parts
         ):
             return "".join(p.get("text", "") for p in parts)
         # Other parts keep only their text, as in the string path above, so
@@ -2204,6 +2219,28 @@ class OpenAIServingResponses(OpenAIServingChat):
         if not isinstance(message, dict):
             return message
 
+        # Restrict input_video without narrowing existing Chat-style video_url input.
+        msg_type = message.get("type")
+        for field in ("content", "output", "summary"):
+            parts = message.get(field)
+            if not isinstance(parts, list):
+                continue
+            if field == "content" and msg_type in (None, "message"):
+                if message.get("role") == "user":
+                    continue
+                rejected = ("input_video",)
+            elif field == "output" and msg_type == "function_call_output":
+                continue
+            elif field == "output" and msg_type == "custom_tool_call_output":
+                rejected = ("input_video",)
+            else:
+                # Other fields (e.g. reasoning summaries) would drop either form.
+                rejected = _VIDEO_PART_TYPES
+            if any(isinstance(p, dict) and p.get("type") in rejected for p in parts):
+                raise _MediaInputValidationError(
+                    f"Unsupported video in {msg_type or message.get('role') or 'message'}.{field}"
+                )
+
         # Most chat templates only recognize system/user/assistant/tool; collapse
         # ``developer`` to ``system`` at the boundary, labelled so the instruction
         # tier survives the collapse.
@@ -2214,7 +2251,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "content": label_developer_content(message.get("content")),
             }
 
-        msg_type = message.get("type")
         if msg_type == "function_call":
             # Coerce ``arguments`` to a valid JSON-object string so the chat
             # template's unconditional ``meteorjson.loads`` survives truncated or

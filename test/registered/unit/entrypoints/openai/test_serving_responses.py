@@ -1027,6 +1027,56 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
 
 
 class InputItemNormalizationTestCase(CustomTestCase):
+    def test_function_output_and_user_preserve_inline_videos(self):
+        first, second = ("data:video/mp4;base64," + data for data in ("YQ==", "Yg=="))
+        parts = [
+            {"type": "input_video", "video_url": first},
+            {"type": "input_text", "text": "between"},
+            {"type": "input_video", "video_url": second},
+        ]
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        user = normalize({"role": "user", "content": parts})
+        tool = normalize(
+            {"type": "function_call_output", "call_id": "call_1", "output": parts}
+        )
+        self.assertEqual((tool["role"], tool["tool_call_id"]), ("tool", "call_1"))
+        expected = [
+            {"type": "video_url", "video_url": {"url": first}},
+            {"type": "text", "text": "between"},
+            {"type": "video_url", "video_url": {"url": second}},
+        ]
+        self.assertEqual(user["content"], expected)
+        self.assertEqual(tool["content"], expected)
+
+    def test_function_output_video_rejects_invalid_or_multiple_sources(self):
+        prefix = "data:video/mp4;base64,"
+        video = {"type": "input_video", "video_url": prefix + "YQ=="}
+        convert = OpenAIServingResponses._tool_output_for_chat
+        for extra in (
+            {"video_url": prefix},
+            {"video_url": prefix + " \t\n"},
+            {"video_url": "data:video/webm;base64,YQ=="},
+            {"file_id": "f"},
+        ):
+            with self.subTest(**extra), self.assertRaises(_MediaInputValidationError):
+                convert([{**video, **extra}])
+
+    def test_video_in_unsupported_positions_is_rejected(self):
+        normalize = OpenAIServingResponses._normalize_response_message_for_chat
+        video = {"type": "input_video", "video_url": "data:video/mp4;base64,YQ=="}
+        for item in (
+            {"role": "assistant", "content": [video]},
+            {"role": "system", "content": [video]},
+            {"role": "developer", "content": [video]},
+            {"type": "reasoning", "summary": [video]},
+            {"type": "custom_tool_call_output", "output": [video]},
+        ):
+            with self.subTest(item=item), self.assertRaises(_MediaInputValidationError):
+                normalize(item)
+        legacy = {"type": "video_url", "video_url": {"url": video["video_url"]}}
+        msg = {"role": "assistant", "content": [legacy]}
+        self.assertEqual(normalize(msg)["content"], [legacy])
+
     def test_function_call_output_keeps_media_parts(self):
         video = {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}
         normalized = OpenAIServingResponses._normalize_response_message_for_chat(
