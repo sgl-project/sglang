@@ -95,6 +95,7 @@ from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
+    check_moe_fp8_marlin_shapes,
     prepare_fp8_layer_for_marlin,
     prepare_moe_fp8_layer_for_marlin,
 )
@@ -112,6 +113,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.layers.quantization.utils import (
     all_close_1d,
     convert_to_channelwise,
+    get_scalar_types,
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
@@ -1942,11 +1944,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         ):
             return False
 
-        moe_runner_backend = get_moe_runner_backend()
-        return moe_runner_backend.is_triton() or (
-            moe_runner_backend.is_auto()
-            and not self.is_deepgemm_moe_runner_backend_enabled()
-        )
+        return self._resolve_moe_runner_backend().is_triton()
 
     @staticmethod
     def create_fp8_moe_weight_(
@@ -2340,6 +2338,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
         _rocm_triton_expert_layout = False
+        if self._uses_block_fp8_marlin():
+            # Reject shapes Marlin cannot serve before any weight loads.
+            check_moe_fp8_marlin_shapes(
+                {
+                    "w13": tuple(layer.w13_weight.shape),
+                    "w2": tuple(layer.w2_weight.shape),
+                },
+                {
+                    "w13": tuple(layer.w13_weight_scale_inv.shape),
+                    "w2": tuple(layer.w2_weight_scale_inv.shape),
+                },
+                self.weight_block_size,
+            )
 
         if (
             not self.is_fp4_expert
@@ -2439,6 +2450,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 f"layer={getattr(layer, 'layer_id', None)}) cannot be combined "
                 f"with --moe-a2a-backend {a2a_backend.value!r}."
             )
+        if self._uses_block_fp8_marlin():
+            prepare_moe_fp8_layer_for_marlin(
+                layer,
+                weight_block_size=self.weight_block_size,
+                scale_dtype=layer.params_dtype,
+            )
+            return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(
@@ -3598,6 +3616,33 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
+    def _is_block_fp8_marlin_capable(self) -> bool:
+        # The Marlin MoE kernels start at SM80.
+        if not (
+            _is_cuda
+            and self.block_quant
+            and not self.is_fp4_expert
+            and not self.use_mxfp8
+        ):
+            return False
+        major, minor = get_device_capability()
+        return major is not None and (major, minor) >= (8, 0)
+
+    def _needs_block_fp8_marlin(self) -> bool:
+        # The Triton FP8 MoE kernels need fp8e4nv, which SM80-SM87 cannot compile.
+        # Marlin registers a fused function for the standard dispatcher only.
+        if not (
+            self._is_block_fp8_marlin_capable() and get_moe_a2a_backend().is_none()
+        ):
+            return False
+        return get_device_capability() < (8, 9)
+
+    def _uses_block_fp8_marlin(self) -> bool:
+        return (
+            self._is_block_fp8_marlin_capable()
+            and self._resolve_moe_runner_backend().is_marlin()
+        )
+
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
 
@@ -3627,16 +3672,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 )
             ):
                 moe_runner_backend = MoeRunnerBackend.AITER
+            elif self._needs_block_fp8_marlin():
+                print_info_once(
+                    "Block-FP8 MoE before SM89: using the Marlin W8A16 MoE runner."
+                )
+                moe_runner_backend = MoeRunnerBackend.MARLIN
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
         if (
             moe_runner_backend.is_flashinfer_cutlass()
             or moe_runner_backend.is_flashinfer_cutedsl()
-            or (moe_runner_backend.is_marlin() and not self.is_fp4_expert)
+            or (
+                moe_runner_backend.is_marlin()
+                and not self.is_fp4_expert
+                and not self._needs_block_fp8_marlin()
+            )
         ):
-            # These runners have no fp8 MoE path but can be pinned globally for FP4
-            # experts, so run this layer's fp8 experts on triton.
+            # These runners can be pinned globally for FP4 experts, so run this
+            # layer's fp8 experts on triton. Marlin keeps block FP8 before SM89.
             moe_runner_backend = MoeRunnerBackend.TRITON
         return moe_runner_backend
 
@@ -3670,7 +3724,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if (
             configured_backend.is_flashinfer_cutlass()
             or configured_backend.is_flashinfer_cutedsl()
-            or (configured_backend.is_marlin() and not self.is_fp4_expert)
+            or (configured_backend.is_marlin() and moe_runner_backend.is_triton())
         ):
             logger.info(
                 "Fp8MoEMethod has no %s path; using triton for its fp8 experts.",
@@ -3685,6 +3739,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_trtllm_routed()
             or moe_runner_backend.is_hpc_ops()
             or moe_runner_backend.is_flashinfer_megamoe()
+            or (moe_runner_backend.is_marlin() and self._is_block_fp8_marlin_capable())
             or moe_runner_backend.is_flashinfer_prims_ts()
         ):
             if moe_runner_backend.is_flashinfer_prims_ts():
@@ -4052,6 +4107,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             quant_info = self._get_hpc_ops_quant_info(layer)
         elif self.runner.runner_backend.is_triton():
             quant_info = self.get_triton_quant_info(layer)
+        elif self.runner.runner_backend.is_marlin():
+            from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
+                build_marlin_moe_quant_info,
+            )
+
+            _, scalar_types = get_scalar_types()
+            quant_info = build_marlin_moe_quant_info(
+                layer, weight_bits=8, quant_type_id=scalar_types.float8_e4m3fn.id
+            )
         else:
             raise NotImplementedError(
                 "Unsupported runner backend: %s" % self.runner.runner_backend
