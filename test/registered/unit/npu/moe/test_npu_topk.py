@@ -321,6 +321,39 @@ class TestFinalizeTopk(CustomTestCase):
         self.assertTrue(torch.equal(recorded[0], self.topk_ids[0] + 10))
         self.assertTrue(torch.equal(recorded[1], torch.tensor([-1, -1, -1])))
 
+    def test_noop_skips_recorder_mask_not_dispatch_padding(self):
+        self.recorder = npu_topk._ExpertDistributionRecorderNoop()
+        with (
+            patch.object(torch, "arange", wraps=torch.arange) as rows,
+            patch.object(torch, "get_device_module") as device,
+        ):
+            output, capture, zero_padded = self._run(_cfg(), torch.tensor(1))
+        rows.assert_not_called()
+        device.assert_not_called()
+        capture.assert_called_once()
+        zero_padded.assert_called_once()
+        torch.testing.assert_close(output.topk_ids, self.topk_ids + 10)
+
+    def test_stopped_recorder_skips_mask_outside_capture(self):
+        self.recorder.recording = False
+        with (
+            patch.object(torch, "arange", wraps=torch.arange) as rows,
+            patch.object(torch, "get_device_module") as device,
+        ):
+            device.return_value.is_current_stream_capturing.return_value = False
+            self._run(_cfg(), torch.tensor(1))
+        rows.assert_not_called()
+        self.recorder.on_select_experts.assert_not_called()
+
+    def test_configured_recorder_keeps_mask_during_capture(self):
+        self.recorder.recording = False
+        with patch.object(torch, "get_device_module") as device:
+            device.return_value.is_current_stream_capturing.return_value = True
+            self._run(_cfg(), torch.tensor(1))
+        recorded = self.recorder.on_select_experts.call_args.kwargs["topk_ids"]
+        torch.testing.assert_close(recorded[0], self.topk_ids[0] + 10)
+        torch.testing.assert_close(recorded[1], torch.full_like(recorded[1], -1))
+
 
 class TestDsv41DynamicEplb(CustomTestCase):
     def setUp(self):

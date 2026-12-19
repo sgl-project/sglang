@@ -3,7 +3,10 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from sgl_kernel_npu.operators.moe import moe_gating_top_k
 
-from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_distribution import (
+    _ExpertDistributionRecorderNoop,
+    get_global_expert_distribution_recorder,
+)
 from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
@@ -244,11 +247,14 @@ def _finalize_topk_npu(
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     if fused is None:
         _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder_ids = routed_ids
-    if num_token_non_padded is not None:
-        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-        recorder_ids = routed_ids.masked_fill(
-            (rows >= num_token_non_padded)[:, None], -1
-        )
-    recorder.on_select_experts(topk_ids=recorder_ids)
+    if not isinstance(recorder, _ExpertDistributionRecorderNoop) and (
+        recorder.recording or torch.get_device_module().is_current_stream_capturing()
+    ):
+        recorder_ids = routed_ids
+        if num_token_non_padded is not None:
+            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+            recorder_ids = routed_ids.masked_fill(
+                (rows >= num_token_non_padded)[:, None], -1
+            )
+        recorder.on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
