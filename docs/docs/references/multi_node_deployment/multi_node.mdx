@@ -37,7 +37,9 @@ Please refer to [DeepSeek documents for reference](/cookbook/autoregressive/Deep
 
 ## Multi-Node Inference on SLURM
 
-This example showcases how to serve SGLang server across multiple nodes by SLURM. Submit the following job to the SLURM cluster.
+Run one Slurm task per node with eight GPUs each for tensor parallelism across 16 GPUs. Set your partition and replace `ENV_FOLDER` and `MODEL_PATH` with paths accessible on both nodes.
+
+To collect all logs in one place, submit the job from a shared directory mounted at the same path on both nodes. Run `mkdir -p SLURM_Logs` there before submitting with `sbatch`. Make sure your job can write to `SLURM_Logs` from both nodes. The batch script writes the `*_master.*` logs. Each task writes its own logs on its compute node, with `%n` in the filename set to `0` or `1`.
 
 ```bash Command
 #!/bin/bash -l
@@ -75,29 +77,21 @@ HEAD_NODE=$(scontrol show hostname "$SLURM_NODELIST" | head -n 1)
 NCCL_INIT_ADDR="${HEAD_NODE}:8000"
 echo "[INFO] NCCL_INIT_ADDR: $NCCL_INIT_ADDR"
 
-# Launch the model server on each node using SLURM
-srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node$SLURM_NODEID.out" \
-    --error="SLURM_Logs/%x_%j_node$SLURM_NODEID.err" \
-    python3 -m sglang.launch_server \
-    --model-path "$model" \
-    --grammar-backend "xgrammar" \
-    --tp "$tp_size" \
-    --dist-init-addr "$NCCL_INIT_ADDR" \
-    --nnodes 2 \
-    --node-rank "$SLURM_NODEID" &
-
-# Wait for the NCCL server to be ready on port 30000
-while ! nc -z "$HEAD_NODE" 30000; do
-    sleep 1
-    echo "[INFO] Waiting for $HEAD_NODE:30000 to accept connections"
-done
-
-echo "[INFO] $HEAD_NODE:30000 is ready to accept connections"
-
-# Keep the script running until the SLURM job times out
-wait
+# Expand SLURM_NODEID inside each task so the two servers get distinct ranks.
+export model tp_size NCCL_INIT_ADDR
+srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node%n.out" \
+    --error="SLURM_Logs/%x_%j_node%n.err" \
+    bash -c '
+        python3 -m sglang.launch_server \
+            --model-path "$model" \
+            --grammar-backend xgrammar \
+            --tp "$tp_size" \
+            --dist-init-addr "$NCCL_INIT_ADDR" \
+            --nnodes 2 \
+            --node-rank "$SLURM_NODEID"
+    '
 ```
 
-Then, you can test the server by sending requests following other [documents](../../basic_usage/openai_api_completions).
+Check your job's `*_node0.out` and `*_node0.err` files in `SLURM_Logs` for server startup. From the head node, send [OpenAI-compatible requests](/docs/basic_usage/openai_api_completions) to `http://127.0.0.1:30000/v1`.
 
 Thanks for [aflah02](https://github.com/aflah02) for providing the example, based on his [blog post](https://aflah02.substack.com/p/multi-node-llm-inference-with-sglang).
