@@ -250,6 +250,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.model_executor.runner import (
+    BaseRunner,
     DecodeCudaGraphRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
@@ -390,6 +391,9 @@ class ModelRunner:
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
+    # Set by init_cuda_graphs(); a runner that never captured holds no graphs.
+    prefill_cuda_graph_runner: Optional[BaseRunner] = None
+    decode_cuda_graph_runner: Optional[BaseRunner] = None
 
     @property
     def sampling_observer(self) -> Optional[SamplingObserver]:

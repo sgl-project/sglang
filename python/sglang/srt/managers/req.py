@@ -787,6 +787,8 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Agreed across PP stages before admission; unknown decode keeps the ring.
+        self.disagg_pp_local_result = False
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
@@ -1759,6 +1761,10 @@ class Req(ReqDllmMixin):
         self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1
+        # Positions in, and the layout of, the prompt that the one token replaced.
+        self.token_indices_to_pool = None
+        self.multi_item_delimiter_indices = None
+        self.decision_layout = None
         self.routed_experts_start_len = 0
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
