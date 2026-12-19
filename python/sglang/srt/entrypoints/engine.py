@@ -1484,6 +1484,7 @@ class Engine(EngineScoreMixin, EngineBase):
         children spawned by the parent can omit it. Weight updates and other RPCs
         must go through the parent Engine.
         """
+        load_plugins()
         parent_pid = get_main_process_id() if parent_pid is None else parent_pid
         port_args, server_args, scheduler_info = read_from_shared_memory(
             f"multi_tokenizer_args_{parent_pid}"

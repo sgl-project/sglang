@@ -245,12 +245,17 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
         self.enterContext(patch.dict(video_decoder._VIDEO_DECODER_BACKENDS))
         self.addCleanup(select_video_decoder_backend, "auto")
 
+    def test_unknown_backend_fails_at_selection(self):
+        """A misspelled backend used to fail only on the first video request."""
+        with self.assertRaisesRegex(ValueError, "missing_backend"):
+            select_video_decoder_backend("missing_backend")
+
     def test_registered_backend_decodes_within_the_wrapper_budget(self):
         frames = _make_frames()
         factory = Mock(return_value=_FramesBackend(frames))
         register_video_decoder_backend("in_memory", factory)
         # Selected as in serving: by the processor built from the server arguments.
-        self.enterContext(
+        server_args = self.enterContext(
             get_context().override_server_args(
                 video_decoder_backend="in_memory",
                 mm_process_config={},
@@ -259,7 +264,7 @@ class TestVideoDecoderBackendSelection(CustomTestCase):
         )
         with patch.object(BaseMultimodalProcessor, "__abstractmethods__", set()):
             processor = BaseMultimodalProcessor(
-                None, SimpleNamespace(base_gpu_id=0), None, "cpu", skip_mm_pool=True
+                None, server_args, None, "cpu", skip_mm_pool=True
             )
         self.addCleanup(processor.shutdown)
         with (

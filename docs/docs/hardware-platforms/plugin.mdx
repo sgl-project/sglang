@@ -156,6 +156,11 @@ The loader is called at these SRT entry points:
       <td>Before <code>server_args.check_server_args()</code></td>
     </tr>
     <tr>
+      <td><code>engine.py</code> <code>attach_tokenizer_worker()</code></td>
+      <td>Subprocess</td>
+      <td>Before reading the parent engine's configuration</td>
+    </tr>
+    <tr>
       <td><code>scheduler.py</code> <code>run_scheduler_process()</code></td>
       <td>Subprocess</td>
       <td>Before <code>Scheduler()</code> construction</td>
@@ -1135,6 +1140,10 @@ class MyHardwareDecoder(VideoDecoderBackend):
         return self._video.average_fps
 
     @property
+    def device(self):
+        return str(self._video.device)
+
+    @property
     def frame_shape(self):
         return self._video.height, self._video.width
 
@@ -1154,7 +1163,8 @@ Select it with `--video-decoder-backend my_hardware_decoder`.
 - Override the `device` property (default `"cpu"`) to report the actual decoding device, such as `"cuda:0"`. Callers can read it from `VideoDecoderWrapper.device`. SGLang may reopen a video with `device="cpu"` after a CUDA out-of-memory error, so serve that request on the CPU or decline it.
 - Let `MemoryError` and `torch.OutOfMemoryError` propagate so `load_video` can distinguish allocation failures from invalid video data.
 - Raise `ImportError` when the library is missing. `close()` does not follow a failed open, so release what `__init__` acquired before it raises. To decline a request, such as `device="cpu"` on a hardware-only decoder, register a function instead of the class and return `get_video_decoder_backend("auto")(source, device=device, num_decode_threads=num_decode_threads)` from it.
-- A plugin backend is registered only in a process that runs `load_plugins()` (see [Plugin Loading Flow](#plugin-loading-flow)). In any other process, call `load_plugins()` or `register_video_decoder_backend` yourself before you build a `VideoDecoderWrapper`. Code that runs without server arguments selects a backend with `select_video_decoder_backend(name)`; a multimodal processor built afterwards selects the one its `MultimodalProcessorConfig` names.
+- After [loading plugins](#plugin-loading-flow), workers validate the backend name when they configure media processing. Codec libraries load on demand.
+- In standalone code, call `load_plugins()` or `register_video_decoder_backend()` before `select_video_decoder_backend(name)`. Select once at startup and keep the selection fixed while videos are open. CPU retries use the process's current selection. If you build a multimodal processor, set `video_decoder_backend` in its `MultimodalProcessorConfig`.
 
 ---
 

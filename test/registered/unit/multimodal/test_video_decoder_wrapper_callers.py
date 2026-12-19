@@ -202,7 +202,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
         # it off makes the assertion pin the traceback release under test.
         gc.disable()
         self.addCleanup(gc.enable)
-        vr = self._make_cuda_vr(device="cpu")
+        vr = self._make_cuda_vr()
         backend = TorchCodecBackend.__new__(TorchCodecBackend)
         refs = {}
 
@@ -230,7 +230,6 @@ class TestQwenVLCpuFallback(CustomTestCase):
         from sglang.srt.multimodal.qwen_vl_media_processing import _decode_frames
 
         with (
-            patch.object(VideoDecoderWrapper, "decodes_on_cuda", True),
             patch.object(backend, "_open", _FakeDecoder),
             # A MagicMock would record the failed exception in its call args
             # and pin the very references this test asserts are released.
