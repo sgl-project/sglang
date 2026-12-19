@@ -29,6 +29,16 @@ from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.utils.vision import preprocess_image
 
+# Lowercase NVFP4 repo name -> the repo that holds its config and
+# non-transformer components; BFL's NVFP4 repos ship transformer weights only.
+FLUX2_NVFP4_BASE_MODELS = {
+    "flux.2-dev-nvfp4": "black-forest-labs/FLUX.2-dev",
+    "flux.2-klein-4b-nvfp4": "black-forest-labs/FLUX.2-klein-4B",
+    "flux.2-klein-9b-nvfp4": "black-forest-labs/FLUX.2-klein-9B",
+    "flux.2-klein-base-4b-nvfp4": "black-forest-labs/FLUX.2-klein-base-4B",
+    "flux.2-klein-base-9b-nvfp4": "black-forest-labs/FLUX.2-klein-base-9B",
+}
+
 
 def t5_postprocess_text(outputs: BaseEncoderOutput, _text_inputs) -> torch.Tensor:
     return outputs.last_hidden_state
@@ -945,6 +955,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-4B",
             "black-forest-labs/FLUX.2-klein-9B",
+            "black-forest-labs/FLUX.2-klein-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
@@ -959,6 +971,8 @@ def register():
         hf_model_paths=[
             "black-forest-labs/FLUX.2-klein-base-4B",
             "black-forest-labs/FLUX.2-klein-base-9B",
+            "black-forest-labs/FLUX.2-klein-base-4b-nvfp4",
+            "black-forest-labs/FLUX.2-klein-base-9b-nvfp4",
         ],
         model_detectors=[
             lambda hf_id: (
