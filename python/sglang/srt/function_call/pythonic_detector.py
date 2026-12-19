@@ -101,6 +101,10 @@ class PythonicDetector(BaseFormatDetector):
                 try:
                     arguments = {}
                     for keyword in call.keywords:
+                        if keyword.arg is None:
+                            raise ValueError(
+                                "Tool call arguments must use explicit keyword names"
+                            )
                         arguments[keyword.arg] = self._get_parameter_value(
                             keyword.value
                         )
@@ -231,10 +235,12 @@ class PythonicDetector(BaseFormatDetector):
                 f"Constant has no JSON representation: {type(val.value).__name__}"
             )
         elif isinstance(val, ast.Dict):
-            return {
-                k.value: self._get_parameter_value(v)
-                for k, v in zip(val.keys, val.values)
-            }
+            result = {}
+            for k, v in zip(val.keys, val.values):
+                if k is None or not isinstance(k, ast.Constant):
+                    raise ValueError("Dictionary keys must be literal constants")
+                result[self._get_parameter_value(k)] = self._get_parameter_value(v)
+            return result
         elif isinstance(val, ast.List):
             return [self._get_parameter_value(v) for v in val.elts]
         else:
