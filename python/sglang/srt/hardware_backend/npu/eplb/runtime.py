@@ -153,7 +153,7 @@ class NpuEplbRuntime:
         self.ranks_per_node = ranks_per_node
         # Opened together after all ranks agree on the startup configuration.
         self.plan_group: dist.ProcessGroup
-        self.p2p_group: dist.ProcessGroup
+        self.migration_group: dist.ProcessGroup
         # Reused only by the single planner worker. Allocate it before the startup vote.
         self._plan_header = allocate_plan_header()
         self.log_metrics = get_bool_env_var(
@@ -213,7 +213,7 @@ class NpuEplbRuntime:
             self.narrowed_replica_layers.update(narrowed.tolist())
         self.device = self._weight_staging[0].device
         self.device_module = torch.get_device_module(self.device)
-        self._p2p_stream = self.device_module.Stream(device=self.device)
+        self._migration_stream = self.device_module.Stream(device=self.device)
         self._owner_stream = self.device_module.current_stream()
         self._owner_ready = self.device_module.Event()
         self.order_submissions = order_submissions
@@ -284,8 +284,8 @@ class NpuEplbRuntime:
     def _copy_window_to_host(self, window: RecordedWindow) -> RecordedWindow:
         assert window.slot_counts is not None
         self.device_module.set_device(self.device)
-        with self.device_module.stream(self._p2p_stream):
-            self._p2p_stream.wait_event(self._owner_ready)
+        with self.device_module.stream(self._migration_stream):
+            self._migration_stream.wait_event(self._owner_ready)
             return RecordedWindow(
                 slot_counts=window.slot_counts.cpu(),
                 source_totals=(
@@ -372,8 +372,8 @@ class NpuEplbRuntime:
         layer = layer % self.metadata.num_layers
         # Keep the Work handles alive through stream completion.
         work_handles: list[dist.Work] = []
-        with self.device_module.stream(self._p2p_stream):
-            self._p2p_stream.wait_event(self._owner_ready)
+        with self.device_module.stream(self._migration_stream):
+            self._migration_stream.wait_event(self._owner_ready)
             for destination, source in zip(routing.device_rows, host_rows, strict=True):
                 if destination is not None:
                     assert source is not None
@@ -384,7 +384,7 @@ class NpuEplbRuntime:
             if submitted is not None:
                 submitted.set_result(None)
             # The caller can install only after the stream and its Work handles drain.
-            self._p2p_stream.synchronize()
+            self._migration_stream.synchronize()
         self.stage_seconds += time.perf_counter() - start
         return writeback
 
@@ -397,7 +397,6 @@ class NpuEplbRuntime:
             # A replica-order update only publishes the staged routing rows.
             return lambda: None
 
-        writeback_rows = []
         comm_ranks = _make_comm_rank_lookup(
             old_layout, new_layout, self.spec.local_experts
         )
@@ -415,10 +414,18 @@ class NpuEplbRuntime:
                 comm_ranks,
                 self.rank,
                 self.world_size,
-                self.p2p_group,
+                self.migration_group,
             )
             return _make_weight_writeback(weights, staging, rows)
 
+        return self._stage_p2p(
+            weights, old_layout, new_layout, comm_ranks, work_handles
+        )
+
+    def _stage_p2p(self, weights, old_layout, new_layout, comm_ranks, work_handles):
+        """Pack narrow fields and submit matching batches through the shared updater."""
+        staging = self._weight_staging
+        writeback_rows = []
         send_fields, receive_buffers = weights, staging
         packed = self._packed_fields
         packed_for_local_copy = False
@@ -469,7 +476,7 @@ class NpuEplbRuntime:
             rank=self.rank,
             world_size=self.world_size,
             log_metrics=self.log_metrics,
-            group=self.p2p_group,
+            group=self.migration_group,
             comm_ranks=comm_ranks,
             stage_transfers=stage_transfers,
         )
@@ -494,7 +501,7 @@ class NpuEplbRuntime:
 
     def synchronize(self):
         # The coordinator joins the worker before draining both streams.
-        self._p2p_stream.synchronize()
+        self._migration_stream.synchronize()
         self._owner_stream.synchronize()
         self._routing_plan = None
 
@@ -517,16 +524,16 @@ class NpuEplbRuntime:
         return _allocate_migration_warmup_buffers(self.world_size, self._weight_staging)
 
     def open_transport(
-        self, cpu_timeout, hccl_timeout, p2p_options, tp_probe, warmup_buffers
+        self, cpu_timeout, hccl_timeout, hccl_options, tp_probe, warmup_buffers
     ) -> None:
         self.plan_group = dist.new_group(backend="gloo", timeout=cpu_timeout)
-        # Background P2P and foreground TP can be submitted in different orders.
-        self.p2p_group = dist.new_group(
-            backend="hccl", timeout=hccl_timeout, pg_options=p2p_options
+        # Migration and foreground TP can be submitted in different orders.
+        self.migration_group = dist.new_group(
+            backend="hccl", timeout=hccl_timeout, pg_options=hccl_options
         )
-        # Snapshots are submitted between epochs, after the previous P2P
-        # work has drained and before this epoch's planner can issue P2P.
-        self.snapshot_group = self.p2p_group
+        # Snapshots are submitted between epochs, after the previous transfers
+        # drain and before the next layer starts.
+        self.snapshot_group = self.migration_group
         if tp_probe is not None:
             self.snapshot_group = get_eplb_group()
             dist.all_reduce(tp_probe, group=self.snapshot_group)
@@ -541,9 +548,11 @@ class NpuEplbRuntime:
                     group=self.snapshot_group,
                 )
             if self.use_all_to_all:
-                warm_up_all_to_all(*warmup_buffers, self.world_size, self.p2p_group)
-            _warm_migration_group(self.p2p_group, *warmup_buffers)
+                warm_up_all_to_all(
+                    *warmup_buffers, self.world_size, self.migration_group
+                )
+            _warm_migration_group(self.migration_group, *warmup_buffers)
 
     def close(self) -> None:
-        dist.destroy_process_group(self.p2p_group)
+        dist.destroy_process_group(self.migration_group)
         dist.destroy_process_group(self.plan_group)

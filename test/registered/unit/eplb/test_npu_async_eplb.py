@@ -498,6 +498,32 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_single_row_rotation_needs_no_gather_indices(self):
+        from sglang.srt.hardware_backend.npu.eplb import exchange
+
+        # Ranks 0 and 1 swap one expert each. Rank 2 still joins the collective.
+        peers = transport._make_comm_rank_lookup([0, 1, 2], [1, 0, 2], 1)
+        for rank, target in enumerate((1, 0, 2)):
+            weight = torch.full((1, 4), rank, dtype=torch.uint8)
+            buffer = torch.empty_like(weight)
+            with (
+                patch.object(exchange.torch, "tensor", side_effect=AssertionError),
+                patch.object(exchange.dist, "all_to_all_single") as transfer,
+            ):
+                rows = exchange.stage_all_to_all(
+                    [weight], [buffer], [rank], [target], peers, rank, 3, None
+                )
+            transfer.assert_called_once()
+            recv, send, rx, tx = transfer.call_args.args
+            self.assertEqual(rx, tx)
+            self.assertEqual(len(send), len(recv))
+            if rank == 2:
+                self.assertEqual(len(send), 0)
+                self.assertEqual(rows, [])
+            else:
+                self.assertEqual(send.data_ptr(), weight.data_ptr())
+                self.assertEqual(rows, [(0, 0)])
+
     def test_exchange_rejects_insufficient_staging_capacity(self):
         from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
 

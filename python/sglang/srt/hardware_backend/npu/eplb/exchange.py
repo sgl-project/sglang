@@ -145,9 +145,13 @@ def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, g
     rounds, indices, local_start, rows = _plan_exchange(
         old, new, comm_ranks, rank, world_size, buffers[0].size(0)
     )
-    picks = torch.tensor(indices, dtype=torch.int32, device="cpu", pin_memory=True).to(
-        weights[0].device, non_blocking=True
-    )
+    # A one-row rotation can run entirely on views, including on idle ranks.
+    # Only multi-row sends and resident copies need a device gather index.
+    has_local_copies = local_start < len(indices)
+    if has_local_copies or any(sum(step.send_splits) > 1 for step in rounds):
+        picks = torch.tensor(
+            indices, dtype=torch.int32, device="cpu", pin_memory=True
+        ).to(weights[0].device, non_blocking=True)
     for send_splits, recv_splits, send_rows, recv_rows in rounds:
         count = send_rows.stop - send_rows.start
         # Every field shares the same row selection. A single row can be
@@ -171,7 +175,7 @@ def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, g
                 send_splits,
                 group=group,
             )
-    if len(indices) > local_start:
+    if has_local_copies:
         offset = rounds[-1].recv_rows.stop if rounds else 0
         local = picks[local_start:]
         for weight, buffer in zip(weights, buffers, strict=True):

@@ -172,8 +172,8 @@ def create_npu_async_eplb(
             decode_worker=decode_worker,
             records_source_counts=recorder.records_source_counts,
         )
-        p2p_buffer_mib = _migration_buffer_mib(parallel.nnodes)
-        p2p_options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
+        hccl_buffer_mib = _migration_buffer_mib(parallel.nnodes)
+        hccl_options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
         blocking_wait = _hccl_blocking_wait()
         use_prefill_admission = (
             serving_mode == "null"
@@ -197,12 +197,12 @@ def create_npu_async_eplb(
             and serving_mode in ("decode", "null"),
             use_prefill_admission=use_prefill_admission,
         )
-        hccl_config = {"hccl_buffer_size": p2p_buffer_mib}
+        hccl_config = {"hccl_buffer_size": hccl_buffer_mib}
         if runtime.use_all_to_all:
             # Keep migration off the vector cores used by concurrent
             # foreground collectives. Only override the dedicated group.
             hccl_config["hccl_op_expansion_mode"] = _HCCL_COMM_CCU_MS
-        p2p_options.hccl_config = hccl_config
+        hccl_options.hccl_config = hccl_config
         initial_layout = metadata.physical_to_logical_map_cpu.contiguous()
         # Vote on local allocations before any rank posts a device collective.
         # Per-forward metrics can overlap migration and must stay on TP.
@@ -221,7 +221,7 @@ def create_npu_async_eplb(
             "p2p_batch_size": runtime.p2p_batch_size,
             "use_all_to_all": runtime.use_all_to_all,
             "staging_rows": runtime.staging_rows,
-            "HCCL_BUFFSIZE": p2p_buffer_mib,
+            "HCCL_BUFFSIZE": hccl_buffer_mib,
             "warm_tp": warm_tp,
             "hccl_timeout": hccl_timeout,
             "rebalance_interval": moe.eplb_rebalance_num_iterations,
@@ -247,7 +247,7 @@ def create_npu_async_eplb(
         raise
     runtime.narrowed_replica_layers.update(narrowed_layers)
     runtime.open_transport(
-        cpu_timeout, hccl_timeout, p2p_options, tp_probe, warmup_buffers
+        cpu_timeout, hccl_timeout, hccl_options, tp_probe, warmup_buffers
     )
     del tp_probe, warmup_buffers
     torch.npu.empty_cache()
@@ -265,7 +265,7 @@ def create_npu_async_eplb(
         "staging_rows=%d use_all_to_all=%s",
         weight_bytes,
         routing_bytes,
-        p2p_buffer_mib,
+        hccl_buffer_mib,
         blocking_wait,
         packed_fields,
         runtime.staging_rows,

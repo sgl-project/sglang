@@ -151,7 +151,9 @@ class AsyncEplbCoordinator:
                 return self._error is None
             if time.monotonic() >= self._deadline:
                 operation = (
-                    "planning" if self.phase == Phase.PLANNING else f"P2P layer {layer}"
+                    "planning"
+                    if self.phase == Phase.PLANNING
+                    else f"staging layer {layer}"
                 )
                 self._error = TimeoutError(f"EPLB {operation} did not finish")
         except Exception as error:
@@ -208,7 +210,7 @@ class AsyncEplbCoordinator:
         if any_error:
             cause = self._error
             if self.phase == Phase.STAGING:
-                self._fatal("EPLB staging failed; P2P completion unknown", cause)
+                self._fatal("EPLB staging failed; transfer completion unknown", cause)
             self.cancel()
             raise RebalanceAborted("EPLB aborted on at least one rank") from cause
         return all_ready
