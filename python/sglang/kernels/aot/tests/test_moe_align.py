@@ -143,5 +143,25 @@ def test_moe_sum(m: int, topk: int, k: int, dtype: torch.dtype):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=0)
 
 
+@pytest.mark.parametrize("block_size", [0, -1])
+def test_moe_align_block_size_rejects_non_positive_block_size(block_size):
+    """block_size <= 0 used to hang the GPU: CUDA integer division by zero
+    does not trap, so the kernel spun forever (issue #54376). It must fail
+    fast on the host instead. CPU tensors suffice: the guard runs before
+    the op is dispatched."""
+    topk_ids = torch.zeros((4, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="block_size must be at least 1"):
+        moe_align_block_size(
+            topk_ids,
+            5,
+            block_size,
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((1,), dtype=torch.int32),
+            torch.empty((7,), dtype=torch.int32),
+            False,
+        )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

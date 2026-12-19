@@ -160,6 +160,14 @@ def moe_align_block_size(
     ``try_single_cta=False`` skips the single-CTA check when the caller has already
     ruled it out.
     """
+    # A zero (or negative) block size divides by zero on the device: CUDA
+    # integer division by zero does not trap, so the kernel spins forever
+    # instead of failing. Reject it before the single-CTA routing below
+    # or the JIT module load.
+    if block_size < 1:
+        raise ValueError(
+            f"moe_align_block_size: block_size must be at least 1, got {block_size}"
+        )
     if try_single_cta and topk_ids.is_cuda and torch.version.hip is None:
         threads = select_single_cta_threads(
             topk_ids.numel(),
