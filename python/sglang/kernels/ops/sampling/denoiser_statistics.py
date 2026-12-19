@@ -53,7 +53,10 @@ def _denoiser_partial_statistics(
     tl.store(PARTIALS + off, mx)
     tl.store(PARTIALS + ROWS * CHUNKS + off, z)
     tl.store(PARTIALS + 2 * ROWS * CHUNKS + off, s)
-    tl.store(PARTIALS + 3 * ROWS * CHUNKS + off, rawmax)
+    tl.store(
+        PARTIALS + 3 * ROWS * CHUNKS + off,
+        tl.where(has_nan, float("nan"), rawmax),
+    )
     tl.store(PARTIAL_ARGMAX + off, idx)
 
 
