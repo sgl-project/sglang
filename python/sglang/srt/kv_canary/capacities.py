@@ -33,6 +33,7 @@ class CanaryLaunchCapacities:
     per_forward_verify_capacity: int
     per_forward_write_req_capacity: int
     per_forward_write_entry_capacity: int
+    sweep_chunk_rows: int = 1 << 16
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -117,6 +118,7 @@ class CanaryLaunchCapacities:
             per_forward_verify_capacity=per_forward_verify_capacity,
             per_forward_write_req_capacity=max_bs,
             per_forward_write_entry_capacity=write_entry_capacity,
+            sweep_chunk_rows=min(1 << 16, pool_slot_count),
         )
 
     def per_forward_workspace_bytes(self, *, num_bands: int) -> int:

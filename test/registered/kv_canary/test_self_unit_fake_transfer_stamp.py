@@ -193,6 +193,7 @@ class _FakeTransferStampCases:
             ),
             launch_capacities=CanaryLaunchCapacities(
                 per_forward_verify_capacity=64,
+                sweep_chunk_rows=16,
                 per_forward_write_req_capacity=2,
                 per_forward_write_entry_capacity=64,
             ),
