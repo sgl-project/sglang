@@ -527,9 +527,9 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
 
     Args:
         layer: The MoE layer to process.
-        swap_w13_halves: If True, swap W13 halves from [Up, Gate] to [Gate, Up].
-            This is needed for ModelOpt FP8 checkpoints which store weights in
-            [Up, Gate] order, while regular FP8 checkpoints store them in [Gate, Up].
+        swap_w13_halves: Swap gated W13 before interleaving. ModelOpt FP8
+            loads [Gate, Up], while Fp8MoEMethod already reverses the shards
+            in the TRT-LLM weight loader.
     """
     from flashinfer import shuffle_matrix_a
 
@@ -539,7 +539,6 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     w2_weight = cast(torch.Tensor, layer.w2_weight)
     num_experts, gate_up_dim, hidden = w13_weight.shape
 
-    # Optionally swap W13 halves: [Up, Gate] -> [Gate, Up] (only for gated)
     if swap_w13_halves and is_gated:
         inter = gate_up_dim // 2
         w13_weight = (

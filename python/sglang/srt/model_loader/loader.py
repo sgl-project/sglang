@@ -2117,12 +2117,14 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
-        if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
-            # The meta-model signature precedes post-load padding. Include the
-            # layout revision even when Triton is selected via a backend fallback.
-            shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
         runner_backend = get_moe_runner_backend()
+        if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
+            # The meta-model signature precedes padding (v1) and cannot
+            # distinguish CUTLASS's [Up, Gate] rows (v2) from [Gate, Up].
+            shard_config["modelopt_fp8_moe_layout_version"] = (
+                2 if runner_backend.is_flashinfer_cutlass() else 1
+            )
         if runner_backend.is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
         ):

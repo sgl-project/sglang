@@ -66,6 +66,7 @@ from sglang.srt.layers.quantization.utils import (
     is_layer_skipped,
     per_tensor_dequantize,
     requantize_with_max_scale,
+    swap_w13_to_w31,
     swizzle_blockscale,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -1275,22 +1276,28 @@ def _pad_modelopt_fp8_moe_weights(
     w2: torch.Tensor,
     is_gated: bool,
     alignment: int = 16,
+    *,
+    swap_halves: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-pad the intermediate dimension, preserving gated W13 packing."""
+    """Zero-pad the intermediate dimension, optionally swapping gated W13 halves."""
     num_shards = 2 if is_gated else 1
     isp = w13.shape[1] // num_shards
     if isp % alignment == 0:
+        if is_gated and swap_halves:
+            return swap_w13_to_w31(w13), w2
         return w13, w2
 
     pad_amount = round_up(isp, alignment) - isp
     if is_gated:
-        # W13 is [Up, Gate]; pad each half so the half-split stays aligned.
-        up_weight = w13[:, :isp, :]
-        gate_weight = w13[:, isp:, :]
+        # Pad each W13 half independently so the half-split stays aligned.
+        first_half = w13[:, :isp, :]
+        second_half = w13[:, isp:, :]
+        if swap_halves:
+            first_half, second_half = second_half, first_half
         w13 = torch.cat(
             [
-                torch.nn.functional.pad(up_weight, (0, 0, 0, pad_amount)),
-                torch.nn.functional.pad(gate_weight, (0, 0, 0, pad_amount)),
+                torch.nn.functional.pad(first_half, (0, 0, 0, pad_amount)),
+                torch.nn.functional.pad(second_half, (0, 0, 0, pad_amount)),
             ],
             dim=1,
         )
@@ -1358,8 +1365,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
 
         if self.quant_config.is_checkpoint_fp8_serialized:
             # WEIGHT SCALES - Per-tensor scaling for ModelOpts
-            # Allocate 2 scales for w1 and w3 respectively.
-            # They will be combined to a single scale after weight loading.
+            # Gated W13 has separate gate and up scales until requantization.
             w13_scale_shape = (num_experts, num_shards)
             w13_weight_scale = PerTensorScaleParameter(
                 data=torch.full(
@@ -1390,69 +1396,72 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             layer.register_parameter("w13_input_scale", w13_input_scale)
             layer.register_parameter("w2_input_scale", w2_input_scale)
 
+        layer._w13_cutlass_swapped = False
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        """Restore checkpoint views without moving the buffers captured by graphs."""
+        if self._moe_runner_backend.is_flashinfer_trtllm():
+            return
+
+        w13, w2 = layer.w13_weight, layer.w2_weight
+        num_shards = 2 if layer.moe_runner_config.is_gated else 1
+        isp = layer.intermediate_size_per_partition
+        if w2.shape[2] != isp:
+            # A fused gate_up_proj copy needs adjacent, unpadded halves. Compact
+            # both weights before resizing so partial reloads keep untouched rows.
+            parts = w13.chunk(num_shards, dim=1)
+            if layer._w13_cutlass_swapped:
+                parts = parts[::-1]
+            compact = torch.cat([part[:, :isp] for part in parts], dim=1)
+            w13.resize_(compact.shape).copy_(compact)
+            del compact
+            compact = w2[:, :, :isp].clone()
+            w2.resize_(compact.shape).copy_(compact)
+        elif layer._w13_cutlass_swapped:
+            w13.copy_(swap_w13_to_w31(w13))
+        layer._w13_cutlass_swapped = False
+
+        # Requantized rows share the effective scale. Seed each writable loader
+        # slot with it until the checkpoint supplies a replacement.
+        scale = getattr(layer, "w13_weight_scale", None)
+        if scale is not None and scale.ndim == 1:
+            per_expert = scale.clone()
+            scale.resize_(w13.shape[0], num_shards).copy_(per_expert[:, None])
+        for name in ("w13_input_scale", "w2_input_scale"):
+            scale = getattr(layer, name, None)
+            if scale is not None and scale.ndim == 0:
+                shared = scale.clone()
+                scale.resize_(w13.shape[0]).copy_(shared)
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Process FP8 MoE weights after loading from serialized checkpoint.
 
         Only supports pre-quantized checkpoints with FP8 weights and scales.
         """
 
-        layer.w13_weight = Parameter(layer.w13_weight.data, requires_grad=False)
-        layer.w2_weight = Parameter(layer.w2_weight.data, requires_grad=False)
-
-        # Handle scale parameters
-        if hasattr(layer, "w13_weight_scale") and layer.w13_weight_scale is not None:
-            # Fp8 moe kernel needs single weight scale for w13 per expert.
-            # We take the max of the w1 and w3 scales then dequant and requant each expert.
-            if layer.w13_weight_scale.dim() == 2:  # Shape: (num_experts, 2)
-                # Get the maximum scale across w1 and w3 for each expert
-                max_w13_scales = layer.w13_weight_scale.max(dim=1).values
-
-                # Requantize each expert's weights using the combined scale
-                # w13_weight has shape (num_experts, 2 * intermediate_size_per_partition, hidden_size)
-                # where the first intermediate_size_per_partition rows are w1, the next are w3
-                num_shards = 2 if layer.moe_runner_config.is_gated else 1
-                intermediate_size_per_partition = (
-                    layer.w13_weight.shape[1] // num_shards
-                )
+        # Keep the parameters created by create_weights and their weight loaders.
+        # FusedMoE loads gated W13 in [Gate, Up] order (w1, w3). Dequantize
+        # with each shard's scale, then requantize both to the per-expert max.
+        scales = getattr(layer, "w13_weight_scale", None)
+        if scales is not None and scales.ndim == 2:
+            max_scales = scales.max(dim=1).values
+            if layer.moe_runner_config.is_gated:
                 for expert_id in range(layer.w13_weight.shape[0]):
-                    start = 0
-                    for shard_id in range(num_shards):  # (w1 and w3) or w13
-                        # Dequantize using the original scale for this shard
-                        dq_weight = per_tensor_dequantize(
-                            layer.w13_weight[expert_id][
-                                start : start + intermediate_size_per_partition, :
-                            ],
-                            layer.w13_weight_scale[expert_id][shard_id],
+                    for shard_id, shard in enumerate(
+                        layer.w13_weight[expert_id].chunk(2)
+                    ):
+                        dequant = per_tensor_dequantize(
+                            shard, scales[expert_id, shard_id]
                         )
-                        # Requantize using the combined max scale
-                        (
-                            layer.w13_weight[expert_id][
-                                start : start + intermediate_size_per_partition, :
-                            ],
-                            _,
-                        ) = scaled_fp8_quant(dq_weight, max_w13_scales[expert_id])
+                        quant, _ = scaled_fp8_quant(dequant, max_scales[expert_id])
+                        shard.copy_(quant)
+            scales.resize_(max_scales.shape).copy_(max_scales)
 
-                        start += intermediate_size_per_partition
-
-                # Update the scale parameter to be per-expert instead of per-shard
-                layer.w13_weight_scale = Parameter(max_w13_scales, requires_grad=False)
-            else:
-                layer.w13_weight_scale = Parameter(
-                    layer.w13_weight_scale.data, requires_grad=False
-                )
-
-        if hasattr(layer, "w2_weight_scale") and layer.w2_weight_scale is not None:
-            layer.w2_weight_scale = Parameter(
-                layer.w2_weight_scale.data, requires_grad=False
-            )
-        if hasattr(layer, "w13_input_scale") and layer.w13_input_scale is not None:
-            layer.w13_input_scale = Parameter(
-                layer.w13_input_scale.max(), requires_grad=False
-            )
-        if hasattr(layer, "w2_input_scale") and layer.w2_input_scale is not None:
-            layer.w2_input_scale = Parameter(
-                layer.w2_input_scale.max(), requires_grad=False
-            )
+        for name in ("w13_input_scale", "w2_input_scale"):
+            scale = getattr(layer, name, None)
+            if scale is not None and scale.ndim != 0:
+                shared = scale.max()
+                scale.resize_(()).copy_(shared)
 
         # Align FP8 weights to FlashInfer per-tensor kernel layout if enabled
         if self._moe_runner_backend.is_flashinfer_trtllm():
@@ -1460,9 +1469,12 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 align_fp8_moe_weights_for_flashinfer_trtllm,
             )
 
-            # ModelOpt FP8 stores weights in [Up, Gate] order, so we need to swap
+            # Swap gated W13 before TRT-LLM's row interleaving and shuffle.
             align_fp8_moe_weights_for_flashinfer_trtllm(layer, swap_w13_halves=True)
-        elif self._moe_runner_backend.is_flashinfer_cutlass():
+            return
+
+        cutlass = self._moe_runner_backend.is_flashinfer_cutlass()
+        if cutlass:
             assert (
                 hasattr(layer, "w13_input_scale") and layer.w13_input_scale is not None
             )
@@ -1480,47 +1492,43 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             w13_weight_scale = layer.w13_weight_scale.to(torch.float32)
             w2_weight_scale = layer.w2_weight_scale.to(torch.float32)
 
-            layer.fc1_dequant = Parameter(
-                w13_weight_scale * input_scale, requires_grad=False
+            copy_or_rebind_param(layer, "fc1_dequant", w13_weight_scale * input_scale)
+            copy_or_rebind_param(layer, "fc2_quant", activation_scale.reciprocal())
+            copy_or_rebind_param(
+                layer, "fc2_dequant", activation_scale * w2_weight_scale
             )
-            layer.fc2_quant = Parameter(
-                activation_scale.reciprocal(), requires_grad=False
-            )
-            layer.fc2_dequant = Parameter(
-                activation_scale * w2_weight_scale, requires_grad=False
-            )
-            layer.fc1_input_dequant = Parameter(input_scale, requires_grad=False)
+            copy_or_rebind_param(layer, "fc1_input_dequant", input_scale)
 
-            # flashinfer_cutlass requires intermediate_size to be a multiple of 16.
-            w13, w2 = _pad_modelopt_fp8_moe_weights(
-                layer.w13_weight,
-                layer.w2_weight,
-                is_gated=layer.moe_runner_config.is_gated,
-            )
-            if w13 is not layer.w13_weight:
-                layer.w13_weight = Parameter(w13, requires_grad=False)
-                layer.w2_weight = Parameter(w2, requires_grad=False)
+            # The clamp parameters depend only on the fixed runner config.
+            if not hasattr(layer, "_cutlass_swiglu_params"):
+                from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+                    materialize_swiglu_params_for_cutlass,
+                )
 
-            # All-None unless the runner config carries a clamp limit.
-            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
-                materialize_swiglu_params_for_cutlass,
-            )
+                layer._cutlass_swiglu_params = materialize_swiglu_params_for_cutlass(
+                    layer.moe_runner_config,
+                    int(layer.num_local_experts),
+                    layer.w13_weight.device,
+                )
 
-            layer._cutlass_swiglu_params = materialize_swiglu_params_for_cutlass(
-                layer.moe_runner_config,
-                int(layer.num_local_experts),
-                layer.w13_weight.device,
-            )
-        elif self._moe_runner_backend.is_triton():
-            # Align FP8 intermediate row strides after TP loading for Triton GEMMs.
-            w13, w2 = _pad_modelopt_fp8_moe_weights(
-                layer.w13_weight,
-                layer.w2_weight,
-                is_gated=layer.moe_runner_config.is_gated,
-            )
-            if w13 is not layer.w13_weight:
-                layer.w13_weight = Parameter(w13, requires_grad=False)
-                layer.w2_weight = Parameter(w2, requires_grad=False)
+        # Both backends need 16-aligned projections. Only CUTLASS needs [Up, Gate].
+        is_gated = layer.moe_runner_config.is_gated
+        needs_swap = cutlass and is_gated and not layer._w13_cutlass_swapped
+        w13, w2 = _pad_modelopt_fp8_moe_weights(
+            layer.w13_weight, layer.w2_weight, is_gated, swap_halves=needs_swap
+        )
+        if w2 is not layer.w2_weight:
+            # Adopt the first padded allocation. After restore, resize_ exposes
+            # that same storage again so the copies keep captured pointers.
+            if getattr(layer, "_modelopt_fp8_padded", False):
+                layer.w13_weight.resize_(w13.shape)
+                layer.w2_weight.resize_(w2.shape)
+            copy_or_rebind_param(layer, "w2_weight", w2)
+            layer._modelopt_fp8_padded = True
+        if w13 is not layer.w13_weight:
+            copy_or_rebind_param(layer, "w13_weight", w13)
+        if needs_swap:
+            layer._w13_cutlass_swapped = True
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
