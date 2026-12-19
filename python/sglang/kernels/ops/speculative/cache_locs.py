@@ -55,31 +55,37 @@ def assign_draft_cache_locs_contiguous(
     WRITE_MROPE: tl.constexpr = False,
 ):
     BLOCK_SIZE: tl.constexpr = 128
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
 
     copy_len = topk * speculative_num_steps
-    out_cache_ptr = out_cache_loc + pid * topk * speculative_num_steps
+    out_cache_ptr = out_cache_loc + pid * copy_len
 
     # Copy from req_to_token to out_cache_loc
     kv_start = tl.load(seq_lens + pid)
-    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
+    kv_start64 = kv_start.to(tl.int64)
+    req_idx = tl.load(req_pool_indices + pid).to(tl.int64)
+    token_pool = req_to_token + req_idx * pool_len
     num_loop = tl.cdiv(copy_len, BLOCK_SIZE)
     for i in range(num_loop):
-        copy_offset = tl.arange(0, BLOCK_SIZE) + i * BLOCK_SIZE
+        copy_offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
         mask = copy_offset < copy_len
-        data = tl.load(token_pool + kv_start + copy_offset, mask=mask)
+        data = tl.load(token_pool + kv_start64 + copy_offset, mask=mask)
         tl.store(out_cache_ptr + copy_offset, data, mask=mask)
 
     if WRITE_POSITIONS:
-        topk_offset = tl.arange(0, BLOCK_SIZE)
-        tl.store(positions + pid * topk + topk_offset, kv_start, topk_offset < topk)
-        if WRITE_MROPE:
-            for axis in tl.static_range(3):
-                tl.store(
-                    mrope + axis * BS * topk + pid * topk + topk_offset,
-                    kv_start,
-                    topk_offset < topk,
-                )
+        bs64 = tl.cast(BS, tl.int64)
+        num_pos_loop = tl.cdiv(topk, BLOCK_SIZE)
+        for i in range(num_pos_loop):
+            topk_offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + i * BLOCK_SIZE
+            pos_mask = topk_offset < topk
+            tl.store(positions + pid * topk + topk_offset, kv_start, mask=pos_mask)
+            if WRITE_MROPE:
+                for axis in tl.static_range(3):
+                    tl.store(
+                        mrope + axis * bs64 * topk + pid * topk + topk_offset,
+                        kv_start,
+                        mask=pos_mask,
+                    )
 
 
 def assign_draft_cache_locs_contiguous_func(
@@ -94,6 +100,9 @@ def assign_draft_cache_locs_contiguous_func(
 ):
     """Copy each request's ``topk * num_cols`` slots from ``seq_lens`` on, and
     write the draft positions when ``positions`` is given."""
+    bs = seq_lens.shape[0]
+    if bs == 0:
+        return
     if _is_cpu:
         assert positions is None and mrope is None, "CPU writes no positions"
         assign_draft_cache_locs_contiguous_cpu(
@@ -101,18 +110,17 @@ def assign_draft_cache_locs_contiguous_func(
             req_to_token,
             seq_lens,
             out_cache_loc,
-            req_to_token.shape[1],
+            req_to_token.stride(0),
             topk,
             num_cols,
         )
         return
-    bs = seq_lens.shape[0]
     assign_draft_cache_locs_contiguous[(bs,)](
         req_pool_indices,
         req_to_token,
         seq_lens,
         out_cache_loc,
-        req_to_token.shape[1],
+        req_to_token.stride(0),
         topk,
         num_cols,
         positions=positions,
@@ -130,7 +138,7 @@ def _translate_token_ids(ids, v2p, mask, page_size: tl.constexpr):
     of loading before `v2p`."""
     i64 = ids.to(tl.int64)
     vpage = tl.where(i64 < 0, 0, i64 // page_size)
-    phys = tl.load(v2p + vpage, mask=mask, other=0)
+    phys = tl.load(v2p + vpage, mask=mask, other=0).to(tl.int64)
     return tl.where(i64 < 0, 0, tl.maximum(phys * page_size + i64 % page_size, 0))
 
 
@@ -201,8 +209,9 @@ def generate_draft_decode_kv_indices(
     num_seqs = tl.num_programs(axis=1)
     topk = tl.num_programs(axis=2)
 
-    kv_indices += kv_indices_stride * iters
-    kv_indptr += kv_indptr_stride * iters
+    iters64 = iters.to(tl.int64)
+    kv_indices += tl.cast(kv_indices_stride, tl.int64) * iters64
+    kv_indptr += tl.cast(kv_indptr_stride, tl.int64) * iters64
     iters += 1
 
     load_offset = tl.arange(0, bs_upper)
@@ -218,16 +227,23 @@ def generate_draft_decode_kv_indices(
         seq_len_w = seq_len
         s_eff = 0
         recent_start = 0
-    cum_seq_len = tl.sum(seq_lens)
+    cum_seq_len = tl.sum(seq_lens.to(tl.int64))
 
     # Update kv_indices
-    kv_offset = cum_seq_len * topk + bid * iters * topk + topk_id * (seq_len_w + iters)
+    kv_offset = (
+        cum_seq_len * topk
+        + bid.to(tl.int64) * iters * topk
+        + topk_id.to(tl.int64) * (seq_len_w.to(tl.int64) + iters)
+    )
     kv_ptr = kv_indices + kv_offset
-    token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid) * row_stride
+    token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid).to(
+        tl.int64
+    ) * tl.cast(row_stride, tl.int64)
 
     num_loop = tl.cdiv(seq_len_w, BLOCK_SIZE)
-    if NUM_STEPS != 0 and blk >= num_loop and blk > 0:
-        return
+    if NUM_STEPS != 0:
+        if (blk >= num_loop) and (blk > 0):
+            return
     if NUM_STEPS == 0:
         copy_offset = tl.arange(0, BLOCK_SIZE)
         for _ in range(num_loop):
@@ -349,8 +365,9 @@ def generate_draft_decode_window_kv_indices(
     num_seqs = tl.num_programs(axis=1)
     topk = tl.num_programs(axis=2)
 
-    window_kv_indices += kv_indices_stride * iters
-    window_kv_indptr += kv_indptr_stride * iters
+    iters64 = iters.to(tl.int64)
+    window_kv_indices += tl.cast(kv_indices_stride, tl.int64) * iters64
+    window_kv_indptr += tl.cast(kv_indptr_stride, tl.int64) * iters64
     iters += 1
 
     seq_len = tl.load(paged_kernel_lens + bid)
@@ -367,9 +384,11 @@ def generate_draft_decode_window_kv_indices(
     in_front = bs_offset < zid
     prev_lens = tl.load(positions + bs_offset, mask=in_front, other=0)
     prev_window = tl.where(in_front, tl.minimum(prev_lens + iters, window), 0)
-    base = tl.sum(prev_window)
+    base = tl.sum(prev_window.to(tl.int64))
     out_ptr = window_kv_indices + base
-    token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid) * row_stride
+    token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid).to(
+        tl.int64
+    ) * tl.cast(row_stride, tl.int64)
 
     prefix_start = tl.minimum(start, seq_len)
     prefix_len = seq_len - prefix_start
@@ -424,7 +443,7 @@ def generate_draft_decode_window_kv_indices(
         in_front = bs_offset < zid
         prev_lens = tl.load(positions + bs_offset, mask=in_front, other=0)
         prev_window = tl.where(in_front, tl.minimum(prev_lens + iters, window), 0)
-        base = tl.sum(prev_window)
+        base = tl.sum(prev_window.to(tl.int64))
     tl.store(window_kv_indptr + zid, base)
 
 
@@ -453,7 +472,7 @@ def rebuild_compact_draft_req_to_token(
     indexed by the target's sliding-window ids).
     """
     BLOCK: tl.constexpr = 256
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     req = tl.load(req_pool_indices + pid).to(tl.int64)
     start = tl.load(suffix_start + pid).to(tl.int64)
     prefix_len = tl.load(draft_prefix_lens + pid).to(tl.int64)
@@ -461,7 +480,7 @@ def rebuild_compact_draft_req_to_token(
 
     src_row = target_req_to_token + req * target_pool_len
     dst_row = draft_req_to_token + req * draft_pool_len
-    verify_row = verify_out_cache_loc + pid * verify_loc_stride
+    verify_row = verify_out_cache_loc + pid * tl.cast(verify_loc_stride, tl.int64)
 
     offs = tl.arange(0, BLOCK).to(tl.int64)
     num_loop = tl.cdiv(total, BLOCK)
@@ -491,6 +510,8 @@ def rebuild_compact_draft_req_to_token_func(
     block_size: int,
     full_to_swa: Optional[torch.Tensor] = None,
 ) -> None:
+    if batch_size == 0:
+        return
     rebuild_compact_draft_req_to_token[(batch_size,)](
         draft_req_to_token,
         target_req_to_token,
@@ -500,8 +521,8 @@ def rebuild_compact_draft_req_to_token_func(
         verify_out_cache_loc_2d,
         verify_out_cache_loc_2d.stride(0),
         full_to_swa if full_to_swa is not None else draft_req_to_token,
-        draft_req_to_token.shape[1],
-        target_req_to_token.shape[1],
+        draft_req_to_token.stride(0),
+        target_req_to_token.stride(0),
         block_size,
         full_to_swa is not None,
     )
@@ -518,22 +539,23 @@ def assign_extend_cache_locs(
     bs_upper: tl.constexpr,
 ):
     BLOCK_SIZE: tl.constexpr = 32
-    pid = tl.program_id(axis=0)
-    kv_start = tl.load(start_offset + pid)
-    kv_end = tl.load(end_offset + pid)
-    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
+    pid = tl.program_id(axis=0).to(tl.int64)
+    kv_start = tl.load(start_offset + pid).to(tl.int64)
+    kv_end = tl.load(end_offset + pid).to(tl.int64)
+    req_idx = tl.load(req_pool_indices + pid).to(tl.int64)
+    token_pool = req_to_token + req_idx * pool_len
 
     length_offset = tl.arange(0, bs_upper)
     start = tl.load(start_offset + length_offset, mask=length_offset < pid, other=0)
     end = tl.load(end_offset + length_offset, mask=length_offset < pid, other=0)
-    out_offset = tl.sum(end - start, axis=0)
+    out_offset = tl.sum((end - start).to(tl.int64), axis=0)
 
     out_cache_ptr = out_cache_loc + out_offset
 
-    load_offset = tl.arange(0, BLOCK_SIZE) + kv_start
-    save_offset = tl.arange(0, BLOCK_SIZE)
+    load_offset = tl.arange(0, BLOCK_SIZE).to(tl.int64) + kv_start
+    save_offset = tl.arange(0, BLOCK_SIZE).to(tl.int64)
 
-    num_loop = tl.cdiv(kv_end - kv_start, BLOCK_SIZE)
+    num_loop = tl.cdiv(tl.maximum(kv_end - kv_start, 0), BLOCK_SIZE)
     for _ in range(num_loop):
         mask = load_offset < kv_end
         data = tl.load(token_pool + load_offset, mask=mask)
@@ -567,14 +589,19 @@ def assign_extend_cache_locs_uniform(
     draft_token_num (computed here, no end_offset tensor) and the output
     offset is pid * draft_token_num (no cross-row prefix-sum loads)."""
     BLOCK_SIZE: tl.constexpr = 64
-    pid = tl.program_id(axis=0)
-    kv_start = tl.load(start_offset + pid)
-    token_pool = req_to_token + tl.load(req_pool_indices + pid) * pool_len
-    out_cache_ptr = out_cache_loc + pid * draft_token_num
+    pid = tl.program_id(axis=0).to(tl.int64)
+    kv_start = tl.load(start_offset + pid).to(tl.int64)
+    req_idx = tl.load(req_pool_indices + pid).to(tl.int64)
+    token_pool = req_to_token + req_idx * pool_len
+    out_base = pid * draft_token_num
+    out_cache_ptr = out_cache_loc + out_base
     if anchor_out is not None:
-        tl.store(anchor_out + pid * anchor_stride, tl.load(anchor_src + pid))
+        tl.store(
+            anchor_out + pid * tl.cast(anchor_stride, tl.int64),
+            tl.load(anchor_src + pid),
+        )
 
-    offs = tl.arange(0, BLOCK_SIZE)
+    offs = tl.arange(0, BLOCK_SIZE).to(tl.int64)
     num_loop = tl.cdiv(draft_token_num, BLOCK_SIZE)
     for i in range(num_loop):
         o = offs + i * BLOCK_SIZE
@@ -583,25 +610,26 @@ def assign_extend_cache_locs_uniform(
         tl.store(out_cache_ptr + o, data, mask=mask)
         if positions_out is not None:
             tl.store(
-                positions_out + pid * draft_token_num + o,
-                kv_start.to(tl.int64) + o,
+                positions_out + out_base + o,
+                kv_start + o,
                 mask=mask,
             )
         if full_v2p is not None:
-            page = data // PAGE_SIZE
-            valid = mask & (data >= 0) & (page < num_v_pages)
+            data64 = data.to(tl.int64)
+            page = data64 // PAGE_SIZE
+            valid = mask & (data64 >= 0) & (page < num_v_pages)
             physical = tl.load(
                 full_v2p + tl.where(valid, page, 0), mask=valid, other=-1
-            )
-            full_loc = tl.maximum(physical * PAGE_SIZE + data % PAGE_SIZE, 0)
-            tl.store(full_out + pid * draft_token_num + o, full_loc, mask=mask)
+            ).to(tl.int64)
+            full_loc = tl.maximum(physical * PAGE_SIZE + data64 % PAGE_SIZE, 0)
+            tl.store(full_out + out_base + o, full_loc, mask=mask)
             if swa_v2p is not None:
-                swa_valid = mask & (data >= 0) & (page < num_swa_pages)
+                swa_valid = mask & (data64 >= 0) & (page < num_swa_pages)
                 physical = tl.load(
                     swa_v2p + tl.where(swa_valid, page, 0), mask=swa_valid, other=-1
-                )
-                swa_loc = tl.maximum(physical * PAGE_SIZE + data % PAGE_SIZE, 0)
-                tl.store(swa_out + pid * draft_token_num + o, swa_loc, mask=mask)
+                ).to(tl.int64)
+                swa_loc = tl.maximum(physical * PAGE_SIZE + data64 % PAGE_SIZE, 0)
+                tl.store(swa_out + out_base + o, swa_loc, mask=mask)
 
 
 def assign_extend_cache_locs_uniform_func(
@@ -646,12 +674,14 @@ def assign_extend_cache_locs_uniform_func(
             dtype=torch.int64,
             device=device,
         )
+        if batch_size == 0 or draft_token_num == 0:
+            return out_cache_loc
         assign_extend_cache_locs_uniform[(batch_size,)](
             req_pool_indices,
             req_to_token,
             start_offset,
             out_cache_loc,
-            req_to_token.shape[1],
+            req_to_token.stride(0),
             draft_token_num,
             full_v2p=full_v2p,
             swa_v2p=swa_v2p,
@@ -714,13 +744,15 @@ def assign_extend_cache_locs_func(
             dtype=torch.int64,
             device=device,
         )
+        if batch_size == 0:
+            return out_cache_loc
         assign_extend_cache_locs[(batch_size,)](
             req_pool_indices,
             req_to_token,
             start_offset,
             end_offset,
             out_cache_loc,
-            req_to_token.shape[1],
+            req_to_token.stride(0),
             next_power_of_2(batch_size),
         )
 
@@ -732,6 +764,8 @@ def assign_extend_cache_locs_func(
             dtype=torch.int32,
             device=device,
         )
+        if batch_size == 0:
+            return out_cache_loc
         from sgl_kernel_npu.operators.mem_cache import cache_loc_update
 
         cache_loc_update(
@@ -750,13 +784,15 @@ def assign_extend_cache_locs_func(
             dtype=torch.int64,
             device=device,
         )
+        if batch_size == 0:
+            return out_cache_loc
         assign_extend_cache_locs_cpu(
             req_pool_indices,
             req_to_token,
             start_offset,
             end_offset,
             out_cache_loc,
-            req_to_token.shape[1],
+            req_to_token.stride(0),
         )
 
         return out_cache_loc
@@ -769,6 +805,8 @@ def fill_front_out_cache_loc_func(
 ):
     """Pack the first ``num_front[i]`` slots of request i's window in ``out_cache_loc``."""
     bs = num_front.numel()
+    if bs == 0:
+        return
     window = out_cache_loc.view(bs, -1)
     rows = torch.arange(bs, device=window.device)
     starts = torch.zeros_like(num_front)
@@ -779,7 +817,7 @@ def fill_front_out_cache_loc_func(
             starts,
             num_front,
             front_out_cache_loc,
-            window.shape[1],
+            window.stride(0),
         )
         return
     assign_extend_cache_locs[(bs,)](
@@ -788,6 +826,6 @@ def fill_front_out_cache_loc_func(
         starts,
         num_front,
         front_out_cache_loc,
-        window.shape[1],
+        window.stride(0),
         next_power_of_2(bs),
     )
