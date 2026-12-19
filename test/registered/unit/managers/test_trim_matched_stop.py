@@ -101,6 +101,44 @@ class TestTrimMatchedStop(unittest.TestCase):
             "quote ^E[0-9]</think>abc",
         )
 
+    def test_zero_width_regex_match_trims_trailing_suffix(self):
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        # `a?` matches zero-width before generated `b` (suffix_len=1) -> trim `b`.
+        fr = {"type": "stop", "matched": "a?", "_trim_str": "", "_trim_suffix_len": 1}
+        self.assertEqual(DetokenizerManager.trim_matched_stop(stub, "b", fr, False), "")
+        self.assertEqual(DetokenizerManager.trim_matched_stop(stub, "b", fr, True), "")
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "xb", fr, False), "x"
+        )
+        # Zero-width match at end of text (suffix_len=0) keeps full prefix.
+        fr_end = {
+            "type": "stop",
+            "matched": "$",
+            "_trim_str": "",
+            "_trim_suffix_len": 0,
+        }
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "abc", fr_end, False), "abc"
+        )
+        # Underflow (suffix_len > len(output)) and unanchored empty stop stay no-ops.
+        fr_over = {
+            "type": "stop",
+            "matched": "a?",
+            "_trim_str": "",
+            "_trim_suffix_len": 5,
+        }
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(stub, "b", fr_over, False), "b"
+        )
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "abc", {"type": "stop", "matched": ""}, False
+            ),
+            "abc",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -575,9 +575,6 @@ fn byte_offset_chars_from_end(text: &str, suffix_chars: usize) -> Option<usize> 
 /// scheduler provides `suffix_chars`, anchor from the tail so a quoted stop
 /// inside reasoning is preserved; otherwise fall back to the first occurrence.
 fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool, suffix_chars: Option<usize>) {
-    if stop.is_empty() {
-        return;
-    }
     if let Some(suffix_chars) = suffix_chars {
         if let Some(end) = byte_offset_chars_from_end(text, suffix_chars)
             && let Some(pos) = end.checked_sub(stop.len())
@@ -587,9 +584,15 @@ fn trim_stop_str(text: &mut String, stop: &str, no_stop_trim: bool, suffix_chars
             text.truncate(if no_stop_trim { end } else { pos });
             return;
         }
+        if stop.is_empty() {
+            return;
+        }
         if let Some(pos) = text.rfind(stop) {
             text.truncate(if no_stop_trim { pos + stop.len() } else { pos });
         }
+        return;
+    }
+    if stop.is_empty() {
         return;
     }
     if let Some(pos) = text.find(stop) {
@@ -686,6 +689,29 @@ mod tests {
         let mut t = "quote STOP</think>abcSTOPéx".to_string();
         trim_stop_str(&mut t, "STOP", false, Some(2));
         assert_eq!(t, "quote STOP</think>abc");
+
+        // Zero-width regex match (e.g. `a?` before `b` -> stop="", suffix_chars=1).
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", false, Some(1));
+        assert_eq!(t, "");
+
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", true, Some(1));
+        assert_eq!(t, "");
+
+        let mut t = "é中".to_string();
+        trim_stop_str(&mut t, "", false, Some(1));
+        assert_eq!(t, "é");
+
+        // Zero-width match at end of text (suffix_chars=0) keeps full text.
+        let mut t = "abc".to_string();
+        trim_stop_str(&mut t, "", false, Some(0));
+        assert_eq!(t, "abc");
+
+        // Underflow on empty stop stays a no-op.
+        let mut t = "b".to_string();
+        trim_stop_str(&mut t, "", false, Some(5));
+        assert_eq!(t, "b");
     }
 
     #[test]

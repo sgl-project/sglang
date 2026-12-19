@@ -363,6 +363,26 @@ class TestStopStrSpeculative(unittest.TestCase):
             BeamReasoningDetector().get_think_start_token_ids(_BeamTok()), [50, 51]
         )
 
+    def test_zero_width_stop_regex_records_suffix_len_and_trims_cleanly(self):
+        from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+
+        # Token 62 decodes to "b"; stop_regex="a?" matches zero-width at index 0.
+        req = _make_req([62], stop_regex=["a?"])
+        req.update_finish_state(1)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_reason.matched, "a?")
+        self.assertEqual(req.finished_reason.matched_text, "")
+        self.assertEqual(req.finished_reason.trim_suffix_len, 1)
+        stub = SimpleNamespace(
+            is_tool_call_parser_gpt_oss=False, tool_close_token_ids=frozenset()
+        )
+        self.assertEqual(
+            DetokenizerManager.trim_matched_stop(
+                stub, "b", req.finished_reason.to_json(), False
+            ),
+            "",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

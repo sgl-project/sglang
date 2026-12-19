@@ -187,8 +187,6 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         # Trim stop str / regex match.
         stop_text = trim_str if isinstance(trim_str, str) else matched
         if isinstance(stop_text, str) and isinstance(output, str):
-            if not stop_text:
-                return output
             trim_suffix_len = finished_reason.get("_trim_suffix_len", None)
             if isinstance(trim_suffix_len, int) and trim_suffix_len >= 0:
                 end = len(output) - trim_suffix_len
@@ -198,8 +196,12 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 # Fallback if BPE context or skip_special_tokens shifted the
                 # tail length: anchor from the right so a quoted stop inside
                 # reasoning is never cut.
+                if not stop_text:
+                    return output
                 pos = output.rfind(stop_text)
             else:
+                if not stop_text:
+                    return output
                 pos = output.find(stop_text)
             if pos == -1:
                 return output
