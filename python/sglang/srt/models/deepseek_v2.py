@@ -281,6 +281,9 @@ elif _is_npu:
         init_modelslim_mla_kv,
         prepare_dcp_extend_metadata_npu,
     )
+    from sglang.srt.hardware_backend.npu.moe.shared_experts import (
+        try_merge_routed_experts,
+    )
 else:
     pass
 
@@ -756,6 +759,8 @@ def _scale_routed_and_add_shared(
     if shared is not None:
         if fused_in_topk:
             return shared.add_(routed)
+        if _is_npu and try_merge_routed_experts(shared, routed, routed_scaling_factor):
+            return shared
         return shared.add_(routed, alpha=routed_scaling_factor)
     if not fused_in_topk:
         routed *= routed_scaling_factor
