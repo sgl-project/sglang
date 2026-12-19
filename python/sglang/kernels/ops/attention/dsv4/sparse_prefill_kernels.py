@@ -3,13 +3,20 @@
 Migrated from ``sglang.srt.layers.attention.dsv4.sparse_prefill_utils`` (RFC #29630, Phase 2.5).
 """
 
+import logging
+import time
 from typing import Optional
 
 import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import ceil_align
+
+logger = logging.getLogger(__name__)
+
+_WARM_PREFILL_METADATA = envs.SGLANG_OPT_DSV4_PREFILL_METADATA_WARMUP.get()
 
 # FlashMLA sparse prefill asserts ``params.topk % B_TOPK == 0``. B_TOPK is 64
 # for the h_q=64 kernel and 128 for h_q=128; pad to 128 to satisfy both.
@@ -150,6 +157,57 @@ def _combine_topk_swa_indices_kernel(
     tl.store(combined_lens_ptr + token, topk_len + swa_len, mask=valid)
 
 
+def _launch_combine_topk_swa(
+    *,
+    combined_indices: torch.Tensor,
+    combined_lens: torch.Tensor,
+    topk_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    query_pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    gather_lens: torch.Tensor,
+    compressed_base: torch.Tensor,
+    swa_base: torch.Tensor,
+    swa_indices: Optional[torch.Tensor],
+    swa_lengths: Optional[torch.Tensor],
+    topk: int,
+    compress_ratio: int,
+    window_size: int,
+    combined_topk: int,
+    search_steps: int,
+) -> None:
+    num_tokens = topk_indices.shape[0]
+    num_reqs = seq_lens.shape[0]
+    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
+    _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
+        combined_indices,
+        combined_indices.stride(0),
+        combined_lens,
+        topk_indices,
+        topk_indices.stride(0),
+        query_start_loc,
+        query_pos,
+        seq_lens,
+        gather_lens,
+        compressed_base,
+        swa_base,
+        swa_indices,
+        0 if swa_indices is None else swa_indices.stride(0),
+        swa_lengths,
+        num_tokens,
+        num_reqs,
+        top_k=topk,
+        EXPLICIT_SWA=swa_indices is not None,
+        COMPRESS_RATIO=compress_ratio,
+        WINDOW_SIZE=window_size,
+        WIDTH=combined_topk,
+        PADDED_WIDTH=triton.next_power_of_2(combined_topk),
+        BLOCK_T=block_t,
+        SEARCH_STEPS=search_steps,
+        num_warps=2,
+    )
+
+
 def combined_topk_width(topk: int, window_size: int) -> int:
     """Width of the padded combined_indices last dim that
     ``combine_topk_swa_indices`` would produce for these args."""
@@ -227,33 +285,35 @@ def combine_topk_swa_indices(
 
     if num_tokens == 0:
         return combined_indices, combined_lens
-    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
-    _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
-        combined_indices,
-        combined_indices.stride(0),
-        combined_lens,
-        topk_indices,
-        topk_indices.stride(0),
-        query_start_loc,
-        query_pos,
-        seq_lens,
-        gather_lens,
-        compressed_base,
-        swa_base,
-        swa_indices,
-        0 if swa_indices is None else swa_indices.stride(0),
-        swa_lengths,
-        num_tokens,
-        num_reqs,
-        top_k=topk,
-        EXPLICIT_SWA=swa_indices is not None,
-        COMPRESS_RATIO=compress_ratio,
-        WINDOW_SIZE=window_size,
-        WIDTH=combined_topk,
-        PADDED_WIDTH=triton.next_power_of_2(combined_topk),
-        BLOCK_T=block_t,
-        SEARCH_STEPS=max(num_reqs, 1).bit_length(),
-        num_warps=2,
+    search_steps = max(num_reqs, 1).bit_length()
+    if _WARM_PREFILL_METADATA:
+        _warm_combine_search_steps(
+            topk_indices=topk_indices,
+            swa_indices=swa_indices,
+            swa_lengths=swa_lengths,
+            topk=topk,
+            compress_ratio=compress_ratio,
+            window_size=window_size,
+            combined_topk=combined_topk,
+            search_steps=search_steps,
+        )
+    _launch_combine_topk_swa(
+        combined_indices=combined_indices,
+        combined_lens=combined_lens,
+        topk_indices=topk_indices,
+        query_start_loc=query_start_loc,
+        query_pos=query_pos,
+        seq_lens=seq_lens,
+        gather_lens=gather_lens,
+        compressed_base=compressed_base,
+        swa_base=swa_base,
+        swa_indices=swa_indices,
+        swa_lengths=swa_lengths,
+        topk=topk,
+        compress_ratio=compress_ratio,
+        window_size=window_size,
+        combined_topk=combined_topk,
+        search_steps=search_steps,
     )
     return combined_indices, combined_lens
 
@@ -326,3 +386,76 @@ def build_swa_token_ids(
         full_to_swa,
     )
     return swa_token_ids, swa_first_pos, swa_gather_lens, swa_offsets
+
+
+# SEARCH_STEPS = bit_length(num_reqs) of 1 to 256 requests.
+_WARM_SEARCH_STEPS = tuple(range(1, 10))
+_combine_warmed: set[tuple] = set()
+
+
+def _int_class(v: int) -> str:
+    """Triton's value class of a specialized int argument."""
+    return "1" if v == 1 else "D" if v % 16 == 0 else "N"
+
+
+def _warm_combine_search_steps(
+    *,
+    topk_indices: torch.Tensor,
+    swa_indices: Optional[torch.Tensor],
+    swa_lengths: Optional[torch.Tensor],
+    topk: int,
+    compress_ratio: int,
+    window_size: int,
+    combined_topk: int,
+    search_steps: int,
+) -> None:
+    """The other SEARCH_STEPS values of this constexpr set, on one-token dummies with
+    the same stride classes as the real call. SEARCH_STEPS is the trip count of a
+    dependent load chain, so each value keeps its own compiled variant."""
+    device = topk_indices.device
+    key = (
+        device,
+        swa_indices is not None,
+        compress_ratio,
+        window_size,
+        combined_topk,
+        _int_class(topk_indices.stride(0)),
+        _int_class(0 if swa_indices is None else swa_indices.stride(0)),
+    )
+    if key in _combine_warmed or torch.cuda.is_current_stream_capturing():
+        return
+    _combine_warmed.add(key)
+    t0 = time.perf_counter()
+    one = torch.ones(1, dtype=torch.int32, device=device)
+    zero = torch.zeros(1, dtype=torch.int32, device=device)
+    others = [s for s in _WARM_SEARCH_STEPS if s != search_steps]
+    for steps in others:
+        _launch_combine_topk_swa(
+            combined_indices=torch.empty(
+                (1, combined_topk), dtype=torch.int32, device=device
+            ),
+            combined_lens=torch.empty(1, dtype=torch.int32, device=device),
+            topk_indices=topk_indices[:1],
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+            query_pos=zero,
+            seq_lens=one,
+            gather_lens=zero,
+            compressed_base=zero,
+            swa_base=zero,
+            swa_indices=None if swa_indices is None else swa_indices[:1],
+            swa_lengths=None if swa_lengths is None else swa_lengths[:1],
+            topk=topk,
+            compress_ratio=compress_ratio,
+            window_size=window_size,
+            combined_topk=combined_topk,
+            search_steps=steps,
+        )
+    logger.info(
+        "dsv4 prefill bucket warm-up: _combine_topk_swa_indices_kernel SEARCH_STEPS %s "
+        "(topk %d, window %d, explicit_swa %s) in %.2f s",
+        others,
+        topk,
+        window_size,
+        swa_indices is not None,
+        time.perf_counter() - t0,
+    )
