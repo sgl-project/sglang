@@ -98,6 +98,7 @@ class BaseReasoningFormatDetector:
         self.tool_start_at_line_start = tool_start_at_line_start
         self.force_reasoning = force_reasoning
         self._in_reasoning = force_reasoning
+        self.answer_started = False
         self.stream_reasoning = stream_reasoning
         self.thinks_internally = thinks_internally
         self.reasoning_default = reasoning_default
@@ -1298,7 +1299,6 @@ class GptOssDetector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
         self.parser = HarmonyParser()
-        self.answer_started = False
 
     def _parse_events(self, events: list[Event]) -> StreamingParseResult:
         reasoning, normal = [], []

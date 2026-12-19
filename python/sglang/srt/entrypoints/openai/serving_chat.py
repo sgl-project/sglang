@@ -2137,9 +2137,7 @@ class OpenAIServingChat(OpenAIServingBase):
     @staticmethod
     def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
         """Once the parser opens a final answer, its text cannot be a tool call."""
-        return reasoning_parser is not None and getattr(
-            reasoning_parser.detector, "answer_started", False
-        )
+        return reasoning_parser is not None and reasoning_parser.detector.answer_started
 
     def _inline_think_tokens(self) -> tuple[str, str]:
         if self._reasoning_detector is not None:
