@@ -219,7 +219,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         self.topk = get_spec().speculative_eagle_topk
         if get_spec().speculative_use_rejection_sampling:
             assert self.topk == 1, "Chain speculative sampling supports only topk=1"
-        # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
+        # Decided in alloc_memory_pool (init_lm_head fixes the draft logits width during __init__).
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
@@ -265,20 +265,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
-        self.target_embed_and_head_shared = False
-        self._maybe_share_embed_before_pool_sizing()
-
-    def _maybe_share_embed_before_pool_sizing(self):
-        """Under embedding replication the draft loads its own full embedding table on
-        every rank. Share the target's now, so that copy is freed before the scheduler
-        sizes the KV pool instead of after."""
-        if envs.SGLANG_ENABLE_EMBED_REPLICATION.get():
-            self._share_target_embed_and_head()
-
-    def _share_target_embed_and_head(self):
+        # Share the target's embedding and lm_head before the scheduler sizes the
+        # KV pool, so draft models that share them release duplicate vocabulary
+        # tensors before free-VRAM profiling rather than after the KV budget is
+        # fixed.
         self.init_token_map()
         self.init_lm_head()
-        self.target_embed_and_head_shared = True
 
     def alloc_memory_pool(
         self,
@@ -299,8 +291,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         check_draft_branch_tail_copy(
             self.draft_runner.token_to_kv_pool, self.topk, get_schedule().page_size
         )
-        if not self.target_embed_and_head_shared:
-            self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
