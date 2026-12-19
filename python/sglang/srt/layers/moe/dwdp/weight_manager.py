@@ -218,7 +218,7 @@ class DWDPWeightManager:
             )
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         if self._slot_resident_layer[buf_idx] == layer_idx:
-            # Weights are immutable under DWDP and already resident in this slot.
+            # Already resident in this slot (invalidated on online weight updates).
             return
 
         # Invalidate before overwriting so a failed copy never leaves a stale resident tag.

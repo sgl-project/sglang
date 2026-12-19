@@ -35,7 +35,7 @@ from sglang.srt.model_loader.weight_utils import (
     get_pp_stage_load_group,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_global_dwdp_manager, get_parallel
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     dynamic_import,
@@ -121,13 +121,23 @@ def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
     return None
 
 
+def _invalidate_dwdp_resident_slots() -> None:
+    """Clear DWDP rotating-slot residency tags after an online weight update."""
+    dwdp_mgr = get_global_dwdp_manager()
+    if dwdp_mgr is not None:
+        dwdp_mgr.invalidate_resident_slots()
+
+
 def _in_weight_scope(method):
     """Run a weight-changing operation in the updater's ``weight_scope``."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self.weight_scope():
-            return method(self, *args, **kwargs)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                _invalidate_dwdp_resident_slots()
 
     return wrapper
 
@@ -339,6 +349,7 @@ class WeightUpdater:
             load_format=load_format,
             load_config=load_config,
         )
+        _invalidate_dwdp_resident_slots()
 
         if recapture_cuda_graph and (
             self.device == "cuda"

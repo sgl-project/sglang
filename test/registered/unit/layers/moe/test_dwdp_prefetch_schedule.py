@@ -588,6 +588,207 @@ class TestDWDPNSlotStateAndBuffer(CustomTestCase):
                 torch.testing.assert_close(buf[:ls], truth[(2, name)][:ls] + 1000.0)
                 torch.testing.assert_close(buf[le:], truth[(2, name)][le:] + 1000.0)
 
+    def test_weight_updater_invalidates_dwdp_resident_slots_and_forces_recopy(self):
+        """Online weight update hooks invalidate DWDP resident slots and trigger re-copy."""
+        import torch
+
+        from sglang.srt.layers.moe.dwdp.dwdp_manager import DwdpManager
+        from sglang.srt.layers.moe.dwdp.weight_manager import DWDPWeightManager
+        from sglang.srt.model_executor.model_runner_components import (
+            weight_updater as weight_updater_mod,
+        )
+
+        dwdp_size, dwdp_rank, num_experts, hidden = 4, 1, 8, 4
+        peer_ranges = _equal_peer_ranges(num_experts, dwdp_size)
+        ls, le = peer_ranges[dwdp_rank]  # [2, 4)
+        moe_layers = [2, 3]
+        num_slots = 2
+
+        truth = {
+            (li, name): torch.full(
+                (num_experts, hidden),
+                float(li * 10 + (1 if name == "w13_weight" else 2)),
+                dtype=torch.float32,
+            )
+            for li in moe_layers
+            for name in ("w13_weight", "w2_weight")
+        }
+        peer_views = {
+            (p, li, name): truth[(li, name)][
+                peer_ranges[p][0] : peer_ranges[p][1]
+            ].clone()
+            for p in range(dwdp_size)
+            if p != dwdp_rank
+            for li in moe_layers
+            for name in ("w13_weight", "w2_weight")
+        }
+        slot_storage = {
+            (slot, name): torch.zeros((num_experts, hidden), dtype=torch.float32)
+            for slot in range(num_slots)
+            for name in ("w13_weight", "w2_weight")
+        }
+
+        class _FakeWeightBuffer:
+            device_id = 0
+            num_slots = 2
+
+            def buffer_index_for_layer(self, layer_idx):
+                return moe_layers.index(layer_idx)
+
+            def get_remote_slices(self, layer_idx, name):
+                buf = slot_storage[(self.buffer_index_for_layer(layer_idx), name)]
+                return [(buf[:ls], 0, ls), (buf[le:], le, num_experts)]
+
+            def release(self):
+                pass
+
+        class _DummyEvent:
+            def __init__(self):
+                self.records = 0
+
+            def record(self, stream=None):
+                self.records += 1
+
+        class _DummyStream:
+            def wait_event(self, ev):
+                pass
+
+        class _DummyStreamCtx:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                return self.stream
+
+            def __exit__(self, *exc):
+                return False
+
+        class _FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fail_next = False
+
+            def load_weights(self, named_tensors):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("injected mid-update failure")
+                delta = float(named_tensors[0][1].item())
+                for view in peer_views.values():
+                    view.add_(delta)
+
+        fake_model = _FakeModel()
+        updater = weight_updater_mod.WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=SimpleNamespace(),
+            custom_weight_loaders={},
+            get_model=lambda: fake_model,
+            update_model_fields=lambda *a, **kw: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: SimpleNamespace(),
+        )
+        fake_parallel = SimpleNamespace(tp_size=1, pp_size=1, tp_rank=0, pp_rank=0)
+
+        dummy_stream = _DummyStream()
+        with (
+            patch("torch.cuda.Stream", return_value=dummy_stream),
+            patch("torch.cuda.Event", side_effect=_DummyEvent),
+            patch("torch.cuda.current_stream", return_value=dummy_stream),
+            patch("torch.cuda.stream", side_effect=_DummyStreamCtx),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            wm = DWDPWeightManager(
+                weight_buffer=_FakeWeightBuffer(),
+                peer_views=peer_views,
+                peer_ranges=peer_ranges,
+                moe_layer_indices=moe_layers,
+                weight_names=["w13_weight", "w2_weight"],
+                dwdp_rank=dwdp_rank,
+                dwdp_size=dwdp_size,
+                prefetch_depth=2,
+            )
+
+            class _FakeDwdpManager:
+                def __init__(self, weight_manager):
+                    self._weight_manager = weight_manager
+
+                def invalidate_resident_slots(self):
+                    DwdpManager.invalidate_resident_slots(self)
+
+            fake_mgr = _FakeDwdpManager(wm)
+
+            with (
+                patch.object(
+                    weight_updater_mod,
+                    "get_global_dwdp_manager",
+                    return_value=fake_mgr,
+                ),
+                patch.object(
+                    weight_updater_mod,
+                    "_unsupported_derived_weight_cache_error",
+                    return_value=None,
+                ),
+                patch.object(weight_updater_mod, "assert_weight_cache_inactive"),
+                patch.object(weight_updater_mod, "monkey_patch_torch_reductions"),
+                patch.object(
+                    weight_updater_mod, "get_parallel", return_value=fake_parallel
+                ),
+                patch.object(
+                    weight_updater_mod.DefaultModelLoader, "postprocess_weights"
+                ),
+            ):
+                wm.prefetch_first_layers()
+                self.assertEqual(wm._slot_resident_layer, [2, 3])
+                records = sum(ev.records for ev in wm._prefetch_events)
+                self.assertEqual(records, 2)
+
+                # 1. update_weights_from_tensor invalidates resident slots & forces re-copy.
+                ok, _ = updater.update_weights_from_tensor(
+                    [("w13_weight", torch.tensor(1000.0))]
+                )
+                self.assertTrue(ok)
+                self.assertEqual(wm._slot_resident_layer, [None, None])
+
+                wm.wait_prefetch(2)
+                self.assertEqual(
+                    sum(ev.records for ev in wm._prefetch_events), records + 1
+                )
+                for name in ("w13_weight", "w2_weight"):
+                    buf = slot_storage[(0, name)]
+                    torch.testing.assert_close(buf[:ls], truth[(2, name)][:ls] + 1000.0)
+                    torch.testing.assert_close(buf[le:], truth[(2, name)][le:] + 1000.0)
+
+                # 2. load_weights_from_distributed invalidates resident slots & forces re-copy.
+                ok, _ = updater.load_weights_from_distributed(
+                    [("w13_weight", torch.tensor(500.0))]
+                )
+                self.assertTrue(ok)
+                self.assertEqual(wm._slot_resident_layer, [None, None])
+
+                wm.wait_prefetch(2)
+                self.assertEqual(
+                    sum(ev.records for ev in wm._prefetch_events), records + 2
+                )
+                for name in ("w13_weight", "w2_weight"):
+                    buf = slot_storage[(0, name)]
+                    torch.testing.assert_close(buf[:ls], truth[(2, name)][:ls] + 1500.0)
+                    torch.testing.assert_close(buf[le:], truth[(2, name)][le:] + 1500.0)
+
+                # 3. Even a failed update clears resident slots (no stale cache after partial write).
+                fake_model.fail_next = True
+                ok, _ = updater.load_weights_from_distributed(
+                    [("w13_weight", torch.tensor(1.0))]
+                )
+                self.assertFalse(ok)
+                self.assertEqual(wm._slot_resident_layer, [None, None])
+
+                # 4. end_weight_update also invalidates resident slots.
+                wm.prefetch_first_layers()
+                self.assertEqual(wm._slot_resident_layer, [2, 3])
+                self.assertIsNone(updater.end_weight_update(run_post_load=False))
+                self.assertEqual(wm._slot_resident_layer, [None, None])
+
     def test_mismatched_per_weight_remote_ranges_rejected(self):
         """_build_copy_plans rejects weights whose remote expert ranges diverge."""
         import torch
