@@ -325,12 +325,16 @@ class PrefetchOperation(StorageOperation):
             return self._terminated_flag
 
 
-def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
+def check_dcp_l3_extra_pool(
+    entry: Any, anchor: Any, *, allow_replicated_draft: bool = False
+) -> None:
     """Reject a host pool that HiCache L3 cannot store under DCP.
 
     The DCP L3 path stores one physical page per logical page on each rank, so
     every pool besides the MLA anchor must be either per-slot state or sharded
-    by the same DCP rows as the anchor.
+    by the same DCP rows as the anchor. ``allow_replicated_draft`` additionally
+    admits a DRAFT pool that is not DCP-sharded (``dcp_size == 1``); only a
+    backend that keys it without a shard identity may set it.
     """
     from sglang.srt.layers.dcp.layout import dsa_shards_index_k
     from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
@@ -368,6 +372,14 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
         and pool.dcp_size == anchor.dcp_size
     ):
         return
+    if (
+        allow_replicated_draft
+        and entry.name == PoolName.DRAFT
+        and isinstance(pool, MLATokenToKVPoolHost)
+        and pool.kv_buffer is not None
+        and pool.dcp_size == 1
+    ):
+        return  # replicated draft KV, keyed without a DCP shard identity
     raise NotImplementedError(
         f"HiCache L3 with DCP does not support the {entry.name} host pool "
         f"({type(pool).__name__})."
@@ -729,10 +741,18 @@ class HiCacheController:
                     "HiCache L3 with DCP does not support buffer_only host memory."
                 )
             from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+            from sglang.srt.mem_cache.storage import StorageBackendFactory
 
-            if storage_backend not in ("file", "mooncake"):
+            dynamic_cls = StorageBackendFactory.dynamic_backend_class(
+                storage_backend, storage_backend_extra_config
+            )
+            dcp_dynamic_backend = dynamic_cls is not None and (
+                dynamic_cls.supports_dcp_shards
+            )
+            if storage_backend not in ("file", "mooncake") and not dcp_dynamic_backend:
                 raise NotImplementedError(
-                    "HiCache L3 with DCP requires file or Mooncake storage."
+                    "HiCache L3 with DCP requires file or Mooncake storage, or a "
+                    "dynamic backend that sets supports_dcp_shards."
                 )
             if (
                 not isinstance(self.storage_host_pool, MLATokenToKVPoolHost)
@@ -743,7 +763,11 @@ class HiCacheController:
                 )
             if self.mem_pool_host is not self.storage_host_pool:
                 for entry in self.mem_pool_host.entries:
-                    check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+                    check_dcp_l3_extra_pool(
+                        entry,
+                        self.storage_host_pool,
+                        allow_replicated_draft=dcp_dynamic_backend,
+                    )
             if self.storage_host_pool.layout not in (
                 "layer_first",
                 "page_first",

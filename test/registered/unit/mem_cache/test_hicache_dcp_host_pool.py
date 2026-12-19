@@ -26,10 +26,11 @@ from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName, l3_page_span
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorage, PoolName, l3_page_span
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.storage import StorageBackendFactory
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -150,9 +151,16 @@ class TestDcpKernelIndices(CustomTestCase):
 
 class TestHostPoolSizingUnderDcp(CustomTestCase):
     @staticmethod
-    def _attach_storage(pool, mode="cache"):
+    def _attach_storage(
+        pool,
+        mode="cache",
+        backend="file",
+        backend_extra_config=None,
+        mem_pool_host=None,
+    ):
         cc = HiCacheController.__new__(HiCacheController)
-        cc.mem_pool_host = cc.storage_host_pool = pool
+        cc.storage_host_pool = pool
+        cc.mem_pool_host = pool if mem_pool_host is None else mem_pool_host
         cc.page_size = pool.logical_page_size
         cc.enable_storage = False
         cc.host_memory_mode = mode
@@ -174,7 +182,9 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                 "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
             ),
         ):
-            cc.attach_storage_backend("file")
+            cc.attach_storage_backend(
+                backend, storage_backend_extra_config=backend_extra_config
+            )
         return cc
 
     def test_unified_mla_dcp_keeps_native_l3_host_layout(self):
@@ -313,6 +323,64 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                 pool = _make_host_pool(0, dcp_size=dcp_size)
                 with self.assertRaisesRegex(NotImplementedError, "buffer_only"):
                     self._attach_storage(pool, mode="buffer_only")
+
+    def test_dynamic_backend_attaches_under_dcp_only_when_it_opts_in(self):
+        class _OptedIn(HiCacheStorage):
+            supports_dcp_shards = True
+
+        class _Default(HiCacheStorage):
+            pass
+
+        extra = {
+            "backend_name": "dyn",
+            "module_path": __name__,
+            "class_name": "_Default",
+        }
+        with mock.patch.object(
+            StorageBackendFactory,
+            "_load_backend_class",
+            side_effect=lambda module_path, class_name, backend_name: {
+                "_OptedIn": _OptedIn,
+                "_Default": _Default,
+            }[class_name],
+        ):
+            pool = _make_host_pool(0, dcp_size=2, layout="page_first")
+            with self.assertRaisesRegex(NotImplementedError, "supports_dcp_shards"):
+                self._attach_storage(
+                    pool, backend="dynamic", backend_extra_config=dict(extra)
+                )
+            with self.assertRaisesRegex(NotImplementedError, "supports_dcp_shards"):
+                self._attach_storage(pool, backend="dynamic")
+            with self.assertRaisesRegex(
+                NotImplementedError, "requires file or Mooncake"
+            ):
+                self._attach_storage(pool, backend="other")
+            opted_in = dict(extra, class_name="_OptedIn")
+            cc = self._attach_storage(
+                pool, backend="dynamic", backend_extra_config=opted_in
+            )
+            self.assertTrue(cc.enable_storage)
+
+    def test_dynamic_backend_class_resolution(self):
+        extra = {"backend_name": "dyn", "module_path": "m", "class_name": "C"}
+        with mock.patch.object(
+            StorageBackendFactory, "_load_backend_class", return_value=HiCacheStorage
+        ) as load:
+            self.assertIs(
+                StorageBackendFactory.dynamic_backend_class("dynamic", extra),
+                HiCacheStorage,
+            )
+            load.assert_called_once_with("m", "C", "dyn")
+            for backend, config in (
+                ("file", extra),
+                ("dynamic", None),
+                ("dynamic", {}),
+                ("dynamic", {"backend_name": "dyn"}),
+            ):
+                self.assertIsNone(
+                    StorageBackendFactory.dynamic_backend_class(backend, config)
+                )
+        self.assertFalse(HiCacheStorage.supports_dcp_shards)
 
     def test_alloc_is_widened_page_granular(self):
         pool = _make_host_pool(dcp_rank=0)
@@ -689,6 +757,156 @@ class TestDsaIndexerHostUnderDcp(CustomTestCase):
         self.assertEqual(
             host.get_data_page(WIDENED_PAGE).numel(),
             host.get_dummy_flat_data_page().numel(),
+        )
+
+
+class TestReplicatedDraftUnderDcp(CustomTestCase):
+    """A replicated (dcp_size 1) DRAFT sidecar is admitted only for a backend
+    that opted in, at attach and for sidecars registered after attach, and only
+    TP rank 0 writes it; a DCP-sharded DRAFT is written by every shard owner."""
+
+    @staticmethod
+    def _entry(name, pool):
+        return SimpleNamespace(name=name, host_pool=pool, is_primary_index_anchor=False)
+
+    def test_helper_admits_a_replicated_draft_only_on_opt_in(self):
+        anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
+        replicated = _make_host_pool(0, dcp_size=1, layout="page_first")
+        entry = self._entry(PoolName.DRAFT, replicated)
+        with self.assertRaises(NotImplementedError):
+            check_dcp_l3_extra_pool(entry, anchor)
+        check_dcp_l3_extra_pool(entry, anchor, allow_replicated_draft=True)
+
+    def test_opt_in_admits_nothing_else(self):
+        anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
+        replicated = _make_host_pool(0, dcp_size=1, layout="page_first")
+        unmaterialized = _make_host_pool(0, dcp_size=1, layout="page_first")
+        unmaterialized.kv_buffer = None
+        for label, name, pool in (
+            ("another pool name", PoolName.SWA, replicated),
+            ("draft indexer", PoolName.DRAFT_INDEXER, replicated),
+            ("unmaterialized draft", PoolName.DRAFT, unmaterialized),
+        ):
+            with self.subTest(label), self.assertRaises(NotImplementedError):
+                check_dcp_l3_extra_pool(
+                    self._entry(name, pool), anchor, allow_replicated_draft=True
+                )
+
+    def test_attach_passes_the_opt_in_to_the_draft_check(self):
+        """Without the opt-in the gate refuses the backend; with it, the helper must
+        also be told, or the replicated draft is rejected right after."""
+
+        class _OptedIn(HiCacheStorage):
+            supports_dcp_shards = True
+
+        class _Default(HiCacheStorage):
+            pass
+
+        anchor = _make_host_pool(1, dcp_size=2, layout="page_first")
+        replicated = _make_host_pool(0, dcp_size=1, layout="page_first")
+        group = SimpleNamespace(
+            entries=[
+                self._entry(PoolName.KV, anchor),
+                self._entry(PoolName.DRAFT, replicated),
+            ],
+            size=anchor.size,
+            logical_size=anchor.logical_size,
+        )
+        extra = {"backend_name": "dyn", "module_path": __name__}
+        classes = {"_OptedIn": _OptedIn, "_Default": _Default}
+        with mock.patch.object(
+            StorageBackendFactory,
+            "_load_backend_class",
+            side_effect=lambda module_path, class_name, backend_name: classes[
+                class_name
+            ],
+        ):
+            attach = TestHostPoolSizingUnderDcp._attach_storage
+            with self.assertRaisesRegex(NotImplementedError, "supports_dcp_shards"):
+                attach(
+                    anchor,
+                    backend="dynamic",
+                    backend_extra_config=dict(extra, class_name="_Default"),
+                    mem_pool_host=group,
+                )
+            cc = attach(
+                anchor,
+                backend="dynamic",
+                backend_extra_config=dict(extra, class_name="_OptedIn"),
+                mem_pool_host=group,
+            )
+            self.assertTrue(cc.enable_storage)
+
+    def _register_late(self, pool, supports_dcp_shards):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.pool_host import HostPoolGroup
+
+        controller = HybridCacheController.__new__(HybridCacheController)
+        group = mock.Mock(spec=HostPoolGroup)
+        controller.mem_pool_host = group
+        controller.storage_host_pool = _make_host_pool(
+            1, dcp_size=2, layout="page_first"
+        )
+        controller.enable_storage = True
+        controller.storage_backend = mock.Mock(supports_dcp_shards=supports_dcp_shards)
+        controller.extra_host_mem_release_queues = {}
+        controller.register_host_pool_entry(self._entry(PoolName.DRAFT, pool))
+        return group, controller.storage_backend
+
+    def test_late_registered_draft_follows_the_same_rule(self):
+        replicated = _make_host_pool(0, dcp_size=1, layout="page_first")
+        sharded = _make_host_pool(0, dcp_size=2, layout="page_first")
+        with self.assertRaisesRegex(NotImplementedError, "does not support"):
+            self._register_late(replicated, supports_dcp_shards=False)
+        group, backend = self._register_late(replicated, supports_dcp_shards=True)
+        group.add_entry.assert_called_once()
+        backend.register_mem_host_pool_v2.assert_called_once()
+        # A DCP-sharded draft needs no opt-in.
+        group, _ = self._register_late(sharded, supports_dcp_shards=False)
+        group.add_entry.assert_called_once()
+
+    @staticmethod
+    def _should_backup(draft_dcp_size, tp_rank, dcp_size=2, is_storage_writer=True):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.storage_backend = SimpleNamespace(
+            requires_rank_local_backup=False, rank_keyed_mha_drafts=False
+        )
+        controller.storage_backend_type = "dynamic"
+        controller.storage_config = SimpleNamespace(
+            dcp_size=dcp_size, tp_rank=tp_rank, is_storage_writer=is_storage_writer
+        )
+        draft = _make_host_pool(0, dcp_size=draft_dcp_size, layout="page_first")
+        entry = SimpleNamespace(name=PoolName.DRAFT, host_pool=draft)
+        controller.mem_pool_host = SimpleNamespace(entry_map={PoolName.DRAFT: entry})
+        return controller.should_backup(SimpleNamespace(name=PoolName.DRAFT))
+
+    def test_replicated_draft_is_written_by_tp_rank_zero_only(self):
+        self.assertTrue(self._should_backup(draft_dcp_size=1, tp_rank=0))
+        # Rank 1 is a DCP shard writer for the MLA KV, but must not write the
+        # shared draft copy.
+        self.assertFalse(self._should_backup(draft_dcp_size=1, tp_rank=1))
+
+    def test_sharded_draft_is_written_by_every_shard_owner(self):
+        for tp_rank in (0, 1):
+            with self.subTest(tp_rank=tp_rank):
+                self.assertTrue(self._should_backup(draft_dcp_size=2, tp_rank=tp_rank))
+        # A rank that owns no shard (TP replica of one) still skips it.
+        self.assertFalse(
+            self._should_backup(draft_dcp_size=2, tp_rank=2, is_storage_writer=False)
+        )
+
+    def test_draft_without_dcp_keeps_the_existing_rule(self):
+        self.assertTrue(self._should_backup(draft_dcp_size=1, tp_rank=3, dcp_size=1))
+        self.assertFalse(
+            self._should_backup(
+                draft_dcp_size=1, tp_rank=3, dcp_size=1, is_storage_writer=False
+            )
         )
 
 
