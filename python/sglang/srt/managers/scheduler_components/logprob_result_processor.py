@@ -354,9 +354,12 @@ class SchedulerLogprobResultProcessor:
                 )
 
         if req.logprob.scores_input_token_ids:
-            req.temp_input_token_ids_logprobs_val.append(
-                output.input_token_ids_logprobs_val[i]
-            )
+            rows = output.input_token_ids_logprobs_val[i]
+            if not last_prefill_chunk and isinstance(rows, torch.Tensor):
+                # The copy is complete. Keep only this request's rows between
+                # chunks, since a view holds the entire pinned batch buffer.
+                rows = rows.tolist()
+            req.temp_input_token_ids_logprobs_val.append(rows)
             req.temp_input_token_ids_logprobs_idx.append(
                 output.input_token_ids_logprobs_idx[i]
             )
