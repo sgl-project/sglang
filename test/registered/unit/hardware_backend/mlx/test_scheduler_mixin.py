@@ -5,6 +5,7 @@ Covers:
   - The profiler predicate runs before the async forward is enqueued, matching
     Scheduler.run_batch() so step-bounded profiling stops on the right step.
   - A retract-mode pause processes the in-flight MLX job before retracting.
+  - Finished requests release their private MLX state after the last job.
 
 Skips on non-Apple-Silicon platforms and when ``mlx`` is missing (importing
 scheduler_mixin requires ``mlx.core``).
@@ -98,6 +99,56 @@ class TestMlxLaunchBookkeeping(unittest.TestCase):
 
 class _StopLoop(Exception):
     """Sentinel to break out of the event loop's ``while True``."""
+
+
+@unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
+class TestMlxFinishedRequests(unittest.TestCase):
+    @staticmethod
+    def _make_scheduler(*jobs):
+        from collections import deque
+
+        scheduler = MagicMock()
+        scheduler.result_queue = deque(jobs)
+        scheduler.tp_worker.finalize_mlx_result.return_value.next_token_ids = None
+        return scheduler
+
+    def test_prefill_releases_finished_request_after_processing(self):
+        from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
+            SchedulerMlxOverlapMixin,
+        )
+
+        completed = MagicMock(rid="completed")
+        completed.finished.return_value = False
+        running = MagicMock(rid="running")
+        running.finished.return_value = False
+        prefill = MagicMock(reqs=[completed, running])
+        scheduler = self._make_scheduler(prefill)
+
+        def process_result(_batch, _result):
+            completed.finished.return_value = True
+
+        scheduler.process_batch_result.side_effect = process_result
+        SchedulerMlxOverlapMixin._finalize_mlx_pending_job(scheduler, prefill)
+
+        scheduler.tp_worker.remove_request_state.assert_called_once_with("completed")
+
+    def test_finished_request_survives_until_chained_decode_finalizes(self):
+        from sglang.srt.hardware_backend.mlx.scheduler_mixin import (
+            SchedulerMlxOverlapMixin,
+        )
+
+        request = MagicMock(rid="completed")
+        request.finished.return_value = True
+        decode = MagicMock(reqs=[request])
+        chained_decode = MagicMock(reqs=[request])
+        scheduler = self._make_scheduler(decode, chained_decode)
+
+        SchedulerMlxOverlapMixin._finalize_mlx_pending_job(scheduler, decode)
+        scheduler.tp_worker.remove_request_state.assert_not_called()
+        scheduler.result_queue.popleft()
+
+        SchedulerMlxOverlapMixin._finalize_mlx_pending_job(scheduler, chained_decode)
+        scheduler.tp_worker.remove_request_state.assert_called_once_with("completed")
 
 
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
