@@ -6,9 +6,8 @@ use std::collections::HashMap;
 use dynamo_renderer::{OAIChatLikeRequest, PromptFormatter};
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{
-    continues_final_message, engine_message, normalize_tools, split_continuation,
-};
+use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::template_tools;
 use crate::render::RenderError;
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
@@ -141,26 +140,6 @@ fn template_args(
         .collect();
     args.extend(kwargs);
     Ok(args)
-}
-
-/// `_process_messages`: the request tools, pydantic-dumped; only the named tool
-/// for a named `tool_choice`, and none for `"none"`.
-fn template_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
-    let choice = &request["tool_choice"];
-    let Some(tools) = request["tools"]
-        .as_array()
-        .filter(|tools| !tools.is_empty())
-    else {
-        return Ok(None);
-    };
-    if choice == "none" {
-        return Ok(None);
-    }
-    let mut tools = normalize_tools(tools)?;
-    if choice.is_object() {
-        tools.retain(|tool| tool["function"]["name"] == choice["function"]["name"]);
-    }
-    Ok((!tools.is_empty()).then_some(tools))
 }
 
 /// The message SGLang's Jinja path hands the template: the pydantic dump without
