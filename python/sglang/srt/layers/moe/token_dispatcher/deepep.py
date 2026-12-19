@@ -724,10 +724,6 @@ class _DeepEPDispatcherImplBase:
                 "provides Buffer.low_latency_dispatch_fp4."
             )
 
-        # Handle environment variables
-        if _is_npu:
-            self._update_int8_quant_env()
-
         logger.info_once(
             f"set_deepep_dispatcher_dtype {self.deepep_output_dtype=} "
             f"{self.use_fp8=} {self.use_int8=} "
@@ -744,6 +740,7 @@ class _DeepEPDispatcherImplBase:
                     "Ascend A2/A3 NPU does not support fp8 "
                     "deepep_dispatcher_output_dtype; DeepEP will use int8."
                 )
+                self.deepep_output_dtype = DispatcherOutputDtype.INT8
 
         if _is_npu:
             if self.deepep_output_dtype == DispatcherOutputDtype.NVFP4:
@@ -758,10 +755,6 @@ class _DeepEPDispatcherImplBase:
                 )
                 self.deepep_output_dtype = DispatcherOutputDtype.FP8
             # NVFP4 is supported on GPU, no adjustment needed
-
-    def _update_int8_quant_env(self) -> None:
-        """TODO adapt different quantization schemes for base model and draft model on NPU"""
-        pass
 
     def set_overlap_args(
         self, combine_overlap_args: CombineOverlapArgs, meta_overlap_args: dict
@@ -783,6 +776,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.async_finish = async_finish
         self.src2dst = None
         self.quant_config = {}
+        self._dispatch_params = None
 
     def dispatch_a(
         self,
@@ -813,34 +807,55 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         if not _is_npu:
             return {}
 
-        dispatch_params = inspect.signature(buffer.dispatch).parameters
-        flag_kwargs = {
-            "use_fp8": self.use_fp8,
-            "use_mxfp4": self.use_mxfp4,
-            "use_mxfp8": self.use_mxfp8,
-        }
-        if all(name in dispatch_params for name in flag_kwargs):
-            return flag_kwargs
+        # The provider ABI is fixed, but target and draft dtypes can differ.
+        if self._dispatch_params is None:
+            try:
+                self._dispatch_params = inspect.signature(buffer.dispatch).parameters
+            except (TypeError, ValueError):
+                self._dispatch_params = {}
+        dispatch_params = self._dispatch_params
+        dtype = self.deepep_output_dtype
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        mxfp = dtype in (DispatcherOutputDtype.MXFP4, DispatcherOutputDtype.MXFP8)
+        if mxfp and not is_npu_arch35():
+            raise RuntimeError("Ascend DeepEP normal MXFP dispatch requires Arch35.")
+
+        if (
+            dtype == DispatcherOutputDtype.FP8
+            and os.environ.get("DEEP_USE_MODE", "default").lower() == "alltoall"
+        ):
+            raise RuntimeError("Ascend DeepEP alltoall does not support per-token FP8.")
 
         if "quant_mode" in dispatch_params:
-            if self.use_mxfp4:
-                quant_mode = "mx_fp4_e2m1"
-            elif self.use_mxfp8:
-                quant_mode = "mx_fp8_e4m3"
-            elif self.use_fp8:
-                quant_mode = "int8"
-            else:
-                quant_mode = "bf16"
-            return {"quant_mode": quant_mode}
+            return {
+                "quant_mode": {
+                    DispatcherOutputDtype.BF16: "bf16",
+                    DispatcherOutputDtype.INT8: "int8",
+                    DispatcherOutputDtype.FP8: "pertoken_fp8_e4m3",
+                    DispatcherOutputDtype.MXFP4: "mx_fp4_e2m1",
+                    DispatcherOutputDtype.MXFP8: "mx_fp8_e4m3",
+                }[dtype]
+            }
 
-        if not self.use_mxfp4 and not self.use_mxfp8:
-            # A3's legacy pybind Buffer does not expose its dispatch signature.
-            # It selects BF16/INT8 dispatch through the DeepEP runtime instead.
+        flag_names = ("use_fp8", "use_mxfp4", "use_mxfp8")
+        if all(name in dispatch_params for name in flag_names):
+            # The boolean flag sends FP8 on Arch35 and INT8 on Arch22.
+            use_fp8 = dtype == DispatcherOutputDtype.FP8 or (
+                dtype == DispatcherOutputDtype.INT8 and not is_npu_arch35()
+            )
+            if use_fp8 or mxfp:
+                return {
+                    "use_fp8": use_fp8,
+                    "use_mxfp4": dtype == DispatcherOutputDtype.MXFP4,
+                    "use_mxfp8": dtype == DispatcherOutputDtype.MXFP8,
+                }
+
+        if dtype in (DispatcherOutputDtype.BF16, DispatcherOutputDtype.INT8):
             return {}
 
         raise RuntimeError(
-            "Installed DeepEP normal dispatch does not support either "
-            "use_fp8/use_mxfp4/use_mxfp8 or quant_mode."
+            "Installed DeepEP normal dispatch does not advertise the requested wire format."
         )
 
     def dispatch_b(self, hidden_states, topk_ids, topk_weights, previous_event):
@@ -897,28 +912,36 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
-        (
-            recv_x,
-            recv_topk_ids,
-            recv_topk_weights,
-            num_recv_tokens_per_expert,
-            self.handle,
-            event,
-        ) = buffer.dispatch(
-            x,
-            topk_idx=topk_ids,
-            topk_weights=topk_weights,
-            num_tokens_per_rank=num_tokens_per_rank,
-            num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
-            is_token_in_rank=is_token_in_rank,
-            num_tokens_per_expert=num_tokens_per_expert,
-            previous_event=previous_event,
-            async_finish=self.async_finish,
-            allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
-            expert_alignment=self._expert_alignment(),
-            config=DeepEPConfig.get_instance().normal_dispatch_config,
-            **npu_quantization_opts,
-        )
+        quantization_scope = nullcontext()
+        if _is_npu and not npu_quantization_opts:
+            # Legacy bindings and the flag API's all-false mode read the env.
+            quantization_scope = envs.DEEP_NORMAL_MODE_USE_INT8_QUANT.override(
+                int(self.deepep_output_dtype == DispatcherOutputDtype.INT8)
+            )
+        with quantization_scope:
+            (
+                recv_x,
+                recv_topk_ids,
+                recv_topk_weights,
+                num_recv_tokens_per_expert,
+                self.handle,
+                event,
+            ) = buffer.dispatch(
+                x,
+                topk_idx=topk_ids,
+                topk_weights=topk_weights,
+                num_tokens_per_rank=num_tokens_per_rank,
+                num_tokens_per_rdma_rank=num_tokens_per_rdma_rank,
+                is_token_in_rank=is_token_in_rank,
+                num_tokens_per_expert=num_tokens_per_expert,
+                previous_event=previous_event,
+                async_finish=self.async_finish,
+                allocate_on_comm_stream=(previous_event is not None)
+                and self.async_finish,
+                expert_alignment=self._expert_alignment(),
+                config=DeepEPConfig.get_instance().normal_dispatch_config,
+                **npu_quantization_opts,
+            )
         get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
             num_recv_tokens_per_expert,
             num_tokens_per_rank=num_tokens_per_rank,
