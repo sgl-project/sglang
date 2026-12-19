@@ -900,16 +900,16 @@ class SchedulerMetricsReporter:
         self,
         can_run_cuda_graph: bool,
         running_batch: ScheduleBatch = None,
+        *,
         num_generated_tokens: int = 0,
+        num_committed_tokens: int = 0,
     ):
         batch = running_batch or self.scheduler.running_batch
 
         # Every-iteration work: realtime token counting + status logger
         if self.current_scheduler_metrics_enabled:
-            decode_tokens = num_generated_tokens
             self.metrics_collector.increment_realtime_tokens(
-                # TODO unify this w/ the bumping logic in `Scheduler.num_generated_tokens` accumulator
-                decode_tokens=decode_tokens,
+                decode_tokens=num_committed_tokens,
                 dp_cooperation_info=batch.dp_cooperation_info,
             )
             if not batch.spec_algorithm.is_none():
@@ -918,7 +918,7 @@ class SchedulerMetricsReporter:
                 )
             if self.enable_mfu_metrics:
                 flops, read_bytes, write_bytes = self._estimate_decode_perf(
-                    batch, decode_tokens
+                    batch, num_generated_tokens
                 )
                 self.metrics_collector.increment_estimated_perf(
                     num_flops_per_gpu=flops,
