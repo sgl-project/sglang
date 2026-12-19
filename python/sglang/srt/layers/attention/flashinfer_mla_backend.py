@@ -343,16 +343,22 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
 
-        # Pinned host buffers for the fast prefill path plan
+        # Host scratch for the fast prefill path plan. Deliberately NOT
+        # pinned: fast_mla_prefill_plan copies these to device with
+        # non_blocking=True and returns without synchronizing, so under the
+        # overlap scheduler the next step could overwrite a persistent pinned
+        # buffer before the queued H2D copy reads it. Call sites stage a
+        # per-step .pin_memory() copy instead; a pinned block from the
+        # caching host allocator is not reused before its copy completes.
         if not skip_prefill:
             self.fast_plan_qo_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
+                (max_bs + 1,), dtype=torch.int32, device="cpu"
             )
             self.fast_plan_kv_indptr_cpu = torch.zeros(
-                (max_bs + 1,), dtype=torch.int32, device="cpu", pin_memory=True
+                (max_bs + 1,), dtype=torch.int32, device="cpu"
             )
             self.fast_plan_kv_len_arr_cpu = torch.zeros(
-                (max_bs,), dtype=torch.int32, device="cpu", pin_memory=True
+                (max_bs,), dtype=torch.int32, device="cpu"
             )
 
     def init_forward_metadata_out_graph(
@@ -517,9 +523,12 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 self.fast_plan_kv_indptr_cpu[1 : bs + 1] = torch.cumsum(
                     self.fast_plan_kv_len_arr_cpu[:bs], dim=0
                 )
-                qo_indptr_cpu = self.fast_plan_qo_indptr_cpu[: bs + 1]
-                kv_indptr_cpu = self.fast_plan_kv_indptr_cpu[: bs + 1]
-                kv_len_arr_cpu = self.fast_plan_kv_len_arr_cpu[:bs]
+                # Per-step pinned staging (see __init__ note): the plan's
+                # non-blocking H2D copies must not read the persistent
+                # scratch that the next overlapped step overwrites.
+                qo_indptr_cpu = self.fast_plan_qo_indptr_cpu[: bs + 1].pin_memory()
+                kv_indptr_cpu = self.fast_plan_kv_indptr_cpu[: bs + 1].pin_memory()
+                kv_len_arr_cpu = self.fast_plan_kv_len_arr_cpu[:bs].pin_memory()
 
             self.indices_updater_prefill.update(
                 forward_batch.req_pool_indices,
@@ -657,18 +666,20 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 use_ragged=False,
                 spec_info=spec_info,
                 fast_verify_plan_kwargs=fast_verify_plan_kwargs,
+                # Per-step pinned staging (see __init__ note), as in the
+                # DRAFT_EXTEND_V2 path above.
                 qo_indptr_cpu=(
-                    self.fast_plan_qo_indptr_cpu[: bs + 1]
+                    self.fast_plan_qo_indptr_cpu[: bs + 1].pin_memory()
                     if use_generic_fast_plan
                     else None
                 ),
                 kv_indptr_cpu=(
-                    self.fast_plan_kv_indptr_cpu[: bs + 1]
+                    self.fast_plan_kv_indptr_cpu[: bs + 1].pin_memory()
                     if use_generic_fast_plan
                     else None
                 ),
                 kv_len_arr_cpu=(
-                    self.fast_plan_kv_len_arr_cpu[:bs]
+                    self.fast_plan_kv_len_arr_cpu[:bs].pin_memory()
                     if use_generic_fast_plan
                     else None
                 ),
