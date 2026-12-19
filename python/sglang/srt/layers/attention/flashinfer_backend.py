@@ -86,6 +86,34 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._dynamo.config.suppress_errors = True
 
 
+# FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
+# When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
+# total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
+# with `invalid configuration argument`. It also only supports head_dim in
+# {64, 128, 256}; other sizes (e.g. 96 for Phi-3.5-mini, 80 for StableLM-3B) crash
+# with `Unsupported head_dim`. Fall back to the in-tree Triton implementation in
+# both cases, which uses (token, head) as the launch grid and is unaffected.
+_MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
+_FLASHINFER_MERGE_STATE_HEAD_DIMS = frozenset({64, 128, 256})
+
+
+def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
+    # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
+    vec_size = max(16 // element_size, head_dim // 32)
+    bdx = head_dim // vec_size
+    if bdx <= 0:
+        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
+    return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
+
+
+def _use_flashinfer_merge_state(
+    head_dim: int, num_heads: int, element_size: int
+) -> bool:
+    if head_dim not in _FLASHINFER_MERGE_STATE_HEAD_DIMS:
+        return False
+    return num_heads <= _merge_state_max_safe_num_heads(head_dim, element_size)
+
+
 if is_flashinfer_available():
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
@@ -97,31 +125,15 @@ if is_flashinfer_available():
 
     from sglang.kernels.ops.attention.merge_state import merge_state_triton
 
-    # FlashInfer's MergeState CUDA kernel uses blockDim = (head_dim/vec_size, num_heads).
-    # When num_heads is large (e.g. with DP attention where attention_tp_size=1), the
-    # total threads per block can exceed CUDA's limit of 1024 and the kernel launch fails
-    # with `invalid configuration argument`. Fall back to the in-tree Triton implementation,
-    # which uses (token, head) as the launch grid and is therefore unaffected.
-    _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK = 1024
-
-    def _merge_state_max_safe_num_heads(head_dim: int, element_size: int) -> int:
-        # Mirrors flashinfer's vec_size selection in include/flashinfer/attention/cascade.cuh.
-        vec_size = max(16 // element_size, head_dim // 32)
-        bdx = head_dim // vec_size
-        if bdx <= 0:
-            return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK
-        return _MERGE_STATE_CUDA_MAX_THREADS_PER_BLOCK // bdx
-
     def _safe_merge_state(
         v_a: torch.Tensor,
         s_a: torch.Tensor,
         v_b: torch.Tensor,
         s_b: torch.Tensor,
     ):
-        num_heads = v_a.shape[1]
-        head_dim = v_a.shape[2]
-        max_heads = _merge_state_max_safe_num_heads(head_dim, v_a.element_size())
-        if num_heads <= max_heads:
+        if _use_flashinfer_merge_state(
+            v_a.shape[2], v_a.shape[1], v_a.element_size()
+        ):
             return merge_state(v_a, s_a, v_b, s_b)
         return merge_state_triton(v_a, s_a, v_b, s_b)
 
