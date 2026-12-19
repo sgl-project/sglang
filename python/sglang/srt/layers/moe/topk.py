@@ -777,6 +777,7 @@ class TopK(BaseFusedOp):
         self.layer_id = layer_id
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
         self._runner_backend_bound = False
+        self._compile_native = False
 
         if shared_experts is None:
             shared_experts = current_shared_experts()
@@ -884,7 +885,12 @@ class TopK(BaseFusedOp):
         # torch.compile of the native TopK only pays off at bs=1; for larger
         # batches keep the current optimized dispatch (see MultiPlatformOp
         # history: the compiled path regressed bs > 1).
-        return self.forward_native if num_tokens == 1 else None
+        self._compile_native = num_tokens == 1
+        return self.forward_native if self._compile_native else None
+
+    @property
+    def uses_native_compile_routing(self) -> bool:
+        return self.is_torch_compile and self._compile_native
 
     def forward_native(
         self,

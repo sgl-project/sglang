@@ -73,6 +73,9 @@ def moe_finalize_gate_add(
     shared_output: torch.Tensor,
     top_k: int,
 ) -> torch.Tensor:
+    num_tokens, hidden_dim = shared_output.shape
+    expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx.contiguous()
+    expert_weights = expert_weights.contiguous()
     if expert_weights.dtype != torch.bfloat16:
         from sglang.kernels.ops.elementwise.elementwise import (
             fused_gate_sigmoid_mul_add,
@@ -88,10 +91,11 @@ def moe_finalize_gate_add(
             None,
             top_k,
         )
+        if out.shape[1] != hidden_dim:
+            out = out[:, :hidden_dim].contiguous()
         fused_gate_sigmoid_mul_add(hidden_states, gate_weight, shared_output, out)
         return out
 
-    num_tokens, hidden_dim = shared_output.shape
     assert gemm2_out.dtype == torch.bfloat16 and gemm2_out.stride(1) == 1
     assert expanded_idx_to_permuted_idx.dtype == torch.int32
     assert expanded_idx_to_permuted_idx.numel() >= num_tokens * top_k
@@ -101,6 +105,10 @@ def moe_finalize_gate_add(
     assert gate_weight.is_contiguous() and gate_weight.shape == (hidden_dim,)
     assert gemm2_out.shape[1] >= hidden_dim
 
+    out = torch.empty_like(shared_output)
+    if num_tokens == 0:
+        return out
+
     # Match _launch_fused_gate_sigmoid_mul's reduction order, including invariant mode.
     num_warps = max(min(triton.next_power_of_2(triton.cdiv(hidden_dim, 256)), 32), 4)
     if num_tokens >= 1024 or is_batch_invariant_mode_enabled():
@@ -108,7 +116,6 @@ def moe_finalize_gate_add(
     use_pdl = is_arch_support_pdl()
     pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
-    out = torch.empty_like(shared_output)
     _moe_finalize_gate_add_kernel[(num_tokens,)](
         gemm2_out,
         expanded_idx_to_permuted_idx,

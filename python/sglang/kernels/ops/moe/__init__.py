@@ -299,6 +299,12 @@ for _mod, _fn in (
         target=f"sglang.kernels.ops.moe.{_mod}:{_fn}",
     )
 del _mod, _fn
+register_op(
+    "moe.silu_and_mul_sigmoid_gate",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="moe_shared_gate_act",
+)
 
 
 for _name in ("dispatch", "grouped_w4a8_linear"):
