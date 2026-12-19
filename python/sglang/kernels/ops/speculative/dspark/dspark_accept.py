@@ -626,7 +626,11 @@ class SoftmaxTemp:
                 rows_per_request=rows_per_request,
             )
         # FlashInfer takes float32 only.
-        if _flashinfer_softmax is not None and logits.dtype == torch.float32:
+        if (
+            _flashinfer_softmax is not None
+            and logits.dtype == torch.float32
+            and (is_hip() or not _deterministic_inference_enabled())
+        ):
             return cls.flashinfer(
                 logits=logits,
                 temperatures=temperatures,
@@ -679,6 +683,17 @@ class SoftmaxTemp:
             temperatures=temperatures,
             rows_per_request=rows_per_request,
         )
+
+
+def _deterministic_inference_enabled() -> bool:
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    # FlashInfer can change its reduction with the batch size. The NVIDIA
+    # Triton path reduces each row independently with fixed tiling.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
 
 
 def softmax_temp(
