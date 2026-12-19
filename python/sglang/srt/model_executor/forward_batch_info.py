@@ -78,7 +78,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
-    is_cuda,
     is_hip,
     is_mlu,
     is_npu,
@@ -342,13 +341,15 @@ def _attn_tp_local_shard_bounds(
 ) -> Tuple[int, int]:
     """(tokens_per_rank, rank_offset) of this attn-TP rank's slice of the sequence.
 
-    A replicated (non-sharded) forward keeps the full range on every rank.
+    A replicated (non-sharded) forward keeps the full range on every rank. An
+    uneven split matches torch.tensor_split: the first ranks get one extra row.
     """
     if not sharded:
         return num_tokens_per_dp, 0
     parallel = get_parallel()
-    tokens_per_rank = num_tokens_per_dp // parallel.attn_tp_size
-    return tokens_per_rank, tokens_per_rank * parallel.attn_tp_rank
+    rank = parallel.attn_tp_rank
+    width, extra = divmod(num_tokens_per_dp, parallel.attn_tp_size)
+    return width + int(rank < extra), rank * width + min(rank, extra)
 
 
 def compute_local_num_token_non_padded(
@@ -359,15 +360,11 @@ def compute_local_num_token_non_padded(
 ) -> torch.Tensor:
     """Compute local non-padded token count for this attention-TP rank.
 
-    Converts a global count (across all TP ranks) to a local count for this rank.
-    The "global" scope is within the current DP rank; DP is handled via num_tokens_per_dp.
-
-    ``num_tokens_per_dp`` is the padded bucket width for the DP group, so each rank
-    owns a contiguous ``chunk = num_tokens_per_dp // attn_tp_size`` slice: the local
-    count is ``clamp(global - chunk * attn_tp_rank, 0, chunk)``. The padded bucket
-    (not ``ceil(real / attn_tp_size)``) sets the chunk, so a trailing rank can own
-    zero real tokens. ``sharded`` False returns the global count unchanged
-    (replicated).
+    The global count covers all attention-TP ranks in the current DP group.
+    For a sharded batch, the padded DP bucket is split like ``torch.tensor_split``.
+    The first ``num_tokens_per_dp % attn_tp_size`` ranks get one extra row.
+    Each rank counts ``clamp(global - rank_offset, 0, rank_width)`` live rows.
+    A replicated batch uses the entire bucket on every rank.
     """
     tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
         num_tokens_per_dp, sharded=sharded
@@ -1781,6 +1778,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _compute_mrope_positions_extend(
         self, model_runner: ModelRunner, batch: ScheduleBatch
     ):
+        text_rows = self._text_only_mrope_positions(batch)
+        if text_rows is not None:
+            self.mrope_positions = text_rows
+            return
         self.mrope_positions = ForwardBatch.extend_mrope_positions_cpu(
             batch, self.seq_lens_cpu
         ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
@@ -1838,6 +1839,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mrope_positions_list[batch_idx] = mrope_positions
 
         return torch.cat(mrope_positions_list, dim=1)
+
+    def _text_only_mrope_positions(
+        self, batch: ScheduleBatch
+    ) -> Optional[torch.Tensor]:
+        """The text-only rows extend_mrope_positions_cpu's loop builds: the same
+        values compute_position wrote into self.positions, repeated on the device.
+        None sends any other batch to the loop."""
+        extend_lens = batch.extend_lens
+        prefix_lens = batch.prefix_lens
+        positions = self.positions
+        text_only = get_exec().deterministic.rl_on_policy_target is not None or all(
+            mm_input is None for mm_input in batch.multimodal_inputs
+        )
+        if (
+            batch.dllm_config is not None
+            or not text_only
+            or not isinstance(extend_lens, list)
+            or not isinstance(prefix_lens, list)
+            or self.extend_seq_lens_cpu != extend_lens
+            or self.extend_prefix_lens_cpu != prefix_lens
+            or positions is None
+            or positions.dim() != 1
+            or positions.numel() != sum(extend_lens)
+        ):
+            return None
+        return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
         if value == 0:
@@ -2041,9 +2068,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # layers read back through the relabel via logical_forward_mode.
                 if self.seq_lens.shape[0] == 0:
                     dev = self.seq_lens.device
-                    self.extend_num_tokens = num_tokens
-                    self.extend_seq_lens = torch.tensor(
-                        [num_tokens], dtype=torch.int32, device=dev
+                    num_tokens_int = int(num_tokens)
+                    self.extend_num_tokens = num_tokens_int
+                    # Device-side fills avoid pageable H2D copies
+                    # (torch.tensor(..., device=dev)), which call
+                    # cudaStreamSynchronize and stall overlap scheduling on idle
+                    # DP ranks.
+                    self.extend_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=torch.int32, device=dev
                     )
                     self.extend_prefix_lens = torch.zeros(
                         1, dtype=self.seq_lens.dtype, device=dev
@@ -2051,22 +2083,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.zeros(
                         1, dtype=torch.int32, device=dev
                     )
-                    self.seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.seq_lens.dtype, device=dev
+                    self.seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.seq_lens.dtype, device=dev
                     )
                     # orig_seq_lens is not padded by _pad_inputs_to_size, so
                     # fabricate it to match the dummy request (the breakable
                     # prefill CUDA graph runner reads it).
-                    self.orig_seq_lens = torch.tensor(
-                        [num_tokens], dtype=self.orig_seq_lens.dtype, device=dev
+                    self.orig_seq_lens = torch.full(
+                        (1,), num_tokens_int, dtype=self.orig_seq_lens.dtype, device=dev
                     )
-                    self.seq_lens_sum = int(num_tokens)
+                    self.seq_lens_sum = num_tokens_int
                     if self.seq_lens_cpu is not None:
                         self.seq_lens_cpu = torch.tensor(
-                            [num_tokens], dtype=self.seq_lens.dtype
+                            [num_tokens_int], dtype=self.seq_lens.dtype
                         )
                     self.extend_prefix_lens_cpu = [0]
-                    self.extend_seq_lens_cpu = [int(num_tokens)]
+                    self.extend_seq_lens_cpu = [num_tokens_int]
                     self.extend_logprob_start_lens_cpu = [0]
                     bs = self.batch_size = 1
                     # Keep idle fabricated rows masked. Bump the GLOBAL scalar;
@@ -2079,8 +2111,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         self.global_num_token_non_padded_cpu = 0
                     else:
                         if self.global_num_token_non_padded is not None:
-                            self.global_num_token_non_padded.fill_(num_tokens)
-                        self.global_num_token_non_padded_cpu = num_tokens
+                            self.global_num_token_non_padded.fill_(num_tokens_int)
+                        self.global_num_token_non_padded_cpu = num_tokens_int
                 else:
                     self.extend_num_tokens = bs
                     self.extend_seq_lens = torch.full_like(self.seq_lens, 1)
@@ -2088,8 +2120,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.arange(
                         bs, dtype=torch.int32, device=self.seq_lens.device
                     )
-                    self.extend_prefix_lens_cpu = self.extend_prefix_lens.cpu().tolist()
-                    self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
+                    self.extend_prefix_lens_cpu = (
+                        (self.seq_lens_cpu - 1).tolist()
+                        if self.seq_lens_cpu is not None
+                        and self.seq_lens_cpu.shape[0] == self.seq_lens.shape[0]
+                        else self.extend_prefix_lens.cpu().tolist()
+                    )
+                    self.extend_seq_lens_cpu = [1] * self.seq_lens.shape[0]
                     self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
             else:
                 if self.spec_info is not None:
@@ -2424,7 +2461,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
             elif self.forward_mode.is_extend() or self.forward_mode.is_idle():
                 if self.forward_mode.is_idle():
                     self.positions = self.positions[:bs]
@@ -2436,7 +2474,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                if logits_output.hidden_states is not None:
+                    logits_output.hidden_states = logits_output.hidden_states[:bs]
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup

@@ -23,7 +23,7 @@ dependencies = [
   "blake3>=1.0.0",
   "blobfile==3.0.0",
   "build",
-  "compressed-tensors",
+  "compressed-tensors==0.18.0",
   "datasets",
   "easydict",
   "einops",
@@ -64,7 +64,7 @@ dependencies = [
   "sentencepiece==0.2.1",  # 0.2.2 rejects null pieces in InternVL tokenizers.
   "setproctitle",
   "sgl-deepseek-recipe==0.2.3 ; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or sys_platform == 'darwin'",
-  "sglang-kernel-xpu==0.7.0",
+  "sglang-kernel-xpu==0.8.0",
   "soundfile==0.13.1",
   "tiktoken",
   "timm==1.0.25",

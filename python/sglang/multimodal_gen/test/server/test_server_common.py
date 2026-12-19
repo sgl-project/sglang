@@ -1732,7 +1732,15 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             return
 
         prompt = case.sampling_params.prompt or "test"
-        payload = {"prompt": prompt, "input_reference": "dummy"}
+        # Use a valid inline image so this checks model capability after media validation.
+        payload = {
+            "prompt": prompt,
+            "input_reference": (
+                "data:image/png;base64,"
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg"
+                "YGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+            ),
+        }
         if case.sampling_params.output_size:
             payload["size"] = case.sampling_params.output_size
 

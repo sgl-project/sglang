@@ -37,6 +37,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
+    hunyuanvideo15_local_variant,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     is_lingbot_vla2_package,
 )
@@ -53,6 +56,7 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
     is_sensenova_u1_adapter_only_model,
     is_sensenova_u1_model,
 )
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -504,6 +508,12 @@ def _get_config_info(
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
 
+    # A local HunyuanVideo-1.5 copy names its variant in its files; its directory
+    # name usually contains HunyuanVideo v1's short name.
+    hunyuanvideo15_repo = hunyuanvideo15_local_variant(model_path)
+    if hunyuanvideo15_repo in _MODEL_HF_PATH_TO_NAME:
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[hunyuanvideo15_repo])
+
     # 1/2/2b. Exact, short-name, or local HuggingFace cache path match
     registered_hf_id = _match_registered_hf_path(model_path)
     if registered_hf_id is not None:
@@ -566,6 +576,23 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
+def _infer_diffusers_task_type(model_path: str) -> Optional[ModelTaskType]:
+    """Infer a video task type from the diffusers pipeline class name."""
+    try:
+        name = maybe_download_model_index(model_path).get("_class_name") or ""
+    except Exception:
+        return None
+    name = name.lower()
+    if "imagetovideo" in name or "stablevideodiffusion" in name:
+        task_type = ModelTaskType.I2V
+    elif "video" in name or "animat" in name:
+        task_type = ModelTaskType.T2V
+    else:
+        return None
+    logger.info("Using task_type=%s for diffusers pipeline '%s'", task_type.name, name)
+    return task_type
+
+
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
@@ -608,6 +635,12 @@ def _get_diffusers_model_info(
                 logger.debug(
                     "Inherited task_type=%s from native config for diffusers backend",
                     native_task_type.name,
+                )
+        else:
+            inferred = _infer_diffusers_task_type(model_path)
+            if inferred is not None:
+                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                    inferred, DiffusersGenericPipelineConfig
                 )
 
     return ModelInfo(

@@ -38,7 +38,7 @@ dependencies = [
   "easydict",  # Required by remote model code (e.g. DeepSeek-OCR) loaded via trust_remote_code; validated by transformers 5.4+ check_imports
   "einops",
   "fastapi",
-  "flashinfer_python[cu13]==0.7.6.post1", # keep it aligned with jit-cache version in Dockerfile
+  "flashinfer_python[cu13]==0.7.7", # keep it aligned with jit-cache version in Dockerfile
   "gguf",
   "grpcio>=1.81.1",
   "grpcio-health-checking>=1.81.1",
@@ -190,9 +190,8 @@ fastokens = [
 
 # --cuda-graph-persistence (docs/advanced_features/cuda_graph_persistence).
 # foundry-core publishes Linux x86_64 wheels only.
-# TODO(xenshinu): require >=0.1.0 once foundry-core 0.1.0 is released.
 foundry = [
-  "foundry-core>=0.1.0rc5,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "foundry-core>=0.1.0,<0.2 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 test = [
