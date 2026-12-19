@@ -160,6 +160,17 @@ def compute_dynamic_image_size(
         target_pw = max(ds, int(math.floor(target_pw * down / ds)) * ds)
         target_ph = max(ds, int(math.floor(target_ph * down / ds)) * ds)
 
+    # A very thin image can hit the one-cell floor on its short axis.
+    # Uniform rescaling then leaves too many cells on the long axis.
+    max_cells = max_num_patches // (ds * ds)
+    if max_cells < 1:
+        raise ValueError("Patch budget cannot fit one pixel-shuffle cell")
+    if target_pw * target_ph > max_num_patches:
+        if target_pw >= target_ph:
+            target_pw = (max_cells // (target_ph // ds)) * ds
+        else:
+            target_ph = (max_cells // (target_pw // ds)) * ds
+
     target_w = target_pw * patch_size
     target_h = target_ph * patch_size
     num_tokens = (target_pw * target_ph) // (ds * ds)
@@ -238,7 +249,10 @@ def compute_budgeted_image_sizes(
             current_patches = results[i][2] * ds * ds
             per_image_max[i] = max(min_num_patches, int(current_patches * scale))
 
-    return results
+    raise ValueError(
+        f"Cannot fit {n} images within the token budget of {total_token_budget} "
+        f"after {max_iterations} sizing iterations"
+    )
 
 
 def get_video_target_size_and_feature_size(
