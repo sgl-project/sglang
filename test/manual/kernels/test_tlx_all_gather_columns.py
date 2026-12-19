@@ -4,8 +4,12 @@ timing at 8 and 16384 rows (CUDA graph)
 vs TLX pull + permute copy and vs RCCL all_gather_into_tensor + permute copy.
 Needs 8 gfx950 GPUs: python test/manual/kernels/test_tlx_all_gather_columns.py"""
 
-import os, socket
-import torch, torch.distributed as dist, torch.multiprocessing as mp
+import os
+import socket
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 W = 8
 
@@ -112,7 +116,10 @@ def run(rank, port):
         )
     )
     if rank == 0:
-        print(f"16384x1024 bf16: columns {t1:.1f} us, RCCL + permute {t3:.1f} us", flush=True)
+        print(
+            f"16384x1024 bf16: columns {t1:.1f} us, RCCL + permute {t3:.1f} us",
+            flush=True,
+        )
     f = torch.tensor([int(ok)], device=dev)
     dist.all_reduce(f, op=dist.ReduceOp.MIN)
     if rank == 0:

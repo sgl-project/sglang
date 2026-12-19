@@ -33,16 +33,26 @@ def _select_kernel(G, OUT, n, W: tl.constexpr, BLOCK: tl.constexpr):
         # torch.argmax: the first maximum wins ties; a NaN counts as the maximum (the first NaN wins).
         take = (v > best) | ((v != v) & (best == best))
         best = tl.where(take, v, best)
-        ids = tl.where(take, tl.load(G + (p * n + i) * 4 + 1, mask=mask, other=0.0).to(tl.int32, bitcast=True), ids)
+        ids = tl.where(
+            take,
+            tl.load(G + (p * n + i) * 4 + 1, mask=mask, other=0.0).to(
+                tl.int32, bitcast=True
+            ),
+            ids,
+        )
     tl.store(OUT + i, ids.to(tl.int64), mask=mask)
 
 
-def pack_shard_argmax(local_max: torch.Tensor, local_arg: torch.Tensor, start: int, out: torch.Tensor) -> torch.Tensor:
+def pack_shard_argmax(
+    local_max: torch.Tensor, local_arg: torch.Tensor, start: int, out: torch.Tensor
+) -> torch.Tensor:
     """``out [n, 4]`` FP32 (contiguous) = ``(local_max, local_arg + start as int32 bits, 0, 0)`` per row; ``local_max``
     [n] FP32 / BF16 / FP16, ``local_arg`` [n] int32 / int64 (shard-local ids below 2^31 - start)."""
     n = local_max.shape[0]
     if n:
-        _pack_kernel[(triton.cdiv(n, 256),)](local_max, local_arg, out, n, start, BLOCK=256, num_warps=1)
+        _pack_kernel[(triton.cdiv(n, 256),)](
+            local_max, local_arg, out, n, start, BLOCK=256, num_warps=1
+        )
     return out
 
 
@@ -51,5 +61,7 @@ def select_global_argmax(gathered: torch.Tensor, out: torch.Tensor) -> torch.Ten
     FP32 (contiguous, every rank's ``pack_shard_argmax`` rows)."""
     w, n = gathered.shape[0], gathered.shape[1]
     if n:
-        _select_kernel[(triton.cdiv(n, 256),)](gathered, out, n, W=w, BLOCK=256, num_warps=1)
+        _select_kernel[(triton.cdiv(n, 256),)](
+            gathered, out, n, W=w, BLOCK=256, num_warps=1
+        )
     return out

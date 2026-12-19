@@ -36,10 +36,19 @@ def run(rank, port):
 
     ws = tlx_comm.make_workspace(64 << 20, dist.group.WORLD)
     ok = True
-    for nbytes in (256 << 10, (1 << 20) - 16, 1 << 20, 3 * (1 << 20) + 16, 16 << 20, 32 << 20):
+    for nbytes in (
+        256 << 10,
+        (1 << 20) - 16,
+        1 << 20,
+        3 * (1 << 20) + 16,
+        16 << 20,
+        32 << 20,
+    ):
         g = torch.Generator(device=dev).manual_seed(rank * 31 + nbytes % 997)
         x = ws.input(nbytes, dtype=torch.uint8)
-        x.copy_(torch.randint(0, 255, (nbytes,), device=dev, dtype=torch.uint8, generator=g))
+        x.copy_(
+            torch.randint(0, 255, (nbytes,), device=dev, dtype=torch.uint8, generator=g)
+        )
         out = torch.empty(W * nbytes, device=dev, dtype=torch.uint8)
         tlx_comm.all_gather(x, ws, out)
         ref = torch.empty_like(out)
@@ -57,8 +66,11 @@ def run(rank, port):
         t = bench(lambda: tlx_comm.all_gather(x, ws, out))
         t_rccl = bench(lambda: dist.all_gather_into_tensor(ref, x))
         if rank == 0:
-            print(f"{nbytes / 2**20:8.3f} MB/rank: all_gather ok={ag_ok} all_to_all ok={a2a_ok} | TLX {t:7.1f} us  RCCL "
-                  f"{t_rccl:7.1f} us", flush=True)
+            print(
+                f"{nbytes / 2**20:8.3f} MB/rank: all_gather ok={ag_ok} all_to_all ok={a2a_ok} | TLX {t:7.1f} us  RCCL "
+                f"{t_rccl:7.1f} us",
+                flush=True,
+            )
     flags = torch.tensor([int(ok)], device=dev)
     dist.all_reduce(flags, op=dist.ReduceOp.MIN)
     if rank == 0:

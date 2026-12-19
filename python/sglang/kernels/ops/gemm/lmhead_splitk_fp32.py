@@ -172,7 +172,11 @@ def lmhead_fp32(
     # Row tile: optional 6th entry; 64 by default (larger M then re-reads the weight once per 64-row tile).
     bm = cfg[5] if len(cfg) > 5 else min(_bm(m), 64)
     if sk == 1:
-        y = torch.empty((m, n), device=x.device, dtype=out_dtype) if out is None else out
+        y = (
+            torch.empty((m, n), device=x.device, dtype=out_dtype)
+            if out is None
+            else out
+        )
         _lmhead_partial[(triton.cdiv(n, bn), triton.cdiv(m, bm), 1)](
             x, w, y, m, n, k, bm, bn, bk, 1, num_warps=warps, num_stages=stages
         )

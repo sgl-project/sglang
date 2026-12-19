@@ -13,7 +13,9 @@ register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 if not torch.cuda.is_available() or not torch.version.hip:
     pytest.skip("ROCm only", allow_module_level=True)
 
-from sglang.kernels.ops.attention.muse_extend_gfx1250 import quantize_q_fp8  # noqa: E402
+from sglang.kernels.ops.attention.muse_extend_gfx1250 import (  # noqa: E402
+    quantize_q_fp8,
+)
 
 
 def _reference(q: torch.Tensor, heads: int):
@@ -36,7 +38,9 @@ def _reference(q: torch.Tensor, heads: int):
 )
 def test_matches_torch_bitwise(rows, width, heads, strided, zero):
     g = torch.Generator(device="cuda").manual_seed(rows + width)
-    base = torch.randn(rows, 2 * width if strided else width, device="cuda", generator=g)
+    base = torch.randn(
+        rows, 2 * width if strided else width, device="cuda", generator=g
+    )
     q = (base * 3).to(torch.bfloat16)[:, :width]
     if zero:
         q.zero_()

@@ -14,7 +14,10 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import draft_splitk, draft_splitk_applies
+from sglang.kernels.ops.gemm.lmhead_splitk_fp32 import (
+    draft_splitk,
+    draft_splitk_applies,
+)
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
@@ -571,7 +574,11 @@ class DFlashAttention(nn.Module):
             bias = (
                 self.qkv_proj.bias[kv_slice] if self.qkv_proj.bias is not None else None
             )
-            if _TRITON_DRAFT_GEMM and bias is None and draft_splitk_applies(hidden_states, weight):
+            if (
+                _TRITON_DRAFT_GEMM
+                and bias is None
+                and draft_splitk_applies(hidden_states, weight)
+            ):
                 kv = draft_splitk(hidden_states, weight)
             else:
                 kv = F.linear(hidden_states, weight, bias)
@@ -2117,7 +2124,11 @@ class CandidateSelector(nn.Module):
         # Everything but the batch is a model constant. Left symbolic, inductor
         # recovers indices with an integer division per element instead of folding.
         w = self.hidden_projection.weight
-        flat = hidden_states.view(-1, hidden_states.shape[-1]) if hidden_states.is_contiguous() else None
+        flat = (
+            hidden_states.view(-1, hidden_states.shape[-1])
+            if hidden_states.is_contiguous()
+            else None
+        )
         if _TRITON_DRAFT_GEMM and flat is not None and draft_splitk_applies(flat, w):
             hidden = draft_splitk(flat, w).view(*hidden_states.shape[:-1], w.shape[0])
         else:

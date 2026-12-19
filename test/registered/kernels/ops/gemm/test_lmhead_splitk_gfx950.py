@@ -74,4 +74,6 @@ def test_draft_splitk_matches_fp32_reference(n, k, rows):
     ref = x.float() @ w.float().T
     assert ((y.float() - ref).norm() / ref.norm()).item() < 4e-3
     assert big[0].isnan().all() and big[rows + 1].isnan().all()
-    assert not draft_splitk_applies(torch.zeros(65, k, device="cuda", dtype=torch.bfloat16), w)
+    assert not draft_splitk_applies(
+        torch.zeros(65, k, device="cuda", dtype=torch.bfloat16), w
+    )

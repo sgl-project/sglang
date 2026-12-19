@@ -346,7 +346,16 @@ def quantize_q_fp8(q: torch.Tensor, heads: int, block_rows: int = 8):
         q, part, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows, ROWS=rows
     )
     _q_fp8_kernel[(triton.cdiv(n, block_rows),)](
-        q, part, n_part, out, descale, n, q.stride(0), W=w, BW=bw, BLOCK_R=block_rows,
+        q,
+        part,
+        n_part,
+        out,
+        descale,
+        n,
+        q.stride(0),
+        W=w,
+        BW=bw,
+        BLOCK_R=block_rows,
         BP=256,
     )
     return out.view(n, heads, w // heads), descale

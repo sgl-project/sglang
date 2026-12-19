@@ -112,14 +112,19 @@ def _all_gather_columns_by_peer_kernel(
     _barrier(peer_sig, own, rank, 0, count + 1, W, False)
     peer = pid % W
     slots = tl.num_programs(0) // W
-    src = tl.multiple_of(tl.load(BUF_PTRS + peer).to(tl.pointer_type(tl.int32)) + src_off, 16)
+    src = tl.multiple_of(
+        tl.load(BUF_PTRS + peer).to(tl.pointer_type(tl.int32)) + src_off, 16
+    )
     dst = OUT + peer * row_words
     for start in range(pid // W * BLOCK, words, slots * BLOCK):
         offs = tl.max_contiguous(tl.multiple_of(start + tl.arange(0, BLOCK), VEC), VEC)
         mask = offs < words
         row = offs // row_words
         # row_words and out_stride are multiples of VEC: a lane vector never straddles a row.
-        d = tl.max_contiguous(tl.multiple_of(row.to(tl.int64) * out_stride + offs - row * row_words, VEC), VEC)
+        d = tl.max_contiguous(
+            tl.multiple_of(row.to(tl.int64) * out_stride + offs - row * row_words, VEC),
+            VEC,
+        )
         tl.store(dst + d, tl.load(src + offs, mask=mask), mask=mask)
     _barrier(peer_sig, own, rank, 1, count + 2, W, False)
     tl.store(FLAGS + pid, count + 2)
@@ -154,7 +159,9 @@ def all_gather_columns(x: torch.Tensor, workspace, out: torch.Tensor) -> torch.T
         return out
     W = workspace.world
     if words * 4 >= BY_PEER_MIN_BYTES and W * BY_PEER_SLOTS <= MAX_PROGRAMS:
-        _all_gather_columns_by_peer_kernel[(W * min(BY_PEER_SLOTS, triton.cdiv(words, BY_PEER_BLOCK)),)](
+        _all_gather_columns_by_peer_kernel[
+            (W * min(BY_PEER_SLOTS, triton.cdiv(words, BY_PEER_BLOCK)),)
+        ](
             workspace.buf_ptrs,
             workspace.sig_ptrs,
             workspace.flags,

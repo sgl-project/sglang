@@ -88,7 +88,9 @@ def _row_topk_pack_kernel(
         v = tl.where(hit & (ids == cid), float("-inf"), v)
 
 
-def topk_packed(logits: torch.Tensor, k: int, start: int, out: torch.Tensor | None = None) -> torch.Tensor:
+def topk_packed(
+    logits: torch.Tensor, k: int, start: int, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """``[N, 2k]`` FP32: the top-k values of ``logits [N, V]`` in descending order, then their ids plus ``start``
     (the shard's first id); written into ``out`` (contiguous ``[N, 2k]`` FP32) when given, e.g. a collective's
     staging buffer."""
@@ -103,7 +105,11 @@ def topk_packed(logits: torch.Tensor, k: int, start: int, out: torch.Tensor | No
     _chunk_topk_kernel[(n, n_chunks)](
         logits, cand_v, cand_i, n_cols, logits.stride(0), k, ch, kp, num_warps=1
     )
-    packed = torch.empty((n, 2 * k), device=logits.device, dtype=torch.float32) if out is None else out
+    packed = (
+        torch.empty((n, 2 * k), device=logits.device, dtype=torch.float32)
+        if out is None
+        else out
+    )
     _row_topk_pack_kernel[(n,)](
         cand_v,
         cand_i,

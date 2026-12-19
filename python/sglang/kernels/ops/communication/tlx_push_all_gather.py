@@ -26,12 +26,12 @@ from sglang.kernels.ops.communication.tlx_collectives_all_reduce import (
     MAX_PROGRAMS,
     _barrier,
     _device_bytes,
-    _hip,
     _signals,
 )
 from sglang.kernels.ops.communication.tlx_collectives_hip_ipc import (
     HipIpcWorkspace,
     _check,
+    _hip,
 )
 
 # 16 bytes per lane and peer per iteration, as int32 words; one wave per program (measured: more waves per program

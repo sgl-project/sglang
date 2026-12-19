@@ -317,7 +317,9 @@ def sp_reduce_scatter(
     return out
 
 
-def sp_reduce_scatter_input(rows: int, width: int, like: torch.Tensor) -> torch.Tensor | None:
+def sp_reduce_scatter_input(
+    rows: int, width: int, like: torch.Tensor
+) -> torch.Tensor | None:
     """A [rows, width] BF16 buffer at the view ``sp_reduce_scatter`` stages its TLX input in, for a producer to write
     the partial sums into directly; None when the TLX reduce-scatter would not take it."""
     world = get_parallel().tp_group.world_size

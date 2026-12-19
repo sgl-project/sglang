@@ -19,7 +19,9 @@ from sglang.kernels.ops.speculative.draft_argmax_gather import (  # noqa: E402
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("n,world,shard", [(1, 8, 100), (7, 8, 25256), (112, 8, 25256), (300, 4, 1000)])
+@pytest.mark.parametrize(
+    "n,world,shard", [(1, 8, 100), (7, 8, 25256), (112, 8, 25256), (300, 4, 1000)]
+)
 def test_matches_torch_chain(n, world, shard, dtype):
     g = torch.Generator(device="cuda").manual_seed(n * world)
     logits = torch.randn(world, n, shard, device="cuda", generator=g).to(dtype)
