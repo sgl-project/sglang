@@ -1440,6 +1440,9 @@ class DeepseekV4AttnBackend(
         self.enable_decoder_swa_bounded_replay: bool = (
             get_exec().features.enable_decoder_swa_bounded_replay
         )
+        # Prefill CP runs the bounded tail outside the prefill graph's captured
+        # segments, so the in-graph tail capacity does not limit its replay.
+        self.tail_outside_prefill_graph = get_parallel().attn_cp_size > 1
         # The model switches onto this metadata in enter_late_layer_tail.
         self.tail_forward_metadata: Optional[DSV4Metadata] = None
         # Set by write_tail_source_kv until exit_late_layer_tail.
@@ -1876,7 +1879,13 @@ class DeepseekV4AttnBackend(
             return True
         if max_seq_len is not None and int(seq_lens_cpu.max().item()) > max_seq_len:
             return False
-        if self.enable_decoder_swa_bounded_replay:
+        # Under prefill CP the late layers run as an eager break over a tail
+        # built per replay, so the fixed in-graph tail capacity does not apply.
+        if (
+            self.enable_decoder_swa_bounded_replay
+            # Shared with the HIP radix backend, which never runs prefill CP.
+            and not getattr(self, "tail_outside_prefill_graph", False)
+        ):
             extend_lens_cpu = forward_batch.extend_seq_lens_cpu
             if extend_lens_cpu is not None and not self._prefill_graph_fits_late_tail(
                 extend_lens_cpu,
@@ -1898,7 +1907,9 @@ class DeepseekV4AttnBackend(
         """`can_run_prefill_cuda_graph`'s late-layer tail check judged from the
         schedule batch, for the DP prefill-graph vote: no rank replays the graph
         while another runs the step eagerly."""
-        if not self.enable_decoder_swa_bounded_replay:
+        if not self.enable_decoder_swa_bounded_replay or getattr(
+            self, "tail_outside_prefill_graph", False
+        ):
             return True
         full_hidden_states = (
             get_server_return_hidden_states_mode() == CaptureHiddenMode.FULL
@@ -2282,6 +2293,13 @@ class DeepseekV4AttnBackend(
         if tail.cp_metadata is not None:
             forward_batch.attn_cp_metadata = tail.cp_metadata
             set_local_dp_buffer_len(sum(tail.cp_metadata.per_rank_actual_token))
+            # The tail's own row counts: a CP breakable graph replays this on
+            # the bucket-padded batch, whose counts cover the full bucket.
+            forward_batch.global_num_token_non_padded_cpu = int(
+                tail.cp_metadata.total_seq_lens
+            )
+            forward_batch.global_num_token_non_padded = None
+            forward_batch.num_token_non_padded = None
         return saved
 
     def exit_late_layer_tail(self, saved: tuple, forward_batch: ForwardBatch) -> None:
@@ -3392,14 +3410,23 @@ class DeepseekV4AttnBackend(
             self.enable_decoder_swa_bounded_replay
             and forward_batch.forward_mode.is_extend_without_speculative()
         )
+        # Prefill CP keeps the tail out of the captured segments: the late
+        # layers run as one eager break over a per-replay CP tail.
+        cp_active = is_cp_active(forward_batch)
+        in_graph_tail = with_tail and not cp_active
         if self.low_ratios == (1, 2):
             self._share_bcg_low_ratio_index_buffers(self.forward_metadata.core_metadata)
-        self.forward_metadata.prefill_graph_tail = with_tail
-        self.tail_forward_metadata = (
-            self._prefill_graph_tail_metadata(forward_batch, max_seq_len)
-            if with_tail
-            else None
-        )
+        self.forward_metadata.prefill_graph_tail = in_graph_tail
+        if in_graph_tail:
+            self.tail_forward_metadata = self._prefill_graph_tail_metadata(
+                forward_batch, max_seq_len
+            )
+        elif with_tail:
+            self.tail_forward_metadata = self._build_late_layer_tail_metadata(
+                forward_batch, max_seq_len_override=max_seq_len
+            )
+        else:
+            self.tail_forward_metadata = None
         if self.low_ratio_prefill_graph and forward_batch.forward_mode.is_extend():
             for ratio in self.low_ratios:
                 self._source_projection_buffers(
@@ -3503,11 +3530,20 @@ class DeepseekV4AttnBackend(
         self.prefill_graph_replay_batch = forward_batch
         self.forward_metadata = capture_metadata
         self._activate_request_window()
-        self.tail_forward_metadata = (
-            self._prefill_graph_tail_metadata(metadata_batch, max_seq_len)
-            if capture_metadata.prefill_graph_tail
-            else None
-        )
+        if capture_metadata.prefill_graph_tail:
+            self.tail_forward_metadata = self._prefill_graph_tail_metadata(
+                metadata_batch, max_seq_len
+            )
+        elif (
+            self.enable_decoder_swa_bounded_replay
+            and is_cp_active(metadata_batch)
+            and metadata_batch.forward_mode.is_extend_without_speculative()
+        ):
+            self.tail_forward_metadata = self._build_late_layer_tail_metadata(
+                metadata_batch, max_seq_len_override=max_seq_len
+            )
+        else:
+            self.tail_forward_metadata = None
 
     def _prefill_graph_tail_metadata(
         self, forward_batch: ForwardBatch, max_seq_len: int

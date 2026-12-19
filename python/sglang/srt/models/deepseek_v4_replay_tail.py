@@ -21,6 +21,11 @@ import torch
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    InterleaveCPStrategy,
+)
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     note_rank_barrier_in_prefill_graph,
@@ -65,6 +70,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
 from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
@@ -116,12 +122,22 @@ def _tail_kv_store(attention, x, positions, qkv_a) -> None:
     num_rows = forward_batch.global_num_token_non_padded_cpu
     if num_rows == 0:
         return
+    x_rows = None if x is None else x[:num_rows]
+    qkv_rows = None if qkv_a is None else qkv_a[:num_rows]
+    if is_cp_active(forward_batch):
+        attention._store_cp_swa_kv(
+            x_rows,
+            qkv_rows,
+            forward_batch,
+            get_attn_backend(),
+        )
+        return
     attention._compute_kv_to_cache(
-        x[:num_rows],
+        x_rows,
         positions[:num_rows],
         forward_batch,
         get_attn_backend(),
-        qkv_a=None if qkv_a is None else qkv_a[:num_rows],
+        qkv_a=qkv_rows,
     )
 
 
@@ -176,6 +192,7 @@ class DecoderReplayTail:
             row_step=row_step, max_rows=max_rows, label="Decoder tail graph"
         )
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
+        self._cp_moe_count: Optional[torch.Tensor] = None
         # Older, smaller sets stay alive for the graphs that write and read them.
         self._bridge_buffers: dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
         self._logged_uncaptured_break = False
@@ -194,16 +211,54 @@ class DecoderReplayTail:
             return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
 
+        cp_size = get_parallel().attn_cp_size
+        if cp_size > 1:
+            row_step = ceil_align(max(4, SWA_WINDOW // cp_size), 4)
+            max_rows = max(row_step, max_rows // cp_size)
+        else:
+            row_step = SWA_WINDOW
+
         return cls(
             model=model,
             layer_ids=range(model.late_layer_start, model.end_layer),
-            row_step=SWA_WINDOW,
+            row_step=row_step,
             max_rows=max_rows,
         )
 
     @staticmethod
+    def _cp_tail_supported(
+        tail: Optional[LateLayerTail], forward_batch: ForwardBatch
+    ) -> bool:
+        if tail is None or tail.cp_metadata is None:
+            return False
+        return (
+            isinstance(tail.cp_metadata, InterleaveContextParallelMetadata)
+            and not get_moe_a2a_backend().is_none()
+            and get_parallel().attn_dp_size == 1
+            and is_cp_active(forward_batch)
+        )
+
+    @staticmethod
     def _can_capture_moe_bound(forward_batch: ForwardBatch) -> bool:
-        # Only these two count domains have graph-owned replay buffers.
+        # Only these count domains have graph-owned replay buffers.
+        cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if (
+            isinstance(cp_meta, InterleaveContextParallelMetadata)
+            and not get_moe_a2a_backend().is_none()
+            and get_parallel().attn_dp_size == 1
+            and is_cp_active(forward_batch)
+        ):
+            if cp_meta.moe_local_token_count is None:
+                from sglang.srt.layers.cp.base import get_cp_strategy
+                from sglang.srt.layers.moe.utils import (
+                    is_moe_input_scattered_across_dp_ranks,
+                )
+
+                return is_moe_input_scattered_across_dp_ranks() and isinstance(
+                    get_cp_strategy(), InterleaveCPStrategy
+                )
+            bound = forward_batch.moe_num_token_non_padded()
+            return bound is None or bound is cp_meta.moe_local_token_count
         bound = forward_batch.moe_num_token_non_padded()
         return (
             bound is None
@@ -212,6 +267,26 @@ class DecoderReplayTail:
                 forward_batch.attn_tp_sequence_sharded
                 and bound is forward_batch.global_num_token_non_padded
             )
+        )
+
+    def can_run_in_cp_bcg(
+        self, tail: Optional[LateLayerTail], forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the late layers of a prefill-CP breakable-graph step can replay
+        (or capture) a tail graph from inside their eager break."""
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
+            is_unified_kv_triton,
+        )
+
+        return (
+            tail is not None
+            and not get_flags().dp.capturing_prefill_graph
+            and self.runner.warm
+            and not is_unified_kv_triton()
+            and not get_global_expert_distribution_recorder().recording
+            and self._cp_tail_supported(tail, forward_batch)
+            and self._can_capture_moe_bound(forward_batch)
+            and self.runner.bucket_rows(tail.positions.shape[0]) is not None
         )
 
     def plan(
@@ -243,14 +318,24 @@ class DecoderReplayTail:
             self.runner.ready(scattered[0])
         else:
             counts = forward_batch.global_num_tokens_cpu
-            self.runner.ready(max(counts) if dp and counts else num_tokens)
+            cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+            ready_tokens = (
+                int(cp_meta.total_seq_lens)
+                if is_cp_active(forward_batch) and cp_meta is not None
+                else (max(counts) if dp and counts else num_tokens)
+            )
+            self.runner.ready(ready_tokens)
         if (
             tail_in_graph
             or get_is_capture_mode()
             or is_unified_kv_triton()
             or get_global_expert_distribution_recorder().recording
             or not self.runner.warm
-            or (tail is not None and tail.cp_metadata is not None)
+            or (
+                tail is not None
+                and tail.cp_metadata is not None
+                and not self._cp_tail_supported(tail, forward_batch)
+            )
             or not self._can_capture_moe_bound(forward_batch)
         ):
             return False, None
@@ -372,8 +457,38 @@ class DecoderReplayTail:
             )
             return [residual, pre, *aux]
 
+        cp_meta = getattr(forward_batch, "attn_cp_metadata", None)
+        cp_mode = isinstance(
+            cp_meta, InterleaveContextParallelMetadata
+        ) and is_cp_active(forward_batch)
+        cp_logical_rows = None
+        if cp_mode:
+            cp_rank = get_parallel().attn_cp_rank
+            lengths = cp_meta.per_rank_logical_token or cp_meta.per_rank_actual_token
+            cp_logical_rows = int(lengths[cp_rank])
+            if forward_batch.num_token_non_padded is None:
+                if self._cp_moe_count is None:
+                    self._cp_moe_count = torch.zeros(
+                        (), dtype=torch.int32, device=positions.device
+                    )
+                forward_batch = copy.copy(forward_batch)
+                forward_batch.num_token_non_padded = self._cp_moe_count
+
         @contextmanager
         def dp_layout(batch: ForwardBatch, inputs: List[torch.Tensor]):
+            if cp_mode:
+                saved_cp = batch.attn_cp_metadata
+                bound_cp = copy.copy(saved_cp)
+                if batch.num_token_non_padded is not None:
+                    if cp_logical_rows != positions.shape[0]:
+                        batch.num_token_non_padded.fill_(cp_logical_rows)
+                    bound_cp.moe_local_token_count = batch.num_token_non_padded
+                batch.attn_cp_metadata = bound_cp
+                try:
+                    yield
+                finally:
+                    batch.attn_cp_metadata = saved_cp
+                return
             if layout is None:
                 yield
                 return
@@ -396,7 +511,7 @@ class DecoderReplayTail:
                 exit_late_layer_dp(batch, saved)
 
         outputs = self.runner.run(
-            key=(capture_dspark, has_pre, layout, gather_ids),
+            key=(capture_dspark, has_pre, layout, gather_ids, cp_mode),
             live=live,
             forward_batch=forward_batch,
             body=body,
