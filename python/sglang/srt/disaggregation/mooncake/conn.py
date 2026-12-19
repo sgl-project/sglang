@@ -1311,6 +1311,38 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if i < len(registration_info.dst_state_item_lens)
                 else []
             )
+            src_layer_ids = (
+                self.kv_args.state_layer_ids[i]
+                if i < len(self.kv_args.state_layer_ids)
+                else []
+            )
+            dst_layer_ids = (
+                registration_info.dst_state_layer_ids[i]
+                if i < len(registration_info.dst_state_layer_ids)
+                else []
+            )
+            if st == StateType.DSA and self.kv_args.dsa_index_k_replicated_on_decode:
+                # NPU index-K omits shared layers entirely. Pairing alone allows
+                # extra decode entries, and a missing one would defer to send.
+                # Count repeated layer ids too (index keys and their scales).
+                peer_ids = dst_layer_ids
+                if self.pp_size > 1:
+                    # A PP=1 decode peer also registers the other stages' layers.
+                    stage_layers = set(self.kv_args.kv_layer_ids)
+                    peer_ids = [
+                        layer for layer in dst_layer_ids if layer in stage_layers
+                    ]
+                if (
+                    len(src_layer_ids) != len(self.kv_args.state_data_ptrs[i])
+                    or len(dst_layer_ids) != len(dst_data_ptrs)
+                    or len(dst_item_lens) != len(dst_data_ptrs)
+                    or sorted(src_layer_ids) != sorted(peer_ids)
+                ):
+                    return False, (
+                        "PD DSA indexer layout mismatch: "
+                        f"prefill layer ids={src_layer_ids}, decode layer ids={peer_ids}. "
+                        "Check compact indexer settings and parallelism on both peers."
+                    )
             if not dst_data_ptrs or not dst_item_lens:
                 # Nothing published for this component; let the send path report it.
                 fully_checked = False
@@ -1344,16 +1376,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         st in _REPLICATED_STATE_TYPES
                         or get_memory().enable_unified_memory
                     ),
-                    src_layer_ids=(
-                        self.kv_args.state_layer_ids[i]
-                        if i < len(self.kv_args.state_layer_ids)
-                        else []
-                    ),
-                    dst_layer_ids=(
-                        registration_info.dst_state_layer_ids[i]
-                        if i < len(registration_info.dst_state_layer_ids)
-                        else []
-                    ),
+                    src_layer_ids=src_layer_ids,
+                    dst_layer_ids=dst_layer_ids,
                 )
             except Exception as e:
                 # Pairing can reject a layout on its own; never let that kill

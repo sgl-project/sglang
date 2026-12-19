@@ -154,26 +154,35 @@ def _should_elide_dsa_index_k(
 ) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Both PD peers use the same owners even when only decode enables offload.
-    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
+    if _is_npu and (
+        (disagg := get_disagg()).disaggregation_mode != "null"
+        or memory_config.enable_hierarchical_cache
+    ):
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
         parallel = get_parallel()
-        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
-        if parallel.pp_size != 1 and not (
-            disagg.disaggregation_mode == "prefill"
-            and disagg.disaggregation_transfer_backend == "mooncake"
+        if is_npu_arch35():
+            # Keep the existing FP8 PD layout on both peers, independently
+            # of the opt-in for compact indexers on earlier architectures.
+            if (
+                memory_config.enable_hierarchical_cache
+                or kv_cache_dtype != torch.float8_e4m3fn
+                or parallel.attn_dcp_size != 1
+            ):
+                return False
+            if parallel.pp_size != 1 and not (
+                disagg.disaggregation_mode == "prefill"
+                and disagg.disaggregation_transfer_backend == "mooncake"
+            ):
+                return False
+        elif (
+            not envs.SGLANG_NPU_COMPACT_DSA_INDEXER.get()
+            or memory_config.enable_hisparse
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+            or parallel.attn_dcp_size != 1
         ):
             return False
-        if not (
-            kv_cache_dtype == torch.float8_e4m3fn
-            and is_npu_arch35()
-            and parallel.attn_dcp_size == 1
-        ):
-            return False
-    # The NPU HiCache host pool has no compact index-K layout.
-    if _is_npu and memory_config.enable_hierarchical_cache:
-        return False
     return (
         # HiSparse target shared-topk layers never read index-K. Keep the
         # speculative path dense until its cache lifecycle is validated too.

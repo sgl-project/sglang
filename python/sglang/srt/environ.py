@@ -1017,6 +1017,9 @@ class Envs:
     # CTA quota of the MHA host pool's layer_first / page_first per-layer KV load; None
     # keeps the stock one. Measured useful range 8-16 (32 costs decode time).
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
+    # Compact shared-topk indexer rows on non-arch35 NPU PD/HiCache pools.
+    # Both PD roles must use the same value. PP, CP and DCP must all be one.
+    SGLANG_NPU_COMPACT_DSA_INDEXER = EnvBool(False)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
