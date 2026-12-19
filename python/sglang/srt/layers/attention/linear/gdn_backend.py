@@ -1439,31 +1439,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
-    @staticmethod
-    def _split_prefill_qkv(
-        layer: RadixLinearAttention, mixed_qkv: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """forward_extend's q / k / v split for a plain extend on CUDA."""
-        if layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM:
-            return fused_qkv_split_gdn_prefill(
-                mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
-        seq_len = mixed_qkv.shape[0]
-        query, key, value = torch.split(
-            mixed_qkv, [layer.q_dim, layer.k_dim, layer.v_dim], dim=-1
-        )
-        return (
-            query.view(1, seq_len, layer.num_q_heads, layer.head_q_dim),
-            key.view(1, seq_len, layer.num_k_heads, layer.head_k_dim),
-            value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
-        )
-
     def _forward_extend_in_graph(
         self,
         *,
@@ -1491,7 +1466,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 track_dst=meta.track_dst,
                 num_tokens=meta.num_logical_tokens,
             )
-        mixed_qkv = causal_conv1d_fn_triton(
+        # The convolution writes contiguous Q/K/V planes at the bucket's
+        # full token capacity, so splitting the flat buffer only creates views.
+        qkv_widths = (layer.q_dim, layer.k_dim, layer.v_dim)
+        conv_out = causal_conv1d_fn_triton(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
@@ -1502,8 +1480,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             has_initial_state=meta.has_initial_state,
             activation=layer.activation,
             block_table=meta.conv_block_table,
-        ).transpose(0, 1)
-        query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
+            output_split_size=qkv_widths,
+        )
+        tokens = mixed_qkv.shape[0]
+        q, k, v = conv_out.split([tokens * width for width in qkv_widths])
+        query = q.view(1, tokens, layer.num_q_heads, layer.head_q_dim)
+        key = k.view(1, tokens, layer.num_k_heads, layer.head_k_dim)
+        value = v.view(1, tokens, layer.num_v_heads, layer.head_v_dim)
         g, beta = self._prefill_gates(layer, a, b)
         # As in eager forward_extend: a snapshot-capable kernel writes each tracked
         # row's FP32 chunk-boundary state, not the per-chunk states h.
