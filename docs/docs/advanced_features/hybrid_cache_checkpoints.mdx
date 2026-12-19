@@ -34,6 +34,23 @@ These historical measurements from [#49886](https://github.com/sgl-project/sglan
 | Qwen3.8-27B multi-turn sessions with HiCache: continuation hit / states written to host / host write bytes | 0.993 / 304 / 66.7 GB | 0.993 / 87 / 33.4 GB |
 | Qwen3.8-Flash-Next, AgentX trace replay (cookbook TP1 MTP recipe): hit rate / output tok/min/GPU | 0.961 / 59,480 | 0.960 / 60,525 |
 
+## Publishing checkpoints as KV events
+
+A KV-aware router that places requests by cached prefix needs to know where a worker kept its checkpoints, since a hybrid model resumes only there. With `--kv-events-config` set and `"publish_recurrent_checkpoints": true` in that JSON, the cache publishes each checkpoint next to the attention events: a `BlockStored` with `kv_cache_spec_kind: "mamba"`, `group_idx: 1`, no token ids and one block hash, the hash of the page the state is valid at (the same hash the attention `BlockStored` for that page carries), and a matching `BlockRemoved` when the state leaves that tier. These fields mirror vLLM's self-describing KV events, so the Dynamo router consumes both engines alike. Each checkpoint event carries exactly one hash and is never merged with its neighbours, so a consumer reads one event as one checkpoint; attention events may still carry a chain of hashes. Dense models publish nothing extra.
+
+The `medium` field names the tier, as it does for attention events:
+
+| Tier | `BlockStored` when | `BlockRemoved` when |
+|---|---|---|
+| `GPU` | a state is cached on a node, a tombstone regains a state, or a HiCache load-back restores it | the state is evicted from the GPU, whether or not its attention pages stay |
+| `CPU_PINNED` (HiCache host memory) | the host copy is confirmed resident: at the write-through or write-back acknowledgement of a backup, when a host-only checkpoint is committed, or when a storage prefetch attaches it to a node | the host copy is evicted |
+
+A host copy is announced only once it is confirmed: submitting a backup publishes nothing, a repeat acknowledgement of the same node publishes nothing, and a copy that was never announced is never withdrawn. The two tiers are independent. A load-back keeps the host copy, so the same page is then live in both tiers and only the GPU tier is told about the load-back; evicting only the GPU copy publishes only the GPU removal. The storage tier (L3) publishes no checkpoint events, as it publishes no attention events either.
+
+A consumer resumes a hybrid worker at position P in a tier only if the attention blocks up to P and the state at P are both in that tier. The Dynamo KV router already credits a hybrid worker's lower-tier hits only up to the deepest checkpoint in that tier, so these events make host copies count without any router change.
+
+The option is off by default because a consumer that ignores `kv_cache_spec_kind` would read these events as attention blocks. With it off the event stream is unchanged.
+
 ## Related options
 
 - `--mamba-max-states-per-path N` is deprecated. When set, it still sets the soft per-path cap at either level (`-1` means unlimited).
