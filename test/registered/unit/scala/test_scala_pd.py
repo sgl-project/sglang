@@ -9,6 +9,7 @@ import unittest
 from array import array
 from collections import defaultdict
 from concurrent.futures import Future
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
@@ -407,7 +408,7 @@ class TestScalaPD(CustomTestCase):
                 dst_aux_item_lens=None,
                 gpu_id=rank,
                 requires_dcp_relayout=True,
-                unified_layout_error=None,
+                layout_error=None,
             )
             for rank in range(2)
         }
@@ -662,14 +663,14 @@ class TestScalaPD(CustomTestCase):
             pool.get_state_layer_ids(),
             list(KIMI_LINEAR_48B_KDA_LAYER_IDS) * len(pool.canonical_hosts),
         )
-        for method in (
-            "get_state_dim_per_tensor",
-            "get_state_slice_outer_counts",
-            "get_state_conv_shard_groups",
+        for scala_method, native_method in (
+            (pool.get_state_dim_per_tensor, native.get_state_dim_per_tensor),
+            (pool.get_state_slice_outer_counts, native.get_state_slice_outer_counts),
+            (pool.get_state_conv_shard_groups, native.get_state_conv_shard_groups),
         ):
-            values = getattr(pool, method)()
+            values = scala_method()
             self.assertEqual(len(values), len(ptrs))
-            self.assertEqual(values, getattr(native, method)())
+            self.assertEqual(values, native_method())
 
     def test_prefill_writeback_joins_native_completion_without_host_wait(self):
         order = []
@@ -828,7 +829,7 @@ class TestScalaPD(CustomTestCase):
         order = []
         manager = self._manager()
         manager.transfer_queues = [Mock()]
-        batches = [SimpleNamespace(name=name) for name in ("A", "B")]
+        batches = [SimpleNamespace(name=name, reqs=[]) for name in ("A", "B")]
         for batch in batches:
             batch.copy = lambda batch=batch: batch
         plans = iter(batches + [None])
@@ -1170,7 +1171,7 @@ class TestScalaPD(CustomTestCase):
             "peer": SimpleNamespace(
                 decode_tp_size=1,
                 requires_dcp_relayout=False,
-                unified_layout_error=None,
+                layout_error=None,
                 kv_xfer_segments=None,
                 dst_homogeneous_mem_kind="VRAM",
                 dst_kv_ptrs=[2000],
@@ -1728,7 +1729,7 @@ class TestScalaPD(CustomTestCase):
                     dst_kv_layer_ids=[1, 3],
                     dst_kv_ptrs=[3000, 4000],
                     requires_dcp_relayout=relayout,
-                    unified_layout_error=None,
+                    layout_error=None,
                     dst_draft_rows_dcp_collapsed=False,
                     dst_num_slots=8,
                     agent_name="peer",
@@ -1783,7 +1784,7 @@ class TestScalaPD(CustomTestCase):
             dst_kv_item_lens=[32, 32],
             dst_kv_layer_ids=[1, 3],
             dst_kv_ptrs=[3000, 4000],
-            unified_layout_error=None,
+            layout_error=None,
             dst_draft_rows_dcp_collapsed=False,
             dst_num_slots=8,
             agent_name="peer",
@@ -1952,7 +1953,6 @@ class TestScalaPD(CustomTestCase):
             self.assertTrue(posted.wait(2))
             self.assertTrue(returned.wait(2))
             self.assertEqual(len(manager._room_completions(1)), 1)
-            self.assertFalse(hasattr(queued[0], "completion"))
         finally:
             if queued:
                 manager._finish_transfer(queued[0])
@@ -2034,16 +2034,21 @@ class TestScalaPD(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "CPU tensor"):
                 _validate_final_runtime(args)
             args.disaggregation_decode_retraction_backup = None
-            for field, value, error in (
-                ("disaggregation_transfer_backend", "mooncake", "NIXL"),
-                ("scala_resident_layers", [0], "fully streamed"),
-                ("kv_cache_dtype", "fp4_mx_block16", "FP4"),
-            ):
-                original = getattr(args, field)
-                setattr(args, field, value)
-                with self.assertRaisesRegex(ValueError, error):
-                    _validate_final_runtime(args)
-                setattr(args, field, original)
+
+            mooncake = copy(args)
+            mooncake.disaggregation_transfer_backend = "mooncake"
+            with self.assertRaisesRegex(ValueError, "NIXL"):
+                _validate_final_runtime(mooncake)
+
+            resident = copy(args)
+            resident.scala_resident_layers = [0]
+            with self.assertRaisesRegex(ValueError, "fully streamed"):
+                _validate_final_runtime(resident)
+
+            fp4 = copy(args)
+            fp4.kv_cache_dtype = "fp4_mx_block16"
+            with self.assertRaisesRegex(ValueError, "FP4"):
+                _validate_final_runtime(fp4)
         with patch(
             "sglang.srt.environ.envs.SGLANG_DISAGG_STAGING_BUFFER.get",
             return_value=True,

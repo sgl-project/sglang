@@ -61,10 +61,14 @@ class TestScalaQuantizedKVPool(CustomTestCase):
             quant_method=_FakeQuantMethod(),
         )
         self.assertEqual(pool.layer_num, 16)
-        names = ("k_buffer", "v_buffer", "k_scale_buffer", "v_scale_buffer")
-        self.assertEqual(pool.scala_buffer_names(), names)
-        for name in names:
-            buffers = getattr(pool, name)
+        buffers_by_name = {
+            "k_buffer": pool.k_buffer,
+            "v_buffer": pool.v_buffer,
+            "k_scale_buffer": pool.k_scale_buffer,
+            "v_scale_buffer": pool.v_scale_buffer,
+        }
+        self.assertEqual(pool.scala_buffer_names(), tuple(buffers_by_name))
+        for name, buffers in buffers_by_name.items():
             self.assertEqual(len(buffers), 16)
             self.assertEqual(len({t.data_ptr() for t in buffers}), 2)
             self.assertEqual(buffers[0].dtype, torch.uint8)

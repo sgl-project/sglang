@@ -10,15 +10,6 @@ selects native pools and [`_init_scala_runtime`](../model_executor/model_runner.
 returns without installing hooks. Native admission and graph replay must not
 require a SCALA ledger, pinned SCALA buffers or JIT compilation of transfer ops.
 
-## Dependency notices
-
-SCALA uses existing dependencies without vendoring code. Retain the
-[repository license](../../../../LICENSE) and per-file SGLang, vLLM and
-NVIDIA notices. When redistributing builds, preserve the applicable notices
-for PyTorch, NumPy and msgspec (BSD-style), TVM FFI and DLPack (Apache-2.0),
-libnuma (LGPL-2.1), pytest (MIT), and any bundled components. CUDA and
-optional NIXL remain subject to their own terms.
-
 ## Follow one forward pass
 
 Paths below are relative to this directory unless marked as repo-root paths.

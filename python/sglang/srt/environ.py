@@ -563,8 +563,6 @@ class Envs:
     SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS = EnvInt(0)
     SGLANG_ENABLE_NVTX_SCHEDULER = EnvBool(False)
     # NVTX range per SCALA unit build; cudaProfilerStart at the first decode unit.
-    SGLANG_SCALA_ARENA_COUNT = EnvInt(2)
-    SGLANG_SCALA_MLA_ARENA_COUNT = EnvInt(2)
     SGLANG_SCALA_PROFILE_NVTX = EnvBool(False)
     SGLANG_SCALA_PROFILE_STOP_AFTER_UNITS = EnvInt(0)
     SGLANG_ENABLE_NVTX_OPERATIONS = EnvBool(False)
@@ -734,6 +732,10 @@ class Envs:
     # CUDA multicast mapping (MulticastAllGather). Without multicast the
     # gather stays an NCCL allgather.
     SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER = EnvBool(True)
+
+    # SCALA
+    SGLANG_SCALA_ARENA_COUNT = EnvInt(2)
+    SGLANG_SCALA_MLA_ARENA_COUNT = EnvInt(2)
 
     # Attention (aiter, ROCm): route NEXTN/EAGLE draft_extend through aiter
     # unified_attention instead of mha_batch_prefill. On by default for non-MLA
