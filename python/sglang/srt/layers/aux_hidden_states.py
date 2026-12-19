@@ -7,7 +7,14 @@ from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Union
 import torch
 
 if TYPE_CHECKING:
-    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_batch_info import (
+        ForwardBatch,
+        PPProxyTensors,
+    )
+
+# The pipeline-parallel proxy entry that carries a stage's DFLASH captures on
+# to the next stage, packed in layer order.
+PP_AUX_HIDDEN_STATES = "dspark_hidden_states"
 
 # Two representations coexist: models migrated to AuxHiddenStatePacker pass one
 # packed [tokens, K * hidden] tensor, the rest still pass a list of K tensors.
@@ -88,6 +95,11 @@ class AuxHiddenStatePacker:
     def __len__(self) -> int:
         return self._idx
 
+    def captured(self) -> torch.Tensor:
+        """The captures taken so far, packed; callers guard the empty case on
+        ``len()``."""
+        return self._buffer[..., : self._idx * self._feature_size]
+
     def finalize(self) -> torch.Tensor:
         """Return the packed buffer; callers guard the empty case on ``len()``."""
         if self._feature_size is None or self._idx != self._num_captures:
@@ -107,3 +119,75 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
     return torch.cat(aux_hidden_states, dim=-1)
+
+
+class RelaysDFlashCaptures:
+    """A DFLASH target whose pipeline stages relay their captures on to the
+    last stage, where the draft runs: its decoder's forward adopts the relayed
+    captures and sends its own on with them (``relays_dflash_captures``), and
+    ``set_dflash_layers_to_capture`` records how wide the relayed ones are."""
+
+    # Width of the captures this stage receives (``pp_relayed_aux_hidden_size``).
+    pp_proxy_dspark_hidden_size = 0
+
+    def get_pp_proxy_dspark_hidden_size(self) -> int:
+        """Read by the graph runners to size the proxy input they capture with."""
+        return self.pp_proxy_dspark_hidden_size
+
+
+def relays_dflash_captures(forward):
+    """Mark a decoder forward that adopts the captures of its earlier pipeline
+    stages and relays its own on with them. A subclass that overrides the
+    forward does not carry the mark."""
+    forward.relays_dflash_captures = True
+    return forward
+
+
+def target_relays_dflash_captures(model) -> bool:
+    """Whether ``model`` is a ``RelaysDFlashCaptures`` target whose decoder,
+    ``model.model``, runs a forward that relays."""
+    forward = getattr(type(getattr(model, "model", None)), "forward", None)
+    return isinstance(model, RelaysDFlashCaptures) and getattr(
+        forward, "relays_dflash_captures", False
+    )
+
+
+def adopt_pp_aux_hidden_states(
+    aux_hidden_states: AuxHiddenStateAccumulator,
+    pp_proxy_tensors: Optional[PPProxyTensors],
+    hidden_size: Optional[int] = None,
+) -> None:
+    """Start a pipeline stage's captures with those its earlier stages relayed.
+
+    ``hidden_size`` is the width of one capture, for a model whose stages hand
+    on a stream of another width."""
+    if pp_proxy_tensors is None or PP_AUX_HIDDEN_STATES not in pp_proxy_tensors.tensors:
+        return
+    if hidden_size is None:
+        hidden_size = pp_proxy_tensors["hidden_states"].shape[-1]
+    aux_hidden_states.extend(
+        pp_proxy_tensors[PP_AUX_HIDDEN_STATES].split(hidden_size, dim=-1)
+    )
+
+
+def relay_pp_aux_hidden_states(
+    proxy_tensors: PPProxyTensors, aux_hidden_states: AuxHiddenStateAccumulator
+) -> PPProxyTensors:
+    """Send a pipeline stage's captures on to the next stage with its output."""
+    if not len(aux_hidden_states):
+        return proxy_tensors
+    if isinstance(aux_hidden_states, AuxHiddenStatePacker):
+        # A slice of the packed buffer; the pipeline sends whole tensors.
+        packed = aux_hidden_states.captured().contiguous()
+    else:
+        packed = pack_aux_hidden_states(aux_hidden_states)
+    proxy_tensors.tensors[PP_AUX_HIDDEN_STATES] = packed
+    return proxy_tensors
+
+
+def pp_relayed_aux_hidden_size(
+    hidden_size: int, layers_to_capture: Iterable[int], start_layer: int
+) -> int:
+    """Width of the captures a pipeline stage receives from its earlier stages:
+    a layer captures its input, so those are the layers below ``start_layer``."""
+    return hidden_size * sum(layer < start_layer for layer in layers_to_capture)
