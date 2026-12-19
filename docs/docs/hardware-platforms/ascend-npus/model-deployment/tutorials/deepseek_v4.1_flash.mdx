@@ -158,7 +158,7 @@ profile on Linux after installing SGLang. Use the same CANN SDK, PyTorch and
 git clone https://github.com/sgl-project/sgl-kernel-npu.git
 cd sgl-kernel-npu
 git fetch origin refs/pull/1230/head
-git checkout --detach b7fc0297ddb7af88f4537c3b52c044dc4c30da7d
+git checkout --detach 82f080636a3538ee1e1c1f4a562cfcdba46825d7
 git submodule update --init --recursive
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 python3 -m pip install build
@@ -167,7 +167,7 @@ python3 -m pip install --force-reinstall --no-deps output/sgl_kernel_npu-*.whl
 ```
 
 Install the same wheel on each worker. In a fresh process with a visible 910B,
-[check the bindings](https://github.com/sgl-project/sgl-kernel-npu/blob/b7fc0297ddb7af88f4537c3b52c044dc4c30da7d/docs/build.md#native-int8-history-and-indexing-on-ascend-910b)
+[check the bindings](https://github.com/sgl-project/sgl-kernel-npu/blob/82f080636a3538ee1e1c1f4a562cfcdba46825d7/docs/build.md#native-int8-history-and-indexing-on-ascend-910b)
 before setting these variables on all prefill and decode workers.
 
 ```bash
