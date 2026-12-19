@@ -12,6 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import NoReturn
 
+from sglang.cli import catalog
 from sglang.cli.main import COOKBOOK_URL
 from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
 
@@ -28,6 +29,15 @@ NO_RECIPE_MESSAGE = (
 NO_MATCH_MESSAGE = (
     "The Cookbook has no command for {model} on {machine} (it has {available}); "
     "launching it with the default flags. To pick fewer GPUs, set {devices_env}."
+)
+NO_MODEL_MESSAGE = (
+    'The Cookbook has no model named {name}.{hint} Run "sglang list" to see '
+    'all Cookbook models, or launch another with "sglang serve org/name" '
+    'or "sglang serve --model-path MODEL".'
+)
+NO_QUANT_MESSAGE = (
+    "The Cookbook has no {quant} checkpoint matching {name} "
+    "(available: {available}{example})."
 )
 EDIT_PROMPT = (
     'Change a flag ("--port 8000"), remove one ("!--port"), '
@@ -81,6 +91,87 @@ def recipes_for_this_machine(model: str) -> list[dict]:
             )
         )
     return matching
+
+
+def try_resolve_model(name: str) -> tuple[str | None, str | None]:
+    if "/" in name or os.path.exists(name):
+        return name, None
+    models = catalog.load_models()
+    quants = catalog.known_quants(models)
+    named, quant, base_name = catalog.find(name=name, models=models, quants=quants)
+    if not named:
+        close = catalog.suggest(name=name, models=models)
+        cmds = " or ".join(f'"sglang serve {c}"' for c in close)
+        hint = f" Did you mean {cmds}?" if cmds else ""
+        return None, NO_MODEL_MESSAGE.format(name=name.strip() or '""', hint=hint)
+    hits = [m for m in named if quant is None or m.effective_quant(quants) == quant]
+    if not hits:
+        available = sorted(
+            {q for m in named if (q := m.effective_quant(quants)) is not None}
+        )
+        example = (
+            f'; e.g. "sglang serve {base_name}:{available[0]}"' if available else ""
+        )
+        return None, NO_QUANT_MESSAGE.format(
+            quant=quant,
+            name=name.strip(),
+            available=", ".join(available) or "none listed",
+            example=example,
+        )
+
+    device_name, gpus = _detect_gpus()
+    hardware = _hardware_ids(device_name)
+    model, *others = catalog.pick(
+        base_name=base_name, models=hits, hardware=hardware, gpus=gpus
+    )
+    model_quant = model.effective_quant(quants)
+    label = model.path if model_quant is None else f"{model.path} ({model_quant})"
+    if others:
+        also = (
+            f" Also matching: {', '.join(m.path for m in others)} "
+            f'(e.g. "sglang serve {others[0].path}").'
+        )
+    else:
+        also = ""
+    _log(f"Model: {label}.{also}")
+    hit_quants = {q for m in hits if (q := m.effective_quant(quants)) is not None}
+    if quant is None and model_quant is not None and len(hit_quants) > 1:
+        machine = (
+            f" for {gpus}x {device_name}"
+            if gpus and model.has_recipe(hardware, gpus)
+            else ""
+        )
+        other_quants = sorted(
+            {
+                q
+                for m in others
+                if (q := m.effective_quant(quants)) is not None and q != model_quant
+            }
+        )
+        if other_quants:
+            hint = (
+                f" (also available: {', '.join(other_quants)}; "
+                f'e.g. "sglang serve {base_name}:{other_quants[0]}", '
+                f'or "sglang list {base_name}" to view all)'
+            )
+        elif others:
+            hint = f' (run "sglang list {base_name}" to view all)'
+        else:
+            hint = ""
+        _log(
+            f"Auto-selected Cookbook default quantization: "
+            f"{model_quant}{machine}{hint}."
+        )
+    return model.path, None
+
+
+def resolve_model(name: str) -> str:
+    resolved, error = try_resolve_model(name)
+    if error is not None:
+        _log(error)
+        raise SystemExit(1)
+    assert resolved is not None
+    return resolved
 
 
 def run_guide(model: str, recipes: list[dict], dry_run: bool) -> None:
@@ -263,6 +354,8 @@ def _is_terminal() -> bool:
 
 
 def _load_recipes(model: str) -> list[dict]:
+    if "/" not in model:
+        return []
     path = (
         resources.files("sglang.cli") / "_commands" / f"{model.replace('/', '--')}.json"
     )
