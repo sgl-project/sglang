@@ -3358,6 +3358,11 @@ class KVCacheConfigurator:
     def _dflash_draft_kv_ring_bytes(self) -> int:
         if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
             return 0
+        # On pipelined prefills only the last PP stage hosts the DFLASH draft
+        # worker and allocates its KV ring (mirrors dflash_worker_v2._hosts_draft).
+        pp_group = getattr(self, "pp_group", None)
+        if pp_group is not None and not getattr(pp_group, "is_last_rank", True):
+            return 0
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
         )
