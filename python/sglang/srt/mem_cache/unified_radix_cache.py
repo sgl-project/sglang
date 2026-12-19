@@ -623,6 +623,9 @@ class UnifiedRadixCache(BasePrefixCache):
         for event in self._backup_copy_events:
             event.synchronize()
         self._backup_copy_events = []
+        for ack in getattr(self, "_fenced_write_acks", ()):
+            if ack.finish_event is not None:
+                ack.finish_event.synchronize()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -5303,6 +5306,8 @@ class UnifiedRadixCache(BasePrefixCache):
             if current_stream is not None:
                 current_stream.wait_event(ack.finish_event)
             cc.write_fence_stream.wait_event(ack.finish_event)
+            if hasattr(self.token_to_kv_pool_allocator, "clear_backup_event"):
+                self.token_to_kv_pool_allocator.clear_backup_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
                     self._finish_write_through_ack(ack_id)
