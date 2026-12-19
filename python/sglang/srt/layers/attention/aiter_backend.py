@@ -681,6 +681,23 @@ def _build_paged_kv_view(
     return page_indptr.to(device), page_ids, last_page_len.to(device)
 
 
+# aiter's HIP paged_attention_ragged decode (csrc/cpp_itfs/pa/pa_kernels.cuh) walks
+# the head dim in whole 16-wide chunks per warp for the output
+# (``VHELOOP = HEAD_SIZE / 16 / NWARPS``) and in ``QKHE_PER_FETCH`` chunks for the
+# scores (``QKHELOOP = HEAD_SIZE_PER_LOOP / QKHE_PER_FETCH``). Both are integer
+# divisions and NWARPS is 4 (NUM_THREADS 256, WARP_SIZE 64) on gfx9, so only head
+# dims that are multiples of 64 are fully written; the tail is dropped silently.
+_PAGED_RAGGED_HEAD_DIM_MULTIPLE = 64
+
+
+def _paged_ragged_covers_head_dim(head_dim: int, v_head_dim: int) -> bool:
+    """Whether aiter's paged_attention_ragged decode writes every head dim."""
+    return (
+        head_dim % _PAGED_RAGGED_HEAD_DIM_MULTIPLE == 0
+        and v_head_dim % _PAGED_RAGGED_HEAD_DIM_MULTIPLE == 0
+    )
+
+
 def _paged_prefill_asm_supports_gqa(num_q_heads: int, num_kv_heads: int) -> bool:
     """aiter's asm paged-varlen guard takes only a power-of-two GQA ratio."""
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
@@ -1030,16 +1047,30 @@ class AiterAttnBackend(AttentionBackend):
             self.use_triton_unified_attention = get_bool_env_var(
                 "SGLANG_USE_AITER_UNIFIED_ATTN"
             )
+        self._force_unified_attention_for_head_dim()
         # Deterministic mode allows aiter decode only for the paged_attention_ragged
         # path and aiter prefill only for the batch prefill path; the unified-attention
         # and 5D-pool kernels are not verified batch-invariant.
         if get_exec().deterministic.enable_deterministic_inference and (
             self.use_triton_unified_attention or self.kv_cache_is_vectorized_5d
         ):
+            if self.head_dim_forces_unified_attention:
+                why = (
+                    f"head_dim {self.head_dim} (v_head_dim {self.v_head_dim}) is "
+                    f"not a multiple of {_PAGED_RAGGED_HEAD_DIM_MULTIPLE}, which "
+                    "aiter's paged_attention_ragged decode requires, so decode is "
+                    "forced onto unified_attention"
+                )
+            elif self.use_triton_unified_attention:
+                why = (
+                    "SGLANG_USE_AITER_UNIFIED_ATTN or sliding-window attention "
+                    "selects unified_attention"
+                )
+            else:
+                why = "the KV cache uses a vectorized 5D layout"
             raise ValueError(
                 "Deterministic inference supports aiter attention only with the "
-                "default paged KV cache: not with sliding-window models, "
-                "SGLANG_USE_AITER_UNIFIED_ATTN or a vectorized 5D KV cache layout."
+                f"default paged KV cache and its paged decode kernel: {why}."
             )
 
         # Deterministic mode: AITER batch prefill's output depends on max_seqlen_q (it
@@ -3044,6 +3075,26 @@ class AiterAttnBackend(AttentionBackend):
             kv_lens_sum=None,
             batch_size=bs,
         )
+
+    def _force_unified_attention_for_head_dim(self) -> None:
+        """Decode head dims that paged_attention_ragged cannot cover on unified_attention."""
+        self.head_dim_forces_unified_attention = (
+            not self.use_mla
+            and not self.kv_cache_is_vectorized_5d
+            and not _paged_ragged_covers_head_dim(self.head_dim, self.v_head_dim)
+        )
+        if not self.head_dim_forces_unified_attention:
+            return
+        if not self.use_triton_unified_attention:
+            logger.info(
+                "Aiter decode uses unified_attention: head_dim %d (v_head_dim %d) "
+                "is not a multiple of %d, which aiter's paged_attention_ragged "
+                "decode requires.",
+                self.head_dim,
+                self.v_head_dim,
+                _PAGED_RAGGED_HEAD_DIM_MULTIPLE,
+            )
+        self.use_triton_unified_attention = True
 
     def _uses_paged_ragged_decode(self) -> bool:
         """Whether forward_decode runs paged_attention_ragged, the only reader of
