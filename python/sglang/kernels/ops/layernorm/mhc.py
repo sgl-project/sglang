@@ -64,6 +64,10 @@ def _try_aiter_mhc_pre(
 
     try:
         from aiter.ops.mhc import mhc_pre as aiter_mhc_pre
+
+        from sglang.kernels.ops.layernorm import mhc_gfx942
+
+        mhc_gfx942.install()
     except Exception as err:
         logger.warning("AITER mHC pre is unavailable, falling back: %s", err)
         _AITER_MHC_RUNTIME_DISABLED = True
