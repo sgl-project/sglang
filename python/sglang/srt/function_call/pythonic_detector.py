@@ -129,7 +129,7 @@ class PythonicDetector(BaseFormatDetector):
     def _find_matching_bracket(self, buffer: str, start: int) -> int:
         """
         Find the matching closing bracket for the opening bracket at start position.
-        Properly handles nested brackets.
+        Properly handles nested brackets and brackets inside string literals.
 
         Args:
             buffer: The text buffer to search in
@@ -139,13 +139,34 @@ class PythonicDetector(BaseFormatDetector):
             Position of the matching closing bracket ']', or -1 if not found
         """
         bracket_count = 0
-        for i in range(start, len(buffer)):
-            if buffer[i] == "[":
+        quote: str | None = None
+        i = start
+        n = len(buffer)
+        while i < n:
+            ch = buffer[i]
+            if quote is not None:
+                if ch == "\\":
+                    i += 2
+                    continue
+                if buffer.startswith(quote, i):
+                    i += len(quote)
+                    quote = None
+                    continue
+            elif ch in ("'", '"'):
+                quote = (
+                    buffer[i : i + 3]
+                    if buffer[i : i + 3] in ('"""', "'''")
+                    else ch
+                )
+                i += len(quote)
+                continue
+            elif ch == "[":
                 bracket_count += 1
-            elif buffer[i] == "]":
+            elif ch == "]":
                 bracket_count -= 1
                 if bracket_count == 0:
                     return i
+            i += 1
         return -1  # No matching bracket found
 
     def _strip_and_split_buffer(self, buffer: str) -> tuple[str, str]:
