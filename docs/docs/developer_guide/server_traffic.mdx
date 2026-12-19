@@ -208,7 +208,7 @@ python3 -m sglang.benchmark.server_traffic \
 
 - `--output-file FILE.jsonl`: append JSONL results to file; auto-named if unspecified
 - `--output-details`: include per-request arrays (generated texts, errors, ttfts, itls, input/output lens)
-- `--extra-request-body '&#123;"top_p":0.9,"temperature":0.6&#125;'`: merged into payload (sampling params, etc.)
+- `--extra-request-body '{"top_p":0.9,"temperature":0.6}'`: merged into payload (sampling params, etc.)
 - `--disable-ignore-eos`: pass through EOS behavior (varies by backend)
 - `--warmup-requests N`: run warmup requests with short output first (default 1)
 - `--flush-cache`: call `/flush_cache` (sglang) before main run

@@ -446,6 +446,7 @@ class BreakableCUDAGraphCapture:
         stream: torch.Stream | None = None,
         capture_error_mode: str = "global",
         segment_capture: Optional[Callable[..., AbstractContextManager]] = None,
+        segment_graph_factory: Optional[Callable[[], Any]] = None,
         *,
         flush_cache: bool = False,
     ):
@@ -469,6 +470,8 @@ class BreakableCUDAGraphCapture:
         self._current_graph = None
         self._current_graph_needs_instantiate = False
         self._arc_capture_ctx = None
+        # Makes each segment's graph on the plain path; None: the device graph class.
+        self._segment_graph_factory = segment_graph_factory
 
     def __enter__(self):
         # A reset graph needs both allocators to drop its drained pool. On a
@@ -536,6 +539,9 @@ class BreakableCUDAGraphCapture:
             except TypeError:
                 graph = graph_cls()
                 self._current_graph_needs_instantiate = False
+        elif self._segment_graph_factory is not None:
+            graph = self._segment_graph_factory()
+            self._current_graph_needs_instantiate = False
         else:
             graph = graph_cls()
             self._current_graph_needs_instantiate = False
