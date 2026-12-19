@@ -2416,12 +2416,14 @@ def test_qsa_triton_empty_rows_and_all_masked_tiles_are_finite():
     assert torch.isfinite(out_ck).all()
     assert torch.equal(out_ck[1], torch.zeros_like(out_ck[1]))
 
+    indices_pf = torch.full((2, topk), -1, dtype=torch.int32, device=device)
+    indices_pf[0, 0] = 0
     out_pf = sparse_gqa_fwd_interface_triton(
         q[:2],
         k[:2],
         v[:2],
         2,
-        indices_all_neg,
+        indices_pf,
         torch.tensor([0, 2], dtype=torch.int32, device=device),
         scale,
     )
