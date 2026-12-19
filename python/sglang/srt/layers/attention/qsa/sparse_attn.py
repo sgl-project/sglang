@@ -118,7 +118,7 @@ def _sparse_gqa_prefill(
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = tl.where(normalizer[:, None] > 0, accumulator / normalizer[:, None], 0.0)
     tl.store(
         out
         + query * so_m
@@ -275,7 +275,7 @@ def _sparse_gqa_chunk_prefill(
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
-    output = accumulator / normalizer[:, None]
+    output = tl.where(normalizer[:, None] > 0, accumulator / normalizer[:, None], 0.0)
     tl.store(
         out
         + query * so_m
