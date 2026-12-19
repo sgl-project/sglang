@@ -241,11 +241,45 @@ class PrefillCPBCGInput:
         raw_tokens = int(forward_batch.extend_num_tokens)
         global_positions = forward_batch.positions[:raw_tokens]
         is_first_pp_rank = runner.model_runner.pp_group.is_first_rank
-        if is_first_pp_rank:
+        model = runner.model_runner.model
+        prepare_cp_inputs = getattr(model, "prepare_cp_inputs", None)
+        if (
+            not capture
+            and forward_batch.contains_mm_inputs()
+            and callable(prepare_cp_inputs)
+        ):
+            saved_input_ids = forward_batch.input_ids
+            saved_positions = forward_batch.positions
+            saved_input_embeds = forward_batch.input_embeds
+            try:
+                # Slice to live global tokens so multimodal embedding injection
+                # and placeholder ID normalization operate on exact unpadded
+                # extents while mutating static_forward_batch.input_ids[:raw_tokens]
+                # in place for downstream interleave ID reads.
+                forward_batch.input_ids = saved_input_ids[:raw_tokens]
+                forward_batch.positions = global_positions
+                forward_batch.input_embeds = None
+                global_input_embeds, prepared_positions, _ = prepare_cp_inputs(
+                    forward_batch
+                )
+            finally:
+                forward_batch.input_ids = saved_input_ids
+                forward_batch.positions = saved_positions
+                forward_batch.input_embeds = saved_input_embeds
+            if prepared_positions is not None:
+                global_positions = prepared_positions[:raw_tokens]
+            if global_input_embeds is not None:
+                local_input_embeds, local_positions = cp_split_before_forward(
+                    global_input_embeds,
+                    global_positions,
+                    forward_batch,
+                )
+            else:
+                local_input_embeds = None
+                local_positions = cp_shard_position_ids(global_positions, forward_batch)
+        elif is_first_pp_rank:
             global_input_ids = forward_batch.input_ids[:raw_tokens]
-            global_input_embeds = runner.model_runner.model.get_input_embeddings()(
-                global_input_ids
-            )
+            global_input_embeds = model.get_input_embeddings()(global_input_ids)
             local_input_embeds, local_positions = cp_split_before_forward(
                 global_input_embeds,
                 global_positions,
@@ -361,10 +395,20 @@ def execute_prefill_cp_bcg(
             hidden_states, hidden_states_before_norm = hidden_states
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        logits_inputs = CPLogitsInputs(forward_batch.input_ids, forward_batch)
+        if (
+            static_forward_batch.mm_input_embeds is not None
+            and forward_batch.mm_input_embeds is None
+        ):
+            forward_batch.mm_input_embeds = static_forward_batch.mm_input_embeds
+        logits_input_ids = (
+            static_forward_batch.input_ids[:raw_num_tokens]
+            if forward_batch.contains_mm_inputs()
+            else forward_batch.input_ids
+        )
+        logits_inputs = CPLogitsInputs(logits_input_ids, forward_batch)
         if isinstance(model, CPBoundedTailLogits):
             logits_inputs = model.prepare_cp_logits_inputs(
-                forward_batch.input_ids, forward_batch
+                logits_input_ids, forward_batch
             )
 
         output = model.logits_processor(

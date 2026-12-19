@@ -1753,10 +1753,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if getattr(self, "enable_cp_bcg_capture", False):
             if not is_cp_active(forward_batch):
                 return False
-            # CP BCG embeds tokens before replay. Image spans need the vision
-            # encoder and ID normalization performed by the eager CP runner.
+            # CP BCG embeds tokens before replay. Models without prepare_cp_inputs
+            # (such as DSV4.1's vision path) still need the eager CP runner for
+            # vision encoding and image ID normalization.
             if (
                 getattr(self.model_runner.model, "vision", None) is not None
+                and not callable(
+                    getattr(self.model_runner.model, "prepare_cp_inputs", None)
+                )
                 and forward_batch.mm_inputs is not None
                 and any(item is not None for item in forward_batch.mm_inputs)
             ):
