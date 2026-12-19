@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
+from sglang.kernels.ops.gemm import tlx as tlx_gemm
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed import (
     divide,
@@ -44,13 +45,181 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
 from sglang.multimodal_gen.runtime.utils.weight_attrs import set_weight_attrs
+from sglang.srt.environ import envs as srt_envs
 from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
 from sglang.srt.utils import cpu_has_amx_support, use_intel_amx_backend
+from sglang.srt.utils.device import is_gfx1250_supported
 
 logger = init_logger(__name__)
 
 IS_AMP_SUPPORTED = current_platform.is_amp_supported()
 USE_CPU_AMX = current_platform.is_cpu() and cpu_has_amx_support()
+_USE_TLX_GEMM = (
+    srt_envs.SGLANG_USE_TLX_GEMM.get()
+    and current_platform.is_rocm()
+    and is_gfx1250_supported()
+)
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_linear",
+    fake_impl=lambda x, weight: x.new_empty(*x.shape[:-1], weight.shape[0]),
+)
+def _tlx_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return tlx_gemm.linear(x, weight, use_gfx1250=True)
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_image_qkv",
+    fake_impl=lambda x, wq, wk, wv, stream_k=True, split_tail=False: tuple(
+        x.new_empty(*x.shape[:-1], weight.shape[0]) for weight in (wq, wk, wv)
+    ),
+)
+def _tlx_image_qkv(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    stream_k: bool = True,
+    split_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_image_qkv(
+        x, (wq, wk, wv), stream_k=stream_k, split_tail=split_tail
+    )
+
+
+def try_tlx_image_qkv(x, layers):
+    """Bounded image-QKV experiment on plain TP=1 BF16 projections."""
+    if (
+        not _USE_TLX_GEMM
+        or len(layers) != 3
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or x.ndim < 2
+        or x.shape[-1] != 6144
+        or x.numel() != 3600 * 6144
+    ):
+        return None
+    for layer in layers:
+        if (
+            type(layer) is not ColumnParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or layer.gather_output
+            or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or layer.weight.shape != (6144, 6144)
+        ):
+            return None
+    return _tlx_image_qkv(
+        x, *(layer.weight for layer in layers), stream_k=False, split_tail=True
+    )
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_ff_input",
+    fake_impl=lambda image, text, wi, wt: (
+        image.new_empty(*image.shape[:-1], wi.shape[0]),
+        text.new_empty(*text.shape[:-1], wt.shape[0]),
+    ),
+)
+def _tlx_ff_input(
+    image: torch.Tensor, text: torch.Tensor, wi: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_ff_input(image, text, wi, wt)
+
+
+def can_tlx_ff_input(image, text, image_layer, text_layer):
+    """Restrict paired FF inputs to plain, inference-only TP1 BF16 layers."""
+    if (
+        not _USE_TLX_GEMM
+        or torch.is_grad_enabled()
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+    ):
+        return False
+    for x, layer, rows in ((image, image_layer, 3600), (text, text_layer, 512)):
+        if (
+            not isinstance(x, torch.Tensor)
+            or type(layer) is not MergedColumnParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or layer.gather_output
+            or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or x.numel() != rows * 6144
+            or layer.weight.shape != (36864, 6144)
+        ):
+            return False
+    return True
+
+
+def try_tlx_ff_input(image, text, image_layer, text_layer):
+    if not can_tlx_ff_input(image, text, image_layer, text_layer):
+        return None
+    return _tlx_ff_input(image, text, image_layer.weight, text_layer.weight)
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_grouped_output",
+    fake_impl=lambda image, text, wi, wt, block_m=256, stream_k=True, split_tail=False: (
+        image.new_empty(*image.shape[:-1], wi.shape[0]),
+        text.new_empty(*text.shape[:-1], wt.shape[0]),
+    ),
+)
+def _tlx_grouped_output(
+    image: torch.Tensor,
+    text: torch.Tensor,
+    wi: torch.Tensor,
+    wt: torch.Tensor,
+    block_m: int = 256,
+    stream_k: bool = True,
+    split_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_output(
+        image, text, wi, wt, block_m=block_m, stream_k=stream_k, split_tail=split_tail
+    )
+
+
+def try_tlx_grouped_output(image, text, image_layer, text_layer):
+    if (
+        not _USE_TLX_GEMM
+        or torch.is_grad_enabled()
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+    ):
+        return None
+    for x, layer, rows in ((image, image_layer, 3600), (text, text_layer, 512)):
+        if (
+            not isinstance(x, torch.Tensor)
+            or type(layer) is not RowParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or not layer.input_is_parallel
+            or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or x.shape[-1] not in (6144, 18432)
+            or x.numel() != rows * x.shape[-1]
+            or layer.weight.shape != (6144, x.shape[-1])
+        ):
+            return None
+    if image.shape[-1] != text.shape[-1] or image.device != text.device:
+        return None
+    return _tlx_grouped_output(image, text, image_layer.weight, text_layer.weight)
+
+
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
@@ -373,6 +542,9 @@ def apply_unquantized_linear(
             weight.to(torch.float32),
             None if bias is None else bias.to(torch.float32),
         ).to(x.dtype)
+
+    if _USE_TLX_GEMM and bias is None and tlx_gemm.gfx1250_mm_supported(x, weight):
+        return _tlx_linear(x, weight)
 
     if _use_flydsl_linear(x, weight, bias):
         return _flydsl_linear(x, weight, bias)

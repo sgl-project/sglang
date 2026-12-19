@@ -762,8 +762,13 @@ PY
 # -----------------------
 # Build Mooncake
 ENV PATH=$PATH:/usr/local/go/bin
+# Match the toolchain required by the pinned Mooncake etcd module.
+ARG MOONCAKE_GO_VERSION="1.26.10"
+# Optional workaround for hosts whose Go HTTP/2 downloads stall.
+ARG MOONCAKE_GODEBUG=""
 
 RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
+     export GODEBUG="${MOONCAKE_GODEBUG}"; \
      apt update && apt install -y zip unzip wget && \
      apt install -y gcc make libtool autoconf  librdmacm-dev rdmacm-utils infiniband-diags ibverbs-utils perftest ethtool  libibverbs-dev rdma-core && \
      apt install -y openssh-server openmpi-bin openmpi-common libopenmpi-dev && \
@@ -773,9 +778,9 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
      git submodule update --init --recursive && \
      bash dependencies.sh -y && \
      rm -rf /usr/local/go && \
-     wget https://go.dev/dl/go1.22.2.linux-amd64.tar.gz && \
-     tar -C /usr/local -xzf go1.22.2.linux-amd64.tar.gz && \
-     rm go1.22.2.linux-amd64.tar.gz && \
+     wget https://go.dev/dl/go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
+     tar -C /usr/local -xzf go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
+     rm go${MOONCAKE_GO_VERSION}.linux-amd64.tar.gz && \
      mkdir -p build && \
      cd build && \
      cmake .. -DUSE_HIP=ON -DUSE_ETCD=ON -DENABLE_MULTI_PROTOCOL=ON -DWITH_STORE=ON -DBUILD_UNIT_TESTS=OFF && \
@@ -784,6 +789,8 @@ RUN if [ "$BUILD_MOONCAKE" = "1" ]; then \
 
 # -----------------------
 # Build SGLang
+ARG MAX_JOBS=16
+ENV MAX_JOBS=${MAX_JOBS} CMAKE_BUILD_PARALLEL_LEVEL=${MAX_JOBS}
 ARG BUILD_TYPE=all
 
 # Set version for setuptools_scm if provided (for nightly builds). Only pass in the SGLang
@@ -1236,11 +1243,11 @@ RUN if [ "${BUILD_ROCPROFILER:-0}" = "1" ]; then \
         PKG_CONFIG_PATH="${SYSDEPS}/lib/pkgconfig" cmake -S projects/rocr-runtime -B /tmp/rocr-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${ROCM_HOME};${SYSDEPS}" \
             -DLIBELF_INCLUDE_DIRS="${SYSDEPS}/include" -DLIBELF_LIBRARIES="${SYSDEPS}/lib/libelf.so"; \
-        cmake --build /tmp/rocr-build --parallel "$(nproc)"; \
-        cmake -S projects/rocprofiler-sdk -B /tmp/rocprofiler-sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${ROCM_HOME}" -DROCPROFILER_BUILD_TESTS=OFF \
+        cmake --build /tmp/rocr-build --parallel "${MAX_JOBS}"; \
+        PKG_CONFIG_PATH="${SYSDEPS}/lib/pkgconfig" cmake -S projects/rocprofiler-sdk -B /tmp/rocprofiler-sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${ROCM_HOME};${SYSDEPS}" -DROCPROFILER_BUILD_TESTS=OFF \
             -DROCPROFILER_BUILD_SAMPLES=OFF -DROCPROFILER_BUILD_DOCS=OFF; \
-        cmake --build /tmp/rocprofiler-sdk-build --parallel "$(nproc)"; \
+        CPATH="${SYSDEPS}/include${CPATH:+:$CPATH}" cmake --build /tmp/rocprofiler-sdk-build --parallel "${MAX_JOBS}"; \
         for spec in libhsa-runtime64:/tmp/rocr-build librocprofiler-sdk:/tmp/rocprofiler-sdk-build; do \
             lib="${spec%%:*}"; build="${spec#*:}"; \
             cp -L "$(find "$build" -name "$lib.so.1" -path '*/lib/*' | head -1)" "/tmp/$lib.so.1"; \
@@ -1394,10 +1401,9 @@ RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c
 # tests are also copied to /sgl-workspace/utlx: triton-ext lists uTLX as
 # disabled, so its conftest.py skips them in the checkout.
 ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
-# triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
-# aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
-# (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
-ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
+# Includes AMD descriptor construction, update typing and allocation-aware
+# layout assignment (triton-lang/triton-ext#220, #221 and #222).
+ARG UTLX_COMMIT="c3bfc0538e64ff80900128fb27f54dcee88985f6"
 RUN if [ "${BUILD_UTLX}" = "1" ]; then \
         echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
         cd /sgl-workspace/triton-custom \
