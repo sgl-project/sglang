@@ -4140,6 +4140,95 @@ class _LowRatioStub(LowRatioCompressAscendBackendMixin):
     pass
 
 
+class TestDSV41LayerLengths(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.backend = _methods_backend()
+        self.fm = _fm(self.backend)
+        self.fm.c2_index_page_table = torch.zeros(3, 2, dtype=torch.int32)
+        self.fm.actual_seq_lengths_q_pa = torch.arange(4, dtype=torch.int32)
+        self.fm.actual_seq_lengths_kv = torch.tensor([129, 256, 1], dtype=torch.int32)
+        self.batch = _fb(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=torch.tensor([123, 250, 0], dtype=torch.int64),
+            batch_size=3,
+        )
+        self.parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1)
+        parallel = patch.object(dsv4, "get_parallel", return_value=self.parallel)
+        parallel.start()
+        self.addCleanup(parallel.stop)
+
+    def test_verify_index_and_attention_share_final_lengths(self):
+        with patch.object(dsv4, "is_npu_arch35", return_value=False):
+            self.backend.init_forward_metadata_in_graph(self.batch)
+        index = self.backend._dsv41_a3_index_kwargs(self.batch, 2)
+        attention = self.backend._dsv41_a3_attention_kwargs(self.batch, 2)
+        self.assertIs(index["seqused_k"], attention["seqused_cmp_kv"])
+        self.assertIs(index["cmp_residual_k"], attention["cmp_residual_kv"])
+        self.assertEqual(index["seqused_k"].tolist(), [64, 128, 0])
+        self.assertEqual(index["cmp_residual_k"].tolist(), [1, 0, 1])
+        window = self.backend._dsv41_a3_attention_kwargs(self.batch, 0)
+        self.assertIsNone(window["seqused_cmp_kv"])
+        self.assertIsNone(window["cmp_residual_kv"])
+        unit = self.backend._dsv41_a3_attention_kwargs(self.batch, 1)
+        self.assertIs(unit["seqused_cmp_kv"], window["seqused_ori_kv"])
+        self.assertIsNone(unit["cmp_residual_kv"])
+
+    def test_new_forward_refreshes_same_storage_and_smaller_batch(self):
+        self.batch.forward_mode = ForwardMode.DECODE
+        for values, size in [([127, 128, 129], 3), ([0, 0, 0], 3), ([257, 0, 0], 1)]:
+            self.batch.seq_lens.copy_(torch.tensor(values))
+            self.batch.seq_lens = self.batch.seq_lens[:size]
+            self.batch.batch_size = size
+            with patch.object(dsv4, "is_npu_arch35", return_value=False):
+                self.backend._prepare_dsv41_layer_lengths(self.batch)
+            result = self.backend._dsv41_a3_attention_kwargs(self.batch, 2)
+            expected = self.batch.seq_lens.int()
+            torch.testing.assert_close(result["seqused_cmp_kv"], expected // 2)
+            torch.testing.assert_close(result["cmp_residual_kv"], expected % 2)
+
+    def test_schedule_probe_bypasses_layer_inputs(self):
+        with patch.object(dsv4, "is_npu_arch35", return_value=False):
+            self.backend._prepare_dsv41_layer_lengths(self.batch)
+        probe = SimpleNamespace(
+            actual_seq_lengths_kv=torch.tensor([6, 13]),
+            actual_seq_lengths_q_pa=torch.tensor([0, 3, 6]),
+        )
+        result = self.backend._dsv41_a3_attention_kwargs(self.batch, 2, metadata=probe)
+        self.assertEqual(result["seqused_cmp_kv"].tolist(), [3, 6])
+        self.assertEqual(result["cmp_residual_kv"].tolist(), [0, 1])
+
+    def test_qli_preserves_verify_source_and_ragged_layout(self):
+        self.batch.ragged_verify_layout = SimpleNamespace(bs=3)
+        self.fm.seq_lens_cpu_int = torch.tensor([126, 255, 0], dtype=torch.int32)
+        with patch.object(dsv4, "is_npu_arch35", return_value=True):
+            self.backend._prepare_dsv41_layer_lengths(self.batch)
+        compressed, residual = self.backend._dsv41_index_lengths(self.batch, 2)
+        self.assertEqual(compressed.tolist(), [63, 127, 0])
+        self.assertEqual(residual.tolist(), [0, 1, 0])
+        self.assertIs(compressed, self.backend._dsv41_index_lengths(self.batch, 2)[0])
+        self.fm.seq_lens_cpu_int = None
+        with patch.object(dsv4, "is_npu_arch35", return_value=True):
+            self.backend.init_forward_metadata_in_graph(self.batch)
+        self.assertEqual(
+            self.backend._dsv41_index_lengths(self.batch, 2)[0].tolist(), [64, 128, 0]
+        )
+
+    def test_cp_extend_and_idle_do_not_reuse_lengths(self):
+        for mode, cp_size, dcp_size in [
+            (ForwardMode.DECODE, 2, 1),
+            (ForwardMode.TARGET_VERIFY, 1, 2),
+            (ForwardMode.EXTEND, 1, 1),
+            (ForwardMode.IDLE, 1, 1),
+        ]:
+            self.fm.dsv41_layer_lengths = {2: (None, None, None)}
+            self.batch.forward_mode = mode
+            self.parallel.attn_cp_size = cp_size
+            self.parallel.attn_dcp_size = dcp_size
+            self.backend._prepare_dsv41_layer_lengths(self.batch)
+            self.assertIsNone(self.fm.dsv41_layer_lengths)
+
+
 class TestDSV41A3KwargsHelpers(CustomTestCase):
     def test_a3_kv_lengths_verify_vs_decode(self):
         backend = _LowRatioStub()
