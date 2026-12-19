@@ -65,6 +65,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import (
     get_context,
+    get_memory,
     get_parallel,
     publish,
     reset_context,
@@ -1373,6 +1374,116 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_not_called()
         self.assertTrue(req.pending_bootstrap)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+
+    def pp_parked_sends_on_transfer_info(self, pp_size=2):
+        """Every stage holds the same parked request whose last send it built at
+        prefill end (SGLANG_PP_PD_SEND_ON_TRANSFER_INFO), with the chunks each
+        stage's manager queues for its transfer worker."""
+        stages = self.pp_stages(pp_size)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        receiver = self.receiver(stages=stages)
+        self.flush()
+        puts = [self.transfer_queue_puts(mgr) for mgr in stages]
+        schedulers = self.pp_parked_schedulers(senders)
+        reqs = [scheduler.disagg_prefill_transfer_queue[0] for scheduler in schedulers]
+        for scheduler, req in zip(schedulers, reqs):
+            req.origin_input_ids = [1, 2]
+            req.metadata_buffer_index = 0
+            req.time_stats = Mock()
+            scheduler.token_to_kv_pool_allocator = SimpleNamespace(page_size=1)
+            scheduler.disagg_prefill_bootstrap_queue.readiness_pacer = None
+            scheduler.disagg_pp_send_on_transfer_info = True
+            scheduler.send_kv = Mock(
+                side_effect=lambda r: r.disagg_kv_sender.send(
+                    np.arange(len(r.origin_input_ids), dtype=np.int32)
+                )
+            )
+            with get_parallel().override(pp_size=pp_size):
+                self.assertTrue(scheduler._can_send_kv_on_transfer_info())
+            scheduler.send_kv_on_transfer_info(req)
+        for sender in senders:
+            sender.signal_decode_readiness()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        for stage_puts in puts:
+            self.assertEqual(stage_puts, [])
+        return stages, puts, schedulers, reqs
+
+    def test_pp_parked_send_on_transfer_info_leaves_with_each_stages_info(self):
+        """Each stage's held send is queued when that stage's transfer info
+        arrives, before any consensus; the consensus then only finishes the
+        bookkeeping, on every stage at once, and sends nothing more."""
+        stages, puts, schedulers, reqs = self.pp_parked_sends_on_transfer_info()
+        # Decode's destinations reach the last stage first.
+        self.receive_on_bootstrap_thread(stages[1], TRANSFER_INFO)
+        [(chunk, thread)] = puts[1]
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIsNot(thread, threading.current_thread())
+        self.assertEqual(puts[0], [])
+        self.wait_until(
+            lambda: (
+                stages[0].request_status.collect(1)
+                == [KVPoll.Bootstrapping, KVPoll.WaitingForInput]
+            )
+        )
+        # Stage 0 still bootstraps: the consensus keeps the request parked.
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            self.assertTrue(req.pending_bootstrap)
+            scheduler.disagg_prefill_bootstrap_queue.finalize_bootstrap.assert_not_called()
+        self.receive_on_bootstrap_thread(stages[0], TRANSFER_INFO)
+        [(chunk, _)] = puts[0]
+        self.assertTrue(chunk.is_last_chunk)
+        self.wait_until(
+            lambda: (
+                stages[0].request_status.collect(1)
+                == [KVPoll.WaitingForInput, KVPoll.WaitingForInput]
+            )
+        )
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            self.assertFalse(req.pending_bootstrap)
+            req.time_stats.set_bootstrap_done_time.assert_called_once_with()
+            # Only the build at prefill end sent; finalizing would re-init the
+            # sender behind the queued send.
+            scheduler.send_kv.assert_called_once_with(req)
+            scheduler.disagg_prefill_bootstrap_queue.finalize_bootstrap.assert_not_called()
+            scheduler.handle_bootstrap_failure.assert_not_called()
+            self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+            self.assertEqual(scheduler.disagg_pp_parked_sends_resolved, 1)
+        self.assertEqual([len(stage_puts) for stage_puts in puts], [1, 1])
+
+    def test_pp_parked_send_on_transfer_info_failure_concludes_as_a_transfer(self):
+        """A stage-local failure after the sends were built leaves every stage's
+        request to the transfer-release consensus, which waits out a send in
+        flight, instead of releasing its KV from the bootstrap poll."""
+        stages, puts, schedulers, reqs = self.pp_parked_sends_on_transfer_info()
+        self.receive_on_bootstrap_thread(stages[0], TRANSFER_INFO)
+        self.assertEqual(len(puts[0]), 1)
+        # Decode's cancellation reached the last stage only.
+        schedulers[1].disagg_prefill_transfer_queue[0].disagg_kv_sender.abort()
+        self.wait_until(lambda: stages[0].request_status.collect(1)[1] == KVPoll.Failed)
+        self.pp_step(schedulers)
+        for scheduler, req in zip(schedulers, reqs):
+            self.assertFalse(req.pending_bootstrap)
+            scheduler.handle_bootstrap_failure.assert_not_called()
+            scheduler.disagg_prefill_bootstrap_queue.finalize_bootstrap.assert_not_called()
+            scheduler.send_kv.assert_called_once_with(req)
+            self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+            self.assertEqual(scheduler.disagg_pp_parked_sends_failed, 1)
+
+    def test_pp_parked_prefill_without_the_gate_still_waits_for_consensus(self):
+        """Without SGLANG_PP_PD_SEND_ON_TRANSFER_INFO, PP builds no send at prefill
+        end, whatever pp_size 1 does."""
+        scheduler = self.inflight_scheduler([])
+        with get_parallel().override(pp_size=2):
+            self.assertFalse(scheduler._can_send_kv_on_transfer_info())
+            scheduler.disagg_pp_send_on_transfer_info = True
+            self.assertTrue(scheduler._can_send_kv_on_transfer_info())
+            with get_memory().override(enable_unified_memory=True):
+                self.assertFalse(scheduler._can_send_kv_on_transfer_info())
+        scheduler.disagg_pp_send_on_transfer_info = False
+        self.assertTrue(scheduler._can_send_kv_on_transfer_info())
 
     def test_pp_consensus_fails_when_stages_order_requests_differently(self):
         """Stages holding as many requests as PP0 per queue, or in total, but in

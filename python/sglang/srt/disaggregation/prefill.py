@@ -901,6 +901,14 @@ class SchedulerDisaggregationPrefillMixin:
     disagg_prefill_early_send_on: bool = False
     # Counters are created only when the PP prefill loop enables early send.
     disagg_prefill_early_send_stats: Optional[dict[str, int]] = None
+    # Whether every PP stage builds a parked request's last send on decode's
+    # transfer info (SGLANG_PP_PD_SEND_ON_TRANSFER_INFO); the PP prefill loop sets it.
+    disagg_pp_send_on_transfer_info: bool = False
+    # Parked sends built on transfer info under PP, and those whose room then left
+    # Bootstrapping (queued, or failed), for the PP prefill loop's periodic line.
+    disagg_pp_parked_sends_built: int = 0
+    disagg_pp_parked_sends_resolved: int = 0
+    disagg_pp_parked_sends_failed: int = 0
     # Set when --disaggregation-enable-kv-checksum is on.
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Results' checkpoint device frees held until their transfer ends, by request.
@@ -1470,6 +1478,9 @@ class SchedulerDisaggregationPrefillMixin:
         # row decode reads. The consumer of the step's auxiliary output may add
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
+        # Under PP: parked requests whose last send is built below, after this
+        # result's wait event and aux row (SGLANG_PP_PD_SEND_ON_TRANSFER_INFO).
+        parked_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
         draft_host = result.prefill_draft_host
@@ -1624,7 +1635,10 @@ class SchedulerDisaggregationPrefillMixin:
                     if pacer is not None:
                         pacer.on_prefill_finished(req)
                     if req.pending_bootstrap and self._can_send_kv_on_transfer_info():
-                        self.send_kv_on_transfer_info(req)
+                        if get_parallel().pp_size > 1:
+                            parked_sends.append(req)
+                        else:
+                            self.send_kv_on_transfer_info(req)
                     req.disagg_kv_sender.signal_decode_readiness()
                 if get_parallel().pp_size > 1:
                     # The checkpoint may have rebound the row to the slots of a
@@ -1701,6 +1715,15 @@ class SchedulerDisaggregationPrefillMixin:
             )
             for req in held_final_sends:
                 self.send_kv(req)
+
+        for req in parked_sends:
+            # After the aux row is written and with the result's wait event set
+            # above: the KV manager may queue the send at once if decode's transfer
+            # info is already in. Every stage builds the same sends in the same
+            # iteration, so the bootstrap consensus only finishes their bookkeeping.
+            if req.pending_bootstrap and not req.kv_sent_on_transfer_info:
+                self.send_kv_on_transfer_info(req)
+                self.disagg_pp_parked_sends_built += 1
 
         if aborted_reqs:
             self.output_streamer.stream_output(
@@ -2019,9 +2042,15 @@ class SchedulerDisaggregationPrefillMixin:
             return False
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, and unified memory
-        may move the rows a held send pins."""
-        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
+        """Unified memory may move the rows a held send pins. Under PP, every stage
+        must build the same parked sends, so the PP prefill loop decides once for
+        all stages (SGLANG_PP_PD_SEND_ON_TRANSFER_INFO); otherwise PP resolves
+        parked requests on the cross-stage bootstrap poll."""
+        if get_memory().enable_unified_memory:
+            return False
+        if get_parallel().pp_size == 1:
+            return True
+        return self.disagg_pp_send_on_transfer_info
 
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
@@ -2121,6 +2150,20 @@ class SchedulerDisaggregationPrefillMixin:
         request leaves the transfer queue through the retirer.
         """
         for req, poll in zip(parked, polls, strict=True):
+            if req.kv_sent_on_transfer_info:
+                # Its last send is built and held by each stage's KV manager, which
+                # queues it on decode's transfer info: finalizing would re-init the
+                # sender behind it. Leaving Bootstrapping, a failure included, only
+                # finishes the bookkeeping; the request then concludes on the
+                # transfer-release consensus like any transfer, which waits out a
+                # send in flight.
+                if poll != KVPoll.Bootstrapping:
+                    self.finish_bootstrap_after_send(req)
+                    if poll == KVPoll.Failed:
+                        self.disagg_pp_parked_sends_failed += 1
+                    else:
+                        self.disagg_pp_parked_sends_resolved += 1
+                continue
             protected_len = req.kv.cache_protected_len
             if self.handle_pending_bootstrap(req, poll):
                 # The sender carries the wait event of the request's result. If the

@@ -55,7 +55,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -483,6 +489,86 @@ class SchedulerPPMixin:
             stats["deferred"],
         )
 
+    def _pp_pd_resolve_prefill_gates(self: Scheduler) -> bool:
+        """Resolve SGLANG_PP_PD_SEND_ON_TRANSFER_INFO and SGLANG_PP_PD_EARLY_RELAY
+        once on entry to the PP PD prefill loop: each engages on all stages or
+        none, with one line on PP rank 0. Sets disagg_pp_send_on_transfer_info and
+        returns whether the early relay is on."""
+        send_requested = envs.SGLANG_PP_PD_SEND_ON_TRANSFER_INFO.get()
+        relay_requested = envs.SGLANG_PP_PD_EARLY_RELAY.get()
+        send_blocker = None
+        if send_requested:
+            if not defers_decode_allocation():
+                send_blocker = (
+                    "needs --disaggregation-decode-allocation-policy just_in_time"
+                )
+            elif get_disagg().disaggregation_transfer_backend != "mooncake":
+                send_blocker = "needs the mooncake transfer backend"
+            elif get_memory().enable_unified_memory:
+                send_blocker = "unified memory may move the rows a held send pins"
+        votes = [None] * get_parallel().pp_size
+        torch.distributed.all_gather_object(
+            votes,
+            (send_requested, send_blocker, relay_requested),
+            group=self.pp_group.cpu_group,
+        )
+        send_on = all(asked and blocker is None for asked, blocker, _ in votes)
+        relay_on = all(asked for _, _, asked in votes)
+        self.disagg_pp_send_on_transfer_info = send_on
+        if not any(send or relay for send, _, relay in votes):
+            return False
+        parallel = get_parallel()
+        if (
+            self.pp_group.is_first_rank
+            and parallel.attn_tp_rank == 0
+            and parallel.attn_cp_rank == 0
+        ):
+            if send_on:
+                logger.info(
+                    "SGLANG_PP_PD_SEND_ON_TRANSFER_INFO engaged: a request whose "
+                    "prefill ends before decode's transfer info builds its last "
+                    "send on every stage, queued by each stage's KV manager when "
+                    "that info arrives"
+                )
+            elif any(asked for asked, _, _ in votes):
+                why = "; ".join(
+                    f"stage {rank}: {blocker if asked else 'not set'}"
+                    for rank, (asked, blocker, _) in enumerate(votes)
+                    if blocker is not None or not asked
+                )
+                logger.info(
+                    f"SGLANG_PP_PD_SEND_ON_TRANSFER_INFO set but inactive ({why})"
+                )
+            if relay_on:
+                logger.info(
+                    "SGLANG_PP_PD_EARLY_RELAY engaged: each stage forwards an "
+                    "iteration's requests and capacity digest right after they "
+                    "arrive"
+                )
+            elif any(asked for _, _, asked in votes):
+                unset = [rank for rank, (_, _, asked) in enumerate(votes) if not asked]
+                logger.info(
+                    f"SGLANG_PP_PD_EARLY_RELAY set but inactive (not set on "
+                    f"stages {unset})"
+                )
+        return relay_on
+
+    def _pp_pd_log_parked_sends(self: Scheduler, last_at: float) -> float:
+        """At most once a minute on PP rank 0: the parked sends built on transfer
+        info so far, and how many left Bootstrapping queued or failed."""
+        if not self.disagg_pp_send_on_transfer_info or not self.pp_group.is_first_rank:
+            return last_at
+        now = time.monotonic()
+        if now - last_at < 60.0:
+            return last_at
+        logger.info(
+            "SGLANG_PP_PD_SEND_ON_TRANSFER_INFO parked sends: built "
+            f"{self.disagg_pp_parked_sends_built}, resolved "
+            f"{self.disagg_pp_parked_sends_resolved}, failed "
+            f"{self.disagg_pp_parked_sends_failed}"
+        )
+        return now
+
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
         """
@@ -528,6 +614,8 @@ class SchedulerPPMixin:
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
+        early_relay = self._pp_pd_resolve_prefill_gates()
+        gate_log_at = time.monotonic()
 
         while True:
             server_is_idle = True
@@ -553,6 +641,14 @@ class SchedulerPPMixin:
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
+                    if early_relay:
+                        # Right after they arrive, not after this iteration's
+                        # result wait: the next stage then starts the iteration
+                        # without sitting it out. Same messages, same order.
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(
+                            recv_reqs
+                        )
+                        self._pp_send_capacity_digest()
 
                 self.process_bootstrapped_queue()
 
@@ -630,13 +726,17 @@ class SchedulerPPMixin:
 
                 self.process_disagg_prefill_transfer_queue()
                 if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
+                    if not early_relay:
+                        self.send_req_work = self._pp_send_reqs_to_next_stage(
+                            recv_reqs
+                        )
+                        self._pp_send_capacity_digest()
                     if cur_batch:
                         self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
+                gate_log_at = self._pp_pd_log_parked_sends(gate_log_at)
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:

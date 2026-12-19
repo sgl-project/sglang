@@ -905,6 +905,15 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # PP PD prefill under just_in_time decode allocation: a request whose prefill
+    # ends before decode's transfer info arrives builds its last send at once on
+    # every stage, and each stage's KV manager queues it when that info arrives,
+    # instead of after the bootstrap consensus has crossed the stages.
+    SGLANG_PP_PD_SEND_ON_TRANSFER_INFO = EnvBool(False)
+    # PP PD prefill: a stage forwards an iteration's requests and capacity digest
+    # to the next stage right after it receives them, instead of after its result
+    # wait. Every stage receives the same messages in the same order either way.
+    SGLANG_PP_PD_EARLY_RELAY = EnvBool(False)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
