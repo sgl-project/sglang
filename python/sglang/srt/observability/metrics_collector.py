@@ -627,6 +627,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             ),
             labelnames=labels.keys(),
         )
+        # Expose a zero baseline before the first retraction on this rank.
+        self.num_retracted_reqs_total.labels(**labels)
+        self.num_retracted_input_tokens_total.labels(**labels)
+        self.num_retracted_output_tokens_total.labels(**labels)
+        self.num_retraction_aborted_reqs_total.labels(**labels)
+
         self.num_paused_reqs = Gauge(
             name="sglang:num_paused_reqs",
             documentation="The number of paused requests by async weight sync.",
@@ -2747,6 +2753,8 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             "sglang:hicache_dropped_tokens_total).",
             labelnames=labels.keys(),
         )
+        if labels:
+            self.eviction_num_tokens.labels(**labels)
 
         self.load_back_duration_seconds = Histogram(
             name="sglang:load_back_duration_seconds",
