@@ -197,29 +197,32 @@ class _TokenTimer:
     """Fills a streamed request's TTFT and inter-token latencies from the arrival
     times of the chunks its caller records."""
 
-    def __init__(self, output: RequestFuncOutput, start: float):
+    def __init__(self, output: RequestFuncOutput):
         self.output = output
-        self.start = start
-        self.last_time = start
+        self.last_elapsed = 0.0
 
-    def record(self, num_tokens: int = 1, text_chunk: Optional[str] = None) -> None:
-        """A chunk carrying num_tokens new tokens arrived now.
+    def record(
+        self, elapsed: float, num_tokens: int = 1, text_chunk: Optional[str] = None
+    ) -> None:
+        """Record the chunk at the same elapsed time used for request latency.
+
+        Reading the clock again after parsing can put the last token past
+        the end of the request, even for a single non-streaming response.
 
         The first chunk sets the TTFT. A later one splits the gap since the last
         recorded chunk evenly over its tokens, is skipped when it has none, and
         keeps text_chunk, if given, in text_chunks.
         """
-        now = time.perf_counter()
         if self.output.ttft == 0.0:
-            self.output.ttft = now - self.start
+            self.output.ttft = elapsed
         elif num_tokens == 0:
             return
         else:
             if text_chunk is not None:
                 self.output.text_chunks.append(text_chunk)
-            gap = (now - self.last_time) / num_tokens
+            gap = (elapsed - self.last_elapsed) / num_tokens
             self.output.itl.extend([gap] * num_tokens)
-        self.last_time = now
+        self.last_elapsed = elapsed
 
 
 # trt llm does not support ignore_eos
@@ -250,16 +253,16 @@ async def async_request_trt_llm(
         output = RequestFuncOutput.init_new(request_func_input)
 
         st = time.perf_counter()
-        timer = _TokenTimer(output, st)
+        timer = _TokenTimer(output)
         try:
             async with session.post(url=api_url, json=payload) as response:
                 if response.status == 200:
                     async for payload_bytes in _stream_payloads(response, b"data:"):
                         data = json.loads(payload_bytes)
                         output.generated_text += data["text_output"]
-                        timer.record()
+                        timer.record(time.perf_counter() - st)
 
-                    output.latency = timer.last_time - st
+                    output.latency = timer.last_elapsed
                     output.success = True
                     output.output_len = request_func_input.output_len
 
@@ -371,7 +374,7 @@ async def async_request_openai_completions(
         output_len = request_func_input.output_len
         st = time.perf_counter()
         output.start_time = st
-        timer = _TokenTimer(output, st)
+        timer = _TokenTimer(output)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
@@ -390,7 +393,7 @@ async def async_request_openai_completions(
                         # A last usage-summary chunk may carry no text.
                         text = data["choices"][0]["text"]
                         if text:
-                            timer.record(text_chunk=text)
+                            timer.record(latency, text_chunk=text)
                             generated_text += text
                             output_len = (data.get("usage") or {}).get(
                                 "completion_tokens", output_len
@@ -507,7 +510,7 @@ async def async_request_openai_chat_completions(
         output_len = request_func_input.output_len
         st = time.perf_counter()
         output.start_time = st
-        timer = _TokenTimer(output, st)
+        timer = _TokenTimer(output)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
@@ -569,7 +572,7 @@ async def async_request_openai_chat_completions(
                             content = _combine_openai_chat_content(delta)
 
                             if content:
-                                timer.record(text_chunk=content)
+                                timer.record(latency, text_chunk=content)
                                 generated_text += content
 
                         output.generated_text = generated_text
@@ -626,7 +629,7 @@ async def async_request_truss(
 
         generated_text = ""
         st = time.perf_counter()
-        timer = _TokenTimer(output, st)
+        timer = _TokenTimer(output)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
@@ -641,7 +644,7 @@ async def async_request_truss(
                         # A last usage-summary chunk may carry no text.
                         text = data["choices"][0]["text"]
                         if text:
-                            timer.record()
+                            timer.record(latency)
                             generated_text += text
 
                     output.generated_text = generated_text
@@ -708,7 +711,7 @@ async def async_request_sglang_generate(
         output_len = request_func_input.output_len
         st = time.perf_counter()
         output.start_time = st
-        timer = _TokenTimer(output, st)
+        timer = _TokenTimer(output)
         last_output_len = 0
         try:
             async with session.post(
@@ -739,7 +742,9 @@ async def async_request_sglang_generate(
                             # Each chunk carries the whole text so far.
                             generated_text = data["text"]
                             output_len = data["meta_info"]["completion_tokens"]
-                            timer.record(num_tokens=output_len - last_output_len)
+                            timer.record(
+                                latency, num_tokens=output_len - last_output_len
+                            )
                             last_output_len = output_len
 
                     output.generated_text = generated_text
