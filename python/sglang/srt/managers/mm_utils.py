@@ -1836,6 +1836,16 @@ def _wraps_model_specific_data(mm_inputs) -> bool:
     )
 
 
+def _unique_mm_items(mm_inputs):
+    # The write plan and in-place wrapping must visit each object once, even
+    # when a failed SHM allocation leaves a CPU tensor on the item.
+    seen = set()
+    for item in mm_inputs.mm_items:
+        if id(item) not in seen:
+            seen.add(id(item))
+            yield item
+
+
 def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
     """The (tensor, precomputed hash) pairs ``wrap_shm_features`` writes to
     shared memory for ``obj``, in the order it writes them."""
@@ -1847,14 +1857,7 @@ def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
         writes.append((tensor, precomputed_hash))
 
     wrap_model_data = _wraps_model_specific_data(obj.mm_inputs)
-    # wrap_shm_features mutates each item in place, so a duplicated item object
-    # is only wrapped on its first visit; skip repeats here to match its count.
-    seen_items = set()
-    for item in obj.mm_inputs.mm_items:
-        item_id = id(item)
-        if item_id in seen_items:
-            continue
-        seen_items.add(item_id)
+    for item in _unique_mm_items(obj.mm_inputs):
         for value in (item.feature, item.precomputed_embeddings):
             if value is not None:
                 _wrap_tensor_or_list(value, record, item.hash)
@@ -1897,7 +1900,7 @@ def wrap_shm_features(
         wrap_model_data = _uses_shm_transport() and _wraps_model_specific_data(
             obj.mm_inputs
         )
-        for item in obj.mm_inputs.mm_items:
+        for item in _unique_mm_items(obj.mm_inputs):
             item_hash = item.hash
             if item.feature is not None:
                 item.feature = (

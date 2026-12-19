@@ -1320,6 +1320,22 @@ def _feature_values(request):
     return values
 
 
+def test_repeated_item_inline_fallback_preserves_next_shm_pointer():
+    request = _request(torch.arange(8)[:2])
+    first = request.mm_inputs.mm_items[0]
+    second = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(3))
+    request.mm_inputs.mm_items.extend([first, second])
+    pointer = object()
+
+    with patch.object(mm_utils, "_uses_shm_transport", return_value=True):
+        assert len(mm_utils.shm_feature_writes(request)) == 2
+        mm_utils.wrap_shm_features(request, written=iter([None, pointer]))
+
+    assert torch.equal(first.feature, torch.arange(2))
+    assert first.feature.untyped_storage().nbytes() == first.feature.nbytes
+    assert second.feature is pointer
+
+
 @pytest.mark.parametrize("full", [False, True])
 def test_threaded_shm_write_matches_the_loop_write(full):
     """Writer matches wrap_shm_features; ENOSPC falls back inline on main thread."""
