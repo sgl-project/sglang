@@ -147,6 +147,44 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertEqual(calls[0]["name"], "get_weather")
         self.assertEqual(calls[0]["args"], {"city": "Beijing"})
 
+    def test_array_item_types_follow_tuple_positions(self):
+        integer = {"type": "integer"}
+        string = {"type": "string"}
+        for schema, expected in (
+            ({"prefixItems": [integer]}, [1, "007"]),
+            ({"prefixItems": [string], "items": integer}, ["1", 7]),
+            ({"items": [integer, string]}, [1, "007"]),
+            ({"items": [string], "additionalItems": integer}, ["1", 7]),
+            ({"items": string, "additionalItems": integer}, ["1", "007"]),
+        ):
+            tools = [
+                function_tool(
+                    name="lookup",
+                    parameters={
+                        "type": "object",
+                        "properties": {"row": {"type": "array", **schema}},
+                    },
+                )
+            ]
+            segments = (
+                "<tool_call>",
+                '<invoke name="lookup">',
+                "<row>",
+                "<item>1",
+                "</item>",
+                "<item>007",
+                "</item>",
+                "</row>",
+                "</invoke>",
+                "</tool_call>",
+            )
+            with self.subTest(schema=schema, streaming=False):
+                calls, _ = _parse_segments(segments, tools)
+                self.assertEqual(calls[0]["args"]["row"], expected)
+            with self.subTest(schema=schema, streaming=True):
+                calls = _stream_segments(segments, tools)
+                self.assertEqual(calls[0]["args"]["row"], expected)
+
     def test_zero_arg_tool_call(self):
         segments = (
             "<tool_call>",

@@ -428,23 +428,17 @@ class MinimaxM3Detector(BaseFormatDetector):
         item_index = len(array_value) if isinstance(array_value, list) else 0
 
         prefix_items = array_schema.get("prefixItems")
-        if isinstance(prefix_items, list) and item_index < len(prefix_items):
-            item_schema = prefix_items[item_index]
-            return item_schema if isinstance(item_schema, dict) else None
-
-        additional_items = array_schema.get("additionalItems")
-        if isinstance(additional_items, dict):
-            return additional_items
-
         items = array_schema.get("items")
-        if isinstance(items, dict):
-            return items
+        # Before draft 2020-12, tuples used items for the prefix and
+        # additionalItems for the remaining elements.
+        if isinstance(items, list):
+            prefix_items = items
+            items = array_schema.get("additionalItems")
 
-        if isinstance(prefix_items, list) and prefix_items:
-            item_schema = prefix_items[-1]
-            return item_schema if isinstance(item_schema, dict) else None
+        if isinstance(prefix_items, list) and item_index < len(prefix_items):
+            items = prefix_items[item_index]
 
-        return None
+        return items if isinstance(items, dict) else None
 
     def _schema_types(self, schema: Any) -> List[str]:
         if not isinstance(schema, dict):
