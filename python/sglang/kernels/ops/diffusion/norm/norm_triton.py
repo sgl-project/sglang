@@ -568,6 +568,7 @@ def _norm_infer_kernel(
     B,
     stride_x_row,
     stride_y_row,
+    stride_y_col,
     M,
     N,
     eps,
@@ -602,7 +603,7 @@ def _norm_infer_kernel(
     if HAS_BIAS:
         b = tl.load(B + cols, mask=cols < N, other=0.0).to(tl.float32)
         y += b
-    tl.store(Y + cols, y, mask=cols < N)
+    tl.store(Y + cols * stride_y_col, y, mask=cols < N)
 
 
 def norm_infer(
@@ -623,6 +624,8 @@ def norm_infer(
         assert bias.stride(-1) == 1
     if out is None:
         out = torch.empty_like(x)
+    elif out.shape != x.shape:
+        raise ValueError(f"Expected out to have shape {x.shape}, got {out.shape}")
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(N))
     if N > BLOCK_N:
@@ -635,6 +638,7 @@ def norm_infer(
         bias if bias is not None else x,  # dummy when HAS_BIAS=False
         x.stride(0),
         out.stride(0),
+        out.stride(1),
         M,
         N,
         eps,
