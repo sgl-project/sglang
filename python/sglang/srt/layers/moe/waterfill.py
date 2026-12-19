@@ -106,6 +106,8 @@ class WaterfillBalancer:
             topk_ids,
             buf,
             num_tokens,
+            topk_ids.stride(0),
+            topk_ids.stride(1),
             topk,
             self.old_experts_per_rank,
             self.world_size,
