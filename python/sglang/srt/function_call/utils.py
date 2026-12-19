@@ -191,12 +191,23 @@ def localize_root_refs(
     names: Dict[str, str] = {}
     pending: List[str] = []
 
+    def rewrite_map(pool: Any) -> Any:
+        if not isinstance(pool, dict):
+            return pool
+        return {name: rewrite(subschema) for name, subschema in pool.items()}
+
     def rewrite(node: Any) -> Any:
         if isinstance(node, list):
             return [rewrite(item) for item in node]
         if not isinstance(node, dict):
             return node
-        result = {key: rewrite(value) for key, value in node.items()}
+        # A literal object in const, enum, or examples can itself contain "$ref".
+        result = node.copy()
+        for key, value in node.items():
+            if key in _SUBSCHEMA_MAP_KEYWORDS or key in ("$defs", "definitions"):
+                result[key] = rewrite_map(value)
+            elif key in _SUBSCHEMA_KEYWORDS:
+                result[key] = rewrite(value)
         ref = node.get("$ref")
         if is_root_structure_ref(ref) and (
             ref == "#" or resolve_local_ref(ref, root_schema) is not None
@@ -220,7 +231,7 @@ def localize_root_refs(
             and pool_key in root_schema
             and pool_key not in result
         ):
-            result[pool_key] = rewrite(root_schema[pool_key])
+            result[pool_key] = rewrite_map(root_schema[pool_key])
     hoisted: Dict[str, Any] = {}
     while pending:
         ref = pending.pop()
