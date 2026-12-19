@@ -152,7 +152,9 @@ void fused_experts_int4_w4a8_kernel_impl(
   // stage 1.5: intermediate_cache1 = activation(gate) * up
   at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      if (activation == CPUActMethod::silu_and_mul) {
+      if (activation == CPUActMethod::relu2) {
+        relu2_stub(ic1 + m * N, ic0 + m * 2 * N, N);
+      } else if (activation == CPUActMethod::silu_and_mul) {
         silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       } else {
         gelu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
