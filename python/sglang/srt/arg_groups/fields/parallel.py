@@ -276,9 +276,9 @@ class Parallel(msgspec.Struct):
     dense_dwdp_size: A[
         Optional[int],
         "DWDP group size for the dense weights (attention projections, shared "
-        "experts): each rank keeps 1/N and gathers a layer over NVLink before it "
-        "runs. Kimi-K3 PD prefill with attention DP only; must divide the "
-        "attention-DP size.",
+        "experts): each rank keeps 1/N and gathers a layer via NVLink (CUDA) or "
+        "CANN VMM (Ascend NPU) before it runs. Kimi-K3 PD prefill with attention "
+        "DP only; must divide the attention-DP size.",
     ] = None
     enable_layernorm_sp: A[
         bool,
