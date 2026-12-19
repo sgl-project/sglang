@@ -1910,6 +1910,21 @@ def engram_gate(
         return fused_engram_gate(
             x, kv, q_weight, k_weight, eps, clamp_value, input_ids, image_token_id
         )
+    model_ops = _get_model_ops()
+    if (gate_op := getattr(model_ops, "try_engram_gate", None)) is not None:
+        result = gate_op(
+            x,
+            kv,
+            q_weight,
+            k_weight,
+            eps,
+            clamp_value,
+            input_ids,
+            image_token_id,
+            gate_basis,
+        )
+        if result is not None:
+            return result
     hc_mult, dim = x.shape[-2:]
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
@@ -1925,7 +1940,6 @@ def engram_gate(
     dot = (h * weight * key).sum(-1) * rstd * dim**-0.5
     # Signed square root before the sigmoid, matching the training kernel.
     magnitude = dot.abs().clamp_min(clamp_value).sqrt()
-    model_ops = _get_model_ops()
     signed_root = (
         torch.copysign(magnitude, dot)
         if model_ops is None
