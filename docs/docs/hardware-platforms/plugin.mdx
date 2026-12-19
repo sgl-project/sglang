@@ -116,6 +116,8 @@ Anything your hardware needs in order to be correct belongs on the `Platform` su
 
 A plugin shipped in the selected platform's own distribution is treated as part of that platform's contract: a failure to load it, to run its callback, or to apply any hook it registered aborts startup rather than leaving the platform half-initialized. Plugins from any other installed package stay best-effort, so a broken third party cannot take the server down. An explicit `SGLANG_PLUGINS` allowlist can disable any general plugin, including one from the selected platform package; required hardware setup therefore belongs in `init_backend()`.
 
+SRT general plugins (`sglang.srt.plugins`) are best-effort for discovery, import, and callback execution by default, while registered hooks are required by default (`required=True`): if a required hook is never applied—because its target fails to apply, or because it is registered after an earlier `apply_hooks()` call already patched that target—`load_plugins()` aborts startup with an error naming the plugin and the cause. Pass `required=False` to opt an individual hook out (see "Required hooks and hook status" under Registration API). To make entire plugins required, list their entry-point names in `SGLANG_REQUIRED_PLUGINS`; startup then also aborts when a listed plugin has no entry point, is excluded by `SGLANG_PLUGINS` or `SGLANG_PLATFORM`, fails to import, raises in its callback, or has any unapplied hook (including `required=False`).
+
 ### Plugin Loading Flow
 
 Each runtime has a process-local hook registry. SRT retains its single
@@ -765,6 +767,10 @@ Reject any other combination your platform cannot serve, such as pool kinds, hea
       <td><code>SGLANG_PLUGINS</code></td>
       <td>Comma-separated whitelist of general plugin names to load from either hook group. It also filters automatic SRT platform discovery when <code>SGLANG_PLATFORM</code> is unset; explicit platform selection ignores it.</td>
     </tr>
+    <tr>
+      <td><code>SGLANG_REQUIRED_PLUGINS</code></td>
+      <td>Comma-separated SRT general plugin names (<code>sglang.srt.plugins</code>) that must load. Startup aborts if a listed plugin is not installed, is filtered out by <code>SGLANG_PLUGINS</code> or <code>SGLANG_PLATFORM</code>, fails to import or run, or has any hook (including <code>required=False</code>) that cannot be applied. Empty by default (registered hooks still default to <code>required=True</code>).</td>
+    </tr>
   </tbody>
 </table>
 
@@ -1143,6 +1149,38 @@ class MyScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         print("Enhanced scheduler initialized!")
 ```
+
+#### Required hooks and hook status
+
+In SRT, hooks registered with `HookRegistry.register()` or `@plugin_hook` are required by default (`required=True`), whether or not their plugin is listed in `SGLANG_REQUIRED_PLUGINS`. Pass `required=False` to make a hook optional (logged instead of aborting startup, unless its plugin is listed in `SGLANG_REQUIRED_PLUGINS`):
+
+```python
+# --- Imperative API ---
+HookRegistry.register(
+    "sglang.srt.managers.scheduler.Scheduler.get_next_batch_to_run",
+    my_timer,
+    HookType.AROUND,
+    required=False,
+)
+
+# --- Decorator API ---
+@plugin_hook(
+    "sglang.srt.managers.scheduler.Scheduler.get_next_batch_to_run",
+    type=HookType.AROUND,
+    required=False,
+)
+def my_timer(original_fn, *args, **kwargs):
+    ...
+```
+
+For any required hook (the default, or any hook of a plugin listed in `SGLANG_REQUIRED_PLUGINS`), `load_plugins()` aborts startup if the hook is never applied: its target fails to apply, or the hook is registered after an earlier `apply_hooks()` call already patched that target. The error names each plugin and target, and chains the original exceptions.
+
+To check which hooks took effect, read the hook status after `load_plugins()` has run, for example from one of your own hooks:
+
+- `HookRegistry.applied_targets()` returns the targets that were patched.
+- `HookRegistry.failed_targets()` returns a copy of `{target: exception}` for targets that failed to apply, or that received hooks after they were patched. A target in the second case also appears in `applied_targets()`, because its earlier hooks were applied.
+
+Read these instead of the private `HookRegistry` attributes, which can change between releases.
 
 ### Hook Target Resolution
 

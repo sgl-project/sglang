@@ -21,7 +21,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_largest_run,
 )
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils.device import async_d2h, is_pin_memory_available
+from sglang.srt.utils.device import async_d2h, async_h2d, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
@@ -448,7 +448,8 @@ def get_token_ids_logprobs_chunk(
                     val.extend(span.tolist())
                 idx.extend(wanted)
         elif token_ids is not None and available_len > 0:
-            rows = logprobs[pt : pt + available_len, token_ids]
+            index = async_h2d(token_ids, dtype=torch.long, device=logprobs.device)
+            rows = logprobs[pt : pt + available_len, index]
             if log_normalizer is not None:
                 rows = (
                     rows.float() - row_max[pt : pt + available_len, None]
