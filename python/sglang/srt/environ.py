@@ -1376,6 +1376,9 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # Rotate those projections by a 32-wide block Hadamard matrix before MXFP4.
+    # Needs hadamard_rotate on per_1x32_f4_quant_hip (ROCm/aiter#6734).
+    SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
