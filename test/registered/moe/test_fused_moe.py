@@ -8,7 +8,15 @@ import sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe as fused_moe_modu
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.triton import (
+    TritonMoeQuantInfo,
+    TritonRunnerCore,
+    _effective_inplace,
+    fused_experts_none_to_triton,
+    pre_permute_standard_to_triton,
+)
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import TopKConfig, select_experts
 from sglang.srt.layers.quantization.fp8_utils import normalize_e4m3fn_to_e4m3fnuz
 from sglang.srt.lora.lora_moe_runners import LoRAHooks
@@ -420,6 +428,201 @@ class TestFusedMoeSumAllReduce(CustomTestCase):
 
     def test_keeps_lora_after_down_delta(self):
         self._check(LoRAHooks(after_down=self._after_down), expect_fused=False)
+
+
+class TestFusedMoeOutplaceStreamSafety(CustomTestCase):
+    def setUp(self):
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+        self.device = get_device()
+        self.gen = torch.Generator(device=self.device).manual_seed(7)
+
+    def _run_seq(self, x, w1, w2, topk_weights, topk_ids, prep, *, inplace, no_combine):
+        return fused_moe_module._fused_moe_kernel_sequence(
+            x,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            *prep[4:],
+            *prep[:4],
+            b1=None,
+            b2=None,
+            use_fp8_w8a8=False,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+            per_channel_quant=False,
+            w1_scale=None,
+            w2_scale=None,
+            w1_zp=None,
+            w2_zp=None,
+            a1_scale=None,
+            a2_scale=None,
+            block_shape=None,
+            activation="silu",
+            is_gated=True,
+            no_combine=no_combine,
+            inplace=inplace,
+            apply_router_weight_on_input=False,
+            routed_scaling_factor=None,
+            gemm1_alpha=None,
+            gemm1_limit=None,
+            filter_expert=False,
+        )
+
+    def test_outplace_matches_inplace_and_preserves_input(self):
+        e, topk, k, n = 8, 2, 128, 128
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                w1 = (
+                    torch.randn(e, 2 * n, k, generator=self.gen, device=self.device)
+                    / k**0.5
+                ).to(dtype)
+                w2 = (
+                    torch.randn(e, k, n, generator=self.gen, device=self.device)
+                    / n**0.5
+                ).to(dtype)
+                x = (
+                    torch.randn(37, k, generator=self.gen, device=self.device) / k**0.5
+                ).to(dtype)
+                logits = torch.randn(
+                    37, e, generator=self.gen, device=self.device, dtype=dtype
+                )
+                topk_out = select_experts(
+                    x, logits, TopKConfig(top_k=topk, renormalize=False)
+                )
+                x_orig = x.clone()
+                prep = fused_moe_module._prepare_fused_moe_run(
+                    x,
+                    w1,
+                    w2,
+                    topk_out[1],
+                    use_fp8_w8a8=False,
+                    use_int8_w8a8=False,
+                    use_int8_w8a16=False,
+                    use_int4_w4a16=False,
+                    per_channel_quant=False,
+                    block_shape=None,
+                )
+                out_oop = self._run_seq(
+                    x,
+                    w1,
+                    w2,
+                    topk_out[0],
+                    topk_out[1],
+                    prep,
+                    inplace=False,
+                    no_combine=False,
+                )
+                self.assertTrue(torch.equal(x, x_orig))
+                self.assertNotEqual(out_oop.data_ptr(), x.data_ptr())
+                out_inp = self._run_seq(
+                    x.clone(),
+                    w1,
+                    w2,
+                    topk_out[0],
+                    topk_out[1],
+                    prep,
+                    inplace=True,
+                    no_combine=False,
+                )
+                self.assertTrue(torch.equal(out_oop, out_inp))
+                out_nc = self._run_seq(
+                    x,
+                    w1,
+                    w2,
+                    topk_out[0],
+                    topk_out[1],
+                    prep,
+                    inplace=False,
+                    no_combine=True,
+                )
+                self.assertEqual(out_nc.shape, (37, topk, k))
+                self.assertTrue(torch.equal(x, x_orig))
+
+        x0 = torch.empty((0, k), dtype=torch.bfloat16, device=self.device)
+        tw0 = torch.empty((0, topk), dtype=torch.float32, device=self.device)
+        ti0 = torch.empty((0, topk), dtype=torch.int32, device=self.device)
+        prep0 = (
+            prep[0],
+            prep[1],
+            False,
+            False,
+            torch.empty((0,), dtype=torch.int32, device=self.device),
+            torch.empty((0,), dtype=torch.int32, device=self.device),
+            torch.zeros((1,), dtype=torch.int32, device=self.device),
+        )
+        out0 = self._run_seq(
+            x0,
+            w1.to(torch.bfloat16),
+            w2.to(torch.bfloat16),
+            tw0,
+            ti0,
+            prep0,
+            inplace=False,
+            no_combine=False,
+        )
+        self.assertEqual(out0.shape, (0, k))
+        self.assertIsNot(out0, x0)
+
+    def test_cuda_graph_capture_disables_inplace_for_concurrent_stream(self):
+        e, topk, k, n = 8, 2, 128, 128
+        w1 = (
+            torch.randn(e, 2 * n, k, generator=self.gen, device=self.device) / k**0.5
+        ).to(torch.bfloat16)
+        w2 = (torch.randn(e, k, n, generator=self.gen, device=self.device) / n**0.5).to(
+            torch.bfloat16
+        )
+        x = (torch.randn(16, k, generator=self.gen, device=self.device) / k**0.5).to(
+            torch.bfloat16
+        )
+        logits = torch.randn(
+            16, e, generator=self.gen, device=self.device, dtype=torch.bfloat16
+        )
+        topk_out = select_experts(x, logits, TopKConfig(top_k=topk, renormalize=False))
+        x_orig = x.clone()
+        cfg = MoeRunnerConfig(
+            num_experts=e,
+            num_local_experts=e,
+            hidden_size=k,
+            intermediate_size_per_partition=n,
+            top_k=topk,
+            inplace=True,
+        )
+        qinfo = TritonMoeQuantInfo(w13_weight=w1, w2_weight=w2)
+        runner = TritonRunnerCore(cfg)
+        dispatch = StandardDispatchOutput(x, None, topk_out)
+        state = {}
+        runner_input = pre_permute_standard_to_triton(dispatch, qinfo, cfg, state)
+        self.assertTrue(_effective_inplace(True))
+
+        alt_stream = torch.cuda.Stream()
+        alt_copy = torch.empty_like(x)
+        fused_experts_none_to_triton(
+            StandardDispatchOutput(x.clone(), None, topk_out), qinfo, cfg
+        )
+        torch.cuda.synchronize()
+
+        captured_inplace = []
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_inplace.append(_effective_inplace(True))
+            ev = torch.cuda.Event()
+            ev.record()
+            with torch.cuda.stream(alt_stream):
+                alt_stream.wait_event(ev)
+                alt_copy.copy_(x)
+            out_core = runner.run(runner_input, qinfo, state).hidden_states
+            out_fused = fused_experts_none_to_triton(dispatch, qinfo, cfg).hidden_states
+            torch.cuda.current_stream().wait_stream(alt_stream)
+
+        self.assertEqual(captured_inplace, [False])
+        for _ in range(5):
+            graph.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(x, x_orig))
+        self.assertTrue(torch.equal(alt_copy, x_orig))
+        self.assertTrue(torch.equal(out_core, out_fused))
 
 
 if __name__ == "__main__":
