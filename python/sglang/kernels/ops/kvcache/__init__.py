@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -68,6 +68,13 @@ _TRITON_KERNELS = [
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"kvcache.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
+
+register_op(
+    "kvcache.batched_store_cache",
+    KernelBackend.TRITON,
+    module="batched_store_cache",
+    capabilities=frozenset({CapabilityRequirement.CUDA}),
+)
 
 register_op(
     "kvcache.store_fp4_index_k_cache",
