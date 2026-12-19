@@ -36,6 +36,7 @@ from sglang.srt.managers.data_parallel_controller import (
     DPRoutingUnavailable,
     LoadBalanceMethod,
     WorkerPortHandshake,
+    _local_rank_ranges,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -897,6 +898,71 @@ class TestDPAttentionAbortRoute(CustomTestCase):
 
                 self.assertEqual(first[1] + second[1], [gen, abort])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
+
+
+class TestLocalRankRanges(CustomTestCase):
+    def _ranges(self, *, tp_size, nnodes, node_rank, scale_joiner, offset_joiner):
+        parallel = SimpleNamespace(
+            pp_size=1, tp_size=tp_size, nnodes=nnodes, node_rank=node_rank
+        )
+        exec_ = SimpleNamespace(
+            moe=SimpleNamespace(
+                is_ep_scale_joiner=scale_joiner, is_ep_offset_joiner=offset_joiner
+            )
+        )
+        with (
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.data_parallel_controller.get_exec",
+                return_value=exec_,
+            ),
+        ):
+            pp_range, tp_range, pp_per_node, tp_per_node = _local_rank_ranges()
+        return list(pp_range), list(tp_range), pp_per_node, tp_per_node
+
+    def test_a_node_of_a_multi_node_group_enumerates_its_own_slice(self):
+        self.assertEqual(
+            self._ranges(
+                tp_size=8,
+                nnodes=2,
+                node_rank=1,
+                scale_joiner=False,
+                offset_joiner=False,
+            ),
+            ([0], [4, 5, 6, 7], 1, 4),
+        )
+
+    def test_a_scale_joiner_enumerates_its_whole_local_span(self):
+        self.assertEqual(
+            self._ranges(
+                tp_size=4,
+                nnodes=2,
+                node_rank=1,
+                scale_joiner=True,
+                offset_joiner=True,
+            ),
+            ([0], [0, 1, 2, 3], 1, 4),
+        )
+
+    def test_a_recovery_joiner_at_a_positive_offset_enumerates_its_whole_local_span(
+        self,
+    ):
+        # recover with ep_join_rank_offset > 0: an offset joiner, not a scale joiner
+        for tp_size in (1, 4):
+            with self.subTest(tp_size=tp_size):
+                self.assertEqual(
+                    self._ranges(
+                        tp_size=tp_size,
+                        nnodes=2,
+                        node_rank=1,
+                        scale_joiner=False,
+                        offset_joiner=True,
+                    ),
+                    ([0], list(range(tp_size)), 1, tp_size),
+                )
 
 
 if __name__ == "__main__":
