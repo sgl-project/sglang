@@ -98,7 +98,7 @@ def softmax(
         if supports_softmax(logits):
             probs = cake_softmax(logits)
         else:
-            probs = torch.softmax(logits, dim=-1)
+            probs = torch.softmax(logits, dim=-1, dtype=torch.float32)
     return probs if out is None else out.copy_(probs)
 
 

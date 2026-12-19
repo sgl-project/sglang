@@ -1033,7 +1033,11 @@ def _tree_accept(
         )
 
         target_predict = sample_uno_tree_target_tokens(
-            next_token_logits=next_token_logits,
+            next_token_logits=(
+                next_token_logits.float()
+                if next_token_logits.dtype != torch.float32
+                else next_token_logits
+            ),
             sampling_info=sampling_info,
             batch_size=bs,
             verify_width=verify_input.draft_token_num,
