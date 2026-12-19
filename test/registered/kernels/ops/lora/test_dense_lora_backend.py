@@ -185,7 +185,7 @@ class _FixedPlanTable:
     def __init__(self, plan):
         self.plan = plan
 
-    def plan_for(self, kind, phase, num_tokens, *geometry):
+    def plan_for(self, kind, phase, num_tokens, *geometry, groups=1):
         return self.plan
 
 
@@ -320,7 +320,7 @@ class _TokensPlanTable:
         self.large, self.small, self.threshold = large, small, threshold
         self.queries = []
 
-    def plan_for(self, kind, phase, num_tokens, *geometry):
+    def plan_for(self, kind, phase, num_tokens, *geometry, groups=1):
         self.queries.append(num_tokens)
         return self.large if num_tokens > self.threshold else self.small
 

@@ -39,18 +39,55 @@ def override_table(tmp_path, monkeypatch):
 _EPILOGUE_ROW = "prefill.per_expert.cutedsl_blockscaled"
 
 
-def _select(family, vendor, rank, *, shared=False, experts=256, act_scale="static"):
+def _select(
+    family,
+    vendor,
+    rank,
+    *,
+    shared=False,
+    experts=256,
+    hidden=4096,
+    act_scale="static",
+    arch="sm100",
+):
     return ep.resolve_plans(
         quant_family=family,
         vendor=vendor,
-        architecture="sm100",
+        architecture=arch,
         is_shared_outer=shared,
         physical_rank=rank,
         activation=ActivationFn.SILU,
-        hidden_size=4096,
+        hidden_size=hidden,
         num_local_experts=experts,
         act_scale=act_scale,
     )
+
+
+def test_decode_down_a():
+    def width(row, tokens):
+        return row.for_tokens(tokens).tiles.config_for(tokens).down_a["BLOCK_SIZE_N"]
+
+    # H=5120 exceeds the SM90 domain, so the fallback must also get the tile.
+    fallback = _select(
+        "mxfp4", "marlin", 64, shared=True, experts=96, hidden=5120, arch="sm90"
+    )[ep.Phase.DECODE]
+    assert width(fallback, 32) == 16
+    assert width(fallback, 33) == 64
+    for rank, n in ((8, 16), (16, 8)):
+        row = _select("mxfp4", "marlin", rank, arch="sm90")[ep.Phase.DECODE]
+        assert width(row, 32) == n
+
+    per_row = _select("mxfp4", "cutedsl_w4a16", 4, shared=True)[ep.Phase.DECODE]
+    assert width(per_row, 32) == 8
+    for experts, limit in ((96, 32), (97, 16)):
+        row = _select("mxfp4", "cutedsl", 64, shared=True, experts=experts)[
+            ep.Phase.DECODE
+        ]
+        assert width(row, limit) == 16
+        assert width(row, limit + 1) == 64
+        assert width(row, 24) == (16 if experts == 96 else 64)
+    wide = _select("mxfp4", "cutedsl_w4a16", 129, shared=True)[ep.Phase.DECODE]
+    assert width(wide, 8) == 64
 
 
 def test_decode_down_a_override(override_table):
@@ -61,9 +98,9 @@ def test_decode_down_a_override(override_table):
         row = _select("mxfp4", "marlin", 64, shared=True)[ep.Phase.DECODE]
         return row.for_tokens(32).tiles.config_for(32).down_a["BLOCK_SIZE_N"]
 
-    data["decode_down_a"] = [
-        dict(family="per_row", max_rank=64, max_tokens=32, block_size_n=16)
-    ]
+    assert width() == 8
+    rule = next(t for t in data["decode_down_a"] if t["family"] == "per_row")
+    rule["block_size_n"] = 16
     assert width() == 16
     # The packaged per-expert row already has its own token ladder.
     explicit = _select("mxfp4", "marlin", 64)[ep.Phase.DECODE]
@@ -73,15 +110,52 @@ def test_decode_down_a_override(override_table):
     assert width() == 64
 
 
+def test_small_w4a16_plan(override_table):
+    data, write = override_table
+
+    def choose(rank, quant="mxfp4", phase=ep.Phase.DECODE, experts=192):
+        return _select(quant, "cutedsl_w4a16", rank, shared=True, experts=experts)[
+            phase
+        ]
+
+    write()
+    for r in (32, 64):
+        schedule = choose(r)
+        small = schedule.for_tokens(32)
+        assert small.name == "decode.shared.cutedsl_w4a16"
+        assert small.tiles.config_for(32).down_a["BLOCK_SIZE_N"] == 8
+        assert schedule.bounds == (32, 960, 1 << 30)
+        grouped = schedule.for_tokens(33)
+        assert grouped.plan.gate_up_a.family is ep.AFamily.TOKEN_GROUPED
+        assert schedule.for_tokens(960) is grouped
+        assert schedule.for_tokens(961).name == "decode.shared"
+    assert choose(32, experts=96).for_tokens(36).name == "decode.shared"
+    assert choose(64, experts=384).for_tokens(36).name == grouped.name
+    unbounded = choose(16).for_tokens(33)
+    assert unbounded.name == "decode.shared.cutedsl_w4a16"
+    assert unbounded.max_tokens is None
+    for rank in (48, 96):
+        assert choose(rank).for_tokens(32).name == "decode.shared"
+        assert choose(rank).for_tokens(33).name == "decode.shared"
+    assert choose(64, "nvfp4").for_tokens(32).name == "decode.shared"
+    assert choose(64, phase=ep.Phase.PREFILL).for_tokens(32).name == "prefill.shared"
+
+    row = next(r for r in data["scenarios"] if "when" in r)
+    row["max_rank"] = row.pop("when")[0]["max_rank"]
+    write()
+    assert choose(64).for_tokens(16).name == grouped.name
+
+
 def test_schedule_first_match_and_bounds(override_table):
     data, write = override_table
-    row = next(
-        r for r in data["scenarios"] if r["name"] == "decode.shared.cutedsl_w4a16"
-    )
+    row = next(r for r in data["scenarios"] if "when" in r)
     row["when"] = [{"max_tokens": n} for n in (8, 4, 32)]
     row["tiles"] = [{"max_tokens": 16}, {"max_tokens": 48}, {}]
     write()
-    schedule = _select("mxfp4", "cutedsl_w4a16", 16, shared=True)[ep.Phase.DECODE]
+    # Keep the packaged large-batch scenario out of this synthetic ladder.
+    schedule = _select("mxfp4", "cutedsl_w4a16", 64, shared=True, experts=96)[
+        ep.Phase.DECODE
+    ]
     assert [p.max_tokens for p in schedule.variants] == [8, 32, None]
     assert schedule.bounds == (8, 16, 32, 1 << 30)
     assert [schedule.for_tokens(n) for n in (8, 9, 33)] == list(schedule.variants)
@@ -89,9 +163,7 @@ def test_schedule_first_match_and_bounds(override_table):
 
 def test_invalid_when(override_table):
     data, write = override_table
-    row = next(
-        r for r in data["scenarios"] if r["name"] == "decode.shared.cutedsl_w4a16"
-    )
+    row = next(r for r in data["scenarios"] if "when" in r)
     for clauses in (
         [],
         [{}],

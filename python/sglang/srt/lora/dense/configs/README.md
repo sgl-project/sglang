@@ -18,7 +18,15 @@ The optional `overlaps` list uses the same first-match order and supports `when`
 Each rule requires `kinds: ["linear"]` and an `overlap` of `none` or `a`. It
 applies only to a matched linear plan with overlap `none`, preserving the tile
 and reduction. Existing `a` and `ab_delta` plans and unmatched fallbacks stay
-unchanged. Both lists contribute token boundaries to the cache.
+unchanged. Both lists contribute token boundaries to the cache. On SM100,
+linear prefill up to rank 64 and 96 physical rows uses A overlap.
+
+Only explicit `grouped_wo_a` rows tune the grouped output projection.
+Specify `phase` for decode or prefill, or omit it to match both. The first
+matching row wins. `max_tokens` counts physical token rows before expansion.
+`max_pair_rows` limits tokens times local groups for tile selection only.
+Pair routing requires grouped A/B, overlap `none` or `a`, and no split-K.
+Unmatched shapes use the phase-specific `_mla_plan`.
 
 `SGLANG_LORA_DENSE_CONFIG_DIR` can supply an override file for an architecture.
 Missing files or unmatched queries use the defaults in `../plan.py`. Tables

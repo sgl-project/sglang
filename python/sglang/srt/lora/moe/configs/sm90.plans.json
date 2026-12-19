@@ -3,6 +3,15 @@
     "max_hidden": 4096,
     "max_local_experts": 512
   },
+  "decode_down_a": [
+    {"family": "per_row", "min_rank": 16, "max_rank": 128, "max_tokens": 32, "block_size_n": 8},
+    {"family": "per_row", "min_rank": 16, "max_rank": 256, "max_tokens": 8, "block_size_n": 8},
+    {"family": "grouped", "max_rank": 64, "max_local_experts": 96, "max_tokens": 32, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 48, "max_tokens": 32, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 96, "max_local_experts": 96, "max_tokens": 16, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 64, "max_tokens": 16, "block_size_n": 16},
+    {"family": "grouped", "max_rank": 128, "max_tokens": 8, "block_size_n": 16}
+  ],
   "scenarios": [
     {
       "name": "decode.per_expert",
