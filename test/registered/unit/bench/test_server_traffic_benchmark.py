@@ -158,6 +158,61 @@ class TestServerTrafficSteadyState(_BenchmarkRunTestCase):
         self.assertEqual(records[-1]["steady_state"], steady_state)
 
 
+class TestStreamPayloads(CustomTestCase):
+    def test_named_event_and_other_sse_fields_are_not_payloads(self):
+        """A framed sglext_ids event must not reach the JSON parser: the
+        ``event:`` line only names the data line after it, and comment,
+        ``id:`` and ``retry:`` lines carry no payload either."""
+
+        class _Content:
+            def __init__(self, lines):
+                self._lines = lines
+
+            def __aiter__(self):
+                async def _gen():
+                    for line in self._lines:
+                        yield line
+
+                return _gen()
+
+        class _Response:
+            def __init__(self, lines):
+                self.content = _Content(lines)
+
+        lines = [
+            b'data: {"choices": [{"delta": {"content": "hi"}}]}\n',
+            b"\n",
+            b"event: sglext_ids\n",
+            b'data: {"choices": [], "sglext": {"output_ids": [[7]]}}\n',
+            b": keep-alive\n",
+            b"id: 42\n",
+            b"retry: 1000\n",
+            b'data: {"choices": [], "usage": {"completion_tokens": 1}}\n',
+            b"data: [DONE]\n",
+        ]
+
+        async def _collect():
+            return [
+                payload
+                async for payload in traffic_requests._stream_payloads(
+                    _Response(lines)
+                )
+            ]
+
+        payloads = asyncio.run(_collect())
+        self.assertEqual(
+            payloads,
+            [
+                b'{"choices": [{"delta": {"content": "hi"}}]}',
+                b'{"choices": [], "sglext": {"output_ids": [[7]]}}',
+                b'{"choices": [], "usage": {"completion_tokens": 1}}',
+                b"[DONE]",
+            ],
+        )
+        for payload in payloads[:-1]:
+            json.loads(payload)
+
+
 class TestServerAcceptLength(CustomTestCase):
     def test_mean_over_reporting_ranks_and_over_decode_workers(self):
         def worker(*lengths):
