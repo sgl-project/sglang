@@ -199,6 +199,53 @@ def test_rgba_png_output_preserves_transparent_pixels(tmp_path):
         np.testing.assert_array_equal(np.asarray(image), frame)
 
 
+@pytest.mark.parametrize("output_compression", [None, 100])
+def test_integer_tensor_sample_is_saved_at_its_own_bit_depth(
+    tmp_path, output_compression
+):
+    # 0x1234 tells a big-endian sample from a byte-swapped one
+    pixels = torch.tensor([[0, 255, 256], [0x1234, 32767, 65535]], dtype=torch.uint16)
+    output_path = tmp_path / "gray16.png"
+
+    post_process_sample(
+        pixels.reshape(1, 1, 2, 3),
+        DataType.IMAGE,
+        fps=1,
+        save_file_path=str(output_path),
+        output_compression=output_compression,
+    )
+
+    with Image.open(output_path) as image:
+        assert image.mode == "I;16"
+        np.testing.assert_array_equal(np.asarray(image), pixels.numpy())
+
+
+def test_16_bit_rgb_png_keeps_every_sample(tmp_path):
+    frame = np.arange(2 * 3 * 3, dtype=np.uint16).reshape(2, 3, 3) * 3641
+    data = png_encoder.encode_png(frame, None)
+
+    chunks = dict(_png_chunks(data))
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", chunks[b"IHDR"][:10])
+    assert (width, height, bit_depth, color_type) == (3, 2, 16, 2)
+    rows = np.frombuffer(zlib.decompress(chunks[b"IDAT"]), np.uint8).reshape(2, -1)
+    np.testing.assert_array_equal(
+        rows[:, 1:].copy().view(">u2").reshape(2, 3, 3), frame
+    )
+
+
+def test_single_channel_float_sample_is_saved_as_8_bit_grayscale(tmp_path):
+    sample = torch.tensor([[0.0, 0.5], [0.999, 1.0]]).reshape(1, 1, 2, 2)
+    output_path = tmp_path / "gray8.png"
+
+    post_process_sample(sample, DataType.IMAGE, fps=1, save_file_path=str(output_path))
+
+    with Image.open(output_path) as image:
+        assert image.mode == "L"
+        np.testing.assert_array_equal(
+            np.asarray(image), np.array([[0, 127], [254, 255]], np.uint8)
+        )
+
+
 def test_warm_image_writer_takes_the_default_jpeg_path(tmp_path, monkeypatch):
     written = []
     imwrite = output_utils.imageio.imwrite

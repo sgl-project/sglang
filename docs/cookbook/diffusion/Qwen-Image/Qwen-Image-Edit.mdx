@@ -260,6 +260,41 @@ sglang generate \
 
 Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) for a 1024x1024 edit: `Q4_K_M` (12.0 GiB) runs with the DiT resident at an 18.9 GB peak, 26.2 dB PSNR against BF16 with the same seed.
 
+#### 4.2.5 Texture to PBR map with Comfy Tatami
+
+[Comfy Tatami](https://huggingface.co/Comfy-Org/Comfy-Tatami) is a set of LoRAs for `Qwen/Qwen-Image-Edit-2509` that turn a texture image into PBR maps in one step. Each LoRA pairs with a VAE decoder and a precomputed prompt embedding from the same repository, so it runs on `QwenImageTatamiPipeline` instead of the edit pipeline: no text encoder is loaded, the encoded image is the starting sample, and there is no CFG.
+
+`<Comfy-Tatami>` below is a local copy of the repository: `hf download Comfy-Org/Comfy-Tatami --local-dir <Comfy-Tatami>`.
+
+A server produces one map. Its pipeline config names the embedding, the post-process and the PNG layout. Take the LoRA, embedding, VAE and post-process of a map from the same row: a mismatched combination is not detected and gives a wrong map.
+
+| Map | LoRA (`loras/`) | Embedding (`embeddings/`) | VAE (`vae/`) | `marigold_prediction` | `output_channels` | `output_bit_depth` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Basecolor | `comfy_tatami_basecolor` | `marigold_v2_albedo_conditioning` | `marigold_v2_albedo_vae` | `albedo` | `rgb` | 8 |
+| Roughness | `comfy_tatami_roughness` | `marigold_v2_albedo_conditioning` | `marigold_v2_albedo_vae` | `none` | `grayscale` | 8 |
+| Ambient occlusion | `comfy_tatami_ao` | `marigold_v2_depth_conditioning` | `marigold_v2_depth_log_stage2_vae` | `none` | `grayscale` | 8 |
+| Height | `comfy_tatami_height` | `marigold_v2_depth_conditioning` | `marigold_v2_depth_log_stage2_vae` | `depth` | `grayscale` | 16 |
+| Normal | `comfy_tatami_normal` | `marigold_v2_normals_conditioning` | `marigold_v2_normals_vae` | `normals` | `rgb` | 8 |
+
+```json tatami_height.json
+{
+  "prompt_embeds_path": "<Comfy-Tatami>/embeddings/marigold_v2_depth_conditioning.safetensors",
+  "marigold_prediction": "depth",
+  "output_channels": "grayscale",
+  "output_bit_depth": 16
+}
+```
+
+```shell Command
+sglang serve --model-path Qwen/Qwen-Image-Edit-2509 \
+  --pipeline-class-name QwenImageTatamiPipeline \
+  --pipeline-config-path tatami_height.json \
+  --lora-path <Comfy-Tatami>/loras/comfy_tatami_height.safetensors \
+  --component-weights-paths.vae <Comfy-Tatami>/vae/marigold_v2_depth_log_stage2_vae.safetensors
+```
+
+Send the texture as in [4.1](#4-1-edit-an-image); the prompt is ignored. The map has the input's size (rounded down to a multiple of 16) unless the request sets one, and is returned as PNG; a 16-bit map needs the PNG format. Measured on one H100 against ComfyUI's `image_tatami_i2mat` workflow with the BF16 DiT and Seamless Tiling off, at 1024x1024: 53.0 dB PSNR for basecolor, 55.9 dB roughness, 54.9 dB ambient occlusion, 48.7 dB height (in 16 bits), 55.6 dB normal. A map takes 0.3 s and the server peaks at 47 GB of GPU memory. Seamless tiling is not implemented.
+
 ## 5. Benchmark
 
 Test Environment:
