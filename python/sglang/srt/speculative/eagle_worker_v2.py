@@ -1340,6 +1340,39 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             write_cols=write_cols,
         )
         forward_batch.return_logprob = False
+        # Draft extend never computes prompt logprobs, so LogitsProcessor prunes
+        # hidden states to 1 row per request (batch_size). Align the DP logprob
+        # counts with those pruned rows instead of inheriting target prompt
+        # logprob lengths, which otherwise overflow local buffers in DP gather
+        # and scatter (issue #56751).
+        if (
+            forward_batch.global_num_tokens_for_logprob_cpu is not None
+            and not batch.dp_spec_prefill_coordination_applied
+        ):
+            expected_len = len(forward_batch.global_num_tokens_for_logprob_cpu)
+            if expected_len == 1:
+                draft_logprob_counts = [
+                    0
+                    if forward_batch.forward_mode.is_idle()
+                    else forward_batch.batch_size
+                ]
+            elif (
+                batch.global_num_tokens_for_draft_logprob is not None
+                and len(batch.global_num_tokens_for_draft_logprob) == expected_len
+            ):
+                draft_logprob_counts = list(batch.global_num_tokens_for_draft_logprob)
+            else:
+                draft_logprob_counts = None
+            if draft_logprob_counts is not None and draft_logprob_counts != list(
+                forward_batch.global_num_tokens_for_logprob_cpu
+            ):
+                forward_batch.global_num_tokens_for_logprob_cpu = draft_logprob_counts
+                if forward_batch.global_num_tokens_for_logprob_gpu is not None:
+                    forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
+                        draft_logprob_counts,
+                        dtype=forward_batch.global_num_tokens_for_logprob_gpu.dtype,
+                        device=forward_batch.global_num_tokens_for_logprob_gpu.device,
+                    )
         if mm_input_embeds is not None:
             forward_batch.mm_input_embeds = mm_input_embeds
 
@@ -1803,6 +1836,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                     *batch.dp_spec_prefill_coordination_metadata,
                     draft_width=self.topk,
                     verify_width=self.speculative_num_draft_tokens,
+                    draft_logprob_counts=batch.global_num_tokens_for_draft_logprob,
                 )
                 if not plan.heterogeneous:
                     return self._forward_prefill_batch(
