@@ -27,7 +27,9 @@ use super::app::AppState;
 use super::auth::DeclaredRoute;
 use super::native_api::native_error;
 use crate::api_server::core::{CoreError, FORWARD_PEER_PATH, PEER_TOKEN_HEADER, own_peer_token};
-use crate::api_server::handlers::{AbortEnding, DumperOutcome, ElasticEpState, ProfileOutcome};
+use crate::api_server::handlers::{
+    AbortEnding, CheckpointOutcome, CheckpointState, DumperOutcome, ElasticEpState, ProfileOutcome,
+};
 use crate::message::info::ServerInfo;
 use crate::message::io_struct::{
     ExpertDistributionAction, LoggingConfig, PdRoleSwitch, ProfileOptions, SessionOpen,
@@ -94,6 +96,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .declared_route("/freeze_gc", get(freeze_gc).post(freeze_gc))
         .declared_route("/pause_generation", post(pause_generation))
         .declared_route("/continue_generation", post(continue_generation))
+        .declared_route("/checkpoint/prepare", post(checkpoint_prepare))
+        .declared_route("/checkpoint/restore", post(checkpoint_restore))
+        .declared_route("/checkpoint/status", get(checkpoint_status))
         .declared_route("/pd_role_switch", post(pd_role_switch))
         .declared_route("/update_weight_version", post(update_weight_version))
         .declared_route("/abort_request", post(abort_request))
@@ -351,6 +356,54 @@ async fn continue_generation(
             status: "ok".into(),
         })
         .into_response(),
+        Err(error) => native_error(error.http_status(), &error.to_string(), false),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckpointQuery {
+    mode: Option<String>,
+}
+
+async fn checkpoint_prepare(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<CheckpointQuery>,
+) -> Response {
+    let mode = query.mode.as_deref().unwrap_or("abort");
+    checkpoint_response(state.core.checkpoint_prepare(mode).await)
+}
+
+async fn checkpoint_restore(State(state): State<Arc<AppState>>) -> Response {
+    checkpoint_response(state.core.checkpoint_restore().await)
+}
+
+fn checkpoint_response(result: Result<CheckpointOutcome, CoreError>) -> Response {
+    match result {
+        Ok(out) => {
+            let code = if !out.success {
+                StatusCode::BAD_REQUEST
+            } else if out.state == CheckpointState::Failed {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::OK
+            };
+            (code, Json(out)).into_response()
+        }
+        Err(error) => native_error(error.http_status(), &error.to_string(), false),
+    }
+}
+
+/// A capture probe succeeds only when the KV cache has been released.
+async fn checkpoint_status(State(state): State<Arc<AppState>>) -> Response {
+    match state.core.checkpoint_state().await {
+        Ok(out) => {
+            let code = match out.state {
+                CheckpointState::Prepared => StatusCode::OK,
+                CheckpointState::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            (code, Json(out)).into_response()
+        }
         Err(error) => native_error(error.http_status(), &error.to_string(), false),
     }
 }
@@ -2603,11 +2656,14 @@ mod tests {
     }
 
     #[test]
-    fn relayed_by_covers_every_control_message() {
+    fn relayed_by_covers_every_nonlocal_control_message() {
         use crate::message::io_struct::ControlRequest;
         let mut relayed: Vec<&str> = RELAYED_BY.iter().map(|(tag, _)| *tag).collect();
+        // Checkpoint requests are local only. Never accept one via the relay.
+        assert!(relayed_by("CheckpointReqInput").is_none());
         relayed.sort_unstable();
         let mut tags = ControlRequest::TAGS.to_vec();
+        tags.retain(|tag| *tag != "CheckpointReqInput");
         tags.sort_unstable();
         assert_eq!(relayed, tags);
         for route in RELAYED_BY.iter().flat_map(|(_, routes)| *routes) {
@@ -3120,6 +3176,59 @@ mod tests {
     async fn any_json(response: Response) -> serde_json::Value {
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_status_is_ok_only_when_prepared() {
+        for (state, code) in [
+            ("running", StatusCode::SERVICE_UNAVAILABLE),
+            ("preparing", StatusCode::SERVICE_UNAVAILABLE),
+            ("prepared", StatusCode::OK),
+            ("failed", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (app, intake, _) = test_state(ServerArgs::default());
+            let request = HttpRequest::get("/checkpoint/status")
+                .body(Body::empty())
+                .unwrap();
+            let (response, ()) = tokio::join!(routes().with_state(app).oneshot(request), async {
+                let TmEvent::Intake { request, admission } = intake.recv_async().await.unwrap()
+                else {
+                    panic!("expected a state request");
+                };
+                assert!(admission.try_accept());
+                let reply = serde_json::json!({"success": true, "message": "", "state": state});
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(
+                        rmp_serde::to_vec_named(&reply).unwrap().into(),
+                    ))
+                    .unwrap();
+            });
+            let response = response.unwrap();
+            assert_eq!(response.status(), code);
+            assert_eq!(
+                any_json(response).await,
+                serde_json::json!({"state": state, "message": ""})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_refuses_multiple_dp_ranks_before_pausing() {
+        let mut args = ServerArgs::default();
+        args.deployment_info.dp_size = 2;
+        let (app, intake, _) = test_state(args);
+        let request = HttpRequest::post("/checkpoint/prepare")
+            .body(Body::empty())
+            .unwrap();
+        let response = routes()
+            .with_state(app.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!app.core.is_paused());
+        assert!(intake.is_empty());
     }
 
     /// `/ping` answers the liveness flag and `/ready` the readiness flag,

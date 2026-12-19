@@ -64,7 +64,7 @@ async fn startup_warmup(
     startup_failure: flume::Sender<String>,
 ) {
     core.custom_warmups_finished().await;
-    if !core.is_ready() {
+    if !core.is_ready() && !server_args.skip_server_warmup {
         // A warmup prompt the chat template cannot render fails the startup,
         // P/D included: the server is misconfigured.
         let error = match vlm.transpose() {
@@ -75,17 +75,12 @@ async fn startup_warmup(
             )
             .await
             {
-                Ok(Ok(())) => {
-                    core.mark_ready();
-                    tracing::info!("The server is fired up and ready to roll!");
-                    None
-                }
+                Ok(Ok(())) => None,
                 Ok(Err(e)) if server_args.is_disaggregation() => {
                     tracing::info!(
                         "Disaggregation warmup failed (mode={:?}), error: {e}",
                         server_args.disaggregation_mode
                     );
-                    core.mark_ready();
                     None
                 }
                 Ok(Err(e)) => Some(e.to_string()),
@@ -97,6 +92,24 @@ async fn startup_warmup(
             let _ = startup_failure.try_send(format!("startup warmup failed: {error}"));
             return;
         }
+    }
+    // Prepare after warmup, before exposing readiness. As with a manual
+    // prepare, /ready stays unavailable until restore releases the pause.
+    if server_args.checkpoint_prepare_on_startup {
+        let error = match core.checkpoint_prepare("abort").await {
+            Ok(out) if out.prepare_started() => None,
+            Ok(out) => Some(out.message),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(error) = error {
+            let _ =
+                startup_failure.try_send(format!("checkpoint prepare on startup failed: {error}"));
+            return;
+        }
+    }
+    if !core.is_ready() {
+        core.mark_ready();
+        tracing::info!("The server is fired up and ready to roll!");
     }
     if let Err(e) = core.freeze_gc(server_args.gc_threshold.clone()).await {
         tracing::error!(error = %e, "post-warmup freeze_gc failed");
@@ -346,12 +359,8 @@ mod tests {
         assert_eq!(warmup_timeout(-1.0, true), Duration::from_secs(1800));
     }
 
-    /// A warmup the scheduler never answers times out and is reported, as
-    /// Python's request timeout fails its warmup; the server stays unready.
-    #[tokio::test]
-    async fn timed_out_startup_warmup_is_reported() {
-        // Held, so the request is queued but never answered.
-        let (intake_tx, _intake_rx) = flume::unbounded();
+    fn cold_core() -> (CoreHandle, flume::Receiver<TmEvent>) {
+        let (intake_tx, intake_rx) = flume::unbounded();
         let core = CoreHandle::new(
             intake_tx,
             flume::unbounded().0,
@@ -371,6 +380,58 @@ mod tests {
                 abort_hook: None,
             },
         );
+        (core, intake_rx)
+    }
+
+    #[tokio::test]
+    async fn startup_prepares_before_ready_even_without_warmup() {
+        for success in [true, false] {
+            let (core, intake) = cold_core();
+            let (failure_tx, failure_rx) = flume::bounded(1);
+            let args = Arc::new(ServerArgs {
+                checkpoint_prepare_on_startup: true,
+                skip_server_warmup: true,
+                ..Default::default()
+            });
+            let warmup =
+                startup_warmup(core.clone(), args, None, Duration::from_secs(1), failure_tx);
+            tokio::join!(warmup, async {
+                for state in ["running", "preparing"] {
+                    let TmEvent::Intake { request, admission } = intake.recv_async().await.unwrap()
+                    else {
+                        panic!("expected checkpoint request");
+                    };
+                    assert!(!core.is_ready());
+                    assert!(admission.try_accept());
+                    let out =
+                        serde_json::json!({"success": success, "state": state, "message": ""});
+                    request
+                        .sink
+                        .try_send(ResponseItem::Control(
+                            rmp_serde::to_vec_named(&out).unwrap().into(),
+                        ))
+                        .unwrap();
+                    if !success {
+                        return;
+                    }
+                }
+                let TmEvent::OneWay { queued, .. } = intake.recv_async().await.unwrap() else {
+                    panic!("expected freeze_gc");
+                };
+                queued.send(Ok(())).unwrap();
+            });
+            assert_eq!(core.is_ready(), success);
+            assert_eq!(core.is_paused(), success);
+            assert_eq!(failure_rx.is_empty(), success);
+        }
+    }
+
+    /// A warmup the scheduler never answers times out and is reported, as
+    /// Python's request timeout fails its warmup; the server stays unready.
+    #[tokio::test]
+    async fn timed_out_startup_warmup_is_reported() {
+        // Held, so the request is queued but never answered.
+        let (core, _intake_rx) = cold_core();
         let (failure_tx, failure_rx) = flume::bounded(1);
         startup_warmup(
             core.clone(),

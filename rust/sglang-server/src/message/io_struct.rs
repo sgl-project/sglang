@@ -95,6 +95,12 @@ control_messages! {
         timeout_s: Option<f64>,
     }
 
+    /// `/checkpoint/*`'s control request, Python's `CheckpointReqInput`.
+    /// `req_type` is a [`CheckpointReqType`] value on the wire.
+    CheckpointReqInput {
+        req_type: u8,
+    }
+
     /// `/weights_checker`'s control request: every scheduler rank runs the
     /// weight checker's `action` on the runners `selector` names.
     CheckWeightsReqInput {
@@ -931,6 +937,24 @@ impl GetInternalStateReq {
 impl FlushCacheReqInput {
     pub fn new(rid: String, timeout_s: Option<f64>) -> Self {
         Self { rid, timeout_s }
+    }
+}
+
+/// Python's `CheckpointReqType` on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointReqType {
+    /// The state, and whether `Prepare` would be refused; changes nothing.
+    State = 1,
+    Prepare = 2,
+    Restore = 3,
+}
+
+impl CheckpointReqInput {
+    pub fn new(rid: String, req_type: CheckpointReqType) -> Self {
+        Self {
+            rid,
+            req_type: req_type as u8,
+        }
     }
 }
 

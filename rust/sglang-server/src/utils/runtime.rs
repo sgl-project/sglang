@@ -632,7 +632,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             response_capacity: cfg.rust_server_args.stage_channel_cap,
             response_activity: response_activity.clone(),
             thread_panics: panics.clone(),
-            startup_ready: cfg.server_args.skip_server_warmup,
+            // Prepare on startup runs in `startup_warmup`, which marks ready.
+            startup_ready: cfg.server_args.skip_server_warmup
+                && !cfg.server_args.checkpoint_prepare_on_startup,
             is_disaggregation: cfg.server_args.is_disaggregation(),
             mm_limits: cfg.server_args.limit_mm_data_per_request.clone(),
             multimodal: local_mm,

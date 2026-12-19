@@ -6606,7 +6606,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
             "--checkpoint-engine-wait-weights-before-ready"
         ],
         "delete_ckpt_after_loading": ["--delete-ckpt-after-loading"],
-        "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
     }
@@ -6618,6 +6617,22 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         with patch.dict(os.environ), envs.SGLANG_RUST_SERVER.override(rust_server):
             args.resolve_once()
         return args
+
+    def test_rust_checkpoint_prepare_on_startup(self):
+        flags = [
+            "--checkpoint-prepare-on-startup",
+            "--enable-memory-saver",
+            "--admin-api-key",
+            "test-key",
+        ]
+        self._resolve(flags)
+        with (
+            envs.SGLANG_RUST_SERVER.override(True),
+            self.assertRaisesRegex(ValueError, "single DP rank"),
+        ):
+            self._resolve([*flags, "--dp-size", "2"]).check_server_args()
+        with self.assertRaisesRegex(ValueError, "--grpc-port is incompatible"):
+            handle_grpc_args(self._resolve([*flags, "--grpc-port", "30001"]))
 
     def test_media_policy_reaches_rust_server_config(self):
         from sglang.srt.multimodal.media_io import (

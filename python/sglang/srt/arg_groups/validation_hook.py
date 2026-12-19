@@ -168,8 +168,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
-    # The Rust server does not serve the /checkpoint routes.
-    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
@@ -452,6 +450,11 @@ def check_server_args(server_args: Any):
         check_pipeline_parallel_compat(cfg)
 
     if cfg.checkpoint_prepare_on_startup:
+        if envs.SGLANG_RUST_SERVER.get() and num_dp_ranks_of(cfg) > 1:
+            raise ValueError(
+                "--checkpoint-prepare-on-startup requires a single DP rank "
+                "on the Rust server"
+            )
         assert cfg.enable_memory_saver, (
             "--checkpoint-prepare-on-startup requires --enable-memory-saver"
         )
