@@ -119,7 +119,7 @@ from sglang.srt.utils import (
     is_xpu,
     print_info_once,
 )
-from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95
+from sglang.srt.utils.aiter import use_aiter, use_aiter_gfx95, use_aiter_gfx942
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
@@ -177,6 +177,7 @@ _use_aiter = use_aiter()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
 _use_aiter_gfx95 = use_aiter_gfx95()
+_use_aiter_gfx942 = use_aiter_gfx942()
 _is_gfx1250_supported = is_gfx1250_supported()
 # Whether the aiter preshuffle paged-MQA path (page_size=64 + Preshuffle=True +
 # KVBlockSize=64) can be used. Falls back to the legacy page_size=1 / KVBlockSize=1
@@ -194,7 +195,7 @@ if _is_xpu:
 
 if _use_aiter:
     from aiter.ops.cache import indexer_k_quant_and_cache
-if _is_gfx95_supported:
+if _is_gfx95_supported or _use_aiter_gfx942:
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
 from sglang.srt.layers import deep_gemm_wrapper
@@ -2432,7 +2433,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         dst, dst_base = topk_dst, 0
         if tp_split is not None and tp_split.gather:
-            if _use_aiter_gfx95:
+            if _use_aiter_gfx95 or _use_aiter_gfx942:
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
                     tp_split, row_hi - row_lo, self.index_topk, device
                 )
@@ -2538,7 +2539,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dcp_all_gather_rows_(topk_dst, row_per, row_slot)
             if topk_dst is not topk_result:
                 topk_result[:q_offset] = topk_dst[:q_offset]
-        if tp_split is not None and tp_split.gather and _use_aiter_gfx95:
+        if (
+            tp_split is not None
+            and tp_split.gather
+            and (_use_aiter_gfx95 or _use_aiter_gfx942)
+        ):
             dsa_indexer_hip.tp_split_gather_topk(
                 tp_split, gather_buf, topk_result[:q_offset]
             )
@@ -2731,12 +2736,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return _IndexerTpSplit(
                 group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
             )
-        if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
-            return None
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (get_is_capture_mode() and not _is_gfx95_supported) or (
-            torch.cuda.is_current_stream_capturing()
+        if (
+            not (_is_cuda or _is_gfx95_supported or _use_aiter_gfx942)
+            or self.tp_split_min_rows is None
         ):
+            return None
+        # Breakable-graph replay (gfx950, gfx942) keeps the capture mode on,
+        # while this runs eagerly.
+        if (
+            get_is_capture_mode() and not (_is_gfx95_supported or _use_aiter_gfx942)
+        ) or torch.cuda.is_current_stream_capturing():
             return None
         group = get_parallel().attn_tp_group
         tp = group.world_size
@@ -2747,7 +2756,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # the top-k gather is all_gatherv, which runs on PyNCCL only; aiter's
             # (dsa_indexer_hip.tp_split_gather_topk) does not need it
             or (
-                not _use_aiter_gfx95
+                not (_use_aiter_gfx95 or _use_aiter_gfx942)
                 and (group.pynccl_comm is None or not group.pynccl_comm.available)
             )
         ):
