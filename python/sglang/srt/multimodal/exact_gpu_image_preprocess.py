@@ -6,7 +6,8 @@ several float copies of every image. On CUDA, these processors compute the CPU
 result instead with ``mm.resize_rgb``: torchvision's integer resampling, HF's
 normalization through a lookup table built by HF itself, written straight into
 the patch layout. Geometry and kwargs resolution stay HF's.
-Combinations the kernel cannot reproduce run HF's CPU path.
+Combinations the kernel cannot reproduce keep HF's own CUDA path, as they did
+without this wrapper.
 
 The covered HF classes share Qwen2-VL's patch layout and differ in geometry:
 Qwen2-VL (Qwen2-VL through Qwen3.6), GLM-4.1V/4.5V, GLM-4.6V, and GLM-5-Next,
@@ -56,8 +57,12 @@ class _Canvas(msgspec.Struct, frozen=True):
 
 
 @lru_cache(maxsize=None)
-def _warn_cpu_fallback(reason: str) -> None:
-    logger.warning("Image preprocessing runs on CPU: %s", reason)
+def _warn_inexact_fallback(reason: str) -> None:
+    logger.warning(
+        "Image preprocessing keeps HF's CUDA path, which may differ from its "
+        "CPU output: %s",
+        reason,
+    )
 
 
 def _filter_for(resample) -> Optional[str]:
@@ -66,7 +71,7 @@ def _filter_for(resample) -> Optional[str]:
     return _FILTERS.get(resample)
 
 
-def _cpu_fallback_reason(
+def _inexact_reason(
     images: list[torch.Tensor], kwargs: dict, *, reads_size: bool
 ) -> Optional[str]:
     filter = _filter_for(kwargs.get("resample"))
@@ -222,10 +227,10 @@ def _preprocess(
 ) -> BatchFeature:
     if args or not images or any(not image.is_cuda for image in images):
         return hf_preprocess(images, *args, **kwargs)
-    reason = _cpu_fallback_reason(images, kwargs, reads_size=reads_size)
+    reason = _inexact_reason(images, kwargs, reads_size=reads_size)
     if reason is not None:
-        _warn_cpu_fallback(reason)
-        return hf_preprocess([image.cpu() for image in images], **kwargs)
+        _warn_inexact_fallback(reason)
+        return hf_preprocess(images, **kwargs)
     return _resize_on_gpu(image_processor, images, kwargs, canvas_of)
 
 

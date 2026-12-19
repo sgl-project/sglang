@@ -48,6 +48,7 @@ from sglang.srt.managers.mm_cache_proof import (
     MediaCacheProof,
 )
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
+from sglang.srt.managers.mm_schedule import release_held_video_tail
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -158,6 +159,10 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # Since its owner last reset it to None: whether an insert pointed the row
+    # past cache_protected_len at the tree's slots, freeing its own (or could
+    # not tell); False only once an insert reported that it did not.
+    row_rebound: Optional[bool] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -281,10 +286,14 @@ class ReqKvInfo:
         """The tree owns [0, length) of the row; the request frees only past it."""
         self.cache_protected_len = length
 
-    def record_insert(self, length: int) -> None:
+    def record_insert(self, length: int, matched_len: Optional[int] = None) -> None:
         """The request inserted [0, length) into the tree; a shorter insert
-        than an earlier one leaves the record as it is."""
+        than an earlier one leaves the record as it is. ``matched_len``: the
+        prefix the tree already held (None: not reported); past
+        cache_protected_len the row then names the tree's slots."""
         self.cache_inserted_len = max(self.cache_inserted_len, length)
+        rebound = matched_len is None or matched_len > self.cache_protected_len
+        self.row_rebound = bool(self.row_rebound) or rebound
 
     def clear_tree_prefix(self) -> None:
         """The tree owns none of the row and the request inserted none of it."""
@@ -400,6 +409,9 @@ class Req(ReqDllmMixin):
         # SessionParams.share_history, unless the turn left its session's key
         # namespace (settled at match).
         self.shares_history = False
+        # A sessionless request (a fork) whose ids start with a streaming
+        # session's context it did not send.
+        self.inherits_session_context = False
         # media added by this turn, excluding the session's borrowed history
         self._session_mm_items: List[MultimodalDataItem] = []
         self.session_id = session_id
@@ -695,6 +707,7 @@ class Req(ReqDllmMixin):
 
         # Per-request count of verification forward passes.
         self.spec_verify_ct = 0
+        self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
@@ -755,6 +768,8 @@ class Req(ReqDllmMixin):
         # kv_send(req.input_ids[req.start_send_idx:req.extend_end])
         # start_send_idx = req.extend_end
         self.start_send_idx: int = 0
+        # PD prefill: the last send's indices, queued before its forward launched.
+        self.disagg_send_prefetch = None
         self.disagg_decode_prefix_len: int = 0
 
         # For overlap schedule, we delay the kv transfer until `process_batch_result_disagg_prefill` rather than `process_prefill_chunk` in non-overlap
@@ -772,6 +787,8 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Agreed across PP stages before admission; unknown decode keeps the ring.
+        self.disagg_pp_local_result = False
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
@@ -958,6 +975,8 @@ class Req(ReqDllmMixin):
             self.mm_video_tokens += video_tokens
         if self.session is not None:
             self._extend_session_image_inputs(image_inputs)
+        elif self.inherits_session_context:
+            self._append_mm_after_context(image_inputs)
         elif self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
         else:
@@ -985,6 +1004,7 @@ class Req(ReqDllmMixin):
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
             or self.session is not None
+            or self.inherits_session_context
             or self.session_id is not None
             or self.input_embeds is not None
             or self.positional_embed_overrides is not None
@@ -1027,6 +1047,11 @@ class Req(ReqDllmMixin):
         self._session_mm_items.extend(image_inputs.mm_items)
         # Padding can change token values without changing their count.
         self.full_untruncated_fill_ids = array("q")
+        self._append_mm_after_context(image_inputs)
+
+    def _append_mm_after_context(self, image_inputs):
+        """Append media after context this request did not send (a session's
+        history, or a fork's cut), continuing its positions."""
         if self.multimodal_inputs is not None:
             # Branches and aborted turns must leave the parent's metadata intact.
             self.multimodal_inputs = dataclasses.replace(self.multimodal_inputs)
@@ -1041,19 +1066,10 @@ class Req(ReqDllmMixin):
             )
             if prefix is None:
                 prefix = positions.new_empty((3, 0))
-            prefix = prefix[:, :prefix_len]
-            next_position = prefix.max() + 1 if prefix.numel() else 0
-            text_len = prefix_len - prefix.shape[1]
-            text_positions = (
-                torch.arange(
-                    text_len, dtype=positions.dtype, device=positions.device
-                ).expand(3, -1)
-                + next_position
-            )
             # Fill the reply/text gap, then shift the new turn's media coordinates.
-            positions = torch.cat(
-                [prefix, text_positions, positions + next_position + text_len], dim=1
-            )
+            prefix = MultimodalInputs.fit_mrope_positions(prefix, prefix_len)
+            next_position = prefix.max() + 1 if prefix.numel() else 0
+            positions = torch.cat([prefix, positions + next_position], dim=1)
 
         if self.multimodal_inputs is None:
             self.multimodal_inputs = image_inputs
@@ -1073,6 +1089,7 @@ class Req(ReqDllmMixin):
 
     def release_mm_inputs_on_abort(self) -> None:
         """Release this turn's media without invalidating session history."""
+        release_held_video_tail(self.rid)
         if self.session is None:
             if self.multimodal_inputs is not None:
                 self.multimodal_inputs.release_features()
@@ -1527,6 +1544,8 @@ class Req(ReqDllmMixin):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        # Prefill restarts; the next chunk boundaries may differ.
+        release_held_video_tail(self.rid)
 
         self.prefix_len = 0
         self.routed_experts = None
@@ -1591,11 +1610,24 @@ class Req(ReqDllmMixin):
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
                 req_pool_index=self.kv.req_pool_idx,
+                kv=self.kv,
             ),
             mamba_cpu=(
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
                 if mamba_pool is not None and self.kv.holds_mamba
                 else None
+            ),
+            draft_cpu_tensors=tuple(
+                pool.get_cpu_copy(
+                    token_indices,
+                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                    req_pool_index=self.kv.req_pool_idx,
+                )
+                for pool, owns_state in zip(
+                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+                    strict=True,
+                )
             ),
         )
 
@@ -1616,6 +1648,18 @@ class Req(ReqDllmMixin):
             mamba_indices=self.kv.mamba_pool_idx,
             req_pool_index=self.kv.req_pool_idx,
         )
+        for pool, owns_state, cpu_tensors in zip(
+            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
+            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
+            self.kv.retraction_backup.draft_cpu_tensors,
+            strict=True,
+        ):
+            pool.load_cpu_copy(
+                cpu_tensors,
+                token_indices,
+                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
+                req_pool_index=self.kv.req_pool_idx,
+            )
         self.kv.retraction_backup = None
 
     def build_rebootstrap_payload(self) -> dict:

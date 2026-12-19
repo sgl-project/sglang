@@ -56,7 +56,10 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         worker = object.__new__(TpModelWorker)
         worker._model_runner = runner
         worker.model_runner_list = [runner]
-        worker.model_config = SimpleNamespace(context_len=128)
+        worker.model_config = SimpleNamespace(
+            context_len=128,
+            hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        )
         worker.dllm_algorithm = None
         worker.random_seed = 0
         worker.device = "cpu"
