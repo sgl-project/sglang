@@ -7,10 +7,9 @@
 export const config = {
   modelName: "Muse Glimmer 1.5",
 
-  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "xeon"],
+  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark"],
 
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     // Blackwell-generation consumer/workstation cards, not in the shared HARDWARE_CATALOG.
     { id: "rtx5090",    label: "RTX 5090",     vram: "32GB", vendor: "blackwell" },
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
@@ -24,7 +23,7 @@ export const config = {
     { id: "gguf",  label: "GGUF Q4_K" },
   ],
 
-  runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
+  runModes: ["python", "docker"],
 
   strategies: [
     { id: "standard", label: "Standard" },
@@ -39,7 +38,7 @@ export const config = {
       title: "Modality",
       default: "text",
       // GGUF is text-only in SGLang (no mmproj path).
-      showWhen: (s) => s.hw !== "xeon" && s.quant !== "gguf",
+      showWhen: (s) => s.quant !== "gguf",
       options: [
         // Image/video input is offered on BF16 only, as on the 1.0 page.
         { id: "mm", label: "Image / video + text", showWhen: (s) => s.quant === "bf16" },
@@ -119,7 +118,6 @@ export const config = {
 
   playgroundFeatures: {
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2] },
       ],
@@ -449,23 +447,6 @@ export const config = {
         "--speculative-algorithm DFLASH",
         "--speculative-draft-model-path {{DRAFT_PATH}}",
         "--mem-fraction-static 0.85",
-        "--host {{HOST_IP}}",
-        "--port {{PORT}}",
-      ],
-    },
-
-    {
-      match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
-      verificationStatus: "in-progress",
-      env: [],
-      flags: [
-        "--model-path {{MODEL_NAME}}",
-        "--device cpu",
-        "--disable-overlap-schedule",
-        "--reasoning-parser muse",
-        "--tool-call-parser muse",
-        "--mem-fraction-static 0.85",
-        "--tp 6",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
