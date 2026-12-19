@@ -150,5 +150,31 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         self.assertEqual(batch.seq_lens.tolist(), [10, 20])
 
 
+class TestRocmGroupedVerifyIndexerGate(CustomTestCase):
+    """Verify rows go to the grouped indexer on the archs it was measured on,
+    for max scoring under speculative decoding only."""
+
+    def _grouped(self, *, gfx95, gfx942, algorithm="DSPARK", score_type="max"):
+        from sglang.srt.layers.attention.minimax_sparse import rocm_backend
+
+        backend = SimpleNamespace(kv_pool=None, score_type=score_type)
+        spec = SimpleNamespace(speculative_algorithm=algorithm)
+        with (
+            patch.object(rocm_backend, "is_gfx95_supported", return_value=gfx95),
+            patch.object(rocm_backend, "is_gfx942_supported", return_value=gfx942),
+        ):
+            rocm_backend.init_sparse_backend(backend, spec)
+        return backend._use_grouped_verify_indexer
+
+    def test_on_for_gfx950_and_gfx942(self):
+        self.assertTrue(self._grouped(gfx95=True, gfx942=False))
+        self.assertTrue(self._grouped(gfx95=False, gfx942=True))
+        self.assertFalse(self._grouped(gfx95=False, gfx942=False))
+
+    def test_needs_speculative_max_scoring(self):
+        self.assertFalse(self._grouped(gfx95=False, gfx942=True, algorithm=None))
+        self.assertFalse(self._grouped(gfx95=False, gfx942=True, score_type="lse"))
+
+
 if __name__ == "__main__":
     unittest.main()
