@@ -1,7 +1,9 @@
 """Unit tests for sglang.srt.environ: EnvField semantics and the deprecated-env registry."""
 
+import importlib.machinery
 import os
 import re
+import tempfile
 import unittest
 import warnings
 from unittest.mock import patch
@@ -220,6 +222,39 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
 
         self._apply(old_name, _DeprecatedEnv(replacement=new_name, transform=str.upper))
         self.assertEqual(os.environ[new_name], "ABC")
+
+
+class TestKeepTritonBlackwellPtxas(unittest.TestCase):
+    def test_bundled_assembler_wins_only_over_older_path_release(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=tmp):
+            bundled = Path(tmp) / "backends/nvidia/bin/ptxas-blackwell"
+            bundled.parent.mkdir(parents=True)
+
+            def install(path, version):
+                path.write_text(f"#!/bin/sh\necho 'release {version}' >&2\n")
+                path.chmod(0o755)
+
+            install(bundled, "13.3")
+            spec = importlib.machinery.ModuleSpec(
+                "triton", None, origin=str(Path(tmp) / "__init__.py")
+            )
+            key = "TRITON_PTXAS_BLACKWELL_PATH"
+            with patch.object(importlib.util, "find_spec", return_value=spec):
+                for version, expected in [
+                    ("13.0", str(bundled)),
+                    ("13.4", None),
+                    ("unknown", None),
+                ]:
+                    os.environ.pop(key, None)
+                    install(Path(tmp) / "ptxas", version)
+                    environ_module.keep_triton_blackwell_ptxas()
+                    self.assertEqual(os.environ.get(key), expected)
+                os.environ[key] = "custom"
+                install(Path(tmp) / "ptxas", "13.0")
+                environ_module.keep_triton_blackwell_ptxas()
+                self.assertEqual(os.environ[key], "custom")
 
 
 class TestFreezeEnvReads(unittest.TestCase):

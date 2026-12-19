@@ -31,6 +31,7 @@ from sglang.srt.arg_groups.overrides import (
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_context,
     get_server_args,
@@ -894,7 +895,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         # projection reads and the bags are built from; the field still holds
         # what the caller passed.
         self.assertEqual(resolution_result(sa, "sampling_backend"), "pytorch")
-        flags = self._publish(sa)
+        self._publish(sa)
         self.assertEqual(self._leaf("sampling_backend"), "pytorch")
         # the deterministic attention fill declared a compatible backend and
         # the compatibility default-fill then had nothing to do
@@ -1677,6 +1678,65 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+
+    def test_hyv4_parallelism_guards(self):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+            _reject_unsupported_hyv4_parallelism,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import (
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+        from sglang.srt.server_args import ServerArgs
+
+        def check(
+            *,
+            arch="HYV4VLForConditionalGeneration",
+            prefill=Backend.DISABLED,
+            **options,
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig(backend=prefill)),
+                **options,
+            )
+            _reject_unsupported_hyv4_parallelism(args, arch)
+
+        cp = dict(enable_prefill_cp=True, cp_strategy="interleave")
+        check(**cp)
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            check(**cp, arch="HYV4ForCausalLM")
+        with self.assertRaisesRegex(ValueError, "speculative"):
+            check(**cp, speculative_algorithm="DFLY")
+        check(dcp_size=2)
+        with self.assertRaisesRegex(ValueError, "prefill CUDA graph"):
+            check(dcp_size=2, prefill=Backend.BREAKABLE)
+        with self.assertRaisesRegex(ValueError, "attention DP"):
+            check(dcp_size=2, attn_dp_size=2)
+        mtp = dict(pp_size=2, speculative_algorithm="NEXTN")
+        with envs.SGLANG_ENABLE_PP_SPEC.override(False):
+            with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_PP_SPEC"):
+                check(**mtp)
+        with envs.SGLANG_ENABLE_PP_SPEC.override(True):
+            check(**mtp)
+            with self.assertRaisesRegex(ValueError, "PD-prefill"):
+                check(**mtp, disaggregation_mode="prefill")
+
+    def test_hyv4_dfly_graph_modes(self):
+        from sglang.srt.configs.hy_v4_dfly import hyv4_dfly_cuda_graph_conflicts
+
+        self.assertEqual(
+            hyv4_dfly_cuda_graph_conflicts(
+                decode_backend=Backend.FULL, prefill_backend=Backend.BREAKABLE
+            ),
+            [],
+        )
+        conflicts = hyv4_dfly_cuda_graph_conflicts(
+            decode_backend=Backend.BREAKABLE, prefill_backend=Backend.FULL
+        )
+        self.assertEqual(len(conflicts), 2)
+        self.assertIn("decode", conflicts[0])
+        self.assertIn("prefill", conflicts[1])
 
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
