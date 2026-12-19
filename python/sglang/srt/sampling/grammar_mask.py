@@ -82,7 +82,12 @@ def build_grammar_mask(
     return GrammarMask(first_grammar, vocab_mask)
 
 
-def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -> None:
+def apply_grammar_mask(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    rescue_empty_rows: bool = False,
+) -> None:
     """Build the step's grammar mask and apply it to the logits, in place."""
     grammar_mask = build_grammar_mask(
         sampling_info.grammars,
@@ -91,6 +96,25 @@ def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -
     )
     if grammar_mask is not None:
         grammar_mask.apply(logits)
+        if rescue_empty_rows:
+            rescue_empty_grammar_rows(logits, grammar_mask)
+
+
+def rescue_empty_grammar_rows(logits: torch.Tensor, grammar_mask: GrammarMask) -> None:
+    """Restore the grammar-allowed tokens of rows left with no finite logit.
+
+    The min_new_tokens penalty masks stop tokens with -inf, so a request
+    below its minimum whose grammar is complete (only stop tokens allowed)
+    ends up with an all -inf row; the sampler then returns token 0, which
+    the grammar rejects. The grammar takes precedence in that case: its
+    allowed tokens are restored so the request can finish. A row with any
+    finite logit is untouched, so the minimum still forces the grammar to
+    extend while it can. No host sync: the rescue is a masked fill.
+    """
+    probe = torch.zeros_like(logits)
+    grammar_mask.apply(probe)
+    empty = (logits == float("-inf")).all(dim=1, keepdim=True)
+    logits.masked_fill_(empty & torch.isfinite(probe), 0.0)
 
 
 def _traverse_tree_dfs(

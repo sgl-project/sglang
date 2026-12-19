@@ -13,6 +13,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import GrammarMask
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
@@ -37,9 +38,12 @@ DEVICE = "cpu"
 
 
 # Helper: construct a minimal SamplingBatchInfo
-def _tables_step(additive, scaling=None):
+def _tables_step(additive, scaling=None, uses_min_new_tokens=False):
     """A step whose penalty tables are given."""
-    step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
+    step = SimpleNamespace(
+        logit_penalties=lambda: (additive, scaling),
+        uses_min_new_tokens=uses_min_new_tokens,
+    )
     step.apply = partial(PenaltyRows.apply, step)
     return step
 
@@ -87,6 +91,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         info.penalties = SimpleNamespace(
             apply=lambda logits: events.append("penalty"),
             commit=lambda token_ids: events.append("penalty commit"),
+            uses_min_new_tokens=False,
         )
         logits_output = LogitsProcessorOutput(next_token_logits=torch.zeros(1, 4))
         logprob_logits = torch.zeros(1, 4)
@@ -356,6 +361,87 @@ class TestSamplingPipelineOrder(CustomTestCase):
         _adjust_before_watermark(observed_logits, observed, observer=Observer())
 
         self.assertTrue(torch.equal(observed_logits, ordinary_logits))
+
+
+# min_new_tokens + grammar: a completed grammar must not empty the row
+class TestMinNewTokensGrammarRescue(CustomTestCase):
+    EOS = 7
+
+    def _info(self, banned, uses_min_new_tokens=True):
+        """One request below its minimum: the penalty masks EOS, the grammar
+        masks every token in `banned`."""
+        info = _make_info()
+        additive = torch.zeros(banned.shape[0], VOCAB_SIZE)
+        additive[:, self.EOS] = float("-inf")
+        info.penalties = _tables_step(additive, uses_min_new_tokens=uses_min_new_tokens)
+        info.grammars = [
+            _grammar(
+                banned,
+                lambda logits, vocab_mask: logits.masked_fill_(
+                    vocab_mask, float("-inf")
+                ),
+            )
+            for _ in range(banned.shape[0])
+        ]
+        return info
+
+    def _banned(self, allowed_rows):
+        banned = torch.ones(len(allowed_rows), VOCAB_SIZE, dtype=torch.bool)
+        for row, allowed in enumerate(allowed_rows):
+            banned[row, allowed] = False
+        return banned
+
+    def _finite(self, logits):
+        return [torch.isfinite(row).nonzero().flatten().tolist() for row in logits]
+
+    def test_completed_grammar_restores_stop_token(self):
+        logits = torch.zeros(1, VOCAB_SIZE)
+        _adjust_before_watermark(logits, self._info(self._banned([[self.EOS]])))
+        self.assertEqual(self._finite(logits), [[self.EOS]])
+
+    def test_extendable_grammar_still_forces_extension(self):
+        logits = torch.zeros(1, VOCAB_SIZE)
+        _adjust_before_watermark(logits, self._info(self._banned([[self.EOS, 5]])))
+        self.assertEqual(self._finite(logits), [[5]])
+
+    def test_mixed_batch_rescues_only_empty_rows(self):
+        logits = torch.zeros(2, VOCAB_SIZE)
+        _adjust_before_watermark(
+            logits, self._info(self._banned([[self.EOS], [self.EOS, 5]]))
+        )
+        self.assertEqual(self._finite(logits), [[self.EOS], [5]])
+
+    def test_no_rescue_without_min_new_tokens(self):
+        info = self._info(self._banned([[self.EOS]]), uses_min_new_tokens=False)
+        logits = torch.zeros(1, VOCAB_SIZE)
+        _adjust_before_watermark(logits, info)
+        self.assertEqual(self._finite(logits), [[]])
+        info.grammars[0].apply_vocab_mask.assert_called_once()
+
+    def test_verify_rows_rescue_empty_rows(self):
+        banned = self._banned([[self.EOS], [self.EOS, 5]])
+        grammar = MagicMock()
+        grammar.apply_vocab_mask.side_effect = lambda logits, vocab_mask: (
+            logits.masked_fill_(vocab_mask, float("-inf"))
+        )
+        info = _make_info()
+        additive = torch.zeros(2, VOCAB_SIZE)
+        additive[:, self.EOS] = float("-inf")
+
+        def apply_verify(logits, rows):
+            logits.add_(additive)
+
+        info.penalties = SimpleNamespace(
+            apply_verify=apply_verify, uses_min_new_tokens=True
+        )
+        logits = torch.zeros(2, VOCAB_SIZE)
+        _adjust_before_watermark(
+            logits,
+            info,
+            rows=SimpleNamespace(width=2),
+            grammar_mask=GrammarMask(grammar, banned),
+        )
+        self.assertEqual(self._finite(logits), [[self.EOS], [5]])
 
 
 # build_grammar_mask

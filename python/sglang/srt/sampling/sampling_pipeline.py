@@ -45,6 +45,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 from sglang.srt.sampling.grammar_mask import (
     apply_grammar_mask,
     build_verify_grammar_mask,
+    rescue_empty_grammar_rows,
 )
 from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.sampling.verify_accept import VerifyAccept
@@ -335,10 +336,15 @@ def _adjust_before_watermark(
     observer_state = (
         observer.before_grammar(logits, sampling_info) if observer is not None else None
     )
+    # Only the min_new_tokens penalty can empty a grammar row (see
+    # rescue_empty_grammar_rows); other steps skip the rescue's extra pass.
+    rescue_empty_rows = penalties is not None and penalties.uses_min_new_tokens
     if rows is None:
-        apply_grammar_mask(logits, sampling_info)
+        apply_grammar_mask(logits, sampling_info, rescue_empty_rows=rescue_empty_rows)
     elif grammar_mask is not None:
         grammar_mask.apply(logits)
+        if rescue_empty_rows:
+            rescue_empty_grammar_rows(logits, grammar_mask)
     rows_per_request = 1 if rows is None else rows.width
     apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
     return observer_state
