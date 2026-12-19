@@ -48,6 +48,7 @@ class SchedulerActor:
         from sglang.srt.environ import envs
         from sglang.srt.managers.scheduler import (
             Scheduler,
+            bind_scheduler_process,
             configure_scheduler_process,
             resolve_spawn_dp_rank,
         )
@@ -96,10 +97,11 @@ class SchedulerActor:
 
         # Configure worker (logging, process title, etc.)
         configure_scheduler_process(server_args, actual_gpu_id)
+        bind_scheduler_process(server_args, actual_gpu_id)
 
         # Ray actors can't use the numactl subprocess-wrapping approach
         # (SGLANG_NUMA_BIND_V2's normal path), so bind in-process via libnuma.
-        # The V1 path inside configure_scheduler_process already handles
+        # The V1 path inside bind_scheduler_process already handles
         # SGLANG_NUMA_BIND_V2=False.
         if envs.SGLANG_NUMA_BIND_V2.get():
             numa_node = get_numa_node_if_available(server_args, actual_gpu_id)

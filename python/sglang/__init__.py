@@ -30,6 +30,7 @@ if _sys.platform == "darwin" and _platform.machine() == "arm64":
 
     _install_platform_stubs()
 
+from sglang._checkpoint_stop import start_without_driver as _start_without_driver
 from sglang._lazy_import import LazyImport
 from sglang.lang.api import (
     Runtime,
@@ -62,6 +63,10 @@ from sglang.lang.choices import (
 )
 from sglang.lang.global_config import global_config
 from sglang.version import __version__
+
+# No-op unless SGLANG_CHECKPOINT_STOP_DIR is set; here because `import sglang`
+# is the first sglang code a spawned process runs.
+_start_without_driver()
 
 # Lazy backend clients
 Anthropic = LazyImport("sglang.lang.backend.anthropic", "Anthropic")

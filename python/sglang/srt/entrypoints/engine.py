@@ -54,6 +54,13 @@ import msgspec
 import torch
 import uvloop
 
+from sglang._checkpoint_stop import (
+    decline_unsupported_model,
+    finish_launcher_stop,
+    mark_stopping_subprocess,
+    reject_unmarked_scheduler_start,
+    start_stopping_subprocess,
+)
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
@@ -921,6 +928,7 @@ class Engine(EngineScoreMixin, EngineBase):
             Tuple of (SchedulerInitResult, scheduler_procs).
             scheduler_procs is None for RayEngine (uses Ray actors instead).
         """
+        decline_unsupported_model(server_args)
         scheduler_procs = []
         # Elastic EP offset joiners always use the DPC; the primary owns the tokenizer.
         use_dp_controller = (
@@ -934,6 +942,8 @@ class Engine(EngineScoreMixin, EngineBase):
         )
         prelaunched_schedulers = {}
         rust_listener_procs = []
+        if use_dp_controller and not prelaunch_dp_schedulers:
+            reject_unmarked_scheduler_start(start_path="the data parallel controller")
 
         # Foundry (--cuda-graph-persistence) is activated here at the latest;
         # it wraps every spawn below with its hook preload and environment pins.
@@ -971,6 +981,7 @@ class Engine(EngineScoreMixin, EngineBase):
                             args=(run_scheduler_process_func, writer),
                         )
                         with (
+                            mark_stopping_subprocess("scheduler"),
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
                             numa_utils.configure_subprocess(server_args, gpu_id),
@@ -1120,11 +1131,11 @@ class Engine(EngineScoreMixin, EngineBase):
         names: List[str] = []
 
         if get_serving().detokenizer_worker_num <= 1:
-            proc = mp.Process(
+            proc = start_stopping_subprocess(
+                role="detokenizer",
                 target=run_detokenizer_process_func,
                 args=(server_args, port_args),
             )
-            proc.start()
             processes.append(proc)
             names.append("detokenizer")
             return processes, names
@@ -1135,23 +1146,23 @@ class Engine(EngineScoreMixin, EngineBase):
             for i in range(get_serving().detokenizer_worker_num):
                 worker_ipc = f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
                 port_args.detokenizer_ipc_name = worker_ipc
-                proc = mp.Process(
+                proc = start_stopping_subprocess(
+                    role="detokenizer",
                     target=run_detokenizer_process_func,
                     args=(server_args, port_args),
                 )
-                proc.start()
                 processes.append(proc)
                 names.append(f"detokenizer_{i}")
                 worker_ipc_names.append(worker_ipc)
         finally:
             port_args.detokenizer_ipc_name = router_ipc_name
 
-        router_proc = mp.Process(
+        router_proc = start_stopping_subprocess(
+            role="detokenizer",
             target=run_multi_detokenizer_router_process,
             args=(worker_ipc_names, server_args, port_args),
             kwargs={"enable_metrics": get_observability().enable_metrics},
         )
-        router_proc.start()
         processes.append(router_proc)
         names.append("detokenizer_router")
 
@@ -1352,6 +1363,7 @@ class Engine(EngineScoreMixin, EngineBase):
 
             if get_parallel().node_rank >= 1:
                 # Non-zero-rank nodes do not run tokenizer processes.
+                finish_launcher_stop()
                 scheduler_init_result.wait_for_ready()
 
                 if not envs.SGLANG_BLOCK_NONZERO_RANK_CHILDREN.get():
@@ -1428,6 +1440,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 scheduler_init_result.kv_bootstrap_server = (
                     start_disagg_service_for_rust_server()
                 )
+                finish_launcher_stop()
                 scheduler_init_result.wait_for_ready()
                 cls._set_startup_time(
                     _rust_server_startup_time_sink(), scheduler_init_result, startup_tic
@@ -1477,6 +1490,7 @@ class Engine(EngineScoreMixin, EngineBase):
             startup_complete = False
             try:
                 # Wait for the model to finish loading
+                finish_launcher_stop()
                 scheduler_init_result.wait_for_ready()
 
                 cls._set_startup_time(

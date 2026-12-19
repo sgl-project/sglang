@@ -32,6 +32,7 @@ from sglang.srt.runtime_context import (
     get_flags,
 )
 from sglang.srt.utils import ceil_align
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -52,10 +53,16 @@ def freeze_gc(enable_cudagraph_gc: bool):
     objects and pause automatic collection until capture ends. A heap frozen
     before the capture, as after warmup, is frozen again after it.
     """
-    gc.collect()
+    persistence = get_foundry_adapter().enabled
+    # Graph persistence collects once, at the memory-pool configuration (SAVE's
+    # profile, LOAD's replay of it); a full pass here would find no garbage.
+    if not persistence:
+        gc.collect()
     should_freeze = not enable_cudagraph_gc
     gc_was_enabled = gc.isenabled()
-    heap_was_frozen = gc.get_freeze_count() > 0
+    # Persistence keeps the heap frozen and does not read this; counting the
+    # frozen objects walks every one of them (CPython 3.12).
+    heap_was_frozen = not persistence and gc.get_freeze_count() > 0
     if should_freeze:
         gc.freeze()
         # A collection can finalize a Triton kernel, and unloading its module
@@ -67,10 +74,13 @@ def freeze_gc(enable_cudagraph_gc: bool):
         if should_freeze:
             if gc_was_enabled:
                 gc.enable()
-            gc.unfreeze()
-            gc.collect()
-            if heap_was_frozen:
-                gc.freeze()
+            # Persistence runs a loop per graph kind and restores without capturing:
+            # the heap stays frozen; the loop's young garbage is left to the collector.
+            if not persistence:
+                gc.unfreeze()
+                gc.collect()
+                if heap_was_frozen:
+                    gc.freeze()
 
 
 def get_batch_sizes_to_capture(

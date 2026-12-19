@@ -29,25 +29,40 @@ from sglang.srt.sampling.sampling_params import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
 
 
+def create_scheduler_grammar_backend(
+    *, server_args: ServerArgs, tokenizer, model_config: ModelConfig
+):
+    return create_grammar_backend(
+        server_args,
+        tokenizer,
+        model_config.vocab_size,
+        model_config.hf_eos_token_id,
+        think_end_ids=model_config.think_end_ids,
+    )
+
+
 class GrammarManager:
-    def __init__(self, scheduler: Scheduler):
+    def __init__(self, scheduler: Scheduler, *, prebuilt_backend=None):
         self.scheduler = scheduler
         self.server_args = scheduler.server_args
         self.grammar_queue = IndexedReqList(ListKind.GRAMMAR, abort=self._abort)
-        if not get_serving().skip_tokenizer_init:
-            self.grammar_backend = create_grammar_backend(
-                self.server_args,
-                scheduler.tokenizer,
-                scheduler.model_config.vocab_size,
-                scheduler.model_config.hf_eos_token_id,
-                think_end_ids=scheduler.model_config.think_end_ids,
+        if prebuilt_backend is not None:
+            # Built before a checkpoint stop point (scheduler startup_preload).
+            self.grammar_backend = prebuilt_backend
+        elif not get_serving().skip_tokenizer_init:
+            self.grammar_backend = create_scheduler_grammar_backend(
+                server_args=self.server_args,
+                tokenizer=scheduler.tokenizer,
+                model_config=scheduler.model_config,
             )
         else:
             self.grammar_backend = None

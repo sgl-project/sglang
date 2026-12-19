@@ -2432,6 +2432,34 @@ def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None
             module.prebuild_lm_head_vp_gather(heads[0], dtype=dtype)
 
 
+def without_logits_layout(output: Any) -> Any:
+    # A persisted graph's output holds tensors; restore_deferred_logits_layout rebuilds it.
+    if (
+        isinstance(output, LogitsProcessorOutput)
+        and output.next_token_logits_layout is not None
+    ):
+        return dataclasses.replace(output, next_token_logits_layout=None)
+    return output
+
+
+def restore_deferred_logits_layout(*, model: nn.Module, output: Any) -> Any:
+    """The layout of a deferred vocab shard follows from the configuration alone,
+    so a captured or restored graph output gets it from its processor."""
+    if (
+        not isinstance(output, LogitsProcessorOutput)
+        or output.next_token_logits is None
+        or output.beam_normalizer is not None
+    ):
+        return output
+    logits = output.next_token_logits
+    for module in model.modules():
+        if isinstance(module, LogitsProcessor) and module.is_deferred_shard(logits):
+            return dataclasses.replace(
+                output, next_token_logits_layout=module._deferred_vocab_layout(logits)
+            )
+    return output
+
+
 def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
     """Returns how many LogitsProcessors got their state;
     logits dtype is known only at forward, so ``dtype`` is the model (lm_head) dtype."""
@@ -2460,3 +2488,28 @@ def prebuild_logits_gatherers(model: nn.Module, *, dtype: torch.dtype) -> int:
         processor.prebuild_logits_gatherer(shard_width=shard_width, dtype=dtype)
         for processor in processors
     )
+
+
+def prewarm_lm_head(model: nn.Module, *, dtype: torch.dtype) -> int:
+    """Run the lm_head GEMM once on a zero row outside any graph; returns how many ran.
+    Its first eager call otherwise pays cuBLAS's first-use setup."""
+    processors = [
+        module for module in model.modules() if isinstance(module, LogitsProcessor)
+    ]
+    heads = [module for module in model.modules() if isinstance(module, ParallelLMHead)]
+    if not heads:
+        # Tied word embeddings project through the input embedding.
+        heads = [
+            module
+            for module in model.modules()
+            if isinstance(module, VocabParallelEmbedding)
+        ]
+    if not processors or not heads:
+        return 0
+    hidden = torch.zeros(
+        (1, heads[0].embedding_dim),
+        dtype=dtype,
+        device=next(heads[0].parameters()).device,
+    )
+    processors[0]._compute_lm_head(hidden, heads[0])
+    return 1

@@ -1426,5 +1426,23 @@ class TestDFlashHotVocabulary(CustomTestCase):
                 self.assertIs(model.hot_head_weight, original_weight)
 
 
+def test_the_mask_token_is_looked_up_without_the_whole_vocab():
+    """get_vocab() builds a dict of every token (0.14 s for 200k tokens)."""
+    from sglang.srt.speculative.dflash_worker_v2 import _vocab_token_id
+
+    def whole_vocab():
+        raise AssertionError("whole vocab")
+
+    fast = SimpleNamespace(
+        _tokenizer=SimpleNamespace(token_to_id={"<|MASK|>": 7}.get),
+        get_vocab=whole_vocab,
+    )
+    assert _vocab_token_id(fast, "<|MASK|>") == 7
+    assert _vocab_token_id(fast, "<|ABSENT|>") is None
+    slow = SimpleNamespace(get_vocab=lambda: {"<|MASK|>": 3})
+    assert _vocab_token_id(slow, "<|MASK|>") == 3
+    assert _vocab_token_id(slow, "<|ABSENT|>") is None
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
