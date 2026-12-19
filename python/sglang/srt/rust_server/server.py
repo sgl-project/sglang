@@ -24,8 +24,8 @@ from array import array
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import meteorjson
 import msgspec
-import orjson
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -66,8 +66,9 @@ from sglang.srt.rust_server.config import (
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
     PythonMmFallback,
+    RustMmAudioSpec,
+    RustMmModelSpec,
     RustMmProcessor,
-    RustMmSpec,
     RustMmVideoSpec,
     settle_shm_buffers,
 )
@@ -105,6 +106,18 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+class AdmissionAbortError(Exception):
+    """Raised by a subclass's ``_admit_ext`` to end the request on an abort
+    frame carrying ``finished_reason`` (a ``FINISH_ABORT`` dict), as the
+    scheduler ends one, instead of on a plain error."""
+
+    finished_reason: dict
+
+    def __init__(self, finished_reason: dict):
+        super().__init__(finished_reason.get("message"))
+        self.finished_reason = finished_reason
 
 
 class EncoderHandoffPart(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -227,7 +240,7 @@ class RustServer:
         self,
         server: Server,
         http_port: int,
-        mm_spec: Optional[RustMmSpec] = None,
+        mm_spec: Optional[RustMmModelSpec] = None,
         max_per_poll: int = 256,
     ):
         self.server = server
@@ -309,6 +322,11 @@ class RustServer:
         return SamplingParams().max_new_tokens
 
     @classmethod
+    def _vlm_warmup_image_base64(cls, scheduler: Scheduler) -> Optional[str]:
+        """Override to skip VLM image startup warmup when the server warms on text."""
+        return vlm_warmup_image_base64(scheduler)
+
+    @classmethod
     def _vlm_warmup_prompt(cls, scheduler: Scheduler) -> Optional[str]:
         """The VLM startup warmup's prompt, for a chat template the Rust
         server cannot render itself; ``None`` lets it render the warmup
@@ -328,7 +346,7 @@ class RustServer:
         return load_rust_extension("sglang.srt.rust_extensions._server")
 
     @classmethod
-    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
+    def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmModelSpec]:
         """Resolve the built-in Rust MM pipeline for a multimodal model, or
         ``None`` to serve it with the Python processor (no pipeline, or
         ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
@@ -519,6 +537,9 @@ class RustServer:
 
         # Force turn off HF tokenizers rayon's unpinned global thread pool.
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        if get_serving().tokenizer_backend == "fastokens":
+            # The frontend already parallelizes across tokenizer workers.
+            os.environ.setdefault("FASTOKENS_BPE_THREADS", "1")
         warmup_names = rust_server_warmup_names(get_serving().warmups)
         check_rust_server_warmups(warmup_names)
 
@@ -564,7 +585,7 @@ class RustServer:
             else None
         )
 
-        warmup_image = vlm_warmup_image_base64(scheduler)
+        warmup_image = cls._vlm_warmup_image_base64(scheduler)
         extension = cls._load_extension()
         server = extension.Server(
             _build_server_args(
@@ -989,6 +1010,9 @@ class RustServer:
             raise
         try:
             self._attach_buffers(obj, buffers)
+            ext = buffers.get("ext")
+            if ext is not None:
+                obj = self._admit_ext(obj, ext.tobytes())
         except Exception as e:
             logger.warning(
                 "rust ingress: rejecting request %s: %s: %s",
@@ -996,7 +1020,14 @@ class RustServer:
                 type(e).__name__,
                 e,
             )
-            if "epd.handoff" in buffers and isinstance(
+            if isinstance(e, AdmissionAbortError):
+                self._push_abort_frame(
+                    AbortReq(rid=obj.rid, finished_reason=e.finished_reason),
+                    prompt_tokens=len(obj.input_ids),
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                )
+            elif "epd.handoff" in buffers and isinstance(
                 e, (ValueError, msgspec.DecodeError)
             ):
                 # The descriptor is client input, so its faults are the caller's.
@@ -1018,6 +1049,16 @@ class RustServer:
             raise
         return obj
 
+    def _admit_ext(self, obj, ext: bytes):
+        """The request to admit for one with an ``ext`` buffer, once its other
+        buffers are attached: the msgpack map an embedding package's HTTP
+        layer or body hook set (``sglang-server`` ``GenerateExt``), which only
+        that package's subclass reads. Here nothing set it to be read, so the
+        request fails."""
+        raise RuntimeError(
+            "the request carries an ext buffer this server does not read"
+        )
+
     def _attach_buffers(self, obj, buffers: dict) -> None:
         """Attach one drained request's named buffers to its decoded header."""
         ids = buffers.get("input_ids")
@@ -1031,26 +1072,35 @@ class RustServer:
             # Wrapping the worker's buffers into tensors is the only Python
             # step of the Rust pipeline (the Python fallback unpickles); a
             # text-only request on a multimodal model carries no `mm.*` buffers.
-            obj.mm_inputs = self._wrap_mm_result(buffers)
-            if self._mm_cache_namespace is None:
-                raise RuntimeError("Rust multimodal cache namespace is not initialized")
-            for item in obj.mm_inputs.mm_items:
-                if item.identity is None or len(item.identity) != 32:
-                    raise ValueError(
-                        "Rust multimodal workers must return a full 32-byte identity"
-                    )
-                # Bind all wrappers, including external packages. Only the
-                # 32-byte worker digest is hashed on the scheduler thread.
-                # A Python processor (the fallback) has bound its own items.
-                if item.processor_fingerprint is None:
-                    item.bind_processor_fingerprint(self._mm_cache_namespace)
-            if obj.mm_inputs.padded_input_ids is not None:
-                obj.mm_inputs.padded_input_ids = obj.mm_inputs.build_padded_input_ids(
-                    obj.mm_inputs.input_ids, obj.mm_inputs.mm_items
-                )
+            obj.mm_inputs = self._processed_mm_inputs(buffers)
         handoff = buffers.get("epd.handoff")
         if handoff is not None:
             self._attach_encoder_handoff(obj, handoff)
+
+    def _processed_mm_inputs(self, buffers: dict):
+        """One request's ``mm.*`` buffers as the scheduler's ``mm_inputs``:
+        wrapped (``_wrap_mm_result``), each item's identity bound to the
+        serving processor, and the padded ids rebuilt from the bound items. A
+        package's own request type that carries an in-process multimodal
+        processing's buffers takes them here, as a generate request does."""
+        mm_inputs = self._wrap_mm_result(buffers)
+        if self._mm_cache_namespace is None:
+            raise RuntimeError("Rust multimodal cache namespace is not initialized")
+        for item in mm_inputs.mm_items:
+            if item.identity is None or len(item.identity) != 32:
+                raise ValueError(
+                    "Rust multimodal workers must return a full 32-byte identity"
+                )
+            # Bind all wrappers, including external packages. Only the
+            # 32-byte worker digest is hashed on the scheduler thread.
+            # A Python processor (the fallback) has bound its own items.
+            if item.processor_fingerprint is None:
+                item.bind_processor_fingerprint(self._mm_cache_namespace)
+        if mm_inputs.padded_input_ids is not None:
+            mm_inputs.padded_input_ids = mm_inputs.build_padded_input_ids(
+                mm_inputs.input_ids, mm_inputs.mm_items
+            )
+        return mm_inputs
 
     def _attach_encoder_handoff(self, obj, handoff) -> None:
         """Point the scheduler's receiver at the encoder a router already asked
@@ -1200,9 +1250,10 @@ class RustServer:
             tiers than the device), for the whole frame, the attached
             ``storage_backend``, ``request_stats`` (by row: a finished
             request's ``meta_info`` keys from scheduler state, which the
-            frontend reports as they are), and the element counts of the
+            frontend reports as they are), the element counts of the
             requests' input candidate weights (``None`` for a request without
-            a selector).
+            a selector), and each request's ``spec_verify_ct`` so far (empty
+            without speculative decoding).
           - ``data``: the raw little-endian numeric buffer: the token ids
             first, as the 8-byte ``array("q")`` bytes the scheduler already
             holds, then every logprob / hidden column as 4-byte elements
@@ -1344,8 +1395,8 @@ class RustServer:
             assert len(header_cols) - extras_start == _EXTRAS_HEADER_COLS, (
                 "_EXTRAS_HEADER_COLS no longer matches the extras families"
             )
-            # An input candidate selector's weights: their header column comes
-            # last (below), their bytes after the extras'.
+            # An input candidate selector's weights: their header column is a
+            # trailing one (below), their bytes after the extras'.
             weights = OptionalArrayColumn(
                 "input_top_logprobs_weights", payload.input_top_logprobs_weights
             )
@@ -1385,6 +1436,7 @@ class RustServer:
             storage_backend,
             stats,
             weights_lens,
+            payload.spec_verify_ct or [],
         ]
         while trailing and not trailing[-1]:
             trailing.pop()
@@ -1404,17 +1456,17 @@ class RustServer:
 
     def _customized_info_json(self, customized_info: Optional[dict]) -> bytes:
         """The batch's customized_info as the JSON text Python's responses
-        carry it in (orjson, with `dumps_json`'s options), a value orjson has
+        carry it in (meteorjson, with `dumps_json`'s options), a value it has
         no form for as its `str`; empty when there is none. A batch even that
         cannot encode (say, an int past 64 bits) goes without it, logged, so a
         model's values never fail the scheduler step."""
         if not customized_info:
             return b""
         try:
-            return orjson.dumps(
+            return meteorjson.dumps(
                 customized_info, option=ORJSON_RESPONSE_OPTIONS, default=str
             )
-        except orjson.JSONEncodeError as error:
+        except meteorjson.JSONEncodeError as error:
             self._dropped_customized_info += 1
             count = self._dropped_customized_info
             if count & (count - 1) == 0:
@@ -1427,13 +1479,21 @@ class RustServer:
             return b""
 
     @classmethod
-    def _build_mm_spec(cls, spec: RustMmSpec) -> MmSpec:
+    def _build_mm_spec(cls, spec: RustMmModelSpec) -> MmSpec:
         """The typed MM configuration for ``Server.start_mm_workers``: the
         :class:`RustMmSpec` fields the Rust pipeline consumes, as the Rust
         extension's own ``MmSpec`` class (same required-keyword contract as
         :func:`_build_server_args`; ``family`` / ``resample`` become the
         extension's ``MmFamily`` / ``MmResample`` enums)."""
         ext = cls._load_extension()
+        if isinstance(spec, RustMmAudioSpec):
+            return ext.MmSpec.qwen3_asr(
+                audio_token_id=spec.audio_token_id,
+                audio_start_id=spec.audio_start_id,
+                audio_end_id=spec.audio_end_id,
+                max_bytes=spec.max_bytes,
+                max_frames=spec.max_frames,
+            )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
             spec.resample

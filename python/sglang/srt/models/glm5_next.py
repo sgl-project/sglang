@@ -26,6 +26,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
@@ -109,6 +110,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -137,7 +139,6 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchEmbed,
     GlmOcrVisionPatchMerger,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.multimodal.mm_utils import (
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
@@ -188,7 +189,10 @@ _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
 # Measured at 8 and 16 KDA heads per rank: on H200 the fused decode kernel wins
 # below this many (token, head) blocks and the unfused packed chain streams the
 # fp32 state faster from here on; on B200 the fused kernel wins up to 256 tokens.
+# Per-device tables in kernels/ops/attention/configs/kda_fused_decode override it
+# per state dtype.
 _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
+
 
 # The fused input projection runs qkv_proj, f_a_proj and g_a_proj (with b_proj) as
 # one GEMM, so they switch to FP8 together.
@@ -383,7 +387,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
         return out.view(*x.shape[:-1], weight.shape[1])
 
 
-@torch.compile
+@torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
@@ -898,7 +902,13 @@ class Glm5NextLinearAttention(nn.Module):
             float(self.o_norm.eps),
         )
         self._kda_fused_decode_max_tokens = (
-            _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 // self.local_num_heads
+            kda_fused_decode.max_fused_blocks(
+                # The KDA pool's KimiLinearCacheParams take their dtype from here too.
+                state_dtype=mamba2_state_dtype(None).temporal,
+                device=torch.cuda.current_device(),
+                default=_KDA_FUSED_DECODE_MAX_BLOCKS_SM90,
+            )
+            // self.local_num_heads
             if _device_sm // 10 == 9
             else math.inf
         )
@@ -1673,6 +1683,8 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    supports_pd_decode_metadata_only_mm_inputs = True
+
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
@@ -2110,6 +2122,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
+        # Only the first stage embeds multimodal inputs, but the MTP draft
+        # prefill on the last stage needs the vision-injected embeddings.
+        if pp_proxy_tensors is not None:
+            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+            if mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = mm_input_embeds
+
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
                 # Preserve input_embeds / replace_embeds supplied by the runner.
@@ -2140,6 +2159,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
         else:
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_eagle()
+                and forward_batch.mm_input_embeds is not None
+            ):
+                # Breakable graph replay reuses this proxy for the same shape.
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
