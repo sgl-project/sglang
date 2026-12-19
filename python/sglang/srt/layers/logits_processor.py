@@ -2244,7 +2244,9 @@ class LogitsProcessor(nn.Module):
         each anchor's logprobs are P(next token | prefix up to and including the
         anchor), one row per anchor.
         """
-        device = input_ids.device
+        # input_ids is None when the model ran on embeddings:
+        # general_mm_embed_routine calls the language model without them.
+        device = hidden_states.device
         all_tensors = []
         if logits_metadata.extend_seq_lens_cpu is not None:
             offset = 0
