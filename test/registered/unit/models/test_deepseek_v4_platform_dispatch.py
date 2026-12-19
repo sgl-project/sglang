@@ -154,6 +154,37 @@ class TestPlatformDispatch(unittest.TestCase):
             cann.assert_not_called()
 
 
+class TestMegaMhcDispatch(CustomTestCase):
+    def test_mega_mhc_loads_deep_gemm_on_first_use(self):
+        """A late DeepGEMM import must still supply the selected prefill kernel."""
+        from sglang.kernels.ops.layernorm.mhc_mega import mhc_mega_boundary
+
+        def mega_mhc(*, x, y_bf16, **kwargs):
+            y_bf16.copy_(x + 1)
+
+        x = torch.arange(16, dtype=torch.bfloat16).view(2, 8)
+        residual = torch.zeros(2, 4, 8, dtype=x.dtype)
+        mix = torch.ones(2, 4)
+        comb = torch.eye(4).expand(2, -1, -1)
+        with patch.dict(sys.modules, deep_gemm=SimpleNamespace(mega_mhc=mega_mhc)):
+            _, normalized, _ = mhc_mega_boundary(
+                x,
+                residual,
+                mix,
+                mix,
+                comb,
+                fn=None,
+                scale=None,
+                base=None,
+                weight=None,
+                rms_eps=1e-5,
+                hc_eps=1e-6,
+                norm_eps=1e-5,
+                sinkhorn_iters=4,
+            )
+        torch.testing.assert_close(normalized, x + 1)
+
+
 class _LinkedLayer(NonCudaDecoderMixin, torch.nn.Module):
     def __init__(self):
         super().__init__()

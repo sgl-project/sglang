@@ -1,5 +1,7 @@
 """CPU kpool indexer checks: streams, cache contracts, gate math, logits chunking."""
 
+import builtins
+import runpy
 import sys
 import unittest
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -53,6 +55,36 @@ class _Streams:
 
     def record(self, operation):
         self.trace.append((operation, self.current.name))
+
+
+class TestDeepGemmLazyImports(CustomTestCase):
+    def test_import_without_cuda_toolkit(self):
+        """Model discovery must work even if importing DeepGEMM would fail."""
+        from sglang.kernels.ops.layernorm import mhc_mega
+        from sglang.srt import utils
+
+        original_import = builtins.__import__
+
+        def without_toolkit(name, *args, **kwargs):
+            if name == "deep_gemm" or name.startswith("deep_gemm."):
+                attempts.append(name)
+                raise AssertionError
+            return original_import(name, *args, **kwargs)
+
+        for module, entrypoint in (
+            (indexer_module, "IndexerKPool"),
+            (mhc_mega, "mhc_mega_boundary"),
+        ):
+            attempts = []
+            with (
+                self.subTest(module=module.__name__),
+                patch.object(utils, "is_cuda", return_value=True),
+                patch("builtins.__import__", without_toolkit),
+            ):
+                # Re-run only this module, leaving the shared probe cached.
+                symbols = runpy.run_path(module.__file__)
+                self.assertTrue(callable(symbols[entrypoint]))
+                self.assertEqual(attempts, [])
 
 
 class TestKPoolStreamScheduling(unittest.TestCase):
@@ -425,10 +457,7 @@ def _chunking_patches(*, rows_per_chunk, kv_pool, rocm=False):
         SimpleNamespace(fp8_mqa_logits=_refuse_deep_gemm) if rocm else _fake_deep_gemm()
     )
     with ExitStack() as stack:
-        # deep_gemm is bound only under `if is_cuda()`, so create it on CPU.
-        stack.enter_context(
-            patch.object(indexer_module, "deep_gemm", deep_gemm, create=True)
-        )
+        stack.enter_context(patch.dict(sys.modules, deep_gemm=deep_gemm))
         stack.enter_context(
             patch.object(
                 indexer_module,
