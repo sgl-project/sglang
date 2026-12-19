@@ -671,13 +671,20 @@ def _gather_a5_output_weight(weight, group, into=None):
             # in the same rank order as the narrow attention head blocks.
             send = shard.transpose(0, 1).contiguous().view(torch.uint8)
             expected = (world * send.shape[0], *send.shape[1:])
-            if temp is None or temp.shape != expected or temp.dtype != torch.uint8:
+            if (
+                temp is None
+                or temp.shape != expected
+                or temp.dtype != torch.uint8
+                or temp.device != send.device
+            ):
                 temp = send.new_empty(expected)
             group.all_gather_into_tensor(temp, send)
-            merged = temp.reshape(world, *send.shape)
-            full_slot.view(torch.uint8).copy_(
-                merged.transpose(0, 1).flatten(1, 2).transpose(0, 1)
+            # Split the destination into rank views to avoid materializing a
+            # second full projection when flattening the transposed gather.
+            destination = full_slot.view(torch.uint8).unflatten(
+                0, (world, send.shape[1])
             )
+            destination.copy_(temp.view(world, *send.shape).transpose(1, 2))
             gathered.append(temp)
         if into is not None:
             into["package"] = package
