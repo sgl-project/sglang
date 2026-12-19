@@ -131,6 +131,22 @@ python3 -m sglang.launch_server \
 Native NVFP4 prefill requires SM100, a page size divisible by 4, and an attention head dimension divisible by 64. TRT-LLM GenMHA uses FP8 query and output buffers internally; SGLang converts the result back to the model activation dtype. Top-k-1 EAGLE/EAGLE3/NEXTN and breadth-1 NGRAM speculative decoding are supported: an EAGLE-family draft worker uses `trtllm_mha`, and target verification consumes the physical NVFP4 cache directly in eager execution and CUDA Graphs. Set `--speculative-ngram-max-bfs-breadth=1` for NGRAM. With the mixed FlashInfer-prefill/TRT-LLM-decode recipe, SGLang resolves `--speculative-attention-mode` to `decode` so verification does not depend on FlashInfer's transient dequantization workspace. Other speculative algorithms, PD disaggregation, hierarchical KV cache, and LMCache are not currently supported by the SM100 native NVFP4 path. SM120 XQA continues to use its architecture-specific linear scale layout and BF16 query/output path.
 </Note>
 
+### SM90 (Hopper) NVFP4
+
+On H100 / H200, `--kv-cache-dtype nvfp4` selects the `sm90_nvfp4` attention backend for prefill and decode:
+
+```bash
+python3 -m sglang.launch_server \
+    --model-path meta-llama/Llama-3.1-8B-Instruct \
+    --kv-cache-dtype nvfp4
+```
+
+The cache stores the same NVFP4 numbers as on Blackwell (E2M1 codes, an E4M3 scale per 16 values, the layer's global scale; 144 bytes per token and KV head), in 64-token pages whose bytes are ordered for the decode kernel, so the page size is set to 64. Decode reads the 4-bit pages directly; prefill runs FlashAttention-3 on the new BF16 K/V and, for a cached prefix (radix-cache hits, chunked prefill), gathers the prefix back to BF16 first. The backend supports MHA models with head dimension 128 and 1 to 8 query heads per KV head. Speculative decoding, PD disaggregation, hierarchical KV cache, LMCache, unified memory, deterministic inference, context parallelism, MLA, hybrid models (linear attention / Mamba layers or hybrid sliding-window layers), sliding-window attention, logit capping and attention sinks are not supported yet; the server stops at startup with a message naming the limit (logit capping and sinks are detected at the first forward pass, which runs during startup unless CUDA graphs are disabled).
+
+<Warning>
+Some models do not tolerate a low-precision K cache. Qwen2-family models carry a large key bias in layer 0; with it, both `fp8_e4m3` and `nvfp4` K caches lose most of their GSM8K accuracy (Qwen2.5-7B-Instruct: 1.7% and 1.5%, against 89.5% with a BF16 KV cache). Check accuracy on your model before serving it with a quantized KV cache.
+</Warning>
+
 ### Scaling Factors
 
 FP8 quantization requires scaling factors to properly quantize and dequantize the KV cache.

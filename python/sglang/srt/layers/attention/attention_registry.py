@@ -439,6 +439,23 @@ def create_hpc_ops_backend(runner):
     return HPCOpsAttnBackend(runner)
 
 
+@register_attention_backend("sm90_nvfp4")
+def create_sm90_nvfp4_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError("sm90_nvfp4 backend can only be used with non-MLA models.")
+    if runner.model_config.is_encoder_decoder:
+        raise ValueError(
+            "Cross attention is not supported in the sm90_nvfp4 attention backend."
+        )
+    if get_spec().speculative_algorithm is not None:
+        raise ValueError(
+            "sm90_nvfp4 backend does not support speculative decoding for now."
+        )
+    from sglang.srt.layers.attention.sm90_nvfp4_backend import SM90NVFP4AttnBackend
+
+    return SM90NVFP4AttnBackend(runner)
+
+
 @register_attention_backend("intel_amx")
 def create_intel_amx_backend(runner):
     from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend

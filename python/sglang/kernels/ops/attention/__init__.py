@@ -238,6 +238,12 @@ register_op(
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 register_op(
+    "attention.sm90_nvfp4_paged_decode",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    module="sm90_nvfp4_decode",
+)
+register_op(
     "attention.cute_sparse_mla_h16_fwd",
     KernelBackend.CUTE_DSL,
     spec.CUDA_SM90_ONLY,

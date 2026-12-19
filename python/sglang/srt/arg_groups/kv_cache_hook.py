@@ -56,6 +56,15 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--prefill-kv-cache-dequant-dtype applies only with "
                 "--kv-cache-dtype=nvfp4."
             )
+        if _SM90_NVFP4_BACKEND in _user_backends(server_args):
+            raise ValueError(
+                "--attention-backend=sm90_nvfp4 reads only an NVFP4 KV cache; add "
+                "--kv-cache-dtype=nvfp4."
+            )
+        return
+
+    if _on_sm90() or _SM90_NVFP4_BACKEND in _user_backends(server_args):
+        _resolve_sm90_nvfp4_backends(server_args, cfg)
         return
 
     # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
@@ -120,6 +129,94 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         requested_dtype,
         requested_dtype,
     )
+
+
+_SM90_NVFP4_BACKEND = "sm90_nvfp4"
+
+
+def _on_sm90() -> bool:
+    # A Blackwell fact wins, so a test that overrides only is_sm100 / is_sm120 keeps the Blackwell path on any host.
+    platform = get_platform()
+    return platform.is_sm90 and not (platform.is_sm100 or platform.is_sm120)
+
+
+def _user_backends(server_args: Any) -> tuple:
+    """The attention backends the user passed.
+
+    Reads the raw record, not the resolving view: a model override's default
+    (Olmo2 declares fa3 on Hopper) is not a user choice and must not block nvfp4.
+    """
+    return (
+        server_args.attention_backend,
+        server_args.prefill_attention_backend,
+        server_args.decode_attention_backend,
+    )
+
+
+def _resolve_sm90_nvfp4_backends(server_args: Any, cfg) -> None:
+    """NVFP4 KV cache on Hopper: the sm90_nvfp4 backend serves prefill and decode."""
+    if not _on_sm90():
+        raise ValueError(
+            "--attention-backend=sm90_nvfp4 requires an SM90 (Hopper) GPU; NVFP4 on "
+            "Blackwell uses trtllm_mha."
+        )
+    if cfg.prefill_kv_cache_dequant_dtype != "auto":
+        raise ValueError(
+            "--prefill-kv-cache-dequant-dtype does not apply on SM90: the sm90_nvfp4 "
+            "backend reads the NVFP4 cache in both phases."
+        )
+    if cfg.enable_deterministic_inference:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 on SM90 does not support deterministic inference: "
+            "the sm90_nvfp4 decode splits the KV sequence by batch size."
+        )
+    other = [
+        b for b in _user_backends(server_args) if b not in (None, _SM90_NVFP4_BACKEND)
+    ]
+    if other:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 on SM90 runs on the sm90_nvfp4 attention backend; "
+            f"got {other}. Remove the attention backend options."
+        )
+    declare_resolution(
+        server_args,
+        "_resolve_sm90_nvfp4_backends",
+        prefill_attention_backend=_SM90_NVFP4_BACKEND,
+        decode_attention_backend=_SM90_NVFP4_BACKEND,
+    )
+    logger.info("NVFP4 KV cache on SM90: sm90_nvfp4 attention backend, 64-token pages.")
+
+
+def _check_sm90_nvfp4_features(server_args: Any, cfg, uses_mla: bool) -> None:
+    """Features the SM90 NVFP4 page pool does not carry yet (each fails fast)."""
+    if uses_mla:
+        raise ValueError("--kv-cache-dtype=nvfp4 on SM90 supports MHA models only.")
+    model_config = model_config_of(server_args)
+    if mambaish_config(model_config) is not None or model_config.is_hybrid_swa:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 on SM90 does not support hybrid models (linear "
+            "attention / Mamba or hybrid sliding-window layers) yet."
+        )
+    unsupported = [
+        flag
+        for flag, enabled in (
+            ("--speculative-algorithm", cfg.speculative_algorithm is not None),
+            ("--disaggregation-mode", cfg.disaggregation_mode != "null"),
+            ("--enable-hierarchical-cache", cfg.enable_hierarchical_cache),
+            ("--enable-lmcache", cfg.enable_lmcache),
+            ("--enable-unified-memory", cfg.enable_unified_memory),
+            ("--dcp-size > 1", cfg.dcp_size > 1),
+            ("--attn-cp-size > 1", cfg.attn_cp_size > 1),
+            ("--enable-prefill-cp", cfg.enable_prefill_cp),
+        )
+        if enabled
+    ]
+    if unsupported:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 on SM90 (page-major NVFP4 pages) does not support "
+            + ", ".join(unsupported)
+            + " yet."
+        )
 
 
 def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
@@ -262,12 +359,22 @@ def handle_kv4_compatibility(server_args: Any) -> None:
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
     attention_backend = resolved_view(server_args).attention_backend
 
+    if (
+        get_platform().is_cuda
+        and cfg.kv_cache_dtype == "nvfp4"
+        and _on_sm90()
+        and prefill_backend == decode_backend == _SM90_NVFP4_BACKEND
+    ):
+        _check_sm90_nvfp4_features(server_args, cfg, uses_mla)
+        return
+
     if get_platform().is_cuda:
         if cfg.kv_cache_dtype == "nvfp4" and not (
             get_platform().is_sm100 or get_platform().is_sm120
         ):
             raise RuntimeError(
-                "--kv-cache-dtype=nvfp4 requires Blackwell SM100 or SM120. "
+                "--kv-cache-dtype=nvfp4 requires Hopper SM90 (sm90_nvfp4 backend) or "
+                "Blackwell SM100 / SM120. "
                 "Use --kv-cache-dtype=fp4_mx_block16 for the block-size-16 FP4 recipe."
             )
         if cfg.enable_unified_memory:
