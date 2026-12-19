@@ -307,6 +307,7 @@ fn frames<T: Send + 'static>(
                         yield Ok(frame(delta.text, false, None));
                     }
                 }
+                Some(CoreEvent::PrefillStarted) => {}
                 Some(CoreEvent::Finished(delta)) => {
                     output.append_delta(&delta);
                     if stream && !delta.text.is_empty() {

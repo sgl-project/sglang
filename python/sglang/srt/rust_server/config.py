@@ -139,6 +139,9 @@ def _build_server_args(
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
         "node_listeners": _node_listeners(grpc_port=get_serving().grpc_port),
+        "disaggregation_decode_allocation_policy": (
+            get_disagg().disaggregation_decode_allocation_policy
+        ),
     }
     # `/v1/loads` reads this rank's slot of the scheduler's shared-memory
     # snapshots directly, from the file on this node even under multi-node DP;
