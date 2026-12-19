@@ -443,8 +443,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.with_bias = False
         self.use_flashinfer = get_moe_runner_backend().is_flashinfer_mxfp4()
         self.use_marlin = get_moe_runner_backend().is_marlin()
-        # MXFP4 Marlin sums routes without applying an output scale.
-        self.fuse_routed_scaling_factor_in_topk = self.use_marlin
         # Weight layout, post-load processing and apply() must agree with the
         # runner create_moe_runner() builds: an explicit --moe-runner-backend
         # wins over SGLANG_USE_AITER, which only applies in auto mode.
@@ -467,6 +465,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
+        # MXFP4 Marlin sums routes without applying an output scale, and neither
+        # FlashInfer MXFP4 runner applies one, so top-k folds the factor in.
+        # MegaMoE scales in its own gate.
+        self.fuse_routed_scaling_factor_in_topk = self.use_marlin or (
+            self.use_flashinfer and not self.use_mega_moe
+        )
         (
             self.use_deepgemm_mxfp4_w4a16_valu,
             self.use_deepgemm_mxfp4_w4a16_mma,

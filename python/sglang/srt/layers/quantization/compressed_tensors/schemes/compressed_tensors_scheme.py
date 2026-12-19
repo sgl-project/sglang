@@ -69,6 +69,8 @@ class CompressedTensorsMoEScheme(BaseMoEScheme):
     """
 
     load_up_proj_weight_first = False
+    # Set by create_moe_runner for the runners that take the scale in top-k.
+    fuse_routed_scaling_factor_in_topk = False
 
     @classmethod
     def get_min_capability(cls) -> int:
