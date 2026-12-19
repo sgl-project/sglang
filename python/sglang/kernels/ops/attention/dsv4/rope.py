@@ -1,5 +1,5 @@
 import math
-from functools import lru_cache
+from functools import lru_cache, wraps
 from typing import Optional
 
 import torch
@@ -10,7 +10,27 @@ import triton.language as tl
 # TileLang imports so discovery does not load TileLang's native CUDA stubs.
 
 
-@lru_cache(2)
+def _lru_cache_skip_meta(fn):
+    """lru_cache(2) that does not store results built under torch.device("meta").
+
+    The presharded loader's structural-signature pass builds the model on the
+    meta device; a cached meta table would be handed to the real model built
+    next with the same arguments.
+    """
+    cached = lru_cache(2)(fn)
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if torch.get_default_device().type == "meta":
+            return fn(*args, **kwargs)
+        return cached(*args, **kwargs)
+
+    wrapper.cache_clear = cached.cache_clear
+    wrapper.cache_info = cached.cache_info
+    return wrapper
+
+
+@_lru_cache_skip_meta
 def precompute_freqs_cis(
     dim,
     seqlen,
@@ -54,7 +74,7 @@ def precompute_freqs_cis(
     return freqs_cis
 
 
-@lru_cache(2)
+@_lru_cache_skip_meta
 def precompute_cos_sin_table(
     dim,
     seqlen,
