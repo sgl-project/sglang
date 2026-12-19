@@ -302,7 +302,8 @@ class ExecKernel(msgspec.Struct):
                 "without additional dequantization; 'fp8_e4m3' dequantizes it "
                 "into a temporary FP8 workspace. This does not change the stored "
                 "KV-cache dtype. 'auto' selects NVFP4 without additional "
-                "dequantization on SM100 and FP8 E4M3 otherwise."
+                "dequantization on SM100 and on SM12x with global-only NVFP4 KV, "
+                "and FP8 E4M3 otherwise."
             ),
             choices=["auto", "nvfp4", "fp8_e4m3"],
             resolvable=True,
