@@ -1082,7 +1082,7 @@ class SchedulerMetricsReporter:
             self.stats.num_running_reqs = QueueCount.from_reqs(
                 batch.reqs, priority_enabled
             )
-            self._update_queue_stats(priority_enabled)
+            self._update_queue_stats(priority_enabled, batch.reqs)
             self.stats.gen_throughput = self.last_gen_throughput
             # cache_hit_rate is prefill-owned (per-report semantics); decode
             # ticks must not reset it, or the exported gauge reads 0 whenever
@@ -1112,21 +1112,6 @@ class SchedulerMetricsReporter:
             self.stats.streaming_session_held_tokens = (
                 self.scheduler.pool_stats_observer.session_held_tokens()
             )
-
-            # Routing key metrics
-            # (to reduce the overhead, we only compute this when all requests have routing_key)
-            if all(r.routing_key is not None for r in batch.reqs):
-                running_routing_keys = [r.routing_key for r in batch.reqs]
-                waiting_routing_keys = [
-                    r.routing_key for r in self.scheduler.waiting_queue
-                ]
-                (
-                    self.stats.num_unique_running_routing_keys,
-                    self.stats.routing_key_running_req_counts,
-                ) = compute_routing_key_stats(running_routing_keys)
-                _, self.stats.routing_key_all_req_counts = compute_routing_key_stats(
-                    running_routing_keys + waiting_routing_keys
-                )
 
             # Utilization / LoRA / HiCache
             self._calculate_utilization()
@@ -1448,11 +1433,31 @@ class SchedulerMetricsReporter:
             self.fwd_occupancy = float("nan")
             self.stats.fwd_occupancy = float("nan")
 
-    def _update_queue_stats(self, priority_enabled: bool) -> None:
+    def _update_queue_stats(
+        self, priority_enabled: bool, running_reqs: Optional[List[Req]] = None
+    ) -> None:
         lists = self.scheduler.request_lists()
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
         )
+        # Decode and idle reports share the same routing key snapshot.
+        if running_reqs is not None and all(
+            r.routing_key is not None for r in running_reqs
+        ):
+            running_keys = [r.routing_key for r in running_reqs]
+            waiting_keys = [r.routing_key for r in lists[ListKind.WAITING]]
+            (
+                self.stats.num_unique_running_routing_keys,
+                self.stats.routing_key_running_req_counts,
+            ) = compute_routing_key_stats(running_keys)
+            _, self.stats.routing_key_all_req_counts = compute_routing_key_stats(
+                running_keys + waiting_keys
+            )
+        elif running_reqs is not None:
+            # Skip counting unkeyed batches without publishing the previous batch.
+            self.stats.num_unique_running_routing_keys = 0
+            self.stats.routing_key_running_req_counts = []
+            self.stats.routing_key_all_req_counts = []
         self.stats.num_grammar_queue_reqs = len(lists[ListKind.GRAMMAR])
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.num_prefill_bootstrap_queue_reqs = QueueCount.from_reqs(
@@ -1559,7 +1564,7 @@ class SchedulerMetricsReporter:
         self.stats.gen_throughput = 0
         # The cap can change while idle, through /set_internal_state.
         self._calculate_utilization()
-        self._update_queue_stats(priority_enabled)
+        self._update_queue_stats(priority_enabled, self.scheduler.running_batch.reqs)
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(priority_enabled)
         # Host pools change without a batch (e.g. /flush_cache); refresh before
