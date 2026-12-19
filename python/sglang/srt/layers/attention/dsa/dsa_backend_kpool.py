@@ -83,6 +83,8 @@ class DeepseekSparseAttnBackendKPoolMixin:
         return self.token_to_kv_pool.index_page_size
 
     def _build_kpool_paged_mqa_schedule_metadata(self) -> bool:
+        if self.paged_mqa_logits_backend.is_torch():
+            return False
         if self.device_sm_major == 9:
             return self.num_q_heads in (32, 64)
         return True
