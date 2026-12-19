@@ -221,8 +221,265 @@ class TestAttentionVariantSizes(CustomTestCase):
                     self.assertEqual(replayed, label, bs)
 
 
+class _RaggedMoEFixture:
+    """Exercise real capture/replay methods without constructing a CUDA backend."""
+
+    device = "cpu"
+    ragged_verify_mode = True
+    dp_real_rows = None
+    _ragged_capture_slots = DecodeCudaGraphRunner._ragged_capture_slots
+    _capture_ragged_verify_layout = DecodeCudaGraphRunner._capture_ragged_verify_layout
+    _stage_ragged_verify_layout = DecodeCudaGraphRunner._stage_ragged_verify_layout
+    _ragged_moe_shard_count = DecodeCudaGraphRunner._ragged_moe_shard_count
+    _capture_moe_real_rows = DecodeCudaGraphRunner._capture_moe_real_rows
+    _set_dp_real_rows = DecodeCudaGraphRunner._set_dp_real_rows
+
+
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
     """Every graph variant of a token tier must replay the staged live layout."""
+
+    def test_moe_mask_shards_follow_dispatch_layout(self):
+        from sglang.srt.layers.moe.topk import TopK, TopKConfig, TopKOutputFormat
+        from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+
+        runner = _RaggedMoEFixture()
+        router = mock.Mock(spec=TopK)
+        router.topk_config = TopKConfig(
+            top_k=8,
+            use_grouped_topk=True,
+            correction_bias=torch.zeros(64),
+            output_format=TopKOutputFormat.STANDARD,
+            runner_backend=MoeRunnerBackend.TRITON,
+        )
+        runner.model_runner = SimpleNamespace(model=mock.Mock())
+        runner.model_runner.model.modules.return_value = [router]
+        parallel = SimpleNamespace(
+            tp_size=2,
+            attn_tp_size=2,
+            attn_dp_enabled=False,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            dcp_enabled=False,
+            dwdp_size=1,
+            moe_ep_size=1,
+            moe_dp_size=1,
+            disable_attn_tp_gather=False,
+        )
+        with (
+            mock.patch.object(mod, "get_parallel", return_value=parallel),
+            mock.patch(
+                "sglang.srt.layers.moe.topk.get_parallel", return_value=parallel
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            ) as a2a,
+            mock.patch("sglang.srt.utils.is_cuda", return_value=True),
+            mock.patch(
+                "sglang.srt.layers.dp_attention.world_dp_gather_enabled",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.srt.layers.moe.utils.is_moe_input_scattered_across_dp_ranks",
+                return_value=False,
+            ) as scattered,
+            mock.patch(
+                "sglang.srt.layers.quantization.unquant.sm120_qwen_request_rows",
+                return_value=0,
+            ) as sm120,
+        ):
+            shards = runner._ragged_moe_shard_count
+            self.assertEqual(shards(), 1)
+            for field, value in (
+                ("attn_dp_enabled", True),
+                ("attn_cp_size", 2),
+                ("moe_dp_size", 2),
+                ("dwdp_size", 2),
+                ("dcp_enabled", True),
+                ("disable_attn_tp_gather", True),
+            ):
+                with (
+                    self.subTest(field=field),
+                    mock.patch.object(parallel, field, value),
+                ):
+                    self.assertEqual(shards(), 0)
+            with (
+                mock.patch.object(parallel, "attn_cp_size", 2),
+                mock.patch.object(parallel, "enable_prefill_cp", True),
+            ):
+                self.assertEqual(shards(), 1)
+            router.topk_config.runner_backend = MoeRunnerBackend.DEEP_GEMM
+            self.assertEqual(shards(), 0)
+            router.topk_config.runner_backend = MoeRunnerBackend.TRITON
+            parallel.moe_ep_size = 2
+            self.assertEqual(shards(), 1)
+            router.topk_config.runner_backend = MoeRunnerBackend.DEEP_GEMM
+            self.assertEqual(shards(), 1)
+            scattered.return_value = True
+            for backend in (
+                MoeA2ABackend.DEEPEP,
+                MoeA2ABackend.DEEPEP_V2,
+                MoeA2ABackend.MOONCAKE,
+            ):
+                with self.subTest(backend=backend):
+                    a2a.return_value = backend
+                    self.assertEqual(shards(), 2)
+                    with mock.patch.object(parallel, "attn_cp_size", 2):
+                        self.assertEqual(shards(), 0)
+            a2a.return_value = MoeA2ABackend.FLASHINFER
+            self.assertEqual(shards(), 0)
+            scattered.return_value = False
+            a2a.return_value = MoeA2ABackend.NONE
+            sm120.return_value = 8
+            self.assertFalse(shards())
+            sm120.return_value = 0
+            runner.model_runner.moe_skips_dp_pad_rows = False
+            self.assertFalse(shards())
+            runner.model_runner.moe_skips_dp_pad_rows = True
+            runner.model_runner.model.modules.return_value = []
+            self.assertFalse(shards())
+
+    def test_moe_mask_is_local_to_compatible_routers(self):
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.layers.moe.topk import (
+            TopKConfig,
+            TopKOutputFormat,
+            _resolve_dp_real_rows,
+        )
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
+        # Attention TP rank 1 sees 7/8 live rows. A sparse FFN that gathers
+        # the two shards must route 15/16, while a local router must never
+        # interpret the full tier's count as its own.
+        runner = _RaggedMoEFixture()
+        runner._ragged_moe_shards = 1
+        layout = SimpleNamespace(graph_num_tokens=16)
+        counts = runner._capture_moe_real_rows(layout)
+        batch = mod.ForwardBatch(
+            forward_mode=mod.ForwardMode.TARGET_VERIFY,
+            batch_size=2,
+            input_ids=torch.arange(16),
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.tensor([8, 8]),
+            out_cache_loc=torch.arange(16),
+            seq_lens_sum=16,
+            attn_tp_sequence_sharded=True,
+            num_token_non_padded=torch.tensor(7, dtype=torch.int32),
+            ragged_verify_layout=layout,
+            dp_real_rows_gpu=counts,
+            ragged_moe_num_tokens=16,
+        )
+        config = TopKConfig(
+            top_k=8,
+            use_grouped_topk=True,
+            correction_bias=torch.zeros(64),
+            output_format=TopKOutputFormat.STANDARD,
+            runner_backend=MoeRunnerBackend.TRITON,
+        )
+        ctx = ForwardContext(attn_backend=None)
+        with forward_context(ctx, forward_batch=batch), forward_context(ctx):
+            bound = _resolve_dp_real_rows(config, 16)
+            self.assertIs(bound, counts)
+            self.assertIsNone(_resolve_dp_real_rows(config, 8))
+            live = SimpleNamespace(
+                qo_indptr_device=torch.tensor([0, 8, 15], dtype=torch.int32)
+            )
+            runner._set_dp_real_rows(SimpleNamespace(ragged_verify_layout=live))
+            self.assertEqual(bound.item(), 15)
+            self.assertEqual(batch.num_token_non_padded.item(), 7)
+            for field, value in (
+                ("runner_backend", None),
+                ("runner_backend", MoeRunnerBackend.FLASHINFER_TRTLLM),
+                ("output_format", TopKOutputFormat.BYPASSED),
+                ("use_grouped_topk", False),
+                ("correction_bias", None),
+                ("custom_routing_function", mock.Mock()),
+                ("shared_experts", SharedExpertsConfig(use_waterfill=True)),
+            ):
+                with self.subTest(field=field), mock.patch.object(config, field, value):
+                    self.assertIsNone(_resolve_dp_real_rows(config, 16))
+        # Ordinary DP decode keeps its existing mask even for other routers.
+        batch.ragged_verify_layout = None
+        batch.ragged_moe_num_tokens = None
+        batch.dp_real_rows_gpu = counts = torch.tensor([5, 7])
+        with forward_context(ctx, forward_batch=batch):
+            self.assertIs(_resolve_dp_real_rows(TopKConfig(top_k=2), 16), counts)
+
+    def test_local_verify_count_follows_rank_and_tier(self):
+        from sglang.srt.model_executor import forward_batch_info
+
+        for rank in range(4):
+            runner = _RaggedMoEFixture()
+            runner._ragged_moe_shards = 4
+            parallel = SimpleNamespace(attn_tp_rank=rank, attn_tp_size=4)
+            with mock.patch.object(
+                forward_batch_info, "get_parallel", return_value=parallel
+            ):
+                bound = runner._capture_moe_real_rows(
+                    SimpleNamespace(graph_num_tokens=16)
+                )
+                self.assertEqual(bound.item(), 4)
+                self.assertIsNone(
+                    runner._capture_moe_real_rows(SimpleNamespace(graph_num_tokens=15))
+                )
+                self.assertIs(
+                    bound,
+                    runner._capture_moe_real_rows(SimpleNamespace(graph_num_tokens=8)),
+                )
+                for tier, live in ((16, 11), (8, 0), (16, 16), (8, 1), (16, 3)):
+                    layout = SimpleNamespace(
+                        graph_num_tokens=tier,
+                        qo_indptr_device=torch.tensor([0, live], dtype=torch.int32),
+                    )
+                    runner._set_dp_real_rows(
+                        SimpleNamespace(ragged_verify_layout=layout)
+                    )
+                    expected = (torch.arange(tier).chunk(4)[rank] < live).sum().item()
+                    self.assertEqual(bound.item(), expected)
+
+    def test_moe_count_tracks_live_prefix_across_tiers(self):
+        from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+
+        runner = _RaggedMoEFixture()
+        runner.max_bs = 4
+        runner.captured_req_width = 8
+        runner.capture_num_tokens = [8, 16]
+        runner._captured_ragged_layouts = {}
+        runner._ragged_moe_shards = 0
+        layout = runner._capture_ragged_verify_layout(8)
+        self.assertIsNone(runner._capture_moe_real_rows(layout))
+        runner._ragged_moe_shards = 1
+        self.assertIsNone(runner._capture_moe_real_rows(None))
+        captured = {}
+        for tier in runner.capture_num_tokens:
+            layout = runner._capture_ragged_verify_layout(tier)
+            captured[tier] = runner._capture_moe_real_rows(layout)
+            self.assertEqual(captured[tier].tolist(), [tier])
+
+        # Both tiers have four capture slots. Dummy requests may fill the
+        # attention layout, but must never count as real rows for routing.
+        for tier, lens in (
+            (16, [2, 2, 8, 3]),
+            (8, [6]),
+            (16, [2, 3]),
+            (8, [8]),
+            (16, [3, 3, 2, 8]),
+        ):
+            with self.subTest(tier=tier, lens=lens):
+                live = RaggedVerifyLayout.from_verify_lens_device(
+                    verify_lens=torch.tensor(lens, dtype=torch.int32),
+                    graph_num_tokens=tier,
+                )
+                runner._stage_ragged_verify_layout(live, tier)
+                runner._set_dp_real_rows(SimpleNamespace(ragged_verify_layout=live))
+                self.assertEqual(captured[tier].tolist(), [sum(lens)])
+
+        runner._set_dp_real_rows(SimpleNamespace(ragged_verify_layout=None))
+        self.assertGreaterEqual(captured[16].item(), 16)
 
     def test_replay_stages_layout_of_every_variant(self):
         import torch
