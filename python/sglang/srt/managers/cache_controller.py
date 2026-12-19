@@ -72,17 +72,24 @@ def storage_model_name(
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
 ) -> str:
-    """Namespace storage keys by page format and the server's logical KV dtype."""
+    """Namespace keys by MLA record format, page format and logical KV dtype."""
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
             "HiCache storage keys require a resolved logical KV cache dtype, "
             f"got {kv_cache_dtype!r}."
         )
-    parts = [
-        model_name,
-        host_pool.storage_format_tag,
-        f"dtype_{normalize_dtype(kv_cache_dtype)}",
-    ]
+    logical_dtype = normalize_dtype(kv_cache_dtype)
+    parts = [model_name]
+    if logical_dtype.startswith("float8_"):
+        # Raw and scaled FP8 records share the same logical dtype but not bytes.
+        # Keep all other MLA dtypes on their existing keys.
+        parts.append(getattr(host_pool, "record_format_tag", None))
+    parts.extend(
+        [
+            host_pool.storage_format_tag,
+            f"dtype_{logical_dtype}",
+        ]
+    )
     return "-".join(part for part in parts if part)
 
 

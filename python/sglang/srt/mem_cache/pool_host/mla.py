@@ -94,6 +94,27 @@ class MLAHostAllocation(msgspec.Struct, frozen=True, kw_only=True):
     packed_fp8: bool = False
 
 
+def _mla_record_format_tag(
+    buffer_info: MLABufferInfo | MLAHostAllocation, kv_cache_dim: int
+) -> Optional[str]:
+    if isinstance(buffer_info, MLABufferInfo) and (
+        isinstance(buffer_info.buffers, MLASplitBuffers)
+        or buffer_info.native_buffers is not None
+    ):
+        # Native split records have component-specific layouts not captured here.
+        return None
+    has_scales = (
+        buffer_info.packed_fp8 or getattr(buffer_info, "scales", None) is not None
+    )
+    physical_dtype = str(buffer_info.dtype).removeprefix("torch.")
+    return (
+        f"mla-{buffer_info.kv_lora_rank}+{buffer_info.qk_rope_head_dim}-{kv_cache_dim}-"
+        f"{physical_dtype}-"
+        f"{'packed-fp8' if buffer_info.packed_fp8 else 'plain'}-"
+        f"{'scaled' if has_scales else 'unscaled'}"
+    )
+
+
 class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
     """Host mirror built by the assembler or HiSparse from captured MLA buffers.
 
@@ -146,6 +167,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             else self.kv_lora_rank + self.qk_rope_head_dim
         )
         self.dsa_kv_cache_store_fp8 = buffer_info.packed_fp8
+        self.record_format_tag = _mla_record_format_tag(buffer_info, self.kv_cache_dim)
         self.target_layer_num = target_layer_num
         self.layer_num = target_layer_num + (
             buffer_info.draft_layer_num if self._is_dummy else len(draft_buffer_infos)
