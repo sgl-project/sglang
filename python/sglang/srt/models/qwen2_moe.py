@@ -329,6 +329,7 @@ class Qwen2MoeMLP(nn.Module):
 def _smallm_router_topk_output(block, hidden_states):
     """gfx950 one-launch router output with the fused shared expert, or None (unfused path)."""
     from sglang.kernels.ops.moe.smallm_router_gfx950 import (
+        SMALLM_ROUTER_HIDDEN,
         smallm_router,
         smallm_router_supported,
     )
@@ -345,8 +346,9 @@ def _smallm_router_topk_output(block, hidden_states):
             and cfg.renormalize
             and type(gw.data) is torch.Tensor
             and gw.dtype == sw.dtype == torch.bfloat16
-            and gw.shape == (512, 4096)
-            and sw.shape == (1, 4096)
+            and gw.shape[0] == 512
+            and gw.shape[1] in SMALLM_ROUTER_HIDDEN
+            and sw.shape == (1, gw.shape[1])
             and gw.is_contiguous()
             and sw.is_contiguous()
             and not envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()

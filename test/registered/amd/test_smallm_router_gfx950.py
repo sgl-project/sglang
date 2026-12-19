@@ -23,6 +23,18 @@ class TestSmallMRouterGfx950(CustomTestCase):
         return torch.randint(-bound, bound + 1, shape, device="cuda").bfloat16()
 
     def test_router(self):
+        self._check_router(4096)
+
+    def test_router_hidden_2560(self):
+        from sglang.kernels.ops.moe import smallm_router_gfx950 as R
+
+        arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+        if arch != "gfx950":
+            self.assertFalse(R.smallm_router_supported(self._ints(4, 2560, bound=2)))
+            self.skipTest(f"hidden 2560 takes the unfused path on {arch}")
+        self._check_router(2560)
+
+    def _check_router(self, hidden):
         from sglang.kernels.ops.moe import smallm_router_gfx950 as R
         from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
             fused_append_shared_experts_with_weights,
@@ -32,9 +44,13 @@ class TestSmallMRouterGfx950(CustomTestCase):
         torch.manual_seed(0)
         # multiples of 2^-6 times small ints: every dot product is exact in fp32, so the gate GEMM rounding
         # is order-independent and the bf16 logits carry many exact ties (lowest expert id must win)
-        wg, ws = self._ints(512, 4096, bound=1) / 64, self._ints(1, 4096, bound=1) / 64
-        for tok in (1, 3, 4, 8):
-            x = self._ints(tok, 4096, bound=2)
+        wg, ws = (
+            self._ints(512, hidden, bound=1) / 64,
+            self._ints(1, hidden, bound=1) / 64,
+        )
+        max_tok = R._HIDDEN[hidden][3]
+        for tok in sorted({1, 2, 3, 4, 8, max_tok}):
+            x = self._ints(tok, hidden, bound=2)
             self.assertTrue(R.smallm_router_supported(x))
             w, ids = R.smallm_router(x, wg, ws, 0.5)
             logits = (x.double() @ wg.double().T).bfloat16()
@@ -54,8 +70,8 @@ class TestSmallMRouterGfx950(CustomTestCase):
             torch.testing.assert_close(w, ref_w, atol=1e-5, rtol=1e-5)
 
         for bad in (
-            self._ints(9, 4096, bound=2),
-            self._ints(41, 4096, bound=2),
+            self._ints(max_tok + 1, hidden, bound=2),
+            self._ints(41, hidden, bound=2),
             x.half(),
             x[:, :2048],
         ):
