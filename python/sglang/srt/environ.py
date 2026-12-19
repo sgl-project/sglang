@@ -1891,6 +1891,10 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Enable WGMMA Split-K FP8 block-128 GEMM1 with fused reduction, SwiGLU,
+    # and block-128 FP8 quantization for low-M decode on SM90+ when the GEMM1
+    # grid under-occupies the GPU's SMs.
+    SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8 = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
