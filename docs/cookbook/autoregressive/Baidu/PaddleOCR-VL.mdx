@@ -2,7 +2,11 @@
 title: PaddleOCR-VL
 description: "Deploy PaddleOCR-VL 1.6 / 1.5 / 0.9B with SGLang — Baidu's 0.9B NaViT + ERNIE-4.5 document-parsing VLM for OCR, tables, formulas and charts in 109 languages, on a single H100, H200 or B200."
 modalities: [text]
+use_cases: [ocr]
+capabilities: [vlm, mllm, text-recognition, document-parsing]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=text-recognition">OCR</a><a href="/cookbook/browse/by-modality?tag=document-parsing">Document Parsing</a></div>
 
 ## Deployment
 
@@ -120,7 +124,7 @@ One 1080p page (~2700 image tokens) in, 128 tokens out, prefix cache disabled, m
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}>With <code>--trust-remote-code</code> (remote image processor)</td>
+      <td style={{padding: "9px 12px"}}>With <code>{"--trust-remote-code"}</code> (remote image processor)</td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>219 ms</td>
       <td style={{padding: "9px 12px", textAlign: "right"}}>10.9</td>
     </tr>

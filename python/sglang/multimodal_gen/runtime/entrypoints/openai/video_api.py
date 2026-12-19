@@ -18,13 +18,17 @@ from fastapi import (
     Request,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     SamplingParams,
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    request_media_scope,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -116,6 +120,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "cfg_gate_step",
     "enable_cache_dit",
     "quality",
+    "preview_interval",
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
@@ -280,6 +285,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "use_diffusion_decoder": request_extra_value(request, "use_diffusion_decoder"),
         "enable_cache_dit": request_extra_value(request, "enable_cache_dit"),
         "vae_decoder": request_extra_value(request, "vae_decoder"),
+        "preview_interval": request_extra_value(request, "preview_interval"),
         "cache_dit_params": request_extra_value(request, "cache_dit_params"),
         "cfg_gate_step": request_extra_value(request, "cfg_gate_step"),
         "attention_backend_override": request_extra_value(
@@ -520,7 +526,8 @@ async def create_video(
             sampling_params_cls=sampling_params_cls,
         )
 
-    async with AsyncExitStack() as resources:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
         uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
@@ -760,7 +767,11 @@ async def create_video(
                 req.prompt,
                 enabled=req.enhance_prompt,
                 task="video",
-                image_paths=[image_path] if image_path else None,
+                image_paths=(
+                    [admit_media(image_path)]
+                    if req.enhance_prompt and image_path
+                    else None
+                ),
             )
             sampling_params = _build_video_sampling_params(request_id, req)
 
@@ -892,6 +903,15 @@ def _select_lidar_artifact_path(job: dict, variant: str | None) -> str | None:
     return files.get(variant) if isinstance(files, dict) else None
 
 
+def _preview_output_index(variant: str | None) -> int | None:
+    """Output index of a ``preview`` / ``preview_<n>`` content variant."""
+    if variant == "preview":
+        return 0
+    if variant and variant.startswith("preview_") and variant[8:].isdigit():
+        return int(variant[8:])
+    return None
+
+
 @router.get("/{video_id}/content")
 async def download_video_content(
     video_id: str = Path(...), variant: Optional[str] = Query(None)
@@ -899,6 +919,18 @@ async def download_video_content(
     job = await VIDEO_STORE.get(video_id)
     if not job:
         raise HTTPException(status_code=404, detail="Video not found")
+
+    preview_output = _preview_output_index(variant)
+    if preview_output is not None:
+        preview = await VIDEO_STORE.get_preview(video_id, preview_output)
+        if preview is None:
+            raise HTTPException(status_code=404, detail="No preview available")
+        media_type, payload = preview
+        return Response(
+            content=payload,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
 
     if job.get("status") != "completed":
         raise HTTPException(status_code=404, detail="Video output is not available")

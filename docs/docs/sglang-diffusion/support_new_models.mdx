@@ -602,9 +602,10 @@ implementation.
    baseline.
 5. If the model supports LoRA, CFG parallelism, or disaggregation, test each
    feature explicitly.
-6. Add or update the cookbook, examples, and
-   [Supported Models](./compatibility_matrix) catalog when users need a new
-   launch command.
+6. Document public checkpoint IDs, launch commands, and limitations in the
+   [Diffusion Cookbook](/cookbook/diffusion/intro) and update the examples.
+   Register new recipes in `docs/docs.json`, then run
+   `node docs/scripts/gen_cookbook_model_index.mjs` to refresh the directory.
 
 Common failure points:
 

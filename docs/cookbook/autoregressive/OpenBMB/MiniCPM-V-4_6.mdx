@@ -3,7 +3,10 @@ title: MiniCPM-V 4.6
 metatags:
     description: "Deploy OpenBMB MiniCPM-V 4.6 (Qwen3.5-style hybrid GDN backbone + NaViT vision encoder) on NVIDIA GPUs with SGLang — multimodal text + image + video, slicing for high-resolution images."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
@@ -46,9 +49,10 @@ For the general SGLang installation guide (PyPI, source, Docker) see the [offici
 
 **Interactive Command Generator**: Use the configuration selector below to generate the appropriate deployment command. The `Variant` toggle switches between `openbmb/MiniCPM-V-4.6` (base) and `openbmb/MiniCPM-V-4.6-Thinking`. The `Reasoning Parser` and `Tool Call Parser` toggles add `--reasoning-parser qwen3` and `--tool-call-parser qwen3_coder` respectively; see §4.4 for usage details.
 
-import { MiniCPMV46Deployment } from '/src/snippets/autoregressive/minicpm-v-4_6-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/openbmb/minicpm-v-4_6.jsx";
 
-<MiniCPMV46Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -371,12 +375,12 @@ Overall accuracy: 0.527
 
 ### 5.2 Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
+We use SGLang's built-in `server_traffic` tool with random text prompts (1000 input / 1000 output tokens) to characterize text-only serving performance.
 
 #### 5.2.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model openbmb/MiniCPM-V-4.6 \
   --dataset-name random \
@@ -430,7 +434,7 @@ Max ITL (ms):                            5.79
 #### 5.2.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model openbmb/MiniCPM-V-4.6 \
   --dataset-name random \
@@ -483,12 +487,12 @@ Max ITL (ms):                            448.40
 
 ### 5.3 Vision Speed Benchmark
 
-We use SGLang's built-in `bench_serving` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
+We use SGLang's built-in `server_traffic` tool with random images. Each request has 128 input text tokens, one 720p image, and 1024 output tokens.
 
 #### 5.3.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -547,7 +551,7 @@ Max ITL (ms):                            2.89
 #### 5.3.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \

@@ -28,7 +28,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -57,7 +57,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -139,7 +139,7 @@ sgl-eval run aime26 \\
           { value: 4, disable: { hw: ["a3"] }, disableReason: "The A3 BF16 recipe uses tensor parallelism across 16 devices." },
           { value: 8, disable: { hw: ["a3"] }, disableReason: "The A3 BF16 recipe uses tensor parallelism across 16 devices." },
           { value: 16, disable: { hw: ["h200", "b200", "b300", "gb200", "gb300"], nodes: ["single"] },
-            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+            disableReason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
         ]},
         { id: "dpAttn", label: "DP-Attention",
           values: [
@@ -150,7 +150,7 @@ sgl-eval run aime26 \\
             { value: 4, hide: { hw: ["a3"] } },
             { value: 8, hide: { hw: ["a3"] } },
             { value: 16, hide: { hw: ["a3"] }, disable: { nodes: ["single"] },
-              disableReason: "DP-Attention=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+              disableReason: "DP-Attention=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
           ],
           labels: { "auto": "Auto", "false": "Off" } },
       ],
@@ -176,7 +176,7 @@ sgl-eval run aime26 \\
         4,
         8,
         { value: 16, disable: { nodes: ["single"] },
-          disableReason: "EP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+          disableReason: "EP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
       ]},
     },
 
@@ -226,7 +226,7 @@ sgl-eval run aime26 \\
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       router: {
@@ -248,7 +248,7 @@ sgl-eval run aime26 \\
         { id: "file",      label: "File" },
         { id: "mooncake",  label: "Mooncake" },
         { id: "hf3fs",     label: "HF3FS" },
-        { id: "nixl",      label: "NiXL" },
+        { id: "nixl",      label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },

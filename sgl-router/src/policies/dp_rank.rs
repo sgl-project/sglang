@@ -154,6 +154,8 @@ mod tests {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }

@@ -12,7 +12,7 @@ use tokio::sync::{SetOnce, mpsc, watch};
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
 use crate::message::ids::Rid;
-use crate::message::request::{Request, RequestKind};
+use crate::message::request::{GenerateRequest, Request, RequestEndToken, RequestKind};
 use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
@@ -149,6 +149,13 @@ impl From<&ServerArgs> for CoreMetadata {
     }
 }
 
+/// The MM pool's processor, with its [`MmProcessor::offload_limit`] read
+/// once, as admission and the pool both use it.
+pub(super) struct InstalledProcessor {
+    processor: Arc<dyn MmProcessor>,
+    offload_limit: Option<usize>,
+}
+
 /// Cloneable capability for submitting work to the runtime pipeline.
 ///
 /// Only the runtime constructs this handle. Protocol adapters receive clones;
@@ -173,7 +180,7 @@ pub(super) struct CoreInner {
     /// The MM pool's processor, whose media hooks admission runs; set once
     /// when the pool starts (after the listeners are up), and awaited by a
     /// multimodal model's admission.
-    pub(super) mm_processor: SetOnce<Arc<dyn MmProcessor>>,
+    pub(super) mm_processor: SetOnce<InstalledProcessor>,
     pub(super) metadata: CoreMetadata,
     /// Opaque owning-runtime boot identity for api.v1 `/server_info`. Minted
     /// once here; shared by every `CoreHandle` clone and protocol adapter.
@@ -196,8 +203,8 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
-    /// The generation requests intake pushed to the local scheduler (see
-    /// [`CoreHandle::set_pushed_counters`]).
+    /// The generation requests this listener accepted and intake pushed to
+    /// the local scheduler (see [`CoreHandle::set_pushed_counters`]).
     pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
@@ -243,7 +250,45 @@ impl CoreHandle {
     /// Run `processor`'s media hooks during admission. The first processor
     /// installed wins; `false` if one already was.
     pub(crate) fn set_mm_processor(&self, processor: Arc<dyn MmProcessor>) -> bool {
-        self.inner.mm_processor.set(processor).is_ok()
+        let offload_limit = processor.offload_limit();
+        self.inner
+            .mm_processor
+            .set(InstalledProcessor {
+                processor,
+                offload_limit,
+            })
+            .is_ok()
+    }
+
+    /// The installed processor, once the MM pool started.
+    pub(crate) fn mm_processor(&self) -> Option<&Arc<dyn MmProcessor>> {
+        self.inner
+            .mm_processor
+            .get()
+            .map(|installed| &installed.processor)
+    }
+
+    /// The MM pool's processor, waiting for the pool to start.
+    pub(crate) async fn wait_mm_processor(&self) -> &Arc<dyn MmProcessor> {
+        &self.inner.mm_processor.wait().await.processor
+    }
+
+    /// The installed processor's offload limit, as read when it was installed.
+    pub(crate) fn mm_offload_limit(&self) -> Option<usize> {
+        self.inner
+            .mm_processor
+            .get()
+            .and_then(|installed| installed.offload_limit)
+    }
+
+    /// Whether a multimodal model's generations wait for its MM pool.
+    pub(crate) fn is_multimodal(&self) -> bool {
+        self.inner.multimodal
+    }
+
+    /// Whether the installed processor offloads ([`MmProcessor::offload_limit`]).
+    pub(crate) fn uses_async_offload(&self) -> bool {
+        self.mm_offload_limit().is_some()
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -310,13 +355,30 @@ impl CoreHandle {
     }
 
     /// Report `pushed`, intake's count of the generation requests it pushed
-    /// to the local scheduler, in `/v1/loads`; set once, at boot.
+    /// to the local scheduler, in `/v1/loads`, and count there the ones this
+    /// listener accepted and has not pushed yet; set once, at boot.
     pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
         let _ = self.inner.pushed.set(pushed);
     }
 
-    /// `(requests, input tokens)` intake pushed to the local scheduler so far;
-    /// zeros when no count is wired.
+    /// Count `request`, a generation this listener accepted, with the input
+    /// ids it carries now, until intake pushes it to the local scheduler or
+    /// it is dropped before that (see
+    /// [`Unpushed`](crate::tokenizer_manager::channel::Unpushed)); nothing
+    /// when no count is wired. A token-in request's ids already hold its
+    /// media placeholders; a text request has none until it is tokenized, so
+    /// its tokens count from its push.
+    pub(super) fn count_unpushed(&self, request: &mut GenerateRequest) {
+        let input_tokens = request.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+        request.unpushed = self
+            .inner
+            .pushed
+            .get()
+            .map(|pushed| pushed.accept(input_tokens));
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far
+    /// plus those accepted and not pushed yet; zeros when no count is wired.
     pub(crate) fn pushed(&self) -> (u64, u64) {
         self.inner
             .pushed
@@ -390,10 +452,21 @@ impl CoreHandle {
 
     pub(super) async fn submit_with_generation(
         &self,
-        kind: RequestKind,
+        mut kind: RequestKind,
         generation: Option<Generation>,
     ) -> Result<RuntimeCall, CoreError> {
         let rid = request_rid(&kind);
+        let request_end = match &mut kind {
+            RequestKind::Generate(request) => match request.mm.as_deref_mut() {
+                Some(mm) if self.uses_async_offload() => {
+                    let request_end = RequestEndToken::default();
+                    mm.ingress.request_end = Some(request_end.clone());
+                    Some(request_end)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let expected_response = ExpectedResponse::for_request(&kind);
         let (response_tx, response_rx) = mpsc::channel(self.inner.response_capacity);
         let admission = generation
@@ -413,6 +486,7 @@ impl CoreHandle {
             generation,
             last_output: LastOutput::default(),
             abort_deadline: None,
+            request_end,
         };
         let request = Request {
             rid: rid.clone(),
@@ -460,6 +534,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
         Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
         Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
+        error @ Error::MmFamilyShed => CoreError::Shed(error.to_string()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
     }
@@ -483,6 +558,8 @@ pub(super) struct RuntimeCall {
     /// Set once the scheduler was asked to abort the request: when the call
     /// stops waiting for the scheduler's terminal output.
     pub(super) abort_deadline: Option<tokio::time::Instant>,
+    /// Fired when the call is dropped, for a processor that offloads.
+    pub(super) request_end: Option<RequestEndToken>,
 }
 
 /// How long a call that `/abort_request` handed to the scheduler waits for
@@ -604,6 +681,8 @@ impl RuntimeCall {
                     message: Some("Aborted".into()),
                     status_code: None,
                     err_type: None,
+                    error_frame: None,
+                    extra: Default::default(),
                 }))
                 .into(),
             ),
@@ -650,9 +729,10 @@ impl Drop for RuntimeCall {
             if self.admission.cancel_requires_abort() {
                 let rid = self.rid.clone();
                 let source = match self.expected_response {
-                    ExpectedResponse::Tokenize | ExpectedResponse::Detokenize => {
-                        AbortSource::Local(rid)
-                    }
+                    // Never at the scheduler: nothing there to abort.
+                    ExpectedResponse::Tokenize
+                    | ExpectedResponse::Detokenize
+                    | ExpectedResponse::Processed => AbortSource::Local(rid),
                     ExpectedResponse::Generate | ExpectedResponse::Control => {
                         AbortSource::Guard(rid)
                     }
@@ -661,13 +741,18 @@ impl Drop for RuntimeCall {
             }
             self.in_flight = false;
         }
+        if let Some(request_end) = &self.request_end {
+            request_end.fire();
+        }
     }
 }
 
 fn request_rid(kind: &RequestKind) -> Rid {
     match kind {
         // Generate IDs are finalized while the transport request is normalized.
-        RequestKind::Generate(request) => request.rid.clone(),
+        RequestKind::Generate(request) | RequestKind::ProcessMultimodal { request, .. } => {
+            request.rid.clone()
+        }
         RequestKind::Control(request) => request.rid().into(),
         // Internal service calls are not client-addressable.
         RequestKind::Detokenize { .. } | RequestKind::Tokenize { .. } => Rid::new(),
@@ -680,6 +765,7 @@ pub(super) enum ExpectedResponse {
     Control,
     Detokenize,
     Tokenize,
+    Processed,
 }
 
 impl ExpectedResponse {
@@ -689,6 +775,7 @@ impl ExpectedResponse {
             RequestKind::Control(_) => Self::Control,
             RequestKind::Detokenize { .. } => Self::Detokenize,
             RequestKind::Tokenize { .. } => Self::Tokenize,
+            RequestKind::ProcessMultimodal { .. } => Self::Processed,
         }
     }
 
@@ -700,6 +787,7 @@ impl ExpectedResponse {
                     | (Self::Control, ResponseItem::Control(_))
                     | (Self::Detokenize, ResponseItem::Data(_))
                     | (Self::Tokenize, ResponseItem::TokenIds(_))
+                    | (Self::Processed, ResponseItem::Processed { .. })
             )
     }
 }
@@ -759,6 +847,73 @@ mod tests {
         assert!(abort_rx.try_recv().is_err());
     }
 
+    /// With a processor that offloads, a media request's call fires its end
+    /// token once dropped, however it ended: on its terminal output, an
+    /// error, or its client leaving; a callback registered after runs at
+    /// once. A processor that does not offload gets no token.
+    #[tokio::test]
+    async fn dropped_calls_fire_the_request_end() {
+        use crate::message::request::MmData;
+        use crate::multi_modality::worker::{MediaError, MmProcessOutput};
+
+        struct Offloads(Option<usize>);
+        impl MmProcessor for Offloads {
+            fn process(
+                &self,
+                _input_ids: crate::message::types::TokenIds,
+                _mm: MmData,
+            ) -> Result<MmProcessOutput, MediaError> {
+                unreachable!("no request is processed")
+            }
+            fn offload_limit(&self) -> Option<usize> {
+                self.0
+            }
+        }
+        let media = || {
+            RequestKind::Generate(Box::new(GenerateRequest {
+                rid: "media".into(),
+                mm: Some(Box::default()),
+                ..Default::default()
+            }))
+        };
+        let request_end = |request: &Request| {
+            let RequestKind::Generate(generate) = &request.kind else {
+                panic!("expected a generation");
+            };
+            generate.mm.as_ref().unwrap().ingress.request_end().cloned()
+        };
+
+        let harness = Harness::unbounded(8);
+        assert!(harness.handle.set_mm_processor(Arc::new(Offloads(Some(1)))));
+        let mut ended = None;
+        for terminal in [
+            Some(ResponseItem::Done(ChunkEvent::default())),
+            Some(ResponseItem::Error(Error::Validation("bad".into()))),
+            None,
+        ] {
+            let mut call = harness.handle.submit(media()).await.unwrap();
+            let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+            let end = request_end(&request).expect("an offloading processor's token");
+            if let Some(terminal) = terminal {
+                request.sink.try_send(terminal).unwrap();
+                assert!(call.recv().await.is_some());
+            }
+            assert!(!end.is_ended());
+            drop(call);
+            assert!(end.is_ended());
+            ended = Some(end);
+        }
+        let (fired_tx, fired_rx) = std::sync::mpsc::channel();
+        ended.unwrap().on_end(move || fired_tx.send(()).unwrap());
+        fired_rx.try_recv().expect("a late callback runs at once");
+
+        let harness = Harness::unbounded(8);
+        assert!(harness.handle.set_mm_processor(Arc::new(Offloads(None))));
+        let _call = harness.handle.submit(media()).await.unwrap();
+        let request = accept_intake(harness.intake_rx.recv_async().await.unwrap());
+        assert!(request_end(&request).is_none());
+    }
+
     #[test]
     fn runtime_errors_become_transport_neutral_categories() {
         assert!(matches!(
@@ -768,6 +923,10 @@ mod tests {
         assert!(matches!(
             translate_runtime_error(Error::QueueFull(crate::utils::error::QueueStage::Scheduler)),
             CoreError::Overloaded(message) if message == "to_scheduler channel full"
+        ));
+        assert!(matches!(
+            translate_runtime_error(Error::MmFamilyShed),
+            CoreError::Shed(message) if message.contains("high-water mark")
         ));
         assert!(matches!(
             translate_runtime_error(Error::Disconnected),

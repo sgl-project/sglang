@@ -226,4 +226,9 @@ metatags:
     mode="card"
     href="/cookbook/autoregressive/Kev/kev"
   />
+  <Card
+    title="Zyphra"
+    mode="card"
+    href="/cookbook/autoregressive/Zyphra/Zaya1.5"
+  />
 </CardGroup>
