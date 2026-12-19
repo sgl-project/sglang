@@ -541,6 +541,7 @@ MPS and does not read them.
 | `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` | Have the `/health` endpoint run a generation as part of the check. | `true` |
 | `SGLANG_WARMUP_TIMEOUT` | If a warmup forward batch takes longer than this many seconds, the server crashes to avoid hanging. `-1` disables; increase (e.g. to 1800) to accommodate kernel JIT precompile. | `-1` |
 | `SGLANG_GRPC_PORT` | Port for the native gRPC server (`sglang.api.v1`); requires the Rust server (`SGLANG_RUST_SERVER=1`). | Not set |
+| `SGLANG_API_KEY` | Fallback for the `--api-key` CLI flag; the flag keeps precedence. Lets the secret be passed via the environment instead of the process command line, which is world-readable via `/proc/<pid>/cmdline`. | Not set |
 
 ## NUMA & CPU
 
