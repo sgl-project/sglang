@@ -98,6 +98,19 @@ def get_deepep_hccl_buffer_size(server_args) -> int | None:
     return size
 
 
+_published_size: str | None = None
+
+
+def clear_buffer_size() -> None:
+    global _published_size
+    if (
+        _published_size is not None
+        and os.environ.get("DEEPEP_HCCL_BUFFSIZE") == _published_size
+    ):
+        del os.environ["DEEPEP_HCCL_BUFFSIZE"]
+    _published_size = None
+
+
 def publish_buffer_size(size: int | None) -> None:
     """Expose the EP group's HCCL buffer size to DeepEP's own window validation.
 
@@ -109,5 +122,7 @@ def publish_buffer_size(size: int | None) -> None:
     """
     if size is None:
         return
-    os.environ["DEEPEP_HCCL_BUFFSIZE"] = str(size)
+    global _published_size
+    _published_size = str(size)
+    os.environ["DEEPEP_HCCL_BUFFSIZE"] = _published_size
     logger.info("Published DEEPEP_HCCL_BUFFSIZE=%d MiB for DeepEP validation", size)

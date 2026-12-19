@@ -3594,6 +3594,10 @@ def destroy_model_parallel():
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.deepep_hccl import clear_buffer_size
+
+        clear_buffer_size()
     vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
