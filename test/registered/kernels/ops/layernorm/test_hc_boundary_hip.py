@@ -5,12 +5,14 @@ import unittest
 import torch
 
 from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn, mhc_combine
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.kernels.mhc import hc_split_sinkhorn_torch
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
+# gfx942 takes the boundary with SGLANG_HIP_GFX942_MHC_BOUNDARY
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 HC, H = 4, 5120
@@ -55,6 +57,17 @@ def _boundary(*args, **kwargs):
 
 def _all_equal(a, b):
     return all((u is None and v is None) or torch.equal(u, v) for u, v in zip(a, b))
+
+
+def _assert_collapse(test, y, y_ref):
+    """y against mhc_combine: bitwise on gfx950. Elsewhere mhc_combine's `acc += pk * xv`
+    contracts into an FMA while the boundary keeps FMA contraction off, so an element may
+    land one bf16 ulp away."""
+    if is_gfx95_supported():
+        test.assertTrue(torch.equal(y, y_ref))
+        return
+    ulp = (y.view(torch.int16).int() - y_ref.view(torch.int16).int()).abs()
+    test.assertLessEqual(int(ulp.max()), 1)
 
 
 def _boundary_inputs(m, seed, hc_fn, hc_scale, hc_base):
@@ -113,7 +126,7 @@ class TestHcBoundaryFused(CustomTestCase):
             )
             # The collapse of the stored residual, as mhc_combine computes it.
             y_ref = mhc_combine(res_out.flatten(1), pre_prev, HC, torch.bfloat16)
-            self.assertTrue(torch.equal(y, y_ref))
+            _assert_collapse(self, y, y_ref)
             # Coefficients of the stored residual against fp64.
             ref = _ref_coefficients(res_out, self.hc_fn, self.hc_scale, self.hc_base)
             for got, want in zip((pre, post, comb), ref):
@@ -125,7 +138,7 @@ class TestHcBoundaryFused(CustomTestCase):
         res_out, y, pre, post, comb = self._run(None, residual, None, None, pre_prev)
         self.assertIsNone(res_out)
         y_ref = mhc_combine(residual.flatten(1), pre_prev, HC, torch.bfloat16)
-        self.assertTrue(torch.equal(y, y_ref))
+        _assert_collapse(self, y, y_ref)
         ref = _ref_coefficients(residual, self.hc_fn, self.hc_scale, self.hc_base)
         for got, want in zip((pre, post, comb), ref):
             self.assertLess((got - want).abs().max().item(), 1e-4)
