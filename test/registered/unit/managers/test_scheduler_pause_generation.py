@@ -34,6 +34,9 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import (
     InflightSteps,
 )
+from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
+    NewTokenRatioTracker,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.pool_stats_observer import PoolStats
 from sglang.srt.managers.scheduler_components.request_list import (
@@ -87,6 +90,19 @@ def _all_reduce_with_peer(ops, peer_queue_sizes, peer_pending):
             tensor.clamp_(min=peer_pending)
 
     return all_reduce
+
+
+NEW_TOKEN_RATIO_FLOOR = 0.098
+
+
+def _survivors(n: int, output_len: int, max_new_tokens: int):
+    return [
+        SimpleNamespace(
+            output_ids=[0] * output_len,
+            sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
+        )
+        for _ in range(n)
+    ]
 
 
 def _retirer() -> RequestRetirer:
@@ -314,7 +330,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.token_to_kv_pool_allocator.pools_share_memory = False
         scheduler.token_to_kv_pool_allocator.check_decode_capacity.return_value = False
         scheduler.tree_cache.req_to_token_pool.mamba_allocator = None
-        scheduler.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        scheduler.new_token_ratio_tracker = SimpleNamespace(current=1.0, min=0.0)
         scheduler.ipc_channels = MagicMock()
         scheduler.rust_server = None
         scheduler.output_streamer = MagicMock()
@@ -529,6 +545,45 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self._retract_by_kv_full(scheduler, req)
 
         self.assertEqual(frees, [("run", True)])
+
+    def _ratio_after_kv_full_retract(self, survivors, current: float) -> float:
+        """A KV-full retraction must not set the new-token ratio below its floor,
+        even when the survivors' max_new_tokens is close to the context length."""
+        scheduler = self._new_scheduler()
+        scheduler.token_to_kv_pool_allocator.available_size.return_value = 0
+        scheduler.tree_cache.req_to_token_pool.mamba_allocator = None
+        scheduler.metrics_reporter.enable_metrics = False
+        scheduler._add_request_to_queue = MagicMock()
+        scheduler.new_token_ratio_tracker = NewTokenRatioTracker(
+            init=0.7, min=NEW_TOKEN_RATIO_FLOOR, decay=0.001, current=current
+        )
+
+        batch = MagicMock()
+        batch.is_empty.return_value = False
+        batch.batch_size.return_value = len(survivors)
+        batch.check_decode_mem.return_value = False
+        estimate = NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
+            survivors
+        )
+        with patch(
+            "sglang.srt.managers.scheduler.retract_decode",
+            return_value=([MagicMock()], estimate, []),
+        ):
+            scheduler.update_running_batch(batch)
+        return scheduler.new_token_ratio_tracker.current
+
+    def test_unset_max_tokens_stops_at_the_floor(self):
+        # max_tokens unset: max_new_tokens is about context minus prompt.
+        survivors = _survivors(38, output_len=1500, max_new_tokens=130070)
+        ratio = self._ratio_after_kv_full_retract(survivors, current=0.5)
+        self.assertEqual(ratio, NEW_TOKEN_RATIO_FLOOR)
+
+    def test_a_higher_estimate_still_raises_the_ratio(self):
+        survivors = _survivors(38, output_len=1500, max_new_tokens=2048)
+        ratio = self._ratio_after_kv_full_retract(
+            survivors, current=NEW_TOKEN_RATIO_FLOOR
+        )
+        self.assertAlmostEqual(ratio, (1500 + 20) / 2048, places=3)
 
     def test_retraction_refused_while_any_rank_tracks_an_offload_copy(self):
         """Retraction must be refused on every rank while any rank still tracks a
