@@ -1911,6 +1911,7 @@ class Envs:
     # the tuned production path); the Triton path is bit-exact on DeepSeek-V3.2 e2e
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
+    # ROCm and XPU only: CUDA always runs the top-k v2 kernel for sparse-attention top-k.
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
     # Exactness of the top-k v2 kernel, compiled in once per process: 0 fast (an
     # overflowing threshold bin keeps an arbitrary subset; opt-in), 1 exact (values

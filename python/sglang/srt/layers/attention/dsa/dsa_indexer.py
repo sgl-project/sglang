@@ -2790,7 +2790,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             forward_batch.forward_mode.is_extend_without_speculative()
             or forward_batch.forward_mode.is_decode_or_idle()
         )
-        x_meta = x[0] if isinstance(x, tuple) else x
 
         # Fast path: only compute and store k cache, skip all q and weights ops.
         # num_tokens (graph contract) slices to the unpadded count.
@@ -2842,17 +2841,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if not return_indices:
             return None
 
-        # MLA: use dummy logits with topk kernel's fast path to generate indices
-        # When length <= 2048, naive_topk_cuda directly generates [0,1,...,length-1,-1,...]
-        seq_lens_expanded = metadata.get_seqlens_expanded()
-        # TODO(dark): replace the stupid transform with 1 kernel launch here
-        dummy_logits = torch.zeros(
-            seq_lens_expanded.shape[0],
-            self.index_topk,
-            dtype=torch.float32,
-            device=x_meta.device,
-        )
-        raw_topk_result = metadata.topk_transform(dummy_logits, self.index_topk)
+        # MLA: every row fits index_topk, so every key is selected.
+        raw_topk_result = metadata.trivial_topk(self.index_topk)
         if topk_result is not None:
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
