@@ -2255,6 +2255,91 @@ mod tests {
         rt.request_shutdown();
     }
 
+    /// The package sees the client's Responses request and stamps the final
+    /// reply once, even though the handler sends a chat request internally.
+    #[test]
+    fn http_layer_wraps_responses_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::Uri;
+        use axum::response::Response;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let layer: HttpLayer = Arc::new(move |app| {
+            let count = count.clone();
+            app.layer(axum::middleware::map_response(
+                move |uri: Uri, mut response: Response| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        response
+                            .headers_mut()
+                            .insert("x-request-path", uri.path().parse().unwrap());
+                        response
+                    }
+                },
+            ))
+        });
+        let dir = std::env::temp_dir().join(format!("responses-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            include_bytes!("../../testdata/special_token_tokenizer.json"),
+        )
+        .unwrap();
+        let (addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(addr, None);
+        cfg.server_args = Arc::new(ServerArgs {
+            skip_tokenizer_init: false,
+            tokenizer_path: dir.to_string_lossy().into_owned(),
+            chat_template: Some("chatml".into()),
+            served_model_name: "model".into(),
+            ..test_server_args()
+        });
+        let rt = start(cfg, Some(layer)).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        for (path, body, marker) in [
+            (
+                "/v1/responses",
+                r#"{"input":"a"}"#,
+                r#""object":"response""#,
+            ),
+            (
+                "/v1/responses",
+                r#"{"input":"a","stream":true}"#,
+                "event: response.completed",
+            ),
+            (
+                "/v1/chat/completions",
+                r#"{"model":"model","messages":[{"role":"user","content":"a"}]}"#,
+                r#""object":"chat.completion""#,
+            ),
+        ] {
+            let conn = send_http(addr, "POST", path, body);
+            let rid = next_scheduler_rid(&rt);
+            assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[1])));
+            let response = read_response(conn);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(response.contains(marker), "{response}");
+            assert!(
+                response.contains(&format!("x-request-path: {path}\r\n")),
+                "{response}"
+            );
+            assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+        }
+        // Validation can answer before any chat request is sent.
+        let refused = read_response(send_http(addr, "POST", "/v1/responses", "{"));
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        assert!(
+            refused.contains("x-request-path: /v1/responses\r\n"),
+            "{refused}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        rt.request_shutdown();
+    }
+
     /// `SGLANG_ENABLE_REQUEST_DECOMPRESSION` answers as Python's middleware
     /// does. A body tagged `x-body-compressed: zstd` reaches an embedding
     /// package's layer and every route decompressed, with the header dropped
