@@ -30,6 +30,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.parser.chat_parsing.response_parser import _schema_types
 
 logger = logging.getLogger(__name__)
 
@@ -950,6 +951,8 @@ class HunyuanDetector(BaseFormatDetector):
             return [StarFormat(content=self._arg_pair(None))]
         pairs = []
         for key, schema in properties.items():
+            # Unquoted text in a mixed string union can change type during parsing.
+            types = set(_schema_types(schema))
             value = xml._value_format(
                 schema, parameters, json_values=False, closers=self._structural_tokens
             )
@@ -957,6 +960,7 @@ class HunyuanDetector(BaseFormatDetector):
             literals = [key, *(xml._string_choices(schema) or [])]
             if (
                 value is None
+                or ("string" in types and len(types) > 1)
                 or key != key.strip()
                 or any(
                     token in text

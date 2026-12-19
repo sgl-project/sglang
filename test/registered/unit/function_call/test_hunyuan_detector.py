@@ -406,6 +406,11 @@ class TestHunyuanToolContracts(CustomTestCase):
             [_hy4_calls(valid, self.date)],
             [_hy4_calls(call) for call in invalid],
         )
+        search.function.parameters["properties"]["query"] = {
+            "type": ["string", "array"]
+        }
+        with self.assertRaisesRegex(ValueError, "Unsupported strict Hunyuan schema"):
+            self._grammar("auto")
 
     def test_bare_tool_call_non_streaming(self):
         call = "<tool_call>get_current_date<tool_sep></tool_call>"
