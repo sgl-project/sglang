@@ -246,6 +246,7 @@ class LlamaAttention(nn.Module):
             layer_id=layer_id,
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
     def forward_prepare_native(self, positions, hidden_states):
@@ -280,18 +281,16 @@ class LlamaAttention(nn.Module):
             or not hasattr(self.rotary_emb, "get_cos_sin_with_position")
             or forward_batch.forward_mode.is_extend()
         ):
-            q, k, v = self.forward_prepare_native(
-                positions=positions,
-                hidden_states=hidden_states,
-            )
+            qkv, _ = self.qkv_proj(hidden_states)
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            attn_output = self.attn(q, k, v, forward_batch, positions=positions)
         else:
             q, k, v = self.forward_prepare_npu(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-
-        attn_output = self.attn(q, k, v, forward_batch)
+            attn_output = self.attn(q, k, v, forward_batch)
         output, _ = self.o_proj(attn_output)
         return output
 
