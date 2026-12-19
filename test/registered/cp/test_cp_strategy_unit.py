@@ -606,6 +606,29 @@ class TestCPInterleaveStrategy(CustomTestCase):
             attn_cp_metadata=metadata,
         )
 
+    def test_interleave_moe_token_count_is_cached_scalar(self):
+        cp_size = 4
+        seq_lens = [10]
+        extend_seq_lens = [10]
+        strategy = InterleaveCPStrategy(cp_size=cp_size)
+        for rank in range(cp_size):
+            metadata = self._metadata_for_rank(
+                rank,
+                cp_size=cp_size,
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+            )
+            fb = self._forward_batch(metadata, extend_seq_lens)
+            with get_parallel().override(attn_cp_rank=rank, attn_cp_size=cp_size):
+                count = strategy.moe_num_token_non_padded(fb)
+            self.assertEqual(count.shape, torch.Size([]))
+            self.assertEqual(count.dtype, torch.int32)
+            self.assertEqual(
+                count.item(),
+                metadata.per_rank_actual_token[rank],
+            )
+            self.assertIs(count, strategy.moe_num_token_non_padded(fb))
+
     def _rank_tensors(self, x, *, cp_size, seq_lens, extend_seq_lens):
         per_rank = []
         metas = []
