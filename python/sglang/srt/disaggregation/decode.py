@@ -55,7 +55,11 @@ from sglang.srt.disaggregation.checksum import (
     is_health_check_req,
     page_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    KVTransferError,
+)
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCachePreallocMixin,
     DecodeHiCacheTransferMixin,
@@ -81,6 +85,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     get_pd_kv_layout,
     get_qsa_pending_state_indices,
+    is_abort_failure_reason,
     is_mla_backend,
     is_unadmitted_reject,
     kv_layout_signature,
@@ -3828,8 +3833,12 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     error_message += f" with exception {e}"
                     is_propagated = getattr(e, "is_from_another_rank", False)
                     failure_reason = getattr(e, "failure_reason", str(e))
+                # Type only a transfer error, which a caller may retry on
+                # another prefill; not a requested abort or a restore failure.
+                is_transfer_error = not is_abort_failure_reason(failure_reason)
                 if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
                     is_propagated = False
+                    is_transfer_error = False
                     failure_reason = "HiCache restore failed"
                     error_message += " (HiCache local restore failed on this rank)"
                 self._clean_hicache_prefetch_resources(decode_req)
@@ -3842,6 +3851,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.req,
                     error_message,
                     status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    err_type=KVTransferError.__name__ if is_transfer_error else None,
                 )
                 self.scheduler.output_streamer.stream_output(
                     [decode_req.req],
