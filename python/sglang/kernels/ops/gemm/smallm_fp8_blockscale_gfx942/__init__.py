@@ -48,7 +48,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     (M, K), N = x.shape, WQ.shape[0]
     max_m, t = SHAPES.get((N, K), (0, 1))
     if not (
-        M <= max_m
+        0 < M <= max_m
         and _fns.get((K, t)) is not False
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == torch.bfloat16

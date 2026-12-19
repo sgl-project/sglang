@@ -77,6 +77,11 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
             (x, wq.view(torch.float8_e4m3fn), ws),
             (x, wq, ws.t()),
             (_x(4, k, "randn"), wq[:1024], ws[:8]),
+            (
+                torch.empty(0, 1024, dtype=torch.bfloat16, device="cuda"),
+                wq[:128, :1024].contiguous(),
+                ws[:1, :8].contiguous(),
+            ),
         ):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, bad_ws))
         with mock.patch.dict(os.environ, OFF):
