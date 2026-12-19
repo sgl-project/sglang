@@ -328,6 +328,158 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
+_NPU_SCATTER_MAMBA_BLOCK_SIZE = 8192
+_NPU_SCATTER_CONV_BLOCK_SIZE = 4096
+_DEFAULT_NPU_VECTOR_CORES = 40
+
+
+def _npu_scatter_num_programs(device_index: int, total_work: int) -> int:
+    """Return a bounded persistent grid size matching Ascend vector cores."""
+    cores = get_device_core_count(device_index)
+    if not cores or cores <= 0:
+        try:
+            import triton.runtime.driver as triton_driver
+
+            target = triton_driver.active.get_current_target()
+            props = triton_driver.active.utils.get_device_properties(device_index)
+            cores = (
+                props.get("num_vectorcore")
+                if isinstance(props, dict) and target.backend == "npu"
+                else None
+            )
+        except (AttributeError, RuntimeError, TypeError):
+            cores = None
+    return min(total_work, int(cores) if cores and cores > 0 else _DEFAULT_NPU_VECTOR_CORES)
+
+
+@triton.jit
+def _fused_mamba_state_scatter_with_mask_npu_kernel(
+    src_ptr,
+    dst_ptr,
+    dst_indices_raw_ptr,
+    step_indices_raw_ptr,
+    src_indices_raw_ptr,
+    total_requests,
+    num_layers,
+    elem_per_entry: tl.constexpr,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    dst_layer_stride,
+    dst_req_stride,
+    src_req_size,
+    src_step_size,
+    dst_req_size,
+    NUM_BLOCKS_PER_ENTRY: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Persistent 1D scatter kernel for Ascend NPU.
+
+    Avoids Ascend's 65535 3D-grid cap and amortizes per-program launch overhead
+    across vector cores using wide contiguous vector bursts.
+    """
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    items_per_req = num_layers * NUM_BLOCKS_PER_ENTRY
+    total_work = total_requests * items_per_req
+    offs = tl.arange(0, BLOCK_SIZE)
+
+    for work in range(pid, total_work, num_programs):
+        req = work // items_per_req
+        rem = work - req * items_per_req
+        layer = (rem // NUM_BLOCKS_PER_ENTRY).to(tl.int64)
+        blk = (rem - (rem // NUM_BLOCKS_PER_ENTRY) * NUM_BLOCKS_PER_ENTRY).to(tl.int64)
+        step_idx = tl.load(step_indices_raw_ptr + req).to(tl.int64)
+        if step_idx >= 0:
+            dst_idx = tl.load(dst_indices_raw_ptr + req).to(tl.int64)
+            src_idx = tl.load(src_indices_raw_ptr + req).to(tl.int64)
+            if (
+                (dst_idx >= 0)
+                & (dst_idx < dst_req_size)
+                & (src_idx >= 0)
+                & (src_idx < src_req_size)
+                & (step_idx < src_step_size)
+            ):
+                e = blk * BLOCK_SIZE + offs
+                mask = e < elem_per_entry
+                src_offset = (
+                    layer * src_layer_stride
+                    + src_idx * src_req_stride
+                    + step_idx * src_step_stride
+                    + e
+                )
+                dst_offset = layer * dst_layer_stride + dst_idx * dst_req_stride + e
+                data = tl.load(src_ptr + src_offset, mask=mask)
+                tl.store(dst_ptr + dst_offset, data, mask=mask)
+
+
+@triton.jit
+def _fused_conv_window_scatter_with_mask_npu_kernel(
+    src_ptr,
+    dst_ptr,
+    dst_indices_raw_ptr,
+    step_indices_raw_ptr,
+    src_indices_raw_ptr,
+    total_requests,
+    num_layers,
+    elem_per_entry: tl.constexpr,
+    KM1: tl.constexpr,
+    src_layer_stride,
+    src_req_stride,
+    src_step_stride,
+    src_dim_stride,
+    src_win_stride,
+    dst_layer_stride,
+    dst_req_stride,
+    src_req_size,
+    src_step_size,
+    dst_req_size,
+    NUM_BLOCKS_PER_ENTRY: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    SRC_IS_ROW: tl.constexpr = False,
+):
+    """Persistent 1D conv-window scatter kernel for Ascend NPU."""
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    items_per_req = num_layers * NUM_BLOCKS_PER_ENTRY
+    total_work = total_requests * items_per_req
+    offs = tl.arange(0, BLOCK_SIZE)
+
+    for work in range(pid, total_work, num_programs):
+        req = work // items_per_req
+        rem = work - req * items_per_req
+        layer = (rem // NUM_BLOCKS_PER_ENTRY).to(tl.int64)
+        blk = (rem - (rem // NUM_BLOCKS_PER_ENTRY) * NUM_BLOCKS_PER_ENTRY).to(tl.int64)
+        step_idx = tl.load(step_indices_raw_ptr + req).to(tl.int64)
+        if step_idx >= 0:
+            dst_idx = tl.load(dst_indices_raw_ptr + req).to(tl.int64)
+            if SRC_IS_ROW:
+                src_idx = req.to(tl.int64)
+            else:
+                src_idx = tl.load(src_indices_raw_ptr + req).to(tl.int64)
+            if (
+                (dst_idx >= 0)
+                & (dst_idx < dst_req_size)
+                & (src_idx >= 0)
+                & (src_idx < src_req_size)
+                & (step_idx < src_step_size)
+            ):
+                e = blk * BLOCK_SIZE + offs
+                mask = e < elem_per_entry
+                d = e // KM1
+                w = e % KM1
+                src_off = (
+                    layer * src_layer_stride
+                    + src_idx * src_req_stride
+                    + step_idx * src_step_stride
+                    + d * src_dim_stride
+                    + w * src_win_stride
+                )
+                dst_off = layer * dst_layer_stride + dst_idx * dst_req_stride + e
+                data = tl.load(src_ptr + src_off, mask=mask, other=0.0)
+                tl.store(dst_ptr + dst_off, data, mask=mask)
+
+
 def _is_raw_index(indices: torch.Tensor | None) -> bool:
     return indices is None or (
         indices.ndim == 1
@@ -377,9 +529,9 @@ def fused_mamba_state_scatter_with_mask(
         raise ValueError(
             f"dst and src must be on the same device. {dst.device=} {src.device=}"
         )
-    if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
+    if dst.device.type not in ("cuda", "xpu", "npu") or dst.device != src.device:
         raise ValueError(
-            "fused_mamba_state_scatter_with_mask only supports CUDA/XPU tensors."
+            "fused_mamba_state_scatter_with_mask only supports CUDA/XPU/NPU tensors."
         )
     if dst.ndim < 2 or src.ndim < 3:
         raise ValueError(f"Unexpected tensor ranks: {dst.ndim=} {src.ndim=}")
@@ -422,6 +574,33 @@ def fused_mamba_state_scatter_with_mask(
 
     _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
     _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
+
+    if dst.device.type == "npu":
+        block_size = _NPU_SCATTER_MAMBA_BLOCK_SIZE
+        num_blocks = triton.cdiv(elem_per_entry, block_size)
+        total_work = total_requests * num_layers * num_blocks
+        grid = (_npu_scatter_num_programs(dst.device.index or 0, total_work),)
+        _fused_mamba_state_scatter_with_mask_npu_kernel[grid](
+            src,
+            dst,
+            dst_indices_raw,
+            step_indices_raw,
+            src_indices_raw,
+            total_requests,
+            num_layers,
+            elem_per_entry,
+            src_layer_stride,
+            src_req_stride,
+            src_step_stride,
+            dst_layer_stride,
+            dst_req_stride,
+            src_req_size,
+            src_step_size,
+            dst_req_size,
+            NUM_BLOCKS_PER_ENTRY=num_blocks,
+            BLOCK_SIZE=block_size,
+        )
+        return
 
     # Block size for copying elements
     BLOCK_SIZE = 1024
@@ -551,10 +730,10 @@ def fused_conv_window_scatter_with_mask(
     if total_requests == 0 or dst.numel() == 0:
         return
 
-    if not (dst.is_cuda or dst.is_xpu) or dst.device != src.device:
+    if dst.device.type not in ("cuda", "xpu", "npu") or dst.device != src.device:
         raise ValueError(
             "fused_conv_window_scatter_with_mask requires dst and src to be "
-            f"CUDA/XPU tensors on the same device ({dst.device=}, {src.device=})."
+            f"CUDA/XPU/NPU tensors on the same device ({dst.device=}, {src.device=})."
         )
     if dst.ndim != 4 or src.ndim != 5:
         raise ValueError(f"Unexpected ranks: {dst.ndim=} (want 4) {src.ndim=} (want 5)")
@@ -603,6 +782,37 @@ def fused_conv_window_scatter_with_mask(
         dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
         step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
         src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+
+    if dst.device.type == "npu":
+        block_size = _NPU_SCATTER_CONV_BLOCK_SIZE
+        num_blocks = triton.cdiv(elem_per_entry, block_size)
+        total_work = total_requests * num_layers * num_blocks
+        grid = (_npu_scatter_num_programs(dst.device.index or 0, total_work),)
+        _fused_conv_window_scatter_with_mask_npu_kernel[grid](
+            src,
+            dst,
+            dst_indices_raw,
+            step_indices_raw,
+            src_indices_raw,
+            total_requests,
+            num_layers,
+            elem_per_entry,
+            km1,
+            src.stride(0),
+            src.stride(1),
+            src.stride(2),
+            src.stride(3),
+            src.stride(4),
+            dst.stride(0),
+            dst.stride(1),
+            src_req_size,
+            src_step_size,
+            dst_req_size,
+            NUM_BLOCKS_PER_ENTRY=num_blocks,
+            BLOCK_SIZE=block_size,
+            SRC_IS_ROW=src_is_row,
+        )
+        return
 
     BLOCK_SIZE = 1024
     grid = (total_requests, num_layers, triton.cdiv(elem_per_entry, BLOCK_SIZE))
@@ -918,7 +1128,11 @@ def scatter_conv_windows_after_mtp_verify(
         return
     if mamba_track_indices is not None:
         assert mamba_steps_to_track is not None
-    if src_indices_raw is None and _conv_multi_eligible(pairs):
+    if (
+        src_indices_raw is None
+        and pairs[0][0].device.type != "npu"
+        and _conv_multi_eligible(pairs)
+    ):
         fused_conv_window_scatter_multi(
             pairs,
             state_indices_tensor,

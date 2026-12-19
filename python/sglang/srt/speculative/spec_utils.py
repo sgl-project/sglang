@@ -464,13 +464,13 @@ def fill_draft_window_rail(
 
 
 def record_stream_each(tensors, stream):
-    """Call record_stream(stream) on each cuda tensor in `tensors`, skipping
-    non-tensor / non-cuda entries. Tells the caching allocator that the
-    tensors are also used on `stream`, so memory is not recycled while
-    queued work is still in flight after Python refs drop.
+    """Call record_stream(stream) on each accelerator tensor in `tensors`, skipping
+    non-tensor / CPU entries. Tells the caching allocator that the tensors are
+    also used on `stream`, so memory is not recycled while queued work is still
+    in flight after Python refs drop.
     """
     for t in tensors:
-        if isinstance(t, torch.Tensor) and t.is_cuda:
+        if isinstance(t, torch.Tensor) and (t.is_cuda or t.device.type == "npu"):
             t.record_stream(stream)
 
 
@@ -1008,7 +1008,7 @@ def _verify_commit_step_indices(
     mamba-track interval-crossing step (-1 = no crossing; None when tracking
     is off)."""
     bs = accept_lens.shape[0]
-    if accept_index.is_cuda:
+    if accept_index.is_cuda or accept_index.device.type == "npu":
         from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
             fused_commit_track_indices,
         )
