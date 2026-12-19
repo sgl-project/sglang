@@ -136,6 +136,34 @@ def _route_preproject_epilogue(
 
 
 @triton.jit
+def _router_split_sum(ptr, rmask, STRIDE, SK: tl.constexpr):
+    """Sum over the SK split-K partials ``ptr + s * STRIDE`` of router logits in the order of a tl.sum over a
+    [SK, 256] tile on 4 warps (split s paired with s + SK / 2 first), written out elementwise so the result does not
+    depend on the caller's layout."""
+    p0 = tl.load(ptr, rmask, other=0)
+    if SK == 1:
+        total = p0
+    elif SK == 2:
+        total = p0 + tl.load(ptr + STRIDE, rmask, other=0)
+    elif SK == 4:
+        p1 = tl.load(ptr + STRIDE, rmask, other=0)
+        p2 = tl.load(ptr + 2 * STRIDE, rmask, other=0)
+        p3 = tl.load(ptr + 3 * STRIDE, rmask, other=0)
+        total = (p0 + p2) + (p1 + p3)
+    else:
+        tl.static_assert(SK == 8)
+        p1 = tl.load(ptr + STRIDE, rmask, other=0)
+        p2 = tl.load(ptr + 2 * STRIDE, rmask, other=0)
+        p3 = tl.load(ptr + 3 * STRIDE, rmask, other=0)
+        p4 = tl.load(ptr + 4 * STRIDE, rmask, other=0)
+        p5 = tl.load(ptr + 5 * STRIDE, rmask, other=0)
+        p6 = tl.load(ptr + 6 * STRIDE, rmask, other=0)
+        p7 = tl.load(ptr + 7 * STRIDE, rmask, other=0)
+        total = ((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))
+    return total
+
+
+@triton.jit
 def _joint_epilogue(
     P,
     BIAS,
@@ -154,31 +182,44 @@ def _joint_epilogue(
     EPS: tl.constexpr,
     QUANT: tl.constexpr,
     FP8: tl.constexpr,
+    RW: tl.constexpr,
 ):
+    # Programs [0, ceil(M / RW)) route RW rows each, one row per wave (RW = num_warps): the top-8 loop's reductions
+    # stay inside a wave (DPP, no cross-wave LDS round trips), which made the one-row-per-program routing the
+    # epilogue's critical path. The logits are summed in the order the [SK, 256] tl.sum used, and every step past
+    # them is exact, so ids and scores are unchanged. The remaining M programs normalize one pooled row each.
     pid = tl.program_id(0)
+    ROUTERS: tl.constexpr = (M + RW - 1) // RW
     s = tl.arange(0, SK)
-    if pid < M:
+    if pid < ROUTERS:
+        m = pid * RW + tl.arange(0, RW)
         n = tl.arange(0, 256)
-        high = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4096 + n[None, :])
-        low = tl.load(P + s[:, None] * M * 4608 + pid * 4608 + 4352 + n[None, :])
-        logits = tl.sum(high, axis=0) + tl.sum(low, axis=0)
+        rmask = (m < M)[:, None]
+        base = P + m[:, None] * 4608 + n[None, :]
+        logits = _router_split_sum(base + 4096, rmask, M * 4608, SK) + _router_split_sum(
+            base + 4352, rmask, M * 4608, SK
+        )
         scores = tl.sigmoid(logits * MULT)
-        biased = scores + tl.load(BIAS + n)
-        slots = tl.arange(0, 8)
-        ids = tl.full((8,), 0, tl.int32)
-        selected = tl.full((8,), 0, tl.float32)
-        denominator = tl.full((), 0, tl.float32)
+        biased = scores + tl.load(BIAS + n)[None, :]
+        slots = tl.arange(0, 8)[None, :]
+        ids = tl.full((RW, 8), 0, tl.int32)
+        selected = tl.full((RW, 8), 0, tl.float32)
+        denominator = tl.full((RW,), 0, tl.float32)
         for j in tl.static_range(8):
-            idx = tl.argmax(biased, axis=0)
-            score = tl.sum(tl.where(n == idx, scores, 0), axis=0)
+            # tl.argmax (first maximum) as max + min index, two single-operand reductions; equal for non-NaN rows.
+            best = tl.max(biased, axis=1)
+            idx = tl.min(tl.where(biased == best[:, None], n[None, :], 256), axis=1)
+            hit = n[None, :] == idx[:, None]
+            score = tl.sum(tl.where(hit, scores, 0), axis=1)
             denominator += score
-            biased = tl.where(n == idx, -float("inf"), biased)
-            ids = tl.where(slots == j, idx, ids)
-            selected = tl.where(slots == j, score, selected)
-        tl.store(IDS + pid * 8 + slots, ids)
-        tl.store(SCORES + pid * 8 + slots, selected * (SCALE / (denominator + 1e-15)))
+            biased = tl.where(hit, -float("inf"), biased)
+            ids = tl.where(slots == j, idx[:, None], ids)
+            selected = tl.where(slots == j, score[:, None], selected)
+        out = m[:, None] * 8 + slots
+        tl.store(IDS + out, ids, rmask)
+        tl.store(SCORES + out, selected * (SCALE / (denominator + 1e-15))[:, None], rmask)
     else:
-        row = pid - M
+        row = pid - ROUTERS
         dn = tl.arange(0, 4096)
         partial = tl.load(P + s[:, None] * M * 4608 + row * 4608 + dn[None, :])
         value = tl.sum(partial, axis=0)
@@ -394,7 +435,8 @@ def joint_router_pooler_topk(
     return _joint_finish(partial, sk, m, bias, norm, multiplier, scale, eps, quant_out)
 
 
-# Warps per epilogue program; one program sums a 4096-wide row over SK partials (64 KB at SK 4).
+# Warps per epilogue program: a pooler program sums a 4096-wide row over SK partials (64 KB at SK 4), a router
+# program routes this many rows (one per wave).
 JOINT_EPILOGUE_WARPS = 4
 
 
@@ -403,11 +445,12 @@ def _joint_finish(
 ):
     """The shared epilogue over the joint partials ``[SK, M, 4608]``; ``fp8_scales`` = (row activation scales,
     pooler channel scales) when the pooler tiles came from the FP8 GEMM."""
-    assert partial.dtype == torch.float32 and sk & (sk - 1) == 0
+    assert partial.dtype == torch.float32 and sk in (1, 2, 4, 8)
     scores = torch.empty((m, 8), device=partial.device, dtype=torch.float32)
     ids = torch.empty((m, 8), device=partial.device, dtype=torch.int32)
     expert_input = torch.empty((m, 4096), device=partial.device, dtype=torch.bfloat16)
-    _joint_epilogue[(2 * m,)](
+    rw = JOINT_EPILOGUE_WARPS
+    _joint_epilogue[(triton.cdiv(m, rw) + m,)](
         partial,
         bias,
         norm,
@@ -423,7 +466,8 @@ def _joint_finish(
         eps,
         quant_out is not None,
         fp8_scales is not None,
-        num_warps=JOINT_EPILOGUE_WARPS,
+        rw,
+        num_warps=rw,
     )
     return scores, ids, expert_input
 
