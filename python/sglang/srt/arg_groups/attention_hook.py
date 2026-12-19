@@ -783,9 +783,13 @@ def handle_deterministic_inference(server_args: Any):
 
         attention_backend = resolved_view(server_args).attention_backend
         if is_deepseek_model:
-            if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+            supported_mla_backends = [
+                *RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
+                "dsa",
+            ]
+            if attention_backend not in supported_mla_backends:
                 raise ValueError(
-                    f"Currently only {RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
+                    f"Currently only {supported_mla_backends} attention backends are supported for deterministic inference with absorbed-MLA models. But you're using {attention_backend}."
                 )
             if attention_backend == "fa4" and not get_platform().is_sm100_or_sm110:
                 raise ValueError(

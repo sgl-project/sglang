@@ -177,6 +177,7 @@ DFLASH_MLA_ONLY_DRAFT_BACKENDS = ("cutedsl_mla", "trtllm_mla")
 
 DETERMINISTIC_ATTENTION_BACKEND_CHOICES = [
     "ascend",
+    "dsa",
     "fa3",
     "fa4",
     "flashinfer",
