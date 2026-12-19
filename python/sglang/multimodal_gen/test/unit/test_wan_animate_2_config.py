@@ -6,12 +6,15 @@ No models, GPU, or network: the registry detector tests patch
 ``maybe_download_model_index``; stages run with stand-in encoders.
 """
 
+import contextlib
+import io
 import logging
 import math
 import os
 from dataclasses import fields, replace
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -1338,14 +1341,18 @@ def _extract_with_fake_reader(monkeypatch, *, sample_rate, samples=None, error=N
     import sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_animate_2.audio as mod
 
     reader_calls: list[tuple] = []
+    video = io.BytesIO(b"drv")
 
-    def fake_decode(path, *, target_sr, mono):
-        reader_calls.append((path, target_sr, mono))
+    def fake_decode(source, *, target_sr, mono):
+        reader_calls.append((source.read(), target_sr, mono))
         if error is not None:
             raise error
         return samples
 
-    monkeypatch.setattr(mod, "_audio_track_sample_rate", lambda path: sample_rate)
+    monkeypatch.setattr(
+        mod, "open_video_source", lambda path: contextlib.nullcontext(video)
+    )
+    monkeypatch.setattr(mod, "_audio_track_sample_rate", lambda source: sample_rate)
     monkeypatch.setattr(mod, "decode_audio_container", fake_decode)
     logs = {"info": [], "warning": [], "no_audio_track": []}
     result = mod.extract_reference_video_audio(
@@ -1363,7 +1370,7 @@ def test_extracted_audio_is_batched_channels_first_at_the_native_rate(monkeypatc
     (audio, sample_rate), logs, reader_calls = _extract_with_fake_reader(
         monkeypatch, sample_rate=48000, samples=samples
     )
-    assert reader_calls == [("drv.mp4", 48000, False)]
+    assert reader_calls == [(b"drv", 48000, False)]
     assert sample_rate == 48000
     assert audio.shape == (1, 2, 480) and audio.dtype == torch.float32
     assert audio.is_contiguous()
@@ -1403,9 +1410,12 @@ def test_reader_failures_warn_with_the_reader_message(monkeypatch):
 def test_missing_reader_dependency_warns_instead_of_raising(monkeypatch):
     import sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_animate_2.audio as mod
 
-    def probe(path):
+    def probe(source):
         raise ImportError("No module named 'av'")
 
+    monkeypatch.setattr(
+        mod, "open_video_source", lambda path: contextlib.nullcontext(io.BytesIO())
+    )
     monkeypatch.setattr(mod, "_audio_track_sample_rate", probe)
     warnings: list[str] = []
     result = mod.extract_reference_video_audio(
@@ -1758,13 +1768,27 @@ def test_reference_video_url_uses_native_media_loading(tmp_path):
     expected = read_reference_video_frames(str(path), 8)
     assert expected.shape == (2, 32, 64, 3)
     with patch(
-        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages."
-        "wan_animate_2.preprocess.get_video_bytes",
-        return_value=path.read_bytes(),
+        "sglang.multimodal_gen.runtime.utils.vision.download_video_to_stream",
+        side_effect=lambda _, output: output.write(path.read_bytes()),
     ) as download:
         actual = read_reference_video_frames("https://example.com/reference.mp4", 8)
-    download.assert_called_once_with("https://example.com/reference.mp4")
+    download.assert_called_once()
+    assert download.call_args.args[0] == "https://example.com/reference.mp4"
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_reference_video_ffmpeg_protocol_string_is_never_opened():
+    payload = "subfile,,start,0,end,99,,:http:169.254.169.254/latest"
+    reader = MagicMock()
+    fake_decord = SimpleNamespace(VideoReader=reader)
+    with (
+        patch.dict("sys.modules", {"decord": fake_decord, "decord2": fake_decord}),
+        patch("av.open") as av_open,
+        pytest.raises(ValueError),
+    ):
+        read_reference_video_frames(payload, 8)
+    reader.assert_not_called()
+    av_open.assert_not_called()
 
 
 class _StubVae:
@@ -1826,6 +1850,37 @@ def test_server_warmup_request_denoises_one_clip_of_a_synthetic_driving_video(tm
     assert _single_clip_schedule(inputs) == [inputs.clip_len]
     # The synthetic driving video is silent, so warmup must not decode audio for it.
     assert inputs.enable_audio is False
+
+
+def test_representative_media_warmup_matches_served_attention_grids(tmp_path):
+    from PIL import Image
+
+    fixtures = Path(__file__).resolve().parents[1] / "server/fixtures/wan_animate"
+    args = _server_args(str(tmp_path))
+    args.warmup_sampling_params = {
+        "image_path": str(fixtures / "reference.png"),
+        "video_path": str(fixtures / "driving.mp4"),
+        "clip_len": 37,
+        "enable_audio": False,
+    }
+    with patch(
+        "sglang.multimodal_gen.runtime.warmup_request_builder.get_pipeline_config_classes",
+        return_value=(Wan_Animate_2_14B_Config, Wan_Animate_2_14B_SamplingParam),
+    ):
+        (req,) = build_warmup_reqs(
+            args, warmup_resolutions=["576x1024"], server_based_warmup=True
+        )
+    inputs = _WanAnimate2Inputs.from_request(req)
+    with Image.open(inputs.reference_image_path) as image:
+        reference = np.asarray(image.convert("RGB"))
+    frames = read_reference_video_frames(inputs.reference_video_path, inputs.fps)
+    assert len(frames) == 24
+    assert inputs.clip_len == 37
+    assert inputs.num_inference_steps == SERVER_WARMUP_VIDEO_STEPS
+    area = inputs.width * inputs.height
+    assert resize_by_area(reference, area)[0].shape[:2] == (1024, 576)
+    assert resize_by_area(frames[0], area)[0].shape[:2] == (1008, 576)
+    assert not list(tmp_path.iterdir())
 
 
 def test_warmup_requests_with_different_clip_lengths_keep_separate_driving_videos(

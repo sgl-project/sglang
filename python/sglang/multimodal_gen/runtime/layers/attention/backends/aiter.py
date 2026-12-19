@@ -23,10 +23,18 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
+    USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
 
 logger = logging.getLogger(__name__)
+
+if USE_AITER_GFX1250:
+    # The BSHD entry point aiter.flash_attn_func itself dispatches to on gfx1250,
+    # called directly for its out= parameter, which flash_attn_func does not
+    # forward. Imported behind the arch gate so no other GPU pays for a FlyDSL
+    # module it never calls, or fails here on an aiter that predates it.
+    from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd
 
 _use_fp8_attn = os.environ.get("SGLANG_DIFFUSION_AITER_FP8_ATTN", "0") == "1"
 _fp8_dtype = torch.float8_e4m3fn
@@ -254,6 +262,11 @@ def _load_mha_v4():
 
 
 _MHA_V4 = _load_mha_v4()
+# SGLANG_ROCM_MHA_V4=1 is set on the serve command line by whoever wants MHA v4 for
+# BF16 head-dim-128 dense attention on ROCm (Wan2.2 A14B). It is off by default
+# because its output differs from fmha v3 at BF16 rounding, and a 40-step Wan2.2 run
+# has not matched the default path yet.
+_ROCM_MHA_V4_ENABLED = os.environ.get("SGLANG_ROCM_MHA_V4", "0") == "1"
 
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
@@ -274,8 +287,13 @@ def _num_cus(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _tail_split_rows(rows: int, heads: int, device: torch.device) -> int | None:
+def _tail_split_rows(
+    rows: int, heads: int, head_dim: int, device: torch.device
+) -> int | None:
     """Query rows of the full waves when the last wave is mostly idle, else None."""
+    # _lse_merge_kernel spans the head dim with one tl.arange
+    if head_dim & (head_dim - 1):
+        return None
     cus = _num_cus(device.index)
     waves, rem = divmod(heads * -(-rows // _TILE_ROWS), cus)
     if not 0 < waves <= _TAIL_MAX_WAVES or rem == 0 or rem > _TAIL_MAX_TILES:
@@ -570,6 +588,17 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            _ROCM_MHA_V4_ENABLED
+            and _MHA_V4 is not None
+            and not return_lse
+            and not self.causal
+            and self.dropout_p == 0.0
+            and query.dtype == torch.bfloat16
+            and query.shape[-1] == 128
+            and key.shape[2] == query.shape[2]
+        ):
+            return _flash(query, key, value, self.softmax_scale)
         output = aiter.flash_attn_func(
             query,
             key,
@@ -592,6 +621,40 @@ class AITerImpl(AttentionImpl):
         return self._forward_bf16(query, key, value)
 
     @torch.compiler.disable
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: AttentionMetadata = None,
+    ) -> bool:
+        # The FlyDSL BSHD kernel writes its epilogue through any token stride.
+        # Same arguments as _forward_bf16, which reaches it through
+        # aiter.flash_attn_func, so the result is unchanged.
+        if not USE_AITER_GFX1250 or _use_fp8_attn:
+            return False
+        if query.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if out is None:
+            return True
+        if out.dtype != query.dtype:
+            return False
+        return (
+            flydsl_flash_attn_batch_fwd(
+                query,
+                key,
+                value,
+                causal=self.causal,
+                dropout_p=self.dropout_p,
+                return_lse=False,
+                return_attn_probs=False,
+                out=out,
+            )
+            is not None
+        )
+
+    @torch.compiler.disable
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -603,9 +666,9 @@ class AITerImpl(AttentionImpl):
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         used = None
-        # gfx950 only: the batch kernels and the key split were measured there;
-        # other architectures keep the varlen kernel
-        if USE_AITER_GFX95 and cu_seqlens_host is not None:
+        # gfx942 and gfx950 only: the batch kernels and the key split were
+        # measured there; other architectures keep the varlen kernel
+        if (USE_AITER_GFX942 or USE_AITER_GFX95) and cu_seqlens_host is not None:
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:
@@ -630,7 +693,9 @@ class AITerImpl(AttentionImpl):
                     causal=self.causal,
                     how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
                 )[0]
-            elif full_rows := _tail_split_rows(used, query.shape[1], query.device):
+            elif full_rows := _tail_split_rows(
+                used, query.shape[1], value.shape[-1], query.device
+            ):
                 output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
                 _tail_split_attention(
                     q, k, v, self.softmax_scale, output[:used], full_rows

@@ -13,6 +13,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -21,11 +22,17 @@ import numpy as np
 import openai
 import pytest
 import requests
+from filelock import FileLock, Timeout
 from openai import OpenAI
+from PIL import ImageOps
 
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    failure_locations,
+    init_logger,
+)
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
+from sglang.multimodal_gen.runtime.utils.vision import load_image
 from sglang.multimodal_gen.test.server.realtime_consistency import (
     RealtimeChunkStats,
     pop_realtime_e2e_ms,
@@ -77,12 +84,13 @@ from sglang.multimodal_gen.test.test_utils import (
     get_dynamic_server_port,
     gt_exists,
     image_bytes_to_numpy,
-    is_in_ci,
     load_action_consistency_gt,
     load_audio_consistency_gt,
     load_consistency_gt,
     save_audio_gt_artifact,
     save_consistency_failure_artifact,
+    save_failed_generation,
+    save_generated_artifact_images,
     save_missing_consistency_gt_artifact,
     wait_for_req_perf_record,
 )
@@ -140,8 +148,43 @@ def _key_frame_distances(
     return mean_abs_diffs, psnrs
 
 
+@contextmanager
+def _server_start_slot():
+    """Bound overlapping H100 server starts on runners sharing a host cache."""
+    cache = os.environ.get("SGLANG_DIFFUSION_CACHE_ROOT")
+    if not cache or os.environ.get("SUITE") != "base-b-diffusion-test-1-gpu-large":
+        yield
+        return
+
+    # Leave three of the four normal partitions free to load concurrently.
+    # The cache is a host mount; process exit releases the lock even on failure.
+    slots = [FileLock(Path(cache) / f"ci-start-{i}.lock") for i in range(3)]
+    start = time.monotonic()
+    while True:
+        for slot in slots:
+            try:
+                lease = slot.acquire(blocking=False)
+            except Timeout:
+                continue
+            with lease:
+                waited = time.monotonic() - start
+                if waited >= 0.25:
+                    logger.info("Waited %.1fs for a server startup slot", waited)
+                yield
+            return
+        if time.monotonic() - start > 120:
+            logger.warning(
+                "Server startup slots busy for 120s; proceeding without a slot"
+            )
+            yield
+            return
+        time.sleep(0.25)
+
+
 @pytest.fixture
-def diffusion_server(case: DiffusionTestCase) -> ServerContext:
+def diffusion_server(
+    case: DiffusionTestCase, request: pytest.FixtureRequest
+) -> ServerContext:
     """Start a diffusion server for a single case and tear it down afterwards."""
     _fixture_start_time = time.perf_counter()
     server_args = case.server_args
@@ -162,9 +205,6 @@ def diffusion_server(case: DiffusionTestCase) -> ServerContext:
     default_port = get_dynamic_server_port()
     port = int(os.environ.get("SGLANG_TEST_SERVER_PORT", default_port))
     extra_args = "--model-type diffusion"
-    if is_in_ci():
-        # Capture the seed for reproducibility without emitting prompt text.
-        extra_args += " --log-requests --log-requests-level 1"
     if overrides := os.environ.get("SGLANG_TEST_SERVE_ARGS"):
         extra_args += f" {overrides}"
 
@@ -227,6 +267,19 @@ def diffusion_server(case: DiffusionTestCase) -> ServerContext:
         server_args.num_gpus,
     )
 
+    scenario = BASELINE_CONFIG.scenarios.get(case.id)
+    sampler = None
+    if (
+        current_platform.is_cuda()
+        and scenario
+        and scenario.min_free_vram_mb is not None
+    ):
+        from sglang.multimodal_gen.test.server.common.gpu_headroom import (
+            GpuHeadroomSampler,
+        )
+
+        sampler = GpuHeadroomSampler(extra_args, env_vars)
+        request.addfinalizer(sampler.close)
     manager = ServerManager(
         model=server_args.model_path,
         port=port,
@@ -235,7 +288,10 @@ def diffusion_server(case: DiffusionTestCase) -> ServerContext:
         env_vars=env_vars,
     )
     try:
-        ctx = manager.start()
+        # admission is scheduling time, not part of the server's load measurement
+        with _server_start_slot():
+            ctx = manager.start()
+        ctx.headroom_sampler = sampler
     except (RuntimeError, TimeoutError) as exc:
         # Auto-skip when the installed diffusers version lacks the required
         # pipeline class.  This avoids hard failures when a model needs a
@@ -400,6 +456,9 @@ class DiffusionServerBase:
             ctx, case_id, generate_fn, client
         )
 
+        logger.info(
+            "Generated output for %s: request=%s, bytes=%d", case_id, rid, len(content)
+        )
         if not collect_perf:
             return None, content
 
@@ -460,6 +519,12 @@ class DiffusionServerBase:
 
         summary = validator.collect_metrics(perf_record)
         summary.load_time_ms = ctx.load_time_ms
+        if (
+            scenario
+            and scenario.min_free_vram_mb is not None
+            and current_platform.is_cuda()
+        ):
+            summary.min_free_vram_by_gpu_mb = ctx.minimum_free_vram()
         self._record_performance_result(case, summary, request_index)
         self._print_performance_log(case, summary, scenario)
 
@@ -559,6 +624,12 @@ class DiffusionServerBase:
             summary.e2e_ms = e2e_ms
 
         summary.load_time_ms = ctx.load_time_ms
+        if (
+            scenario
+            and scenario.min_free_vram_mb is not None
+            and current_platform.is_cuda()
+        ):
+            summary.min_free_vram_by_gpu_mb = ctx.minimum_free_vram()
         self._record_performance_result(case, summary, request_index)
         self._print_performance_log(case, summary, scenario)
         if os.environ.get("SGLANG_GEN_BASELINE", "0") == "1":
@@ -636,7 +707,8 @@ class DiffusionServerBase:
             "modality": case.server_args.modality,
             "e2e_ms": summary.e2e_ms,
             "load_time_ms": summary.load_time_ms,
-            "load_inclusive_e2e_ms": summary.load_time_ms + summary.e2e_ms,
+            "min_free_vram_mb": summary.min_free_vram_mb,
+            "min_free_vram_by_gpu_mb": summary.min_free_vram_by_gpu_mb,
             "avg_denoise_ms": summary.avg_denoise_ms,
             "median_denoise_ms": summary.median_denoise_ms,
             "load_peak_vram_mb": summary.load_peak_vram_mb,
@@ -672,7 +744,6 @@ class DiffusionServerBase:
             (
                 f"  e2e={summary.e2e_ms:.2f}ms, "
                 f"load={summary.load_time_ms:.2f}ms, "
-                f"load_inclusive_e2e={summary.load_time_ms + summary.e2e_ms:.2f}ms, "
                 f"avg_denoise={summary.avg_denoise_ms:.2f}ms, "
                 f"median_denoise={summary.median_denoise_ms:.2f}ms, "
                 f"load_peak_vram={summary.load_peak_vram_mb:.0f}MiB, "
@@ -698,6 +769,11 @@ class DiffusionServerBase:
                 f"load={scenario.load_peak_vram_mb:.0f}MiB, "
                 f"runtime={scenario.runtime_peak_vram_mb:.0f}MiB"
             )
+        if summary.min_free_vram_mb:
+            lines.append(
+                f"  minimum free memory per GPU (MiB): {summary.min_free_vram_by_gpu_mb}"
+            )
+            lines.append(f"  minimum free GPU memory (MiB): {summary.min_free_vram_mb}")
         if summary.stage_metrics:
             stages = ", ".join(
                 f"{name}={duration:.2f}ms"
@@ -785,6 +861,8 @@ class DiffusionServerBase:
         existing = BASELINE_CONFIG.scenarios.get(case.id)
         if existing is not None and existing.timing_tolerance is not None:
             baseline["timing_tolerance"] = existing.timing_tolerance
+        if existing is not None and existing.min_free_vram_mb is not None:
+            baseline["min_free_vram_mb"] = existing.min_free_vram_mb
 
         # Video-specific metrics
         if case.server_args.modality == "video":
@@ -910,12 +988,30 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         else:
             output_frames = [image_bytes_to_numpy(content)]
 
-        result = compare_with_gt(
-            output_frames=output_frames,
-            gt_data=gt_data,
-            thresholds=thresholds,
-            case_id=case.id,
-        )
+        try:
+            result = compare_with_gt(
+                output_frames=output_frames,
+                gt_data=gt_data,
+                thresholds=thresholds,
+                case_id=case.id,
+            )
+        except ValueError:
+            # A shape or frame count mismatch can fail before metrics exist.
+            artifact_dir = os.environ.get("SGLANG_DIFFUSION_ARTIFACT_DIR")
+            if artifact_dir:
+                try:
+                    paths = save_generated_artifact_images(
+                        out_dir=Path(artifact_dir) / "consistency_failures",
+                        case_id=case.id,
+                        num_gpus=num_gpus,
+                        output_frames=output_frames,
+                        is_video=is_video,
+                        output_format="png",
+                    )
+                    logger.info("Generated frames in consistency_failures: %s", paths)
+                except (OSError, ValueError):
+                    logger.exception("Could not save generated frames for %s", case.id)
+            raise
 
         if not result.passed:
             failed_frames = []
@@ -1673,7 +1769,15 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             return
 
         prompt = case.sampling_params.prompt or "test"
-        payload = {"prompt": prompt, "input_reference": "dummy"}
+        # Use a valid inline image so this checks model capability after media validation.
+        payload = {
+            "prompt": prompt,
+            "input_reference": (
+                "data:image/png;base64,"
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg"
+                "YGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+            ),
+        }
         if case.sampling_params.output_size:
             payload["size"] = case.sampling_params.output_size
 
@@ -1740,7 +1844,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 failures.append(f"[{label}] Required request skipped: {exc}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             except (Exception, pytest.fail.Exception) as exc:
-                failures.append(f"[{label}] {exc}")
+                failures.append(f"[{label}] {exc}\n{failure_locations(exc)}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             else:
                 _print_case_log_separator(case.id, f"PASSED {label}")
@@ -1781,6 +1885,9 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     self._test_diffusion_request(case, diffusion_server, request_index)
             except PerformanceValidationError as exc:
                 _print_case_log_separator(case.id, f"FAILED {label}")
+                if failures:
+                    failures.append(f"[{label}] {exc}")
+                    break
                 raise PerformanceValidationError(f"[{label}] {exc}") from exc
             except pytest.skip.Exception as exc:
                 if request_index == 1:
@@ -1789,7 +1896,7 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 _print_case_log_separator(case.id, f"FAILED {label}")
                 break
             except (Exception, pytest.fail.Exception) as exc:
-                failures.append(f"[{label}] {exc}")
+                failures.append(f"[{label}] {exc}\n{failure_locations(exc)}")
                 _print_case_log_separator(case.id, f"FAILED {label}")
             else:
                 _print_case_log_separator(case.id, f"PASSED {label}")
@@ -1815,7 +1922,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         if os.environ.get("SGLANG_GEN_GT", "0") == "1":
             self._save_gt_output(lead, content)
         elif lead.run_consistency_check:
-            self._validate_consistency(lead, content)
+            try:
+                self._validate_consistency(lead, content)
+            except (Exception, pytest.fail.Exception):
+                save_failed_generation(lead.id, 1, content)
+                raise
 
     def _test_diffusion_request(
         self,
@@ -1843,9 +1954,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             self._save_gt_output(case, content)
             return
 
-        failures: list[tuple[str, str]] = []
+        failures: list[str] = []
+        perf_error = None
 
         def run_case_check(name: str, fn: Callable[[], None]) -> None:
+            nonlocal perf_error
             try:
                 fn()
             except BaseException as exc:
@@ -1854,8 +1967,13 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 if name == "performance" and isinstance(
                     exc, (AssertionError, pytest.fail.Exception)
                 ):
-                    raise PerformanceValidationError(f"[performance] {exc}") from exc
-                failures.append((name, str(exc)))
+                    perf_error = exc
+                    return
+                message = str(exc)
+                separator = "\n" if "\n" in message else " "
+                failures.append(
+                    f"[{name}]{separator}{message}\n{failure_locations(exc)}"
+                )
 
         if is_realtime_case:
             chunk_stats = pop_realtime_perf_stats(case.id)
@@ -1876,6 +1994,19 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 ),
             )
 
+        if case.min_input_first_frame_psnr is not None:
+
+            def check_first_frame():
+                frame = extract_key_frames_from_video(content)[0]
+                source = load_image(str(case.sampling_params.image_path))
+                reference = ImageOps.fit(source, (frame.shape[1], frame.shape[0]))
+                psnr = compute_psnr(frame, np.asarray(reference))
+                assert psnr >= case.min_input_first_frame_psnr, (
+                    f"input vs first frame: {psnr:.2f} dB, expected >= {case.min_input_first_frame_psnr} dB"
+                )
+
+            run_case_check("first-frame conditioning", check_first_frame)
+
         if case.server_args.custom_validator == "mesh":
             from sglang.multimodal_gen.test.server.test_server_utils import (
                 MESH_OUTPUT_PATHS,
@@ -1888,17 +2019,6 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     validate_mesh_correctness(mesh_path)
 
             run_case_check("mesh correctness", validate_mesh_output)
-
-        if case.run_models_api_check:
-            run_case_check(
-                "/v1/models endpoint",
-                lambda: self._test_v1_models_endpoint(diffusion_server, case),
-            )
-        if case.run_t2v_input_reference_check:
-            run_case_check(
-                "t2v input_reference rejection",
-                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
-            )
 
         if (
             case.run_consistency_check
@@ -1913,6 +2033,26 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     "audio consistency",
                     lambda: self._validate_audio_consistency(case, content),
                 )
+
+        # Score the existing output before deciding whether this is a retryable
+        # timing failure. No extra generation is needed to detect wrong pixels.
+        if perf_error is not None:
+            save_failed_generation(case.id, request_index, content)
+            detail = f"[performance] {perf_error}"
+            if failures:
+                pytest.fail("\n\n".join([*failures, detail]), pytrace=False)
+            raise PerformanceValidationError(detail) from perf_error
+
+        if case.run_models_api_check:
+            run_case_check(
+                "/v1/models endpoint",
+                lambda: self._test_v1_models_endpoint(diffusion_server, case),
+            )
+        if case.run_t2v_input_reference_check:
+            run_case_check(
+                "t2v input_reference rejection",
+                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
+            )
 
         # before the LoRA checks below, which change the server's adapter state
         if case.reference_quality is not None or case.run_lora_effect_check:
@@ -1953,14 +2093,9 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             )
 
         if failures:
-            formatted_failures = []
-            for name, message in failures:
-                if "\n" in message:
-                    formatted_failures.append(f"[{name}]\n{message}")
-                else:
-                    formatted_failures.append(f"[{name}] {message}")
+            save_failed_generation(case.id, request_index, content)
             pytest.fail(
                 f"Diffusion testcase '{case.id}' failed {len(failures)} check(s):\n\n"
-                + "\n\n".join(formatted_failures),
+                + "\n\n".join(failures),
                 pytrace=False,
             )

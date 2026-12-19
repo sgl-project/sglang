@@ -36,6 +36,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HICACHE_WRITE_STAGING_POOL_FRACTION
+from sglang.srt.mem_cache.allocator.page_interleave import new_chain_rotation_base
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -67,10 +68,11 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupState,
     NodeId,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
@@ -120,6 +122,8 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     intent); ``aux_xfers`` the staged transfers and riding sidecars; all are
     freed at the storage-write ack (host memory is never a cache tier).
     ``keys_by_pool`` are the keys the write stores, learned at the ack.
+    ``kv_event_metadata`` is captured at staging, while the node still
+    exists, for intents that make a page ready on a publishing shard.
     """
 
     intent: _UnifiedBackupIntent
@@ -128,6 +132,7 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     lock_params: DecLockRefParams
     occupied_units: int
     keys_by_pool: dict[PoolName, list[str]]
+    kv_event_metadata: Optional[dict] = None
 
 
 class _StagedPrefetch(msgspec.Struct):
@@ -146,6 +151,8 @@ class _StagedPrefetch(msgspec.Struct):
     aux_xfers: list[PoolTransfer]
     hash_values: list[str]
     operation_id: int
+    media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -353,7 +360,8 @@ class BufferModePipeline:
         self.pending_hit_allocs: deque = deque()
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
-            CacheRequestHandle, tuple[list[int], Optional[str], Optional[str]]
+            CacheRequestHandle,
+            tuple[list[int], Optional[str], Optional[str], MediaPrefixIdentity],
         ] = {}
         self.staged_prefetches: dict[CacheRequestHandle, _StagedPrefetch] = {}
         self.ongoing_buffer_load_back: dict[int, _OngoingBufferLoadBack] = {}
@@ -538,11 +546,10 @@ class BufferModePipeline:
             state.parent_node_id, ()
         ):
             return True
-        if (
-            state.parent_last_hash is not None
-            and self._cache.storage_existence_cache.pool(PoolName.KV).contains(
-                state.parent_last_hash
-            )
+        # A head split off a node in flight has no in-flight entry of its own:
+        # its pages ride the original node's write.
+        if state.parent_last_hash is not None and self._pool_covered(
+            PoolName.KV, [state.parent_last_hash]
         ):
             return True
         return any(
@@ -708,7 +715,9 @@ class BufferModePipeline:
             self.write_backlog_tokens_ += span[1]
         self._queued_span_refs[span] = refs + 1
 
-    def _release_queued_span(self, intent: _UnifiedBackupIntent) -> None:
+    def _release_queued_span(
+        self, intent: _UnifiedBackupIntent, *, staged: bool = False
+    ) -> None:
         span = self._queued_span_key(intent)
         refs = self._queued_span_refs[span]
         if refs == 1:
@@ -811,11 +820,14 @@ class BufferModePipeline:
             need = len(t.keys) * entry.host_pool.page_size
             if entry.host_pool is anchor_pool:
                 anchor_need += need
-            elif need > entry.host_pool.size - self._aux_loads_margin(
-                t.name, entry.host_pool
-            ):
+            elif need > self._backup_pool_capacity(
+                entry.host_pool
+            ) - self._aux_loads_margin(t.name, entry.host_pool):
                 return True
-        return anchor_need > cc.mem_pool_host.size
+        return anchor_need > self._backup_pool_capacity(cc.mem_pool_host)
+
+    def _backup_pool_capacity(self, host_pool) -> int:
+        return host_pool.size
 
     def _aux_loads_margin(self, pool_name, host_pool) -> int:
         """Aux-pool tokens reserved for loads: at least one trailing window
@@ -830,7 +842,10 @@ class BufferModePipeline:
             ),
             0,
         )
-        return max(window_pages * host_pool.page_size, host_pool.size // 10)
+        return max(
+            window_pages * host_pool.page_size,
+            self._backup_pool_capacity(host_pool) // 10,
+        )
 
     def _validate_backup_intent(
         self, intent: _UnifiedBackupIntent
@@ -940,7 +955,7 @@ class BufferModePipeline:
         # Loads have priority (writes are deferrable): the write window is
         # the pool minus prefetch occupancy minus a 10% margin, floored at
         # the configured fraction.
-        pool_tokens = cc.mem_pool_host.size
+        pool_tokens = self._backup_pool_capacity(cc.mem_pool_host)
         live_cap = max(
             int(HICACHE_WRITE_STAGING_POOL_FRACTION * pool_tokens),
             pool_tokens - cc.prefetch_tokens_occupied - pool_tokens // 10,
@@ -967,9 +982,7 @@ class BufferModePipeline:
             # The pool may have become covered since admission (an earlier
             # launch this round, a sibling's ack): nothing left to write
             # retires the intent, not a drop.
-            if launch is None or all(
-                self._pool_covered(pool, keys) for pool, keys in launch[1].items()
-            ):
+            if launch is None or self._backup_covered(intent, launch[1]):
                 self._drop_queue_head(intent_tokens, dropped=False)
                 continue
             device_value, keys_by_pool, transfers = launch
@@ -1008,6 +1021,11 @@ class BufferModePipeline:
         # Submit earlier successes even if a later intent ran out of staging.
         # Do not leave prepared copies deferred across scheduler admission.
         cc.start_writing()
+
+    def _backup_covered(self, intent, keys_by_pool) -> bool:
+        return all(
+            self._pool_covered(pool, keys) for pool, keys in keys_by_pool.items()
+        )
 
     def _drop_queue_head(self, intent_tokens: int, *, dropped: bool) -> None:
         """Retire the FIFO head without a D2H launch; ``dropped`` feeds the
@@ -1157,9 +1175,22 @@ class BufferModePipeline:
             lock_params=lock_params,
             occupied_units=occupied_units,
             keys_by_pool=keys_by_pool,
+            # Trailing-window writes (SWA, Mamba) skip identities: the writes that make
+            # a page ready, KV or an all-pages pool beside a logical KV, carry them.
+            kv_event_metadata=(
+                cache.storage_kv_event_metadata(snapshot.node_id)
+                if cache.builds_storage_kv_event_metadata
+                and (
+                    intent.pool == PoolName.KV
+                    or any(
+                        t.hit_policy != PoolHitPolicy.TRAILING_PAGES for t in transfers
+                    )
+                )
+                else None
+            ),
         )
         self.write_staged_tokens_ += occupied_units
-        self._release_queued_span(intent)
+        self._release_queued_span(intent, staged=True)
         return True
 
     def _aux_budget_blocked(self, kv_tokens: int, aux: list[PoolTransfer]) -> bool:
@@ -1216,8 +1247,14 @@ class BufferModePipeline:
             hash_value,
             prefix_keys,
             extra_pools=storage_xfers or None,
+            **self._storage_write_kwargs(entry),
         )
         self.ongoing_backup[operation_id] = entry
+
+    def _storage_write_kwargs(self, entry: _UnifiedBufferBackupEntry) -> dict:
+        if entry.kv_event_metadata is None:
+            return {}
+        return {"kv_event_metadata": entry.kv_event_metadata}
 
     @staticmethod
     def _storage_transfers(staged: list[PoolTransfer]) -> list[PoolTransfer]:
@@ -1267,9 +1304,13 @@ class BufferModePipeline:
             pool_beliefs = beliefs.pool(pool)
             pool_beliefs.add(keys if written_pages is None else keys[:written_pages])
             pool_beliefs.untrack_inflight(keys)
-        self._free_staging_now(entry.host_indices, entry.aux_xfers)
+        self._release_backup_staging(entry)
         self.write_staged_tokens_ -= entry.occupied_units
         self._finish_inflight(entry.intent.snapshot.node_id, entry.intent.pool)
+
+    def _release_backup_staging(self, entry: _UnifiedBufferBackupEntry) -> None:
+        """A backend with another reader may retain the slots past the write ack."""
+        self._free_staging_now(entry.host_indices, entry.aux_xfers)
 
     def _free_staging_now(
         self, host_indices: torch.Tensor, aux_xfers: list[PoolTransfer]
@@ -1360,8 +1401,8 @@ class BufferModePipeline:
     def _prefetch_start_owner(self, request: CacheRequestHandle) -> Optional[int]:
         """Logical-page KV sharding: the owner class of the bounce's first page.
         It continues the owner rotation of the device prefix the fetch extends
-        (UnifiedTreeNode.rotation_base); a new chain starts on the least-full
-        host class."""
+        (UnifiedTreeNode.rotation_base); a new chain starts where
+        new_chain_rotation_base puts it, else on the least-full host class."""
         host_pool = self._kv_shard_host_pool()
         if host_pool is None:
             return None
@@ -1371,6 +1412,9 @@ class BufferModePipeline:
             self.prefetch_prefix_key(request)
         )
         base = tree_core.rotation_base_of(node_id) if matched_len else None
+        info = self._cache.ongoing_prefetch.get(request)
+        if base is None and (prefix_tokens or info is not None):
+            base = new_chain_rotation_base(prefix_tokens or info.prefetch_key.token_ids)
         if base is None:
             base = host_pool.least_full_class()
         return base + len(prefix_tokens) // self._cache.page_size
@@ -1437,7 +1481,9 @@ class BufferModePipeline:
         assert request not in self.anchor_locks, (
             f"prefetch anchor already locked: {request.rid}"
         )
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         matched_len = len(prefix_tokens)
         assert matched_len + remaining_full_tokens > 0, (
             f"empty prefetch span: {request.rid}"
@@ -1453,6 +1499,7 @@ class BufferModePipeline:
             extra_key=extra_key,
             is_bigram=cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(full_key_tokens)),
         )
         matched_full, anchor_node, anchor_tokens = (
             cache.tree_core.match_full_device_prefix(full_key)
@@ -1511,7 +1558,7 @@ class BufferModePipeline:
         info = self._cache.ongoing_prefetch.get(request)
         if info is None or span_tokens <= 0:
             return False
-        prefix_tokens, _, _ = self._prefetch_prefix_ctx[request]
+        prefix_tokens, _, _, media_identity = self._prefetch_prefix_ctx[request]
         span_key = info.prefetch_key
         full_tokens = array("q", prefix_tokens)
         full_tokens.extend(span_key[:span_tokens].token_ids)
@@ -1520,6 +1567,7 @@ class BufferModePipeline:
             extra_key=span_key.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=span_key.cache_salt,
+            media_identity=media_identity.slice(0, len(full_tokens)),
         )
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         return match.device_prefix_len >= len(key)
@@ -1530,6 +1578,7 @@ class BufferModePipeline:
         matched_prefix_tokens,
         extra_key: Optional[str] = None,
         cache_salt: Optional[str] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> None:
         """Record the device-matched prefix (and its tree-key namespace) at
         prefetch enqueue; consumed at staging commit to build the full-span
@@ -1538,18 +1587,22 @@ class BufferModePipeline:
             list(matched_prefix_tokens or []),
             extra_key,
             cache_salt,
+            media_identity,
         )
 
     def pop_prefix_ctx(self, request: CacheRequestHandle) -> None:
         self._prefetch_prefix_ctx.pop(request, None)
 
     def prefetch_prefix_key(self, request: CacheRequestHandle) -> RadixKey:
-        prefix_tokens, extra_key, cache_salt = self._prefetch_prefix_ctx[request]
+        prefix_tokens, extra_key, cache_salt, media_identity = (
+            self._prefetch_prefix_ctx[request]
+        )
         return RadixKey(
             array("q", prefix_tokens),
             extra_key=extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(0, len(prefix_tokens)),
         )
 
     def has_staged(self, request: CacheRequestHandle) -> bool:
@@ -1568,9 +1621,13 @@ class BufferModePipeline:
                 self._clear_storage_hit(req)
             return True
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
+            # A bidir state block matches only whole; drop a shorter staged prefix.
             self._resolve_device_covered(req)
             return True
         key = RadixKey(
@@ -1578,6 +1635,8 @@ class BufferModePipeline:
             extra_key=f.extra_key,
             is_bigram=self._cache.tree_core.is_eagle,
             cache_salt=f.cache_salt,
+            media_identity=f.media_identity,
+            request_cache_salt=f.request_cache_salt,
         )
         matched_len, node_id = self._match_full_device_anchor(key)
         if matched_len < f.matched_len:
@@ -1786,6 +1845,9 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
+            media_identity=(
+                prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
+            ),
         )
         if staged is None:
             # Nothing usable fetched: recompute.
@@ -1823,6 +1885,7 @@ class BufferModePipeline:
         hash_values: list[str],
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -1838,6 +1901,7 @@ class BufferModePipeline:
             ),
             extra_key=key.extra_key,
             cache_salt=key.cache_salt,
+            request_cache_salt=key.request_cache_salt,
             matched_len=len(prefix_tokens),
             num_tokens=num_tokens,
             occupied_tokens=occupied_tokens,
@@ -1845,6 +1909,9 @@ class BufferModePipeline:
             aux_xfers=aux_xfers,
             hash_values=hash_values[: num_tokens // self._cache.page_size],
             operation_id=info.operation.id,
+            media_identity=media_identity.slice(
+                0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
+            ),
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:

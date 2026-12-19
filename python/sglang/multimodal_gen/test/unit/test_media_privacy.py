@@ -251,12 +251,58 @@ def test_worker_does_not_log_request_content(caplog, action, level):
     req.image_path = "private-image"
     with caplog.at_level(level, logger=sb.logger.name):
         req.log(
-            SimpleNamespace(pipeline_config=SimpleNamespace(embedded_cfg_scale=None))
+            SimpleNamespace(
+                pipeline_config=SimpleNamespace(embedded_cfg_scale=None),
+                log_requests=False,
+            )
         )
     text = caplog.text + repr(req) + str(req)
     assert "private-" not in text and "7251382" not in text
     if not action or level == logging.DEBUG:
         assert "steps" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "level,fmt,target,expect_seed,expect_prompt",
+    [
+        (0, "text", None, False, False),
+        (1, "text", None, True, False),
+        (2, "text", None, True, True),
+        (3, "text", ["stdout"], True, True),
+        (2, "text", ["private-dir"], False, False),
+        (2, "json", None, False, False),
+    ],
+)
+def test_worker_sampling_summary(
+    caplog, level, fmt, target, expect_seed, expect_prompt
+):
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+    from sglang.multimodal_gen.runtime.pipelines_core import schedule_batch as sb
+
+    req = sb.Req(
+        sampling_params=SamplingParams(
+            prompt="start-" + "x" * 1100 + "middle-marker" + "y" * 1100 + "-end",
+            negative_prompt="negative-marker",
+            seed=7251382,
+        )
+    )
+    with caplog.at_level(logging.INFO, logger=sb.logger.name):
+        req.log(
+            SimpleNamespace(
+                pipeline_config=SimpleNamespace(embedded_cfg_scale=None),
+                log_requests=True,
+                log_requests_level=level,
+                log_requests_format=fmt,
+                log_requests_target=target,
+            )
+        )
+    (summary,) = [
+        r.getMessage() for r in caplog.records if "Sampling params:" in r.getMessage()
+    ]
+    assert ("seed: 7251382" in summary) == expect_seed
+    for marker in ("start-", "-end", "negative-marker"):
+        assert (marker in summary) == expect_prompt
+    assert ("middle-marker" in summary) == (expect_prompt and level == 3)
 
 
 def test_object_upload_metadata_and_logs(caplog):
@@ -308,6 +354,32 @@ def test_request_logger_requires_opt_in_for_reproduction_inputs():
         assert ("negative_prompt" in record) == (level >= 2)
         assert "private-embedding" not in str(record)
         assert "secret-text" not in str(logger._result_view(result))
+
+
+def test_ci_request_logger_records_full_prompts_once(monkeypatch):
+    from sglang.multimodal_gen.runtime.utils.request_logger import (
+        DiffusionRequestLogger,
+    )
+
+    monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1")
+    logger = DiffusionRequestLogger(True, 3, "text", None)
+    target = Mock()
+    logger.targets = [target]
+    prompt = "synthetic positive " * 160
+    negative = "synthetic negative " * 160
+    req = SimpleNamespace(
+        request_id="test",
+        sampling_params=SimpleNamespace(
+            prompt=prompt, negative_prompt=negative, seed=42
+        ),
+    )
+    logger.log_received_request(req)
+    logger.log_finished_request(req, SimpleNamespace(error=None))
+    received, finished = (call.args[0] for call in target.info.call_args_list)
+    assert prompt in received and negative in received
+    assert "'prompt':" not in finished and "'negative_prompt':" not in finished
+    assert "synthetic" not in finished
+    assert "'seed': 42" in finished and "e2e_latency" in finished
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -374,3 +446,26 @@ def test_ephemeral_mesh_upload_lives_exactly_as_long_as_job(
             assert job["status"] == ("completed" if success else "failed")
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_saved_layer_paths_are_only_logged_for_fixture_diagnostics(
+    tmp_path, monkeypatch, caplog, diagnostics
+):
+    import numpy as np
+
+    from sglang.multimodal_gen.configs.task_type import DataType
+    from sglang.multimodal_gen.runtime.entrypoints import utils
+
+    monkeypatch.setenv("SGLANG_DIFFUSION_CI_DIAGNOSTICS", "1" if diagnostics else "0")
+    frame = np.zeros((2, 2, 3), dtype=np.uint8)
+    output = utils.MaterializedOutput(sample=None, frames=[frame, frame])
+    with caplog.at_level(logging.INFO, logger=utils.logger.name):
+        utils.save_materialized_output(
+            output, DataType.IMAGE, str(tmp_path / "fixture.png")
+        )
+    for i in range(2):
+        path = tmp_path / f"fixture_{i}.png"
+        assert path.is_file()
+        assert (str(path) in caplog.text) is diagnostics
+    assert str(tmp_path / "fixture.png") not in caplog.text

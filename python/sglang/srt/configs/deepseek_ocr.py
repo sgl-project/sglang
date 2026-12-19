@@ -265,6 +265,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         mask_prompt: bool = True,
         ignore_id: int = -100,
         ocr2_mode: bool = False,
+        max_crops: int = MAX_CROPS,
         **kwargs,
     ):
 
@@ -315,13 +316,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self.mask_prompt = mask_prompt
         self.ignore_id = ignore_id
         self.ocr2_mode = ocr2_mode
+        self.max_crops = max_crops
 
         super().__init__(
             tokenizer,
             **kwargs,
         )
 
-    def format_messages_v2(self, messages: str, pil_images, max_req_input_len=-1):
+    def format_messages_v2(self, messages: str, pil_images):
         """play the role of format_messages_v2 and get_images_info in the last version"""
         masked_tokenized_data = []  # labels
         images_list = []
@@ -393,7 +395,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         cropping: bool = True,
         **kwargs,
     ):
@@ -426,7 +427,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             images_seq_mask,
             images_spatial_crop,
             images_crop,
-        ) = self.format_messages_v2(prompt, images, max_req_input_len)
+        ) = self.format_messages_v2(prompt, images)
 
         target_ids = torch.LongTensor(masked_tokenized_str)
 
@@ -468,7 +469,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
         apply_sft_format: bool = False,
         inference_mode: bool = True,
         system_prompt: str = "",
-        max_req_input_len: int = -1,
         text: list[str] = None,
         **kwargs,
     ):
@@ -482,7 +482,6 @@ class DeepseekOCRProcessor(ProcessorMixin):
             apply_sft_format=apply_sft_format,
             inference_mode=inference_mode,
             system_prompt=system_prompt,
-            max_req_input_len=max_req_input_len,
         )
 
         return prepare
@@ -525,7 +524,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             else:
                 if cropping:
                     images_crop_raw, crop_ratio = dynamic_preprocess(
-                        image, image_size=self.image_size
+                        image, max_num=self.max_crops, image_size=self.image_size
                     )
                 else:
                     crop_ratio = [1, 1]
