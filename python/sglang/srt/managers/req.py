@@ -159,6 +159,10 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # Since its owner last reset it to None: whether an insert pointed the row
+    # past cache_protected_len at the tree's slots, freeing its own (or could
+    # not tell); False only once an insert reported that it did not.
+    row_rebound: Optional[bool] = None
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
     kv_allocated_len: int = 0
 
@@ -282,10 +286,14 @@ class ReqKvInfo:
         """The tree owns [0, length) of the row; the request frees only past it."""
         self.cache_protected_len = length
 
-    def record_insert(self, length: int) -> None:
+    def record_insert(self, length: int, matched_len: Optional[int] = None) -> None:
         """The request inserted [0, length) into the tree; a shorter insert
-        than an earlier one leaves the record as it is."""
+        than an earlier one leaves the record as it is. ``matched_len``: the
+        prefix the tree already held (None: not reported); past
+        cache_protected_len the row then names the tree's slots."""
         self.cache_inserted_len = max(self.cache_inserted_len, length)
+        rebound = matched_len is None or matched_len > self.cache_protected_len
+        self.row_rebound = bool(self.row_rebound) or rebound
 
     def clear_tree_prefix(self) -> None:
         """The tree owns none of the row and the request inserted none of it."""
@@ -699,6 +707,7 @@ class Req(ReqDllmMixin):
 
         # Per-request count of verification forward passes.
         self.spec_verify_ct = 0
+        self.spec_target_only_ct = 0
 
         # Per-request count of accepted draft tokens (excludes the bonus token).
         self.spec_num_correct_drafts = 0
@@ -759,6 +768,8 @@ class Req(ReqDllmMixin):
         # kv_send(req.input_ids[req.start_send_idx:req.extend_end])
         # start_send_idx = req.extend_end
         self.start_send_idx: int = 0
+        # PD prefill: the last send's indices, queued before its forward launched.
+        self.disagg_send_prefetch = None
         self.disagg_decode_prefix_len: int = 0
 
         # For overlap schedule, we delay the kv transfer until `process_batch_result_disagg_prefill` rather than `process_prefill_chunk` in non-overlap
@@ -776,6 +787,8 @@ class Req(ReqDllmMixin):
         # Used in overlap sequence to signal that an optimistic request should
         # abort chunking. Set in create_sender, consumed in process_batch_result.
         self.pending_bootstrap = False
+        # Agreed across PP stages before admission; unknown decode keeps the ring.
+        self.disagg_pp_local_result = False
         # Its last KV send is with the KV manager, queued when decode's transfer
         # info arrives.
         self.kv_sent_on_transfer_info = False
@@ -1597,6 +1610,7 @@ class Req(ReqDllmMixin):
                 token_indices,
                 mamba_indices=self.kv.mamba_pool_idx,
                 req_pool_index=self.kv.req_pool_idx,
+                kv=self.kv,
             ),
             mamba_cpu=(
                 mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
@@ -1747,6 +1761,10 @@ class Req(ReqDllmMixin):
         self.bidir_prefix_len = -1
         self.return_logprob = False
         self.logprob_start_len = -1
+        # Positions in, and the layout of, the prompt that the one token replaced.
+        self.token_indices_to_pool = None
+        self.multi_item_delimiter_indices = None
+        self.decision_layout = None
         self.routed_experts_start_len = 0
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
