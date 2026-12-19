@@ -73,6 +73,7 @@ import torch.distributed
 if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
+    from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 try:
@@ -405,7 +406,13 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     lender_hbm_segment_size,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
@@ -478,7 +485,11 @@ from sglang.srt.utils import (
     triton_load_watch,
 )
 from sglang.srt.utils.common import TypeBasedDispatcher
-from sglang.srt.utils.device import is_confidential_compute, is_npu
+from sglang.srt.utils.device import (
+    is_confidential_compute,
+    is_gfx942_supported,
+    is_npu,
+)
 from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapter
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -527,6 +538,38 @@ class _MultimodalInputBroadcast:
 
 class _MultimodalInputProcessingError(RuntimeError):
     pass
+
+
+def _should_process_idle_prefill_early(
+    batch: ScheduleBatch,
+    *,
+    require_mlp_sync: bool,
+    device: str,
+    tp_worker: "TpModelWorker",
+    is_generation: bool,
+    model_config: ModelConfig,
+) -> bool:
+    """On gfx942 the next eager prefill can delay the first result after idle."""
+    # Idle state is rank-local, so it cannot select a collective boundary.
+    return (
+        batch.after_idle_gap
+        and not require_mlp_sync
+        and batch.forward_mode == ForwardMode.EXTEND
+        and batch.batch_size() == 1
+        and batch.contains_last_prefill_chunk
+        and batch.prefix_lens == [0]
+        and batch.extend_num_tokens is not None
+        and 0 < batch.extend_num_tokens <= 4096
+        and batch.spec_algorithm == SpeculativeAlgorithm.NONE
+        and device == "cuda"
+        and is_gfx942_supported(tp_worker.gpu_id)
+        and check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED)
+        and is_generation
+        # Encoder-decoder batches have already stripped the encoder tokens.
+        and not model_config.is_encoder_decoder
+        and model_config.dtype == torch.bfloat16
+        and model_config.quantization is None
+    )
 
 
 def _accumulate_decode_moment(
@@ -2572,6 +2615,16 @@ class Scheduler(
                 last_batch_is_extend = last_batch.forward_mode.is_extend()
             if last_batch_is_extend:
                 return True
+
+        if _is_hip and _should_process_idle_prefill_early(
+            last_batch,
+            require_mlp_sync=self.require_mlp_sync,
+            device=self.device,
+            tp_worker=self.tp_worker,
+            is_generation=self.is_generation,
+            model_config=self.model_config,
+        ):
+            return True
 
         # No sampling barrier hands the next sample this result's FSM or tokens.
         return (
