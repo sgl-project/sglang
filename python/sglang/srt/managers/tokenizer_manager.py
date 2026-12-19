@@ -77,6 +77,7 @@ from sglang.srt.configs.nemotron_decision import (
     validate_packed_decision_request,
 )
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX, is_health_check_request
+from sglang.srt.disaggregation import migrate
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend, lacks_decode_peer
@@ -1336,6 +1337,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if isinstance(obj, GenerateReqInput) and isinstance(
+            obj.pd_migrate_resume_ids, list
+        ):
+            migrate.check_request(obj, self.model_config.token_id_vocab_size)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -2676,6 +2681,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                pd_migrate_resume_ids=obj.pd_migrate_resume_ids,
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available

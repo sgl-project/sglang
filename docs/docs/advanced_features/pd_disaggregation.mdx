@@ -79,6 +79,36 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+## Request Migration between Decode Engines
+
+Off by default; on with `SGLANG_PD_REQUEST_MIGRATION=1` on the engine that gives requests away and on the ones that take them (see [PD Request Migration](../references/environment_variables#pd-request-migration)). `POST /migrate_requests` hands a decode engine's running requests to other decode engines, so that it is idle without waiting for its streams to end. The clients' connections stay on the first engine, which relays the output. The target asks a prefill engine to recompute the KV of the prompt and the tokens generated so far. With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1` the requests that still wait for their KV are handed over as well.
+
+**Request.** `/migrate_requests` is an admin endpoint: the engine must be launched with `--admin-api-key` (without one the call is refused with 403) and the call must carry that key. The body:
+
+- `targets`: the decode engines that take the requests, each as `http://host:port` and nothing more, used in turn. Required.
+- `prefill`: `[{"host": ..., "port": ...}]`, the bootstrap addresses of prefill engines for a request whose own prefill engine is gone. Optional.
+- `rids`: the requests to hand over. Optional; without it, every running request that can be.
+
+Every address in `targets` and `prefill` must be allowed with `SGLANG_PD_REQUEST_MIGRATION_TARGETS`; a command that names another one is refused.
+
+**Reply.** `{"success": ..., "message": ..., "migrated": [<rids>], "skipped": {<rid>: <why it stays>}}`, with HTTP 400 when `success` is false. With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1` it also has `pending_migrated`: the rids in `migrated` that had waited for their KV.
+
+**Between the engines.** The first engine calls the target's `/generate` with the request's prompt, its sampling parameters and, in `pd_migrate_resume_ids`, the tokens generated so far; the call carries the first engine's own API key, so engines that hand requests to each other are launched with the same keys. On the target the request runs under the rid `m1-<rid>` (`m2-<rid>` when it is handed on again), which is the name it has in the target's logs and metrics.
+
+**A target that does not take a request.** A target that fails before it has given a token back (it refuses the request, cannot be reached, or dies) is passed over: the request goes to the next target and, when none takes it, back to the first engine, which has its KV recomputed and goes on with it. A target that fails after it has given tokens back ends the request with an error (status 502 in its finish reason).
+
+**The first engine stays up.** It counts as idle and may change role while it relays, but it must run until the streams it relays have ended: stopping it cuts them. The load it reports does not count relayed streams.
+
+**Limitations.**
+
+- Python front end only: the Rust front end (`SGLANG_RUST_SERVER=1`) has no `/migrate_requests` route and drops the output ids a handed-over request comes with.
+- These requests are not migrated and finish on the engine they run on: logprobs, `n > 1`, beam search, diffusion decoding, constrained output (strict thinking included), `session_params`, a LoRA adapter, multimodal or embedding input, a block-bidirectional prefix, a custom logit processor, a watermark, and per-token outputs other than the token ids (hidden states, routed experts, indexer top-k, sampling mask).
+- Not with pipeline parallelism.
+- The prefill engines must run without an API key: the target's call that asks one to recompute the KV carries none, so a prefill engine launched with `--api-key` refuses it and the request fails.
+- With `SGLANG_PD_REQUEST_MIGRATION_PENDING=1`, a waiting request is handed over only if it streams, and not at all on an engine with attention TP or CP ranks or with `--disaggregation-decode-allocation-policy prefill_complete`. A waiting request leaves once the target's front end has accepted it; the command holds the engine's scheduler, and so every stream of the engine, until the targets have answered: for the slowest answer plus 0.05 s, and at most 5.05 s. A command with no waiting request to hand over does not wait.
+- The relaying engine reads the target's stream. A target that sends the whole output so far in every chunk (the default) costs it work that grows with the square of the output length; a target launched with `--incremental-streaming-output` sends only what is new.
+- Both engines report the usage of a migrated request, and the target's count includes the tokens it resumed from: summed over a fleet, such a request counts twice.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

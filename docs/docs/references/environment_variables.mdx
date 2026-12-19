@@ -366,6 +366,17 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER` | Have all context-parallel ranks participate in KV transfer. | `false` |
 | `SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK` | Force querying the prefill DP rank for routing. | `false` |
 
+## PD Request Migration
+
+These switches control `POST /migrate_requests`. See [PD Disaggregation](../advanced_features/pd_disaggregation#request-migration-between-decode-engines).
+
+| Environment Variable | Description | Default Value |
+| --- | --- | --- |
+| `SGLANG_PD_REQUEST_MIGRATION` | Enable `POST /migrate_requests`: a decode engine hands its running requests to other decode engines and keeps relaying their output to the clients. Set on the engine that gives requests away and on the ones that take them. | `false` |
+| `SGLANG_PD_REQUEST_MIGRATION_TARGETS` | The engines this one may hand requests to, and the prefill engines a command may name for them: hosts (every port), `host:port` entries or networks (`10.1.0.0/16`), separated by commas. Host names compare without case; an IPv6 address with a port is written `[::1]:30000`. A command that names any other address is refused. | Not set (no target allowed) |
+| `SGLANG_PD_REQUEST_MIGRATION_ALLOW_SELF` | Allow an engine to hand requests to itself, for a test with one decode engine. | `false` |
+| `SGLANG_PD_REQUEST_MIGRATION_PENDING` | A hand-over also takes the requests that still wait for their KV. Set on the engine that gives such a request away and on the one that takes it. | `false` |
+
 ## Mooncake KV Store & Transfer
 
 | Environment Variable | Description | Default Value |

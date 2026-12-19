@@ -178,6 +178,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsUpdateGroupReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
+    MigrateRequestsReqInput,
     OpenSessionReqInput,
     ParseFunctionCallReq,
     PauseGenerationReqInput,
@@ -1728,6 +1729,24 @@ async def pd_role_switch(
     return ORJSONResponse(
         msgspec_to_builtins(result),
         status_code=HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST,
+    )
+
+
+@app.api_route("/migrate_requests", methods=["POST"])
+async def migrate_requests(
+    obj: Annotated[MigrateRequestsReqInput, Body()], request: Request
+):
+    """Hand this decode engine's running requests to other decode engines; their
+    client streams stay here (disaggregation/migrate.py). Requires
+    SGLANG_PD_REQUEST_MIGRATION=1. The reply lists the migrated rids and, for each
+    request that stays, why."""
+    try:
+        result = await _global_state.tokenizer_manager.migrate_requests(obj)
+    except Exception as e:
+        return _create_error_response(e)
+    return ORJSONResponse(
+        result,
+        status_code=HTTPStatus.OK if result["success"] else HTTPStatus.BAD_REQUEST,
     )
 
 
