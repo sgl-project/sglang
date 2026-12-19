@@ -1466,14 +1466,14 @@ class Envs:
     # Opt-in for A/B; unsupported configurations fall back to the full prep path.
     SGLANG_NPU_MEGA_MOE_FAST_PREP = EnvBool(False)
     # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) fused KDA Q/K L2Norm glue.
-    SGLANG_OPT_GLM5NEXT_A3_KDA_GLUE_FUSION = EnvBool(True)
+    SGLANG_OPT_GLM5NEXT_A3_KDA_GLUE_FUSION = EnvBool(False)
     # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) pre-AllGather dynamic INT8
     # quantization for KDA fused_qkvbfg_a_proj (2x smaller AG, 16x smaller DynamicQuant).
-    SGLANG_OPT_GLM5NEXT_A3_KDA_INT8_ALLGATHER = EnvBool(True)
+    SGLANG_OPT_GLM5NEXT_A3_KDA_INT8_ALLGATHER = EnvBool(False)
     # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) persistent fused KDA gate + beta.
-    SGLANG_OPT_GLM5NEXT_A3_KDA_GATE_BETA_FUSION = EnvBool(True)
+    SGLANG_OPT_GLM5NEXT_A3_KDA_GATE_BETA_FUSION = EnvBool(False)
     # GLM-5.3-Flash (GLM5Next) Ascend 910 A3 (arch22) persistent gated RMSNorm (o_norm).
-    SGLANG_OPT_GLM5NEXT_A3_O_NORM_FUSION = EnvBool(True)
+    SGLANG_OPT_GLM5NEXT_A3_O_NORM_FUSION = EnvBool(False)
 
     # ===================================================================
     # MUSA

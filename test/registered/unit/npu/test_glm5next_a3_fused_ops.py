@@ -31,22 +31,22 @@ class TestGlm5NextA3FusedOps(unittest.TestCase):
             (
                 envs.SGLANG_OPT_GLM5NEXT_A3_KDA_GLUE_FUSION,
                 is_glm5next_a3_kda_glue_fusion_enabled,
-                True,
+                False,
             ),
             (
                 envs.SGLANG_OPT_GLM5NEXT_A3_KDA_INT8_ALLGATHER,
                 is_glm5next_a3_kda_int8_allgather_enabled,
-                True,
+                False,
             ),
             (
                 envs.SGLANG_OPT_GLM5NEXT_A3_KDA_GATE_BETA_FUSION,
                 is_glm5next_a3_kda_gate_beta_fusion_enabled,
-                True,
+                False,
             ),
             (
                 envs.SGLANG_OPT_GLM5NEXT_A3_O_NORM_FUSION,
                 is_glm5next_a3_o_norm_fusion_enabled,
-                True,
+                False,
             ),
         ]
         for env_flag, gate_fn, expected_default in cases:
