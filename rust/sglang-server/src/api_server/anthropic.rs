@@ -254,8 +254,14 @@ impl Anthropic<'_> {
         }
         let mut messages: Vec<serde_json::Value> = Vec::new();
 
-        // The system prompt: `system` first, then inline system messages
-        // (merged, as for chat encoders without inline-system support).
+        // The system prompt: `system` first, then, for a template without
+        // inline-system support, the inline system messages merged into it.
+        // Python's `_merge_inline_system`; a template that renders them keeps
+        // them in place.
+        let merge_inline_system = request.messages.iter().any(|m| m.role == "system")
+            && !self
+                .chat_formatter
+                .is_some_and(ChatFormatter::supports_inline_system);
         let mut system_parts = Vec::new();
         if let Some(system) = &request.system
             && let Some(text) = system_text(system)
@@ -263,7 +269,8 @@ impl Anthropic<'_> {
             system_parts.push(text);
         }
         for message in &request.messages {
-            if message.role == "system"
+            if merge_inline_system
+                && message.role == "system"
                 && let Some(text) = message.content.as_ref().and_then(system_text)
             {
                 system_parts.push(text);
@@ -276,8 +283,8 @@ impl Anthropic<'_> {
 
         for message in &request.messages {
             match message.role.as_str() {
-                "system" => continue,
-                "user" | "assistant" => {}
+                "system" if merge_inline_system => continue,
+                "system" | "user" | "assistant" => {}
                 role => {
                     return Err(AnthropicFailure::invalid(format!(
                         "messages.role: unexpected value {role:?}"
@@ -1307,6 +1314,52 @@ mod tests {
             chat_formatter: None,
             server_args,
         }
+    }
+
+    /// With a template that renders a later system turn, an inline system
+    /// message stays in place after the leading `system`, as Python keeps it.
+    #[test]
+    fn inline_system_message_stays_in_place_for_a_template_that_renders_it() {
+        let server_args = ServerArgs::default();
+        let formatter = ChatFormatter::from_tokenizer_config(&serde_json::json!({
+            "chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+                              {{ m.content }}<|im_end|>\n{% endfor %}"
+        }))
+        .unwrap();
+        let anthropic = Anthropic {
+            chat_formatter: Some(&formatter),
+            ..adapter(&server_args)
+        };
+        let (chat, _) = anthropic
+            .to_chat_request(&request(serde_json::json!({
+                "model": "m",
+                "max_tokens": 8,
+                "system": "be brief",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                    {"role": "system", "content": "now in French"},
+                    {"role": "user", "content": "how are you?"}
+                ]
+            })))
+            .unwrap();
+        let json = serde_json::to_value(&chat).unwrap();
+        let turns: Vec<(&str, &str)> = json["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            turns,
+            [
+                ("system", "be brief"),
+                ("user", "hi"),
+                ("assistant", "hello"),
+                ("system", "now in French"),
+                ("user", "how are you?"),
+            ]
+        );
     }
 
     /// Python's conversion rules: `system` and inline system turns merge
