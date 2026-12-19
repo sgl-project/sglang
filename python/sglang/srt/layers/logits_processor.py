@@ -722,6 +722,10 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set before graph capture by the model runner when the sampling
+        # pipeline samples decode steps from vocabulary shards
+        # (see sampling/vocab_shard_sampling.py).
+        self.decode_vocab_shards = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -776,6 +780,31 @@ class LogitsProcessor(nn.Module):
         """
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
+
+    def enable_decode_vocab_shards(self) -> bool:
+        """Return decode logits as this rank's vocabulary shard; the sampling
+        pipeline then samples from the shards or gathers them itself. True when
+        enabled."""
+        self.decode_vocab_shards = (
+            self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            # An LM head split over a vocab-parallel group (--lm-head-vp-size)
+            # holds a VP-relative shard; the sampler reduces over the TP group.
+            and self._lm_head_vp_group is None
+            and not self.return_full_logits
+            and self.final_logit_softcapping is None
+            and self.rl_on_policy_target is None
+            and self.beam_trie_output_head is None
+            # The shard sampler ranks every column of the shard; padded
+            # columns past valid_vocab_size are only masked on the gather.
+            and self.valid_vocab_size is None
+            # The shard path computes the logits without _get_logits, so a
+            # subclass's post-processing there would be skipped.
+            and type(self)._get_logits is LogitsProcessor._get_logits
+        )
+        return self.decode_vocab_shards
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
@@ -959,6 +988,8 @@ class LogitsProcessor(nn.Module):
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            if vocab_shard is None and sample_indices is None:
+                vocab_shard = self._decode_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
                     next_token_logits=self._get_shard_logits(
@@ -1056,6 +1087,27 @@ class LogitsProcessor(nn.Module):
         return VocabSlice(
             start=start,
             valid=valid,
+            vocab_size=self.vocab_size,
+        )
+
+    def _decode_vocab_shard(
+        self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
+    ):
+        """The VocabShard a decode step keeps its logits in, or None for the gather."""
+        if not (
+            self.decode_vocab_shards
+            and logits_metadata.forward_mode.is_decode()
+            and self.beam_trie_output_head is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+        ):
+            return None
+        from sglang.srt.speculative.sharded_verify import VocabShard
+
+        indices = lm_head.shard_indices
+        return VocabShard(
+            start=indices.org_vocab_start_index,
+            valid=indices.num_org_elements,
             vocab_size=self.vocab_size,
         )
 

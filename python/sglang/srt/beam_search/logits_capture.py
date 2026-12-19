@@ -82,6 +82,9 @@ def capture_pre_sample_logits(
     ):
         return
     if batch.beam_tail is not None:
+        # Beam selection ranks the whole vocabulary; a decode step sampled from
+        # vocabulary shards holds only this rank's slice.
+        logits_output.gather_vocab_shard()
         # Split off the reqs-aligned view: outside it the tail survives the
         # in-place sampling writes, but the leader rows do not, hence the clone.
         n = batch.beam_tail.num_base_rows

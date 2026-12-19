@@ -99,6 +99,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_ENABLE_COLOCATED_BATCH_GEN` | Enable colocated batch generation. | `false` |
 | `SGLANG_ENABLE_MOE_DEFERRED_FINALIZE` | Defer the MoE finalize step to overlap it with other work. | `true` |
 | `SGLANG_PATCH_TOKENIZER` | Patch the tokenizer to cache `all_special_tokens`/`all_special_ids` (notably for Kimi tiktoken, where ITL can otherwise regress under high batch size). | `true` |
+| `SGLANG_ENABLE_VOCAB_SHARD_SAMPLING` | Under tensor parallelism, sample greedy decode steps, and bounded top-k (≤ 256) decode steps of 8 or more rows, from each rank's LM-head vocabulary shard instead of all-gathering the full logits. Steps that need the full logits (logprobs, penalties, logit bias, grammar, custom logit processors, seeds) still gather. | `true` |
 | `SGLANG_ENABLE_LOGPROB_CHUNK` | Process logits in chunks to reduce peak memory. | `true` |
 | `SGLANG_LOGPROB_CHUNK_SIZE` | Chunk size (in tokens) used when logits-processor chunking is enabled. | `2048` |
 | `SGLANG_FLASHINFER_USE_PAGED` | Use the paged FlashInfer attention path. | `false` |
