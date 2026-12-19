@@ -2818,6 +2818,17 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
+    # gfx1250: the norm-residual boundary kernel (post norm + gated residual + pre norm) as a persistent,
+    # software-pipelined grid (2 programs per CU, the next row's loads in flight while the current row reduces) from
+    # _MIN_ROWS rows; bitwise the one-program-per-row launch at the same config. =0 keeps that launch.
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_PERSIST = EnvBool(True)
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_PERSIST_MIN_ROWS = EnvInt(512)
+    # SP prefill embedding read straight from the owning ranks' vocab shards (peer-mapped once at load, one HIP
+    # gather kernel: 32 MiB of peer reads at 16k tokens) instead of the local-shard lookup of every token + the
+    # 256 MiB reduce-scatter; bitwise the same rows. Refused gates (non-uniform / quantized shards, an allocation
+    # hipIpc cannot export) log an error and keep the stock path. Default on (validated on gfx1250 / MI450, TP8 DPX:
+    # 16k prefill 0.2585 -> 0.2560 s, GSM8K unchanged); the port of METAMD's SGLANG_ROCM_MUSE_FUSED_EMBED_RS.
+    SGLANG_ROCM_MUSE_FUSED_SP_EMBED = EnvBool(True)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)

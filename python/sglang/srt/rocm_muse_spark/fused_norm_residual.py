@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
-from sglang.srt.rocm_muse_spark import fused_op_tuning
+from sglang.srt.rocm_muse_spark import fused_norm_residual_persist, fused_op_tuning
 from sglang.srt.rocm_muse_spark.base_fused_op import BaseFusedOp
 from sglang.srt.rocm_muse_spark.layers import (
     MuseSpark1xNormPreservingResidualConnection,
@@ -367,6 +367,26 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
                 )
                 return output, new_stream, None
 
+        # decode / mid / prefill regime for _fused_norm_residual_config.
+        m_bucket = 0 if M <= 256 else (1 if M <= 2048 else 2)
+        num_warps, num_stages, extra = _fused_norm_residual_config(
+            H, m_bucket, M, self._post_norm_is_input_scale
+        )
+        if fused_norm_residual_persist.serves(self, M, H, router_dtype, fp8_out):
+            # gfx1250 prefill widths: the persistent, software-pipelined grid at
+            # this same config (bitwise the launch below).
+            return fused_norm_residual_persist.forward(
+                self,
+                stream,
+                branch,
+                branch_dtype,
+                router_dtype,
+                pre_norm_dtype,
+                num_warps,
+                num_stages,
+                extra,
+            )
+
         output = torch.empty(M, H, dtype=branch_dtype, device=branch.device)
         new_stream_out = torch.empty(M, H, dtype=torch.float32, device=branch.device)
         out_fp8 = (
@@ -385,15 +405,9 @@ class FusedPostNormResidualPreNorm(BaseFusedOp):
             else self._cc_empty_fp32
         )
         block_h = triton.next_power_of_2(H)
-        # decode / mid / prefill regime for _fused_norm_residual_config.
-        m_bucket = 0 if M <= 256 else (1 if M <= 2048 else 2)
         residual_gate_channel_wise = (
             self._use_residual_gate
             and self._residual_add.gate.numel() == self._hidden_size
-        )
-
-        num_warps, num_stages, extra = _fused_norm_residual_config(
-            H, m_bucket, M, self._post_norm_is_input_scale
         )
         _fused_norm_residual_triton_kernel[(M,)](
             branch,
