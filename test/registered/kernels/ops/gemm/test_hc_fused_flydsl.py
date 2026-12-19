@@ -24,7 +24,8 @@ def _layers():
         hidden_size=2560, hc_lowrank=320, hc_per_branch_norm=True
     )
     torch.manual_seed(0)
-    ref = GatedResidual(cfg).cuda().bfloat16()
+    with envs.SGLANG_ROCM_OPT_QWEN4_FUSED_HC.override(False):
+        ref = GatedResidual(cfg).cuda().bfloat16()
     with torch.no_grad():
         for p in ref.parameters():
             p.copy_(torch.randn_like(p) * 0.02)
