@@ -148,6 +148,8 @@ class SchedulerStats:
     # PD disaggregation
     num_prefill_bootstrap_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_prefill_inflight_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    # Bootstrap requests decode reserved KV for, waiting on a prefill metadata buffer.
+    num_prefill_bootstrap_reserved_reqs: int = 0
     num_decode_prealloc_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
@@ -646,6 +648,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+        self.num_prefill_bootstrap_reserved_reqs = Gauge(
+            name="sglang:num_prefill_bootstrap_reserved_reqs",
+            documentation="The number of prefill bootstrap requests decode has "
+            "reserved KV for, waiting on a prefill metadata buffer.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
         self.scheduler_iterations = Counter(
             name="sglang:scheduler_iterations_total",
             documentation="Cumulative number of scheduler loop iterations.",
@@ -832,7 +841,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             )
             self.lora_pool_slots_total = Gauge(
                 name="sglang:lora_pool_slots_total",
-                documentation="Total number of LoRA adapter slots available (max_loras_per_batch).",
+                documentation="Total number of LoRA adapter slots available (max_device_loras).",
                 labelnames=labels.keys(),
                 multiprocess_mode="mostrecent",
             )
@@ -1818,6 +1827,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         )
         self._log_gauge_queue_count(
             self.num_prefill_inflight_queue_reqs, stats.num_prefill_inflight_queue_reqs
+        )
+        self._log_gauge(
+            self.num_prefill_bootstrap_reserved_reqs,
+            stats.num_prefill_bootstrap_reserved_reqs,
         )
         self._log_gauge_queue_count(
             self.num_decode_prealloc_queue_reqs, stats.num_decode_prealloc_queue_reqs

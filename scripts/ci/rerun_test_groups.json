@@ -277,7 +277,13 @@
   ],
   "weight-cache-daemon": [
     "registered/model_loading/test_weight_cache_daemon.py",
+    "registered/unit/model_loader/test_load_diff_format.py",
+    "registered/unit/model_loader/test_load_diff_install.py",
+    "registered/unit/model_loader/test_weight_cache_daemon_release.py",
+    "registered/unit/model_loader/test_weight_cache_hip_vmm.py",
     "registered/unit/model_loader/test_weight_cache_protocol.py",
+    "registered/unit/model_loader/test_weight_cache_quant_paths.py",
+    "registered/unit/model_loader/test_weight_cache_snapshot_loader.py",
     "registered/unit/model_loader/test_weight_cache_vmm_fd.py"
   ],
   "vlm": [
@@ -298,6 +304,9 @@
     "registered/disaggregation/test_epd_disaggregation.py",
     "registered/e2e/models/test_vlm_models.py",
     "registered/perf/models/test_vlms_perf.py"
+  ],
+  "diffusion": [
+    "registered/unit/diffusion/"
   ],
   "cli": [
     "registered/unit/cli/",
