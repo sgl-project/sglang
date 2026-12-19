@@ -526,6 +526,18 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--wave-prefill-size`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Target wave size W for time-division prefill/decode isolation (Wave Prefill). When &gt;= 2 (with chunked prefill enabled), while no request is decoding the scheduler stages up to W long-prompt requests by prefilling each request up to a tail reserve, then launches all W tail chunks in a single synchronized prefill batch so they enter pure batched decode together; while any request is decoding, new prefills are deferred until the active wave finishes. `0` (default) or `1` disables Wave Prefill. Not supported with pipeline parallelism, attention DP, or PD disaggregation.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--wave-ttft-budget-ms`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Optional wall-clock staging budget (ms) for `--wave-prefill-size`. Once at least one request is staged in a wave, staging stops early and launches the staged wave if elapsed staging time plus the projected prefill time of the next queued request exceeds this budget. `0` (default) disables the TTFT budget cap.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0.0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-max-requests`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The maximum number of requests in a prefill batch. If not specified, there is no limit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
