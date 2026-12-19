@@ -28,6 +28,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     host_memory_available_bytes,
     page_cache_cannot_hold,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    mapped as mapped_weights,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
     RESIDENCY_LIFETIME_STAGE,
@@ -36,21 +39,6 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
     normalize_residency_lifetime,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mapped import (
-    _REGISTER_MIN_BYTES,
-    MAPPED_DIRECT_READ_MIN_BYTES,
-    MAPPED_POPULATE_AHEAD,
-    MappedLayerCourier,
-    _advise_mapped_source_cold,
-    _libc,
-    _MappedPopulator,
-    _pin_in_place,
-    _pinned_empty,
-    _shared_pool_hosting,
-    _shared_storage,
-    advise_willneed,
-    populate_mapped_source,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -334,7 +322,7 @@ class LayerwiseOffloadManager:
         # True from a request's start until its last layer has run once: the
         # pass in which a mapped layer's pages may not be in the page cache.
         self._first_pass = True
-        self._mapped_populator: Optional[_MappedPopulator] = None
+        self._mapped_populator: Optional[mapped_weights._MappedPopulator] = None
         self._debug_collect_wait_s = 0.0
         # True once _initialize builds the CPU buffers; unlike `enabled` it
         # never flips back, so disable_offload/enable_offload can toggle
@@ -389,7 +377,7 @@ class LayerwiseOffloadManager:
         # layer indices that are already in gpu
         self._gpu_layers: Set[int] = set()
         # mapped layers handed to the courier and not yet collected
-        self._mapped_courier: Optional[MappedLayerCourier] = None
+        self._mapped_courier: Optional[mapped_weights.MappedLayerCourier] = None
         self._mapped_store_dirty = False
         self._courier_inflight: Set[int] = set()
         # layer_idx -> torch.get_device_module().Event for fine-grained sync, to make sure the weight is resident in pre-hook
@@ -573,7 +561,7 @@ class LayerwiseOffloadManager:
         """
         totals, mapped = self._layer_byte_totals(layer_groups)
         if host_copies_are_redundant():
-            hosting = _shared_pool_hosting(totals, mapped)
+            hosting = mapped_weights._shared_pool_hosting(totals, mapped)
             logger.info(
                 "Layerwise offload: %s keeps %d of %d layers on the checkpoint "
                 "mapping (host and device share one memory pool, so a pinned or "
@@ -817,7 +805,7 @@ class LayerwiseOffloadManager:
                     # Preserve non-contiguous layouts such as the transposed FP8
                     # weight views expected by CUTLASS kernels.
                     if pin_this_layer:
-                        cpu_tensor = _pinned_empty(
+                        cpu_tensor = mapped_weights._pinned_empty(
                             local_weight.shape,
                             dtype=dtype,
                             stride=local_weight.stride(),
@@ -904,10 +892,10 @@ class LayerwiseOffloadManager:
         nbytes = total_numel * dtype.itemsize
         if (
             pin
-            and nbytes >= _REGISTER_MIN_BYTES
+            and nbytes >= mapped_weights._REGISTER_MIN_BYTES
             and all(local.device.type == "cpu" for _, _, local in weights)
         ):
-            storage = _shared_storage(nbytes)
+            storage = mapped_weights._shared_storage(nbytes)
             if storage is not None:
                 buffer = torch.empty(0, dtype=dtype).set_(
                     storage, 0, (total_numel,), (1,)
@@ -917,14 +905,14 @@ class LayerwiseOffloadManager:
                 for name, _, local in weights:
                     offset = offsets[name]
                     buffer[offset : offset + local.numel()].copy_(local.flatten())
-                if _pin_in_place(buffer):
+                if mapped_weights._pin_in_place(buffer):
                     return buffer, True
                 # retain the originals until registration succeeds so fallback
                 # does not hold an extra full-size populated allocation
                 del buffer, storage
 
         buffer = (
-            _pinned_empty(total_numel, dtype=dtype)
+            mapped_weights._pinned_empty(total_numel, dtype=dtype)
             if pin
             else torch.empty(total_numel, dtype=dtype)
         )
@@ -1119,14 +1107,14 @@ class LayerwiseOffloadManager:
         for idx in order:
             reclaim = paged_out < excess
             for tensor in self._mapped_cpu_weights[idx].values():
-                _advise_mapped_source_cold(tensor, reclaim=reclaim)
+                mapped_weights._advise_mapped_source_cold(tensor, reclaim=reclaim)
             if reclaim:
                 paged_out += layer_bytes[idx]
         return paged_out
 
-    def _ensure_mapped_populator(self) -> Optional[_MappedPopulator]:
-        if self._mapped_populator is None and _libc is not None:
-            self._mapped_populator = _MappedPopulator()
+    def _ensure_mapped_populator(self) -> Optional[mapped_weights._MappedPopulator]:
+        if self._mapped_populator is None and mapped_weights._libc is not None:
+            self._mapped_populator = mapped_weights._MappedPopulator()
         return self._mapped_populator
 
     def _await_mapped_populated(self, layer_idx: int) -> bool:
@@ -1138,7 +1126,9 @@ class LayerwiseOffloadManager:
         populator = self._ensure_mapped_populator()
         if populator is None:
             return
-        for ahead in self._next_streamed(after=layer_idx, count=MAPPED_POPULATE_AHEAD):
+        for ahead in self._next_streamed(
+            after=layer_idx, count=mapped_weights.MAPPED_POPULATE_AHEAD
+        ):
             if ahead in self._gpu_layers or ahead in self._courier_inflight:
                 continue
             populator.submit(ahead, self._mapped_cpu_weights.get(ahead, {}).values())
@@ -1377,7 +1367,9 @@ class LayerwiseOffloadManager:
                     # Schedule the disk read for this layer's pages now, in
                     # one bulk request, so it overlaps the previous layer's
                     # compute instead of trickling in at fault-time beats.
-                    advise_willneed(self._mapped_cpu_weights[layer_idx].values())
+                    mapped_weights.advise_willneed(
+                        self._mapped_cpu_weights[layer_idx].values()
+                    )
                     if self._first_pass:
                         # On the pass that may find pages cold, keep the drive
                         # saturated several layers ahead from parallel threads:
@@ -1418,13 +1410,15 @@ class LayerwiseOffloadManager:
                     if not envs.SGLANG_DIFFUSION_DISABLE_MAPPED_WILLNEED:
                         # A blocking read on this thread: fault the range in
                         # sequentially so a cold cache fills at drive speed.
-                        populate_mapped_source([cpu_tensor])
+                        mapped_weights.populate_mapped_source([cpu_tensor])
                     gpu_tensor = torch.empty(
                         meta["shape"], dtype=meta["dtype"], device=self.device
                     )
                     gpu_tensor.copy_(cpu_tensor, non_blocking=False)
                     if self._mapped_source_is_cold(layer_idx):
-                        _advise_mapped_source_cold(cpu_tensor, reclaim=True)
+                        mapped_weights._advise_mapped_source_cold(
+                            cpu_tensor, reclaim=True
+                        )
                     target.data = self._wrap_for_target(
                         target, self._in_use_dtype(gpu_tensor)
                     )
@@ -1490,7 +1484,7 @@ class LayerwiseOffloadManager:
         self._courier_inflight.clear()
         self._mapped_store_dirty = False
 
-    def _ensure_mapped_courier(self) -> Optional[MappedLayerCourier]:
+    def _ensure_mapped_courier(self) -> Optional[mapped_weights.MappedLayerCourier]:
         """The courier, built on first use; None where it cannot help."""
         if self._mapped_courier is not None:
             return self._mapped_courier
@@ -1504,7 +1498,7 @@ class LayerwiseOffloadManager:
         if not self._mapped_bytes:
             return None
         try:
-            self._mapped_courier = MappedLayerCourier(
+            self._mapped_courier = mapped_weights.MappedLayerCourier(
                 mapped_cpu_weights=self._mapped_cpu_weights,
                 weight_metadata=self._weight_metadata,
                 device=self.device,
@@ -1528,7 +1522,8 @@ class LayerwiseOffloadManager:
                     # per request; one armed once (every layer resident) has
                     # no such pass to protect
                     and (
-                        self._mapped_bytes >= MAPPED_DIRECT_READ_MIN_BYTES
+                        self._mapped_bytes
+                        >= mapped_weights.MAPPED_DIRECT_READ_MIN_BYTES
                         or not self._streamed_order
                     )
                 ),
@@ -1542,7 +1537,7 @@ class LayerwiseOffloadManager:
                 "thread with %d pinned slots, so their device copies overlap "
                 "compute instead of stalling it.",
                 self.layers_attr_str,
-                MappedLayerCourier._NUM_SLOTS,
+                mapped_weights.MappedLayerCourier._NUM_SLOTS,
             )
         except (RuntimeError, MemoryError, ValueError) as exc:
             logger.info(
@@ -2015,7 +2010,7 @@ class LayerwiseOffloadManager:
         consolidated: Dict[torch.dtype, torch.Tensor] = {}
         for dtype, source in self._consolidated_cpu_weights.get(layer_idx, {}).items():
             target = (
-                _pinned_empty(*source.shape, dtype=dtype)
+                mapped_weights._pinned_empty(*source.shape, dtype=dtype)
                 if pinned
                 else torch.empty(source.shape, dtype=dtype, device="cpu")
             )
@@ -2025,7 +2020,9 @@ class LayerwiseOffloadManager:
         strided: Dict[str, torch.Tensor] = {}
         for name, source in self._strided_cpu_weights.get(layer_idx, {}).items():
             target = (
-                _pinned_empty(source.shape, dtype=source.dtype, stride=source.stride())
+                mapped_weights._pinned_empty(
+                    source.shape, dtype=source.dtype, stride=source.stride()
+                )
                 if pinned
                 else torch.empty_strided(
                     size=source.shape,
