@@ -1666,7 +1666,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if self.scheduler.metrics_reporter.enable_metrics:
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
             else:
-                raise ValueError(f"Unexpected poll case: {poll}")
+                # Transferring or Success before this request published its
+                # destination: the status belongs to another request on the same
+                # bootstrap_room. Fail this request, not the scheduler.
+                error_message = f"Decode handshake got unexpected poll state {poll} for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
+                logger.error(error_message)
+                prepare_abort(
+                    decode_req.req,
+                    error_message,
+                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+                if self.scheduler.metrics_reporter.enable_metrics:
+                    self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
 
     def _ensure_prefill_info(
         self, addr_to_reqs: Dict[str, List[DecodeRequest]]

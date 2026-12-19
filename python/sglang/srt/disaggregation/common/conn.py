@@ -3310,6 +3310,7 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    _second_receiver_reason: Optional[str] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3337,12 +3338,14 @@ class CommonKVReceiver(BaseKVReceiver):
         self.abort_notified: bool = False
         self._abort_generation: Optional[int] = None
         self._connection_pool_entries: Dict[str, List[Dict]] = {}
-        self._owns_bootstrap_room = not (
-            mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
-        )
+        # A room has one receiver. A second one (the same request sent twice, or
+        # a client reusing a live bootstrap_room) fails alone: the room's status
+        # and failure record belong to the live receiver.
+        self._owns_bootstrap_room = bootstrap_room not in mgr.request_status
         if not self._owns_bootstrap_room:
-            mgr.record_failure(bootstrap_room, "Duplicate decode bootstrap room")
-            mgr.update_status(bootstrap_room, KVPoll.Failed)
+            self._second_receiver_reason = (
+                f"Second receiver for live bootstrap_room {bootstrap_room}"
+            )
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
@@ -3829,6 +3832,8 @@ class CommonKVReceiver(BaseKVReceiver):
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
         self.clear()
+        if self._second_receiver_reason is not None:
+            raise KVTransferError(self.bootstrap_room, self._second_receiver_reason)
         with self.kv_mgr.failure_lock:
             failure_reason = self.kv_mgr.failure_records.pop(self.bootstrap_room, None)
         raise KVTransferError(
