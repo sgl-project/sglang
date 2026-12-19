@@ -242,3 +242,103 @@ def test_adaln_dispatch_matches_per_layer_reference_across_steps(
         torch.testing.assert_close(audio, expected[1:2], rtol=0, atol=0)
     if stack == "cache_dit":
         assert len(wrapper_calls) == 3
+
+
+@torch.inference_mode()
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_modulate_fp32_tables_use_eager_fallback_on_hip(monkeypatch):
+    device = torch.device("cuda")
+    g = torch.Generator(device=device).manual_seed(0)
+    x = torch.randn(4, 16, device=device, generator=g).bfloat16()
+    other = torch.randn(4, 16, device=device, generator=g).bfloat16()
+    shift = torch.randn(2, 16, device=device, generator=g, dtype=torch.float32)
+    scale = torch.randn(2, 16, device=device, generator=g, dtype=torch.float32)
+    gate = torch.randn(2, 16, device=device, generator=g, dtype=torch.float32)
+    indices = torch.tensor([0, 1, 0, 1], device=device)
+
+    ref_ss = (
+        x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
+    ).to(torch.bfloat16)
+    ref_gate = (x + gate.index_select(0, indices) * other).to(torch.bfloat16)
+
+    def _forbid(name):
+        def _fail(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called on HIP")
+
+        return _fail
+
+    orig_hip = torch.version.hip
+    bf16_calls = []
+
+    def _track(name, fn):
+        def _wrapped(*args, **kwargs):
+            bf16_calls.append(name)
+            with monkeypatch.context() as m:
+                m.setattr(torch.version, "hip", orig_hip)
+                return fn(*args, **kwargs)
+
+        return _wrapped
+
+    for fp32_name in (
+        "indexed_scale_shift_fp32_",
+        "indexed_gate_fp32_",
+        "indexed_gate_fp32",
+    ):
+        monkeypatch.setattr(h3, fp32_name, _forbid(fp32_name))
+
+    for bf16_name in (
+        "indexed_scale_shift_bf16_",
+        "indexed_gate_bf16_",
+        "indexed_gate_bf16",
+    ):
+        monkeypatch.setattr(h3, bf16_name, _track(bf16_name, getattr(h3, bf16_name)))
+
+    shift_bf16, scale_bf16, gate_bf16 = (
+        shift.bfloat16(),
+        scale.bfloat16(),
+        gate.bfloat16(),
+    )
+    ref_ss_bf16 = (
+        x * (1.0 + scale_bf16.index_select(0, indices))
+        + shift_bf16.index_select(0, indices)
+    ).to(torch.bfloat16)
+    ref_gate_bf16 = (x + gate_bf16.index_select(0, indices) * other).to(torch.bfloat16)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch.version, "hip", "6.3.0")
+        got_ss = h3._modulate_scale_shift(
+            x.clone(), shift, scale, indices, dtype=torch.bfloat16
+        )
+        torch.testing.assert_close(got_ss, ref_ss, rtol=0, atol=0)
+
+        for allow_inplace in (True, False):
+            x_in = x.clone()
+            got_gate = h3._modulate_gate(
+                x_in,
+                gate,
+                other,
+                indices,
+                dtype=torch.bfloat16,
+                allow_inplace=allow_inplace,
+            )
+            torch.testing.assert_close(got_gate, ref_gate, rtol=0, atol=0)
+            if not allow_inplace:
+                assert torch.equal(x_in, x)
+
+        torch.testing.assert_close(
+            h3._modulate_scale_shift(
+                x.clone(), shift_bf16, scale_bf16, indices, dtype=torch.bfloat16
+            ),
+            ref_ss_bf16,
+            rtol=0,
+            atol=0,
+        )
+        torch.testing.assert_close(
+            h3._modulate_gate(
+                x.clone(), gate_bf16, other, indices, dtype=torch.bfloat16
+            ),
+            ref_gate_bf16,
+            rtol=0,
+            atol=0,
+        )
+    assert bf16_calls == ["indexed_scale_shift_bf16_", "indexed_gate_bf16_"]
