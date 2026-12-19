@@ -46,6 +46,8 @@ def cache_once(fn: F) -> F:
     """
     NOTE: `functools.lru_cache` is not compatible with `torch.compile`
     So we manually implement a simple cache_once decorator to replace it.
+    Concurrent misses for the same key are not synchronized. For background
+    startup builds, see the contract in `sglang.kernels.jit.warmup`.
     """
     result_map = {}
 
