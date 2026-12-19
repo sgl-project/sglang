@@ -12,7 +12,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    resolve_schema_properties,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +173,7 @@ class HunyuanDetector(BaseFormatDetector):
         self._streaming_tool_name: Optional[str] = None
         self._completed_args: Dict[str, Any] = {}
         self._streamed_json_len: int = 0
+        self._streaming_union_schema = None
 
     # ------------------------------------------------------------------
     # Type-normalization helpers
@@ -214,9 +218,12 @@ class HunyuanDetector(BaseFormatDetector):
     @staticmethod
     def _get_types(arg_schema: dict) -> Set[str]:
         schemas = HunyuanDetector._get_schema_options(arg_schema)
-        return {
-            HunyuanDetector._normalize_type(s.get("type", "string")) for s in schemas
-        } - {"null"}
+        types = set()
+        for schema in schemas:
+            raw = schema.get("type", "string")
+            for item in raw if isinstance(raw, list) else [raw]:
+                types.add(HunyuanDetector._normalize_type(item))
+        return types - {"null"}
 
     @staticmethod
     def _is_only_string_type(
@@ -271,7 +278,10 @@ class HunyuanDetector(BaseFormatDetector):
         """Unified value parser: bool → int → number → json (array/obj) → string."""
         arg_schema = HunyuanDetector._get_arg_schema(function_name, arg_key, tools)
         types = HunyuanDetector._get_types(arg_schema)
+        return HunyuanDetector._convert_value(value, types)
 
+    @staticmethod
+    def _convert_value(value: str, types: Set[str]) -> Any:
         if "boolean" in types:
             r = HunyuanDetector._try_parse_bool(value)
             if r is not None:
@@ -299,6 +309,27 @@ class HunyuanDetector(BaseFormatDetector):
         return HunyuanDetector._deserialize(value)
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _needs_oneof_context(schema: Optional[dict]) -> bool:
+        if not schema or not isinstance(schema.get("oneOf"), list):
+            return False
+        properties = get_schema_properties(schema)
+        for branch in schema["oneOf"]:
+            for key, field in get_schema_properties(branch).items():
+                if isinstance(field, dict):
+                    types = HunyuanDetector._get_types(field)
+                    if types != HunyuanDetector._get_types(properties.get(key, {})):
+                        return True
+        return False
+
+    def _parse_pairs(self, text: str, schema: dict) -> Dict[str, Any]:
+        pairs = {k.strip(): v for k, v in self.func_args_regex.findall(text)}
+        properties = resolve_schema_properties(schema, pairs)
+        return {
+            key: self._convert_value(raw, self._get_types(properties.get(key, {})))
+            for key, raw in pairs.items()
+        }
+
     # Non-streaming
     # ------------------------------------------------------------------
 
@@ -325,14 +356,13 @@ class HunyuanDetector(BaseFormatDetector):
                     )
                     continue
 
-                arg_dict: Dict[str, Any] = {}
-                for key, value in self.func_args_regex.findall(function_args):
-                    key = key.strip()
-                    arg_dict[key] = self._parse_value(value, function_name, key, tools)
+                index = tool_indices.get(function_name, -1)
+                schema = tools[index].function.parameters if index >= 0 else None
+                arg_dict = self._parse_pairs(function_args, schema or {})
 
                 calls.append(
                     ToolCallItem(
-                        tool_index=tool_indices.get(function_name, -1),
+                        tool_index=index,
                         name=function_name,
                         parameters=json.dumps(arg_dict, ensure_ascii=False),
                     )
@@ -429,6 +459,11 @@ class HunyuanDetector(BaseFormatDetector):
                     )
 
                 self._streaming_tool_name = tool_name
+                index = self._tool_indices.get(tool_name, -1)
+                schema = tools[index].function.parameters if index >= 0 else None
+                self._streaming_union_schema = (
+                    schema if self._needs_oneof_context(schema) else None
+                )
                 self.current_tool_id += 1
                 while len(self.streamed_args_for_tool) <= self.current_tool_id:
                     self.streamed_args_for_tool.append("")
@@ -461,6 +496,15 @@ class HunyuanDetector(BaseFormatDetector):
             args_text = self._buffer[:end_idx]
         else:
             args_text = self._buffer
+
+        if self._streaming_union_schema is not None:
+            # A later discriminator can change the JSON type of an earlier field.
+            if not is_complete:
+                return []
+            self._completed_args = self._parse_pairs(
+                args_text, self._streaming_union_schema
+            )
+            args_text = ""
 
         # 1. Absorb closed <arg_key>..<arg_value> pairs.
         last_closed_end = 0
