@@ -33,6 +33,11 @@ from sglang.srt.eplb.expert_distribution import (
     get_global_expert_distribution_recorder,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hardware_backend.npu.glm5next import (
+    glm5next_rms_norm_gated,
+    is_glm5next_a3_kda_int8_allgather_enabled,
+    is_glm5next_a3_o_norm_fusion_enabled,
+)
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
 from sglang.srt.layers.attention.vision import VisionAttention
@@ -1121,14 +1126,22 @@ class Glm5NextLinearAttention(nn.Module):
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
-        gathered_rows = hidden_states.shape[0]
+        is_prequant_tuple = isinstance(hidden_states, tuple)
+        gathered_rows = (
+            hidden_states[0].shape[0] if is_prequant_tuple else hidden_states.shape[0]
+        )
         interleave_extend = _cp_interleave.is_interleave_extend(forward_batch)
         if (
             self.do_fuse_qkvbfg
             and interleave_extend
             and forward_batch.attn_cp_metadata.gather_index is None
-            and _cp_interleave._use_interleave_rows(hidden_states)
-            and hidden_states.ndim == 2
+            and (
+                is_prequant_tuple
+                or (
+                    _cp_interleave._use_interleave_rows(hidden_states)
+                    and hidden_states.ndim == 2
+                )
+            )
         ):
             # Run the row-wise input projection in rank-major order, then reorder
             # and split its 3 outputs directly into contiguous sequence-order buffers.
@@ -1184,7 +1197,21 @@ class Glm5NextLinearAttention(nn.Module):
             fused_onorm = self.attn._k3_onorm_consumed
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
-            core_attn_out = self.o_norm(core_attn_out, norm_gate)
+            fused_o = None
+            if is_glm5next_a3_o_norm_fusion_enabled() and self.o_norm.bias is None:
+                fused_o = glm5next_rms_norm_gated(
+                    core_attn_out,
+                    norm_gate,
+                    self.o_norm.weight,
+                    eps=self.o_norm.eps,
+                    activation=self.o_norm.activation,
+                    inplace=True,
+                )
+            core_attn_out = (
+                fused_o
+                if fused_o is not None
+                else self.o_norm(core_attn_out, norm_gate)
+            )
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
 
         if getattr(self, "_o_proj_alltoall", False):
@@ -1281,9 +1308,45 @@ def _kda_cp_row_transport(bind: Optional[Any] = None) -> RowTransport:
     return RowTransport(rows, bind)
 
 
+def _can_kda_cp_int8_allgather(
+    attn: Any,
+    hidden_states: Any,
+    forward_batch: ForwardBatch,
+) -> bool:
+    """Whether KDA interleave-CP can dynamic-quantize before AllGather.
+
+    All CP ranks join both gathers, so every predicate must agree across ranks.
+    """
+    if (
+        not isinstance(hidden_states, torch.Tensor)
+        or hidden_states.ndim != 2
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.shape[0] == 0
+        or not getattr(attn, "do_fuse_qkvbfg", False)
+        or not _cp_interleave.is_interleave_extend(forward_batch)
+        or forward_batch.attn_cp_metadata.gather_index is not None
+        or not _cp_interleave._use_interleave_rows(hidden_states)
+    ):
+        return False
+    fused_proj = getattr(attn, "fused_qkvbfg_a_proj", None)
+    quant_method = getattr(fused_proj, "quant_method", None)
+    if quant_method is None:
+        return False
+    if isinstance(quant_method, _KdaNpuW8A8LinearMethod):
+        return bool(quant_method._quantized)
+    inner = getattr(quant_method, "_npu_method", None) or getattr(
+        quant_method, "kernel", None
+    )
+    target = inner if inner is not None else quant_method
+    return type(target).__name__ == "NPUW8A8Int8DynamicLinearMethod"
+
+
 class _KdaCpTransportBind:
+    def __init__(self, attn: Optional[Any] = None):
+        self.attn = attn
+
     def __call__(self, hidden_states, forward_batch, context, rows, overlapped):
-        return _KdaCpTransport(hidden_states, forward_batch, rows)
+        return _KdaCpTransport(hidden_states, forward_batch, rows, attn=self.attn)
 
 
 class _KdaCpTransport(ComputeTransport):
@@ -1294,11 +1357,25 @@ class _KdaCpTransport(ComputeTransport):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         rows: TransportRows,
+        attn: Optional[Any] = None,
     ):
         self.rows = rows
         self.sum_in_return = False
         if forward_batch.forward_mode.is_idle() or rows.source == rows.compute:
             self.input = hidden_states
+        elif (
+            attn is not None
+            and is_glm5next_a3_kda_int8_allgather_enabled()
+            and _can_kda_cp_int8_allgather(attn, hidden_states, forward_batch)
+        ):
+            from sgl_kernel_npu.operators import quant as npu_quant_ops
+
+            q_local, s_local = npu_quant_ops.dynamic_quant(hidden_states)
+            q_gathered = _cp_interleave.attn_cp_interleave_gather(q_local)
+            s_gathered = _cp_interleave.attn_cp_interleave_gather(
+                s_local.reshape(-1, 1)
+            ).reshape(-1)
+            self.input = (q_gathered, s_gathered)
         else:
             self.input = _cp_interleave.attn_cp_interleave_gather(hidden_states)
 
@@ -1457,6 +1534,7 @@ class Glm5NextDecoderLayer(nn.Module):
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
             kda_cp_o_proj_alltoall=kda_cp_o_proj_alltoall,
+            kda_attn=self.self_attn if self.is_linear_attn else None,
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
@@ -1482,6 +1560,7 @@ class Glm5NextDecoderLayer(nn.Module):
         cp_moe_fp8_transport=False,
         moe=None,
         kda_cp_o_proj_alltoall=False,
+        kda_attn=None,
     ):
         """The attention and FFN stages the layer at ``layer_id`` declares:
         the model's shared declaration function (see make_layers), which the
@@ -1503,7 +1582,9 @@ class Glm5NextDecoderLayer(nn.Module):
         is_kda = config.is_kda_layer(layer_id)
         attn_row_transport = None
         if is_kda and kda_cp_o_proj_alltoall:
-            attn_row_transport = _kda_cp_row_transport(_KdaCpTransportBind())
+            attn_row_transport = _kda_cp_row_transport(
+                _KdaCpTransportBind(attn=kda_attn)
+            )
         return (
             declare_attn(
                 read=residual.attn_readout,
