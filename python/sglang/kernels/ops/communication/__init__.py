@@ -114,3 +114,14 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         module="sp_collective_gemm",
     )
 del _fn
+
+for _fn in ("custom_hier_ring_reduce_scatter", "custom_hier_ring_all_gather"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.ring_simple:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.HIP}),
+        )
+    )
+del _fn

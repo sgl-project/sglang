@@ -324,6 +324,91 @@ def test_hier_ring_simple(
     )
 
 
+@pytest.mark.parametrize(
+    "buffer_size", [HIER_RING_SIMPLE_BUFFER_SIZE, RING_SMALL_FIFO_BYTES]
+)
+@pytest.mark.parametrize("use_graph", USE_GRAPH_OPTIONS)
+@pytest.mark.parametrize("dtype", TEST_DTYPES)
+@pytest.mark.parametrize("shard_bytes", [256, 4096 + 16, 1024 * 1024])
+@torch.inference_mode()
+def test_hier_ring_reduce_scatter_and_all_gather(
+    shard_bytes: int, dtype: torch.dtype, use_graph: bool, buffer_size: int
+) -> None:
+    hier_ring = _init_hier_ring_once(buffer_size)
+    if hier_ring is None:
+        pytest.skip(
+            "hier_ring_simple needs ROCm gfx1250 partition pairs on at least two accelerators"
+        )
+    nccl_group = _init_nccl_group_once()
+    world_size = dist.get_world_size(nccl_group)
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    shard_elems = shard_bytes // elem_size
+    full_elems = shard_elems * world_size
+
+    x_full = torch.randn(full_elems, dtype=dtype, device=device) * 0.1
+    rs_ref = torch.empty(shard_elems, dtype=dtype, device=device)
+    rs_out = torch.empty(shard_elems, dtype=dtype, device=device)
+    dist.reduce_scatter_tensor(rs_ref, x_full, group=nccl_group)
+
+    ag_ref = torch.empty(full_elems, dtype=dtype, device=device)
+    ag_out = torch.empty(full_elems, dtype=dtype, device=device)
+    dist.all_gather_into_tensor(ag_ref, rs_ref, group=nccl_group)
+
+    pk_elems = max(16, shard_bytes // 4)
+    pk_shard = torch.randint(0, 10000, (pk_elems,), dtype=torch.int32, device=device)
+    pk_ref = torch.empty(pk_elems * world_size, dtype=torch.int32, device=device)
+    pk_out = torch.empty(pk_elems * world_size, dtype=torch.int32, device=device)
+    dist.all_gather_into_tensor(pk_ref, pk_shard, group=nccl_group)
+
+    def run_ops() -> None:
+        hier_ring.reduce_scatter(rs_out, x_full)
+        hier_ring.all_gather(ag_out, rs_out)
+        hier_ring.all_gather(pk_out, pk_shard)
+
+    atol = (
+        2e-2 if dtype == torch.bfloat16 else (5e-3 if dtype == torch.float16 else 1e-4)
+    )
+    rtol = (
+        2e-2 if dtype == torch.bfloat16 else (5e-3 if dtype == torch.float16 else 1e-4)
+    )
+
+    if use_graph:
+        run_ops()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run_ops()
+        for _ in range(2):
+            x_full.copy_(torch.randn(full_elems, dtype=dtype, device=device) * 0.1)
+            pk_shard.copy_(
+                torch.randint(0, 10000, (pk_elems,), dtype=torch.int32, device=device)
+            )
+            rs_out.zero_()
+            ag_out.zero_()
+            pk_out.zero_()
+            dist.reduce_scatter_tensor(rs_ref, x_full, group=nccl_group)
+            dist.all_gather_into_tensor(ag_ref, rs_ref, group=nccl_group)
+            dist.all_gather_into_tensor(pk_ref, pk_shard, group=nccl_group)
+            graph.replay()
+            torch.cuda.synchronize()
+            torch.testing.assert_close(rs_out, rs_ref, atol=atol, rtol=rtol)
+            torch.testing.assert_close(ag_out, ag_ref, atol=atol, rtol=rtol)
+            torch.testing.assert_close(pk_out, pk_ref, atol=0, rtol=0)
+    else:
+        run_ops()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(rs_out, rs_ref, atol=atol, rtol=rtol)
+        torch.testing.assert_close(ag_out, ag_ref, atol=atol, rtol=rtol)
+        torch.testing.assert_close(pk_out, pk_ref, atol=0, rtol=0)
+
+    ar_ref = x_full.clone()
+    dist.all_reduce(ar_ref, group=nccl_group)
+    ar_out = hier_ring.all_reduce(x_full)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ar_out, ar_ref, atol=atol, rtol=rtol)
+
+
 @cache_once
 def _init_hier_comm_once() -> CustomAllReduceV2 | None:
     """A communicator whose table takes hier_2shot_push from 256 KB to 32 MB."""

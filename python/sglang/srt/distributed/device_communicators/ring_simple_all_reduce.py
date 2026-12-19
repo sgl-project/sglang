@@ -9,6 +9,8 @@ from torch.distributed import ProcessGroup
 from sglang.kernels.ops.communication.ring_simple import (
     HierRingPlane,
     RingPlane,
+    custom_hier_ring_all_gather,
+    custom_hier_ring_reduce_scatter,
     custom_hier_ring_simple,
     custom_ring_simple,
 )
@@ -209,6 +211,12 @@ class HierRingSimpleAllReduce:
         half = pair.index(rank)
         accel = pairs.index(pair)
         num_accels = len(pairs)
+        self._device = device
+        self._pair_ranks: List[int] = [int(r) for pair_item in pairs for r in pair_item]
+        if sorted(self._pair_ranks) != list(range(world_size)):
+            raise ValueError(
+                f"pairs must be a permutation of 0..{world_size - 1}, got {pairs}"
+            )
         self._plane: Optional[HierRingPlane] = HierRingPlane(
             rank,
             world_size,
@@ -237,6 +245,20 @@ class HierRingSimpleAllReduce:
 
     def all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         return custom_hier_ring_simple(self._plane, input)
+
+    def reduce_scatter(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        if input.device != self._device or output.device != self._device:
+            raise ValueError(
+                f"expected tensors on {self._device}, got {input.device} and {output.device}"
+            )
+        custom_hier_ring_reduce_scatter(self._plane, input, output, self._pair_ranks)
+
+    def all_gather(self, output: torch.Tensor, input: torch.Tensor) -> None:
+        if input.device != self._device or output.device != self._device:
+            raise ValueError(
+                f"expected tensors on {self._device}, got {input.device} and {output.device}"
+            )
+        custom_hier_ring_all_gather(self._plane, input, output, self._pair_ranks)
 
     def close(self) -> None:
         self._plane = None  # the views go before the memory

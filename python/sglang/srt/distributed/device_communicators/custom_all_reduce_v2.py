@@ -663,6 +663,101 @@ class CustomAllReduceV2:
         choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
+    _MAX_HIER_SHARD_BYTES = ((1 << 32) - 1) * 16
+
+    @staticmethod
+    def _buffers_overlap(ptr_a: int, nbytes_a: int, ptr_b: int, nbytes_b: int) -> bool:
+        return ptr_a < ptr_b + nbytes_b and ptr_b < ptr_a + nbytes_a
+
+    def has_hier_ring_shard(self) -> bool:
+        return not self.disabled and self._hier_ring is not None
+
+    def _stage_hier_ring_io(
+        self, output: torch.Tensor, input: torch.Tensor, out_bytes: int, in_bytes: int
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        if (
+            not input.is_contiguous()
+            or input.data_ptr() % 16 != 0
+            or input.is_conj()
+            or input.is_neg()
+        ):
+            inp_run = input.resolve_conj().resolve_neg().contiguous().clone()
+        else:
+            inp_run = input
+        needs_out_stage = (
+            not output.is_contiguous()
+            or output.data_ptr() % 16 != 0
+            or output.is_conj()
+            or output.is_neg()
+            or self._buffers_overlap(
+                inp_run.data_ptr(), in_bytes, output.data_ptr(), out_bytes
+            )
+        )
+        out_run = (
+            torch.empty_like(output, memory_format=torch.contiguous_format)
+            if needs_out_stage
+            else output
+        )
+        return out_run, inp_run, needs_out_stage
+
+    def hier_ring_reduce_scatter(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> bool:
+        # Routing depends only on rank-uniform metadata (never address/stride/overlap)
+        # so all ranks choose the same collective; local layout edge cases are staged.
+        if self.disabled or self._hier_ring is None:
+            return False
+        if output.dtype != input.dtype or input.dtype not in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+        ):
+            return False
+        if input.device != self.device or output.device != self.device:
+            raise ValueError(
+                f"expected tensors on {self.device}, got {input.device} and {output.device}"
+            )
+        out_bytes = output.numel() * output.element_size()
+        in_bytes = input.numel() * input.element_size()
+        if (
+            out_bytes == 0
+            or out_bytes > self._MAX_HIER_SHARD_BYTES
+            or out_bytes % 16 != 0
+            or input.numel() != output.numel() * self.world_size
+        ):
+            return False
+        out_run, inp_run, copy_back = self._stage_hier_ring_io(
+            output, input, out_bytes, in_bytes
+        )
+        self._hier_ring.reduce_scatter(out_run, inp_run)
+        if copy_back:
+            output.copy_(out_run)
+        return True
+
+    def hier_ring_all_gather(self, output: torch.Tensor, input: torch.Tensor) -> bool:
+        if self.disabled or self._hier_ring is None:
+            return False
+        if input.device != self.device or output.device != self.device:
+            raise ValueError(
+                f"expected tensors on {self.device}, got {input.device} and {output.device}"
+            )
+        in_bytes = input.numel() * input.element_size()
+        out_bytes = output.numel() * output.element_size()
+        if (
+            in_bytes == 0
+            or in_bytes > self._MAX_HIER_SHARD_BYTES
+            or in_bytes % 16 != 0
+            or out_bytes != in_bytes * self.world_size
+        ):
+            return False
+        out_run, inp_run, copy_back = self._stage_hier_ring_io(
+            output, input, out_bytes, in_bytes
+        )
+        self._hier_ring.all_gather(out_run, inp_run)
+        if copy_back:
+            output.copy_(out_run)
+        return True
+
     # ------------------------------------------------------------------
     # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
     # calls on a communicator that has them

@@ -142,5 +142,196 @@ class TestGfx1250InboxRanges(CustomTestCase):
             self.assertIsNone(inbox.choose(24))
 
 
+class _StubCarV2(car_v2.CustomAllReduceV2):
+    def close(self) -> None:
+        pass
+
+
+class TestGfx1250HierRingShardGuards(CustomTestCase):
+    """Negative-branch, device, overflow, and local-staging contracts for hier_ring RS/AG (no GPU)."""
+
+    @staticmethod
+    def _fake_tensor(
+        numel,
+        dtype=torch.bfloat16,
+        *,
+        ptr=0x10000,
+        device=torch.device("cuda:0"),
+        contiguous=True,
+        conj=False,
+        neg=False,
+    ):
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        copied = []
+        resolved = SimpleNamespace(
+            dtype=dtype,
+            device=device,
+            numel=lambda: numel,
+            element_size=lambda: elem_size,
+            is_contiguous=lambda: True,
+            is_conj=lambda: False,
+            is_neg=lambda: False,
+            data_ptr=lambda: 0xA0000,
+        )
+        resolved.resolve_conj = lambda: resolved
+        resolved.resolve_neg = lambda: resolved
+        resolved.contiguous = lambda: resolved
+        resolved.clone = lambda: resolved
+        return SimpleNamespace(
+            dtype=dtype,
+            device=device,
+            numel=lambda: numel,
+            element_size=lambda: elem_size,
+            is_contiguous=lambda: contiguous,
+            is_conj=lambda: conj,
+            is_neg=lambda: neg,
+            data_ptr=lambda: ptr,
+            resolve_conj=lambda: resolved,
+            resolve_neg=lambda: resolved,
+            contiguous=lambda: resolved,
+            clone=lambda: resolved,
+            copy_=lambda src: copied.append(src),
+            _copied=copied,
+        )
+
+    @staticmethod
+    def _comm(
+        world_size=8, *, disabled=False, has_ring=True, device=torch.device("cuda:0")
+    ):
+        calls = []
+        comm = object.__new__(_StubCarV2)
+        comm.disabled = disabled
+        comm.world_size = world_size
+        comm.device = device
+        comm._hier_ring = (
+            SimpleNamespace(
+                reduce_scatter=lambda out, inp: calls.append(("rs", out, inp)),
+                all_gather=lambda out, inp: calls.append(("ag", out, inp)),
+            )
+            if has_ring
+            else None
+        )
+        return comm, calls
+
+    def test_reduce_scatter_guards_staging_and_dispatch(self):
+        comm, calls = self._comm(world_size=8)
+        inp = self._fake_tensor(512, ptr=0x10000)
+        out = self._fake_tensor(64, ptr=0x20000)
+        self.assertTrue(comm.has_hier_ring_shard())
+        self.assertTrue(comm.hier_ring_reduce_scatter(out, inp))
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0][1], out)
+        self.assertIs(calls[0][2], inp)
+
+        self.assertFalse(
+            comm.hier_ring_reduce_scatter(
+                self._fake_tensor(64, dtype=torch.float16, ptr=0x20000), inp
+            )
+        )
+        self.assertFalse(
+            comm.hier_ring_reduce_scatter(
+                self._fake_tensor(63, ptr=0x20000),
+                self._fake_tensor(63 * 8, ptr=0x10000),
+            )
+        )
+        self.assertFalse(
+            comm.hier_ring_reduce_scatter(
+                self._fake_tensor(1 << 35, ptr=0x100000000000),
+                self._fake_tensor(8 << 35, ptr=0x200000000000),
+            )
+        )
+        with self.assertRaises(ValueError):
+            comm.hier_ring_reduce_scatter(
+                self._fake_tensor(64, device=torch.device("cpu"), ptr=0x20000),
+                self._fake_tensor(512, device=torch.device("cpu"), ptr=0x10000),
+            )
+        with self.assertRaises(ValueError):
+            comm.hier_ring_reduce_scatter(
+                self._fake_tensor(64, device=torch.device("cuda:1"), ptr=0x20000),
+                self._fake_tensor(512, device=torch.device("cuda:1"), ptr=0x10000),
+            )
+        self.assertEqual(len(calls), 1)
+
+        misaligned_inp = self._fake_tensor(512, ptr=0x10002)
+        direct_out = self._fake_tensor(64, ptr=0x10020)
+        self.assertTrue(comm.hier_ring_reduce_scatter(direct_out, misaligned_inp))
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1][1], direct_out)
+        self.assertEqual(calls[1][2].data_ptr(), 0xA0000)
+        self.assertEqual(direct_out._copied, [])
+
+        staged_out = self._fake_tensor(64, ptr=0xB0000)
+        aliased_out = self._fake_tensor(64, ptr=0x10020)
+        with patch.object(torch, "empty_like", return_value=staged_out):
+            self.assertTrue(comm.hier_ring_reduce_scatter(aliased_out, inp))
+        self.assertEqual(len(calls), 3)
+        self.assertIs(calls[2][1], staged_out)
+        self.assertIs(calls[2][2], inp)
+        self.assertEqual(aliased_out._copied, [staged_out])
+
+        neg_inp = self._fake_tensor(512, ptr=0x10000, neg=True)
+        neg_out = self._fake_tensor(64, ptr=0x20000, neg=True)
+        with patch.object(torch, "empty_like", return_value=staged_out):
+            self.assertTrue(comm.hier_ring_reduce_scatter(neg_out, neg_inp))
+        self.assertEqual(len(calls), 4)
+        self.assertIs(calls[3][1], staged_out)
+        self.assertEqual(calls[3][2].data_ptr(), 0xA0000)
+        self.assertEqual(neg_out._copied, [staged_out])
+
+        comm_off, _ = self._comm(disabled=True)
+        self.assertFalse(comm_off.has_hier_ring_shard())
+        self.assertFalse(comm_off.hier_ring_reduce_scatter(out, inp))
+
+    def test_all_gather_guards_staging_and_dispatch(self):
+        comm, calls = self._comm(world_size=8)
+        inp = self._fake_tensor(64, dtype=torch.int32, ptr=0x10000)
+        out = self._fake_tensor(512, dtype=torch.int32, ptr=0x20000)
+        self.assertTrue(comm.hier_ring_all_gather(out, inp))
+        self.assertEqual(len(calls), 1)
+
+        with self.assertRaises(ValueError):
+            comm.hier_ring_all_gather(
+                self._fake_tensor(
+                    512, dtype=torch.int32, device=torch.device("cuda:1"), ptr=0x20000
+                ),
+                self._fake_tensor(
+                    64, dtype=torch.int32, device=torch.device("cuda:1"), ptr=0x10000
+                ),
+            )
+        self.assertFalse(
+            comm.hier_ring_all_gather(
+                self._fake_tensor(256, dtype=torch.int32, ptr=0x20000), inp
+            )
+        )
+        self.assertFalse(
+            comm.hier_ring_all_gather(
+                self._fake_tensor(8 << 34, dtype=torch.int32, ptr=0x200000000000),
+                self._fake_tensor(1 << 34, dtype=torch.int32, ptr=0x100000000000),
+            )
+        )
+        self.assertEqual(len(calls), 1)
+
+        staged_out = self._fake_tensor(512, dtype=torch.int32, ptr=0xB0000)
+        aliased_out = self._fake_tensor(512, dtype=torch.int32, ptr=0x10000)
+        with patch.object(torch, "empty_like", return_value=staged_out):
+            self.assertTrue(comm.hier_ring_all_gather(aliased_out, inp))
+        self.assertEqual(len(calls), 2)
+        self.assertIs(calls[1][1], staged_out)
+        self.assertEqual(aliased_out._copied, [staged_out])
+
+        conj_inp = self._fake_tensor(64, dtype=torch.complex64, ptr=0x10000, conj=True)
+        conj_out = self._fake_tensor(512, dtype=torch.complex64, ptr=0x20000, conj=True)
+        with patch.object(torch, "empty_like", return_value=staged_out):
+            self.assertTrue(comm.hier_ring_all_gather(conj_out, conj_inp))
+        self.assertEqual(len(calls), 3)
+        self.assertIs(calls[2][1], staged_out)
+        self.assertEqual(calls[2][2].data_ptr(), 0xA0000)
+        self.assertEqual(conj_out._copied, [staged_out])
+
+        comm_none, _ = self._comm(has_ring=False)
+        self.assertFalse(comm_none.has_hier_ring_shard())
+        self.assertFalse(comm_none.hier_ring_all_gather(out, inp))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -168,3 +168,68 @@ def custom_hier_ring_simple(ring: HierRingPlane, input: torch.Tensor) -> torch.T
     if isinstance(result, torch.Tensor):
         return result
     return torch.from_dlpack(result)
+
+
+@cache_once
+def get_hier_ring_rs_module(dtype: torch.dtype, num_accels: int) -> Module:
+    args = make_cpp_args(dtype, num_accels, is_arch_support_pdl())
+    return load_jit(
+        "hier_ring_rs",
+        *args,
+        cuda_files=["distributed/hier_ring_shard.cuh"],
+        cuda_wrappers=[("run", f"HierRingReduceScatterKernel<{args}>::run")],
+    )
+
+
+@cache_once
+def get_hier_ring_ag_module(num_accels: int) -> Module:
+    args = make_cpp_args(num_accels, is_arch_support_pdl())
+    return load_jit(
+        "hier_ring_ag",
+        *args,
+        cuda_files=["distributed/hier_ring_shard.cuh"],
+        cuda_wrappers=[("run", f"HierRingAllGatherKernel<{args}>::run")],
+    )
+
+
+def _check_no_conj_or_neg(input: torch.Tensor, output: torch.Tensor) -> None:
+    if input.is_conj() or input.is_neg() or output.is_conj() or output.is_neg():
+        raise ValueError(
+            "hier_ring shard kernels do not accept conjugate or negated views"
+        )
+
+
+@debug_kernel_api
+def custom_hier_ring_reduce_scatter(
+    ring: HierRingPlane,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    pair_ranks: List[int],
+) -> None:
+    """Reduce-scatter ``input`` into ``output`` over the hier ``ring``.
+
+    Launches on the same ``HierRingPlane`` must be serialized, including with
+    ``custom_hier_ring_simple``, because they share scratch slots and credit
+    counters.
+    """
+    _check_no_conj_or_neg(input, output)
+    get_hier_ring_rs_module(input.dtype, ring.num_accels).run(
+        ring, input, output, pair_ranks
+    )
+
+
+@debug_kernel_api
+def custom_hier_ring_all_gather(
+    ring: HierRingPlane,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    pair_ranks: List[int],
+) -> None:
+    """All-gather ``input`` into ``output`` over the hier ``ring``.
+
+    Launches on the same ``HierRingPlane`` must be serialized, including with
+    ``custom_hier_ring_simple``, because they share scratch slots and credit
+    counters.
+    """
+    _check_no_conj_or_neg(input, output)
+    get_hier_ring_ag_module(ring.num_accels).run(ring, input, output, pair_ranks)
