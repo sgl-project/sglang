@@ -2463,6 +2463,22 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if self.is_mrope_enabled
             else forward_batch.positions
         )
+        if (
+            input_embeds is None
+            and not forward_batch.contains_mm_inputs()
+            and forward_batch.input_embeds is None
+            and forward_batch.mm_input_embeds is None
+        ):
+            from sglang.srt.layers.cp.utils import (
+                cp_vocab_parallel_embed_reduce_scatter,
+            )
+
+            sharded_embeds = cp_vocab_parallel_embed_reduce_scatter(
+                self.model.embed_tokens, forward_batch.input_ids, forward_batch
+            )
+            if sharded_embeds is not None:
+                kwargs["_input_embeds_cp_sharded"] = True
+                return sharded_embeds, positions, kwargs
         if input_embeds is None or forward_batch.contains_mm_inputs():
             input_embeds = prepare_mm_inputs(
                 forward_batch.input_ids,

@@ -23,6 +23,24 @@ logger = logging.getLogger(__name__)
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
     def prepare_cp_inputs(self, forward_batch, **kwargs):
+        if (
+            not forward_batch.contains_mm_inputs()
+            and forward_batch.input_embeds is None
+            and forward_batch.mm_input_embeds is None
+        ):
+            from sglang.srt.layers.cp.utils import (
+                cp_vocab_parallel_embed_reduce_scatter,
+            )
+
+            sharded_embeds = cp_vocab_parallel_embed_reduce_scatter(
+                self.model.embed_tokens, forward_batch.input_ids, forward_batch
+            )
+            if sharded_embeds is not None:
+                return (
+                    sharded_embeds,
+                    forward_batch.positions,
+                    {"_input_embeds_cp_sharded": True},
+                )
         # The worker has rotated the target's multimodal embeddings per request.
         # Fill each appended token while indices still address full sequences,
         # then let the runner shard embeddings and target states together.

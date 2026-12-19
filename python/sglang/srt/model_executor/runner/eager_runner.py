@@ -382,11 +382,13 @@ class EagerRunner(BaseRunner):
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
 
+        input_embeds_sharded = model_kwargs.pop("_input_embeds_cp_sharded", False)
         with cp_shard_model_inputs(
             input_embeds,
             positions,
             forward_batch,
             input_ids,
+            input_embeds_sharded=input_embeds_sharded,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
             # Wrappers whose decoder is not ``model.model`` name it explicitly;

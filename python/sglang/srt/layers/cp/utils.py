@@ -478,14 +478,19 @@ def cp_shard_model_inputs(
     complete_position_ids: Any,
     forward_batch,
     complete_input_ids: Optional[Any] = None,
+    *,
+    input_embeds_sharded: bool = False,
 ):
     """Restore the shared batch so logits processing keeps full-batch metadata."""
     assert is_cp_active(forward_batch)
-    sharded_hidden_states = (
-        cp_shard_hidden_states(complete_hidden_states, forward_batch)
-        if complete_hidden_states is not None
-        else None
-    )
+    if input_embeds_sharded:
+        sharded_hidden_states = complete_hidden_states
+    else:
+        sharded_hidden_states = (
+            cp_shard_hidden_states(complete_hidden_states, forward_batch)
+            if complete_hidden_states is not None
+            else None
+        )
     sharded_positions = cp_shard_position_ids(complete_position_ids, forward_batch)
     model_input_ids = (
         cp_shard_hidden_states(complete_input_ids, forward_batch)
@@ -503,10 +508,19 @@ def cp_shard_model_inputs(
     spec_info = getattr(forward_batch, "spec_info", None)
     spec_hidden_states = getattr(spec_info, "hidden_states", None)
     spec_hidden_states_backup = None
+    ref_len = (
+        complete_input_ids.shape[0]
+        if complete_input_ids is not None
+        else (
+            complete_hidden_states.shape[0]
+            if complete_hidden_states is not None
+            else None
+        )
+    )
     if (
         spec_hidden_states is not None
-        and complete_hidden_states is not None
-        and spec_hidden_states.shape[0] == complete_hidden_states.shape[0]
+        and ref_len is not None
+        and spec_hidden_states.shape[0] == ref_len
     ):
         spec_hidden_states_backup = spec_hidden_states
         spec_info.hidden_states = cp_shard_hidden_states(
@@ -522,6 +536,64 @@ def cp_shard_model_inputs(
             forward_batch.input_ids_global = input_ids_global_backup
         elif hasattr(forward_batch, "input_ids_global"):
             delattr(forward_batch, "input_ids_global")
+
+
+def cp_vocab_parallel_embed_reduce_scatter(
+    embed_tokens: Any,
+    input_ids: Any,
+    forward_batch,
+) -> Optional[Any]:
+    """Compute a rank-local interleave-CP shard of VocabParallelEmbedding via ReduceScatter.
+
+    Returns ``None`` when the current batch/group layout cannot use the fast path,
+    so callers fall back to full-batch ``embed_tokens(input_ids)``.
+    """
+    if not is_cp_active(forward_batch):
+        return None
+    if input_ids is None or input_ids.ndim != 1 or input_ids.numel() == 0:
+        return None
+    from sglang.srt.layers.cp.interleave import (
+        InterleaveCPStrategy,
+        cp_sequence_to_interleave_order,
+    )
+
+    strategy = get_cp_strategy()
+    if not isinstance(strategy, InterleaveCPStrategy):
+        return None
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    if (
+        cp_size <= 1
+        or getattr(embed_tokens, "use_attn_tp_group", False)
+        or getattr(embed_tokens, "tp_size", 1) != cp_size
+        or not hasattr(embed_tokens, "_embed_local_shard")
+    ):
+        return None
+    tp_group = getattr(parallel, "tp_group", None)
+    cp_group = getattr(parallel, "attn_cp_group", None)
+    if (
+        tp_group is None
+        or cp_group is None
+        or getattr(tp_group, "world_size", -1) != cp_size
+        or list(tp_group.ranks) != list(cp_group.ranks)
+    ):
+        return None
+    metadata = getattr(forward_batch, "attn_cp_metadata", None)
+    if metadata is None or metadata.max_rank_len is None:
+        return None
+    total_seq_lens = metadata.total_seq_lens
+    max_rank_len = int(metadata.max_rank_len[0])
+    if total_seq_lens <= 0 or max_rank_len <= 0:
+        return None
+
+    gathered_rows = max_rank_len * cp_size
+    rank_major_ids = cp_sequence_to_interleave_order(
+        input_ids[:total_seq_lens], forward_batch, gathered_rows
+    )
+    partial = embed_tokens._embed_local_shard(rank_major_ids)
+    local_embeds = partial.new_empty((max_rank_len, partial.shape[-1]))
+    tp_group.reduce_scatter_tensor(local_embeds, partial)
+    return local_embeds
 
 
 def _to_int_list(values) -> Optional[list[int]]:
