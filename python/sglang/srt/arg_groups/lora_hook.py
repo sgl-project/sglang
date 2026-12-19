@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import logging
+import re
+from collections.abc import Iterator
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
+    MOE_LORA_PROJECTIONS,
     get_normalized_target_modules,
     load_adapter_config,
 )
@@ -210,13 +213,105 @@ def resolve_lora_targets(cfg: Any, base_hf_config=None) -> set[str]:
     return names
 
 
-def _targets_routed_experts(cfg: Any) -> bool:
-    names = resolve_lora_targets(cfg)
+def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
+    freq = getattr(text_config, "moe_layer_freq", None)
+    if freq is None:
+        freq = 1
+    if isinstance(freq, list):
+        return layer < len(freq) and bool(freq[layer])
+    return (
+        layer >= (getattr(text_config, "first_k_dense_replace", None) or 0)
+        and layer % freq == 0
+        and layer not in (getattr(text_config, "mlp_only_layers", None) or ())
+        and (layer + 1) % (getattr(text_config, "decoder_sparse_step", None) or 1) == 0
+    )
+
+
+def _expert_module_names(model_config: Any) -> Iterator[str]:
+    text_config = model_config.hf_text_config
+    num_experts = _routed_expert_count(model_config)
+    mlp = (
+        "block_sparse_moe"
+        if getattr(text_config, "model_type", None) == "mixtral"
+        else "mlp"
+    )
+    shared = None
+    if getattr(text_config, "n_shared_experts", None):
+        shared = "shared_experts"
+    elif getattr(text_config, "shared_expert_intermediate_size", None):
+        shared = "shared_expert"
+    for layer in range(text_config.num_hidden_layers):
+        if not _is_routed_moe_layer(text_config, layer):
+            continue
+        base = f"model.layers.{layer}.{mlp}.experts"
+        for proj in MOE_LORA_PROJECTIONS:
+            if shared:
+                yield f"model.layers.{layer}.{mlp}.{shared}.{proj}"
+            yield f"{base}.{proj}"
+            for expert in range(num_experts):
+                yield f"{base}.{expert}.{proj}"
+
+
+def _matching_expert_names(pattern: str, model_config: Any) -> Iterator[str]:
+    regex = re.compile(pattern)
+    # Multimodal wrappers nest the text model under `language_model.`.
+    prefixes = (
+        ("",)
+        if model_config.hf_config is model_config.hf_text_config
+        else ("", "language_model.")
+    )
+    for name in _expert_module_names(model_config):
+        if any(regex.fullmatch(prefix + name) for prefix in prefixes):
+            yield name
+
+
+def _targets_routed_experts(cfg: Any, model_config: Any) -> bool:
+    if cfg.lora_target_modules:
+        names = get_normalized_target_modules(cfg.lora_target_modules)
+    else:
+        names = set()
+        shared = set()
+        for path in _adapter_paths(cfg.lora_paths):
+            target = load_adapter_config(path).get("target_modules") or []
+            if isinstance(target, str) and target not in ("all", "all-linear"):
+                # A wildcard for a shared expert can also match a packed expert
+                # name. Only numbered experts identify routed weights on their own.
+                packed = set()
+                for name in _matching_expert_names(target, model_config):
+                    _, parent, proj = name.rsplit(".", 2)
+                    if parent == "experts":
+                        packed.add(proj)
+                    elif parent in ("shared_experts", "shared_expert"):
+                        shared.add(proj)
+                    else:
+                        return True
+                names |= get_normalized_target_modules(packed)
+                continue
+            names |= get_normalized_target_modules(target)
+        # Shared projections can complete the manager's MLP target set, but a
+        # shared-only regex must leave routed experts on their native runner.
+        if names & {"gate_up_proj", "down_proj"}:
+            names |= get_normalized_target_modules(shared)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
 # Text model types treated as dense regardless of expert-count fields.
 _DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def _routed_expert_count(model_config: Any) -> int:
+    text_config = model_config.hf_text_config
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return value
+    return 0
 
 
 def _has_routed_experts(model_config: Any) -> bool:
@@ -229,17 +324,7 @@ def _has_routed_experts(model_config: Any) -> bool:
         return "moe" in text_config.layers_block_type
     if text_model_type in ("gemma4", "gemma4_text"):
         return bool(getattr(text_config, "enable_moe_block", False))
-    for config in (text_config, model_config.hf_config):
-        for field in (
-            "num_experts",
-            "num_local_experts",
-            "n_routed_experts",
-            "moe_num_experts",
-        ):
-            value = getattr(config, field, None)
-            if isinstance(value, int) and value > 0:
-                return True
-    return False
+    return _routed_expert_count(model_config) > 0
 
 
 @register_post_process
@@ -252,7 +337,9 @@ def resolve_lora_moe_runner_backend(view: Any) -> dict:
     ):
         return {}
     model_config = model_config_of(view)
-    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(
+        view, model_config
+    ):
         return {}
     family = family_of_config(model_config)
     if family is None:
