@@ -1256,7 +1256,7 @@ class DFlashDraftModel(nn.Module):
     # project_target_hidden may split the plain (unquantized) fc over the TP ranks, which
     # then all run it together (no DP attention).
     shards_context_fc = True
-    # Layer prefixes and a quant_config-aware `fc`, for quantized checkpoints.
+    # A quant_config-aware `fc`, for quantized checkpoints.
     supports_quantization = False
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
@@ -1266,6 +1266,11 @@ class DFlashDraftModel(nn.Module):
     token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
+    # Checkpoint shards of the fused layers, so quantization configs match their exclusions.
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__()
@@ -1388,11 +1393,8 @@ class DFlashDraftModel(nn.Module):
                     attention_conv=grouped_conv(),
                     mlp_conv=grouped_conv(),
                     quant_config=quant_config,
-                    prefix=(
-                        (f"{prefix}.layers.{i}" if prefix else f"layers.{i}")
-                        if self.quantizable
-                        else ""
-                    ),
+                    # Checkpoint names, so a quantization config's exclusions match.
+                    prefix=f"{prefix}.layers.{i}" if prefix else f"layers.{i}",
                 )
                 for i in range(num_layers)
             ]
