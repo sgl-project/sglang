@@ -276,6 +276,14 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
     return (1 if mla_backend else 2) * num_layers
 
 
+def _kv_head_width(item_len: int, page_size: int, heads_per_rank: int) -> int:
+    """Bytes of one KV head in a token slot, or 0 if the page does not split
+    evenly into tokens and heads."""
+    token_len, page_rem = divmod(item_len, page_size)
+    head_len, head_rem = divmod(token_len, heads_per_rank)
+    return 0 if page_rem or head_rem else head_len
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
@@ -1133,7 +1141,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         lands at the wrong offset and the last pages run past the peer's buffer.
 
         Checked for MLA pools, pools that publish KV layer ids, and plain MHA
-        pools at the same attn TP size; not for TP-sliced MHA.
+        pools at the same attn TP size; not for TP-sliced MHA. A hybrid-MLA
+        draft that ``send_kvcache`` head-slices is checked per head.
         """
         if (
             not self.kv_args.kv_item_lens
@@ -1151,7 +1160,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             return None
         try:
-            if _uses_flat_entry_layout(
+            if self._slices_draft_heads(info.dst_attn_tp_size):
+                mismatch = self._sliced_draft_kv_stride_mismatch(info)
+            elif _uses_flat_entry_layout(
                 mla_backend=self.is_mla_backend or self.is_hybrid_mla_backend,
                 force_flat=False,
                 has_layer_ids=bool(self.kv_args.kv_layer_ids or info.dst_kv_layer_ids),
@@ -1186,6 +1197,62 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             "(--dsa-prefill-backend / --dsa-decode-backend) or --kv-cache-dtype; "
             "use the same settings on both roles."
         )
+
+    def _slices_draft_heads(self, dst_attn_tp_size: Optional[int]) -> bool:
+        """Whether ``send_kvcache`` sends the appended MHA draft K/V to this
+        peer as per-head slices; registration then checks it per head.
+
+        A zero draft head count marks a replicated (MLA) draft: its pages are
+        copied whole like the target, even when the attention TP differs.
+        """
+        return (
+            self.is_hybrid_mla_backend
+            and self.kv_args.num_draft_entries > 0
+            and self.kv_args.draft_total_kv_head_num > 0
+            and dst_attn_tp_size is not None
+            and dst_attn_tp_size != self.attn_tp_size
+        )
+
+    def _sliced_draft_kv_stride_mismatch(
+        self, info: KVArgsRegisterInfo
+    ) -> Optional[str]:
+        """Hybrid-MLA entries, paired as ``send_kvcache`` pairs them at another
+        attn TP: the target pages are copied whole, so their strides must
+        match; the draft K/V is head-sliced, so one head's width must match.
+        """
+        kv_args = self.kv_args
+        num_target = len(kv_args.kv_data_ptrs) - kv_args.num_draft_entries
+        mismatch = self._state_stride_mismatch(
+            num_src_entries=num_target,
+            num_dst_entries=len(info.dst_kv_ptrs),
+            item_lens=kv_args.kv_item_lens[:num_target],
+            dst_item_lens=info.dst_kv_item_lens,
+            src_layer_ids=kv_args.kv_layer_ids[:num_target],
+            dst_layer_ids=info.dst_kv_layer_ids,
+        )
+        if mismatch is not None:
+            return mismatch
+        src_heads = max(1, kv_args.draft_total_kv_head_num // self.attn_tp_size)
+        dst_heads = max(1, kv_args.draft_total_kv_head_num // info.dst_attn_tp_size)
+        for i, j in build_transfer_entry_pairs(
+            kv_args.kv_layer_ids[num_target:],
+            info.dst_kv_layer_ids or [],
+            kv_args.num_draft_entries,
+            len(info.dst_kv_ptrs),
+            allow_positional_fallback=self.pp_size == 1,
+        ):
+            src_len = kv_args.kv_item_lens[num_target + i]
+            dst_len = info.dst_kv_item_lens[j]
+            width = _kv_head_width(src_len, kv_args.page_size, src_heads)
+            if width <= 0 or width != _kv_head_width(
+                dst_len, kv_args.page_size, dst_heads
+            ):
+                return (
+                    f"draft KV head width mismatch for paired entries "
+                    f"src[{num_target + i}]={src_len} ({src_heads} heads) "
+                    f"dst[{j}]={dst_len} ({dst_heads} heads)"
+                )
+        return None
 
     def _mha_kv_stride_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Plain MHA K/V entries, paired as ``_send_kvcache_generic`` pairs them.
@@ -1734,15 +1801,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
         num_src = len(self.kv_args.kv_data_ptrs)
         num_target = num_src
-        # A zero draft head count marks a replicated (MLA) draft: its pages are
-        # copied whole like the target, even when the attention TP differs.
-        slice_draft = (
-            self.is_hybrid_mla_backend
-            and self.kv_args.num_draft_entries > 0
-            and self.kv_args.draft_total_kv_head_num > 0
-            and dst_attn_tp_size is not None
-            and dst_attn_tp_size != self.attn_tp_size
-        )
+        slice_draft = self._slices_draft_heads(dst_attn_tp_size)
         skip_target = False
         if slice_draft:
             if dst_tp_rank is None or dst_kv_item_len is None or not dst_kv_item_lens:
@@ -2367,20 +2426,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         tokens_per_page = np.arange(page_size, dtype=np.int64).reshape(1, -1)
 
         def process_layer_tp_aware(src_entry, dst_entry, src_item_len, dst_item_len):
-            src_token_len, src_page_rem = divmod(src_item_len, page_size)
-            dst_token_len, dst_page_rem = divmod(dst_item_len, page_size)
-            src_head_len, src_head_rem = divmod(src_token_len, src_heads_per_rank)
-            dst_head_len, dst_head_rem = divmod(dst_token_len, dst_heads_per_rank)
-            if (
-                src_page_rem
-                or dst_page_rem
-                or src_head_rem
-                or dst_head_rem
-                or src_head_len <= 0
-                or src_head_len != dst_head_len
+            src_head_len = _kv_head_width(src_item_len, page_size, src_heads_per_rank)
+            if src_head_len <= 0 or src_head_len != _kv_head_width(
+                dst_item_len, page_size, dst_heads_per_rank
             ):
                 logger.error("Source and destination KV head widths must match")
                 return -1
+            src_token_len = src_item_len // page_size
+            dst_token_len = dst_item_len // page_size
 
             src_head_slice_offset = src_head_start_offset * src_head_len
             dst_head_slice_offset = dst_head_start_offset * src_head_len

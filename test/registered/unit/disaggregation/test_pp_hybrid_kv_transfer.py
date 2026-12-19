@@ -232,6 +232,11 @@ class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
     _generic_entry_pairs = MooncakeKVManager._generic_entry_pairs
+    _state_stride_mismatch = MooncakeKVManager._state_stride_mismatch
+    _slices_draft_heads = MooncakeKVManager._slices_draft_heads
+    _sliced_draft_kv_stride_mismatch = (
+        MooncakeKVManager._sliced_draft_kv_stride_mismatch
+    )
     _transfer_copies = MooncakeKVManager._transfer_copies
 
     def __init__(self, *, prefill_start_layer: int, pp_size: int):
@@ -536,6 +541,35 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
             )
         self.assertEqual(rc, 0)
         self.assertEqual(manager.blocks, _DRAFT_BLOCKS)
+
+    def test_registration_compares_draft_head_width_across_tp(self):
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.addCleanup(reset_context)
+        for src_tp, dst_tp, dst_lens, rejection in (
+            (2, 2, [64, 64, 256, 256], None),
+            (2, 8, [64, 64, 64, 64], None),
+            (8, 2, [64, 64, 256, 256], None),
+            (2, 8, [64, 64, 128, 128], "draft KV head width mismatch"),
+            (2, 8, [32, 32, 64, 64], "item length mismatch"),
+        ):
+            with self.subTest(src_tp=src_tp, dst_tp=dst_tp, dst_lens=dst_lens):
+                manager = _tp2_hybrid_sender(hybrid=True)
+                manager.attn_tp_size = src_tp
+                draft_len = 512 // src_tp
+                manager.kv_args.kv_item_lens = [64, 64, draft_len, draft_len]
+                info = SimpleNamespace(
+                    mooncake_session_id="session",
+                    requires_dcp_relayout=False,
+                    dst_attn_tp_size=dst_tp,
+                    dst_kv_ptrs=_DECODE_TP8_PTRS,
+                    dst_kv_item_lens=dst_lens,
+                    dst_kv_layer_ids=_HYBRID_LAYER_IDS,
+                )
+                reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+                if rejection is None:
+                    self.assertIsNone(reason)
+                else:
+                    self.assertIn(rejection, reason)
 
 
 class TestMambaSlotTransfer(CustomTestCase):
