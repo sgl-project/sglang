@@ -178,6 +178,12 @@ def check_lora_server_args(server_args: Any):
         assert cfg.lora_drain_wait_threshold >= 0.0, (
             "--lora-drain-wait-threshold must be non-negative."
         )
+        if cfg.pp_size > 1 and cfg.lora_drain_wait_threshold > 0:
+            raise ValueError(
+                "--lora-drain-wait-threshold must be 0 when --pp-size > 1. "
+                "Pipeline stages measure wait times independently and can "
+                "admit different batches."
+            )
 
     check_lora_moe_runner_args(server_args)
 
