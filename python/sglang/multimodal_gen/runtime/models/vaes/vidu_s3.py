@@ -207,6 +207,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self._encode_graphs = OrderedDict()
         self._encode_shapes = set()
         self._encode_graphs_failed = False
+        self._encode_graph_weights = None
 
     @staticmethod
     def _channels_last_decoder(decoder):
@@ -233,9 +234,62 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         self.decoder.reset_causal_decode_state()
         self.fast_decoder.reset_causal_decode_state()
 
+    def _encode_graph_tensors(self) -> list[torch.Tensor]:
+        return [
+            *self.encoder.parameters(),
+            *self.encoder.buffers(),
+            self.encoder_mean,
+            self.encoder_inv_std,
+        ]
+
+    def _reset_encode_graphs(self) -> None:
+        self._encode_graphs.clear()
+        self._encode_shapes.clear()
+        self._encode_graph_weights = None
+
+    def release_cuda_graphs(self) -> None:
+        self.tile_graphs._reset()
+        self._reset_encode_graphs()
+
+    def _encode_graphs_usable(self, device: torch.device) -> bool:
+        if (
+            torch.compiler.is_compiling()
+            or self._encode_graphs_failed
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return False
+        if self.layerwise_offload_managers:
+            if self._encode_graphs or self._encode_shapes:
+                self._reset_encode_graphs()
+            return False
+        tensors = self._encode_graph_tensors()
+        if not all(t.device == device for t in tensors):
+            if self._encode_graphs or self._encode_shapes:
+                self._reset_encode_graphs()
+            return False
+        # graphs read weights by address; offload, reload or replacement moves them
+        weights = tuple(t.data_ptr() for t in tensors)
+        if weights != self._encode_graph_weights:
+            self._reset_encode_graphs()
+            self._encode_graph_weights = weights
+        return True
+
     def _encode_tile(self, pixels):
-        if pixels.is_cuda and pixels.size(2) > 1 and not self._encode_graphs_failed:
+        if (
+            pixels.is_cuda
+            and pixels.size(2) > 1
+            and not torch.compiler.is_compiling()
+            and not self._encode_graphs_failed
+            and not self.layerwise_offload_managers
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             return self._graphed_encode_tile(pixels)
+        if (
+            not torch.compiler.is_compiling()
+            and (self._encode_graphs or self._encode_shapes)
+            and (self.layerwise_offload_managers or not pixels.is_cuda)
+        ):
+            self._reset_encode_graphs()
         posterior = self.encoder.encode(pixels.contiguous())
         return (posterior.mode() - self.encoder_mean) * self.encoder_inv_std
 
@@ -252,8 +306,11 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
         four-frame group, so a narrow edge tile spends most of its time on
         the CPU. A graph replays the same kernels on the same values, so the
         latents are bit-identical. A shape is captured the second time it
-        appears, keeping one-off resolutions eager.
+        appears, keeping one-off resolutions eager; moved or replaced weights
+        drop every graph.
         """
+        if not pixels.is_cuda or not self._encode_graphs_usable(pixels.device):
+            return self._encode_tile_uncached(pixels.contiguous())
         key = (tuple(pixels.shape), pixels.dtype, pixels.device)
         entry = self._encode_graphs.get(key)
         if entry is None:
@@ -267,6 +324,7 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             except RuntimeError as exc:
                 logger.warning("Vidu S3 VAE encode graph capture failed: %s", exc)
                 self._encode_graphs_failed = True
+                self._reset_encode_graphs()
                 return self._encode_tile_uncached(pixels.contiguous())
             self._encode_graphs[key] = entry
             while len(self._encode_graphs) > _ENCODE_GRAPHS:
@@ -296,11 +354,15 @@ class ViduS3VideoCodec(nn.Module, LayerwiseOffloadableModuleMixin):
             for x in range(0, pixels.size(-1), 192)
         ]
         if (
+            not torch.compiler.is_compiling()
+            and self.layerwise_offload_managers
+            and self.tile_graphs.graphs
+        ):
+            self.tile_graphs._reset()
+        if (
             pixels.size(2) == 1
             and not self.layerwise_offload_managers
-            and self.tile_graphs.usable(
-                [*self.encoder.parameters(), self.encoder_mean, self.encoder_inv_std]
-            )
+            and self.tile_graphs.usable(self._encode_graph_tensors())
         ):
             # Replays skip the per-tile posterior cache, so cache the blended
             # frame: one digest instead of one per overlapping tile.
