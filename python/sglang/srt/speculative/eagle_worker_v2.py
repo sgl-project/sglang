@@ -107,6 +107,7 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.eagle_worker_common import (
     build_eagle_verify_input,
+    build_sampled_tree_indices_buffer,
     build_topk1_chain_buffers,
     build_trivial_verify_input,
     check_draft_branch_tail_copy,
@@ -120,6 +121,7 @@ from sglang.srt.speculative.spec_utils import (
     build_verify_draft_probs,
     draft_probs_need_vocab_scatter,
     draft_scope,
+    expand_draft_branch_seeds,
     get_plan_stream,
     renorm_draft_probs,
     sample_draft_proposal,
@@ -184,8 +186,11 @@ def _select_draft_decode_graph_runner_cls(
 class EAGLEWorkerV2(BaseSpecWorker):
     # Class defaults keep __new__-based unit-test harnesses and subclasses on stock values.
     draft_lm_head_nvfp4: bool = False
+    topk: int = 1
+    target_to_draft_id: Optional[torch.Tensor] = None
     _topk1_parents_prealloc: Optional[torch.Tensor] = None
     _topk1_score_indices_prealloc: Optional[torch.Tensor] = None
+    _sampled_tree_indices_prealloc: Optional[torch.Tensor] = None
     cuda_graph_runner: Optional[BaseRunner] = None
     cuda_graph_runner_for_draft_extend: Optional[BaseRunner] = None
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
@@ -219,8 +224,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self._target_worker = target_worker
         self.device = get_device().device
         self.topk = get_spec().speculative_eagle_topk
-        if get_spec().speculative_use_rejection_sampling:
-            assert self.topk == 1, "Chain speculative sampling supports only topk=1"
         # Decided in alloc_memory_pool, once init_lm_head has fixed the draft logits width.
         self.use_fused_draft_sample = False
         self.speculative_num_steps = get_spec().speculative_num_steps
@@ -382,9 +385,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
         # The draft samples over its own logits: a hot-token map narrows them below the
-        # target vocabulary, to widths the fused kernel may not take.
+        # target vocabulary, to widths the fused kernel may not take. The fused kernel
+        # draws a single token, so gate it to topk == 1.
         self.use_fused_draft_sample = (
-            get_spec().speculative_use_rejection_sampling
+            self.topk == 1
+            and get_spec().speculative_use_rejection_sampling
             and use_fused_draft_sample(self.draft_probs_vocab_size)
         )
 
@@ -401,19 +406,43 @@ class EAGLEWorkerV2(BaseSpecWorker):
                         "vocabulary is not supported on a PD-disaggregation decode "
                         "server."
                     )
-                logger.info(
-                    "Rejection sampling with a reduced draft vocabulary "
-                    f"({self.hot_token_id.shape[0]} -> {self.target_vocab_size}): q is "
-                    "scattered onto the target vocab through the d2t map, so non-hot "
-                    "target tokens are never proposed and keep their full target "
-                    "probability in the residual."
-                )
+                if self.topk > 1:
+                    logger.info(
+                        "Rejection sampling with a reduced draft vocabulary "
+                        f"({self.hot_token_id.shape[0]} -> {self.target_vocab_size}): "
+                        "tree verification indexes compact draft probabilities via the "
+                        "target-to-draft map without scattering onto the target vocab."
+                    )
+                else:
+                    logger.info(
+                        "Rejection sampling with a reduced draft vocabulary "
+                        f"({self.hot_token_id.shape[0]} -> {self.target_vocab_size}): q is "
+                        "scattered onto the target vocab through the d2t map, so non-hot "
+                        "target tokens are never proposed and keep their full target "
+                        "probability in the residual."
+                    )
 
     def _init_draft_probs_vocab_scatter(self) -> None:
         self.target_vocab_size = self.target_worker.model_config.vocab_size
+        self.target_to_draft_id = None
         self.draft_probs_need_vocab_scatter = draft_probs_need_vocab_scatter(
             self.hot_token_id, self.target_vocab_size
         )
+        if self.draft_probs_need_vocab_scatter:
+            # Static target->draft lookup table (-1 for non-hot tokens) for
+            # zero-scatter tree rejection sampling (topk > 1).
+            t2d = torch.full(
+                (self.target_vocab_size,),
+                -1,
+                dtype=torch.int32,
+                device=self.hot_token_id.device,
+            )
+            t2d[self.hot_token_id] = torch.arange(
+                self.hot_token_id.numel(),
+                dtype=torch.int32,
+                device=self.hot_token_id.device,
+            )
+            self.target_to_draft_id = t2d
 
     @property
     def draft_probs_vocab_size(self) -> int:
@@ -508,6 +537,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 num_draft_tokens=self.speculative_num_draft_tokens,
                 device=self.device,
             )
+        )
+        self._sampled_tree_indices_prealloc = build_sampled_tree_indices_buffer(
+            topk=self.topk,
+            num_draft_tokens=self.speculative_num_draft_tokens,
+            device=self.device,
         )
 
     def _init_dsa_index_share_state(self) -> None:
@@ -802,6 +836,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
             skip_cache_loc=_is_mlu and iteration_ids is not None,
+            target_to_draft_id=self.target_to_draft_id,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
@@ -845,8 +880,30 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # draft distribution, so skip building it.
         needs_draft_probs = get_spec().speculative_use_rejection_sampling and not greedy
         draft_probs_list: Optional[List[torch.Tensor]] = None
+        draft_temps: Optional[torch.Tensor] = None
+        draft_top_ks: Optional[torch.Tensor] = None
+        draft_branch_seeds: Optional[torch.Tensor] = None
         if needs_draft_probs:
-            draft_probs_list = [spec_info.draft_probs]
+            if self.topk > 1:
+                draft_probs_list = [spec_info.draft_probs.unsqueeze(1)]
+                draft_temps = (
+                    forward_batch.sampling_info.temperatures.repeat_interleave(
+                        self.topk, dim=0
+                    )
+                )
+                if forward_batch.sampling_info.top_ks is not None:
+                    draft_top_ks = forward_batch.sampling_info.top_ks.repeat_interleave(
+                        self.topk, dim=0
+                    )
+                if forward_batch.sampling_info.sampling_seeds is not None:
+                    draft_branch_seeds = expand_draft_branch_seeds(
+                        forward_batch.sampling_info.sampling_seeds, self.topk
+                    )
+            else:
+                draft_probs_list = [spec_info.draft_probs]
+                draft_temps = forward_batch.sampling_info.temperatures
+                draft_top_ks = forward_batch.sampling_info.top_ks
+                draft_branch_seeds = forward_batch.sampling_info.sampling_seeds
 
         topk1_chain_fits = (
             self.topk == 1
@@ -950,14 +1007,20 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 elif needs_draft_probs:
                     probs, topk_p, topk_index = sample_draft_proposal(
                         logits_output.next_token_logits,
-                        forward_batch.sampling_info.temperatures,
-                        forward_batch.sampling_info.top_ks,
-                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
+                        draft_temps,
+                        draft_top_ks,
+                        num_samples=self.topk,
+                        sampling_seeds=draft_branch_seeds,
                         positions=forward_batch.positions + 1,
                         draft_step=i + 1,
                         fused=self.use_fused_draft_sample,
                     )
-                    draft_probs_list.append(probs)
+                    if self.topk > 1:
+                        draft_probs_list.append(
+                            probs.view(forward_batch.batch_size, self.topk, -1)
+                        )
+                    else:
+                        draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
                     if fold is not None:
@@ -1015,6 +1078,29 @@ class EAGLEWorkerV2(BaseSpecWorker):
             bs = draft_tokens.shape[0]
             top_scores_index = self._topk1_score_indices_prealloc[:bs]
             parent_list = self._topk1_parents_prealloc[:bs]
+        elif needs_draft_probs and self.topk > 1:
+            # Unbiased sampled tree: keep deterministic prefix [0 .. N - 2]
+            # without score-based pruning (pruning by drawn probability biases q).
+            ss_token_list = torch.cat(token_list, dim=1)
+            bs = ss_token_list.shape[0]
+            num_slots = self.speculative_num_draft_tokens - 1
+            draft_tokens = ss_token_list[:, :num_slots].contiguous()
+            if (
+                self._sampled_tree_indices_prealloc is not None
+                and bs <= self._sampled_tree_indices_prealloc.shape[0]
+                and self._sampled_tree_indices_prealloc.shape[1] == num_slots
+            ):
+                top_scores_index = self._sampled_tree_indices_prealloc[:bs]
+            else:
+                top_scores_index = torch.arange(
+                    num_slots, dtype=torch.long, device=draft_tokens.device
+                ).repeat(bs, 1)
+            if len(parents_list) > 1:
+                parent_list = torch.cat(parents_list[:-1], dim=1)
+            else:
+                parent_list = torch.empty(
+                    bs, 0, dtype=torch.long, device=parents_list[0].device
+                )
         else:
             parent_list, top_scores_index, draft_tokens = organize_draft_results(
                 score_list, token_list, parents_list, self.speculative_num_draft_tokens
@@ -1034,6 +1120,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             hot_token_id=self.hot_token_id,
             target_vocab_size=self.target_vocab_size,
             need_vocab_scatter=self.draft_probs_need_vocab_scatter,
+            topk=getattr(self, "topk", 1),
+            target_to_draft_id=getattr(self, "target_to_draft_id", None),
         )
 
     def _draft_forward_idle(

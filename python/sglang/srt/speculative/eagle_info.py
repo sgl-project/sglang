@@ -31,9 +31,16 @@ class EagleVerifyInput(SpecInput):
     capture_hidden_mode: CaptureHiddenMode
     seq_lens_sum: int
     seq_lens_cpu: torch.Tensor
-    # Stacked per-step draft proposal distribution q, shape (bs, num_steps,
-    # vocab); only set under rejection sampling. Consumed by the verify kernel.
+    # Stacked per-step draft proposal distribution q: (bs, num_steps, vocab)
+    # for topk=1 chains, or compact (bs, R, draft_vocab) for topk > 1 sampled
+    # trees. Only set under rejection sampling; consumed by the verify kernel.
     draft_probs: torch.Tensor = None
+    # For topk > 1 rejection sampling: (bs, draft_token_num) int32 row index
+    # into draft_probs per tree node (-1 for leaves).
+    draft_probs_row: Optional[torch.Tensor] = None
+    # Optional (target_vocab,) int32 map from target token ID -> draft vocab
+    # column (-1 for non-hot tokens) for zero-scatter tree rejection sampling.
+    target_to_draft_id: Optional[torch.Tensor] = None
     prepared_out_cache_loc: Optional[torch.Tensor] = None
     prepared_mrope_positions: Optional[torch.Tensor] = None
     # The iteration's plan when the draft planned the verify window

@@ -725,8 +725,14 @@ def _run_draft_extend_for_prefill(
         probs, topk_p, topk_index = sample_draft_proposal(
             logits_output.next_token_logits,
             batch.sampling_info.temperatures,
-            # Greedy argmax is free in the fused kernel; the stock chain would add a full-vocab one.
-            batch.sampling_info.top_ks if use_fused_draft_sample else None,
+            # Greedy top-k is free in the fused kernel and in the multi-sample
+            # log-space Gumbel path; the unfused topk=1 chain would add an extra argmax.
+            (
+                batch.sampling_info.top_ks
+                if (use_fused_draft_sample or topk > 1)
+                else None
+            ),
+            num_samples=topk,
             sampling_seeds=batch.sampling_info.sampling_seeds,
             positions=batch.seq_lens,
             fused=use_fused_draft_sample,
@@ -913,6 +919,7 @@ def draft_extend_for_decode(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
                 batch.sampling_info.top_ks,
+                num_samples=topk,
                 sampling_seeds=batch.sampling_info.sampling_seeds,
                 positions=batch_result.new_seq_lens,
                 fused=use_fused_draft_sample,

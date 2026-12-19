@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_schedule,
+    get_spec,
     mamba_track_grid,
 )
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
@@ -190,6 +191,19 @@ def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) ->
         )
 
 
+def _draft_buffer_max_bs() -> int:
+    decode_max_bs = (
+        get_exec().graph.cuda_graph_config.decode.max_bs
+        if get_exec().graph.cuda_graph_config is not None
+        else None
+    )
+    return max(
+        decode_max_bs or 0,
+        get_schedule().max_running_requests or 0,
+        1,
+    )
+
+
 def build_topk1_chain_buffers(
     *,
     topk: int,
@@ -207,16 +221,7 @@ def build_topk1_chain_buffers(
         "topk=1 requires speculative_num_draft_tokens == speculative_num_steps + 1, "
         f"got {num_draft_tokens} and {num_steps}"
     )
-    decode_max_bs = (
-        get_exec().graph.cuda_graph_config.decode.max_bs
-        if get_exec().graph.cuda_graph_config is not None
-        else None
-    )
-    max_bs = max(
-        decode_max_bs or 0,
-        get_schedule().max_running_requests or 0,
-        1,
-    )
+    max_bs = _draft_buffer_max_bs()
     # A single-step chain has no parent entries (slow path drops the last
     # step). repeat (not expand): the kernel reads these as contiguous.
     parent_width = num_steps if num_steps > 1 else 0
@@ -227,6 +232,27 @@ def build_topk1_chain_buffers(
         num_steps, dtype=torch.long, device=device
     ).repeat(max_bs, 1)
     return parents_prealloc, score_indices_prealloc
+
+
+def build_sampled_tree_indices_buffer(
+    *,
+    topk: int,
+    num_draft_tokens: int,
+    device: torch.device | str,
+) -> Optional[torch.Tensor]:
+    # Sampled trees (topk > 1, RS) keep the unbiased prefix [0 .. N - 2];
+    # preallocate contiguous rows so draft_forward stays CUDA-graph safe.
+    if (
+        topk == 1
+        or not get_spec().speculative_use_rejection_sampling
+        or num_draft_tokens <= 1
+    ):
+        return None
+    return torch.arange(
+        num_draft_tokens - 1,
+        dtype=torch.long,
+        device=device,
+    ).repeat(_draft_buffer_max_bs(), 1)
 
 
 def duplicate_prefix_tail_to_draft_branches(
@@ -556,6 +582,7 @@ def build_eagle_verify_input(
     tree_mask_mode: TreeMaskMode,
     device: str,
     skip_cache_loc: bool = False,
+    target_to_draft_id: Optional[torch.Tensor] = None,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -640,6 +667,28 @@ def build_eagle_verify_input(
         draft_tokens,
     ) = tree_outputs
 
+    draft_probs_row = None
+    if draft_probs is not None and topk > 1:
+        # Map each expanded tree node u -> its row r in compact draft_probs (bs, R, V_d).
+        # Under unbiased prefix selection (top_scores_index == [0..N-2]), expanded
+        # node u = parent_list[b, r] + 1 (root: -1 + 1 = 0). When num_steps == 1,
+        # parent_list has 0 columns and only the root (node 0) uses row 0.
+        draft_probs_row = torch.full(
+            (bs, num_draft_tokens),
+            -1,
+            dtype=torch.int32,
+            device=draft_probs.device,
+        )
+        if parent_list.shape[1] == 0:
+            draft_probs_row[:, 0] = 0
+        else:
+            row_ids = torch.arange(
+                parent_list.shape[1],
+                dtype=torch.int32,
+                device=draft_probs.device,
+            ).expand(bs, -1)
+            draft_probs_row.scatter_(1, parent_list + 1, row_ids)
+
     return EagleVerifyInput(
         draft_token=draft_tokens,
         custom_mask=tree_mask,
@@ -655,6 +704,10 @@ def build_eagle_verify_input(
         seq_lens_sum=None,
         seq_lens_cpu=None,
         draft_probs=draft_probs,
+        draft_probs_row=draft_probs_row,
+        target_to_draft_id=target_to_draft_id
+        if (draft_probs is not None and topk > 1)
+        else None,
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
     )
