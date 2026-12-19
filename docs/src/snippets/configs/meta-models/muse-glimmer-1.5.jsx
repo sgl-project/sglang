@@ -154,7 +154,7 @@ export const config = {
 
     {
       match: { hw: "rtx5090", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -207,7 +207,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -239,7 +239,7 @@ export const config = {
 
     {
       match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -295,7 +295,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: (s) => (s.modality === "text" ? "verified" : "in-progress"),
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -327,7 +327,7 @@ export const config = {
 
     {
       match: { hw: "dgx-spark", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
-      verificationStatus: "in-progress",
+      verificationStatus: "verified",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
