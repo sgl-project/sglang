@@ -32,7 +32,7 @@ class _Allocator:
         self.state = state
         self.loaded_kv = None
 
-    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None, kv=None):
         return "kv"
 
     def load_cpu_copy(
