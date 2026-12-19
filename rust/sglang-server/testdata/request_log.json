@@ -82,6 +82,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -171,6 +172,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -248,6 +250,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -325,6 +328,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -417,6 +421,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -506,6 +511,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -583,6 +589,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -660,6 +667,7 @@
      "log_metrics",
      "routed_experts_start_len",
      "routed_dp_rank",
+     "routing_key",
      "priority",
      "custom_labels"
     ],
@@ -944,37 +952,37 @@
     "text": {
      "0": {
       "receive": null,
-      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key=None, priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'meta_info': {'id': 'b1'}}"
+      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key='rk', priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'meta_info': {'id': 'b1'}}"
      },
      "1": {
       "receive": null,
-      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key=None, priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'meta_info': {'id': 'b1'}}"
+      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key='rk', priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'meta_info': {'id': 'b1'}}"
      },
      "2": {
       "receive": null,
-      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, text='y', input_ids=None, input_embeds=None, image_data=None, video_data=None, audio_data=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, lora_path=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key=None, priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'text': 'y', 'output_ids': [3], 'meta_info': {'id': 'b1'}}"
+      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, text='y', input_ids=None, input_embeds=None, image_data=None, video_data=None, audio_data=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, lora_path=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key='rk', priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'text': 'y', 'output_ids': [3], 'meta_info': {'id': 'b1'}}"
      },
      "3": {
       "receive": null,
-      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, text='y', input_ids=None, input_embeds=None, image_data=None, video_data=None, audio_data=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, lora_path=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key=None, priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'text': 'y', 'output_ids': [3], 'meta_info': {'id': 'b1'}}"
+      "finish": "Finish: obj=GenerateReqInput(rid='b1', session_id=None, text='y', input_ids=None, input_embeds=None, image_data=None, video_data=None, audio_data=None, sampling_params={'max_new_tokens': 2}, watermark=None, return_logprob=False, logprob_start_len=-1, top_logprobs_num=0, token_ids_logprob=None, return_sampling_mask=False, return_text_in_logprobs=False, stream=False, log_metrics=True, routed_experts_start_len=0, modalities=None, lora_path=None, bootstrap_host='10.0.0.2', bootstrap_port=None, bootstrap_room=101, routed_dp_rank=0, routing_key='rk', priority=2, extra_key='shared-key', custom_labels={'tenant': 't'}, cache_salt=None), headers={'x-sgl-routing-key': 'k'}, out={'text': 'y', 'output_ids': [3], 'meta_info': {'id': 'b1'}}"
      }
     },
     "json": {
      "0": {
       "receive": null,
-      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": null, \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"meta_info\": {\"id\": \"b1\"}}}"
+      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": \"rk\", \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"meta_info\": {\"id\": \"b1\"}}}"
      },
      "1": {
       "receive": null,
-      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": null, \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"meta_info\": {\"id\": \"b1\"}}}"
+      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": \"rk\", \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"meta_info\": {\"id\": \"b1\"}}}"
      },
      "2": {
       "receive": null,
-      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"text\": \"y\", \"input_ids\": null, \"input_embeds\": null, \"image_data\": null, \"video_data\": null, \"audio_data\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"lora_path\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": null, \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"text\": \"y\", \"output_ids\": [3], \"meta_info\": {\"id\": \"b1\"}}}"
+      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"text\": \"y\", \"input_ids\": null, \"input_embeds\": null, \"image_data\": null, \"video_data\": null, \"audio_data\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"lora_path\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": \"rk\", \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"text\": \"y\", \"output_ids\": [3], \"meta_info\": {\"id\": \"b1\"}}}"
      },
      "3": {
       "receive": null,
-      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"text\": \"y\", \"input_ids\": null, \"input_embeds\": null, \"image_data\": null, \"video_data\": null, \"audio_data\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"lora_path\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": null, \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"text\": \"y\", \"output_ids\": [3], \"meta_info\": {\"id\": \"b1\"}}}"
+      "finish": "{\"timestamp\": \"2026-11-04T01:02:03.456789\", \"event\": \"request.finished\", \"rid\": \"b1\", \"obj\": {\"rid\": \"b1\", \"session_id\": null, \"text\": \"y\", \"input_ids\": null, \"input_embeds\": null, \"image_data\": null, \"video_data\": null, \"audio_data\": null, \"sampling_params\": {\"max_new_tokens\": 2}, \"watermark\": null, \"return_logprob\": false, \"logprob_start_len\": -1, \"top_logprobs_num\": 0, \"token_ids_logprob\": null, \"return_sampling_mask\": false, \"return_text_in_logprobs\": false, \"stream\": false, \"log_metrics\": true, \"routed_experts_start_len\": 0, \"modalities\": null, \"lora_path\": null, \"bootstrap_host\": \"10.0.0.2\", \"bootstrap_port\": null, \"bootstrap_room\": 101, \"routed_dp_rank\": 0, \"routing_key\": \"rk\", \"priority\": 2, \"extra_key\": \"shared-key\", \"custom_labels\": {\"tenant\": \"t\"}, \"cache_salt\": null}, \"headers\": {\"x-sgl-routing-key\": \"k\"}, \"out\": {\"text\": \"y\", \"output_ids\": [3], \"meta_info\": {\"id\": \"b1\"}}}"
      }
     }
    }
