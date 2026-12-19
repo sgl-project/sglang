@@ -295,6 +295,7 @@ With `--output-details`, an extended object also includes arrays:
 - `input_lens`, `output_lens`
 - `ttfts`, `itls` (per request: ITL arrays)
 - `generated_texts`, `errors`
+- `spec_tokens_details` for `sglang-oai` and `sglang-oai-chat` when you pass `--extra-request-body '{"return_spec_tokens_details":true}'`. Each entry preserves the server's `sglext.spec_tokens_details` object or list of per-choice objects. Failed requests and requests without details have a `null` entry at the same index as in `errors`.
 
 ### End-to-end examples
 
