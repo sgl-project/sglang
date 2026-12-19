@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Callable, List
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch.cuda
 import torch.distributed as dist
@@ -20,6 +20,11 @@ from sglang.srt.eplb.expert_location import (
     get_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.eplb.locality_matcher import (
+    match_expert_placement_min_movement,
+    select_layers_for_rebalance,
+    update_ewma_logical_count,
+)
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
@@ -57,6 +62,7 @@ class EPLBManager:
         self._rebalance_num_iterations = get_exec().moe.eplb_rebalance_num_iterations
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._ewma_logical_count: Optional[torch.Tensor] = None
 
         # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
         assert (
@@ -89,6 +95,7 @@ class EPLBManager:
     def enable_rebalance(self):
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
+        self._ewma_logical_count: Optional[torch.Tensor] = None
         self.reset_generator()
 
     # can be more complex if needed
@@ -142,9 +149,25 @@ class EPLBManager:
         if not self._check_rebalance_needed(average_utilization_rate_over_window):
             return
 
-        expert_location_metadata = self._compute_expert_location_metadata(
+        ewma_decay = envs.SGLANG_EPLB_EWMA_DECAY.get()
+        self._ewma_logical_count, effective_logical_count = update_ewma_logical_count(
+            self._ewma_logical_count,
             logical_count,
+            ewma_decay,
+        )
+
+        enable_locality_matching = envs.SGLANG_EPLB_LOCALITY_MATCHING.get()
+        old_metadata = get_global_expert_location_metadata()
+
+        expert_location_metadata = self._compute_expert_location_metadata(
+            effective_logical_count,
             broadcast_over_world=is_post_scale_rebalance,
+            previous_physical_to_logical_map=(
+                old_metadata.physical_to_logical_map
+                if old_metadata is not None
+                else None
+            ),
+            enable_locality_matching=enable_locality_matching,
         )
 
         from sglang.srt.elastic_ep.elastic_ep import (
@@ -155,7 +178,27 @@ class EPLBManager:
             init_lplb_solvers,
         )
 
-        update_layer_ids_chunks = self._compute_update_layer_ids_chunks()
+        all_candidate_layer_ids = sorted(
+            list(self._get_model().routed_experts_weights_of_layer.keys())
+        )
+        selected_layer_ids = self._select_rebalance_layer_ids(
+            old_metadata=old_metadata,
+            new_metadata=expert_location_metadata,
+            logical_count=effective_logical_count,
+            candidate_layer_ids=all_candidate_layer_ids,
+            enable_locality_matching=enable_locality_matching,
+        )
+        if not selected_layer_ids:
+            logger.info(
+                "[EPLBManager] Skipped ep rebalancing: 0/%d layers selected by "
+                "locality/hysteresis gate",
+                len(all_candidate_layer_ids),
+            )
+            return
+
+        update_layer_ids_chunks = self._compute_update_layer_ids_chunks(
+            layer_ids=selected_layer_ids
+        )
         all_update_layer_ids = [
             layer_id for chunk in update_layer_ids_chunks for layer_id in chunk
         ]
@@ -351,6 +394,11 @@ class EPLBManager:
         num_groups = ModelConfigForExpertLocation.from_model_config(
             self._model_config
         ).num_groups
+        algorithm = eplb_algorithms.compute_algorithm(
+            raw_algorithm=get_exec().moe.eplb_algorithm,
+            num_groups=num_groups,
+            num_nodes=1,
+        )
         p2l = eplb_algorithms.rebalance_experts(
             tokens_per_expert=logical_count.to(current_p2l.device),
             num_physical_experts=metadata.num_physical_experts,
@@ -358,23 +406,51 @@ class EPLBManager:
             num_groups=num_groups,
             # An arbitrary survivor set need not divide by node.
             num_nodes=1,
-            algorithm=eplb_algorithms.compute_algorithm(
-                raw_algorithm=get_exec().moe.eplb_algorithm,
-                num_groups=num_groups,
-                num_nodes=1,
-            ),
+            algorithm=algorithm,
         )[0].to(current_p2l.device)
         if p2l.shape != current_p2l.shape:
             raise ValueError(f"layout {tuple(p2l.shape)} != {tuple(current_p2l.shape)}")
+        if envs.SGLANG_EPLB_LOCALITY_MATCHING.get():
+            p2l = match_expert_placement_min_movement(
+                current_p2l,
+                p2l,
+                num_gpus=metadata.ep_size,
+                num_nodes=1,
+                active_ranks=self._active_ranks_for_algorithm(algorithm),
+            )
         return p2l.contiguous()
 
+    @staticmethod
+    def _active_ranks_for_algorithm(algorithm) -> Optional[List[bool]]:
+        from sglang.srt.eplb import eplb_algorithms
+
+        if algorithm not in (
+            eplb_algorithms.EplbAlgorithm.elasticity_aware,
+            eplb_algorithms.EplbAlgorithm.elasticity_aware_hierarchical,
+        ):
+            return None
+        state = ElasticEPStateManager.instance()
+        ranks_tensor = (
+            state.active_ranks
+            if state is not None
+            else ElasticEPStateManager.healthy_rank_state()
+        )
+        return [bool(x) for x in ranks_tensor.tolist()]
+
     def _compute_expert_location_metadata(
-        self, logical_count, *, broadcast_over_world: bool
+        self,
+        logical_count,
+        *,
+        broadcast_over_world: bool,
+        previous_physical_to_logical_map: Optional[torch.Tensor] = None,
+        enable_locality_matching: bool = False,
     ) -> ExpertLocationMetadata:
         if not broadcast_over_world:
             return ExpertLocationMetadata.init_by_eplb(
                 self._model_config,
                 logical_count,
+                previous_physical_to_logical_map=previous_physical_to_logical_map,
+                enable_locality_matching=enable_locality_matching,
             )
 
         current_metadata = get_global_expert_location_metadata()
@@ -424,9 +500,65 @@ class EPLBManager:
 
         return True
 
-    def _compute_update_layer_ids_chunks(self) -> List[List[int]]:
-        all_layer_ids = sorted(
-            list(self._get_model().routed_experts_weights_of_layer.keys())
+    def _select_rebalance_layer_ids(
+        self,
+        *,
+        old_metadata: Optional[ExpertLocationMetadata],
+        new_metadata: ExpertLocationMetadata,
+        logical_count: torch.Tensor,
+        candidate_layer_ids: List[int],
+        enable_locality_matching: bool,
+    ) -> List[int]:
+        min_gain = envs.SGLANG_EPLB_LAYER_MIN_GAIN.get()
+        target_balancedness = envs.SGLANG_EPLB_LAYER_TARGET_BALANCEDNESS.get()
+        if (
+            old_metadata is None
+            or old_metadata.physical_to_logical_map.shape
+            != new_metadata.physical_to_logical_map.shape
+            or (
+                not enable_locality_matching
+                and min_gain <= 0.0
+                and target_balancedness >= 1.0
+            )
+        ):
+            return candidate_layer_ids
+
+        from sglang.srt.eplb import eplb_algorithms
+
+        raw_algo = get_exec().moe.eplb_algorithm
+        active_ranks = (
+            self._active_ranks_for_algorithm(eplb_algorithms.EplbAlgorithm[raw_algo])
+            if raw_algo in ("elasticity_aware", "elasticity_aware_hierarchical")
+            else None
+        )
+        selection = select_layers_for_rebalance(
+            old_metadata.physical_to_logical_map,
+            new_metadata.physical_to_logical_map,
+            logical_count,
+            candidate_layer_ids=candidate_layer_ids,
+            num_gpus=new_metadata.ep_size,
+            min_gain=min_gain,
+            target_balancedness=target_balancedness,
+            active_ranks=active_ranks,
+        )
+        if selection.skipped_layer_ids:
+            logger.info(
+                "[EPLBManager] Per-layer hysteresis selected %d/%d layers "
+                "(min_gain=%.4f, target_balancedness=%.4f)",
+                len(selection.selected_layer_ids),
+                len(candidate_layer_ids),
+                min_gain,
+                target_balancedness,
+            )
+        return list(selection.selected_layer_ids)
+
+    def _compute_update_layer_ids_chunks(
+        self, layer_ids: Optional[List[int]] = None
+    ) -> List[List[int]]:
+        all_layer_ids = (
+            sorted(list(self._get_model().routed_experts_weights_of_layer.keys()))
+            if layer_ids is None
+            else list(layer_ids)
         )
         chunk_size = self._rebalance_layers_per_chunk or 1000000
         return list(_chunk_list(all_layer_ids, chunk_size=chunk_size))
