@@ -67,6 +67,7 @@ def _recv(
         return_sampling_mask=False,
         sampling_logprobs_mode="selected",
         require_reasoning=False,
+        initial_reasoning_state=None,
         return_hidden_states=False,
         return_routed_experts=False,
         routed_experts_start_len=0,

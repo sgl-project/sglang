@@ -4925,7 +4925,12 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
                 )
                 fields["model_config"] = SimpleNamespace(
-                    self_opened_think_start_ids=None
+                    self_opened_think_start_ids=None,
+                    think_end_ids=None,
+                    think_end_lookahead_id=None,
+                    think_start_ids=None,
+                    think_implicit_end_ids=None,
+                    request_selectable_think_end_id_sequences=None,
                 )
                 queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
                 queue.scheduler = SimpleNamespace(
@@ -4940,6 +4945,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     bootstrap_room=9,
                     output_ids=[],
                     require_reasoning=False,
+                    _is_reasoning_over=True,
                     return_logprob=False,
                     return_sampling_mask=True,
                     sampling_logprobs_mode=mode,

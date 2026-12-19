@@ -92,7 +92,12 @@ def _processor_kwargs(**kwargs):
     fixed.update(
         is_generation=True,
         model_config=SimpleNamespace(
-            self_opened_think_start_ids=None, think_end_ids=None
+            self_opened_think_start_ids=None,
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         still_in_batch=lambda req: True,
     )
