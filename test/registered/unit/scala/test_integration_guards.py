@@ -604,7 +604,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         runtime.begin_unit.assert_called_once_with(prefill_batch)
 
     def test_scala_final_graph_configuration_fails_closed(self):
-        from sglang.srt.scala_server_args import validate_scala_final_configuration
+        from sglang.srt.arg_groups.scala_hook import validate_scala_final_configuration
 
         enabled = SimpleNamespace(
             enable_scala=True,
@@ -702,8 +702,8 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             validate_scala_final_configuration(enabled)
 
     def test_scala_auto_resolved_runtime_capacity_fails_closed(self):
+        from sglang.srt.arg_groups.scala_hook import validate_scala_final_configuration
         from sglang.srt.scala.build import build_scala_engine
-        from sglang.srt.scala_server_args import validate_scala_final_configuration
 
         common = dict(
             hf_config=SimpleNamespace(

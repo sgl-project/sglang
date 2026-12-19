@@ -17,6 +17,10 @@ from test_kimi_pool_binding import kda_cache_params
 from test_recurrent_checkpoint import CheckpointBackend, copy_all_layers, copy_layer
 from test_scala_configurator import make_configurator
 
+from sglang.srt.arg_groups.scala_hook import (
+    validate_scala_final_configuration,
+    validate_scala_resident_layers,
+)
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.layers.attention import hybrid_linear_attn_backend as backend_module
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
@@ -36,10 +40,6 @@ from sglang.srt.scala.kimi import (
     mla_resident_layer_ids,
 )
 from sglang.srt.scala.kv_cache_configurator import ScalaKVCacheConfigurator
-from sglang.srt.scala_server_args import (
-    validate_scala_final_configuration,
-    validate_scala_resident_layers,
-)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

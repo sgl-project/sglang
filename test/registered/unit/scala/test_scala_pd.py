@@ -17,6 +17,7 @@ from unittest.mock import Mock, PropertyMock, patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.scala_hook import _validate_final_runtime
 from sglang.srt.configs.mamba_utils import KimiLinearStateShape
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.utils import (
@@ -87,7 +88,6 @@ from sglang.srt.scala.membership import MembershipLedger, attach_membership_ledg
 from sglang.srt.scala.nixl import ScalaNixlKVManager, ScalaNixlTransport
 from sglang.srt.scala.paged_layout import PagedStateLayout
 from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
-from sglang.srt.scala_server_args import _validate_final_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of

@@ -447,7 +447,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 
     run_hook(validate_training_free_loop, server_args)
-    from sglang.srt.scala_server_args import (
+    from sglang.srt.arg_groups.scala_hook import (
         apply_scala_prefill_buckets,
         validate_scala_final_configuration,
     )

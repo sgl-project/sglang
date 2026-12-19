@@ -11,6 +11,10 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.scala_hook import (
+    validate_scala_final_configuration,
+    validate_scala_resident_layers,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.srt.scala.build import build_scala_engine
 from sglang.srt.scala.dense_pool import ScalaDenseMHATokenToKVPool
@@ -25,10 +29,6 @@ from sglang.srt.scala.qwen38 import (
     build_qwen38_families,
     check_qwen38_27b_config,
     is_qwen38_27b_architecture,
-)
-from sglang.srt.scala_server_args import (
-    validate_scala_final_configuration,
-    validate_scala_resident_layers,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

@@ -186,7 +186,7 @@ Start with `build.py` and the closest adapter: `qwen.py`, `qwen38.py`,
 ownership there. Reuse the shared transfer and membership logic. For a new
 layout, verify the actual per-rank storage, including scales and padding,
 against pool sizing in `kv_cache_configurator.py`. Reject unsupported
-combinations in `../scala_server_args.py` before graph capture.
+combinations in `../arg_groups/scala_hook.py` before graph capture.
 
 ## Tuning: earlier prefetch or fewer bytes?
 

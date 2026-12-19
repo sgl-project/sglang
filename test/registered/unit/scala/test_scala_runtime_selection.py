@@ -26,6 +26,11 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
 from sglang.srt.arg_groups.cuda_graph_hook import handle_cuda_graph_config
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
+from sglang.srt.arg_groups.scala_hook import (
+    apply_scala_prefill_buckets,
+    scala_prefill_bucket_gaps,
+    validate_scala_final_configuration,
+)
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -45,11 +50,6 @@ from sglang.srt.scala.kimi import (
 from sglang.srt.scala.kimi_k3 import (
     KIMI_K3_KDA_LAYER_IDS,
     KIMI_K3_MLA_LAYER_IDS,
-)
-from sglang.srt.scala_server_args import (
-    apply_scala_prefill_buckets,
-    scala_prefill_bucket_gaps,
-    validate_scala_final_configuration,
 )
 from sglang.srt.server_args import ServerArgs
 
@@ -126,7 +126,7 @@ class TestScalaServerArgsSelection(unittest.TestCase):
     def _handle(args):
         with ExitStack() as stack:
             stack.enter_context(
-                patch("sglang.srt.scala_server_args.is_cuda", return_value=True)
+                patch("sglang.srt.arg_groups.scala_hook.is_cuda", return_value=True)
             )
             for stage in (
                 "apply_cuda_graph_compatibility",
@@ -218,7 +218,9 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                     scala_prefill_bucket_gaps(sorted(prefill.bs), max_tokens=4096),
                     [],
                 )
-                with self.assertNoLogs("sglang.srt.scala_server_args", level="WARNING"):
+                with self.assertNoLogs(
+                    "sglang.srt.arg_groups.scala_hook", level="WARNING"
+                ):
                     validate_scala_final_configuration(args)
         native = self._args(qwen_config(), enable_scala=False, max_running_requests=4)
         self._handle(native)
@@ -261,7 +263,9 @@ class TestScalaServerArgsSelection(unittest.TestCase):
             cuda_graph_bs_prefill=[1, 2048, 4096],
         )
         self._resolve_prefill(args)
-        with self.assertLogs("sglang.srt.scala_server_args", level="WARNING") as logs:
+        with self.assertLogs(
+            "sglang.srt.arg_groups.scala_hook", level="WARNING"
+        ) as logs:
             validate_scala_final_configuration(args)
         self.assertIn("3..1023 tokens", logs.output[0])
         self.assertEqual(
@@ -310,7 +314,9 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                 self.assertEqual(
                     scala_prefill_bucket_gaps(sorted(prefill.bs), max_tokens=cap), []
                 )
-                with self.assertNoLogs("sglang.srt.scala_server_args", level="WARNING"):
+                with self.assertNoLogs(
+                    "sglang.srt.arg_groups.scala_hook", level="WARNING"
+                ):
                     validate_scala_final_configuration(args)
         for overrides in (
             {"cuda_graph_bs_prefill": [4, 8]},
