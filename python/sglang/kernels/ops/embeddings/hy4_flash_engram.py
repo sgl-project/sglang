@@ -15,7 +15,6 @@ import triton
 import triton.language as tl
 
 _FP32_EPS = torch.finfo(torch.float32).eps
-_BF16_EPS = torch.finfo(torch.bfloat16).eps
 
 
 @triton.jit
@@ -104,8 +103,7 @@ def _engram_combine_kernel(
     HC: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_HASH: tl.constexpr,
-    eps32: tl.constexpr,
-    eps_bf16: tl.constexpr,
+    eps: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, BLOCK_H)
@@ -118,18 +116,23 @@ def _engram_combine_kernel(
 
     value = tl.load(kv_row + HC * H + d, mask=mask, other=0.0).to(tl.float32)
     pre_gamma = tl.load(pre_gamma_ptr + d, mask=mask, other=0.0).to(tl.float32)
-    signal = pre_gamma * value * tl.rsqrt(tl.sum(value * value, axis=0) / H + eps32)
+    norm_val = (
+        (value * tl.rsqrt(tl.sum(value * value, axis=0) / H + eps))
+        .to(tl.bfloat16)
+        .to(tl.float32)
+    )
+    signal = (pre_gamma * norm_val).to(tl.bfloat16).to(tl.float32)
 
     for c in tl.static_range(HC):
         key = tl.load(kv_row + c * H + d, mask=mask, other=0.0).to(tl.float32)
         wk = tl.load(norm_key_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
-        key_n = key * tl.rsqrt(tl.sum(key * key, axis=0) / H + eps_bf16) * wk
+        key_n = key * tl.rsqrt(tl.sum(key * key, axis=0) / H + eps) * wk
         key_n = key_n.to(tl.bfloat16).to(tl.float32)
         h = tl.load(hidden_ptr + (t * HC + c) * H + d, mask=mask, other=0.0).to(
             tl.float32
         )
         wq = tl.load(norm_query_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
-        q_n = h * tl.rsqrt(tl.sum(h * h, axis=0) / H + eps_bf16) * wq
+        q_n = h * tl.rsqrt(tl.sum(h * h, axis=0) / H + eps) * wq
         q_n = q_n.to(tl.bfloat16).to(tl.float32)
         prod = (key_n * q_n).to(tl.bfloat16).to(tl.float32)
         s = tl.sum(prod, axis=0).to(tl.bfloat16).to(tl.float32)
@@ -139,7 +142,9 @@ def _engram_combine_kernel(
         g = tl.where(s > 0, root, tl.where(s < 0, -root, 0.0))
         gate = tl.sigmoid(g).to(tl.bfloat16).to(tl.float32)
         scale = tl.load(hc_scale_ptr + c * H + d, mask=mask, other=0.0).to(tl.float32)
-        result = ((gate + scale) * signal).to(tl.bfloat16).to(tl.float32)
+        gated = (gate * signal).to(tl.bfloat16).to(tl.float32)
+        branch = (scale * signal).to(tl.bfloat16).to(tl.float32)
+        result = (gated + branch).to(tl.bfloat16).to(tl.float32)
         result = tl.where(live, result, 0.0)
         tl.store(
             out_ptr + (t * HC + c) * H + d,
@@ -182,8 +187,7 @@ def hy4_flash_engram_combine(
         HC=hc,
         BLOCK_H=triton.next_power_of_2(hidden_size),
         BLOCK_HASH=triton.next_power_of_2(max(hashes.shape[1], 2)),
-        eps32=_FP32_EPS,
-        eps_bf16=_BF16_EPS,
+        eps=_FP32_EPS,
         num_warps=8,
     )
     return out
