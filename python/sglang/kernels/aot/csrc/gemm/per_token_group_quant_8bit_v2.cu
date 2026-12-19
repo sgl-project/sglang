@@ -127,15 +127,16 @@ struct DtypeInfo<c10::Float8_e4m3fn> {
 };
 
 template <bool FUSE_SILU_AND_MUL>
-__device__ __forceinline__ int compute_input_group_start_offset(
+__device__ __forceinline__ int64_t compute_input_group_start_offset(
     int expert_idx,
     int token_idx,
     int hidden_dim_group_idx,
     int hidden_size,
     int num_tokens_per_expert,
     int group_size) {
-  return expert_idx * num_tokens_per_expert * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) +
-         token_idx * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) + hidden_dim_group_idx * group_size;
+  return static_cast<int64_t>(expert_idx) * num_tokens_per_expert * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) +
+         static_cast<int64_t>(token_idx) * hidden_size * (FUSE_SILU_AND_MUL ? 2 : 1) +
+         static_cast<int64_t>(hidden_dim_group_idx) * group_size;
 }
 
 constexpr float LOCAL_ABSMAX_ABS = 1e-10;
@@ -146,7 +147,7 @@ struct NaiveScheduler {
       int threads_per_subwarp,
       int num_local_experts,
       int hidden_dim_num_groups,
-      int num_groups,
+      int64_t num_groups,
       int& subwarps_per_block,
       dim3& grid,
       dim3& block) {
@@ -162,7 +163,7 @@ struct NaiveScheduler {
       }
       return 1;
     })();
-    grid = dim3(num_groups / subwarps_per_block);
+    grid = dim3(static_cast<unsigned int>(num_groups / subwarps_per_block));
     block = dim3(subwarps_per_block * threads_per_subwarp);
   }
 
@@ -178,7 +179,7 @@ struct NaiveScheduler {
     const int64_t subwarp_id = threadIdx.x / THREADS_PER_SUBWARP;
     const int lane_id = threadIdx.x % THREADS_PER_SUBWARP;
 
-    const int64_t block_group_id = blockIdx.x * subwarps_per_block;
+    const int64_t block_group_id = static_cast<int64_t>(blockIdx.x) * subwarps_per_block;
     const int64_t group_id = block_group_id + subwarp_id;
 
     int64_t input_group_start_offset;
@@ -209,7 +210,7 @@ struct MaskedLayoutScheduler {
       int threads_per_subwarp,
       int num_local_experts,
       int hidden_dim_num_groups,
-      int num_groups,
+      int64_t num_groups,
       int& subwarps_per_block,
       dim3& grid,
       dim3& block) {
@@ -264,8 +265,8 @@ __global__ void per_token_group_quant_8bit_kernel(
     const int subwarps_per_block,
     const int hidden_dim_num_groups,
     // TODO can this be removed?
-    const int scale_expert_stride,
-    const int scale_hidden_stride,
+    const int64_t scale_expert_stride,
+    const int64_t scale_hidden_stride,
     const int num_tokens_per_expert) {
   using dst_dtype_info = DtypeInfo<DST_DTYPE>;
   using scale_element_t = std::conditional_t<SCALE_UE8M0, uint8_t, float>;
@@ -284,12 +285,13 @@ __global__ void per_token_group_quant_8bit_kernel(
           const int token_idx,
           const int hidden_dim_group_idx,
           const int lane_id,
-          const int input_group_start_offset) {
+          const int64_t input_group_start_offset) {
         constexpr uint32_t INPUT_PRIMARY_VEC_SIZE = INPUT_PRIMARY_VEC_NUM_BYTES / sizeof(T);
         constexpr uint32_t INPUT_PRIMARY_INT4_SIZE = INPUT_PRIMARY_VEC_NUM_BYTES / sizeof(int4);
 
-        const int offset_num_groups = expert_idx * num_tokens_per_expert * hidden_dim_num_groups +
-                                      token_idx * hidden_dim_num_groups + hidden_dim_group_idx;
+        const int64_t offset_num_groups =
+            static_cast<int64_t>(expert_idx) * num_tokens_per_expert * hidden_dim_num_groups +
+            static_cast<int64_t>(token_idx) * hidden_dim_num_groups + hidden_dim_group_idx;
 
         int4 input_primary_int4[INPUT_PRIMARY_INT4_SIZE];
         T* input_primary_vec = reinterpret_cast<T*>(input_primary_int4);
@@ -323,9 +325,9 @@ __global__ void per_token_group_quant_8bit_kernel(
           const int hidden_idx_packed = hidden_dim_group_idx / num_elems_per_pack;
           const int pack_idx = hidden_dim_group_idx % num_elems_per_pack;
           scale_output = reinterpret_cast<scale_element_t*>(output_s) +
-                         (expert_idx * scale_expert_stride * num_elems_per_pack +
-                          hidden_idx_packed * scale_hidden_stride * num_elems_per_pack +
-                          token_idx * scale_token_stride * num_elems_per_pack + pack_idx);
+                         (static_cast<int64_t>(expert_idx) * scale_expert_stride * num_elems_per_pack +
+                          static_cast<int64_t>(hidden_idx_packed) * scale_hidden_stride * num_elems_per_pack +
+                          static_cast<int64_t>(token_idx) * scale_token_stride * num_elems_per_pack + pack_idx);
         } else {
           static_assert(!SCALE_UE8M0);
           scale_output = output_s + offset_num_groups;
@@ -334,10 +336,12 @@ __global__ void per_token_group_quant_8bit_kernel(
         // can speed up if too slow
         if constexpr (IS_COLUMN_MAJOR and SCALE_UE8M0) {
           const int remainder_num_groups = hidden_dim_num_groups % num_elems_per_pack;
-          if ((remainder_num_groups != 0) and (hidden_dim_group_idx == hidden_dim_num_groups - 1) and
-              (lane_id < num_elems_per_pack - remainder_num_groups)) {
-            const int shift = 1 + lane_id;
-            *(scale_output + shift) = 0;
+          if ((remainder_num_groups != 0) and (hidden_dim_group_idx == hidden_dim_num_groups - 1)) {
+#pragma unroll
+            for (int idx = lane_id; idx < num_elems_per_pack - remainder_num_groups; idx += THREADS_PER_SUBWARP) {
+              const int shift = 1 + idx;
+              *(scale_output + shift) = 0;
+            }
           }
         }
 
@@ -429,7 +433,7 @@ void sgl_per_token_group_quant_8bit_v2(
   TORCH_CHECK(std::abs(LOCAL_ABSMAX_ABS - eps) < 1e-13);
 
   CHECK_EQ(input.numel() % group_size, 0);
-  const int num_groups = static_cast<int>(input.numel()) / group_size / (fuse_silu_and_mul ? 2 : 1);
+  const int64_t num_groups = input.numel() / group_size / (fuse_silu_and_mul ? 2 : 1);
 
   const bool masked_layout = masked_m.has_value();
   TORCH_CHECK(output_s.dim() == (masked_layout ? 3 : 2));
@@ -443,8 +447,8 @@ void sgl_per_token_group_quant_8bit_v2(
   const bool is_column_major = output_s.stride(-2) < output_s.stride(-1);
   const int hidden_dim_num_groups = static_cast<int>(output_q.size(-1)) / group_size;
   const int num_tokens_per_expert = static_cast<int>(output_q.size(-2));
-  const int scale_expert_stride = masked_layout ? static_cast<int>(output_s.stride(0)) : 0;
-  const int scale_hidden_stride = static_cast<int>(output_s.stride(-1));
+  const int64_t scale_expert_stride = masked_layout ? output_s.stride(0) : 0;
+  const int64_t scale_hidden_stride = output_s.stride(-1);
 
 #define LAUNCH_KERNEL_INNER(SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, output_s_dtype, ...)           \
   do {                                                                                                               \
