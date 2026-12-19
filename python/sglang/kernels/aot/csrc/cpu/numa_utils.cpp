@@ -10,6 +10,7 @@
 
 std::string init_cpu_threads_env(const std::string& cpu_ids) {
   bitmask* omp_cpu_mask = numa_parse_cpustring(cpu_ids.c_str());
+  TORCH_CHECK(omp_cpu_mask != nullptr, "Failed to parse CPU ids: ", cpu_ids);
   TORCH_CHECK(omp_cpu_mask->size > 0);
   std::vector<int> omp_cpu_ids;
   omp_cpu_ids.reserve(omp_cpu_mask->size);
@@ -28,31 +29,63 @@ std::string init_cpu_threads_env(const std::string& cpu_ids) {
     }
   }
 
-  // Memory node binding
+  TORCH_CHECK(!omp_cpu_ids.empty(), "Cannot bind threads, no CPUs specified.");
+
+  // Memory node binding. In VMs/containers without NUMA topology exposed
+  // (e.g. Docker Desktop on Apple Silicon), numa_available() may succeed
+  // while numa_node_of_cpu() returns -1; building "-1--1" then makes
+  // numa_parse_nodestring() return NULL, which must not be dereferenced.
+  // Skip memory binding and fall back to unbound execution instead.
   if (numa_available() != -1) {
-    TORCH_CHECK(!omp_cpu_ids.empty(), "Cannot bind memory, no CPUs specified.");
     int mem_node_id_st = numa_node_of_cpu(omp_cpu_ids.front());
     int mem_node_id_ed = numa_node_of_cpu(omp_cpu_ids.back());
-    if (mem_node_id_st > mem_node_id_ed) {
-      std::swap(mem_node_id_st, mem_node_id_ed);
+    if (mem_node_id_st < 0 || mem_node_id_ed < 0) {
+      TORCH_WARN(
+          "NUMA node lookup failed for CPUs ",
+          omp_cpu_ids.front(),
+          "-",
+          omp_cpu_ids.back(),
+          " (node ids ",
+          mem_node_id_st,
+          ", ",
+          mem_node_id_ed,
+          "); skipping memory node binding.");
+    } else {
+      if (mem_node_id_st > mem_node_id_ed) {
+        std::swap(mem_node_id_st, mem_node_id_ed);
+      }
+
+      bitmask* mask =
+          numa_parse_nodestring((std::to_string(mem_node_id_st) + "-" + std::to_string(mem_node_id_ed)).c_str());
+      if (mask == nullptr) {
+        TORCH_WARN(
+            "Failed to parse NUMA node string ",
+            mem_node_id_st,
+            "-",
+            mem_node_id_ed,
+            "; skipping memory node binding.");
+      } else {
+        bitmask* src_mask = numa_get_membind();
+        if (src_mask == nullptr) {
+          TORCH_WARN("numa_get_membind failed; skipping memory node binding.");
+        } else {
+          int pid = getpid();
+
+          // move all existing pages to the specified numa node.
+          *(src_mask->maskp) = *(src_mask->maskp) ^ *(mask->maskp);
+          int page_num = numa_migrate_pages(pid, src_mask, mask);
+          if (page_num == -1) {
+            TORCH_WARN(false, "numa_migrate_pages failed. errno: " + std::to_string(errno));
+          }
+
+          // restrict memory allocation node.
+          numa_set_membind(mask);
+          numa_set_strict(1);
+          numa_free_nodemask(src_mask);
+        }
+        numa_free_nodemask(mask);
+      }
     }
-
-    bitmask* mask =
-        numa_parse_nodestring((std::to_string(mem_node_id_st) + "-" + std::to_string(mem_node_id_ed)).c_str());
-    bitmask* src_mask = numa_get_membind();
-
-    int pid = getpid();
-
-    // move all existing pages to the specified numa node.
-    *(src_mask->maskp) = *(src_mask->maskp) ^ *(mask->maskp);
-    int page_num = numa_migrate_pages(pid, src_mask, mask);
-    if (page_num == -1) {
-      TORCH_WARN(false, "numa_migrate_pages failed. errno: " + std::to_string(errno));
-    }
-
-    // restrict memory allocation node.
-    numa_set_membind(mask);
-    numa_set_strict(1);
   }
 
   // OMP threads binding
