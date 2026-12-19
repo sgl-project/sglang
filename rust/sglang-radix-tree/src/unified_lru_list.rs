@@ -405,8 +405,10 @@ impl UnifiedLRUList {
 // Eviction priority keys.
 
 /// Eviction-priority key, ordered lexicographically; lower evicts first.
+/// The middle field is a within-tier rank (e.g. prompts over output tails
+/// under the priority policy); other strategies pass 0.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct PriorityKey(pub i64, pub i64);
+pub struct PriorityKey(pub i64, pub i64, pub i64);
 
 /// A state_cost priority; `total_cmp` gives it the total order a heap needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,7 +439,7 @@ pub struct LruStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for LruStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(node.last_access_counter, 0)
+        PriorityKey(node.last_access_counter, 0, 0)
     }
 }
 
@@ -446,7 +448,7 @@ pub struct LfuStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for LfuStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(node.hit_count, node.last_access_counter)
+        PriorityKey(node.hit_count, 0, node.last_access_counter)
     }
 }
 
@@ -455,7 +457,7 @@ pub struct FifoStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for FifoStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(node.creation_counter, 0)
+        PriorityKey(node.creation_counter, 0, 0)
     }
 }
 
@@ -464,7 +466,7 @@ pub struct MruStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for MruStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(-node.last_access_counter, 0)
+        PriorityKey(-node.last_access_counter, 0, 0)
     }
 }
 
@@ -473,16 +475,17 @@ pub struct FiloStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for FiloStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(-node.creation_counter, 0)
+        PriorityKey(-node.creation_counter, 0, 0)
     }
 }
 
-/// Priority-aware: lower node priority evicts first, LRU within a priority.
+/// Priority-aware: lower node priority evicts first, boosted nodes (prompts)
+/// outlive tails within one priority tier, LRU within an exact tie.
 pub struct PriorityStrategy;
 
 impl<K: ChildKeyType> EvictionStrategy<K> for PriorityStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
-        PriorityKey(node.priority, node.last_access_counter)
+        PriorityKey(node.priority, node.priority_boost, node.last_access_counter)
     }
 }
 
@@ -496,6 +499,7 @@ impl<K: ChildKeyType> EvictionStrategy<K> for SlruStrategy {
     fn get_priority(&self, node: &Node<K>) -> PriorityKey {
         PriorityKey(
             (node.hit_count >= self.protected_threshold) as i64,
+            0,
             node.last_access_counter,
         )
     }
@@ -549,7 +553,11 @@ impl<K: ChildKeyType> EvictionStrategy<K> for TlruStrategy {
             Some(config) => config.is_tel_safe(node.tlru_history_len, cached_without_node),
             None => node.tlru_history_len - cached_without_node <= self.tail_budget,
         };
-        PriorityKey(if tel_safe { -1 } else { 0 }, node.last_access_counter)
+        PriorityKey(
+            if tel_safe { -1 } else { 0 },
+            0,
+            node.last_access_counter,
+        )
     }
 }
 
