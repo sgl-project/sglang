@@ -488,7 +488,7 @@ for _symbol in (
     _register(_symbol, KernelBackend.TRITON, spec.HIP_ONLY)
 _register("rmsnorm_scale", KernelBackend.TRITON, spec.CUDA_ONLY)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON, spec.CUDA_ONLY)
-_register("modulate_scale_shift", KernelBackend.JIT, spec.CUDA_ONLY)
+_register("modulate_scale_shift", KernelBackend.JIT, spec.CUDA_OR_HIP)
 _register("residual_gate_add", KernelBackend.KDA, spec.CUDA_ONLY)
 _register("residual_gate_add2", KernelBackend.JIT, spec.CUDA_ONLY)
 for _op, _symbol in (

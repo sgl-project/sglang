@@ -1,4 +1,4 @@
-"""Fused adaLN modulate: ``x * (1 + scale) + shift`` in one CUDA kernel.
+"""Fused adaLN modulate: ``x * (1 + scale) + shift`` in one CUDA/ROCm kernel.
 
 Numerical contract: the kernel reproduces each eager op's
 fp32-opmath/round-to-storage-dtype boundary (fp16/bf16), so its output is
@@ -55,7 +55,7 @@ def _fake_impl(
 def modulate_scale_shift_cuda(
     x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
 ) -> torch.Tensor:
-    """Fused ``x * (1 + scale[:, None]) + shift[:, None]``; validated by CUDA."""
+    """Fused ``x * (1 + scale[:, None]) + shift[:, None]`` on CUDA or ROCm."""
     out = torch.empty_like(x)
     kernel = _jit_modulate_scale_shift_kernel(x.dtype)
     kernel(out, x, scale, shift)
@@ -70,8 +70,7 @@ def can_use_modulate_scale_shift_cuda(
     x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
 ) -> bool:
     if (
-        torch.version.hip is not None
-        or x.dtype not in _SUPPORTED_DTYPES
+        x.dtype not in _SUPPORTED_DTYPES
         or scale.dtype != x.dtype
         or shift.dtype != x.dtype
         or not (x.is_cuda and scale.is_cuda and shift.is_cuda)

@@ -1832,6 +1832,7 @@ STANDALONE_FILES = {
         "../single_test_file/test_usp_replicated_parity_2_gpu.py",
         "../single_test_file/test_cosmos3_action_sp_2_gpu.py",
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py",
+        "../single_test_file/test_usp_strided_qkv_aiter_2_gpu.py",
         "../unit/test_async_output_save.py",
         "../unit/test_qwen3_encoder_graph_cuda.py",
         "../unit/test_qwen3vl_srt_text.py",
@@ -1931,6 +1932,8 @@ STANDALONE_FILE_EST_TIMES = {
         "../single_test_file/test_cosmos3_action_sp_2_gpu.py": 60.0,
         # no model load; two small all-to-alls
         "../single_test_file/test_vdn_ulysses_exchange_2_gpu.py": 30.0,
+        # no model load; skipped outside ROCm, where it runs eight exchanges
+        "../single_test_file/test_usp_strided_qkv_aiter_2_gpu.py": 30.0,
         # the unit/ suite runs on one GPU; these files carry its 2-GPU cases
         "../unit/test_async_output_save.py": 20.0,
         # 2x B300: 63 s, two spawned TP2 cases
