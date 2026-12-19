@@ -30,11 +30,11 @@ SERVER_ARGS=(
 sglang serve "${SERVER_ARGS[@]}"
 ```
 
-- **--model-path**: Path to the model or model ID.
-- **--served-model-name**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
-- **--port**: HTTP port to listen on (default: `30000`).
-- **--api-key**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
-- **--admin-api-key**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling); they answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
+- **`--model-path`**: Path to the model or model ID.
+- **`--served-model-name`**: Stable model name exposed by the serving APIs. It defaults to `--model-id` when set, otherwise `--model-path`.
+- **`--port`**: HTTP port to listen on (default: `30000`).
+- **`--api-key`**: Require `Authorization: Bearer <key>` on every endpoint except the health, readiness, and metrics ones.
+- **`--admin-api-key`**: Unlock the admin endpoints (weight updates, LoRA loading, memory release and resume, profiling). They answer HTTP 403 until it is set. Defaults to `SGLANG_ADMIN_API_KEY`.
 
 ### Served model name
 
@@ -254,7 +254,7 @@ curl -sS -X POST "http://localhost:30010/v1/images/edits" \
 Read `data[].url` from the response. A cloud storage URL can be downloaded directly;
 resolve a relative URL such as `/v1/images/<IMAGE_ID>/content` against the server address.
 
-**Endpoint:** `GET /v1/images/&#123;image_id&#125;/content`
+**Endpoint:** `GET /v1/images/{image_id}/content`
 
 **Curl Example:**
 
@@ -404,7 +404,7 @@ curl -sS -X GET "http://localhost:30010/v1/videos" \
 
 **Retrieve a video**
 
-**Endpoint:** `GET /v1/videos/&#123;video_id&#125;`
+**Endpoint:** `GET /v1/videos/{video_id}`
 
 A job is `queued` until the scheduler starts it, then `in_progress`, then
 `completed` or `failed`. `progress` estimates denoising progress and stays below
@@ -428,7 +428,7 @@ and generation. A timeout marks the job failed but does not cancel GPU work.
 On supported deployments, delete the job to request cancellation. Retrying
 generation creates another job, so retain and poll the returned ID.
 
-`DELETE /v1/videos/&#123;video_id&#125;` removes the API record and requests
+`DELETE /v1/videos/{video_id}` removes the API record and requests
 cancellation: a cancelled queued job does not start. Running jobs check at stage
 boundaries and between sampling steps, independently of progress reporting.
 All ranks of a replica stop together. If cancellation arrives during encoding or
@@ -468,7 +468,7 @@ curl -sS -X GET "http://localhost:30010/v1/videos/<VIDEO_ID>" \
 
 **Download video content**
 
-**Endpoint:** `GET /v1/videos/&#123;video_id&#125;/content`
+**Endpoint:** `GET /v1/videos/{video_id}/content`
 
 **Python Example:**
 
@@ -504,9 +504,9 @@ With a light decoder loaded (see
 [Light decoders](/docs/sglang-diffusion/api/cli#light-decoders)), a video request
 can set `preview_interval`. Every that many denoising steps, the server decodes
 its current estimate of the final latents with the light decoder. While the job
-runs, `GET /v1/videos/&#123;video_id&#125;` reports the latest preview in `preview`
+runs, `GET /v1/videos/{video_id}` reports the latest preview in `preview`
 (`step`, `total_steps`, `mime_type`, `outputs`), and
-`GET /v1/videos/&#123;video_id&#125;/content?variant=preview` returns it: an MP4 for
+`GET /v1/videos/{video_id}/content?variant=preview` returns it: an MP4 for
 a video, a JPEG for an image, and `variant=preview_<n>` for output `n` of a
 multi-output job. The previews are dropped when the job finishes.
 
