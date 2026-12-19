@@ -18,6 +18,7 @@ use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
+use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
@@ -36,6 +37,11 @@ use sglang_processor::dynamo_renderer::RenderedPrompt;
 /// per-request `env::var` would take a lock on the hot path for a constant.
 static MAX_BATCH_REQS_PER_HTTP_REQ: LazyLock<i64> =
     LazyLock::new(|| env_i64("SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ", 4096));
+
+/// [`MAX_BATCH_REQS_PER_HTTP_REQ`]; a negative value disables it.
+pub(crate) fn max_batch_reqs_per_http_req() -> i64 {
+    *MAX_BATCH_REQS_PER_HTTP_REQ
+}
 
 fn batch_size_exceeds_limit(batch_size: usize, limit: i64) -> bool {
     limit >= 0 && batch_size as u128 > limit as u128
@@ -91,6 +97,58 @@ fn is_set<T: OneOrManyItem>(
     }
 }
 
+/// `GenerateReqInput` fields outside the schema that Python acts on, so
+/// dropping one would silently change the answer. Decoding drops unknown keys,
+/// so the `/generate` handler checks these on the raw body: a set value is a
+/// 400, and an unset one passes (`null`, `false`, `""`, a watermark config
+/// with `enabled: false`, or a list of only those, as a batch sends one per
+/// prompt). `test_parity.py` classifies every field outside the schema,
+/// including the ones dropped by design.
+pub(crate) const REFUSED_BODY_FIELDS: [&str; 4] = [
+    "decision_layout",
+    "token_ids_logprob_rows",
+    "token_indices_to_pool",
+    "watermark",
+];
+
+/// A 400 for the first of [`REFUSED_BODY_FIELDS`] a raw `/generate` body sets.
+pub fn check_refused_body_fields(body: &serde_json::Value) -> Result<(), Error> {
+    fn set(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+            serde_json::Value::String(text) => !text.is_empty(),
+            serde_json::Value::Array(items) => items.iter().any(set),
+            // Python serves a watermark config that turns watermarking off.
+            serde_json::Value::Object(config) => {
+                config.get("enabled") != Some(&serde_json::Value::Bool(false))
+            }
+            _ => true,
+        }
+    }
+    let refused = REFUSED_BODY_FIELDS
+        .into_iter()
+        .find(|field| body.get(field).is_some_and(set));
+    refused.map_or(Ok(()), |field| Err(unsupported_field(field)))
+}
+
+/// The 400 for a field Python acts on and this server does not.
+fn unsupported_field(field: &str) -> Error {
+    Error::Validation(format!("{field} is not supported by the Rust server"))
+}
+
+/// Python `_admit_rids`: the scheduler reads this prefix as a health probe, so
+/// such a request is dropped while it is busy and never answered. Checked on
+/// the RAW string, before `from_client` appends its suffix after the prefix.
+fn reject_reserved_rid(rid: &str) -> Result<(), Error> {
+    use crate::message::ids::HEALTH_CHECK_RID_PREFIX;
+    if rid.starts_with(HEALTH_CHECK_RID_PREFIX) {
+        return Err(Error::Validation(format!(
+            "The rid must not start with the reserved prefix {HEALTH_CHECK_RID_PREFIX:?}."
+        )));
+    }
+    Ok(())
+}
+
 pub fn into_requests(
     req: api_v1::GenerateRequest,
     policy: &GenerationPolicy,
@@ -132,7 +190,25 @@ pub fn into_requests(
         custom_logit_processor,
         return_sampling_mask,
         return_prompt_token_ids,
-        ..
+        // Named one by one, with no `..` rest, so a field the schema gains
+        // fails to compile here until it is read, refused, or dropped below
+        // with why.
+        //
+        // Ignored by design: Python adds these to its metric labels only under
+        // `--tokenizer-metrics-allowed-custom-labels`, which Rust-server mode
+        // refuses at startup.
+        custom_labels: _,
+        // Ignored by design: read only by multimodal processors (Unlimited-OCR
+        // for `images_config`, LLaVA for `modalities`) of models with no Rust
+        // pipeline, which Rust-server mode refuses at startup.
+        images_config: _,
+        modalities: _,
+        // Ignored by design: Python reads it only with `return_routed_experts`
+        // set, which matters only under `--enable-return-routed-experts`,
+        // refused at startup. Known difference: with `return_routed_experts`
+        // set, Python still 400s a start outside the prompt; this server
+        // accepts it.
+        routed_experts_start_len: _,
     } = req;
     // Python's `SessionParams(**obj.session_params)`: an object with these
     // fields only, and never alongside the top-level `session_id`.
@@ -268,9 +344,7 @@ pub fn into_requests(
         ),
     ];
     if let Some((field, _)) = unsupported.iter().find(|(_, set)| *set) {
-        return Err(Error::Validation(format!(
-            "{field} is not supported by the Rust server"
-        )));
+        return Err(unsupported_field(field));
     }
 
     // A list is per-item; a single object broadcasts to every item.
@@ -343,8 +417,12 @@ pub fn into_requests(
     };
     let rids: Vec<Rid> = match rid {
         None => (0..n).map(|_| Rid::default()).collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            reject_reserved_rid(&r)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            reject_reserved_rid(&r)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -371,6 +449,9 @@ pub fn into_requests(
                         "duplicate request IDs detected within the request: {duplicates:?}"
                     )));
                 }
+            }
+            for r in &v {
+                reject_reserved_rid(r)?;
             }
             v.iter().map(|r| client_rid(r)).collect()
         }
@@ -547,9 +628,12 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
+                // Native `/generate` sets it from its header.
+                prefill_received_ts: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
+                unpushed: None,
             }
         },
     )
@@ -640,6 +724,32 @@ pub enum RequestKind {
     /// through the request's own sink with one `TokenIds` payload. It never
     /// reaches a detok shard, so it is not registered with one.
     Tokenize(TokenizeInput),
+    /// Internal service call: run a generate request's multimodal processing
+    /// and nothing after it. Walks a generate request's FSM (its ids given,
+    /// so `Tokenizing` is a no-op) through the MM pool and the final-id
+    /// checks to `Queued`, where intake answers it through its own sink with
+    /// one `Processed` (the expanded ids and the feature buffers) instead of
+    /// pushing it to the scheduler. It never reaches a detok shard, so it is
+    /// not registered with one.
+    ProcessMultimodal { request: Box<GenerateRequest> },
+}
+
+impl RequestKind {
+    /// The generate request of a `Generate` or a `ProcessMultimodal`.
+    pub fn generate(&self) -> Option<&GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// [`Self::generate`], mutably.
+    pub fn generate_mut(&mut self) -> Option<&mut GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -794,12 +904,22 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
+    /// When this P/D decode's prefill received the request, in epoch
+    /// seconds: native `/generate` reads it from the router's
+    /// `x-override-pd-prefill-received-ts`, and the time to first token
+    /// counts from it. Never sent to the scheduler.
+    pub prefill_received_ts: Option<f64>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+    /// Counts the request, with the input ids it was accepted with, as
+    /// accepted and not pushed yet in `/v1/loads` (`num_unreceived_*`), from
+    /// its acceptance until the stage that pushes it takes it, or until the
+    /// request is dropped before that.
+    pub unpushed: Option<Unpushed>,
 }
 
 /// Python's `return_flat_raw_top_logprobs` (prompt rows),
@@ -851,7 +971,7 @@ impl DispatchFinishTime {
 
 /// Python's `SessionParams`: where a turn sits in its session. Positional on
 /// the wire (`array_like=True`): `[id, rid, offset, replace,
-/// drop_previous_output]`.
+/// drop_previous_output, share_history]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionParams {
@@ -865,6 +985,9 @@ pub struct SessionParams {
     pub replace: Option<bool>,
     /// Drop the previous turn's generated tokens from the context.
     pub drop_previous_output: Option<bool>,
+    /// Every turn of a streaming session puts the session's history into the
+    /// prefix cache; otherwise only its first prompt is shared.
+    pub share_history: Option<bool>,
 }
 
 impl SessionParams {
@@ -885,12 +1008,13 @@ impl SessionParams {
 impl serde::Serialize for SessionParams {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut tuple = serializer.serialize_tuple(5)?;
+        let mut tuple = serializer.serialize_tuple(6)?;
         tuple.serialize_element(&self.id)?;
         tuple.serialize_element(&self.rid)?;
         tuple.serialize_element(&self.offset)?;
         tuple.serialize_element(&self.replace)?;
         tuple.serialize_element(&self.drop_previous_output)?;
+        tuple.serialize_element(&self.share_history)?;
         tuple.end()
     }
 }
@@ -994,6 +1118,127 @@ pub struct MmData {
     /// Cancelled by intake when the request is aborted while the MM pool
     /// holds it, so the processor can stop work nobody will read.
     pub cancellation: MmCancellation,
+    /// What this server attached on the way in; empty unless a processor
+    /// asked for it.
+    pub ingress: MmIngress,
+}
+
+/// A request's media context only this server sets: read by a processor,
+/// never decoded from a client's body.
+#[derive(Clone, Debug, Default)]
+pub struct MmIngress {
+    pub(crate) received_body: Option<ReceivedBody>,
+    pub(crate) context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(crate) request_end: Option<RequestEndToken>,
+}
+
+impl MmIngress {
+    /// The native `/generate` body as the client sent it, when the processor
+    /// asked for it ([`crate::MmProcessor::keeps_received_body`]).
+    pub fn received_body(&self) -> Option<&ReceivedBody> {
+        self.received_body.as_ref()
+    }
+
+    /// What a body hook attached for the processor ([`crate::MmRequestContext`]).
+    pub fn context(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
+    /// Fires once the request's call ends, when the processor offloads
+    /// ([`crate::MmProcessor::offload_limit`]).
+    pub fn request_end(&self) -> Option<&RequestEndToken> {
+        self.request_end.as_ref()
+    }
+}
+
+/// A request body's bytes as received, before any decompression, with the
+/// `x-body-compressed` header that names their encoding.
+#[derive(Clone, Debug)]
+pub struct ReceivedBody {
+    bytes: Bytes,
+    compression: Option<http::HeaderValue>,
+}
+
+impl ReceivedBody {
+    pub(crate) fn new(bytes: Bytes, compression: Option<http::HeaderValue>) -> Self {
+        Self { bytes, compression }
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn compression(&self) -> Option<&http::HeaderValue> {
+        self.compression.as_ref()
+    }
+}
+
+/// Fired when a request's call ends, however it ends (finished, failed, or
+/// dropped by its client), shared by its clones. Callbacks registered with
+/// [`Self::on_end`] run once, on the thread that fires (at once if it
+/// already has), so they must not block. A callback that panics is logged
+/// and does not stop the others: the call fires from its drop.
+#[derive(Clone, Default)]
+pub struct RequestEndToken(Arc<Mutex<RequestEndState>>);
+
+#[derive(Default)]
+struct RequestEndState {
+    ended: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RequestEndToken {
+    /// Idempotent: the first call runs the callbacks.
+    pub(crate) fn fire(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.ended {
+                return;
+            }
+            state.ended = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            run_end_callback(callback);
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.lock().ended
+    }
+
+    pub fn on_end(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.ended {
+            drop(state);
+            run_end_callback(Box::new(callback));
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RequestEndState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn run_end_callback(callback: Box<dyn FnOnce() + Send>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = message, "a request-end callback panicked");
+    }
+}
+
+impl std::fmt::Debug for RequestEndToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEndToken")
+            .field("ended", &self.is_ended())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request's cancellation, shared by its clones. Callbacks registered with
@@ -1177,6 +1422,8 @@ pub(crate) fn check_prompt_copies(
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
+    // The OpenAI routes bound `n` by the same cap before they copy, so this
+    // guards any other caller rather than them.
     if batch_size_exceeds_limit(n, *MAX_BATCH_REQS_PER_HTTP_REQ) {
         return Err(Error::Validation(format!(
             "batch size {n} exceeds the maximum of {}",
@@ -1329,6 +1576,29 @@ mod tests {
 
     fn requests(body: &str) -> Result<(Vec<GenerateRequest>, bool), Error> {
         requests_with_policy(body, &GenerationPolicy::default())
+    }
+
+    /// A request-end callback that panics, on the fire or registered after
+    /// it, leaves the others to run and the caller unaffected.
+    #[test]
+    fn request_end_callbacks_survive_a_panicking_one() {
+        let end = RequestEndToken::default();
+        let ran = Arc::new(AtomicU64::new(0));
+        end.on_end(|| panic!("first callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert!(end.is_ended());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        end.on_end(|| panic!("late callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
     }
 
     fn requests_with_policy(
@@ -1538,7 +1808,7 @@ mod tests {
     /// has not ported. `deny_unknown_fields` turned every one of them into a 400,
     /// so a client that worked against the Python server broke here — and the
     /// wire-compat fields (`image_data`, `return_routed_experts`) had to be
-    /// declared and dropped by hand just to let `bench_serving` through.
+    /// declared and dropped by hand just to let `server_traffic` through.
     /// FastAPI's pydantic dataclass drops extras, so ignoring them is the parity
     /// behavior; a typo being silently ignored is the same trade Python makes.
     /// `session_id` only names a radix-native session, which this server does
@@ -1614,7 +1884,7 @@ mod tests {
     /// top-level `session_id`; an unknown key or a non-object is a 400.
     #[test]
     fn session_params_are_parsed_and_keep_the_clients_rid() {
-        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true}}"#;
+        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true, "share_history": true}}"#;
         let (ps, _) = requests(body).unwrap();
         assert_eq!(
             ps[0].rid.as_str(),
@@ -1629,6 +1899,7 @@ mod tests {
                 offset: Some(-1),
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             })
         );
         assert_eq!(ps[0].input_ids.as_deref(), Some([].as_slice()));
@@ -1682,12 +1953,12 @@ mod tests {
         );
     }
 
-    /// The native `bench_serving` payload (a `GenerateReqInput` superset) parses:
+    /// The native `server_traffic` payload (a `GenerateReqInput` superset) parses:
     /// its optional `lora_path` is null, `return_routed_experts` is
     /// accepted-but-ignored, and a null `image_data` means "no multimodal
     /// input", so `split` succeeds while the real fields survive.
     #[test]
-    fn accepts_bench_serving_payload() {
+    fn accepts_server_traffic_payload() {
         let (ps, is_batch) = requests(
             r#"{"text": "hi", "sampling_params": {"max_new_tokens": 8},
                 "stream": true, "lora_path": null, "return_logprob": false,
@@ -1956,6 +2227,26 @@ mod tests {
         let (ps, _) = requests(r#"{"text": ["a", "b"], "rid": "x"}"#).unwrap();
         assert_eq!(ps[0].rid.client_facing(), "x_0");
         assert_eq!(ps[1].rid.client_facing(), "x_1");
+    }
+
+    /// The scheduler treats a `HEALTH_CHECK` rid as a probe: dropped while busy,
+    /// run with the client's parameters when idle. A client may not send one,
+    /// alone, as a batch base, in a list, or on the paths that keep the rid bare.
+    #[test]
+    fn client_rids_with_the_health_check_prefix_are_rejected() {
+        for body in [
+            r#"{"text": "a", "rid": "HEALTH_CHECK_0"}"#,
+            r#"{"text": "a", "rid": "HEALTH_CHECK"}"#,
+            r#"{"text": ["a", "b"], "rid": "HEALTH_CHECK_x"}"#,
+            r#"{"text": ["a", "b"], "rid": ["x", "HEALTH_CHECK_1"]}"#,
+            r#"{"input_ids": [4], "rid": "HEALTH_CHECK_e",
+                "encoder_handoff": {"encoder_url": "http://e:30000"}}"#,
+        ] {
+            let err = requests(body).unwrap_err();
+            assert!(err.to_string().contains("reserved prefix"), "{body}: {err}");
+        }
+        let (ps, _) = requests(r#"{"text": "a", "rid": "xHEALTH_CHECK"}"#).unwrap();
+        assert_eq!(ps[0].rid.client_facing(), "xHEALTH_CHECK");
     }
 
     /// The collision this whole scheme exists to prevent: two CONCURRENT requests

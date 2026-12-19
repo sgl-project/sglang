@@ -280,6 +280,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=gate_quant_config,
             prefix=add_prefix("gate", prefix),
         )
+        self.gate.is_moe_router = True
         self.topk = self._make_topk(config, layer_id, norm_topk_prob)
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
@@ -1104,6 +1105,13 @@ class Qwen3MoeForCausalLM(nn.Module):
         self.capture_aux_hidden_states = True
         self.model.set_dflash_layers_to_capture([val + 1 for val in layer_ids])
 
+    @staticmethod
+    def _is_unused_checkpoint_weight(name: str, is_mtp: bool) -> bool:
+        return "rotary_emb.inv_freq" in name or (("mtp" in name) != is_mtp)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._is_unused_checkpoint_weight(name, is_mtp=False)
+
     def load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
     ):
@@ -1127,10 +1135,9 @@ class Qwen3MoeForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if self._is_unused_checkpoint_weight(name, is_mtp):
+                continue
             if is_mtp:
-                if "mtp" not in name:
-                    continue
-
                 if name in [
                     "mtp.fc.weight",
                     "mtp.pre_fc_norm_embedding.weight",
@@ -1139,8 +1146,6 @@ class Qwen3MoeForCausalLM(nn.Module):
                     name = name.replace("mtp.", "")
                 else:
                     name = name.replace("mtp", "model")
-            elif "mtp" in name:
-                continue
 
             layer_id = get_layer_id(name)
             if (
@@ -1153,8 +1158,6 @@ class Qwen3MoeForCausalLM(nn.Module):
             ):
                 continue
 
-            if "rotary_emb.inv_freq" in name:
-                continue
             if _is_npu and ".fa_" in name:
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
