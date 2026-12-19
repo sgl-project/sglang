@@ -13,8 +13,10 @@ order and round once, so every rank and every op gets the same bits for an eleme
 
 Workspaces are collective over a CPU (Gloo) group of 2, 4 or 8 ranks, one GPU each, and allocate peer-mapped memory:
 make them once after loading, outside graph capture. Calls on one workspace must not overlap. Waits for other ranks
-are bounded (``timeout_s``); a wait that gives up sets ``workspace.err`` on every rank and traps. Triton with the uTLX
-plugin needs triton-utlx-rocm 3.9.0.post8 or later (earlier builds drop the barriers' spin loops); fbtriton works.
+are bounded (``timeout_s``), except in the plain ``all_reduce``, which ``all_reduce_norm_residual_norm`` also runs
+for calls larger than its fused kernels; a wait that gives up sets ``workspace.err`` on every rank and traps. Triton
+with the uTLX plugin needs triton-utlx-rocm 3.9.0.post8 or later (earlier builds drop the barriers' spin loops);
+fbtriton works.
 ``mm_all_reduce_norm_residual_norm`` with a residual gate (``alpha`` / ``beta``) needs fbtriton: uTLX through post8
 rejects the gate's ``tl.fma`` on operands of different layouts.
 The caller gates the architecture. Runtime requirements are in ``sglang/kernels/jit/utils/tlx_runtime.py``.
@@ -86,9 +88,13 @@ def all_reduce_norm_residual_norm(
     post_eps: float,
     pre_eps: float,
     pre_norm_bf16: bool,
+    timeout_s: float | None = 30.0,
+    trap: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``(output, new_stream)`` of ``norm_residual_norm(stream, all_reduce(branch))``; ``branch`` is this rank's
-    partial in ``workspace.input(T, H)``."""
+    partial in ``workspace.input(T, H)``. The fused kernels' waits are bounded by ``timeout_s`` (see the module
+    docstring); without ``trap`` a timed-out call returns and leaves ``workspace.err`` set, its outputs are undefined
+    on every rank, and no call may run on the workspace until ``workspace.reset()``."""
     from sglang.kernels.ops.communication.tlx_all_reduce_norm_residual_norm import (
         all_reduce_norm_residual_norm as _fused,
     )
@@ -107,6 +113,8 @@ def all_reduce_norm_residual_norm(
         pre_norm_bf16,
         None,
         None,
+        timeout_s=timeout_s,
+        trap=trap,
     )
 
 

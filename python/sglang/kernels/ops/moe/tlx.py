@@ -1,12 +1,14 @@
-"""gfx950 MoE kernels from upstream ``tlx.ops``: the BF16 routed MoE (``tlx_moe``), the routing front end
-(``tlx_moe_routing``, ``tlx_moe_router_topk_align``) and the tensor-parallel MXFP4 decode MoE block
-(``tlx_tpmoe_mxfp4`` with ``tlx_moe_mxfp4``, ``tlx_moe_finalize_sharded`` and ``tlx_moe_mxfp4_mids_all_gather``).
+"""gfx950 MoE kernels from upstream ``tlx.ops``, vendored as ``tlx_<op>.py``.
 
-``moe`` aligns tokens to local experts, runs the gate/up GEMM with
+Coverage: ``moe`` (``tlx.ops.moe``, ``tlx_moe``) aligns tokens to local experts, runs the gate/up GEMM with
 fused SiLU, the down GEMM, the optional per-expert post-norm (a None weight means no
 norm) and the routing-weighted combine, with no host reads of device data
 (HIP-graph capturable). BF16 only; K, I and H multiples of 128; 1..512 local
 experts; ``next_pow2(topk) * next_pow2(H) <= 2**16``.
+
+``moe_routing`` and ``moe_router_topk_align`` (``tlx_moe_routing``, ``tlx_moe_router_topk_align``) are the routing
+front end; ``tpmoe_mxfp4`` (``tlx_tpmoe_mxfp4`` with ``tlx_moe_mxfp4``, ``tlx_moe_finalize_sharded`` and
+``tlx_moe_mxfp4_mids_all_gather``) is the tensor-parallel MXFP4 decode MoE block.
 
 ``tpmoe_mxfp4`` and its workspace are collective over a CPU group (HIP IPC peer memory); its kernel uses
 ``tlx.local_gather``, ``tlx.local_scatter`` and ``tlx.local_reshape``, which fbtriton has and the uTLX plugin

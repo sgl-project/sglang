@@ -8,20 +8,26 @@
   in its own order). With ``route``, the expert input, scores and ids bitwise equal to SGLang's FP8 joint router /
   pooler on the op's own boundary outputs (17-64 rows, where that kernel runs). With a residual gate only on
   fbtriton: uTLX (through 3.9.0.post8) rejects the gate's ``tl.fma`` on operands of different layouts.
+- ``all_reduce_norm_residual_norm``'s bounded waits: a rank that never launches, or a row word that never comes, makes
+  every rank give up within the timeout and report it in ``err``; ``reset()`` recovers.
 - ``tpmoe_mxfp4``: bitwise equal to ``moe_mxfp4``'s stage kernels on the unsplit experts followed by
-  ``moe_finalize_sharded``; with ``boundary=``, to that block, the K-sharded unpooler, ``all_reduce`` and
-  ``norm_residual_norm``.
+  ``moe_finalize_sharded``; with ``boundary=`` (8 ranks: it takes 512 unpooler columns per rank), to that block, the
+  K-sharded unpooler, ``all_reduce`` and ``norm_residual_norm``.
+- A cross-rank swap of the online expert placement: the TP expert slices that ``tlx_decode_moe`` gathers move with the
+  EP experts and the router, so the same logical experts give bitwise the same ``tpmoe_mxfp4`` output, eagerly and in
+  graph replay; the route's router copy follows the router.
 
 The collectives need Triton with TLX that keeps their barriers' spin loops (fbtriton, or uTLX 3.9.0.post8 and later);
 ``tpmoe_mxfp4`` also needs ``tlx.local_gather`` / ``local_scatter`` / ``local_reshape`` (fbtriton).
 """
 
-import importlib.metadata
-import importlib.util
 import multiprocessing as mp
+import os
 import socket
 import sys
+import time
 import traceback
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -38,39 +44,21 @@ EPS = 1e-6
 
 
 def _tlx_version():
-    """('fb', None) for fbtriton, ('utlx', post) for the uTLX plugin, None without TLX."""
-    try:
-        if importlib.util.find_spec("triton.language.extra.tlx") is None:
-            return None
-    except ModuleNotFoundError:
-        return None
-    import triton
+    from sglang.kernels.jit.utils.tlx_runtime import tlx_build
 
-    if triton.__version__.endswith("+fb"):
-        return ("fb", None)
-    for dist_name in ("triton-utlx-rocm", "triton-utlx"):
-        try:
-            version = importlib.metadata.version(dist_name)
-        except importlib.metadata.PackageNotFoundError:
-            continue
-        post = version.rpartition(".post")[2]
-        return ("utlx", int(post) if post.isdigit() else 0)
-    return ("utlx", 0)
+    return tlx_build()
 
 
 def _collectives_ok() -> bool:
-    v = _tlx_version()
-    return v is not None and (v[0] == "fb" or v[1] >= 8)
+    from sglang.kernels.jit.utils.tlx_runtime import collectives_supported
+
+    return collectives_supported(_tlx_version())
 
 
 def _tpmoe_ok() -> bool:
-    if not _collectives_ok():
-        return False
-    import triton.language.extra.tlx as tlx
+    from sglang.kernels.jit.utils.tlx_runtime import tpmoe_mxfp4_supported_runtime
 
-    return all(
-        hasattr(tlx, n) for n in ("local_gather", "local_scatter", "local_reshape")
-    )
+    return tpmoe_mxfp4_supported_runtime(_tlx_version())
 
 
 def _gfx950_count() -> int:
@@ -151,6 +139,63 @@ def _check_all_reduce(rank, world, cpu):
             want = norm_residual_norm(stream, ref, **kw)
             assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), rows
     assert int(ws.err.item()) == 0
+    ws.close()
+
+
+def _check_boundary_timeout(rank, world, cpu):
+    import torch.distributed as dist
+
+    from sglang.kernels.ops.communication import (
+        tlx,
+    )
+    from sglang.kernels.ops.communication import (
+        tlx_all_reduce_norm_residual_norm as fused,
+    )
+    from sglang.kernels.ops.layernorm.tlx import norm_residual_norm
+
+    ws = tlx.all_reduce_workspace(8 * H, cpu)
+    bounded = dict(timeout_s=0.5, trap=False)
+    rows = 4
+    for width in (H, 4096):  # the cooperative kernel, then the row kernel
+        kw = _boundary_operands(torch.Generator(device="cuda").manual_seed(3), width)
+        g = torch.Generator(device="cuda").manual_seed(10 + rank)
+        x = ws.input(rows, width)
+        x.copy_(torch.randn(rows, width, device="cuda", generator=g).bfloat16())
+        stream = torch.randn(rows, width, device="cuda", generator=g) * 3
+        want = norm_residual_norm(stream, _rank_order_sum(x), **kw)
+
+        def check():
+            got = tlx.all_reduce_norm_residual_norm(stream, x, ws, **kw, **bounded)
+            assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), width
+
+        def gives_up(call):
+            start = time.monotonic()
+            if call is not None:
+                call()
+                torch.cuda.synchronize()
+                assert time.monotonic() - start < 20, width
+            dist.barrier(cpu)
+            assert int(ws.err.item()) == 1, width
+            ws.reset()
+            check()
+
+        check()
+        assert int(ws.err.item()) == 0
+        # The last rank never launches: the others' peer barrier gives up.
+        gives_up(
+            None
+            if rank == world - 1
+            else lambda: tlx.all_reduce_norm_residual_norm(
+                stream, x, ws, **kw, **bounded
+            )
+        )
+        if width == H:
+            # Rank 0's row 0 loses one row word: that row's local wait gives up.
+            gives_up(
+                lambda: fused.all_reduce_norm_residual_norm(
+                    stream, x, ws, **kw, out=None, new_stream=None, fault=1, **bounded
+                )
+            )
     ws.close()
 
 
@@ -275,7 +320,9 @@ def _check_tpmoe(rank, world, cpu):
     fw2, fs2 = mx.prepare_w2(
         torch.stack([f[2] for f in full]), torch.stack([f[3] for f in full])
     )
-    ws = tlx.tpmoe_mxfp4_workspace(h, cpu, boundary_cols=H)
+    # boundary= takes C = 512 unpooler columns per rank: TP8 of the 4096 expert dimension.
+    boundary = ir == 512
+    ws = tlx.tpmoe_mxfp4_workspace(h, cpu, boundary_cols=H if boundary else 0)
     ar = ctlx.all_reduce_workspace(64 * H, cpu)
     g = torch.Generator(device="cuda").manual_seed(500 + rank)
     unpool = (torch.randn(H, ir, generator=g, device="cuda") * 0.03).bfloat16()
@@ -343,6 +390,8 @@ def _check_tpmoe(rank, world, cpu):
         assert torch.equal(
             got, moe_finalize_sharded(mine, wts, ar, pen, EPS, 0.0, None)
         ), rows
+        if not boundary:
+            continue
         # boundary=: the block, the K-sharded unpooler, its all-reduce and the FFN boundary in the same launch.
         stream = (
             torch.randn(
@@ -371,10 +420,125 @@ def _check_tpmoe(rank, world, cpu):
     ar.close()
 
 
+def _check_placement(rank, world, cpu):
+    import torch.distributed as dist
+
+    from sglang.kernels.ops.moe import tlx
+    from sglang.srt.rocm_muse_spark import expert_placement, tlx_decode_moe
+
+    h, n, rows = EXPERT_H, EXPERTS // world, 16
+    full = [_expert(e) for e in range(EXPERTS)]
+    local = full[rank * n : (rank + 1) * n]
+    experts = SimpleNamespace(
+        **{name: torch.stack([f[i] for f in local]) for i, name in enumerate(
+            ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"))},
+        native_dropped=False,
+    )  # fmt: skip
+    ops = tlx_decode_moe._LayerOperands()
+    ops.tp_weights = tlx_decode_moe._gather_tp_experts(experts, dist.group.WORLD, world)
+
+    def tp_slices(order):
+        ir = h // world
+        rank_rows = lambda t: torch.cat(
+            [t[rank * ir : (rank + 1) * ir], t[h + rank * ir : h + (rank + 1) * ir]]
+        )  # noqa: E731
+        return tlx.tpmoe_mxfp4_prepare_weights(
+            torch.stack([rank_rows(full[e][0]) for e in order]),
+            torch.stack([rank_rows(full[e][1]) for e in order]),
+            torch.stack([full[e][2][rank * ir : (rank + 1) * ir] for e in order]),
+            torch.stack([full[e][3][rank * ir : (rank + 1) * ir] for e in order]),
+        )
+
+    for a, b in zip(ops.tp_weights, tp_slices(range(EXPERTS))):
+        assert torch.equal(a, b)
+    gc = torch.Generator(device="cuda").manual_seed(7)
+    router = torch.randn(64, EXPERTS, device="cuda", generator=gc)
+    moe = SimpleNamespace(
+        num_local_experts=n,
+        experts=experts,
+        router=SimpleNamespace(weight=router),
+        expert_bias=torch.randn(EXPERTS, device="cuda", generator=gc),
+        router_weight_ek=router.t().contiguous(),
+        _tlx_decode_moe=ops,
+    )
+    feats = torch.randn(rows, 64, device="cuda", generator=gc)
+
+    def route():
+        logits = feats @ moe.router.weight + moe.expert_bias
+        return logits.topk(TOPK, dim=1).indices.int()
+
+    x = torch.randn(rows, h, device="cuda", generator=gc).bfloat16()
+    wts = torch.rand(rows, TOPK, device="cuda", generator=gc)
+    pen = (torch.randn(h, device="cuda", generator=gc) * 0.1 + 1.0).bfloat16()
+    ws = tlx.tpmoe_mxfp4_workspace(h, cpu)
+    ids = route()
+    want = tlx.tpmoe_mxfp4(x, ids, wts, *ops.tp_weights, ws, norm_weight=pen, eps=EPS)
+    ids_in = ids.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = tlx.tpmoe_mxfp4(
+            x, ids_in, wts, *ops.tp_weights, ws, norm_weight=pen, eps=EPS
+        )
+    graph.replay()
+    assert torch.equal(captured, want)
+
+    # Slot 0 of rank 0 with slot 0 of rank 1, slot 1 of rank 0 with the last slot of the last rank.
+    src = expert_placement._source_slots([(0, n), (1, EXPERTS - 1)], EXPERTS)
+    group = SimpleNamespace(
+        rank_in_group=rank, ranks=list(range(world)), device_group=dist.group.WORLD
+    )
+    expert_placement._move_experts(moe, src, group)
+    expert_placement._renumber_router(moe, src)
+    torch.cuda.synchronize()
+    for k in range(n):
+        assert torch.equal(experts.w13_weight[k], full[src[rank * n + k]][0])
+    for a, b in zip(ops.tp_weights, tp_slices(src)):
+        assert torch.equal(a, b)
+    assert torch.equal(moe.router_weight_ek, router.t())
+    moved = route()
+    perm = torch.tensor(src, device="cuda")
+    assert torch.equal(perm[moved.long()], ids.long())  # the same logical experts
+    got = tlx.tpmoe_mxfp4(x, moved, wts, *ops.tp_weights, ws, norm_weight=pen, eps=EPS)
+    assert torch.equal(got, want)
+    ids_in.copy_(moved)
+    graph.replay()
+    assert torch.equal(captured, want)
+    assert int(ws.err.item()) == 0
+    del graph
+    ws.close()
+
+    # The route's router copy (packed here, not aliased) follows the renumbered router in place.
+    gr = torch.Generator(device="cuda").manual_seed(8)
+    router = torch.randn(H, 256, device="cuda", generator=gr) * H**-0.5
+    moe = SimpleNamespace(
+        router=SimpleNamespace(weight=router),
+        pre_expert_proj=SimpleNamespace(
+            weight=(torch.randn(EXPERT_H, H, device="cuda", generator=gr) * H**-0.5).bfloat16()
+        ),
+        expert_hidden_size=EXPERT_H,
+        expert_bias=torch.randn(256, device="cuda", generator=gr),
+        router_multiplier=1.0,
+        route_scale=2.5,
+        pre_expert_norm=SimpleNamespace(eps=1e-6),
+        _tlx_decode_moe=tlx_decode_moe._LayerOperands(),
+    )  # fmt: skip
+    route_ops = moe._tlx_decode_moe.route = tlx_decode_moe._route_operands(moe)
+    ptr = route_ops["router"].data_ptr()
+    expert_placement._renumber_router(
+        moe, expert_placement._source_slots([(0, 32), (5, 200)], 256)
+    )
+    fresh = tlx_decode_moe._route_operands(moe)
+    assert route_ops["router"].data_ptr() == ptr
+    for key in ("router", "bias"):
+        assert torch.equal(route_ops[key], fresh[key]), key
+
+
 _CHECKS = {
     "all_reduce": _check_all_reduce,
+    "boundary_timeout": _check_boundary_timeout,
     "mm_all_reduce": _check_mm_all_reduce,
     "tpmoe": _check_tpmoe,
+    "placement": _check_placement,
 }
 
 
@@ -396,8 +560,11 @@ def _worker(name, world, rank, port, failures):
     except Exception:
         failures.put(f"rank {rank}: {traceback.format_exc()}")
     finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        # RCCL's communicator teardown can hang after every rank has passed the last barrier, so the worker exits
+        # without destroy_process_group once its report is flushed.
+        failures.close()
+        failures.join_thread()
+        os._exit(0)
 
 
 def _run(name):
@@ -436,6 +603,12 @@ def test_all_reduce_and_fused_boundary():
 
 @_needs_gpus
 @pytest.mark.skipif(not _collectives_ok(), reason="needs fbtriton or uTLX 3.9.0.post8+")
+def test_fused_boundary_waits_are_bounded():
+    _run("boundary_timeout")
+
+
+@_needs_gpus
+@pytest.mark.skipif(not _collectives_ok(), reason="needs fbtriton or uTLX 3.9.0.post8+")
 def test_mm_all_reduce_norm_residual_norm_and_route():
     _run("mm_all_reduce")
 
@@ -447,6 +620,15 @@ def test_mm_all_reduce_norm_residual_norm_and_route():
 )
 def test_tpmoe_mxfp4_and_boundary():
     _run("tpmoe")
+
+
+@_needs_gpus
+@pytest.mark.skipif(
+    not _tpmoe_ok(),
+    reason="needs TLX local_gather / local_scatter / local_reshape (fbtriton)",
+)
+def test_expert_placement_moves_tp_experts():
+    _run("placement")
 
 
 if __name__ == "__main__":

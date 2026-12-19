@@ -17,9 +17,13 @@ loading, collectively over the TP group, and the decode paths fall back to the s
   launch. Its output has no FP8 copy, so these rows take the BF16 router / pooler.
 
 The first two need TP8 = EP8 = attention TP8 with matching ranks and the Muse Spark MXFP4 expert shapes; the TP expert
-copy holds as many bytes as the EP experts (``prepare`` logs the amount). ``tpmoe_mxfp4`` needs fbtriton's TLX, and so
-does ``mm_all_reduce_norm_residual_norm`` on a gated residual boundary; ``all_reduce_norm_residual_norm`` also runs on
-uTLX 3.9.0.post8 and later (see ``sglang.kernels.ops.communication.tlx``).
+copy holds as many bytes as the EP experts (``prepare`` logs the amount). The collectives need fbtriton or uTLX
+3.9.0.post8 and later (see ``sglang.kernels.ops.communication.tlx``), ``tpmoe_mxfp4`` also ``tlx.local_gather`` /
+``local_scatter`` / ``local_reshape``, and ``mm_all_reduce_norm_residual_norm`` on a gated residual boundary fbtriton.
+``prepare`` checks these and the TP / EP layout on every rank and agrees on the result over the TP group before any
+rank gathers experts or builds a workspace, so a path is either on everywhere or off everywhere. When the online
+expert placement moves experts, ``renumber_experts`` applies the same permutation to the TP expert slices and the
+route's router copies.
 """
 
 from __future__ import annotations
@@ -42,8 +46,11 @@ ENABLED = TP_MOE or ATTN_BOUNDARY_ROUTE or ALL_REDUCE_BOUNDARY
 
 # Row envelope of tpmoe_mxfp4 and mm_all_reduce_norm_residual_norm.
 _MAX_ROWS = 64
-# Bound on every cross-rank wait of the TLX collectives; a wait past it traps instead of hanging.
-_TIMEOUT_S = 120.0
+# Bound on every cross-rank wait of the TLX collectives; a wait past it traps instead of hanging. ``prepare`` sets it
+# from --watchdog-timeout, as the monokernel plugins set their wait deadline: half the watchdog timeout, so every rank
+# gives up with ``workspace.err`` set before the watchdog kills the server, within [_MIN_TIMEOUT_S, _MAX_TIMEOUT_S].
+_MIN_TIMEOUT_S, _MAX_TIMEOUT_S = 5.0, 60.0
+_timeout_s = _MAX_TIMEOUT_S
 # tpmoe_mxfp4 deals the units of the experts with the most rows first.
 _UNIT_ORDER = "count"
 _BOUNDARY_HIDDEN_SIZES = (4096, 8192, 16384)
@@ -160,20 +167,78 @@ def _route_operands(moe) -> dict:
     )
 
 
+def _deadline_s(watchdog_timeout) -> float:
+    """The TLX collectives' wait bound for a watchdog timeout in seconds (None or <= 0: no watchdog)."""
+    if not watchdog_timeout or watchdog_timeout <= 0:
+        return _MAX_TIMEOUT_S
+    return min(_MAX_TIMEOUT_S, max(_MIN_TIMEOUT_S, 0.5 * float(watchdog_timeout)))
+
+
+def _watchdog_timeout():
+    """--watchdog-timeout, or None outside a server (the device config is not published)."""
+    from sglang.srt.runtime_context import get_device
+
+    try:
+        return get_device().watchdog_timeout
+    except ValueError:
+        return None
+
+
+def _all_ranks(flags, cpu) -> list[bool]:
+    """Each of ``flags`` (bools) and-ed over the ranks of the CPU group, so every rank takes the same paths."""
+    t = torch.tensor([int(bool(f)) for f in flags], dtype=torch.int32)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN, group=cpu)
+    return [bool(v) for v in t.tolist()]
+
+
+def _runtime_flags():
+    """(collectives, tpmoe_mxfp4, fbtriton) of this process's TLX build."""
+    from sglang.kernels.jit.utils.tlx_runtime import (
+        collectives_supported,
+        tlx_build,
+        tpmoe_mxfp4_supported_runtime,
+    )
+
+    build = tlx_build()
+    return (
+        collectives_supported(build),
+        tpmoe_mxfp4_supported_runtime(build),
+        build is not None and build[0] == "fb",
+    )
+
+
 @torch.no_grad()
 def prepare(model) -> None:
     """Build the TLX operands and workspaces of the enabled paths. Collective over the TP group; call from
-    ``post_load_weights`` before the A4W4 copies drop the stored expert layout."""
+    ``post_load_weights`` before the A4W4 copies drop the stored expert layout. Every eligibility decision is agreed
+    over the group before any rank acts on it."""
+    global _timeout_s
     if not ENABLED:
         return
     from sglang.srt.runtime_context import get_parallel
 
+    # The same server argument on every rank, so every rank compiles the same kernel variants.
+    _timeout_s = _deadline_s(_watchdog_timeout())
     par = get_parallel()
     group = par.tp_group
     world = dist.get_world_size(group.device_group)
     rank = dist.get_rank(group.device_group)
     cpu = group.cpu_group
     hidden = model.config.hidden_size
+    aligned = (
+        world == 8
+        and par.moe_ep_size == world
+        and par.moe_ep_rank == rank
+        and par.attn_tp_size == world
+    )
+    collectives, tpmoe, fb, aligned = _all_ranks(_runtime_flags() + (aligned,), cpu)
+    if not collectives:
+        logger.warning(
+            "SGLANG_USE_TLX_TP_MOE / SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE / SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY need "
+            "fbtriton or triton-utlx-rocm 3.9.0.post8 or later on every rank (earlier uTLX builds drop the "
+            "collectives' barrier spin loops); leaving them off"
+        )
+        return
     if ALL_REDUCE_BOUNDARY and world > 1 and hidden in _BOUNDARY_HIDDEN_SIZES:
         from sglang.kernels.ops.communication.tlx import all_reduce_workspace
 
@@ -182,23 +247,37 @@ def prepare(model) -> None:
         )
     if not (TP_MOE or ATTN_BOUNDARY_ROUTE):
         return
-    if (
-        world != 8
-        or par.moe_ep_size != world
-        or par.moe_ep_rank != rank
-        or par.attn_tp_size != world
-    ):
+    if not aligned:
         logger.warning(
             "SGLANG_USE_TLX_TP_MOE / SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE need TP8 = EP8 = attention TP8 with "
-            "matching ranks; leaving them off"
+            "matching ranks on every rank; leaving them off"
         )
         return
+    tp_moe = TP_MOE and tpmoe
+    if TP_MOE and not tpmoe:
+        logger.warning(
+            "SGLANG_USE_TLX_TP_MOE needs TLX with tlx.local_gather / local_scatter / local_reshape; leaving it off"
+        )
     layers = [layer for layer in model.model.layers if _layer_ok(layer)]
+    # uTLX rejects the gate of a gated residual boundary in mm_all_reduce_norm_residual_norm.
+    route_layers = {
+        id(layer)
+        for layer in layers
+        if fb or not layer._fused_attn_boundary._use_residual_gate
+    }
+    if ATTN_BOUNDARY_ROUTE and len(route_layers) < len(layers):
+        logger.warning(
+            "SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE: %d layers with a gated residual boundary need fbtriton; they keep "
+            "the stock path",
+            len(layers) - len(route_layers),
+        )
+    if not (tp_moe or (ATTN_BOUNDARY_ROUTE and route_layers)):
+        return
     before = torch.cuda.memory_allocated()
     for layer in layers:
         ops = _LayerOperands()
         moe = layer.mlp
-        if TP_MOE:
+        if tp_moe:
             ops.tp_weights = _gather_tp_experts(moe.experts, group.device_group, world)
             c = moe.expert_hidden_size // world
             ops.unpool = moe.post_expert_proj.weight.data[
@@ -207,17 +286,18 @@ def prepare(model) -> None:
         o_proj = layer.self_attn.o_proj.weight
         if (
             ATTN_BOUNDARY_ROUTE
+            and id(layer) in route_layers
             and o_proj.dtype == torch.bfloat16
             and tuple(o_proj.shape) == (hidden, 1024)
         ):
             ops.route = _route_operands(moe)
-        layer._tlx_decode_moe = ops
+        layer._tlx_decode_moe = moe._tlx_decode_moe = ops
     torch.cuda.synchronize()
-    if TP_MOE:
+    if tp_moe:
         from sglang.kernels.ops.moe.tlx import tpmoe_mxfp4_workspace
 
         _workspaces["tp_moe"] = tpmoe_mxfp4_workspace(4096, cpu, boundary_cols=hidden)
-    if ATTN_BOUNDARY_ROUTE:
+    if ATTN_BOUNDARY_ROUTE and route_layers:
         from sglang.kernels.ops.communication.tlx import (
             mm_all_reduce_norm_residual_norm_workspace,
         )
@@ -228,10 +308,36 @@ def prepare(model) -> None:
     logger.info(
         "TLX decode MoE: %d layers, tp_moe=%s attn_boundary_route=%s; extra weights %.1f GB per GPU",
         len(layers),
-        TP_MOE,
+        tp_moe,
         ATTN_BOUNDARY_ROUTE,
         (torch.cuda.memory_allocated() - before) / 1e9,
     )
+
+
+@torch.no_grad()
+def renumber_experts(moe, perm: torch.Tensor) -> None:
+    """After the online expert placement filled each slot p from slot ``perm[p]`` and renumbered the router: the same
+    permutation of this layer's TP expert slices (every rank holds a slice of every expert, so nothing moves between
+    ranks) and the route's router copies refreshed from the renumbered router, in place, so captured graphs keep
+    their addresses."""
+    ops = getattr(moe, "_tlx_decode_moe", None)
+    if ops is None:
+        return
+    if ops.tp_weights is not None:
+        perm = perm.to(ops.tp_weights[0].device)
+        moved = torch.nonzero(
+            perm != torch.arange(perm.numel(), device=perm.device)
+        ).flatten()
+        src = perm[moved]
+        for t in ops.tp_weights:
+            t[moved] = t[src]
+    if ops.route is not None:
+        fresh = _route_operands(moe)
+        pairs = list(zip(ops.route["pooler_fp8"], fresh["pooler_fp8"]))
+        pairs += [(ops.route[k], fresh[k]) for k in ("router", "bias")]
+        for old, new in pairs:
+            if old.data_ptr() != new.data_ptr():
+                old.copy_(new)
 
 
 def finalize_prepare(model) -> None:
@@ -336,7 +442,11 @@ def attention_all_reduce_boundary(
     projected, _ = layer.self_attn.o_proj(core, skip_all_reduce=True)
     partial.copy_(projected)
     return all_reduce_norm_residual_norm(
-        stream, partial, ws, **_boundary_kwargs(layer._fused_attn_boundary)
+        stream,
+        partial,
+        ws,
+        **_boundary_kwargs(layer._fused_attn_boundary),
+        timeout_s=_timeout_s,
     )
 
 
@@ -380,7 +490,7 @@ def _tp_moe(layer, expert_input, ids, scores, stream, ffn_boundary, pre_norm_dty
         accumulate="fp32",
         boundary=boundary,
         unit_order=_UNIT_ORDER,
-        timeout_s=_TIMEOUT_S,
+        timeout_s=_timeout_s,
     )
 
 
@@ -432,7 +542,7 @@ def forward_route(
         _workspaces["route"],
         **_boundary_kwargs(layer._fused_attn_boundary),
         fp8_out=True,
-        timeout_s=_TIMEOUT_S,
+        timeout_s=_timeout_s,
         route=ops.route,
     )
     _, stream, _, _, expert_input, scores, ids = res
