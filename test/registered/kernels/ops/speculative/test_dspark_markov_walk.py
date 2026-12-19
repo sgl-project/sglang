@@ -15,16 +15,21 @@ from sglang.kernels.ops.speculative.dspark import markov_walk as mw
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
-    reason="the DSpark markov-walk kernel is sm_90 only",
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in mw.SUPPORTED_SM_CAPS,
+    reason="the DSpark markov-walk kernel requires sm_90, sm_100, or sm_103",
 )
 
 DEV = "cuda"
 SENTINEL = -777.0  # exact in bf16
-# case -> (wgmma tiles per CTA, gamma, batch sizes): one and two 32-request blocks.
-CASES = {"std": (18, 16, (1, 3, 33, 64)), "big": (30, 15, (1, 5, 33, 64))}
+# case -> (wgmma tiles per CTA, gamma, batch sizes): 1, 2, and 4 request-block regimes.
+CASES = {
+    "std": (18, 16, (1, 3, 16, 17, 33, 64, 65, 96, 128)),
+    "big": (30, 15, (1, 5, 16, 17, 33, 64, 65, 96, 128)),
+}
 
 
 def _vocab_for(tiles: int) -> int:
@@ -94,13 +99,47 @@ def _batch(walker: mw.MarkovWalker, bs: int, seed: int):
     return base.bfloat16(), anchor
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_walk_variants():
+    from sglang.kernels.jit.utils.compile.parallel import parallel_compile
+
+    cap = torch.cuda.get_device_capability()
+    builders = []
+    for tiles in (18, 30):
+        if cap == (9, 0):
+            w_mask = 0x4A96 if tiles == 18 else 0x1BCB78F6
+            builders.append(
+                lambda t=tiles, m=w_mask: mw._jit_walk_module(
+                    t, m, False, mw.WGMMA_RES, mw.WGMMA_RING
+                )
+            )
+        m_mask = mw._wgmma_stream_mask(
+            tiles, res=mw.MMA_SYNC_RES, ring=mw.MMA_SYNC_RING
+        )
+        builders.append(
+            lambda t=tiles, m=m_mask: mw._jit_walk_module(
+                t, m, True, mw.MMA_SYNC_RES, mw.MMA_SYNC_RING
+            )
+        )
+    if cap == (10, 0):
+        builders.append(mw._jit_walk_sm100_module)
+    parallel_compile(builders)
+
+
 @pytest.fixture(scope="module", params=sorted(CASES))
 def case(request):
     tiles, gamma, batch_sizes = CASES[request.param]
     w1, w2 = _synthetic_weights(_vocab_for(tiles))
-    walker = mw.MarkovWalker(w1, w2, gamma=gamma, device=torch.device(DEV), seed=1234)
+    walker = mw.MarkovWalker(
+        w1, w2, gamma=gamma, max_bs=mw.MAX_WALK_BS, device=torch.device(DEV), seed=1234
+    )
     assert walker.weights.tiles == tiles
-    assert walker.weights.stream_mask == (0x4A96 if tiles == 18 else 0x1BCB78F6)
+    expected_mask = (
+        mw._wgmma_stream_mask(tiles, res=mw.MMA_SYNC_RES, ring=mw.MMA_SYNC_RING)
+        if walker._use_mma_sync
+        else (0x4A96 if tiles == 18 else 0x1BCB78F6)
+    )
+    assert walker.weights.stream_mask == expected_mask
     walker.warmup()
     yield walker, Reference(w1, w2), w1, w2, batch_sizes
     del walker
@@ -315,7 +354,7 @@ def test_nan_and_inf_rows_stay_in_range(case):
                 assert torch.equal(out[3:], ref.greedy(base[3:], anchor[3:])), bs
 
 
-@pytest.mark.parametrize("bs", [1, 5])
+@pytest.mark.parametrize("bs", [1, 5, 33])
 def test_graph_replay_draws_fresh_noise(case, bs):
     """Each replay of one captured graph advances the in-kernel round counter, so
     sampled proposals change every round while greedy replays stay exact; temps
@@ -323,6 +362,8 @@ def test_graph_replay_draws_fresh_noise(case, bs):
     walker, ref, _, _, _ = case
     base, anchor = _batch(walker, bs, seed=5)
     greedy_mask = torch.zeros(bs, dtype=torch.bool, device=DEV)
+    if bs == 33:
+        greedy_mask[::7] = True
     temperatures = torch.full((bs,), 2.0, dtype=torch.float32, device=DEV)
     zero = torch.zeros((), dtype=torch.float32, device=DEV)
     temps = torch.empty(bs, dtype=torch.float32, device=DEV)
@@ -375,17 +416,24 @@ def test_host_rejects_bad_arguments(case):
             anchor=anchor,
             tokens_out=tokens,
             corrected_out=None,
+            corrected_slots=None,
+            q_stats=None,
+            q_part=None,
             state=walker.state.buffer,
             temps=temps,
             num_steps=walker.gamma,
             valid_rows=walker.vocab,
             seed=1,
+            corr_step_offset=0,
+            state_batch=walker.state.max_bs,
         )
         args.update(over)
-        mw._jit_walk_module(w.tiles, w.stream_mask).walk(*args.values())
+        mw._jit_walk_module(
+            w.tiles, w.stream_mask, walker._use_mma_sync, w.res, w.ring
+        ).walk(*args.values())
 
     big = torch.zeros(
-        mw.MAX_BS + 1, walker.gamma, walker.vocab, dtype=torch.bfloat16, device=DEV
+        mw.MAX_WALK_BS + 1, walker.gamma, walker.vocab, dtype=torch.bfloat16, device=DEV
     )
     bad_calls = [
         dict(num_steps=mw.MAX_STEPS + 1),
@@ -393,18 +441,321 @@ def test_host_rejects_bad_arguments(case):
         dict(valid_rows=walker.vocab + 8),
         dict(
             base_logits=big,
-            anchor=torch.zeros(mw.MAX_BS + 1, dtype=torch.int64, device=DEV),
-            temps=torch.ones(mw.MAX_BS + 1, device=DEV),
+            anchor=torch.zeros(mw.MAX_WALK_BS + 1, dtype=torch.int64, device=DEV),
+            temps=torch.ones(mw.MAX_WALK_BS + 1, device=DEV),
             tokens_out=torch.empty(
-                (mw.MAX_BS + 1) * walker.gamma, dtype=torch.int64, device=DEV
+                (mw.MAX_WALK_BS + 1) * walker.gamma, dtype=torch.int64, device=DEV
             ),
         ),
     ]
     for over in bad_calls:
         with pytest.raises(RuntimeError):
             launch(**over)
+    corr_pool = torch.zeros(
+        (bs + 2, walker.gamma, walker.vocab), dtype=torch.bfloat16, device=DEV
+    )
+    for bad_slots in (
+        torch.arange(bs, dtype=torch.int32, device=DEV),
+        torch.arange(bs + 1, dtype=torch.int64, device=DEV),
+    ):
+        with pytest.raises(ValueError, match="corrected_slots"):
+            walker.walk(
+                base, anchor, temps, tokens, corr_pool, corrected_slots=bad_slots
+            )
     launch()
     assert torch.equal(tokens.view(bs, -1), ref.greedy(base, anchor))
+
+
+@pytest.mark.parametrize("force_mma_sync", [False, True])
+def test_four_block_sampling_qstats_and_mma_sync(force_mma_sync):
+    """bs in (65, 96, 128) exercises 4-block ring consumption, q_stats, and mma.sync."""
+    vocab = _vocab_for(18)
+    w1, w2 = _synthetic_weights(vocab)
+    gamma = 7
+    walker = mw.MarkovWalker(
+        w1,
+        w2,
+        gamma=gamma,
+        max_bs=128,
+        device=torch.device(DEV),
+        seed=777,
+        shape_derived=True,
+        force_mma_sync=force_mma_sync,
+    )
+    walker.warmup()
+    ref = Reference(w1, w2)
+    for bs in (65, 96, 128):
+        base, anchor = _batch(walker, bs, seed=500 + bs)
+        temps = torch.full((bs,), 0.8, dtype=torch.float32, device=DEV)
+        temps[::7] = 0.0
+        slots = torch.randperm(bs, dtype=torch.int64, device=DEV)
+        tokens = torch.empty(bs * gamma, dtype=torch.int64, device=DEV)
+        corrected = torch.full(
+            (bs, gamma, vocab), SENTINEL, dtype=torch.bfloat16, device=DEV
+        )
+        q_stats = torch.zeros((bs, gamma, 2), dtype=torch.float32, device=DEV)
+        out = walker.walk(
+            base,
+            anchor,
+            temps,
+            tokens,
+            corrected,
+            corrected_slots=slots,
+            q_stats_out=q_stats,
+        )
+        assert bool(((out >= 0) & (out < vocab)).all()), (force_mma_sync, bs)
+        for i in (0, 31, 32, 63, 64, bs - 1):
+            dst = int(slots[i].item())
+            if float(temps[i].item()) > 0.0:
+                expect = ref.path_logits(
+                    base[i : i + 1], anchor[i : i + 1], out[i : i + 1]
+                )[0]
+                assert torch.equal(
+                    corrected[dst].view(torch.int16), expect.view(torch.int16)
+                ), (force_mma_sync, bs, i)
+                scaled = expect.float() / float(temps[i].item())
+                ref_lse = torch.logsumexp(scaled, dim=-1)
+                got_lse = q_stats[dst, :, 0] + torch.log(q_stats[dst, :, 1])
+                torch.testing.assert_close(got_lse, ref_lse, atol=2e-2, rtol=1e-3)
+            else:
+                assert torch.equal(
+                    out[i : i + 1], ref.greedy(base[i : i + 1], anchor[i : i + 1])
+                ), (force_mma_sync, bs, i)
+                assert bool((corrected[dst] == SENTINEL).all())
+    del walker
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("force_mma_sync", [False, True])
+def test_corr_step_offset_writes_tail_and_preserves_root(force_mma_sync):
+    """corr_step_offset=1 writes tail steps into slab[:, 1:] leaving slot 0 untouched."""
+    vocab = _vocab_for(18)
+    w1, w2 = _synthetic_weights(vocab)
+    tail_steps = 4
+    gamma = tail_steps + 1
+    walker = mw.MarkovWalker(
+        w1,
+        w2,
+        gamma=tail_steps,
+        max_bs=64,
+        device=torch.device(DEV),
+        seed=901,
+        shape_derived=True,
+        force_mma_sync=force_mma_sync,
+    )
+    walker.warmup()
+    ref = Reference(w1, w2)
+    bs = 33
+    base, anchor = _batch(walker, bs, seed=601)
+    temps = torch.full((bs,), 0.8, dtype=torch.float32, device=DEV)
+    temps[0] = 0.0
+    tokens = torch.empty(bs * tail_steps, dtype=torch.int64, device=DEV)
+    corrected = torch.full(
+        (bs, gamma, vocab), SENTINEL, dtype=torch.bfloat16, device=DEV
+    )
+    q_stats = torch.full((bs, gamma, 2), -7.0, dtype=torch.float32, device=DEV)
+    out = walker.walk(
+        base,
+        anchor,
+        temps,
+        tokens,
+        corrected,
+        q_stats_out=q_stats,
+        corr_step_offset=1,
+    )
+    assert bool((corrected[:, 0, :] == SENTINEL).all())
+    assert bool((q_stats[:, 0, :] == -7.0).all())
+    assert bool((corrected[0] == SENTINEL).all())
+    for i in (1, 5, bs - 1):
+        expect = ref.path_logits(base[i : i + 1], anchor[i : i + 1], out[i : i + 1])[0]
+        assert torch.equal(
+            corrected[i, 1:].view(torch.int16), expect.view(torch.int16)
+        ), (force_mma_sync, i)
+        ref_lse = torch.logsumexp(expect.float() / 0.8, dim=-1)
+        got_lse = q_stats[i, 1:, 0] + torch.log(q_stats[i, 1:, 1])
+        torch.testing.assert_close(got_lse, ref_lse, atol=2e-2, rtol=1e-3)
+    del walker
+    torch.cuda.empty_cache()
+
+
+def test_zero_canvas_base_none_matches_zeros(case):
+    """Passing base_logits=None matches explicit zero base_logits on greedy walk and step-0 stats."""
+    walker, _, _, _, _ = case
+    for bs in (4, 33):
+        _, anchor = _batch(walker, bs, seed=709 + bs)
+        zeros = torch.zeros(
+            (bs, walker.gamma, walker.vocab), dtype=torch.bfloat16, device=DEV
+        )
+        tok_ref = torch.empty(bs * walker.gamma, dtype=torch.int64, device=DEV)
+        tok_none = torch.empty(bs * walker.gamma, dtype=torch.int64, device=DEV)
+        out_ref = walker.walk(zeros, anchor, None, tok_ref, None)
+        out_none = walker.walk(
+            None, anchor, None, tok_none, None, num_steps=walker.gamma
+        )
+        assert torch.equal(out_none, out_ref)
+
+        temps = torch.full((bs,), 0.8, dtype=torch.float32, device=DEV)
+        corr_ref = torch.empty(
+            (bs, walker.gamma, walker.vocab), dtype=torch.bfloat16, device=DEV
+        )
+        corr_none = torch.empty_like(corr_ref)
+        qs_ref = torch.empty((bs, walker.gamma, 2), dtype=torch.float32, device=DEV)
+        qs_none = torch.empty_like(qs_ref)
+        walker.walk(zeros, anchor, temps, tok_ref, corr_ref, q_stats_out=qs_ref)
+        walker.walk(
+            None,
+            anchor,
+            temps,
+            tok_none,
+            corr_none,
+            num_steps=walker.gamma,
+            q_stats_out=qs_none,
+        )
+        assert torch.equal(corr_none[:, 0], corr_ref[:, 0])
+        torch.testing.assert_close(qs_none[:, 0], qs_ref[:, 0], atol=1e-4, rtol=1e-4)
+
+
+def test_memory_bytes_and_lazy_q_stats_storage(monkeypatch):
+    """Default walker preserves MAX_BS=64, handles SM100/SM103/SM120 gating, and counts backing storage."""
+    assert mw.MAX_BS == 64
+    assert mw.MAX_WALK_BS == 128
+
+    def _fake_arch(cap):
+        cuda_obj = None if cap is None else type("_Cuda", (), {"capability": cap})()
+        return type("_Arch", (), {"cuda": cuda_obj})()
+
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((12, 0)))
+    with pytest.raises(RuntimeError, match="SM120"):
+        mw._require_supported_arch()
+    monkeypatch.undo()
+
+    w1_s, w2_s = _synthetic_weights(512)
+    sm100_jit_calls = []
+    monkeypatch.setattr(mw, "_jit_walk_module", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_jit_walk_sm100_module", lambda: sm100_jit_calls.append(1))
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((10, 3)))
+    w_103 = mw.MarkovWalker(
+        w1_s, w2_s, gamma=4, max_bs=32, device=torch.device(DEV), shape_derived=True
+    )
+    assert w_103._use_mma_sync and not w_103._use_tcgen05
+    assert w_103.weights.w2_sm100 is None
+    assert not sm100_jit_calls
+
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((10, 0)))
+    w_small = mw.MarkovWalker(
+        w1_s, w2_s, gamma=4, max_bs=15, device=torch.device(DEV), shape_derived=True
+    )
+    assert not w_small._use_tcgen05
+    assert w_small.weights.w2_sm100 is None
+    assert not sm100_jit_calls
+
+    w_samp_small = mw.MarkovWalker(
+        w1_s,
+        w2_s,
+        gamma=4,
+        max_bs=32,
+        device=torch.device(DEV),
+        shape_derived=True,
+        sampling_only=True,
+    )
+    assert not w_samp_small._use_tcgen05
+    assert w_samp_small.weights.w2_sm100 is None
+    assert not sm100_jit_calls
+
+    w_big = mw.MarkovWalker(
+        w1_s, w2_s, gamma=4, max_bs=16, device=torch.device(DEV), shape_derived=True
+    )
+    assert w_big._use_tcgen05
+    assert w_big.weights.w2_sm100 is not None
+    assert len(sm100_jit_calls) == 1
+    del w_103, w_small, w_samp_small, w_big
+    monkeypatch.undo()
+
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((10, 3)))
+    with pytest.raises(RuntimeError, match="sm_100"):
+        mw._jit_walk_sm100_module.__wrapped__()
+    recorded_policies = []
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((10, 0)))
+    monkeypatch.setattr(
+        mw,
+        "load_jit",
+        lambda *a, **kw: recorded_policies.append(kw.get("cuda_arch_policy")),
+    )
+    mw._jit_walk_sm100_module.__wrapped__()
+    assert recorded_policies == ["specific"]
+    monkeypatch.undo()
+
+    vocab = _vocab_for(18)
+    w1, w2 = _synthetic_weights(vocab)
+    walker = mw.MarkovWalker(
+        w1, w2, gamma=16, max_bs=64, device=torch.device(DEV), seed=17
+    )
+    assert walker.state.q_part is None
+    assert walker.state.max_bs == 64
+    assert walker.state.buffer.numel() == mw.MarkovWalkState.words(16, max_bs=64)
+    assert walker.anchor_buf.numel() == 64
+    assert walker._greedy_temps.numel() == 64
+
+    def _live_bytes(obj) -> int:
+        seen: set[int] = set()
+        total = 0
+        for t in (
+            obj.weights.row_scale,
+            obj.weights.w2_res,
+            obj.weights.w2_str,
+            obj.weights.w1f,
+            obj.weights.w2_sm100,
+            obj.anchor_buf,
+            obj._greedy_temps,
+            obj.state.buffer,
+            obj.state.q_part,
+        ):
+            if t is None:
+                continue
+            ptr = t.untyped_storage().data_ptr()
+            if ptr not in seen:
+                seen.add(ptr)
+                total += t.untyped_storage().nbytes()
+        return total
+
+    before = walker.memory_bytes()
+    assert before == _live_bytes(walker)
+
+    base, anchor = _batch(walker, 4, seed=41)
+    tokens_full = torch.empty(4 * walker.gamma, dtype=torch.int64, device=DEV)
+    out_full = walker.walk(base, anchor, None, tokens_full, None)
+    tokens_short = torch.empty(4 * 3, dtype=torch.int64, device=DEV)
+    out_short = walker.walk(base, anchor, None, tokens_short, None, num_steps=3)
+    assert out_short.shape == (4, 3)
+    assert torch.equal(out_short, out_full[:, :3])
+
+    walker.reserve_q_stats()
+    assert walker.state.q_part is not None
+    after = walker.memory_bytes()
+    assert after == _live_bytes(walker)
+    assert after == before + walker.state.q_part.numel() * 4
+    del walker
+
+    # Odd-tile vocab creates a padded SM100 weight view whose backing storage
+    # strictly exceeds logical numel * element_size and must be counted uniquely.
+    odd_vocab = 64 * 148 + 19
+    w1_odd, w2_odd = _synthetic_weights(odd_vocab)
+    monkeypatch.setattr(mw, "_jit_walk_module", lambda *a, **k: None)
+    monkeypatch.setattr(mw, "_jit_walk_sm100_module", lambda: None)
+    monkeypatch.setattr(mw, "current_arch", lambda: _fake_arch((10, 0)))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: type("_Props", (), {"multi_processor_count": 148})(),
+    )
+    padded = mw.MarkovWalker(
+        w1_odd, w2_odd, gamma=1, max_bs=16, device=torch.device(DEV), shape_derived=True
+    )
+    assert padded.weights.w2_sm100 is not None
+    assert padded.memory_bytes() == _live_bytes(padded)
+    del padded
+    monkeypatch.undo()
+    torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":

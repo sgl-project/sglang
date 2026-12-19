@@ -92,12 +92,11 @@ register_op(
     target="sglang.kernels.ops.speculative.multi_cta_verify_sampling:tree_speculative_sampling_target_only",
 )
 
-# Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on
-# H100.
+# SM90 (wgmma), SM100 (tcgen05 + mma.sync), and SM103 (mma.sync) int8 markov walk.
 register_op(
     "speculative.dspark_markov_walk",
     KernelBackend.JIT,
-    spec.CUDA_SM90_ONLY,
+    spec.CUDA_SM90_ONLY | spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.ops.speculative.dspark.markov_walk:markov_walk",
 )
 register_op(

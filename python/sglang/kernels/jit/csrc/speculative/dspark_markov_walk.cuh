@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Int8 DSpark markov walk for bs 1..64: wgmma with u as the register A operand and W2 as the SMEM B operand, so the
+// Int8 DSpark markov walk for bs 1..128: wgmma with u as the register A operand and W2 as the SMEM B operand, so the
 // register file holds no W2 and W2 may partly stream from L2. python/sglang/kernels/ops/speculative/dspark/
 // markov_walk.py builds the weight layouts.
 //
@@ -29,11 +29,11 @@
 // completion of fill q - kRing, which the refiller observed. Deadlock-free for any mask: the smallest unconsumed q is
 // always filled, and every warpgroup reaches it without waiting on a larger q.
 //
-// Work split: ceil(nb / 32) request blocks, 4 / blocks warpgroups per block; warpgroup w serves block w / wpb and
-// tiles t = w (mod wpb). Rows reach a thread in increasing order, so strict > keeps the smallest row. After the tiles,
-// warp 0 runs the cross-CTA exchange for every request (lane l: requests l and l + 32, polled together). Vocabulary
-// rows [valid_rows, rows_pad), the last CTA's last tiles, are never loaded or stored.
-// State: int64 [16 + 2 S kStepWords] = round | pad to 128 B | two sets of [S >= num_steps][64 requests] {key, count}
+// Work split: power-of-two request blocks in {1, 2, 4}, 4 / blocks warpgroups per block. Warpgroup w serves block
+// w / wpb and tiles t = w (mod wpb). Rows reach a thread in increasing order, so strict > keeps the smallest row. After
+// the tiles, thread b runs the cross-CTA exchange for request b (up to kMaxBatch threads across warps).
+// Vocabulary rows [valid_rows, rows_pad), the last CTA's last tiles, are never loaded or stored. State: int64 [16 + 2 S
+// state_batch kPairWords] = round | pad to 128 B | two sets of [S >= num_steps][state_batch requests] {key, count}
 // pairs. Round r uses set r & 1; CTA 0 clears the other set at the start and stores round + 1 after the last step.
 // Nothing is reset between launches.
 #pragma once
@@ -48,6 +48,7 @@
 #include <sgl_kernel/vec.cuh>
 #include <sgl_kernel/warp.cuh>
 
+#include <sgl_kernel/ptx/async.cuh>
 #include <sgl_kernel/ptx/barrier.cuh>
 
 #include <dlpack/dlpack.h>
@@ -68,22 +69,19 @@ SGL_DEVICE uint64_t ld_relaxed_u64(const uint64_t* ptr) {
   return value;
 }
 
+SGL_DEVICE uint64_t ld_acquire_u64(const uint64_t* ptr) {
+  uint64_t value;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(value) : "l"(ptr) : "memory");
+  return value;
+}
+
 SGL_DEVICE void st_relaxed_u64(uint64_t* ptr, uint64_t value) {
   asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(ptr), "l"(value) : "memory");
 }
 
 // Cross-CTA exchange. Per (step, request) a 16-B aligned pair {key, count}: every CTA posts red.max(key, its best)
-// then red.release.add(count, 1), and polls the pair with ld_relaxed_v2_u64 until count == gridDim.x; that load's
-// key is the global max.
-// HARDWARE ASSUMPTION: a 16-B aligned ld.relaxed.gpu.v2.u64 observes both words at one point in L2, so the load that
-// sees the final count also sees every max ordered before it. PTX does not promise this (vector accesses are
-// unordered scalar accesses, and a relaxed load does not synchronize with the release); it holds on H100, where an
-// aligned 16-B load is one L2 sector access.
-SGL_DEVICE void ld_relaxed_v2_u64(const uint64_t* ptr, uint64_t (&value)[2]) {
-  asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];" : "=l"(value[0]), "=l"(value[1]) : "l"(ptr) : "memory");
-}
-
-// CUDA has no atomicMax for uint64_t (unsigned long)
+// and any per-CTA q_part stats, then red.release.add(count, 1). Polling count with ld.acquire.gpu synchronizes with
+// every CTA's release on both Hopper and multi-die Blackwell architectures before reading key and q_part.
 SGL_DEVICE void red_relaxed_max_u64(uint64_t* ptr, uint64_t value) {
   asm volatile("red.relaxed.gpu.global.max.u64 [%0], %1;" ::"l"(ptr), "l"(value) : "memory");
 }
@@ -165,6 +163,7 @@ SGL_DEVICE float ex2_approx_ftz(float x) {
   return y;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
 SGL_DEVICE void wgmma_fence() {
   asm volatile("wgmma.fence.sync.aligned;" ::: "memory");
 }
@@ -178,7 +177,7 @@ SGL_DEVICE void wgmma_wait_group() {
   asm volatile("wgmma.wait_group.sync.aligned %0;" ::"n"(N) : "memory");
 }
 
-// d (+)= a b, m64n64k32 s8 -> s32 with A from registers; scale_d = 0 overwrites d
+// d (+)= a b, m64n64k32 s8 -> s32 with A from registers, scale_d = 0 overwrites d
 SGL_DEVICE void
 wgmma_m64n64k32_s8_rs(int32_t (&d)[32], const uint4& a, uint32_t desc_lo, uint32_t desc_hi, int32_t scale_d) {
   asm volatile(
@@ -202,6 +201,23 @@ SGL_DEVICE void wgmma_fence_operand(int32_t (&d)[32]) {
   for (int32_t i = 0; i < 32; ++i) {
     asm volatile("" : "+r"(d[i])::"memory");
   }
+}
+#endif
+
+// Portable warp-level int8 MMA (SM80/SM89/SM90/SM100+) matching wgmma_m64n64k32_s8_rs fragment layout bit-for-bit
+SGL_DEVICE void
+mma_m16n8k32_s8(int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3, const uint4& a, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+
+SGL_DEVICE void ldmatrix_m8n8_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared::cta.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(to_shared(smem_ptr)));
 }
 
 // The read-only path: u rows are shared by many CTAs and L1 merges them
@@ -273,9 +289,8 @@ inline constexpr int32_t kMaxSteps = 256;
 inline constexpr int32_t kURowWords = 132;
 inline constexpr int32_t kURowBytes = kURowWords * 4;
 // State: one {key, count} pair per 128-B line, since atomics to one line serialize in its L2 slice
-inline constexpr int32_t kMaxBatch = 64;
+inline constexpr int32_t kMaxBatch = 128;
 inline constexpr int32_t kPairWords = 16;
-inline constexpr int32_t kStepWords = kMaxBatch * kPairWords;
 
 // An out-of-range anchor would make the first W1 gather an illegal address
 SGL_DEVICE uint32_t clamp_row(int64_t row, int32_t valid_rows) {
@@ -328,14 +343,43 @@ SGL_DEVICE uint32_t smem_desc_lo(uint32_t addr) {
   return ((addr & 0x3FFFF) >> 4) | ((128 >> 4) << 16);
 }
 
-template <int32_t kTiles, int32_t kRes, int32_t kRing>
+inline constexpr int32_t kLegacyBatch = 64;
+
+template <int32_t kTiles, int32_t kRes, int32_t kRing, bool kExtended = false>
 struct Smem {
   uint8_t res[kRes * kW2TileBytes];    // resident tiles
   uint8_t ring[kRing * kW2TileBytes];  // the streamed tiles' TMA ring
   float scale[kTiles * kW2TileRows];   // natural row order
 };
 
-template <int32_t kTiles, int32_t kRes, int32_t kRing, uint32_t kStreamMask>
+template <int32_t kTiles, int32_t kRes, int32_t kRing>
+struct Smem<kTiles, kRes, kRing, true> {
+  uint8_t res[kRes * kW2TileBytes];    // resident tiles
+  uint8_t ring[kRing * kW2TileBytes];  // the streamed tiles' TMA ring
+  float scale[kTiles * kW2TileRows];   // natural row order
+  float wg_m[kWarpgroups * kBlockRequests];
+  float wg_z[kWarpgroups * kBlockRequests];
+  int32_t corr_slot[kMaxBatch];
+  uint32_t token_hi[kMaxBatch - kLegacyBatch];
+  float inv_t_hi[kMaxBatch - kLegacyBatch];
+};
+
+SGL_DEVICE void merge_mz_log2(float& m1, float& z1, float m2, float z2) {
+  if (z2 == 0.f) return;
+  if (z1 == 0.f) {
+    m1 = m2;
+    z1 = z2;
+    return;
+  }
+  if (m2 > m1) {
+    z1 = fmaf(z1, ptx::ex2_approx_ftz(m1 - m2), z2);
+    m1 = m2;
+  } else {
+    z1 = fmaf(z2, ptx::ex2_approx_ftz(m2 - m1), z1);
+  }
+}
+
+template <int32_t kTiles, int32_t kRes, int32_t kRing, uint32_t kStreamMask, bool kUseMmaSync, bool kExtended>
 __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
     const uint8_t* __restrict__ w2_res,
     const uint8_t* __restrict__ w2_str,
@@ -345,52 +389,92 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
     const int64_t* __restrict__ anchor,
     int64_t* __restrict__ tokens,
     bf16_t* __restrict__ corrected,
+    const int64_t* __restrict__ corrected_slots,
+    float* __restrict__ q_stats,
+    float* __restrict__ q_part,
     uint64_t* __restrict__ state,
     const float* __restrict__ temps,
     int32_t nb,
     int32_t num_steps,
     int32_t state_steps,
+    int32_t state_batch,
     int32_t kb,
     int32_t ld,
+    int32_t corr_steps,
+    int32_t corr_step_offset,
     int32_t valid_rows,
     uint64_t seed) {
   constexpr int32_t kRowsCta = kTiles * kW2TileRows;
   constexpr int32_t kStr = kTiles - kRes;
   extern __shared__ __align__(128) uint8_t smem_raw[];
-  auto& smem = *reinterpret_cast<Smem<kTiles, kRes, kRing>*>(smem_raw);
+  auto& smem = *reinterpret_cast<Smem<kTiles, kRes, kRing, kExtended>*>(smem_raw);
   __shared__ uint64_t s_mbar_res[kRes + 1];  // one per resident tile (its first use waits for it), then the scales
   __shared__ uint64_t s_mbar_full[kRing];
+  __shared__ uint64_t s_mbar_empty[kRing];
   __shared__ int32_t s_slot_q[kRing];      // the FIFO index the slot holds or is being filled with
   __shared__ int32_t s_slot_count[kRing];  // monotone: 4 warps per consuming warpgroup per fill
-  __shared__ uint64_t s_wg_best[kMaxBatch][kWarpgroups];
-  __shared__ uint32_t s_token[kMaxBatch];
-  __shared__ float s_inv_t[kMaxBatch];
+  // Total (request, phase) slots across the CTA is always num_blocks * 32 * wpb = 128.
+  __shared__ uint64_t s_wg_best[kWarpgroups * kBlockRequests];
+  __shared__ uint32_t s_token[kLegacyBatch];
+  __shared__ float s_inv_t[kLegacyBatch];
+  auto token_ref = [&](int32_t idx) -> uint32_t& {
+    if constexpr (kExtended) {
+      return idx < kLegacyBatch ? s_token[idx] : smem.token_hi[idx - kLegacyBatch];
+    } else {
+      return s_token[idx];
+    }
+  };
+  auto inv_t_ref = [&](int32_t idx) -> float& {
+    if constexpr (kExtended) {
+      return idx < kLegacyBatch ? s_inv_t[idx] : smem.inv_t_hi[idx - kLegacyBatch];
+    } else {
+      return s_inv_t[idx];
+    }
+  };
   const int32_t lane_id = threadIdx.x & 31, warp_id = threadIdx.x >> 5;
   const int32_t wg_id = warp_id >> 2, wg_warp = warp_id & 3, g = lane_id >> 2, tig = lane_id & 3;
   const int32_t row_base = blockIdx.x * kRowsCta;
 
   const auto round = ptx::ld_relaxed_u64(state);
   const int32_t set = static_cast<int32_t>(round & 1);
-  const int32_t set_words = state_steps * kStepWords;
+  const int32_t set_words = state_steps * state_batch * kPairWords;
   const auto pairs = state + 16 + set * set_words;
-  const auto pair = [&](int32_t k, int32_t b) { return pairs + kPairWords * (k * kMaxBatch + b); };
+  const auto pair = [&](int32_t k, int32_t b) { return pairs + kPairWords * (k * state_batch + b); };
   if (blockIdx.x == 0) {
-    for (int32_t i = threadIdx.x; i < state_steps * kMaxBatch * 2; i += kCtaThreads) {
+    for (int32_t i = threadIdx.x; i < state_steps * state_batch * 2; i += kCtaThreads) {
       ptx::st_relaxed_u64(state + 16 + (set ^ 1) * set_words + (i >> 1) * kPairWords + (i & 1), 0);
     }
   }
   const auto philox_key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
 
-  const int32_t num_blocks = (nb + kBlockRequests - 1) / kBlockRequests, wpb = kWarpgroups / num_blocks;
-  const int32_t block = wg_id / wpb, phase = wg_id % wpb;
-  const int32_t b = block * kBlockRequests + 8 * wg_warp + g;  // this thread's request
+  // Power-of-two block count divides threads cleanly so all 16 warps stay utilized on the ring.
+  // On SM100+ (kUseMmaSync), mma_m16n8k32 is warp-local (8 reqs/warp), so nb <= 16 fans out across
+  // 16 or 8 independent tile phases per CTA to keep all 16 warps active on the tile ring.
+  int32_t wpb;
+  int32_t phase;
+  int32_t b;
+  int32_t consumers;
+  if constexpr (kUseMmaSync) {
+    const int32_t nwb = nb <= 8 ? 1 : (nb <= 16 ? 2 : (nb <= 32 ? 4 : (nb <= 64 ? 8 : 16)));
+    wpb = 16 / nwb;
+    const int32_t block_w = warp_id / wpb;
+    phase = warp_id % wpb;
+    b = block_w * 8 + g;
+    consumers = nwb;
+  } else {
+    const int32_t num_blocks = nb <= kBlockRequests ? 1 : (nb <= 2 * kBlockRequests ? 2 : 4);
+    wpb = kWarpgroups / num_blocks;
+    const int32_t block = wg_id / wpb;
+    phase = wg_id % wpb;
+    b = block * kBlockRequests + 8 * wg_warp + g;
+    consumers = 4 * num_blocks;  // ring arrivals per fill, 4 warps per warpgroup
+  }
   const bool live = b < nb;
   // Run 0 (tile rows 8 tig .. +8) / run 1 (32 + 8 tig ..) of tile t is a valid vocabulary run iff t < lim0 / lim1; a
   // run is all valid or all padding. Dead requests get 0, which also skips their base loads.
   const int32_t local_rows = valid_rows - row_base;
   const int32_t lim0 = live ? min(kTiles, max(0, local_rows - 8 * tig + kW2TileRows - 1) / kW2TileRows) : 0;
   const int32_t lim1 = live ? min(kTiles, max(0, local_rows - 32 - 8 * tig + kW2TileRows - 1) / kW2TileRows) : 0;
-  const int32_t consumers = 4 * num_blocks;  // ring arrivals per fill, 4 warps per warpgroup
   const int32_t num_fills = kStr * num_steps;
   const int32_t last_step_q = num_fills - kStr;  // fills q >= this load the last step's tiles
   const auto stream_rank = [&](int32_t t) { return __popc(kStreamMask & ((1u << t) - 1u)); };
@@ -414,6 +498,7 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
     }
     for (int32_t s = 0; s < kRing; ++s) {
       ptx::mbar_init(&s_mbar_full[s], 1);
+      ptx::mbar_init(&s_mbar_empty[s], static_cast<uint32_t>(consumers * 32));
       s_slot_count[s] = 0;
     }
     ptx::fence_mbarrier_init();
@@ -434,23 +519,34 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
     }
   }
   for (int32_t i = threadIdx.x; i < nb; i += kCtaThreads) {
-    s_token[i] = clamp_row(anchor[i], valid_rows);
-    s_inv_t[i] = inv_temperature(temps[i]);
+    token_ref(i) = clamp_row(anchor[i], valid_rows);
+    inv_t_ref(i) = inv_temperature(temps[i]);
+    if constexpr (kExtended) {
+      smem.corr_slot[i] = corrected_slots != nullptr ? static_cast<int32_t>(corrected_slots[i]) : i;
+    }
   }
-  __syncthreads();  // barriers initialized, as no thread touches one before this; the loads are still in flight
+  __syncthreads();  // barriers initialized, as no thread touches one before this
   ptx::mbar_wait(&s_mbar_res[kRes], 0);
 
-  const float inv_t = live ? s_inv_t[b] : 0.f;
+  const float inv_t = live ? inv_t_ref(b) : 0.f;
   const float inv_t_log2e = inv_t * 1.4426950408889634f;
+  const int64_t corr_slot_b = [&]() -> int64_t {
+    if (!live) return 0;
+    if constexpr (kExtended) {
+      return static_cast<int64_t>(smem.corr_slot[b]);
+    } else {
+      return static_cast<int64_t>(b);
+    }
+  }();
   const auto res_desc = smem_desc_lo(ptx::to_shared(smem.res)), ring_desc = smem_desc_lo(ptx::to_shared(smem.ring));
   auto next0 = make_uint4(0, 0, 0, 0), next1 = make_uint4(0, 0, 0, 0);  // the next tile's base runs (bf16 x 8)
 
   for (int32_t k = 0; k < num_steps; ++k) {
-    // u fragments of this thread's request; dead requests take zeros, so the warpgroup's MMA stays well defined
+    // u fragments of this thread's request: dead requests take zeros so the MMA stays well defined
     uint4 a[8];
     float s_lo = 0.f;
     if (live) {
-      const auto src = w1f + static_cast<size_t>(s_token[b]) * kURowWords;
+      const auto src = w1f + static_cast<size_t>(token_ref(b)) * kURowWords;
 #pragma unroll
       for (int32_t j = 0; j < 8; ++j) {
         a[j] = ptx::ld_nc_v4(src + j * 16 + tig * 4);
@@ -462,19 +558,22 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
         a[j] = make_uint4(0, 0, 0, 0);
       }
     }
-    const int32_t base_off = (b * kb + k) * ld + row_base + 8 * tig;  // (b, k, run 0 of tile 0)
-    if (k == 0) {  // later steps load the first tile's base before the previous step's exchange
+    const int64_t base_off = (static_cast<int64_t>(b) * kb + k) * ld + row_base + 8 * tig;
+    const int64_t corr_off = (corr_slot_b * corr_steps + k + corr_step_offset) * ld + row_base + 8 * tig;
+    if (k == 0 && base != nullptr) {  // later steps load the first tile's base before the previous step's exchange
       if (phase < lim0) next0 = ptx::ld_hint_v4(base + base_off + phase * kW2TileRows, evict_first);
       if (phase < lim1) next1 = ptx::ld_hint_v4(base + base_off + phase * kW2TileRows + 32, evict_first);
     }
     float cur_v = -INFINITY;
     int32_t cur_r = -1;
+    float cur_m = -INFINITY;
+    float cur_z = 0.f;
 
 #pragma unroll 2
     for (int32_t t = phase; t < kTiles; t += wpb) {
-      // mask & bit, not (kStreamMask >> t) & 1: the shift form compiles to a longer bit test (2 more SASS per tile)
       const bool streamed = (kStreamMask & (1u << t)) != 0u;
-      uint32_t desc;
+      uint32_t desc = 0;
+      const uint8_t* tile_ptr = nullptr;
       int32_t q = 0;
       if (streamed) {
         q = k * kStr + stream_rank(t);
@@ -483,30 +582,79 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
         }
         ptx::mbar_wait(&s_mbar_full[slot], static_cast<uint32_t>((q / kRing) & 1));
         desc = ring_desc + slot * (kW2TileBytes >> 4);
+        tile_ptr = smem.ring + slot * kW2TileBytes;
       } else {
         const int32_t ri = t - stream_rank(t);
-        if (k == 0) ptx::mbar_wait(&s_mbar_res[ri], 0);  // first use of a resident tile: its own TMA overlaps step 0
+        if (k == 0) ptx::mbar_wait(&s_mbar_res[ri], 0);  // first use of a resident tile overlaps step 0
         desc = res_desc + ri * (kW2TileBytes >> 4);
+        tile_ptr = smem.res + ri * kW2TileBytes;
       }
       int32_t d[32];
-      ptx::wgmma_fence();
-#pragma unroll
-      for (int32_t j = 0; j < 8; ++j) {
-        ptx::wgmma_m64n64k32_s8_rs(d, a[j], desc + j * (kChunkBytes >> 4), kDescHi, j);
-      }
-      ptx::wgmma_commit_group();
-      // This tile's base was loaded one tile ago and the next tile's goes out under this MMA. Runs past valid_rows
-      // (and dead requests) load nothing: their registers keep a stale tile, masked below.
-      const int32_t o = base_off + t * kW2TileRows;
+      const int64_t o = base_off + t * kW2TileRows;
+      const int64_t co = corr_off + t * kW2TileRows;
       const auto cur0 = next0, cur1 = next1;
-      if (t + wpb < lim0) next0 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows, evict_first);
-      if (t + wpb < lim1) next1 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows + 32, evict_first);
-      ptx::wgmma_wait_group<0>();
-      ptx::wgmma_fence_operand(d);
-      if (streamed && lane_id == 0) {  // this warp is done reading the slot
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+      if constexpr (!kUseMmaSync) {
+        ptx::wgmma_fence();
+#pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+          ptx::wgmma_m64n64k32_s8_rs(d, a[j], desc + j * (kChunkBytes >> 4), kDescHi, j);
+        }
+        ptx::wgmma_commit_group();
+        if (base != nullptr) {
+          if (t + wpb < lim0) next0 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows, evict_first);
+          if (t + wpb < lim1) next1 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows + 32, evict_first);
+        }
+        ptx::wgmma_wait_group<0>();
+        ptx::wgmma_fence_operand(d);
+      } else
+#endif
+      {
+        (void)desc;
+        if (base != nullptr) {
+          if (t + wpb < lim0) next0 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows, evict_first);
+          if (t + wpb < lim1) next1 = ptx::ld_hint_v4(base + o + wpb * kW2TileRows + 32, evict_first);
+        }
+#pragma unroll
+        for (int32_t i = 0; i < 32; ++i) {
+          d[i] = 0;
+        }
+#pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+          const uint8_t* chunk_lane_ptr = tile_ptr + j * 2048 + lane_id * 16;
+          uint32_t b0, b1, b2, b3;
+          ptx::ldmatrix_m8n8_x4(b0, b1, b2, b3, chunk_lane_ptr);
+#pragma unroll
+          for (int32_t i = 0; i < 8; i += 2) {
+            uint32_t nb0, nb1, nb2, nb3;
+            if (i + 2 < 8) {
+              ptx::ldmatrix_m8n8_x4(nb0, nb1, nb2, nb3, chunk_lane_ptr + (i + 2) * 256);
+            }
+            ptx::mma_m16n8k32_s8(d[4 * i], d[4 * i + 1], d[4 * i + 2], d[4 * i + 3], a[j], b0, b1);
+            ptx::mma_m16n8k32_s8(
+                d[4 * (i + 1)], d[4 * (i + 1) + 1], d[4 * (i + 1) + 2], d[4 * (i + 1) + 3], a[j], b2, b3);
+            if (i + 2 < 8) {
+              b0 = nb0;
+              b1 = nb1;
+              b2 = nb2;
+              b3 = nb3;
+            }
+          }
+        }
+        if (streamed) {
+          ptx::fence_proxy_async_shared();
+        }
+      }
+      if (streamed) {  // all consuming threads signal mbarrier before TMA refills the ring slot
         const int32_t slot = q % kRing;
-        const int32_t done = ptx::add_acq_rel_cta_s32(&s_slot_count[slot], 1) + 1;
-        if (done == (q / kRing + 1) * consumers && q + kRing < num_fills) issue_fill(q + kRing);
+        ptx::mbar_arrive(&s_mbar_empty[slot]);
+        if (lane_id == 0) {
+          const int32_t done = ptx::add_acq_rel_cta_s32(&s_slot_count[slot], 1) + 1;
+          if (done == (q / kRing + 1) * consumers && q + kRing < num_fills) {
+            ptx::mbar_wait(&s_mbar_empty[slot], static_cast<uint32_t>((q / kRing) & 1));
+            issue_fill(q + kRing);
+          }
+        }
       }
       if (!live) continue;
       device::AlignedVector<float, 4> scale_v[4];  // run 0 rows, then run 1 rows
@@ -526,9 +674,6 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
           lg[idx] = fmaf(scale_v[idx / 4][idx % 4], bias, __uint_as_float(e ? (w & 0xFFFF0000u) : (w << 16)));
         }
       }
-      // The walk's logits are the bf16 roundings (RNE) of these, which the verifier reads back from corrected:
-      // pk[4 run + i] packs rows 2i, 2i + 1 of the run, corrected's 16 B in memory order. Greedy works on pk directly;
-      // the sampler unpacks (bf16 -> fp32 is a shift).
       uint32_t pk[8];
 #pragma unroll
       for (int32_t i = 0; i < 8; ++i) {
@@ -549,16 +694,14 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
       if (inv_t > 0.f) {
         // corrected: sampling requests (the verifier's q), valid runs only
         if (corrected != nullptr) {
-          if (t < lim0) ptx::st_hint_v4(corrected + o, make_uint4(pk[0], pk[1], pk[2], pk[3]), evict_first);
-          if (t < lim1) ptx::st_hint_v4(corrected + o + 32, make_uint4(pk[4], pk[5], pk[6], pk[7]), evict_first);
+          if (t < lim0) ptx::st_hint_v4(corrected + co, make_uint4(pk[0], pk[1], pk[2], pk[3]), evict_first);
+          if (t < lim1) ptx::st_hint_v4(corrected + co + 32, make_uint4(pk[4], pk[5], pk[6], pk[7]), evict_first);
         }
 #pragma unroll
         for (int32_t i = 0; i < 8; ++i) {
           lg[2 * i] = __uint_as_float(pk[i] << 16);
           lg[2 * i + 1] = __uint_as_float(pk[i] & 0xFFFF0000u);
         }
-        // Uniforms: philox(run 0's item index = global row / 8, step | b << 8, round), x and y for run 0, z and w for
-        // run 1 (run-1 items 8 T + 4 + tig never coincide with a run-0 counter)
         const auto x = philox(
             make_uint4(
                 static_cast<uint32_t>(r >> 3),
@@ -572,20 +715,25 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
           const float m =
               __uint_as_float(ptx::bf16x8_max(pk[4 * run], pk[4 * run + 1], pk[4 * run + 2], pk[4 * run + 3]) << 16);
           const float m_scaled = m * inv_t_log2e;
-          float cdf[8], mass = 0.f;
+          float mass = 0.f;
 #pragma unroll
           for (int32_t i = 0; i < 8; ++i) {
             mass += ptx::ex2_approx_ftz(fmaf(l8[i], inv_t_log2e, -m_scaled));
-            cdf[i] = mass;
           }
-          const float target = uniform_23bit(run == 0 ? x.x : x.z) * mass;  // < mass (uniform_23bit)
-          int32_t row = 7;
-#pragma unroll
-          for (int32_t i = 6; i >= 0; --i) {
-            row = target < cdf[i] ? i : row;
+          const bool run_valid = (run == 0) ? (t < lim0) : (t < lim1);
+          if (q_stats != nullptr && run_valid && isfinite(m_scaled) && mass > 0.f) {
+            merge_mz_log2(cur_m, cur_z, m_scaled, mass);
           }
           const float key_v = m_scaled + ptx::lg2_approx_ftz(mass) + gumbel2_fast(run == 0 ? x.y : x.w);
           if (key_v > cur_v) {
+            const float target = uniform_23bit(run == 0 ? x.x : x.z) * mass;  // < mass (uniform_23bit)
+            float cum = 0.f;
+            int32_t row = 7;
+#pragma unroll
+            for (int32_t i = 0; i < 7; ++i) {
+              cum += ptx::ex2_approx_ftz(fmaf(l8[i], inv_t_log2e, -m_scaled));
+              if (row == 7 && target < cum) row = i;
+            }
             cur_v = key_v;
             cur_r = r + 32 * run + row;
           }
@@ -608,97 +756,138 @@ __global__ void __launch_bounds__(kCtaThreads, 1) markov_walk_kernel(
       auto key = cur_r >= 0 ? pack_key(cur_v, static_cast<uint32_t>(cur_r)) : uint64_t{0};
       key = max(key, __shfl_xor_sync(0xffffffffu, key, 1));
       key = max(key, __shfl_xor_sync(0xffffffffu, key, 2));
-      if (tig == 0 && live) s_wg_best[b][phase] = key;
+      if constexpr (kExtended) {
+        if (q_stats != nullptr) {
+          float om = __shfl_xor_sync(0xffffffffu, cur_m, 1);
+          float oz = __shfl_xor_sync(0xffffffffu, cur_z, 1);
+          merge_mz_log2(cur_m, cur_z, om, oz);
+          om = __shfl_xor_sync(0xffffffffu, cur_m, 2);
+          oz = __shfl_xor_sync(0xffffffffu, cur_z, 2);
+          merge_mz_log2(cur_m, cur_z, om, oz);
+        }
+      }
+      if (tig == 0 && live) {
+        const int32_t wg_slot = b * wpb + phase;
+        s_wg_best[wg_slot] = key;
+        if constexpr (kExtended) {
+          if (q_stats != nullptr) {
+            smem.wg_m[wg_slot] = cur_m;
+            smem.wg_z[wg_slot] = cur_z;
+          }
+        }
+      }
     }
     // The next step's base does not depend on the tokens: its first tile into registers under the exchange
-    if (k + 1 < num_steps) {
-      const int32_t o1 = base_off + ld + phase * kW2TileRows;
+    if (k + 1 < num_steps && base != nullptr) {
+      const int64_t o1 = base_off + ld + phase * kW2TileRows;
       if (phase < lim0) next0 = ptx::ld_hint_v4(base + o1, evict_first);
       if (phase < lim1) next1 = ptx::ld_hint_v4(base + o1 + 32, evict_first);
     }
     __syncthreads();
-    if (warp_id == 0) {
-      uint64_t key[2] = {0, 0};
-#pragma unroll
-      for (int32_t i = 0; i < 2; ++i) {
-        const int32_t bq = lane_id + 32 * i;
-        if (bq < nb) {
-          uint64_t best = 0;
-          for (int32_t p = 0; p < wpb; ++p) {
-            best = max(best, s_wg_best[bq][p]);
+    if (threadIdx.x < static_cast<uint32_t>(nb)) {
+      const int32_t bq = static_cast<int32_t>(threadIdx.x);
+      uint64_t best = 0;
+      float cta_m = -INFINITY;
+      float cta_z = 0.f;
+      for (int32_t p = 0; p < wpb; ++p) {
+        const int32_t wg_slot = bq * wpb + p;
+        best = max(best, s_wg_best[wg_slot]);
+        if constexpr (kExtended) {
+          if (q_stats != nullptr && inv_t_ref(bq) > 0.f) {
+            merge_mz_log2(cta_m, cta_z, smem.wg_m[wg_slot], smem.wg_z[wg_slot]);
           }
-          ptx::red_relaxed_max_u64(pair(k, bq), best);
-          ptx::red_release_add_u64(pair(k, bq) + 1, 1);
         }
       }
-      // Both of a lane's requests polled in the same round trip; a request the lane does not hold starts arrived
+      if constexpr (kExtended) {
+        if (q_stats != nullptr && inv_t_ref(bq) > 0.f) {
+          const size_t qp_idx = (static_cast<size_t>(k * state_batch + bq) * gridDim.x + blockIdx.x) * 2;
+          q_part[qp_idx] = cta_m;
+          q_part[qp_idx + 1] = cta_z;
+        }
+      }
+      ptx::red_relaxed_max_u64(pair(k, bq), best);
+      ptx::red_release_add_u64(pair(k, bq) + 1, 1);
+      // Poll arrival count with acquire semantics so key and q_part are visible on all architectures
       const uint64_t num_ctas = gridDim.x;
-      uint64_t v0[2] = {0, lane_id < nb ? 0 : num_ctas}, v1[2] = {0, lane_id + 32 < nb ? 0 : num_ctas};
-      do {
-        if (v0[1] < num_ctas) ptx::ld_relaxed_v2_u64(pair(k, lane_id), v0);
-        if (v1[1] < num_ctas) ptx::ld_relaxed_v2_u64(pair(k, lane_id + 32), v1);
-      } while (v0[1] < num_ctas || v1[1] < num_ctas);
-      key[0] = v0[0];
-      key[1] = v1[0];
+      while (ptx::ld_acquire_u64(pair(k, bq) + 1) < num_ctas) {
+      }
+      const uint64_t key = ptx::ld_relaxed_u64(pair(k, bq));
+      const auto token = key != 0 ? key_row(key) : 0u;
+      token_ref(bq) = token;
+      if (blockIdx.x == 0) tokens[static_cast<size_t>(bq) * num_steps + k] = token;
+      if (blockIdx.x == 0 && k + 1 < num_steps) {
+        const auto src = w1f + static_cast<size_t>(token) * kURowWords;
 #pragma unroll
-      for (int32_t i = 0; i < 2; ++i) {
-        const int32_t bq = lane_id + 32 * i;
-        if (bq < nb) {
-          // Key 0: no candidate row anywhere, every logit NaN or -inf (a padded CUDA-graph row). key_row(0) would
-          // make the next W1 gather an illegal address; emit row 0, torch.argmax's answer.
-          const auto token = key[i] != 0 ? key_row(key[i]) : 0u;
-          s_token[bq] = token;
-          if (blockIdx.x == 0) tokens[static_cast<size_t>(bq) * num_steps + k] = token;
-          // The next gather's u row into L2 before the barrier releases it, from CTA 0 only: every CTA gathers the
-          // same rows, and 132 copies of the prefetch made bs 64 2-3% slower on H100.
-          if (blockIdx.x == 0 && k + 1 < num_steps) {
-            const auto src = w1f + static_cast<size_t>(token) * kURowWords;
-#pragma unroll
-            for (int32_t line = 0; line < 5; ++line) {
-              ptx::prefetch_l2_evict_last(src + line * 32);  // 128-B lines
-            }
-          }
+        for (int32_t line = 0; line < 5; ++line) {
+          ptx::prefetch_l2_evict_last(src + line * 32);  // 128-B lines
         }
       }
     }
     __syncthreads();
   }
+  if constexpr (kExtended) {
+    if (q_stats != nullptr) {
+      // Reduce per-CTA log2 (m, z) partials after the walk completes, distributing steps across CTAs
+      // so CTA 0 does not serialize step k+1 on all other CTAs.
+      for (int32_t k = static_cast<int32_t>(blockIdx.x); k < num_steps; k += static_cast<int32_t>(gridDim.x)) {
+        for (int32_t bq = warp_id; bq < nb; bq += 16) {
+          if (inv_t_ref(bq) > 0.f) {
+            float rm = -INFINITY;
+            float rz = 0.f;
+            const size_t base_qp = static_cast<size_t>(k * state_batch + bq) * gridDim.x;
+            for (int32_t c = lane_id; c < static_cast<int32_t>(gridDim.x); c += 32) {
+              const size_t qp_idx = (base_qp + static_cast<size_t>(c)) * 2;
+              merge_mz_log2(rm, rz, q_part[qp_idx], q_part[qp_idx + 1]);
+            }
+#pragma unroll
+            for (int32_t off = 16; off >= 1; off >>= 1) {
+              const float om = __shfl_xor_sync(0xffffffffu, rm, off);
+              const float oz = __shfl_xor_sync(0xffffffffu, rz, off);
+              merge_mz_log2(rm, rz, om, oz);
+            }
+            if (lane_id == 0) {
+              const int64_t dst_slot = static_cast<int64_t>(smem.corr_slot[bq]);
+              const size_t out_idx = (static_cast<size_t>(dst_slot) * corr_steps + k + corr_step_offset) * 2;
+              q_stats[out_idx] = rz > 0.f ? (rm * 0.6931471805599453f) : 0.f;
+              q_stats[out_idx + 1] = rz > 0.f ? rz : 1.f;
+            }
+          }
+        }
+      }
+    }
+  }
   if (blockIdx.x == 0 && threadIdx.x == 0) ptx::st_relaxed_u64(state, round + 1);
 }
 
-// One round of the walk (bs 1..64); grid = rows_pad / (64 kTiles):
-//   w2_res     int8 [grid, kRes, 16384], each CTA's resident tiles in tile order, canonical K-major B layout
-//              [k32 chunk][8-column group][k16 core][column][16 B], tile rows permuted as in the header
-//   w2_str     int8 [grid, kTiles - kRes, 16384], the streamed tiles (kStreamMask), same layout
-//   row_scale  fp32 [rows_pad], natural row order; w1f uint8 [V, 528], s_lo = s_hi / 256
-//   base       bf16 [B, >= num_steps, ld]; corrected: none, or shaped like base and written for T > 0 requests only
-//   anchor     int64 [B]; tokens int64 [B * num_steps], row-major; temps fp32 [B], <= 0 or NaN for greedy
-//   state      int64 [16 + 2 S kStepWords] with num_steps <= S <= kMaxSteps, 128-B aligned, zeroed once
-template <int32_t kTiles, int32_t kRes, int32_t kRing, uint32_t kStreamMask>
+template <int32_t kTiles, int32_t kRes, int32_t kRing, uint32_t kStreamMask, bool kUseMmaSync>
 inline void walk(
     tvm::ffi::TensorView w2_res,
     tvm::ffi::TensorView w2_str,
     tvm::ffi::TensorView row_scale,
     tvm::ffi::TensorView w1f,
-    tvm::ffi::TensorView base,
+    tvm::ffi::Optional<tvm::ffi::TensorView> base,
     tvm::ffi::TensorView anchor,
     tvm::ffi::TensorView tokens,
     tvm::ffi::Optional<tvm::ffi::TensorView> corrected,
+    tvm::ffi::Optional<tvm::ffi::TensorView> corrected_slots,
+    tvm::ffi::Optional<tvm::ffi::TensorView> q_stats,
+    tvm::ffi::Optional<tvm::ffi::TensorView> q_part,
     tvm::ffi::TensorView state,
     tvm::ffi::TensorView temps,
     int64_t num_steps,
     int64_t valid_rows,
-    int64_t seed) {
+    int64_t seed,
+    int64_t corr_step_offset,
+    int64_t state_batch) {
   using namespace host;
   static_assert(kTiles <= 32, "kStreamMask is a 32-bit word");
   static_assert(kRes >= 1 && kRing >= 1 && kTiles - kRes >= kRing, "ring depth");
   static_assert(std::popcount(kStreamMask) == kTiles - kRes, "kStreamMask must name kTiles - kRes tiles");
   static_assert(kTiles == 32 || (kStreamMask >> (kTiles % 32)) == 0, "kStreamMask bits must be below bit kTiles");
-  using Layout = Smem<kTiles, kRes, kRing>;
+  using LayoutBase = Smem<kTiles, kRes, kRing, false>;
+  using LayoutExt = Smem<kTiles, kRes, kRing, true>;
   auto grid = SymbolicSize{"grid"};
   auto batch = SymbolicSize{"batch"};
-  auto base_steps = SymbolicSize{"base_steps"};
-  auto ld = SymbolicSize{"ld"};
   auto device = SymbolicDevice{};
   TensorMatcher({grid, kRes, kW2TileBytes})  //
       .with_dtype<int8_t>()
@@ -721,22 +910,80 @@ inline void walk(
       .with_device(device)
       .ensure_alignment(16)
       .verify(w1f);
-  TensorMatcher({batch, base_steps, ld})  //
-      .with_dtype<bf16_t>()
-      .with_device(device)
-      .ensure_alignment(16)
-      .verify(base);
-  if (corrected.has_value()) {
+  int64_t base_steps_val = num_steps;
+  int64_t ld_val = valid_rows;
+  if (base.has_value()) {
+    auto base_steps = SymbolicSize{"base_steps"};
+    auto ld = SymbolicSize{"ld"};
     TensorMatcher({batch, base_steps, ld})  //
         .with_dtype<bf16_t>()
         .with_device(device)
         .ensure_alignment(16)
-        .verify(corrected.value());
+        .verify(base.value());
+    base_steps_val = base_steps.unwrap();
+    ld_val = ld.unwrap();
   }
   TensorMatcher({batch})  //
       .with_dtype<int64_t>()
       .with_device(device)
       .verify(anchor);
+  CHECK_HOST(corr_step_offset >= 0) << "markov walk: corr_step_offset must be non-negative";
+  int64_t corr_steps = base_steps_val;
+  if (corrected.has_value()) {
+    auto c_steps = SymbolicSize{"c_steps"};
+    auto c_ld = SymbolicSize{"c_ld"};
+    if (corrected_slots.has_value()) {
+      auto corr_cap = SymbolicSize{"corr_cap"};
+      TensorMatcher({corr_cap, c_steps, c_ld})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(corrected.value());
+    } else {
+      TensorMatcher({batch, c_steps, c_ld})  //
+          .with_dtype<bf16_t>()
+          .with_device(device)
+          .ensure_alignment(16)
+          .verify(corrected.value());
+    }
+    if (base.has_value()) {
+      CHECK_HOST(c_ld.unwrap() == ld_val)
+          << "markov walk: corrected stride " << c_ld.unwrap() << " != base stride " << ld_val;
+    } else {
+      ld_val = c_ld.unwrap();
+    }
+    corr_steps = c_steps.unwrap();
+    CHECK_HOST(corr_step_offset + num_steps <= corr_steps);
+  }
+  if (corrected_slots.has_value()) {
+    TensorMatcher({batch})  //
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(corrected_slots.value());
+  }
+  if (q_stats.has_value()) {
+    CHECK_HOST(q_part.has_value()) << "markov walk: q_part is required when q_stats is passed";
+    auto qs_cap = SymbolicSize{"qs_cap"};
+    auto qs_steps = SymbolicSize{"qs_steps"};
+    TensorMatcher({qs_cap, qs_steps, 2})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(q_stats.value());
+    if (!corrected_slots.has_value()) {
+      CHECK_HOST(qs_cap.unwrap() >= batch.unwrap());
+    }
+    if (!corrected.has_value()) {
+      corr_steps = qs_steps.unwrap();
+    } else {
+      CHECK_HOST(qs_steps.unwrap() == corr_steps);
+    }
+    CHECK_HOST(corr_step_offset + num_steps <= qs_steps.unwrap());
+    TensorMatcher({-1})  //
+        .with_dtype<float>()
+        .with_device(device)
+        .verify(q_part.value());
+    CHECK_HOST(q_part.value().size(0) >= num_steps * state_batch * grid.unwrap() * 2);
+  }
   TensorMatcher({batch})  //
       .with_dtype<float>()
       .with_device(device)
@@ -751,41 +998,57 @@ inline void walk(
       .ensure_alignment(128)
       .verify(state);
   const auto nb = batch.unwrap();
-  const auto state_steps = (state.size(0) - 16) / (2 * kStepWords);
+  CHECK_HOST(1 <= state_batch && state_batch <= kMaxBatch)
+      << "markov walk: state_batch " << state_batch << " outside [1, " << kMaxBatch << "]";
+  CHECK_HOST(1 <= nb && nb <= state_batch) << "markov walk: batch " << nb << " outside [1, " << state_batch << "]";
+  const int64_t step_words = state_batch * kPairWords;
+  const auto state_steps = (state.size(0) - 16) / (2 * step_words);
   CHECK_HOST(
       1 <= num_steps && num_steps <= state_steps && state_steps <= kMaxSteps &&
-      state.size(0) == 16 + 2 * kStepWords * state_steps)
-      << "markov walk: need int64 state [16 + " << 2 * kStepWords << " S] with 1 <= num_steps " << num_steps
+      state.size(0) == 16 + 2 * step_words * state_steps)
+      << "markov walk: need int64 state [16 + " << 2 * step_words << " S] with 1 <= num_steps " << num_steps
       << " <= S <= " << kMaxSteps;
-  CHECK_HOST(1 <= nb && nb <= kMaxBatch) << "markov walk: batch " << nb << " outside [1, " << kMaxBatch << "]";
-  CHECK_HOST(base_steps.unwrap() >= num_steps);
-  CHECK_HOST(valid_rows % 8 == 0 && 8 <= valid_rows && valid_rows <= std::min({ld.unwrap(), rows_pad, w1f.size(0)}))
+  CHECK_HOST(base_steps_val >= num_steps);
+  CHECK_HOST(valid_rows % 8 == 0 && 8 <= valid_rows && valid_rows <= std::min({ld_val, rows_pad, w1f.size(0)}))
       << "markov walk: vocab " << valid_rows << " must be a multiple of 8 within the base logits and the weights";
-  // 32-bit element offsets: every lane of the 32-request blocks forms (b kb + k) ld + row, dead lanes included
-  const auto lanes = kBlockRequests * ((nb + kBlockRequests - 1) / kBlockRequests);
-  CHECK_HOST(ld.unwrap() % 8 == 0 && lanes * base_steps.unwrap() * ld.unwrap() + rows_pad < (int64_t{1} << 31));
-  launch_cooperative<markov_walk_kernel<kTiles, kRes, kRing, kStreamMask>, sizeof(Layout)>(
-      device.unwrap(),
-      static_cast<uint32_t>(grid.unwrap()),
-      kCtaThreads,
-      sizeof(Layout),
-      static_cast<const uint8_t*>(w2_res.data_ptr()),
-      static_cast<const uint8_t*>(w2_str.data_ptr()),
-      static_cast<const float*>(row_scale.data_ptr()),
-      static_cast<const uint32_t*>(w1f.data_ptr()),
-      static_cast<const bf16_t*>(base.data_ptr()),
-      static_cast<const int64_t*>(anchor.data_ptr()),
-      static_cast<int64_t*>(tokens.data_ptr()),
-      corrected.has_value() ? static_cast<bf16_t*>(corrected.value().data_ptr()) : nullptr,
-      static_cast<uint64_t*>(state.data_ptr()),
-      static_cast<const float*>(temps.data_ptr()),
-      static_cast<int32_t>(nb),
-      static_cast<int32_t>(num_steps),
-      static_cast<int32_t>(state_steps),
-      static_cast<int32_t>(base_steps.unwrap()),
-      static_cast<int32_t>(ld.unwrap()),
-      static_cast<int32_t>(valid_rows),
-      static_cast<uint64_t>(seed));
+  CHECK_HOST(ld_val % 8 == 0);
+  auto launch_variant = [&]<bool kExt, typename LayoutT>() {
+    launch_cooperative<markov_walk_kernel<kTiles, kRes, kRing, kStreamMask, kUseMmaSync, kExt>, sizeof(LayoutT)>(
+        device.unwrap(),
+        static_cast<uint32_t>(grid.unwrap()),
+        kCtaThreads,
+        sizeof(LayoutT),
+        static_cast<const uint8_t*>(w2_res.data_ptr()),
+        static_cast<const uint8_t*>(w2_str.data_ptr()),
+        static_cast<const float*>(row_scale.data_ptr()),
+        static_cast<const uint32_t*>(w1f.data_ptr()),
+        base.has_value() ? static_cast<const bf16_t*>(base.value().data_ptr()) : nullptr,
+        static_cast<const int64_t*>(anchor.data_ptr()),
+        static_cast<int64_t*>(tokens.data_ptr()),
+        corrected.has_value() ? static_cast<bf16_t*>(corrected.value().data_ptr()) : nullptr,
+        corrected_slots.has_value() ? static_cast<const int64_t*>(corrected_slots.value().data_ptr()) : nullptr,
+        q_stats.has_value() ? static_cast<float*>(q_stats.value().data_ptr()) : nullptr,
+        q_part.has_value() ? static_cast<float*>(q_part.value().data_ptr()) : nullptr,
+        static_cast<uint64_t*>(state.data_ptr()),
+        static_cast<const float*>(temps.data_ptr()),
+        static_cast<int32_t>(nb),
+        static_cast<int32_t>(num_steps),
+        static_cast<int32_t>(state_steps),
+        static_cast<int32_t>(state_batch),
+        static_cast<int32_t>(base_steps_val),
+        static_cast<int32_t>(ld_val),
+        static_cast<int32_t>(corr_steps),
+        static_cast<int32_t>(corr_step_offset),
+        static_cast<int32_t>(valid_rows),
+        static_cast<uint64_t>(seed));
+  };
+  if constexpr (!kUseMmaSync) {
+    if (nb <= kLegacyBatch && !q_stats.has_value() && !corrected_slots.has_value()) {
+      launch_variant.template operator()<false, LayoutBase>();
+      return;
+    }
+  }
+  launch_variant.template operator()<true, LayoutExt>();
 }
 
 }  // namespace sglang::dspark_markov_walk
