@@ -3198,7 +3198,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--cp-decode-attn-mode`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select target decode/verify attention under prefill CP. <code>tp</code> slices attention weights; <code>dp</code> shards query rows with full heads and gathers projected outputs. DP requires single-node SM90 DeepSeek-V4.1, interleave CP, and replicated KV/index-K caches. DSpark draft attention remains TP. Unset preserves <code>--enable-cp-decode-attn-tp</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Omit to keep the default CP behavior for decode and verify. Use <code>tp</code> to shard attention weights or <code>dp</code> to split queries across ranks while keeping all heads per query. DP requires single-node SM90 DeepSeek-V4.1, interleave CP, and replicated KV and index-K caches. DSpark draft attention still uses TP in DP mode.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>tp</code>, <code>dp</code></td>
     </tr>

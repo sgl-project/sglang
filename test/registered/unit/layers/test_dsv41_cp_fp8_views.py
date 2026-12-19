@@ -1,10 +1,10 @@
 """FP8 cached weights must produce the same result under decode TP slicing."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from torch import nn
 
 from sglang.srt.layers.cp.cp_decode_attn_tp import CpDecodeAttnTpContext
 from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
@@ -23,22 +23,19 @@ class TestCPFP8Views(CustomTestCase):
         for cls, dim in ((ColumnParallelLinear, 0), (RowParallelLinear, 1)):
             outputs = []
             for rank in range(2):
-                layer = cls.__new__(cls)
-                nn.Module.__init__(layer)
-                layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+                layer = cls(8, 8, bias=False, parallel_group="replicated")
+                with torch.no_grad():
+                    layer.weight.copy_(weight)
                 layer._block_fp8_bf16_weight = weight.clone()
-                size_attr = (
-                    "input_size_per_partition" if dim else "output_size_per_partition"
+                parallel = SimpleNamespace(
+                    cp_decode_attn_mode="tp", attn_cp_rank=rank, attn_cp_size=2
                 )
-                setattr(layer, size_attr, 8)
-                layer.use_decode_attn_tp = False
-                ctx = object.__new__(CpDecodeAttnTpContext)
-                ctx.decode_tp_rank, ctx.decode_tp_size = rank, 2
-                ctx._slice_cache = {}
                 with (
+                    patch(f"{CTX}.get_parallel", return_value=parallel),
                     patch(f"{CTX}.is_cp_active", return_value=False),
                     patch(f"{CTX}.dsa_use_prefill_cp", return_value=False),
                 ):
+                    ctx = CpDecodeAttnTpContext()
                     with ctx.maybe_use_decode_attn_tp(None, [layer]):
                         local_x = x.chunk(2, dim=1)[rank] if dim else x
                         outputs.append(local_x @ layer._block_fp8_bf16_weight.T)

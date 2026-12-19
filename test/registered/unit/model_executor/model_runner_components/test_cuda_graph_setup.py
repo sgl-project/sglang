@@ -60,7 +60,7 @@ def test_cp_decode_dispatch_capture_buckets(
         tp_size=8,
         attn_cp_size=cp_size,
         enable_prefill_cp=cp_size > 1,
-        enable_cp_decode_attn_tp=dispatch,
+        cp_decode_attn_mode="tp" if dispatch else None,
         cp_strategy="interleave",
         device="cuda",
         enable_torch_compile=False,

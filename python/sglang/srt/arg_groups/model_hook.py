@@ -237,21 +237,13 @@ def handle_model_specific_adjustments(server_args: Any):
                     "with interleave CP, tp_size>1, dp_size=attn_dp_size=1, "
                     "and replicated KV/index-K caches"
                 )
-        # DP bypasses slicing only for target MQALayer forwards. Keep the
-        # established TP layout for DSpark draft attention.
-        declare_resolution(
-            server_args,
-            "_handle_model_specific_adjustments",
-            enable_cp_decode_attn_tp=True,
-        )
-    if cfg.enable_cp_decode_attn_tp:
         from sglang.srt.layers.cp.cp_decode_attn_tp import (
             CP_DECODE_ATTN_TP_SUPPORTED_ARCHS,
         )
 
         if model_arch not in CP_DECODE_ATTN_TP_SUPPORTED_ARCHS:
             raise ValueError(
-                "--enable-cp-decode-attn-tp is only supported for models "
+                "--cp-decode-attn-mode is only supported for models "
                 "whose attention linears are replicated across CP ranks "
                 f"(attn_tp_size=1). Got {model_arch}; supported: "
                 f"{sorted(CP_DECODE_ATTN_TP_SUPPORTED_ARCHS)}."

@@ -48,7 +48,7 @@ def can_defer_cp_decode_attn_tp() -> bool:
     """
     parallel = get_parallel()
     return (
-        parallel.enable_cp_decode_attn_tp
+        parallel.cp_decode_attn_mode == "tp"
         and parallel.enable_prefill_cp
         and parallel.attn_cp_size == parallel.tp_size
         and parallel.attn_cp_size > 1
@@ -82,11 +82,11 @@ def configure_cp_decode_attn_tp(linear, *, defer_all_reduce: bool = False) -> No
         raise ValueError(
             "CP decode attention TP deferral requires reduce_results=False"
         )
-    if get_parallel().enable_cp_decode_attn_tp and get_parallel().attn_cp_size > 1:
+    if get_parallel().cp_decode_attn_mode == "tp" and get_parallel().attn_cp_size > 1:
         linear._derived_weight_cache_error = (
             "Online weight updates are not supported with CP decode attention TP: "
             "cached weight/scale shards and captured CUDA graphs would retain old "
-            "weights. Restart without --enable-cp-decode-attn-tp to update weights."
+            "weights. Restart without --cp-decode-attn-mode to update weights."
         )
 
 
@@ -94,11 +94,12 @@ class CpDecodeAttnTpContext:
     """Slices replicated attention weights across CP ranks during decode."""
 
     def __init__(self):
-        enable_attn_tp = get_parallel().enable_cp_decode_attn_tp
-
-        if enable_attn_tp and get_parallel().attn_cp_size > 1:
-            self.decode_tp_rank = get_parallel().attn_cp_rank
-            self.decode_tp_size = get_parallel().attn_cp_size
+        parallel = get_parallel()
+        # With DP, only target decode/verify bypasses slicing. DSpark draft
+        # attention still needs the TP weight views.
+        if parallel.cp_decode_attn_mode in ("tp", "dp") and parallel.attn_cp_size > 1:
+            self.decode_tp_rank = parallel.attn_cp_rank
+            self.decode_tp_size = parallel.attn_cp_size
             logger.info("Enable CP decode attention TP")
         else:
             self.decode_tp_rank = None

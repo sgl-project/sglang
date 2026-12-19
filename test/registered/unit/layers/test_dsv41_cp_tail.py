@@ -24,6 +24,20 @@ INTERLEAVE = "sglang.srt.layers.cp.interleave"
 CP = "sglang.srt.layers.cp.utils"
 
 
+class _TailOutputHarness:
+    """Use the real CP gather and logits path with a small CPU projection."""
+
+    _get_dspark_prefill_tail = DeepseekV4ForCausalLM._get_dspark_prefill_tail
+    postprocess_cp_output = DeepseekV4ForCausalLM.postprocess_cp_output
+    _postprocess_output = DeepseekV4ForCausalLM._postprocess_output
+
+    def __init__(self, logits_processor, lm_head):
+        self.capture_aux_hidden_states = True
+        self.model = SimpleNamespace(late_layer_start=21)
+        self.logits_processor = logits_processor
+        self.lm_head = lm_head
+
+
 class TestDSV41CPTail(CustomTestCase):
     def test_tail_gather_preserves_dspark_global_indices_and_empty_ranks(self):
         cp_size = 8
@@ -51,9 +65,8 @@ class TestDSV41CPTail(CustomTestCase):
                 parallel = SimpleNamespace(
                     attn_cp_rank=rank, attn_cp_size=cp_size, attn_cp_group=None
                 )
-                backend = object.__new__(DeepseekV4AttnBackend)
                 with patch(f"{BACKEND}.get_parallel", return_value=parallel):
-                    layout = backend._late_layer_tail_cp_layout(
+                    layout = DeepseekV4AttnBackend._late_layer_tail_cp_layout(
                         batch, token_indices, lengths
                     )
                 meta = layout["cp_metadata"]
@@ -97,12 +110,7 @@ class TestDSV41CPTail(CustomTestCase):
                     )
 
                 head = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-                model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
-                torch.nn.Module.__init__(model)
-                model.capture_aux_hidden_states = True
-                model.model = SimpleNamespace(late_layer_start=21)
-                model.logits_processor = logits
-                model.lm_head = head
+                model = _TailOutputHarness(logits, head)
                 with (
                     patch(
                         f"{MODEL}.get_attn_backend",

@@ -10,10 +10,14 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
-    DSV4DecodeDPMetadata,
     DSV4Metadata,
+    DSV4PrefillCPDecodeDPMetadata,
 )
-from sglang.srt.layers.cp.cp_decode_attn_dp import CPDecodeQueryLayout
+from sglang.srt.layers.cp.cp_decode_attn_dp import (
+    CPDecodeQueryLayout,
+    cp_decode_query_layout,
+)
+from sglang.srt.layers.cp.cp_decode_attn_tp import CpDecodeAttnTpContext
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4 import MQALayer
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -23,13 +27,26 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+class _DecodeIndexerHarness:
+    """Exercise row selection and page writeback without a GPU model runner."""
+
+    forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
+    _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
+    low_ratio_prefill_graph = False
+    _low_ratio_index_topk = DeepseekV4AttnBackend._low_ratio_index_topk
+    _make_low_ratio_decode_indexer_inputs = (
+        DeepseekV4AttnBackend._make_low_ratio_decode_indexer_inputs
+    )
+    tail_source_kv_layer_id = None
+
+
 class _AttentionForwardHarness(MQALayer):
     """Exercise real forward dispatch with CPU stand-ins for GPU projections."""
 
     def __init__(self, *, is_dsv41, decode_dp):
         torch.nn.Module.__init__(self)
         self.is_dsv41 = is_dsv41
-        self.use_cp_decode_attn_dp = decode_dp
+        self.enable_decode_dp_for_prefill_cp = decode_dp
         self.alt_streams = None
         self.compress_ratio = 4
         self.q_head_norm = True
@@ -42,7 +59,7 @@ class _AttentionForwardHarness(MQALayer):
     def _forward_prepare(self, x, *args, **kwargs):
         return x.unsqueeze(1), None
 
-    def _forward_prepare_decode_dp(
+    def _forward_prepare_decode_dp_for_prefill_cp(
         self, x, positions, forward_batch, attn_backend, layout, q_out, x_quant
     ):
         return layout.select(x).unsqueeze(1), None
@@ -55,6 +72,34 @@ class _AttentionForwardHarness(MQALayer):
 
 
 class TestCPDecodeDP(CustomTestCase):
+    def test_decode_modes_and_draft_tp(self):
+        with get_context().override_server_args(
+            device="cuda",
+            tp_size=4,
+            attn_cp_size=4,
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+        ):
+            for mode in (None, "tp", "dp"):
+                with (
+                    self.subTest(mode=mode),
+                    get_parallel().override(cp_decode_attn_mode=mode, attn_cp_rank=1),
+                ):
+                    # DSpark uses TP views even when target queries use DP.
+                    self.assertEqual(
+                        CpDecodeAttnTpContext().is_enabled, mode is not None
+                    )
+                    for phase in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+                        fb = SimpleNamespace(forward_mode=phase)
+                        layout = cp_decode_query_layout(fb, 7)
+                        expected = (
+                            CPDecodeQueryLayout(7, 1, 4) if mode == "dp" else None
+                        )
+                        self.assertEqual(layout, expected)
+                    for phase in (ForwardMode.EXTEND, ForwardMode.DRAFT_EXTEND_V2):
+                        fb = SimpleNamespace(forward_mode=phase)
+                        self.assertIsNone(cp_decode_query_layout(fb, 7))
+
     def test_projected_index_queries_follow_page_and_output_row_ownership(self):
         """Hoisted queries must not score another rank's pages or overwrite its IDs."""
         with get_context().override_server_args(
@@ -90,11 +135,8 @@ class TestCPDecodeDP(CustomTestCase):
                                     page_table=(pos + 200)[:, None],
                                     compressed_seq_lens=pos + 300,
                                 )
-                                backend = object.__new__(DeepseekV4AttnBackend)
-                                backend.use_cp_decode_attn_dp = dp
-                                backend.tail_source_kv_layer_id = None
-                                backend.low_ratios = (1,)
-                                backend.prefill_candidates = None
+                                backend = _DecodeIndexerHarness()
+                                backend.enable_decode_dp_for_prefill_cp = dp
                                 backend.forward_metadata = SimpleNamespace(
                                     low_ratio_req_indices=pos + 1000,
                                     low_ratio_pos_i64=pos,
@@ -265,8 +307,7 @@ class TestCPDecodeDP(CustomTestCase):
                 torch.testing.assert_close(output, x * 2)
 
     def test_tp_attention_skips_query_dp_layout_and_configuration(self):
-        layer = MQALayer.__new__(MQALayer)
-        torch.nn.Module.__init__(layer)
+        layer = _AttentionForwardHarness(is_dsv41=True, decode_dp=False)
         x = torch.arange(6).view(2, 3)
         metadata = DSV4Metadata(None, None, real_num_tokens=1)
         layer._forward_real_rows = lambda x, *args, **kwargs: x[:1]
@@ -302,7 +343,7 @@ class TestCPDecodeDP(CustomTestCase):
         )
         plain = DSV4Metadata(core, None)
         self.assertFalse(hasattr(plain, "decode_dp_flashmla_metadata"))
-        dp = DSV4DecodeDPMetadata(core, None)
+        dp = DSV4PrefillCPDecodeDPMetadata(core, None)
         dp.decode_dp_flashmla_metadata[1] = object()
         dp.copy_(plain)
         self.assertEqual(dp.decode_dp_flashmla_metadata, {})

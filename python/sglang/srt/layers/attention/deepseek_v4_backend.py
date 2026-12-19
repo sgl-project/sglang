@@ -1283,7 +1283,7 @@ class DSV4Metadata:
 
 
 @dataclass
-class DSV4DecodeDPMetadata(DSV4Metadata):
+class DSV4PrefillCPDecodeDPMetadata(DSV4Metadata):
     # Full-query and query-DP shapes must never share FlashMLA schedules.
     decode_dp_flashmla_metadata: dict = field(default_factory=dict, repr=False)
 
@@ -1365,7 +1365,7 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
-    use_cp_decode_attn_dp: bool = False
+    enable_decode_dp_for_prefill_cp: bool = False
     metadata_type = DSV4Metadata
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
@@ -1388,12 +1388,12 @@ class DeepseekV4AttnBackend(
     ):
         super().__init__()
         self.model_runner = model_runner
-        self.use_cp_decode_attn_dp = (
+        self.enable_decode_dp_for_prefill_cp = (
             not model_runner.is_draft_worker
             and getattr(get_parallel(), "cp_decode_attn_mode", None) == "dp"
         )
-        if self.use_cp_decode_attn_dp:
-            self.metadata_type = DSV4DecodeDPMetadata
+        if self.enable_decode_dp_for_prefill_cp:
+            self.metadata_type = DSV4PrefillCPDecodeDPMetadata
         self.encoder_replay = False
         self.encoder_row_floor = None
         self.device = torch.device(model_runner.device)
@@ -2184,8 +2184,8 @@ class DeepseekV4AttnBackend(
             metadata.low_ratio_index_plans = {}
         return metadata
 
+    @staticmethod
     def _late_layer_tail_cp_layout(
-        self,
         forward_batch: ForwardBatch,
         token_indices: torch.Tensor,
         tail_lens: torch.Tensor,
@@ -3618,7 +3618,7 @@ class DeepseekV4AttnBackend(
         if isinstance(metadata, DSV4Metadata) and isinstance(
             metadata.core_attn_metadata, DSV4AttnMetadata
         ):
-            if self.use_cp_decode_attn_dp:
+            if self.enable_decode_dp_for_prefill_cp:
                 metadata.decode_dp_flashmla_metadata.clear()
             core = metadata.core_attn_metadata
             core.c0_flashmla_metadata = _create_flashmla_metadata()
@@ -3748,7 +3748,7 @@ class DeepseekV4AttnBackend(
         if run_indexer and layer.indexer is not None:
             layout = (
                 cp_decode_query_layout(forward_batch, x.shape[0])
-                if self.use_cp_decode_attn_dp
+                if self.enable_decode_dp_for_prefill_cp
                 else None
             )
             if layout is None:

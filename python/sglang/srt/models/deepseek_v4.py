@@ -1018,7 +1018,7 @@ class MqaAttentionBase(nn.Module):
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
     use_mega_attention: bool = False
-    use_cp_decode_attn_dp: bool = False
+    enable_decode_dp_for_prefill_cp: bool = False
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
@@ -1041,7 +1041,7 @@ class MqaAttentionBase(nn.Module):
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
-        self.use_cp_decode_attn_dp = (
+        self.enable_decode_dp_for_prefill_cp = (
             isinstance(self, MQALayer)
             and getattr(get_parallel(), "cp_decode_attn_mode", None) == "dp"
         )
@@ -1428,7 +1428,7 @@ class MqaAttentionBase(nn.Module):
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):
-        if self.use_cp_decode_attn_dp and (
+        if self.enable_decode_dp_for_prefill_cp and (
             forward_batch.forward_mode.is_decode()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -2763,7 +2763,7 @@ class MQALayer(MqaAttentionBase):
             return mhc.AttnOutput(pad_with_zero_rows(out.partial, x.shape[0]))
         return pad_with_zero_rows(out, x.shape[0])
 
-    def _forward_prepare_decode_dp(
+    def _forward_prepare_decode_dp_for_prefill_cp(
         self, x, positions, forward_batch, attn_backend, layout, q_out, x_quant
     ):
         """Replicate KV updates; project only this rank's full-head queries."""
@@ -2799,12 +2799,15 @@ class MQALayer(MqaAttentionBase):
             return x
 
         attn_backend = get_attn_backend()
-        decode_dp = (
+        query_layout = (
             cp_decode_query_layout(forward_batch, x.shape[0])
-            if self.use_cp_decode_attn_dp
+            if self.enable_decode_dp_for_prefill_cp
             else None
         )
-        query_rows = decode_dp.local_rows if decode_dp is not None else x.shape[0]
+        enable_decode_dp_for_prefill_cp = query_layout is not None
+        query_rows = (
+            query_layout.local_rows if enable_decode_dp_for_prefill_cp else x.shape[0]
+        )
         if TYPE_CHECKING:
             assert isinstance(
                 attn_backend,
@@ -2873,7 +2876,7 @@ class MQALayer(MqaAttentionBase):
         )
 
         unified = is_unified_kv_triton()
-        if decode_dp is not None and (unified or self.use_mega_attention):
+        if enable_decode_dp_for_prefill_cp and (unified or self.use_mega_attention):
             raise NotImplementedError(
                 "CP decode DP requires the regular FlashMLA cache path"
             )
@@ -2957,7 +2960,9 @@ class MQALayer(MqaAttentionBase):
                 # padded shape. attn_sink is sliced to this rank and padded to match.
                 if self.is_dsv41:
                     # V4.1 kernels read all padded heads, so the padding must be zero.
-                    query_x = decode_dp.select(x) if decode_dp is not None else x
+                    query_x = (
+                        query_layout.select(x) if enable_decode_dp_for_prefill_cp else x
+                    )
                     q_padded = self._zero_padded_q(
                         query_x, kernel_num_heads, attn_backend
                     )
@@ -2973,11 +2978,11 @@ class MQALayer(MqaAttentionBase):
         attn_sink = self._local_attn_sink(kernel_num_heads)
 
         q_rope_freqs = None
-        if decode_dp is not None:
-            q, kv = self._forward_prepare_decode_dp(
-                x, positions, forward_batch, attn_backend, decode_dp, q_out, x_quant
+        if enable_decode_dp_for_prefill_cp:
+            q, kv = self._forward_prepare_decode_dp_for_prefill_cp(
+                x, positions, forward_batch, attn_backend, query_layout, q_out, x_quant
             )
-            positions = decode_dp.select(positions)
+            positions = query_layout.select(positions)
         elif enable_multi_stream:
             # Multi-stream path always fuses cache write into the K kernel,
             # so the bf16 KV intermediate is gone.
@@ -3128,8 +3133,8 @@ class MQALayer(MqaAttentionBase):
                 attn_kwargs = {} if inv_rope is None else {"inv_rope": inv_rope}
                 if q_rope_freqs is not None:
                     attn_kwargs["q_rope_freqs"] = q_rope_freqs
-                if decode_dp is not None:
-                    attn_kwargs["query_layout"] = decode_dp
+                if enable_decode_dp_for_prefill_cp:
+                    attn_kwargs["query_layout"] = query_layout
                 o = attn_backend.forward(
                     q=attn_q,
                     k=attn_k,
@@ -3150,7 +3155,11 @@ class MQALayer(MqaAttentionBase):
             wo_a_quant_freqs=wo_a_quant_freqs,
         )
         projected = self._project_wo_b(o, defer_all_reduce)
-        return decode_dp.gather(projected) if decode_dp is not None else projected
+        return (
+            query_layout.gather(projected)
+            if enable_decode_dp_for_prefill_cp
+            else projected
+        )
 
     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
         if wo_a_quant_freqs is not None:
