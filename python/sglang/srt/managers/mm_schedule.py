@@ -206,7 +206,7 @@ class PrefetchedEmbeddingFunc(ABC):
 
     @abstractmethod
     def holds_for(self, rid: Optional[str], item_key: Optional[bytes]) -> bool:
-        """Whether the item is held for request ``rid`` until that request finishes."""
+        """Whether the item stays available until ``rid`` finishes."""
 
 
 def _prefetched_source(
@@ -343,10 +343,10 @@ def _slice_item_chunk(
 
 
 class _PrefillRows(msgspec.Struct, frozen=True):
-    result: EmbeddingResult  # the rows from first_row on
-    first_row: int = 0
+    result: EmbeddingResult
+    first_row: int = 0  # offset in the original embedding
     next_token: int = 0  # first prompt position these rows can still serve
-    is_copy: bool = False  # a copy made here, not the encoder's or the cache's tensor
+    is_copy: bool = False  # privately owned slice
 
 
 # Requests with identical media can advance through the prompt independently.
@@ -403,10 +403,10 @@ def _keep_prefill_rows(
     result, first_row, is_copy = rows.result, rows.first_row, rows.is_copy
     read = end_row - first_row
     if is_copy:
-        # Re-copy once half is read, so kept rows stay within 2x the unread ones.
+        # Bound storage to twice the unread rows.
         renew = 2 * read >= _embedding_token_count(result.embedding)
     else:
-        # Only the cache's own tensor is safe to keep by reference.
+        # The encoder may reuse its output buffer.
         cached = embedding_cache.peek(cache_hash)
         renew = cached is None or cached.embedding is not result.embedding
     if renew:
@@ -428,11 +428,9 @@ def _item_rows_key(
     chunk_end: int,
     prefetched: Optional[PrefetchedEmbeddingFunc],
 ) -> Optional[tuple]:
-    # Only an item that a chunk boundary cuts has rows to find or keep.
     if item.offsets[0][0] >= chunk_start and item.offsets[-1][1] < chunk_end:
         return None
-    # A page held for this request is read from the prefetch in every chunk;
-    # one held for another request can be released before the next chunk.
+    # Another request's prefetched page can disappear between chunks.
     if prefetched is not None and prefetched.holds_for(owner, item.cache_key):
         return None
     return _rows_key(owner=owner, kind="item", items=[item], offsets=item.offsets)
@@ -532,7 +530,7 @@ def _get_chunked_embedding_full(
         )
         if embedding_cache.set(embedding_items_hash, embedding_per_req):
             cached = embedding_cache.peek(embedding_items_hash)
-            # set() may store a clone; reading the cache's tensor avoids a second copy.
+            # Reuse the cache clone to avoid a second copy.
             if cached.embedding.shape == embedding_per_req.embedding.shape:
                 embedding_per_req = cached
 
@@ -581,7 +579,6 @@ class PerImageRequestInfo:
     extend_prefix_len: int
     extend_seq_len: int
     owner: Optional[str] = None
-    # (item, token count, rows key, kept rows) for each item the chunk overlaps.
     overlapping: List[
         Tuple[MultimodalDataItem, int, Optional[tuple], Optional[_PrefillRows]]
     ] = field(default_factory=list)
@@ -809,10 +806,7 @@ def _assemble_per_image_chunk(
     req_info: PerImageRequestInfo,
     hash_to_embedding: Dict[Tuple[bytes, int], torch.Tensor],
 ) -> List[torch.Tensor]:
-    """
-    Return ordered item slices for one request from pre-computed embeddings.
-    All overlapping items must already be in hash_to_embedding or have kept rows.
-    """
+    """Assemble slices in request order from kept rows and batched embeddings."""
     return [
         _item_prefill_chunk(
             item=item,
@@ -1532,8 +1526,7 @@ def get_embedding_and_mask(
         prefix_length: Prefix lengths for each request
         extend_length: Sequence lengths for each request
         items_offset_list: List of offset ranges for multimodal items in each request
-        owner_rids: Request ids in request order, if known; only then are the rows
-            a chunk end cuts off held for the owner's next chunk
+        owner_rids: Request IDs in batch order. Required to retain rows across chunks.
 
     Returns:
         A tuple containing:

@@ -29,9 +29,8 @@ from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalSta
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import cuda_vmm as vmm
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
-from sglang.srt.runtime_context import get_context, get_parallel, publish, reset_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
@@ -404,34 +403,20 @@ def test_release_features_keeps_cleanup_error_request_local():
     assert item.feature is None
 
 
-@pytest.fixture
-def kept_rows():
-    mm_schedule.drop_held_video_tails()
-    yield mm_schedule._prefill_rows
-    mm_schedule.drop_held_video_tails()
+def test_dllm_abort_drops_only_the_aborted_rows(monkeypatch):
+    with get_context().override_server_args():
+        req = Req("dllm-video", "", [1], SamplingParams())
+        survivor = Req("dllm-other", "", [1], SamplingParams())
+        scheduler = _queued_scheduler(None)
+        scheduler.dllm_config = object()
+        scheduler.dllm_manager = DllmManager(
+            dllm_config=None, abort=scheduler._abort_dllm_req
+        )
+        move([req, survivor], scheduler.dllm_manager.waiting_queue)
+        kept_rows = {r.rid: {("item",): object()} for r in (req, survivor)}
+        monkeypatch.setattr(mm_schedule, "_prefill_rows", kept_rows)
 
-
-@pytest.fixture
-def published_server_args():
-    publish(ServerArgs(model_path="dummy"), role="test")
-    yield
-    reset_context()
-
-
-def test_dllm_abort_drops_only_the_aborted_rows(published_server_args, kept_rows):
-    # Other dLLM contexts stay part-way prefilled; only the aborted one's rows go.
-    req = Req("dllm-video", "", [1], SamplingParams())
-    survivor = Req("dllm-other", "", [1], SamplingParams())
-    scheduler = _queued_scheduler(None)
-    scheduler.dllm_config = object()
-    scheduler.dllm_manager = DllmManager(
-        dllm_config=None, abort=scheduler._abort_dllm_req
-    )
-    move([req, survivor], scheduler.dllm_manager.waiting_queue)
-    kept_rows[req.rid] = {("item",): object()}
-    kept_rows[survivor.rid] = {("item",): object()}
-
-    scheduler.abort_request(AbortReq(rid=req.rid))
+        scheduler.abort_request(AbortReq(rid=req.rid))
 
     assert list(scheduler.dllm_manager.waiting_queue) == [survivor]
     assert set(kept_rows) == {survivor.rid}
