@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import sys
 from pathlib import Path
 
@@ -10,17 +9,8 @@ import torch
 from PIL import Image
 
 from sglang.multimodal_gen import DiffGenerator
-from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-diffusion", runner_config="1-gpu-large")
-
-pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
-    pytest.mark.skipif(
-        os.environ.get("DIFFUSION_PARTITION_ID", "0") != "0",
-        reason="model smoke runs on diffusion partition 0",
-    ),
-]
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 @pytest.fixture(scope="module")
