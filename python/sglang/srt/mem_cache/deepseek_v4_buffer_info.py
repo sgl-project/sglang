@@ -30,6 +30,7 @@ class DSV4PagedBufferInfo(msgspec.Struct, frozen=True, kw_only=True):
         "index_fused",
         "index_fp4",
         "pa_nd",
+        "mxfp4_row368",
     ]
 
     @classmethod

@@ -31,6 +31,7 @@ struct Compress1DecodeParams {
   const void* __restrict__ positions;      // [num_tokens] PosT
   const void* __restrict__ out_loc;        // [num_tokens] LocT compressed slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
+  bf16_t* __restrict__ finished_output;    // optional [num_tokens, kHeadDim], before persistent KV quantization
   float eps;
 };
 
@@ -54,7 +55,8 @@ template <
     typename PosT,
     typename LocT,
     deepseek_v4::KVLayout kLayout,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kNativeOutput>
 __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
     const __grid_constant__ Compress1DecodeParams params) {
   using namespace device;
@@ -186,6 +188,19 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
     }
   }
 
+  if constexpr (kNativeOutput) {
+    // Preserve the original source math, including the intrinsic per-16
+    // E4M3/E2M1 round-trip. The persistent native quantizer consumes these
+    // finished BF16 values; no legacy FP8/FP4 cache is allocated or touched.
+    bf16_vec_t finished;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecSize / 2; ++j) {
+      finished[j] = cast<bf16x2_t>(fp32x2_t{data[j * 2 + 0], data[j * 2 + 1]});
+    }
+    finished.store(params.finished_output + row * kHeadDim, tx);
+    return;
+  }
+
   // A padded CUDA-graph row carries `out_loc == 0`, the reserved dummy slot, and must publish
   // nothing: at ratio 1 the compressed slot is the FULL slot, so there is no other marker to read.
   if (out_loc <= 0) return;
@@ -226,7 +241,13 @@ __global__ __launch_bounds__(kHeadDim / kC1VecSize) void flash_c1_decode_kernel(
 }
 
 /// \brief Host side of `flash_c1_decode_kernel`.
-template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, deepseek_v4::KVLayout kLayout, bool kUsePDL>
+template <
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    uint32_t kPageSize,
+    deepseek_v4::KVLayout kLayout,
+    bool kUsePDL,
+    bool kNativeOutput = false>
 struct FlashCompress1Kernel {
   static constexpr int32_t kPageBits = std::bit_width(kPageSize) - 1;
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
@@ -235,9 +256,11 @@ struct FlashCompress1Kernel {
   static_assert(std::has_single_bit(kPageSize), "the page/slot split needs a power-of-two page");
   static_assert(kBlockSize % device::kWarpThreads == 0 && kBlockSize <= 1024);
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584ll * kPageSize, 576) * 576);
+  static_assert(!kNativeOutput || kLayout == deepseek_v4::KVLayout::V4);
 
   template <typename PosT, typename LocT>
-  static constexpr auto kernel = flash_c1_decode_kernel<kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL>;
+  static constexpr auto kernel =
+      flash_c1_decode_kernel<kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL, kNativeOutput>;
 
   /// \brief The (`positions`, `out_loc`) dtype pair, resolved at run time.
   static auto select(const bool pos_i32, const bool loc_i32) {
@@ -285,7 +308,11 @@ struct FlashCompress1Kernel {
     TensorMatcher({N}).with_dtype<int32_t, int64_t>(loc_dtype).with_device(device_).verify(out_loc);
     // The pool allocates the buffer as uint8 and hands it out viewed as its fp8
     // dtype (`get_extra_key_buffer`); both are one byte per element.
-    TensorMatcher({-1, kPageBytes}).with_dtype<uint8_t, fp8_e4m3_t>().with_device(device_).verify(kvcache);
+    if constexpr (kNativeOutput) {
+      TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kvcache);
+    } else {
+      TensorMatcher({-1, kPageBytes}).with_dtype<uint8_t, fp8_e4m3_t>().with_device(device_).verify(kvcache);
+    }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -297,7 +324,8 @@ struct FlashCompress1Kernel {
         .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
         .positions = positions.data_ptr(),
         .out_loc = out_loc.data_ptr(),
-        .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
+        .kvcache = kNativeOutput ? nullptr : static_cast<uint8_t*>(kvcache.data_ptr()),
+        .finished_output = kNativeOutput ? static_cast<bf16_t*>(kvcache.data_ptr()) : nullptr,
         .eps = eps,
     };
     const auto k = select(pos_dtype.is_type<int32_t>(), loc_dtype.is_type<int32_t>());
