@@ -25,6 +25,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -172,6 +173,30 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
             "declares DeepEP support; use --moe-a2a-backend none, megamoe, or "
             "mori for this draft."
         )
+
+
+def _draft_graph_pool_scope(
+    *,
+    device: str,
+    capture_decode_cuda_graph: bool,
+    verify_mode: str,
+    draft_model_runner: "ModelRunner",
+    target_model_runner: "ModelRunner",
+):
+    if (
+        device == "npu"
+        and capture_decode_cuda_graph
+        and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
+        and verify_mode == "static"
+    ):
+        # Only the matching draft may borrow this target's scratch.
+        return get_forward().scoped(
+            npu_dspark_graph_pair=(
+                draft_model_runner,
+                target_model_runner.decode_cuda_graph_runner,
+            )
+        )
+    return nullcontext()
 
 
 class DSparkWorkerV2(BaseSpecWorker):
@@ -794,9 +819,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            self._draft_worker.init_cuda_graphs(
-                capture_decode_cuda_graph=capture_decode_cuda_graph
-            )
+            with _draft_graph_pool_scope(
+                device=self.device,
+                capture_decode_cuda_graph=capture_decode_cuda_graph,
+                verify_mode=self._verify_planner.mode_value,
+                draft_model_runner=self.draft_model_runner,
+                target_model_runner=self.model_runner,
+            ):
+                self._draft_worker.init_cuda_graphs(
+                    capture_decode_cuda_graph=capture_decode_cuda_graph
+                )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(

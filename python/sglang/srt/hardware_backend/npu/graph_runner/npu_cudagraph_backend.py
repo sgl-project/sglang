@@ -35,7 +35,7 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -47,6 +47,18 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+class _DSparkReplayOrder:
+    """The worker submits both graphs serially, possibly on different streams."""
+
+    def __init__(self):
+        self.last_stream = None
+
+    def enter(self, stream):
+        if self.last_stream is not None and stream != self.last_stream:
+            stream.wait_stream(self.last_stream)
+        self.last_stream = stream
 
 
 class NPUCudaGraphBackend(BaseGraphBackend):
@@ -64,6 +76,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
+        self._replay_order: _DSparkReplayOrder | None = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
         self._tp_group = get_parallel().tp_group
@@ -397,14 +410,54 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         )
         return profile_context
 
+    def _select_capture_pool(self, stream):
+        pair = get_forward().npu_dspark_graph_pair
+        if pair is not None:
+            draft, target_runner = pair
+            target = getattr(target_runner, "backend", None)
+            if (
+                self._decode_runner.model_runner is draft
+                and draft.is_draft_worker
+                and self._decode_runner.capture_forward_mode.is_target_verify()
+                and isinstance(target, NPUCudaGraphBackend)
+                and target._pool is not None
+                and target._device_id == self._device_id
+                and target_runner.stream == stream
+                and target_runner.capture_forward_mode.is_target_verify()
+                and not self._uses_memory_saver()
+                and not target._uses_memory_saver()
+            ):
+                # Draft hidden states are consumed before target replay. Values
+                # needed for acceptance live in the sampler's persistent buffers.
+                if target._replay_order is None:
+                    target._replay_order = _DSparkReplayOrder()
+                self._replay_order = target._replay_order
+                logger.info("DSpark draft shares the target NPU graph pool.")
+                return target._pool
+            logger.warning("DSpark NPU graph pool incompatible, using a private pool.")
+        return self._device_module.graph_pool_handle()
+
+    def _uses_memory_saver(self) -> bool:
+        return (
+            self._memory_saver_adapter is not None
+            and self._memory_saver_adapter.enabled
+        )
+
     @contextmanager
     def capture_session(self, stream):
-        if self._pool is None:
-            self._pool = self._device_module.graph_pool_handle()
-        set_graph_pool_id(self._pool)
-        self._capture_stream = stream
+        # A failed session may have replaced some previously captured shapes.
+        graphs, outputs = self._graphs.copy(), self._outputs.copy()
+        pool, replay_order = self._pool, self._replay_order
         try:
+            if self._pool is None:
+                self._pool = self._select_capture_pool(stream)
+            set_graph_pool_id(self._pool)
+            self._capture_stream = stream
             yield
+        except BaseException:
+            self._graphs, self._outputs = graphs, outputs
+            self._pool, self._replay_order = pool, replay_order
+            raise
         finally:
             self._capture_stream = None
 
@@ -447,10 +500,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         graph = torch.npu.NPUGraph()
 
         graph_ctx: Callable[..., AbstractContextManager]
-        if (
-            self._memory_saver_adapter is not None
-            and self._memory_saver_adapter.enabled
-        ):
+        if self._uses_memory_saver():
             graph_ctx = partial(
                 self._memory_saver_adapter.cuda_graph,
                 tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
@@ -474,6 +524,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
     @contextmanager
     def replay_session(self):
+        if self._replay_order is not None:
+            self._replay_order.enter(self._device_module.current_stream())
         yield
 
     def replay(
@@ -615,4 +667,5 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._graphs.clear()
         self._outputs.clear()
         self._pool = None
+        self._replay_order = None
         self._decode_runner = None
