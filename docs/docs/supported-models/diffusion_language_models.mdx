@@ -16,6 +16,12 @@ python3 -m sglang.launch_server \
   --port 30000
 ```
 
+## Request concurrency
+
+When you omit `--max-running-requests`, SGLang estimates a concurrency limit at startup from the profiled KV cache capacity and the GPU memory reserved for execution. The estimate budgets a full context per request and allows up to half the execution reserve for FP32 block logits and softmax. The request pool and prefill token budget also bound the limit.
+
+The scheduler and decode CUDA graph capture use the same limit. This estimate does not change with live traffic. For short prompts you can tune `--max-running-requests` explicitly. Set it to `1` to serve one request at a time.
+
 ## First-Done-First-Out (FDFO) Scheduling
 
 FDFO scheduling is **enabled by default**: each request leaves the batch as soon as its block is resolved, instead of advancing in lockstep where fast-converging requests must wait for slow long-tail requests before leaving the batch (head-of-line blocking). This improves throughput and is orthogonal to `--dllm-algorithm`, so it works with any dLLM algorithm. For algorithms that support synchronous scheduling, pass `--no-dllm-fdfo` to use lockstep scheduling:

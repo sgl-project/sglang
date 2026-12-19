@@ -315,6 +315,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
             ):
                 sched = SimpleNamespace(
                     server_args=SimpleNamespace(),
+                    max_running_requests=1,
                     max_req_len=max_req_len,
                     max_req_input_len=max_req_input_len,
                     _abort_dllm_req=lambda req: None,

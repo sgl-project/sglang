@@ -1211,6 +1211,32 @@ class ModelRunner:
             expert_slots.size(result.max_total_num_tokens)
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
+        if (
+            get_exec().dllm.dllm_algorithm is not None
+            and get_schedule().max_running_requests is None
+        ):
+            # Resolve once after KV profiling, before sizing eager and graph
+            # buffers. The scheduler receives this same per-worker limit.
+            dllm = DllmConfig.from_server_args(self.server_args)
+            workspace_gib = self.pre_model_load_memory * (
+                1 - get_schedule().mem_fraction_static
+            )
+            self.max_running_requests = min(
+                self.max_running_requests,
+                dllm.default_running_requests(
+                    token_capacity=self.max_total_num_tokens,
+                    context_len=self.model_config.context_len,
+                    vocab_size=self.model_config.vocab_size,
+                    workspace_bytes=int(workspace_gib * (1 << 30)),
+                    max_prefill_tokens=get_schedule().max_prefill_tokens,
+                ),
+            )
+            logger.info(
+                "dLLM auto max_running_requests=%d (KV tokens=%d, workspace=%.2f GiB)",
+                self.max_running_requests,
+                self.max_total_num_tokens,
+                workspace_gib,
+            )
         self.req_to_token_pool = result.req_to_token_pool
         self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
