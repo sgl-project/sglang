@@ -2136,12 +2136,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
     @staticmethod
     def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
-        """Whether the output opened the answer that the template's grammar
-        admits instead of calls, after which no text is a call."""
-        return (
-            reasoning_parser is not None
-            and isinstance(reasoning_parser.detector, ResponseTemplateReasoningDetector)
-            and reasoning_parser.detector.answer_started
+        """Once the parser opens a final answer, its text cannot be a tool call."""
+        return reasoning_parser is not None and getattr(
+            reasoning_parser.detector, "answer_started", False
         )
 
     def _inline_think_tokens(self) -> tuple[str, str]:

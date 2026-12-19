@@ -2168,6 +2168,26 @@ class ServingChatTestCase(CustomTestCase):
                         (reasoning, content, finishes), (thought, "", ["tool_calls"])
                     )
 
+    def test_gpt_oss_final_tool_example_stays_content(self):
+        """A call example in the final answer must not become a tool call."""
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "gpt-oss"
+        example = (
+            "<|channel|>commentary to=functions.get_weather"
+            '<|constrain|>json<|message|>{"city":"Paris"}<|call|>'
+        )
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                adapted, request = self._convert_rendered_as(
+                    "<|start|>assistant", stream=stream, tools=[_WEATHER_TOOL]
+                )
+                output = self._stopped_on_token(
+                    f"<|channel|>final<|message|>{example}<|return|>", 200002
+                )
+                self.assertEqual(
+                    self._chat_outcome(adapted, request, output),
+                    ([], "", example, ["stop"]),
+                )
+
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"

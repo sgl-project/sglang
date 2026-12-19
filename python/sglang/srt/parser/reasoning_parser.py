@@ -41,7 +41,7 @@ from sglang.srt.parser.answer_frame import (
     MuseAnswerFrame,
 )
 from sglang.srt.parser.beam import BeamReasoningDetector
-from sglang.srt.parser.harmony_parser import HarmonyParser
+from sglang.srt.parser.harmony_parser import Event, HarmonyParser, prefix_hold
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_INVOKE_TOOL_TEXT,
@@ -1298,51 +1298,40 @@ class GptOssDetector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
         self.parser = HarmonyParser()
+        self.answer_started = False
+
+    def _parse_events(self, events: list[Event]) -> StreamingParseResult:
+        reasoning, normal = [], []
+        for event in events:
+            if event.event_type == "reasoning":
+                reasoning.append(event.content)
+            elif event.event_type == "normal":
+                self.answer_started |= event.is_final
+                normal.append(event.content)
+            elif event.event_type == "tool_call":
+                normal.append(event.raw_text or event.content)
+        return StreamingParseResult(
+            normal_text="".join(normal), reasoning_text="".join(reasoning)
+        )
 
     def detect_and_parse(self, text: str) -> StreamingParseResult:
-        events = self.parser.parse(text)
-        # Flush the buffer for one-shot parsing
-        events += self.parser.parse("")
-
-        reasoning_text = "".join(
-            [e.content for e in events if e.event_type == "reasoning"]
-        )
-        normal_parts = []
-        for e in events:
-            if e.event_type == "normal":
-                normal_parts.append(e.content)
-            elif e.event_type == "tool_call":
-                # Use raw_text to preserve structural markers for function call detector
-                normal_parts.append(e.raw_text if e.raw_text else e.content)
-        normal_text = "".join(normal_parts)
-        # Tool call events preserve raw text with structural markers
-
-        return self._maybe_apply_force_nonempty_content(
-            StreamingParseResult(
-                normal_text=normal_text,
-                reasoning_text=reasoning_text,
-            )
-        )
+        events = self.parser.parse(text) + self.parser.parse("")
+        return self._maybe_apply_force_nonempty_content(self._parse_events(events))
 
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
-        events = self.parser.parse(new_text)
-
-        reasoning_text = "".join(
-            [e.content for e in events if e.event_type == "reasoning"]
-        )
-        normal_parts = []
-        for e in events:
-            if e.event_type == "normal":
-                normal_parts.append(e.content)
-            elif e.event_type == "tool_call":
-                # Use raw_text to preserve structural markers for function call detector
-                normal_parts.append(e.raw_text if e.raw_text else e.content)
-        normal_text = "".join(normal_parts)
-
-        return StreamingParseResult(
-            normal_text=normal_text,
-            reasoning_text=reasoning_text,
-        )
+        # Once final opens, even a complete call example is answer text.
+        if self.answer_started:
+            result = StreamingParseResult(
+                normal_text=(self._buffer + new_text).removesuffix("<|return|>")
+            )
+        else:
+            result = self._parse_events(self.parser.parse(new_text))
+        if self.answer_started:
+            self._in_reasoning = False
+            result.normal_text, self._buffer = prefix_hold(
+                result.normal_text, ["<|return|>"]
+            )
+        return result
 
 
 class MiniMaxAppendThinkDetector(BaseReasoningFormatDetector):
