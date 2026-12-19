@@ -15,13 +15,11 @@ H, HV, D = 2, 8, 128
 QKV_DIM = (2 * H + HV) * D
 HIP_KERNELS = (
     (1, 3, "gdn_c1_f000_x24", 1, 4),
+    (4, 4, "gdn_c2_f000_x408", 2, 4),
     (5, 9, "gdn_c2_f000_x152", 2, 4),
     (10, 11, "gdn_c2_f000_x408", 2, 4),
     (12, 12, "gdnw_c2_x408", 2, 16),
-    (13, 14, "gdn_c2_f000_x24", 2, 4),
-    (15, 15, "gdnw_c4_x24", 4, 16),
-    (16, 16, "gdn_c2_f000_x24", 2, 4),
-    (17, 20, "gdnw_c4_x24", 4, 16),
+    (13, 22, "gdnw_c4_x3096", 4, 16),
 )
 HIP_CO = "gdn_decode_gfx942_hip.co"
 # (min B, max B, code object, symbol, grid y, dynamic LDS bytes)
