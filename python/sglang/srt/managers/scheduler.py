@@ -21,6 +21,7 @@ import signal
 import sys
 import time
 from array import array
+from bisect import bisect_left
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
@@ -1548,6 +1549,7 @@ class Scheduler(
         self._pd_role_switch_unhealthy = False
         # Set by the ShutdownReq handler to break the event loop for graceful shutdown.
         self.gracefully_exit = False
+        self._next_fcfs_order = 0
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
@@ -4590,7 +4592,24 @@ class Scheduler(
                 return
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
-                move([req], self.waiting_queue)
+                at = None
+                if (
+                    self.schedule_policy == "fcfs"
+                    and not self.enable_priority_scheduling
+                    and self.dllm_config is None
+                ):
+                    # Both decode and pause retractions keep the first enqueue
+                    # order. Only decode retractions reset storage prefetch above.
+                    if req.fcfs_order is not None:
+                        at = bisect_left(
+                            self.waiting_queue,
+                            req.fcfs_order,
+                            key=lambda r: r.fcfs_order,
+                        )
+                    else:
+                        req.fcfs_order = self._next_fcfs_order
+                        self._next_fcfs_order += 1
+                move([req], self.waiting_queue, at=at)
             elif not self.uocr_runtime.enqueue(
                 self.waiting_queue, req, is_retracted=is_retracted
             ):

@@ -812,6 +812,7 @@ class Req(ReqDllmMixin):
         # For hisparse
         self.hisparse_staging = False
 
+        self.fcfs_order: Optional[int] = None
         # Snapshot of the scheduler prefill-token counter taken at waiting_queue entry; used by HRRN aging.
         self.arrival_processed_tokens: int = 0
 
