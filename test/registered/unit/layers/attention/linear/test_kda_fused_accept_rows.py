@@ -213,6 +213,16 @@ class TestFusedAcceptGraphRows(CustomTestCase):
         expected = r.rows[:_REQUESTS, None].to(torch.int32) * steps + step
         self.assertTrue(torch.equal(captured[:_REQUESTS], expected))
 
+    def test_retraction_cpu_copy(self):
+        sp = _static_pool().mamba_pool
+        sp.accept_count = torch.tensor([0, 0, 2, 1], dtype=torch.int32)
+        spec = sp.get_speculative_mamba2_params_all_layers()
+        spec.intermediate_ssm[:, 2, 2] = 110.0
+        for idx in (torch.tensor(9), torch.tensor([9])):
+            _, t_cpu = sp.get_cpu_copy(idx, req_pool_index=2)
+            self.assertEqual(t_cpu.shape, spec.temporal[:, idx].shape)
+            self.assertTrue(torch.all(t_cpu == 110.0))
+
 
 if __name__ == "__main__":
     unittest.main()

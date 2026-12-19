@@ -652,6 +652,8 @@ class MambaPool:
     replayssm_is_mamba2 = False
     # Verify scratch rows are batch positions (stable request rows under PP spec).
     verify_scratch_by_request_unit = False
+    # KDA fused-accept per-request accepted-draft count (set by KDAAttnBackend).
+    accept_count: Optional[torch.Tensor] = None
 
     def register_slot_state(self, state) -> None:
         """Attach a state that rides along on clear / copy / host round-trip,
@@ -1515,15 +1517,21 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.copy_slots(src_indices, dst_indices)
 
-    def get_cpu_copy(self, indices):
+    def get_cpu_copy(self, indices, req_pool_index: Optional[int] = None):
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
             for conv in self.mamba_cache.conv
         ]
-        temporal_cpu = self.mamba_cache.temporal[:, indices].to(
-            "cpu", non_blocking=True
-        )
+        if self.accept_count is not None and req_pool_index is not None:
+            row = int(req_pool_index)
+            ssm = self.mamba_cache.intermediate_ssm
+            assert indices.numel() == 1 and 0 < row < self.accept_count.shape[0]
+            step = max(0, min(int(self.accept_count[row].item()), ssm.shape[2] - 1))
+            temporal = ssm[:, row if indices.ndim == 0 else slice(row, row + 1), step]
+        else:
+            temporal = self.mamba_cache.temporal[:, indices]
+        temporal_cpu = temporal.to("cpu", non_blocking=True)
         siblings_cpu = [s.get_cpu_slots(indices) for s in self._slot_siblings]
         current_platform.synchronize()
         if self._slot_siblings:
@@ -5042,7 +5050,9 @@ class HybridLinearKVPool(KVCache):
         kv_cpu = self.full_kv_pool.get_cpu_copy(indices, req_pool_index=req_pool_index)
         # mamba_pool stores PHYSICAL ids; translate the (unified-pool virtual) ids first.
         mamba_cpu = (
-            self.mamba_pool.get_cpu_copy(self._mamba_translate(mamba_indices))
+            self.mamba_pool.get_cpu_copy(
+                self._mamba_translate(mamba_indices), req_pool_index=req_pool_index
+            )
             if mamba_indices is not None
             else None
         )

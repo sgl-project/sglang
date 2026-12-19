@@ -4357,6 +4357,24 @@ class SchedulerDisaggregationDecodeMixin:
                             lifecycle.admit(row_ids)
                     else:
                         lifecycle.admit(row_ids)
+                linear = (
+                    getattr(
+                        self.tp_worker.model_runner.attn_backend,
+                        "linear_attn_backend",
+                        None,
+                    )
+                    if hasattr(self, "tp_worker")
+                    else None
+                )
+                if getattr(linear, "accept_count", None) is not None:
+                    rows = new_prebuilt_batch.req_pool_indices
+                    if get_schedule().runs_ahead_of_forwards:
+                        self.forward_stream.wait_stream(self.schedule_stream)
+                        with self.forward_stream_ctx:
+                            linear.stage_fused_accept_requests(rows)
+                        rows.record_stream(self.forward_stream)
+                    else:
+                        linear.stage_fused_accept_requests(rows)
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
                     if self.enable_hisparse:
