@@ -1098,6 +1098,59 @@ class TestRadixCache(CustomTestCase):
         mock_allocator.free_segment.assert_called()
         self.assertLess(cache.total_size(), initial_size)
 
+    def test_fifo_eviction_after_split_keeps_newer_entry(self):
+        """A split must not make the shared prefix look newly created.
+
+        FIFO ranks leaves by creation_time. Splitting the oldest entry via a
+        prefix match inserts no tokens, so evicting its size must drop the
+        whole entry and keep the newer one intact.
+        """
+        mock_allocator = unittest.mock.Mock()
+        mock_allocator.device = torch.device("cpu")
+        cache = RadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=mock_allocator,
+                page_size=1,
+                eviction_policy="fifo",
+            )
+        )
+
+        def insert(tokens):
+            return cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", tokens)),
+                    value=torch.tensor(tokens, dtype=torch.int64),
+                )
+            )
+
+        old = insert([1, 2, 3, 4])
+        new = insert([5, 6, 7, 8])
+        old.last_device_node.creation_time = 1.0
+        new.last_device_node.creation_time = 2.0
+
+        # Splits [1, 2, 3, 4] into [1, 2] -> [3, 4]; inserts nothing.
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
+        )
+        self.assertEqual(match.device_prefix_len, 2)
+
+        result = cache.evict(EvictParams(num_tokens=4))
+        self.assertEqual(result.num_tokens_evicted, 4)
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [1, 2])))
+            ).device_prefix_len,
+            0,
+        )
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [5, 6, 7, 8])))
+            ).device_prefix_len,
+            4,
+        )
+
     def test_page_alignment_boundary(self):
         """Test page alignment with different sizes."""
         test_cases = [
