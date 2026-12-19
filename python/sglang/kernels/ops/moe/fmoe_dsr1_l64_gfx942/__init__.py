@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: MIT
+"""gfx942 DeepSeek-V3/R1 MoE layer output from the router logits (TP8 shard, FP8 128x128 block-scaled weights)."""
+
+import csv
+import ctypes
+import functools
+import os
+
+import torch
+
+_D = os.path.dirname(os.path.abspath(__file__))
+H, I, E, TOPK, ER1 = 7168, 256, 257, 9, 257
+
+
+@functools.cache
+def _hip():
+    libs = sorted(
+        {ln.split()[-1] for ln in open("/proc/self/maps") if "libamdhip64" in ln}
+    )
+    h = ctypes.CDLL(([q for q in libs if "site-packages" in q] or libs)[0])
+    h.hipModuleLoad.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p]
+    h.hipModuleGetFunction.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+    ]
+    h.hipModuleLaunchKernel.argtypes = (
+        [ctypes.c_void_p]
+        + [ctypes.c_uint] * 6
+        + [
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+        ]
+    )
+    return h
+
+
+@functools.cache
+def _rows():
+    with open(os.path.join(_D, "fmoe_dsr1_l64.csv")) as f:
+        return {
+            tuple(
+                int(r[k]) for k in ("M", "model_dim", "inter_dim", "experts", "topk")
+            ): r
+            for r in csv.DictReader(f)
+        }
+
+
+def supported(x, logits, w1, w2):
+    M = x.shape[0]
+    return (
+        (M, x.shape[1], w2.shape[2], w1.shape[0], TOPK) in _rows()
+        and logits.shape == (M, E - 1)
+        and x.dtype == torch.bfloat16
+        and logits.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and logits.is_contiguous()
+        and w1.dtype == torch.float8_e4m3fnuz
+        and getattr(w1, "is_shuffled", False)
+        and getattr(w2, "is_shuffled", False)
+    )
+
+
+@functools.cache
+def _fns(dev, co):
+    h, m = _hip(), ctypes.c_void_p()
+    with torch.cuda.device(dev):
+        assert h.hipModuleLoad(ctypes.byref(m), os.path.join(_D, co).encode()) == 0
+        out = []
+        for n in ("fm_routezc4", "fm_s1P4id", "fm_s2E14d", "fm_s2F"):
+            f = ctypes.c_void_p()
+            assert h.hipModuleGetFunction(ctypes.byref(f), m, n.encode()) == 0
+            out.append(f)
+    return m, tuple(out)
+
+
+@functools.cache
+def _ws(dev, M):
+    z = functools.partial(torch.zeros, device=dev)
+    i32, f32 = torch.int32, torch.float32
+    return {
+        "act": torch.empty(M * TOPK, I, dtype=torch.bfloat16, device=dev),
+        "xq": torch.empty(M, H, dtype=torch.float8_e4m3fnuz, device=dev),
+        "xs": torch.empty(M, H // 128, dtype=f32, device=dev),
+        "ti": torch.empty(M, TOPK, dtype=i32, device=dev),
+        "tw": torch.empty(M, TOPK, dtype=f32, device=dev),
+        "eid": z(ER1, dtype=i32),
+        "off": z(ER1, dtype=i32),
+        "cnt": z(ER1, dtype=i32),
+        "stok": z(M * TOPK, dtype=i32),
+        "sw": z(M * TOPK, dtype=f32),
+        "ne": z(1, dtype=i32),
+        "ie": z(512, dtype=i32),
+        "io": z(512, dtype=i32),
+        "ic": z(512, dtype=i32),
+        "ni": z(1, dtype=i32),
+    }
+
+
+@functools.cache
+def _shared(dev):
+    return {
+        "y": torch.zeros(128 * TOPK * H, dtype=torch.float32, device=dev),
+        "sinv": torch.zeros(128 * TOPK, dtype=torch.int32, device=dev),
+        "tcnt": torch.zeros(128, dtype=torch.int32, device=dev),
+        "cntr": torch.zeros(1, dtype=torch.int32, device=dev),
+    }
+
+
+def _launch(fn, grid, block, args, stream):
+    vals = [
+        ctypes.c_void_p(a.data_ptr())
+        if isinstance(a, torch.Tensor)
+        else (ctypes.c_float(a) if isinstance(a, float) else ctypes.c_int(a))
+        for a in args
+    ]
+    arr = (ctypes.c_void_p * len(vals))(
+        *[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in vals]
+    )
+    assert (
+        _hip().hipModuleLaunchKernel(
+            fn, grid, 1, 1, block, 1, 1, 0, ctypes.c_void_p(stream), arr, None
+        )
+        == 0
+    )
+
+
+def fmoe_dsr1_l64(
+    x,
+    logits,
+    correction_bias,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    routed_scaling_factor,
+    out=None,
+    var=0,
+):
+    """x [M, 7168] bf16, logits [M, 256] bf16, correction_bias [256] fp32, aiter-shuffled FP8 w1 / w2 -> [M, 7168] bf16."""
+    M, dev = x.shape[0], x.device
+    r = _rows()[(M, x.shape[1], w2.shape[2], w1.shape[0], TOPK)]
+    _, (frt, fs1, fs2, fsf) = _fns(dev.index, r["co_name"])
+    B, S = _ws(dev.index, M), _shared(dev.index)
+    if out is None:
+        out = torch.empty(M, H, dtype=torch.bfloat16, device=dev)
+    s = torch.cuda.current_stream(dev).cuda_stream
+    nt = (M + 3) // 4
+    _launch(
+        frt,
+        nt + (M * 56 + 31) // 32,
+        1024,
+        [
+            logits,
+            correction_bias,
+            B["ti"],
+            B["tw"],
+            x,
+            B["xq"],
+            B["xs"],
+            M,
+            M * 56,
+            float(routed_scaling_factor),
+            var,
+            S["cntr"],
+            nt,
+            B["eid"],
+            B["off"],
+            B["cnt"],
+            B["stok"],
+            B["sw"],
+            B["ne"],
+        ],
+        s,
+    )
+    _launch(
+        fs1,
+        ER1 * 16 + 1,
+        256,
+        [
+            B["xq"],
+            B["xs"],
+            w1,
+            w1_scale,
+            B["eid"],
+            B["off"],
+            B["cnt"],
+            B["stok"],
+            B["act"],
+            B["ne"],
+            0,
+            B["ie"],
+            B["io"],
+            B["ic"],
+            B["ni"],
+        ],
+        s,
+    )
+    _launch(
+        fs2,
+        1216,
+        256,
+        [
+            B["act"],
+            w2,
+            w2_scale,
+            B["ie"],
+            B["io"],
+            B["ic"],
+            B["stok"],
+            B["sw"],
+            B["ni"],
+            M,
+            S["y"],
+            S["sinv"],
+            S["tcnt"],
+            0,
+        ],
+        s,
+    )
+    _launch(fsf, M * 7, 256, [S["y"], S["sinv"], S["tcnt"], B["sw"], out, M], s)
+    return out

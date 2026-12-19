@@ -1,0 +1,246 @@
+import types
+import unittest
+from unittest import mock
+
+import torch
+
+from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd")
+
+H, I, E, TOPK, M, RSF = 7168, 256, 257, 9, 64, 2.5
+MS = (64, 128)
+
+
+def _gfx942_aiter():
+    if not (torch.version.hip and torch.cuda.is_available()):
+        return False
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx942"):
+        return False
+    try:
+        import aiter  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _fp8_codes(shape, gen):
+    n = 1
+    for d in shape:
+        n *= d
+    b = torch.randint(0, 64, (n,), dtype=torch.uint8, device="cuda", generator=gen)
+    b |= torch.randint(0, 2, (n,), dtype=torch.uint8, device="cuda", generator=gen) << 7
+    b[b == 0x80] = 0
+    return b.view(torch.float8_e4m3fnuz).view(*shape)
+
+
+class _Gate:
+    def __init__(self, weight, bias):
+        self.weight = weight
+        self.e_score_correction_bias = bias
+
+    def __call__(self, hidden_states, *args, **kwargs):
+        return torch.mm(hidden_states, self.weight.t())
+
+
+def _route_truth(logits, bias):
+    """Sigmoid scores, 8 groups ranked by their top-2 sum (with bias), top 4 groups,
+    top 8 experts (with bias), weights = unbiased scores renormalized x RSF, then the shared expert."""
+    s = torch.sigmoid(logits.float())
+    sc = s + bias.float()
+    gs = sc.view(-1, 8, 32).topk(2, dim=-1).values.sum(-1)
+    keep = torch.zeros_like(gs, dtype=torch.bool).scatter_(
+        1, gs.topk(4, dim=-1).indices, True
+    )
+    sc = sc.masked_fill(~keep.repeat_interleave(32, 1), float("-inf"))
+    ids = sc.topk(TOPK - 1, dim=-1).indices
+    w = s.gather(1, ids)
+    w = w / w.sum(-1, keepdim=True) * RSF
+    n = ids.shape[0]
+    ids = torch.cat([ids, torch.full((n, 1), E - 1, device=ids.device)], 1).int()
+    w = torch.cat([w, torch.ones(n, 1, device=w.device)], 1)
+    return ids, w
+
+
+def _by_id(ids, w):
+    o = ids.long().sort(1)
+    return o.values, w.gather(1, o.indices)
+
+
+@unittest.skipUnless(_gfx942_aiter(), "gfx942 (MI300X / MI325X) with AITER only")
+class TestFmoeDsr1L64Gfx942(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from aiter.ops.shuffle import shuffle_weight
+
+        from sglang.kernels.ops.moe import fmoe_dsr1_l64_gfx942 as l64
+        from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as hm
+
+        cls.l64, cls.hm = l64, hm
+        cls._switch = mock.patch.object(hm, "_FMOE_DSR1_L64", True)
+        cls._switch.start()
+        gen = torch.Generator(device="cuda")
+        gen.manual_seed(1234)
+        cls.w1 = _fp8_codes((E, 2 * I, H), gen)
+        cls.w2 = _fp8_codes((E, H, I), gen)
+        cls.s1 = (
+            torch.rand(E, 2 * I // 128, H // 128, device="cuda", generator=gen) * 0.01
+            + 0.005
+        ).float()
+        cls.s2 = (
+            torch.rand(E, H // 128, I // 128, device="cuda", generator=gen) * 0.01
+            + 0.005
+        ).float()
+        w1s = shuffle_weight(cls.w1, (16, 16)).contiguous()
+        w2s = shuffle_weight(cls.w2, (16, 16)).contiguous()
+        w1s.is_shuffled = True
+        w2s.is_shuffled = True
+        cls.gate = _Gate(
+            (torch.randn(E - 1, H, device="cuda", generator=gen) * 0.02).bfloat16(),
+            (torch.randn(E - 1, device="cuda", generator=gen) * 0.01).bfloat16(),
+        )
+        cls.moe = types.SimpleNamespace(
+            gate=cls.gate,
+            experts=types.SimpleNamespace(
+                w13_weight=w1s,
+                w2_weight=w2s,
+                w13_weight_scale_inv=cls.s1,
+                w2_weight_scale_inv=cls.s2,
+            ),
+            routed_scaling_factor=RSF,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._switch.stop()
+        super().tearDownClass()
+
+    def _x(self, seed, m=M):
+        gen = torch.Generator(device="cuda")
+        gen.manual_seed(seed)
+        scale = 0.5 if seed % 2 else 2.0
+        return (torch.randn(m, H, device="cuda", generator=gen) * scale).bfloat16()
+
+    def _ours(self, x):
+        out = self.hm.fmoe_dsr1_l64_output(self.moe, x)
+        self.assertIsNotNone(out)
+        ws = self.l64._ws(x.device.index, x.shape[0])
+        return out.clone(), ws["ti"].clone(), ws["tw"].clone()
+
+    def _stock(self, x, ids, w):
+        from aiter import ActivationType, QuantType
+        from aiter.fused_moe import fused_moe
+
+        ex = self.moe.experts
+        return fused_moe(
+            x,
+            ex.w13_weight,
+            ex.w2_weight,
+            w,
+            ids,
+            quant_type=QuantType.per_1x128,
+            activation=ActivationType.Silu,
+            w1_scale=self.s1,
+            w2_scale=self.s2,
+        )
+
+    def _truth(self, x, ids, w):
+        from aiter import QuantType, dtypes, get_hip_quant
+
+        xq, xs = get_hip_quant(QuantType.per_1x128)(x, quant_dtype=dtypes.fp8)
+        m = x.shape[0]
+        xd = (
+            xq.view(dtypes.fp8).double().view(m, -1, 128)
+            * xs.double().reshape(m, -1, 1)
+        ).view(m, H)
+        out = torch.zeros(m, H, dtype=torch.float64, device="cuda")
+        for e in ids.unique().tolist():
+            rows, cols = (ids == e).nonzero(as_tuple=True)
+            g1 = self.s1[e].double().repeat_interleave(128, 0)[:, :, None]
+            y = (
+                xd[rows]
+                @ (self.w1[e].double().view(2 * I, -1, 128) * g1).view(2 * I, H).t()
+            )
+            a = y[:, :I] * torch.sigmoid(y[:, :I]) * y[:, I:]
+            g2 = self.s2[e].double().repeat_interleave(128, 0)[:, :, None]
+            d = (self.w2[e].double().view(H, -1, 128) * g2).view(H, I)
+            out.index_add_(0, rows, w[rows, cols].double()[:, None] * (a @ d.t()))
+        return out
+
+    def test_table_and_switch(self):
+        ex = self.moe.experts
+        for m, want in (
+            (64, True),
+            (128, True),
+            (63, False),
+            (65, False),
+            (127, False),
+            (129, False),
+            (1, False),
+        ):
+            x = self._x(3, m)
+            lg = torch.empty(m, E - 1, dtype=torch.bfloat16, device="cuda")
+            self.assertEqual(
+                self.l64.supported(x, lg, ex.w13_weight, ex.w2_weight), want, m
+            )
+            self.assertEqual(
+                self.hm.fmoe_dsr1_l64_output(self.moe, x) is not None, want, m
+            )
+        x = self._x(3)
+        self.assertFalse(
+            self.l64.supported(
+                x, torch.empty(M, E - 1, device="cuda"), ex.w13_weight, ex.w2_weight
+            )
+        )
+        self.assertFalse(
+            self.l64.supported(
+                x,
+                torch.empty(M, E - 1, dtype=torch.bfloat16, device="cuda"),
+                self.w1,
+                self.w2,
+            )
+        )
+        with mock.patch.object(self.l64, "_launch", wraps=self.l64._launch) as launch:
+            self.assertIsNotNone(self.hm.fmoe_dsr1_l64_output(self.moe, x))
+            self.assertGreater(launch.call_count, 0)
+            launch.reset_mock()
+            with mock.patch.object(self.hm, "_FMOE_DSR1_L64", False):
+                self.assertIsNone(self.hm.fmoe_dsr1_l64_output(self.moe, x))
+            self.assertEqual(launch.call_count, 0)
+
+    def test_routing(self):
+        for m, seed in ((m, s) for m in MS for s in (21, 22, 23)):
+            x = self._x(seed, m)
+            _, ti, tw = self._ours(x)
+            ids, w = _route_truth(self.gate(x), self.gate.e_score_correction_bias)
+            oi, ow = _by_id(ti, tw)
+            ri, rw = _by_id(ids, w)
+            self.assertTrue(torch.equal(oi, ri), (m, seed))
+            torch.testing.assert_close(ow, rw, rtol=1e-5, atol=0)
+
+    def test_run_to_run_and_accuracy(self):
+        for m, seed in ((m, s) for m in MS for s in (11, 12, 13)):
+            x = self._x(seed, m)
+            runs = [self._ours(x) for _ in range(4)]
+            for o in runs[1:]:
+                self.assertTrue(
+                    torch.equal(o[0].view(torch.int16), runs[0][0].view(torch.int16)),
+                    (m, seed),
+                )
+            out, ti, tw = runs[0]
+            truth = self._truth(x, ti, tw)
+            err = (out.double() - truth).abs().max().item()
+            rel = ((out.double() - truth).norm() / truth.norm()).item()
+            base = [self._stock(x, ti, tw).double() for _ in range(8)]
+            base_err = max((b - truth).abs().max().item() for b in base)
+            base_rel = max(((b - truth).norm() / truth.norm()).item() for b in base)
+            print(
+                f"M {m} seed {seed} err {err:.6g} stock {base_err:.6g} rel {rel:.6g} stock {base_rel:.6g}"
+            )
+            self.assertLessEqual(err, base_err, (m, seed))
+            self.assertLessEqual(rel, base_rel, (m, seed))
+
+
+if __name__ == "__main__":
+    unittest.main()
