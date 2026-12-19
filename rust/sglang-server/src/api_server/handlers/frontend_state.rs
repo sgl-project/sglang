@@ -43,6 +43,7 @@ impl ModelFacts {
 pub(crate) struct FrontendState {
     /// Python's `is_pause`: generates wait here before admission.
     paused: watch::Sender<bool>,
+    state_changed: watch::Sender<()>,
     /// Python's `model_update_lock`, writer side: one weight update at a
     /// time on this listener, and no admission while it runs (see
     /// [`FrontendState::hold_for_update`]).
@@ -60,6 +61,7 @@ impl FrontendState {
     pub(super) fn new(metadata: &CoreMetadata) -> Self {
         Self {
             paused: watch::Sender::new(false),
+            state_changed: watch::Sender::new(()),
             update_lock: tokio::sync::Mutex::new(()),
             opening_sessions: std::sync::Mutex::new(std::collections::HashSet::new()),
             facts: RwLock::new(Arc::new(ModelFacts::from_launch(metadata))),
@@ -92,6 +94,15 @@ impl FrontendState {
 
     pub(super) fn set_paused(&self, paused: bool) {
         self.paused.send_replace(paused);
+        self.notify_state_changed();
+    }
+
+    pub(super) fn state_changes(&self) -> watch::Receiver<()> {
+        self.state_changed.subscribe()
+    }
+
+    pub(super) fn notify_state_changed(&self) {
+        self.state_changed.send_replace(());
     }
 
     /// Wait until generation is not paused.
@@ -105,6 +116,7 @@ impl FrontendState {
     /// Mark the cached facts as possibly changed by a control call.
     pub(super) fn invalidate(&self) {
         self.stale.store(true, Ordering::Release);
+        self.notify_state_changed();
     }
 
     pub(super) fn is_stale(&self) -> bool {
@@ -178,7 +190,9 @@ impl RelayedEffect {
         match tag {
             "PauseGenerationReqInput" => Self::SetPaused(true),
             "ContinueGenerationReqInput" => Self::SetPaused(false),
-            "PdRoleSwitchReqInput"
+            "ReleaseMemoryOccupationReqInput"
+            | "ResumeMemoryOccupationReqInput"
+            | "PdRoleSwitchReqInput"
             | "UpdateWeightVersionReqInput"
             | "LoadLoRAAdapterReqInput"
             | "LoadLoRAAdapterFromTensorsReqInput" => Self::Invalidate,

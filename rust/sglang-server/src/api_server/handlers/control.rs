@@ -198,7 +198,9 @@ impl CoreHandle {
                 torch_empty_cache,
             ))
         })
-        .await
+        .await?;
+        self.inner.frontend.notify_state_changed();
+        Ok(())
     }
 
     /// Switch the PD role on every DP rank, as Python's
@@ -347,7 +349,9 @@ impl CoreHandle {
                 tags.clone(),
             ))
         })
-        .await
+        .await?;
+        self.inner.frontend.notify_state_changed();
+        Ok(())
     }
 
     /// Reclaim the GPU memory of the tagged regions on every DP rank.
@@ -361,7 +365,9 @@ impl CoreHandle {
                 tags.clone(),
             ))
         })
-        .await
+        .await?;
+        self.inner.frontend.notify_state_changed();
+        Ok(())
     }
 
     /// A control operation whose scheduler output carries no fields: done

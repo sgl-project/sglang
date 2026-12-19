@@ -30,6 +30,10 @@ service SglangService {
   // heartbeat. UNAVAILABLE on a stalled pipeline.
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
 
+  // Initial local state, then changes and periodic refreshes. A client can
+  // read the first snapshot on a new stream to recheck a serving decision.
+  rpc WatchEngineState(WatchEngineStateRequest) returns (stream EngineStateSnapshot);
+
   // `/get_model_info`: static model metadata, no scheduler round-trip.
   rpc GetModelInfo(GetModelInfoRequest) returns (GetModelInfoResponse);
 
@@ -236,6 +240,22 @@ message HealthCheckRequest {}
 
 message HealthCheckResponse {
   bool healthy = 1;
+}
+
+message WatchEngineStateRequest {}
+
+// One listener and its local scheduler. Changes may coalesce. Discard the
+// last snapshot when the stream ends, even when reconnecting to the same id.
+message EngineStateSnapshot {
+  // The owning runtime UUID from GetServerInfo.
+  string instance_id = 1;
+  // Increases within this stream, including on refresh.
+  uint64 revision = 2;
+  // False during warmup, pause, a weight update, memory offload or drain.
+  bool ready = 3;
+  // Fresh scheduler label, only present when ready and versioned.
+  // The trainer must still confirm that its update succeeded.
+  optional string weight_version = 4;
 }
 
 message GetModelInfoRequest {}

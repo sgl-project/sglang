@@ -2799,7 +2799,7 @@ class ElasticControlOutput(BaseReq, kw_only=True):
 
 
 class GetInternalStateReq(BaseReq, kw_only=True):
-    pass
+    engine_state_only: bool = False
 
 
 class GetInternalStateReqOutput(BaseReq, kw_only=True):
