@@ -25,6 +25,7 @@ from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     StartProfileReq,
     StopProfileReq,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
     PRIVATE_CACHE_CONTROL,
@@ -705,6 +706,9 @@ class _ServingHTTPMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "websocket":
+            with request_media_scope():
+                return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
 
@@ -737,7 +741,7 @@ class _ServingHTTPMiddleware:
                 {"error": "Inference backend unavailable"}, status_code=503
             )
             return await response(scope, receive, send_private)
-        with media_budget():
+        with media_budget(), request_media_scope():
             await self.app(scope, receive, send_private)
 
 

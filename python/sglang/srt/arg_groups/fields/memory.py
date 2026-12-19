@@ -286,7 +286,7 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help="Storage backend for --enable-unified-cache-external-linker.",
-            choices=["mooncake", "mori", "dynamic"],
+            choices=["mooncake", "mori", "supernode", "dynamic"],
         ),
     ] = "mooncake"
     unified_cache_external_linker_config: A[
