@@ -23,6 +23,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     validate_fp8_block_device,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.fp8_capability import (
+    block_fp8_gemm_supported,
+)
 
 GROUP_SIZE = 128
 INT8_CHECKPOINT_FORMAT = "nomas-int8-bf16-single-v1"
@@ -309,8 +312,11 @@ def resolve_nomas_vae_checkpoint_configurator(weight_files, dtype):
         return None
     if dtype != torch.bfloat16:
         raise ValueError("PixelUMM FP8 requires BF16 VAE compute precision")
-    # Residency may start on CPU; validate the device that will run inference.
-    validate_fp8_block_device(get_local_torch_device())
+    # Residency may start on CPU; the gate applies to the device that will run
+    # inference. A device without the block FP8 GEMM runs the VAE in BF16
+    # instead, so only the quantized kernel needs validating.
+    if block_fp8_gemm_supported():
+        validate_fp8_block_device(get_local_torch_device())
     return partial(configure_nomas_fp8, shapes=shapes)
 
 
