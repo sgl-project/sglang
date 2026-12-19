@@ -67,7 +67,7 @@ SGLang supports parsing reasoning content out from "normal" content for reasonin
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>[GPT OSS](https://huggingface.co/openai/gpt-oss-120b)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`&lt;|channel|&gt;analysis&lt;|message|&gt;` … `&lt;|end|&gt;`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`<|channel|>analysis<|message|>` … `<|end|>`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`gpt-oss`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>N/A</td>
     </tr>
@@ -176,7 +176,7 @@ response_stream = client.chat.completions.create(
     messages=messages,
     temperature=0.6,
     top_p=0.95,
-    stream=True,  # Non-streaming
+    stream=True,  # Streaming
     extra_body={"separate_reasoning": True},
 )
 
@@ -205,7 +205,7 @@ response_stream = client.chat.completions.create(
     messages=messages,
     temperature=0.6,
     top_p=0.95,
-    stream=True,  # Non-streaming
+    stream=True,  # Streaming
     extra_body={"separate_reasoning": True, "stream_reasoning": False},
 )
 
@@ -224,7 +224,7 @@ print_highlight("==== Text ====")
 print_highlight(content)
 ```
 
-The reasoning separation is enable by default when specify .
+Reasoning separation is enabled by default when `--reasoning-parser` is specified.
 **To disable it, set the `separate_reasoning` option to `False` in request.**
 
 
