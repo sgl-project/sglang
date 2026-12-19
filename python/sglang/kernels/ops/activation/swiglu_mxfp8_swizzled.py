@@ -16,6 +16,7 @@ from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     _E4M3,
     _alloc,
     _mx_e8m0_from_amax,
+    _mx_e8m0_scale,
     _mx_scale_offsets,
     can_use_mxfp8_swizzled,
 )
@@ -59,10 +60,12 @@ def _silu_mul_mxfp8_kernel(
         prod = gate * tl.sigmoid(gate * ALPHA) * (up + 1.0)
         prod = prod.to(tl.bfloat16).to(tl.float32)
     p3 = tl.reshape(prod, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(p3), axis=2)
     if DEEPGEMM:
-        amax = tl.maximum(amax, 1e-10)
-    sbyte, inv = _mx_e8m0_from_amax(amax)
+        # Match per_token_group_quant's NaN-ignoring max and its absmax floor.
+        amax = tl.maximum(tl.max(tl.abs(p3), axis=2), 1e-10)
+        sbyte, inv = _mx_e8m0_from_amax(amax)
+    else:
+        sbyte, inv = _mx_e8m0_scale(p3, axis=2)
     q = tl.reshape(p3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(
         q_ptr + r[:, None].to(tl.int64) * hidden + c[None, :],

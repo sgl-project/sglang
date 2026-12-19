@@ -13,6 +13,8 @@ def round_bf16_to_fp32(value):
     bits = value.to(tl.int32, bitcast=True)
     rounding_bias = 0x7FFF + ((bits >> 16) & 1)
     rounded_bits = (bits + rounding_bias) & -65536
+    # Rounding a NaN payload as an integer can carry into the sign bit.
+    rounded_bits = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC00000, rounded_bits)
     return rounded_bits.to(tl.float32, bitcast=True)
 
 

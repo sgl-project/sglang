@@ -34,5 +34,32 @@ def test_indexed_scale_shift_mxfp8_is_byte_exact(keep_bf16: bool) -> None:
     assert (kept is x and torch.equal(x, ref)) if keep_bf16 else kept is None
 
 
+@pytest.mark.parametrize(
+    "value,scale_value,shift_value",
+    [
+        (1.0, torch.nan, 0.0),
+        (torch.nan, 0.0, 0.0),
+        (0.0, torch.inf, 0.0),
+        (torch.inf, 0.0, -torch.inf),
+    ],
+)
+def test_nonfinite_modulation(value, scale_value, shift_value) -> None:
+    x = torch.ones((1, 64), dtype=torch.bfloat16, device="cuda")
+    shift = torch.zeros_like(x)
+    scale = torch.zeros_like(x)
+    x[0, 0], scale[0, 0], shift[0, 0] = value, scale_value, shift_value
+    indices = torch.zeros(1, dtype=torch.int32, device="cuda")
+    expected = x * (1 + scale) + shift
+    unfused = indexed_scale_shift_bf16_(x.clone(), shift, scale, indices)
+
+    kept, _, scales = indexed_scale_shift_mxfp8_(
+        x, shift, scale, indices, keep_bf16=True
+    )
+
+    torch.testing.assert_close(unfused, expected, equal_nan=True)
+    torch.testing.assert_close(kept, expected, equal_nan=True)
+    assert scales[:2].tolist() == [0xFF, 119]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
