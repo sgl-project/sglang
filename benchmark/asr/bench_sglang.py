@@ -278,6 +278,10 @@ def run_evaluation(args):
 
     dataset = dataset.filter(lambda x: x["duration_ms"] < 30000)
 
+    if len(dataset) == 0:
+        print("No audio samples shorter than 30 seconds to benchmark.")
+        return
+
     if args.n_examples > 0:
         dataset = dataset.select(range(min(args.n_examples, len(dataset))))
 
