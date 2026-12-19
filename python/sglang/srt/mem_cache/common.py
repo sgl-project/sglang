@@ -30,7 +30,7 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_disagg, get_serving, get_spec
+from sglang.srt.runtime_context import get_disagg, get_memory, get_serving, get_spec
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -171,6 +171,24 @@ def _req_radix_key(
         req._user_cache_salt,
         req.media_prefix_identity,
     )
+
+
+def storage_prefetch_start(
+    tree_cache: UnifiedRadixCache, req: Req, matched_len: int
+) -> int:
+    # With write-back, device-only FULL pages can precede a host window
+    # or Mamba hit. They count toward the hash anchor but neither the
+    # joint device prefix nor the FULL load-back budget.
+    if (
+        req.last_host_node != req.last_node
+        and (req.matched_window_host_hit_lengths or tree_cache.is_mamba_enabled)
+        and get_memory().hicache_write_policy == "write_back"
+        and get_memory().hicache_host_memory_mode != "buffer_only"
+        and not tree_cache.is_root(req.last_host_node)
+    ):
+        path = tree_cache.tree_core.collect_path_info([req.last_host_node])[0]
+        return path[-1].path_end
+    return matched_len
 
 
 def storage_prefetch_end(

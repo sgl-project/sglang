@@ -208,6 +208,74 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
                 cache.get_last_hash_value = lambda node: "00" * 32
                 self.assertEqual(probe(req).l3_storage_hit_length, 0)
 
+    def _write_back_match(self, *, storage=True, l3_hit=4):
+        # Six FULL tokens are on the host. Two more are device-only,
+        # but the joint device prefix ends before them.
+        req = Req("mixed", None, array("q", range(14)), SamplingParams())
+        req.last_node, req.last_host_node = 1, 2
+        req.prefix_len, req.host_hit_length = 0, 6
+        result = SimpleNamespace(
+            last_device_node=1, last_host_node=2, host_hit_length=6
+        )
+        cache = Mock(is_mamba_enabled=True, hicache_storage_pass_prefix_keys=False)
+        cache.prefix_device_indices.return_value = torch.empty(0, dtype=torch.int64)
+        cache.is_root.return_value = False
+        cache.tree_core.collect_path_info.return_value = [[SimpleNamespace(path_end=8)]]
+        cache.get_last_hash_value.return_value = "hash-8"
+        cache.enable_storage = storage
+        cache.query_storage_hit_length.return_value = l3_hit
+        harness = SimpleNamespace(
+            tree_cache=cache, scheduler=SimpleNamespace(enable_decode_hicache=True)
+        )
+        mixin = DecodeHiCachePreallocMixin
+        with patch(
+            "sglang.srt.mem_cache.common.get_memory",
+            return_value=SimpleNamespace(
+                hicache_write_policy="write_back", hicache_host_memory_mode="cache"
+            ),
+        ):
+            pm = mixin._build_decode_prefix_match(
+                harness, req, result, max_prefix_len=12
+            )
+        return harness, req, pm
+
+    def test_write_back_local_match_without_storage_hit(self):
+        # The Mamba checkpoints are at 4 and 8. Rematching only the six
+        # host-backed FULL tokens would stop at 4 and abort the restore.
+        for storage in (False, True):
+            with self.subTest(storage=storage):
+                harness, req, pm = self._write_back_match(storage=storage, l3_hit=0)
+                cache = harness.tree_cache
+                self.assertEqual(
+                    cache.query_storage_hit_length.call_count, int(storage)
+                )
+                self.assertEqual(pm.l2_host_hit_length, 6)
+                self.assertEqual(pm.decode_prefix_len, 8)
+                self.assertEqual(pm.restore_token_count, 8)
+
+    def test_write_back_query_and_prefetch_share_the_host_anchor(self):
+        harness, req, pm = self._write_back_match()
+        cache = harness.tree_cache
+        mixin = DecodeHiCachePreallocMixin
+        self.assertEqual(
+            cache.query_storage_hit_length.call_args.args[:3],
+            (2, req.origin_input_ids[8:12], "hash-8"),
+        )
+        mixin._start_hicache_prefetch(harness, req, pm)
+        call = cache.prefetch_from_storage.call_args
+        self.assertEqual(call.args[1:4], (2, req.origin_input_ids[8:], "hash-8"))
+        self.assertEqual(call.kwargs["matched_prefix_tokens"], req.origin_input_ids[:8])
+        self.assertEqual(call.kwargs["storage_hit_end"], 12)
+        self.assertEqual(pm.decode_prefix_len, 12)
+        self.assertEqual(pm.l2_host_hit_length, 6)
+        cache.tree_core.collect_path_info.assert_called_once_with([2])
+
+        # A declined prefetch must not promise the storage span to prefill.
+        cache.prefetch_from_storage.return_value = False
+        cache.has_ongoing_prefetch.return_value = False
+        mixin._start_hicache_prefetch(harness, req, pm)
+        self.assertEqual(pm.decode_prefix_len, 8)
+
     def test_stale_prefetch_anchor_degrades_to_l2(self):
         tree_cache = SimpleNamespace(
             tree_core=SimpleNamespace(is_eagle=False),

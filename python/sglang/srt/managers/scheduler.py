@@ -391,7 +391,11 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_kv_cache,
+    storage_prefetch_end,
+    storage_prefetch_start,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -4465,7 +4469,9 @@ class Scheduler(
             ):
                 last_host_node = req.last_node
 
-            matched_len = req.prefix_len + req.host_hit_length
+            matched_len = storage_prefetch_start(
+                self.tree_cache, req, req.prefix_len + req.host_hit_length
+            )
             req.storage_prefetch_last_match_len = matched_len
 
             if (
@@ -4544,7 +4550,9 @@ class Scheduler(
             and buffer_pipeline.has_staged(req.cache_request_handle)
         ):
             return False
-        current_match_len = req.prefix_len + req.host_hit_length
+        current_match_len = storage_prefetch_start(
+            self.tree_cache, req, req.prefix_len + req.host_hit_length
+        )
         if current_match_len >= previous_match_len:
             return False
         if (

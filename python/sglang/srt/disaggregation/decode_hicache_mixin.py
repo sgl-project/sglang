@@ -15,7 +15,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     MatchPrefixParams,
 )
-from sglang.srt.mem_cache.common import _req_radix_key
+from sglang.srt.mem_cache.common import _req_radix_key, storage_prefetch_start
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.decode import DecodeRequest
@@ -32,14 +32,22 @@ class DecodePrefixMatch:
     last_device_node: Any
     last_host_node: Any = None
     prefetch_registered: bool = False
+    # Keep the local match even if L3 is disabled, misses, or declines prefetch.
+    local_match_len: Optional[int] = None
 
     @property
     def l1_prefix_len(self) -> int:
         return len(self.prefix_indices)
 
     @property
+    def local_prefix_len(self) -> int:
+        if self.local_match_len is not None:
+            return self.local_match_len
+        return self.l1_prefix_len + self.l2_host_hit_length
+
+    @property
     def decode_prefix_len(self) -> int:
-        return self.l1_prefix_len + self.l2_host_hit_length + self.l3_storage_hit_length
+        return self.local_prefix_len + self.l3_storage_hit_length
 
     @property
     def needs_local_restore(self) -> bool:
@@ -79,6 +87,14 @@ class DecodeHiCachePreallocMixin:
         l1_prefix_len = len(prefix_indices)
         l2_host_hit_length = result.host_hit_length
 
+        # L2 counts FULL copies, not the Mamba checkpoint to rematch.
+        matched_len = l1_prefix_len + l2_host_hit_length
+        if (
+            self.scheduler.enable_decode_hicache
+            and result.last_host_node != result.last_device_node
+        ):
+            matched_len = storage_prefetch_start(self.tree_cache, req, matched_len)
+
         l3_storage_hit_length = 0
         last_host_node = None
         if self.scheduler.enable_decode_hicache and self.tree_cache.enable_storage:
@@ -86,7 +102,6 @@ class DecodeHiCachePreallocMixin:
             if self.tree_cache.is_backuped(last_host_node) or self.tree_cache.is_root(
                 last_host_node
             ):
-                matched_len = l1_prefix_len + l2_host_hit_length
                 suffix_tokens = req.origin_input_ids[matched_len:max_prefix_len]
                 last_hash = self.tree_cache.get_last_hash_value(last_host_node)
                 prefix_keys = (
@@ -116,6 +131,7 @@ class DecodeHiCachePreallocMixin:
             l2_host_hit_length=l2_host_hit_length,
             l3_storage_hit_length=l3_storage_hit_length,
             last_device_node=result.last_device_node,
+            local_match_len=matched_len,
             last_host_node=(
                 result.last_host_node if l3_storage_hit_length > 0 else None
             ),
@@ -136,7 +152,7 @@ class DecodeHiCachePreallocMixin:
         ):
             return
         try:
-            matched_len = prefix_match.l1_prefix_len + prefix_match.l2_host_hit_length
+            matched_len = prefix_match.local_prefix_len
             last_hash = self.tree_cache.get_last_hash_value(prefix_match.last_host_node)
             prefix_keys = (
                 self.tree_cache.get_prefix_hash_values(prefix_match.last_host_node)
