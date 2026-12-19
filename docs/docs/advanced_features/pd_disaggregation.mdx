@@ -126,6 +126,34 @@ Built-in tools (`web_search`, `code_interpreter`) are also unsupported under PD:
 Serving-side capability enforcement is tracked in [#39122](https://github.com/sgl-project/sglang/pull/39122). That change introduces opt-in standalone storage with `--enable-response-store`, disallows it under PD, and rejects stateful requests with HTTP 400 before generation. These checks require a serving version containing that change; older versions must not be assumed to reject every unsupported workflow at admission. The HTTP PD router also rejects detached background requests because it does not implement their retrieval/cancel lifecycle.
 
 
+## Local RDMA environment check
+
+For Mooncake RDMA or NIXL UCX transfers over InfiniBand or RoCE, run the checker
+on every participating node in the environment that will run the worker:
+
+```bash
+python -m sglang.check_rdma --backend mooncake --ib-device mlx5_0
+# For NIXL with UCX:
+python -m sglang.check_rdma --backend nixl --ib-device mlx5_0
+```
+
+Install `ibverbs-utils` (Ubuntu/Debian) if `ibv_devinfo` is missing. Replace
+`mlx5_0` with the selected HCA name, or pass a comma-separated list of HCAs
+for the worker. Omit `--ib-device` to discover all visible HCAs and require at
+least one active port.
+
+The checker reports local RDMA device visibility, active ports, memory lock
+limits, whether the native Python transfer bindings can be imported, NCCL
+version, and relevant network environment variables. For Mooncake it checks
+the selected engine (`SGLANG_MOONCAKE_TRANSFER_ENGINE`, default `te`).
+A nonzero exit status indicates a missing device, active port, or a transfer
+backend whose bindings cannot be loaded. In Docker, expose
+`/dev/infiniband` with `--device=/dev/infiniband` and set a suitable memory lock
+limit (for example, `--ulimit memlock=-1`).
+
+This check applies to RDMA deployments. It does not measure peer connectivity,
+verify GPU Direct RDMA, or exercise the KV transfer protocol.
+
 ## Mooncake
 ### Requirements
 
