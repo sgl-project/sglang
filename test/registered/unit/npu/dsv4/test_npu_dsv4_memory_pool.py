@@ -283,6 +283,98 @@ class TestNPUIndexerPool(CustomTestCase):
             )
             self.assertEqual(scatter.call_args.args[2].shape, (1, 1, 128))
 
+    def test_h128_basis_and_layout(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.dsv41_h128 import (
+            make_h128_basis,
+            quantize_h128,
+        )
+
+        state = torch.random.get_rng_state()
+        q, k = make_h128_basis(torch.device("cpu"))
+        self.assertTrue(torch.equal(state, torch.random.get_rng_state()))
+        self.assertEqual((q.dtype, k.dtype), (torch.float16, torch.float16))
+        # Pin the v1 row signs independently of the runtime RNG.
+        signs = torch.randint(
+            0, 2, (128,), generator=torch.Generator().manual_seed(271828)
+        )
+        self.assertTrue(torch.equal(q[:, 0].float() * 8, signs * 2 - 1))
+        self.assertTrue(torch.equal(q.float() @ k.float().T, torch.eye(128)))
+        with self.assertRaisesRegex(ValueError, "BF16"):
+            quantize_h128(torch.zeros(1, 128), q)
+        with envs.SGLANG_NPU_DSV41_H128_INDEXER.override(True):
+            with self.assertRaisesRegex(ValueError, "128"):
+                NPUDSV4KVLayout.V41_BF16.indexer_kv_info(64)
+        with self.assertRaisesRegex(ValueError, "512"):
+            pool_mod._pack_dsv41_g64(torch.zeros(1, 448, dtype=torch.bfloat16))
+
+    def test_g64_pages_include_rope_and_pd_version(self):
+        from sglang.srt.environ import envs
+
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=False),
+            envs.SGLANG_NPU_DSV41_H128_INDEXER.override(True),
+            envs.SGLANG_NPU_DSV41_G64_KV.override(True),
+        ):
+            inner = _make_v41_single(NPUDSV4KVLayout.V41_G64, qk_nope_head_dim=448)
+            self.assertEqual(inner.bytes_per_page_padded, 128 * 544)
+            pool = _make_pool(
+                compression_ratios=[0, 1, 2],
+                uniform_fp8=False,
+                kv_layout=NPUDSV4KVLayout.V41_BF16,
+                layer_mapping={0: _layer_item(1, inner)},
+            )
+            self.assertIs(pool._window_kv_layout(), NPUDSV4KVLayout.V41_BF16)
+            self.assertIn("index:h128_s8_f16_130_v1", pool.pd_kv_layout())
+            signature = pool.pd_kv_layout()
+            self.assertEqual(signature.count("g64_s8_f32_544_v1"), 2)
+            with envs.SGLANG_NPU_DSV41_H128_INDEXER.override(False):
+                # Plain INT8 and H128 have the same byte count but incompatible keys.
+                self.assertNotEqual(
+                    signature, pool.pd_kv_layout() + ",index:g128_s8_f16_130_v1"
+                )
+                self.assertNotIn("index:h128", pool.pd_kv_layout())
+            x = torch.randn(
+                3, 512, generator=torch.Generator().manual_seed(19)
+            ).bfloat16()
+            x[2, :64].zero_()
+            x[2, 448:] *= 40
+            pool.set_compress_buffer(0, torch.tensor([-1, 0, 129]), x, None, False)
+            rows = inner.kv_buffer[0].view(-1, 544)
+            self.assertEqual(rows[0].count_nonzero().item(), 0)
+            self.assertEqual(rows.dtype, torch.int8)
+            scales = rows[129, 512:].view(torch.float32)
+            codes = rows[129, :512].view(8, 64).float()
+            self.assertTrue(torch.isfinite(scales).all())
+            self.assertEqual(scales.numel(), 8)
+            error = (codes * scales[:, None] - x[2].reshape(8, 64)).abs()
+            self.assertTrue((error <= scales[:, None] * 0.501).all())
+            with envs.SGLANG_NPU_DSV41_G64_KV.override(False):
+                self.assertNotIn("g64_s8", pool.pd_kv_layout())
+
+    def test_v41_a3_int8_rows_and_padding(self):
+        from sglang.srt.environ import envs
+
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=False),
+            envs.SGLANG_NPU_DSV41_H128_INDEXER.override(True),
+        ):
+            pool = self._make(DSV41NPUIndexerPool)
+            pool.set_index_k_scale(
+                0,
+                torch.tensor([-1, 0, 2]),
+                torch.full((3, 128), -7, dtype=torch.int8),
+                torch.tensor([1, 2, 3], dtype=torch.float16),
+            )
+            k = pool.get_index_k(0)
+            scale = pool.get_index_scale(0)
+            self.assertEqual((k.dtype, scale.dtype), (torch.int8, torch.float16))
+            self.assertEqual(k[0, 0].count_nonzero().item(), 0)
+            self.assertTrue(torch.all(k[0, 2] == -7))
+            self.assertEqual(scale[0, :3].flatten().tolist(), [0, 0, 3])
+            self.assertEqual(len(pool.contiguous_page_row_buffers()), 4)
+            self.assertEqual(k[0, 0].nbytes + scale[0, 0].nbytes, 130)
+
     def test_v41_a3_bf16_write_and_scale_guard(self):
         with patch.object(pool_mod, "is_npu_arch35", return_value=False):
             pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=False)

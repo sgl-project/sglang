@@ -7,12 +7,14 @@ time: ``_window_kv_layout()`` tags the non-compressed pools and
 ``compressed_kv_layout()`` the compressed ones, so ``_make_kv_pool`` only ever
 sees members of this enum. The ``v41_fp4`` value keeps the shared enum's
 spelling (the only one an external consumer could match); the other values
-are NPU-only spellings — members are consumed by identity, never by value.
+are also used in the NPU prefill/decode handshake.
 """
 
 import enum
 
 import torch
+
+from sglang.srt.environ import envs
 
 
 def pa_nd_num_pages(size: int, page_size: int) -> int:
@@ -30,22 +32,32 @@ def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
 class NPUDSV4KVLayout(str, enum.Enum):
     V4_BF16 = "v4_bf16"
     V4_FP8 = "v4_fp8"
-    # A3 uses the same unquantized row for SWA and C1/C2, with BF16 index K.
+    # Arch22 keeps the SWA in BF16 and selects C1/C2 and index K separately.
     V41_BF16 = "v41_bf16"
+    V41_G64 = "v41_cmp_g64_s8_f32_544_v1"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
+
+    @classmethod
+    def v41_compressed(cls, arch35: bool):
+        if arch35:
+            return cls.V41_CMP_FP4
+        if envs.SGLANG_NPU_DSV41_G64_KV.get():
+            return cls.V41_G64
+        return cls.V41_BF16
 
     @property
     def is_compressed(self) -> bool:
         # A property of the pool role, not of the layer's compress ratio -- a
         # ratio-1 aggregate is still read as cmp_kv by the ds41 attention op.
-        return self is NPUDSV4KVLayout.V41_CMP_FP4
+        return self in (NPUDSV4KVLayout.V41_CMP_FP4, NPUDSV4KVLayout.V41_G64)
 
     @property
     def quant_group(self) -> int:
         """Values sharing one quant scale; None = not used by this row."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V41_G64: 64,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
@@ -61,6 +73,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V41_G64: None,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: "mxfp8_bf16",
@@ -77,6 +90,7 @@ class NPUDSV4KVLayout(str, enum.Enum):
         """Row-width alignment; None = not used by this row."""
         return {
             NPUDSV4KVLayout.V4_BF16: None,
+            NPUDSV4KVLayout.V41_G64: 32,
             NPUDSV4KVLayout.V41_BF16: None,
             NPUDSV4KVLayout.V4_FP8: None,
             NPUDSV4KVLayout.V41_SWA_FP8: 32,
@@ -93,6 +107,12 @@ class NPUDSV4KVLayout(str, enum.Enum):
         (mxfp8) or head_dim // 2 (packed mxfp4, two e2m1 per byte), scales are
         G * bf16.
         """
+        if self is NPUDSV4KVLayout.V41_G64:
+            if (nope_dim, rope_dim) != (448, 64):
+                raise ValueError(
+                    "G64 INT8 requires 448 non-rotary and 64 rotary values"
+                )
+            return 512 + 8 * torch.float32.itemsize, torch.int8
         if self in (NPUDSV4KVLayout.V4_BF16, NPUDSV4KVLayout.V41_BF16):
             return nope_dim + rope_dim, torch.bfloat16
         if self is NPUDSV4KVLayout.V4_FP8:
@@ -120,7 +140,11 @@ class NPUDSV4KVLayout(str, enum.Enum):
         and 2 share the same packed-fp4 row shape. The V4.1 scale is one uint8
         e8m0 per 32 values.
         """
-        if self is NPUDSV4KVLayout.V41_BF16:
+        if self in (NPUDSV4KVLayout.V41_BF16, NPUDSV4KVLayout.V41_G64):
+            if envs.SGLANG_NPU_DSV41_H128_INDEXER.get():
+                if head_dim != 128:
+                    raise ValueError("H128 requires 128 Indexer dimensions")
+                return head_dim, 1, torch.int8, torch.float16
             return head_dim, 0, torch.bfloat16, torch.float32
         if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
             assert head_dim % 32 == 0, head_dim

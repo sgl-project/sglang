@@ -28,6 +28,7 @@ from sgl_kernel_npu.operators.mem_cache import (
 from sgl_kernel_npu.operators.norm import rms_norm
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
     NPUDSV4KVLayout,
     get_a3_c2_state_bank_count,
@@ -111,7 +112,31 @@ class NPUDeepSeekV4SingleKVPool(DeepSeekV4SingleKVPool):
         )
 
 
-def _write_dsv41_bf16_rows(buf, loc, cache):
+def _pack_dsv41_g64(kv: torch.Tensor) -> torch.Tensor:
+    """Pack each post-RoPE row as 512 S8 codes followed by eight FP32 scales."""
+    if kv.shape[-1] != 512 or kv.dtype != torch.bfloat16:
+        raise ValueError("Expected BF16 post-RoPE keys with head_dim=512")
+    # Only new rows are packed. The attention operator consumes the stored
+    # bytes directly, with no history-sized intermediate.
+    groups = kv.reshape(-1, 64)
+    if groups.device.type == "npu":
+        import torch_npu
+
+        codes, scales = torch_npu.npu_dynamic_quant(groups, dst_type=torch.int8)
+        if scales.dtype != torch.float32 or codes.dtype != torch.int8:
+            raise RuntimeError("Expected FP32 dequant scales and INT8 codes")
+    else:
+        x = groups.float()
+        scales = x.abs().amax(-1) / 127.0
+        scales = torch.where(scales == 0, 1.0, scales)
+        codes = (x / scales[:, None]).round().clamp(-127, 127).to(torch.int8)
+    return torch.cat(
+        (codes.reshape(-1, 512), scales.reshape(-1, 8).contiguous().view(torch.int8)),
+        dim=1,
+    )
+
+
+def _write_dsv41_rows(buf, loc, cache):
     """Fixed-shape A3 scatter; page zero is reserved for padding, never live KV."""
     rows = buf.view(-1, 1, buf.shape[-1])
     slots = loc.reshape(-1).long()
@@ -127,7 +152,7 @@ def _write_dsv41_bf16_rows(buf, loc, cache):
 class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     """NPU DeepSeek-V4.1 KV pool.
 
-    A3 stores unquantized BF16 rows. A5 rows are fully quantized by
+    Arch22 stores BF16 windows with BF16 or G64 INT8 history. A5 rows are fully quantized by
     ``kv_compress_epilog_v2`` (no bf16 RoPE tail), so
     the row width and store dtype come from :class:`NPUDSV4KVLayout`.
     ``V41_SWA_FP8`` is the model-wide window/main pool (FP8 E4M3 group 32, 544 B)
@@ -147,6 +172,7 @@ class DSV41NPUSingleKVPool(NPUDeepSeekV4SingleKVPool):
     ):
         assert layout in (
             NPUDSV4KVLayout.V41_BF16,
+            NPUDSV4KVLayout.V41_G64,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
         ), layout
@@ -384,9 +410,9 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
 
 
 class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
-    """NPU DeepSeek-V4.1 index K: BF16 on A3, packed FP4 on A5.
+    """NPU DeepSeek-V4.1 index K: BF16 or INT8 on A3, packed FP4 on A5.
 
-    A3 stores a BF16 K row directly and has no scale payload. On A5,
+    A3 stores BF16 directly or INT8 with a separate FP16 scale. On A5,
     ``indexer_prologue_k_dsl`` consumes two separate PA_ND buffers::
 
         k_cache        uint8 [pages, page_size // ratio, 1, index_head_dim // 2]
@@ -411,15 +437,20 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         return layout.indexer_kv_info(self.index_head_dim)
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
-        if self.use_fp4_indexer:
+        if self.use_fp4_indexer or self.index_k_buffer[0].dtype == torch.int8:
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
         if self.use_fp4_indexer:
             return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
-        assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
-        _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k)
+        scale = self.index_scale_buffer[layer_id]
+        if scale.numel():
+            assert index_k_scale is not None, "A3 INT8 index K requires FP16 scales"
+            _write_dsv41_rows(scale, loc, index_k_scale.reshape(-1, 1))
+        else:
+            assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
+        _write_dsv41_rows(self.index_k_buffer[layer_id], loc, index_k)
 
 
 class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
@@ -481,14 +512,20 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
 
     def compressed_kv_layout(self, compress_ratio: int):
-        """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
+        """Use the same storage format for the capacity planner and the pool."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
-            return (
-                NPUDSV4KVLayout.V41_CMP_FP4
-                if is_npu_arch35()
-                else NPUDSV4KVLayout.V41_BF16
-            )
+            return NPUDSV4KVLayout.v41_compressed(is_npu_arch35())
         return NPUDSV4KVLayout.V4_FP8 if is_npu_arch35() else NPUDSV4KVLayout.V4_BF16
+
+    def pd_kv_layout(self) -> str:
+        signature = super().pd_kv_layout()
+        if (
+            self._is_v41_model()
+            and not is_npu_arch35()
+            and envs.SGLANG_NPU_DSV41_H128_INDEXER.get()
+        ):
+            return signature + ",index:h128_s8_f16_130_v1"
+        return signature
 
     def _window_kv_layout(self):
         """Row format of the non-compressed (full/swa/window) pools.
@@ -541,6 +578,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         )
         if kv_layout in (
             NPUDSV4KVLayout.V41_BF16,
+            NPUDSV4KVLayout.V41_G64,
             NPUDSV4KVLayout.V41_SWA_FP8,
             NPUDSV4KVLayout.V41_CMP_FP4,
         ):
@@ -941,7 +979,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         buf = pool.kv_buffer[self._swa_local_layer_id(layer_id)]
         if isinstance(pool, DSV41NPUSingleKVPool):
             if pool.layout is NPUDSV4KVLayout.V41_BF16:
-                _write_dsv41_bf16_rows(buf, loc, cache)
+                _write_dsv41_rows(buf, loc, cache)
                 return
             # A V4.1 window row is FP8 E4M3 group 32 (544 B), not the V4 584-byte
             # arch35 row: the ds41 attention op reads ori_kv with all head_dim values
@@ -1108,12 +1146,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             return
         compress_pool = item.compress_kv_pool
         assert compress_pool is not None, "Missing compressed KV pool"
-        if (
-            isinstance(compress_pool, DSV41NPUSingleKVPool)
-            and compress_pool.layout is NPUDSV4KVLayout.V41_BF16
+        if isinstance(compress_pool, DSV41NPUSingleKVPool) and compress_pool.layout in (
+            NPUDSV4KVLayout.V41_BF16,
+            NPUDSV4KVLayout.V41_G64,
         ):
-            assert kv_scale is None, "A3 V4.1 compressed KV is unquantized BF16"
-            _write_dsv41_bf16_rows(compress_pool.kv_buffer[compress_layer_id], loc, kv)
+            assert kv_scale is None
+            if compress_pool.layout is NPUDSV4KVLayout.V41_G64:
+                kv = _pack_dsv41_g64(kv)
+            _write_dsv41_rows(compress_pool.kv_buffer[compress_layer_id], loc, kv)
             return
         if device_type == "npu":
             # PA_ND layout: kv_buffer[layer_id] shape = (num_pages, page_size,

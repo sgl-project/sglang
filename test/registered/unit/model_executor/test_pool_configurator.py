@@ -1585,6 +1585,39 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner.ring_sizes[2] = 8
             self.assertEqual(planner._get_c2_state_fixed_bytes(2), 40 * 2 * 512 * 4)
 
+    def test_arch22_native_history_budget(self):
+        from sglang.srt.environ import envs
+
+        for main, index in ((False, False), (False, True), (True, False), (True, True)):
+            with (
+                self.subTest(main=main, index=index),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=False,
+                ),
+                envs.SGLANG_NPU_DSV41_G64_KV.override(main),
+                envs.SGLANG_NPU_DSV41_H128_INDEXER.override(index),
+                self._planner(
+                    "v41", None, 128, 128, [1, 2, 2, 2], [0, 1, 2, 3], npu=True
+                ) as planner,
+            ):
+                history, key = (544 if main else 1024), (130 if index else 256)
+                self.assertEqual(planner.kv_bytes, 1024)
+                self.assertEqual(planner.bytes_per_full_token, 2.5 * (history + key))
+                budget = (
+                    4 * 128 * 1024
+                    + (640 + 3 * 320) * history
+                    + (768 + 3 * 384) * key
+                    + planner._get_c2_state_fixed_bytes(2)
+                )
+                self.assertEqual(
+                    planner.calculate_pool_sizes(budget, 128).max_total_num_tokens, 512
+                )
+                self.assertEqual(
+                    planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens,
+                    384,
+                )
+
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"
         npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
