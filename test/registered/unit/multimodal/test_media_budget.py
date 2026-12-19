@@ -61,6 +61,34 @@ def test_local_video_is_charged_once_by_each_loader(tmp_path):
         assert budget.remaining == 0
 
 
+@pytest.mark.parametrize("encoding", ["plain", "unpadded", "lf", "crlf", "split pad"])
+@pytest.mark.parametrize("size", [1000, 1001, 1002])
+def test_inline_base64_is_charged_its_decoded_size(encoding, size):
+    """A payload is charged what it decodes to, whatever its whitespace or padding,
+    so it fits a budget of exactly that size."""
+    data = bytes(range(256)) * 3 + bytes(size - 768)
+    plain = base64.b64encode(data).decode()
+    encoded = {
+        "plain": plain,
+        "unpadded": plain.rstrip("="),
+        "lf": base64.encodebytes(data).decode(),
+        "crlf": base64.encodebytes(data).decode().replace("\n", "\r\n"),
+        "split pad": plain[:-1] + "\n" + plain[-1],
+    }[encoding]
+    url = "data:image/png;base64," + encoded
+    with media_budget(size) as budget:
+        assert media_io.get_image_bytes(url) == data
+        assert budget.remaining == 0
+    with media_budget(size - 1) as budget, pytest.raises(MediaBudgetExceeded):
+        media_io.get_image_bytes(url)
+    assert budget.remaining == size - 1
+    # The first payload's estimate is given back, which leaves room for the second.
+    with media_budget(2 * size) as budget:
+        for _ in range(2):
+            assert media_io.get_image_bytes(url) == data
+        assert budget.remaining == 0
+
+
 @pytest.mark.parametrize("backend", ["soundfile", "torchcodec"])
 def test_ordinary_pcm_has_a_decoded_sample_budget(monkeypatch, backend):
     import numpy as np

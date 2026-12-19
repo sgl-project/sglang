@@ -1,3 +1,5 @@
+import base64
+import binascii
 import io
 import os
 import tempfile
@@ -222,6 +224,105 @@ class TestImageDecodeErrors(CustomTestCase):
         ):
             processor.decode_media_snapshot(snapshot, Modality.IMAGE)
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
+
+
+class TestInlineBase64Media(CustomTestCase):
+    def setUp(self):
+        self.raw = _image_bytes("WEBP", size=(256, 256))
+        self.encoded = pybase64.b64encode(self.raw).decode()
+
+    def test_wrapped_or_unpadded_base64_decodes(self):
+        """Line-wrapped, whitespace-padded, unpadded or partially padded base64
+        media must decode to the original bytes instead of failing as invalid base64."""
+        self.assertTrue(self.encoded.endswith("="))
+        lf_wrapped = base64.encodebytes(self.raw).decode()
+        crlf_wrapped = "".join(
+            self.encoded[i : i + 64] + "\r\n" for i in range(0, len(self.encoded), 64)
+        )
+        variants = {
+            "lf": lf_wrapped,
+            "crlf": crlf_wrapped,
+            "spaces": f"  {self.encoded}\t ",
+            "unpadded": self.encoded.rstrip("="),
+        }
+        for name, variant in variants.items():
+            for fn, prefix in (
+                (get_image_bytes, "data:image/webp;base64,"),
+                (get_image_bytes, ""),
+                (get_video_bytes, "data:video/mp4;base64,"),
+            ):
+                with self.subTest(variant=name, fn=fn, prefix=prefix):
+                    self.assertEqual(fn(prefix + variant), self.raw)
+        # One "=" of a two-"=" padding ("QQ="), which the Rust fetch path also accepts.
+        data = self.raw + b"\0" * ((1 - len(self.raw)) % 3)
+        partial = pybase64.b64encode(data).decode()[:-1]
+        self.assertTrue(partial.endswith("=") and not partial.endswith("=="))
+        with self.subTest(variant="partial padding"):
+            self.assertEqual(get_image_bytes("data:image/webp;base64," + partial), data)
+        image, _ = load_image(
+            "data:image/webp;base64," + lf_wrapped, gpu_image_decode=False
+        )
+        self.assertEqual(image.size, (256, 256))
+
+    def test_other_non_base64_characters_stay_invalid(self):
+        """Only ASCII whitespace and missing padding are forgiven; any other
+        character, inserted or in place of data, must still be invalid base64."""
+        # Past the first line break, so the whitespace retry reaches the character.
+        mid = 87
+        lf_wrapped = base64.encodebytes(self.raw).decode()
+        for name, base in (("unwrapped", self.encoded), ("lf", lf_wrapped)):
+            for junk in ("*", "-", "_", "%2B", "\x0b", "\xa0"):
+                for mode, rest in (("inserted", mid), ("replacing", mid + len(junk))):
+                    payload = base[:mid] + junk + base[rest:]
+                    with (
+                        self.subTest(base=name, junk=junk, mode=mode),
+                        self.assertRaises(binascii.Error),
+                    ):
+                        get_image_bytes("data:image/webp;base64," + payload)
+
+    def test_whitespace_joined_payloads_stay_invalid(self):
+        """Two padded payloads joined by whitespace leave "=" mid-string once the
+        whitespace is removed, and must still be rejected as invalid base64."""
+        self.assertTrue(self.encoded.endswith("="))
+        joined = {
+            "short": "QQ== QQ==",
+            "two images": f"{self.encoded}\n{self.encoded}",
+        }
+        for name, payload in joined.items():
+            for prefix in ("data:image/webp;base64,", ""):
+                with (
+                    self.subTest(payload=name, prefix=prefix),
+                    self.assertRaises(binascii.Error),
+                ):
+                    get_image_bytes(prefix + payload)
+
+    def test_cut_off_payloads_stay_invalid(self):
+        """A payload cut off inside a group of 4 characters usually leaves unused
+        bits set in its last character, which encoders leave zero. Like on the Rust
+        fetch path, it must stay invalid instead of decoding the part that arrived,
+        which an audio decoder would load."""
+        data = self.raw + b"\0" * (-len(self.raw) % 3) + b"\xff" * 3
+        encoded = pybase64.b64encode(data).decode()
+        self.assertTrue(encoded.endswith("////"))
+        cuts = {"2 mod 4": encoded[:-2], "3 mod 4": encoded[:-1], "partial pad": "QU="}
+        for name, cut in list(cuts.items()):
+            lines = (cut[i : i + 76] + "\n" for i in range(0, len(cut), 76))
+            cuts[name + ", lf"] = "".join(lines)
+        for name, payload in cuts.items():
+            for fn, prefix in (
+                (get_image_bytes, "data:image/webp;base64,"),
+                (get_image_bytes, ""),
+                (load_audio, "data:audio/wav;base64,"),
+            ):
+                with (
+                    self.subTest(cut=name, fn=fn, prefix=prefix),
+                    self.assertRaises(binascii.Error),
+                ):
+                    fn(prefix + payload)
+        # Complete unpadded payloads of both lengths have no bits set and decode.
+        for payload, raw in (("QQ", b"A"), ("QUI", b"AB"), ("QQ\n", b"A")):
+            with self.subTest(payload=payload):
+                self.assertEqual(get_image_bytes(payload), raw)
 
 
 if __name__ == "__main__":

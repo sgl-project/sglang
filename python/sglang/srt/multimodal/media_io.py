@@ -23,6 +23,7 @@ import math
 import os
 import socket
 import stat
+import string
 import threading
 import time
 import zlib
@@ -52,6 +53,7 @@ from sglang.srt.multimodal.media_budget import (
     charge_media_buffer,
     charge_media_bytes,
     check_decoded_bytes,
+    release_media_bytes,
 )
 from sglang.srt.utils.device import is_cuda, is_npu
 from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
@@ -722,22 +724,95 @@ def is_local_media_path(value: str) -> bool:
     return _allow_local_media_files and os.path.exists(value)
 
 
-def _decode_bare_base64(value: str) -> bytes:
-    charge_base64(value)
+_ASCII_WHITESPACE = "\t\n\f\r "
+_DELETE_ASCII_WHITESPACE = str.maketrans("", "", _ASCII_WHITESPACE)
+_BASE64_VALUES = {
+    c: i
+    for i, c in enumerate(
+        string.ascii_uppercase + string.ascii_lowercase + string.digits + "+/"
+    )
+}
+
+
+def _has_set_leftover_bits(value: str) -> bool:
+    """Whether the last character of a 2- or 3-character final group has bits
+    set that the decoded bytes don't use (4 or 2 bits)."""
+    data_len = len(value) - (2 if value.endswith("==") else value.endswith("="))
+    unused_bits = (0, 0, 0b1111, 0b11)[data_len % 4]
+    if not unused_bits:
+        return False
+    # A character outside the alphabet is left for the decode to reject.
+    return bool(unused_bits & _BASE64_VALUES.get(value[data_len - 1], 0))
+
+
+# WHATWG forgiving-base64 (https://infra.spec.whatwg.org/#forgiving-base64-decode),
+# which browsers use for data: URLs. Unlike the spec, partial padding ("QQ=") decodes
+# and set leftover bits are rejected, as in the Rust fetch path.
+def _decode_forgiving_base64(value: str) -> Optional[bytes]:
+    if any(c in value for c in _ASCII_WHITESPACE):
+        value = value.translate(_DELETE_ASCII_WHITESPACE)
+    elif len(value) % 4 == 0:
+        # Already normalized, and the caller's strict decode of it failed.
+        return None
+    if len(value) % 4 == 1:
+        # No padding makes this valid, so skip padding and decoding.
+        return None
+    if _has_set_leftover_bits(value):
+        # Encoders leave these bits zero, so the payload was most likely cut off.
+        # A cut between groups of 4 characters still decodes; only the media
+        # decoder can catch that.
+        return None
+    value += "=" * (-len(value) % 4)
     try:
         return pybase64.b64decode(value, validate=True)
+    except ValueError:
+        return None
+
+
+def _exact_base64_size(value: str) -> int:
+    """Decoded size of whitespace-free base64, padded, partially padded or not."""
+    padding = 2 if value.endswith("==") else int(value.endswith("="))
+    return max(0, len(value) * 3 // 4 - padding)
+
+
+def _charge_bare_base64(value: str) -> tuple[str, int]:
+    """Charge the budget for decoding `value`. Return the value to decode and the
+    amount charged."""
+    try:
+        return value, charge_base64(value)
+    except MediaBudgetExceeded:
+        pass
+    # The estimate counts whitespace and missing padding as data, so a payload that
+    # only fits without them is charged its decoded size.
+    if any(c in value for c in _ASCII_WHITESPACE):
+        value = value.translate(_DELETE_ASCII_WHITESPACE)
+    size = _exact_base64_size(value)
+    charge_media_bytes(size)
+    return value, size
+
+
+def _decode_bare_base64(value: str) -> bytes:
+    value, charged = _charge_bare_base64(value)
+    try:
+        decoded = pybase64.b64decode(value, validate=True)
     except ValueError as e:
-        if not value.startswith("/"):
-            raise
-        # Neither base64 nor an existing local file: say both.
-        hint = (
-            "no such file exists"
-            if _allow_local_media_files
-            else "local media files are not allowed"
-        )
-        raise ValueError(
-            f"Media is not valid base64 ({e}) and {hint}: {shorten_media_source(value)}"
-        ) from e
+        decoded = _decode_forgiving_base64(value)
+        if decoded is None:
+            if not value.startswith("/"):
+                raise
+            # Neither base64 nor an existing local file: say both.
+            hint = (
+                "no such file exists"
+                if _allow_local_media_files
+                else "local media files are not allowed"
+            )
+            raise ValueError(
+                f"Media is not valid base64 ({e}) and {hint}: {shorten_media_source(value)}"
+            ) from e
+    if len(decoded) < charged:
+        # Keep only what the payload decoded to, as for a plain encoding of it.
+        release_media_bytes(charged - len(decoded))
+    return decoded
 
 
 def load_audio(
