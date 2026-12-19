@@ -2726,15 +2726,26 @@ class UnifiedRadixCache(BasePrefixCache):
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
             # Overlapping chain actions may revisit nodes with Full KV already
             # backed up. Skip only when no transfer remains.
-            if device_value.numel() == 0 and not comp_xfers:
+            component_only = device_value.numel() == 0
+            if component_only and not comp_xfers:
                 continue
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
-            host_indices = self._execute_kv_backup(
-                node_id,
-                device_value,
-                comp_xfers,
-                sidecar_xfers,
-            )
+            # An incremental write-back reuses the existing Full host copy.
+            # Allocating an auxiliary slot can evict that very copy from a
+            # shared host pool before the victim is marked write_back_queued.
+            host_lock = None
+            if write_back and component_only:
+                host_lock = self.inc_host_lock_ref(node_id).to_dec_params()
+            try:
+                host_indices = self._execute_kv_backup(
+                    node_id,
+                    device_value,
+                    comp_xfers,
+                    sidecar_xfers,
+                )
+            finally:
+                if host_lock is not None:
+                    self.dec_host_lock_ref(node_id, host_lock)
             if host_indices is None:
                 return None
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
