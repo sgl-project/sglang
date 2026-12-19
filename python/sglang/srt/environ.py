@@ -2164,6 +2164,9 @@ class Envs:
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
     # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
+    # GLM5Next ViT input patches per microbatch. A single attention segment
+    # may exceed the budget. Set to 0 to disable microbatching and video slicing.
+    SGLANG_GLM5_NEXT_VISION_MAX_PATCHES = EnvInt(131072)
     # A request whose videos exceed this many tokens, and whose combined video embedding the
     # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
     # declare it. Unset is the chunk size; <= 0 turns it off.

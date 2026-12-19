@@ -18,7 +18,10 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
 )
-from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
+from sglang.srt.disaggregation.encoder.receiver import (
+    EmbeddingData,
+    MultiModalEmbeddingData,
+)
 from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
@@ -37,7 +40,9 @@ from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import
 )
 from sglang.srt.managers.io_struct import unwrap_from_pickle
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
+from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_context
 from sglang.srt.utils.serialization import safe_pickle_loads
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -231,14 +236,62 @@ class TestEncoderCacheIdentity(CustomTestCase):
             forward.assert_called_once()
             self.assertEqual(len(encoder.mm_cache), 1)
 
-        from sglang.srt.runtime_context import get_context
-
         override = get_context().override_server_args(enable_prefix_mm_cache=True)
         override.install()
         try:
             asyncio.run(run())
         finally:
             override.restore()
+
+    def test_glm5_next_video_preserves_encoder_item_and_part_order(self):
+        enc, prep_obj = object.__new__(MMEncoder), object.__new__(EncoderPreprocessor)
+        prep_obj.model_type = "glm5_next"
+        enc.__dict__.update(
+            rank=0,
+            model_type="glm5_next",
+            cache_namespace="sha256:" + "12" * 32,
+            preprocessor=prep_obj,
+            _stage_embedding_batch=Mock(),
+        )
+        grids = torch.tensor([[2, 2, 4], [3, 2, 2]])
+        patches = torch.arange(56, dtype=torch.float32).reshape(28, 2)
+        prep = EncoderPreprocessResult(
+            {"pixel_values_videos": patches, "video_grid_thw": grids}, grids, [4, 3]
+        )
+        model = SimpleNamespace(
+            visual=lambda p, grid_thw: p[::4], use_data_parallel=False
+        )
+        seen_grids = []
+
+        def encode(items):
+            self.assertEqual(len(items), 1)
+            seen_grids.append(items[0].video_grid_thw.tolist())
+            return Glm5NextForConditionalGeneration.get_video_feature(model, items)
+
+        args = ("video-parts", Modality.VIDEO, prep, encode, patches, 2, [1, 1])
+        ctx = EncodeContext(*args, {}, None, False, True)
+        with get_context().override_server_args(enable_prefix_mm_cache=False):
+            direct = asyncio.run(enc._compute_direct_embedding(ctx, keep_on_gpu=False))
+            misses = enc._encode_missing(patches, prep, [1, 0], Modality.VIDEO, encode)
+        self.assertEqual(seen_grids, [grids.tolist(), grids.flip(0).tolist()])
+        torch.testing.assert_close(direct, patches[::4])
+        torch.testing.assert_close(misses[0], direct[4:])
+        torch.testing.assert_close(misses[1], direct[:4])
+
+        reqs = [dict(req_id=ctx.req_id, num_parts=2, part_idx=i) for i in range(2)]
+        sizes = enc._stage_embeddings(ctx, reqs, direct, keep_on_gpu=False)
+        self.assertEqual([s[1] for s in sizes], [4, 3])
+        first, second = enc._stage_embedding_batch.call_args.args[0]
+        self.assertEqual((first.part_idx, second.part_idx), (0, 1))
+        recv = MultiModalEmbeddingData.from_embedding_data(
+            second, model_type="glm5_next"
+        )
+        recv.add(first)
+        self.assertTrue(recv.ready)
+        torch.testing.assert_close(recv.get_mm_extra_meta()["video_grid_thw"], grids)
+        torch.testing.assert_close(
+            recv.get_embedding(is_concat=True)[Modality.VIDEO], direct
+        )
 
     def test_grid_content_and_namespace_identify_each_embedding(self):
         encoder = MMEncoder.__new__(MMEncoder)
