@@ -2149,6 +2149,13 @@ class FlashInferIndicesUpdaterDecode:
             global_override_indptr_cpu = None
 
 
+@dataclass(frozen=True)
+class _PackedWindow:
+    """Only the mask bound is needed once both CSR streams are packed."""
+
+    window_left: int
+
+
 class FlashInferIndicesUpdaterPrefill:
     def __init__(
         self,
@@ -2314,19 +2321,43 @@ class FlashInferIndicesUpdaterPrefill:
             prefix_is_full_seq = False
         sliding_window_size = self.sliding_window_size
         assert sliding_window_size is not None
-        # One window read for the window wrapper, whatever the mode: extend,
-        # target verify or draft extend, planned eagerly or for a graph replay.
-        # K for a ragged extend's tokens is written after the paged pass, so
-        # that pass reads the prefix alone and masks it itself.
-        window = window_read(
-            seq_lens=seq_lens,
-            prefix_lens=prefix_lens,
-            window=sliding_window_size,
-            prefix_only=use_ragged,
-        )
+        packed = None
+        if (
+            prefix_is_full_seq
+            and not use_ragged
+            and spec_info is not None
+            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.custom_mask is None
+            and spec_info.ragged_verify_layout is None
+            and self._swa_kv_pool is None
+            and not self.attn_backend.runner_ids.reads_are_translated
+            and prefill_wrappers[0].is_cuda_graph_enabled
+            and sliding_window_size > 0
+            and 0 < seq_lens.numel() == req_pool_indices.numel() <= 1024
+            and self.attn_backend.prefill_cuda_graph_metadata.get(seq_lens.numel())
+            is prefill_wrappers
+        ):
+            packed = self._pack_dflash_window_indices(
+                plan, req_pool_indices, seq_lens, spec_info.draft_token_num
+            )
+        if packed is None:
+            # Ragged extends read only the prefix and mask it themselves.
+            window = window_read(
+                seq_lens=seq_lens,
+                prefix_lens=prefix_lens,
+                window=sliding_window_size,
+                prefix_only=use_ragged,
+            )
+        else:
+            # The kernel already computed both ranges. Keep the window hint
+            # for the planner without recomputing lengths and starts on CUDA.
+            window = _PackedWindow(sliding_window_size)
+
         for wrapper_id in range(2):
             swa_paged_custom_mask = None
-            if wrapper_id == 0:
+            if packed is not None:
+                paged_kernel_lens = paged_kernel_lens_sum = kv_start_idx = None
+            elif wrapper_id == 0:
                 paged_kernel_lens = window.lens
                 kv_start_idx = window.start
                 if use_ragged:
@@ -2379,7 +2410,47 @@ class FlashInferIndicesUpdaterPrefill:
                 cross_attention_custom_mask=swa_paged_custom_mask,
                 window=window if wrapper_id == 0 else None,
                 plan=plan,
+                packed=packed[wrapper_id] if packed is not None else None,
             )
+
+    def _pack_dflash_window_indices(self, plan, req_pool_indices, seq_lens, width):
+        """Write the two graph CSR streams from a single token-granular table."""
+        from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
+            fill_draft_verify_metadata,
+        )
+
+        bs = seq_lens.numel()
+        src = self.attn_backend.runner_ids.read_source(
+            plan, req_pool_indices=req_pool_indices, bs=bs
+        )
+        indices = self.attn_backend.cuda_graph_kv_indices
+        # _create_prefill_wrappers binds the window first, then full attention.
+        # Its index refresh copies each buffer onto itself, a no-op. Check
+        # capacity against the table width, including padded request slots.
+        if (
+            src.ids.stride(1) != 1
+            or not src.row_ids.is_contiguous()
+            or not seq_lens.is_contiguous()
+            or any(buf.numel() < bs * src.ids.size(1) for buf in indices)
+        ):
+            return None
+        qo = self.qo_indptr[0][: bs + 1]
+        fill_draft_verify_metadata(
+            bs=bs,
+            seq_lens=seq_lens,
+            req_pool_indices=src.row_ids,
+            req_to_token=src.ids,
+            num_tokens_per_req=width,
+            qo_indptr=qo,
+            kv_indptr=self.kv_indptr[1],
+            kv_indices=indices[1],
+            mask_indptr=None,
+            window_size=self.sliding_window_size,
+            window_kv_indptr=self.kv_indptr[0],
+            window_kv_indices=indices[0],
+            append_verify=True,
+        )
+        return [(indices[i], self.kv_indptr[i][: bs + 1], qo) for i in range(2)]
 
     def _build_swa_prefix_custom_mask(
         self,
@@ -2483,8 +2554,8 @@ class FlashInferIndicesUpdaterPrefill:
         wrapper_ragged: BatchPrefillWithRaggedKVCacheWrapper,
         wrapper_paged: BatchPrefillWithPagedKVCacheWrapper,
         req_pool_indices: torch.Tensor,
-        paged_kernel_lens: torch.Tensor,
-        paged_kernel_lens_sum: int,
+        paged_kernel_lens: Optional[torch.Tensor],
+        paged_kernel_lens_sum: Optional[int],
         seq_lens: torch.Tensor,
         prefix_lens: Optional[torch.Tensor],
         kv_start_idx: torch.Tensor,
@@ -2498,9 +2569,10 @@ class FlashInferIndicesUpdaterPrefill:
         cross_attention_custom_mask: Optional[torch.Tensor] = None,
         seq_lens_cpu: Optional[torch.Tensor] = None,
         custom_kv_indices: Optional[torch.Tensor] = None,
-        window: Optional[WindowRead] = None,
+        window: Optional[WindowRead | _PackedWindow] = None,
         *,
         plan: IterationIds,
+        packed: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ):
         bs = len(seq_lens)
         # Unified SWA wrapper-0: gather from the swa canonical directly -- its
@@ -2509,7 +2581,10 @@ class FlashInferIndicesUpdaterPrefill:
         runner_ids = self.attn_backend.runner_ids
         use_swa_source = use_sliding_window_kv_pool and runner_ids.reads_are_translated
         read_kind = IdSpaceKind.SLIDING_WINDOW if use_swa_source else IdSpaceKind.FULL
-        if spec_info is None:
+        if packed is not None:
+            kv_indices, kv_indptr, qo_indptr = packed
+            custom_mask = None
+        elif spec_info is None:
             assert prefix_lens is not None
             assert len(seq_lens) == len(req_pool_indices)
             # Normal extend

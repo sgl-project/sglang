@@ -1,4 +1,7 @@
-"""One-launch TARGET_VERIFY metadata fill for the DFlash draft (Triton backend).
+"""One-launch TARGET_VERIFY metadata fill for DFlash.
+
+FlashInfer includes the query block in both KV streams. In that mode use
+seq_lens + L and W + L below and leave the mask and window offsets unset.
 
 Outputs:
   qo_indptr[0..bs]         = b * L
@@ -31,6 +34,7 @@ def _draft_verify_meta_kernel(
     L,
     W,
     HAS_WINDOW: tl.constexpr,
+    APPEND_VERIFY: tl.constexpr,
     BLOCK_BS: tl.constexpr,
     BLOCK: tl.constexpr,
     NCHUNK: tl.constexpr,
@@ -41,6 +45,10 @@ def _draft_verify_meta_kernel(
     seqs = tl.load(seq_lens_ptr + offs_bs, mask=offs_bs < bs, other=0).to(tl.int64)
     before = offs_bs < b
     seq_b = tl.load(seq_lens_ptr + b).to(tl.int64)
+    if APPEND_VERIFY:
+        seqs += L
+        seq_b += L
+        W += L
     kv_start = tl.sum(tl.where(before, seqs, 0), 0)
     if HAS_WINDOW:
         wls = tl.minimum(seqs, W)
@@ -51,29 +59,29 @@ def _draft_verify_meta_kernel(
         if b == 0:
             tl.store(qo_indptr_ptr, 0)
             tl.store(kv_indptr_ptr, 0)
-            tl.store(mask_indptr_ptr, 0)
+            if mask_indptr_ptr is not None:
+                tl.store(mask_indptr_ptr, 0)
             if HAS_WINDOW:
                 tl.store(w_indptr_ptr, 0)
         tl.store(qo_indptr_ptr + b + 1, (b + 1) * L)
         tl.store(kv_indptr_ptr + b + 1, (kv_start + seq_b).to(tl.int32))
-        incl = offs_bs <= b
-        mlen = tl.sum(tl.where(incl, L * (seqs + L), 0), 0)
-        tl.store(mask_indptr_ptr + b + 1, mlen)
+        if mask_indptr_ptr is not None:
+            incl = offs_bs <= b
+            mlen = tl.sum(tl.where(incl, L * (seqs + L), 0), 0)
+            tl.store(mask_indptr_ptr + b + 1, mlen)
         if HAS_WINDOW:
             tl.store(w_indptr_ptr + b + 1, (w_start + wl_b).to(tl.int32))
-            tl.store(w_offsets_ptr + b, off_b.to(tl.int32))
+            if w_offsets_ptr is not None:
+                tl.store(w_offsets_ptr + b, off_b.to(tl.int32))
     row = tl.load(rpi_ptr + b).to(tl.int64) * stride_r2t
     for start in range(c * BLOCK, seq_b, NCHUNK * BLOCK):
         i = start + tl.arange(0, BLOCK)
         m = i < seq_b
         tok = tl.load(r2t_ptr + row + i, mask=m, other=0)
         tl.store(kv_indices_ptr + kv_start + i, tok.to(tl.int64), mask=m)
-    if HAS_WINDOW:
-        for start in range(c * BLOCK, wl_b, NCHUNK * BLOCK):
-            i = start + tl.arange(0, BLOCK)
-            m = i < wl_b
-            tok = tl.load(r2t_ptr + row + off_b + i, mask=m, other=0)
-            tl.store(w_indices_ptr + w_start + i, tok.to(tl.int64), mask=m)
+        if HAS_WINDOW:
+            # The window is a suffix of the same row. Reuse the token ids.
+            tl.store(w_indices_ptr + w_start + i - off_b, tok, mask=m & (i >= off_b))
 
 
 def fill_draft_verify_metadata(
@@ -91,10 +99,13 @@ def fill_draft_verify_metadata(
     window_kv_indptr=None,
     window_kv_indices=None,
     window_kv_offsets=None,
+    append_verify=False,
 ):
     has_window = window_size is not None and window_size > 0
-    BLOCK_BS = max(16, triton.next_power_of_2(bs))
-    NCHUNK = 4
+    # With few FlashInfer rows, allow up to 128 CTAs per row so a 128K
+    # context can be gathered in one pass. Keep the draft grid unchanged.
+    BLOCK_BS = max(4 if append_verify else 16, triton.next_power_of_2(bs))
+    NCHUNK = max(1, 512 // BLOCK_BS) if append_verify else 4
     dummy = kv_indptr
     _draft_verify_meta_kernel[(bs, NCHUNK)](
         seq_lens,
@@ -112,6 +123,7 @@ def fill_draft_verify_metadata(
         int(num_tokens_per_req),
         int(window_size) if has_window else 0,
         HAS_WINDOW=has_window,
+        APPEND_VERIFY=append_verify,
         BLOCK_BS=BLOCK_BS,
         BLOCK=1024,
         NCHUNK=NCHUNK,

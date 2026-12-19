@@ -222,7 +222,7 @@ for _mod, _fn, _backend, _caps in [
         "dflash_draft_verify_metadata",
         "fill_draft_verify_metadata",
         KernelBackend.TRITON,
-        spec.HIP_ONLY,
+        spec.CUDA_OR_HIP,
     ),
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)

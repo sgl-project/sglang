@@ -14,7 +14,9 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.layers.attention import flashinfer_backend as fb
+from sglang.srt.mem_cache.kv.alloc import runner_ids
 from sglang.srt.mem_cache.kv.alloc.id_space import window_read
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -250,6 +252,159 @@ class TestFlashInferWindowForward(CustomTestCase):
             max_kv_len=2,
         )
         self.assertEqual(wrapper._window_left, -1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestDFlashWindowIndices(CustomTestCase):
+    def _setup(self, bs, width, window, row_size):
+        def buf(n):
+            return torch.full((n,), -7, device="cuda", dtype=torch.int32)
+
+        table = torch.randperm(
+            (bs + 2) * row_size, device="cuda", dtype=torch.int32
+        ).view(bs + 2, row_size)
+        self.plans = []
+
+        def record(qo, kv, indices, *args, window_left=-1, **kwargs):
+            self.plans.append((qo, kv, indices, window_left))
+
+        self.wrappers = [
+            SimpleNamespace(
+                is_cuda_graph_enabled=True, _custom_mask_buf=None, begin_forward=record
+            )
+            for _ in range(2)
+        ]
+        parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
+        with (
+            patch.object(runner_ids, "get_parallel", return_value=parallel),
+            patch.object(runner_ids, "is_cp_sharded_padded", return_value=False),
+        ):
+            ids = runner_ids.RunnerIds(
+                req_to_token=table,
+                token_to_kv_pool_allocator=None,
+                token_to_kv_pool=SimpleNamespace(id_spaces=dict),
+                page_size=1,
+                device="cuda",
+            )
+        backend = SimpleNamespace(
+            dispatch_reason=fb.WrapperDispatch.SLIDING_WINDOW,
+            runner_ids=ids,
+            cuda_graph_kv_indices=[buf(bs * row_size + 1) for _ in range(2)],
+            prefill_cuda_graph_metadata={bs: self.wrappers},
+            _swa_kv_pool=None,
+            _swa_space=None,
+            kv_indptr=[buf(bs + 2) for _ in range(2)],
+            qo_indptr=[buf(bs + 2) for _ in range(2)],
+            kv_last_page_len=buf(bs).fill_(1),
+            flashinfer_kv_cache_dtype=torch.bfloat16,
+            prefill_wrappers_ragged=[None, None],
+        )
+        runner = SimpleNamespace(
+            sliding_window_size=window,
+            dtype=torch.bfloat16,
+            model_config=SimpleNamespace(
+                head_dim=DIM,
+                get_max_num_attention_heads=lambda: HEADS,
+                get_num_kv_heads=lambda tp, dcp: KV_HEADS,
+            ),
+        )
+        with patch.object(fb, "get_parallel", return_value=parallel):
+            self.obj = fb.FlashInferIndicesUpdaterPrefill(runner, backend)
+        self.spec = DFlashVerifyInput(
+            draft_token=buf(bs * width),
+            positions=buf(bs * width),
+            draft_token_num=width,
+        )
+
+    def _update(self, lengths, rows):
+        self.plans.clear()
+        self.obj.update_sliding_window(
+            req_pool_indices=torch.tensor(rows, device="cuda"),
+            seq_lens=torch.tensor(lengths, device="cuda"),
+            seq_lens_cpu=torch.tensor(lengths),
+            seq_lens_sum=sum(lengths),
+            prefix_lens=None,
+            prefill_wrappers=self.wrappers,
+            use_ragged=False,
+            encoder_lens=None,
+            spec_info=self.spec,
+            plan=None,
+        )
+
+    def test_matches_separate_gathers(self):
+        for width, window, lengths in [
+            (8, 2047, [122880]),
+            (8, 2047, [17, 131075, 2047, 2048]),
+            (3, 1, [0, 1, 2]),
+            (5, 257, [256, 257, 258, 0, 3105]),
+            (1, 127, [0, 1024, 16, 128] * 17),
+        ]:
+            bs = len(lengths)
+            self._setup(bs, width, window, max(lengths) + width)
+            ids = self.obj.attn_backend.runner_ids
+            # Remap slots and shrink rows in the same graph buffers.
+            for step in range(2):
+                rows = list(range(1, bs + 1))
+                if step:
+                    rows.reverse()
+                    lengths = [n // 3 for n in lengths]
+                with patch.object(fb, "window_read", wraps=window_read) as read_window:
+                    self._update(lengths, rows)
+                    read_window.assert_not_called()
+                seq = torch.tensor(lengths, device="cuda")
+                read = window_read(
+                    seq_lens=seq, prefix_lens=seq, window=window, prefix_only=False
+                )
+                self.assertEqual(len(self.plans), 2)
+                for i, (qo, kv, indices, left) in enumerate(self.plans):
+                    self.assertIs(
+                        indices, self.obj.attn_backend.cuda_graph_kv_indices[i]
+                    )
+                    lens = seq if i else read.lens
+                    ref, ref_kv, ref_qo, _ = self.spec.generate_attn_arg_prefill(
+                        req_pool_indices=torch.tensor(rows, device="cuda"),
+                        paged_kernel_lens=lens,
+                        paged_kernel_lens_sum=int(lens.sum()),
+                        runner_ids=ids,
+                        plan=None,
+                        window=None if i else read,
+                    )
+                    self.assertEqual(left, -1 if i else window)
+                    torch.testing.assert_close(qo, ref_qo)
+                    torch.testing.assert_close(kv, ref_kv)
+                    torch.testing.assert_close(indices[: ref.numel()], ref)
+                    self.assertEqual(int(indices[-1]), -7)
+                    self.assertEqual(int(self.obj.kv_indptr[i][-1]), -7)
+
+    def test_fallback(self):
+        self._setup(2, 3, 4, 32)
+        obj = self.obj
+        for owner, field, value in (
+            (self.spec, "custom_mask", torch.ones(1)),
+            (self.spec, "ragged_verify_layout", object()),
+            (obj, "_swa_kv_pool", object()),
+            (
+                obj.attn_backend,
+                "runner_ids",
+                SimpleNamespace(reads_are_translated=True),
+            ),
+            (self.wrappers[0], "is_cuda_graph_enabled", False),
+            (obj.attn_backend, "prefill_cuda_graph_metadata", {}),
+            (
+                obj.attn_backend,
+                "cuda_graph_kv_indices",
+                [buf[:1] for buf in obj.attn_backend.cuda_graph_kv_indices],
+            ),
+        ):
+            with (
+                self.subTest(field=field),
+                patch.object(owner, field, value),
+                patch.object(obj, "call_begin_forward") as begin,
+            ):
+                self._update([1, 7], [1, 2])
+                self.assertEqual(begin.call_count, 2)
+                for call in begin.call_args_list:
+                    self.assertIsNone(call.kwargs.get("packed"))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
