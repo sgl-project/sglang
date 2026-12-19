@@ -2939,13 +2939,13 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-routed-experts-forcing`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Reuse a session's first-computed routed experts when the engine recomputes its tokens (see the routed_experts_session_key request field). Requires --enable-return-routed-experts and --moe-runner-backend triton, flashinfer_cutlass or flashinfer_trtllm_routed. Limits: <a href="https://github.com/radixark/miles/issues/5150">radixark/miles#5150</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Reuse a session's first-computed routed experts when the engine recomputes its tokens (see the routed_experts_session_key request field). Requires --enable-return-routed-experts and --moe-runner-backend triton, flashinfer_cutlass or flashinfer_trtllm_routed. With --enable-return-indexer-topk on DeepSeek-V4.1 (CUDA), those tokens also attend their first-computed indexer top-k, which the rank that sends outputs keeps on disk next to the capture cache. Limits: <a href="https://github.com/radixark/miles/issues/5150">radixark/miles#5150</a>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--routed-experts-forcing-max-tokens`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum tokens of held routed experts per TP rank, in host memory or --routed-experts-forcing-dir; the least recently used sessions are evicted first.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum tokens of held routed experts per TP rank, in host memory or --routed-experts-forcing-dir, and of held indexer rows; the least recently used sessions are evicted first.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`4000000`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
@@ -3089,7 +3089,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-return-indexer-topk`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable returning indexer topk indices of layers with indexer with responses. A retracted request returns the rows it captured before the retract, held on disk next to the capture cache; its re-prefill still attends its own top-k. Not supported with pipeline parallelism.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable returning indexer topk indices of layers with indexer with responses. A retracted request returns the rows it captured before the retract, held on disk next to the capture cache; its re-prefill attends its own top-k unless --enable-routed-experts-forcing replays them. Not supported with pipeline parallelism.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>

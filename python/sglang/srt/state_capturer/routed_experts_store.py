@@ -1,17 +1,19 @@
 """Held routes for routed-experts forcing.
 
 Row ``i`` holds the experts token ``i`` was routed to in the forward that
-produced token ``i + 1``, so ``n`` tokens have ``n - 1`` rows.
+produced token ``i + 1``, so ``n`` tokens have ``n - 1`` rows. A segment may also
+hold the indexer top-k of its rows, which is forced with them.
 """
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import tempfile
 import weakref
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Optional, Union
 
 import msgspec
@@ -19,6 +21,7 @@ import numpy as np
 import torch
 
 _TORCH_DTYPES = {np.dtype(np.uint8): torch.uint8, np.dtype(np.int16): torch.int16}
+_FILE_COPIES = itertools.count()
 
 
 class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
@@ -45,14 +48,18 @@ class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
 class _RowsFile:
     """A file of rows, removed with the last reference to it."""
 
-    def __init__(self, path: str, rows: np.ndarray):
+    def __init__(self, path: str, *, dtype: np.dtype, shape: tuple[int, ...]):
+        self.path = path
+        self.dtype = dtype
+        self.shape = shape
+        weakref.finalize(self, _remove, path)
+
+    @staticmethod
+    def write(path: str, rows: np.ndarray) -> _RowsFile:
         # Not rows.tofile, which drops the error of a failed write below 4 KiB.
         with open(path, "wb") as f:
             f.write(np.ascontiguousarray(rows))
-        self.path = path
-        self.dtype = rows.dtype
-        self.shape = rows.shape
-        weakref.finalize(self, _remove, path)
+        return _RowsFile(path, dtype=rows.dtype, shape=rows.shape)
 
 
 class FileRows:
@@ -64,6 +71,25 @@ class FileRows:
         self._file = file
         self._start = start
         self._stop = stop
+
+    @staticmethod
+    def of_file(path: str, *, dtype: np.dtype, shape: tuple[int, ...]) -> FileRows:
+        """The rows of an existing file, which is removed with their last reference."""
+        return FileRows(
+            _RowsFile(path, dtype=np.dtype(dtype), shape=shape), 0, shape[0]
+        )
+
+    @property
+    def span(self) -> tuple[str, int, int]:
+        """``(file, first row, rows)``."""
+        return self._file.path, self._start, len(self)
+
+    def owning(self) -> FileRows:
+        """These rows in a file of their own, next to the one they are a view of."""
+        if self.base is None:
+            return self
+        path = f"{self._file.path}.{next(_FILE_COPIES)}"
+        return FileRows(_RowsFile.write(path, np.asarray(self)), 0, len(self))
 
     def __len__(self) -> int:
         return self._stop - self._start
@@ -99,14 +125,23 @@ Rows = Union[np.ndarray, FileRows]
 
 
 class RouteSegment(msgspec.Struct, frozen=True, kw_only=True, eq=False):
-    """Read-only rows ``[start, start + n)`` of shape ``[n, moe_layers, top_k]``."""
+    """Read-only rows ``[start, start + n)`` of shape ``[n, moe_layers, top_k]``.
+
+    ``indexer`` is the indexer top-k of the same rows as the capture cache stores
+    it, on the rank that keeps indexer rows when they are forced too.
+    """
 
     start: int
     routes: Rows
+    indexer: Optional[FileRows] = None
 
     def __post_init__(self) -> None:
         if self.start < 0 or self.routes.ndim != 3:
             raise ValueError(f"segment at {self.start} of shape {self.routes.shape}")
+        if self.indexer is not None and len(self.indexer) != len(self.routes):
+            raise ValueError(
+                f"{len(self.indexer)} indexer rows for {len(self.routes)} routes"
+            )
         if isinstance(self.routes, np.ndarray):
             self.routes.flags.writeable = False
 
@@ -142,8 +177,12 @@ class HeldRoutes(msgspec.Struct, frozen=True, kw_only=True, eq=False):
             if segment.start >= end:
                 break
             if segment.end > end:
-                routes = segment.routes[: end - segment.start]
-                segment = RouteSegment(start=segment.start, routes=routes)
+                n = end - segment.start
+                segment = RouteSegment(
+                    start=segment.start,
+                    routes=segment.routes[:n],
+                    indexer=None if segment.indexer is None else segment.indexer[:n],
+                )
             kept.append(segment)
         return HeldRoutes(segments=tuple(kept))
 
@@ -160,6 +199,17 @@ class HeldRoutes(msgspec.Struct, frozen=True, kw_only=True, eq=False):
             lo, hi = max(start, s.start), min(stop, s.end)
             if lo < hi:
                 out[lo - start : hi - start] = s.routes[lo - s.start : hi - s.start]
+
+    def indexer_spans(self, start: int, stop: int) -> Iterator[tuple[str, int, int]]:
+        """``(file, first row, rows)`` of the indexer rows ``[start, stop)``, in order."""
+        if not 0 <= start <= stop <= self.end:
+            raise ValueError(f"rows [{start}, {stop}) are outside [0, {self.end})")
+        for s in self.segments:
+            lo, hi = max(start, s.start), min(stop, s.end)
+            if lo < hi:
+                if s.indexer is None:
+                    raise ValueError(f"rows [{lo}, {hi}) hold no indexer rows")
+                yield s.indexer[lo - s.start : hi - s.start].span
 
 
 class Admission(msgspec.Struct, frozen=True, kw_only=True, eq=False):
@@ -218,7 +268,7 @@ class HeldRoutesStore:
             return rows
         self._num_files += 1
         path = os.path.join(self._directory, f"{self._num_files}.rows")
-        return FileRows(_RowsFile(path, rows), 0, len(rows))
+        return FileRows(_RowsFile.write(path, rows), 0, len(rows))
 
     def admit(self, key: str, *, token_ids: Sequence[int], force_len: int) -> Admission:
         """The key's rows ``[0, n)`` for the largest ``n <= force_len`` whose tokens
@@ -286,8 +336,9 @@ class HeldRoutesStore:
                 routes = np.array(routes)
             if isinstance(routes, np.ndarray):
                 routes = self.keep(routes)
-            if routes is not s.routes:
-                s = RouteSegment(start=s.start, routes=routes)
+            indexer = None if s.indexer is None else s.indexer.owning()
+            if routes is not s.routes or indexer is not s.indexer:
+                s = RouteSegment(start=s.start, routes=routes, indexer=indexer)
             segments.append(s)
         return HeldRoutes(segments=tuple(segments))
 
@@ -317,10 +368,16 @@ class ForcingBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
 
     ``routes`` is ``[tokens, moe_layers, top_k]`` logical expert ids, zero where the
     mask is off, in the held dtype on the host and int32 on the device.
+
+    With indexer forcing, ``forced_rows`` lists the forced token rows and
+    ``indexer`` is their ``[forced, indexer_layers, index_topk]`` int32 top-k, on
+    the host of the rank that keeps indexer rows; the other ranks receive it.
     """
 
     mask: torch.Tensor
     routes: torch.Tensor
+    forced_rows: Optional[torch.Tensor] = None
+    indexer: Optional[torch.Tensor] = None
 
     def padded_to(self, num_tokens: int) -> ForcingBatch:
         """The batch with unforced rows appended (a mixed batch's decode rows)."""
@@ -330,12 +387,14 @@ class ForcingBatch(msgspec.Struct, frozen=True, kw_only=True, eq=False):
         if extra == 0:
             return self
         pad = self.routes.new_zeros((extra, *self.routes.shape[1:]))
-        return ForcingBatch(
+        return msgspec.structs.replace(
+            self,
             mask=torch.cat([self.mask, self.mask.new_zeros(extra)]),
             routes=torch.cat([self.routes, pad]),
         )
 
     def to_device(self, device) -> ForcingBatch:
+        """The mask and routes on the device; the indexer rows stay behind."""
         return ForcingBatch(
             mask=self.mask.to(device, non_blocking=True),
             routes=self.routes.to(device, non_blocking=True).to(torch.int32),

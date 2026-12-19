@@ -8,7 +8,7 @@ import tempfile
 import time
 import weakref
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Optional
+from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
 import numpy as np
 import pybase64
@@ -34,6 +34,8 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
     decode_indexer_topk,
     is_zstd_indexer_topk,
 )
+from sglang.srt.state_capturer.routed_experts_forcing import forces_indexer_topk
+from sglang.srt.state_capturer.routed_experts_store import FileRows
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -233,15 +235,16 @@ class NvmeMmapHostCache(BaseHostCache):
             for start in range(0, cache_pool_idx.numel(), _GATHER_ROWS):
                 span = cache_pool_idx[start : start + _GATHER_ROWS]
                 f.write(self.buffer.index_select(0, span).numpy())
-        # The copy runs in the scheduler, once per retracted request.
+        # The copy runs in the scheduler, once per retracted request and, with
+        # routed-experts forcing, once per finished request of a session.
         now = time.monotonic()
         self._num_held_rows += cache_pool_idx.numel()
         self._hold_secs += now - started
         if now - self._hold_logged_at >= _HOLD_LOG_INTERVAL_SECS:
             self._hold_logged_at = now
             logger.info(
-                "NvmeMmapHostCache[%s] has held %d rows (%.2f GB) of retracted "
-                "requests in %d files, in %.1f s",
+                "NvmeMmapHostCache[%s] has held %d rows (%.2f GB) in %d files, "
+                "in %.1f s",
                 self.name,
                 self._num_held_rows,
                 self._num_held_rows * (self._nbytes // max(self.num_tokens, 1)) / _GB,
@@ -421,14 +424,47 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             return
         super().capture(layer_id, topk_indices)
 
+    def hold(self, slots: torch.Tensor) -> FileRows:
+        """The stored rows of ``slots`` in a file of their own, removed with the
+        last reference to them."""
+        cache = self.host_cache
+        return FileRows.of_file(
+            cache.hold_rows(slots),
+            dtype=cache.buffer.numpy().dtype,
+            shape=(slots.numel(), cache.num_layers, cache.topk_size),
+        )
+
+    def read_held(
+        self, spans: Sequence[tuple[str, int, int]], *, pin_memory: bool = False
+    ) -> torch.Tensor:
+        """The rows of the ``(file, first row, rows)`` spans of ``hold`` files, in
+        order, as ``get_topk`` returns them."""
+        num_rows = sum(count for _, _, count in spans)
+        rows = torch.empty(
+            (num_rows, self.num_indexer_layers, self.index_topk),
+            dtype=torch.int32,
+            pin_memory=pin_memory,
+        )
+        filled = 0
+        for path, offset, count in spans:
+            self.host_cache.read_held_rows(
+                path, offset, count, out=rows[filled : filled + count]
+            )
+            filled += count
+        return rows
+
     def snapshot_on_retract(self, req: "Req", *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request captured past its held rows, so that it
         returns the rows of the forwards that produced its tokens rather than those
-        of the re-prefill, which attends its own top-k (rows are not forced).
+        of the re-prefill, which attends its own top-k.
 
-        Runs before the request releases its KV slots, which index the host cache.
+        Not where forcing holds the rows: that re-prefill attends them, and so
+        captures them again. Runs before the request releases its KV slots, which
+        index the host cache.
         """
         if not req.return_indexer_topk or not self.has_host_cache:
+            return
+        if forces_indexer_topk(req):
             return
         if not req.kv.holds_kv or not req.output_ids:
             return

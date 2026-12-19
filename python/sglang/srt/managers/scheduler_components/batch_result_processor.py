@@ -251,7 +251,9 @@ class SchedulerBatchResultProcessor:
             )
         forcing = get_global_routed_experts_forcing()
         if forcing is not None and not isinstance(req.finished_reason, FINISH_ABORT):
-            forcing.commit_on_finish(req)
+            forcing.commit_on_finish(
+                req, req_to_token=self.req_to_token_pool.req_to_token
+            )
 
     def _maybe_collect_indexer_topk(self, req: Req):
         if not req.return_indexer_topk:

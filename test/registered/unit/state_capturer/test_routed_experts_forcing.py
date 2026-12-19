@@ -1,6 +1,8 @@
 """Routed-experts forcing with fake capture tables, and its forced top-k."""
 
 import contextlib
+import gc
+import os
 import tempfile
 import unittest
 from array import array
@@ -19,6 +21,8 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.state_capturer import indexer_topk
+from sglang.srt.state_capturer.base import BaseTopkCapturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     REFUSED_DISABLED,
     REFUSED_NO_RETURN_ROUTED_EXPERTS,
@@ -53,15 +57,16 @@ class _Engine:
     on the weight version and the position. Every computed position writes its
     routes at a fresh KV slot, as the capturer does; slots are never reused."""
 
-    def __init__(self, directory=None):
+    def __init__(self, directory=None, indexer=None, max_tokens=10_000):
         self.host = torch.zeros((512, 3, 2), dtype=torch.int32)
         self.req_to_token = torch.zeros((8, 64), dtype=torch.int64)
         self.forcing = RoutedExpertsForcing(
             layout=LAYOUT,
-            max_tokens=10_000,
+            max_tokens=max_tokens,
             host_table=self.host,
             pin_memory=False,
             directory=directory,
+            indexer=indexer,
         )
         self.version = 0
         self._next_slot = 0
@@ -108,7 +113,11 @@ class _Engine:
                         packed=False,
                     )
                 self.host[slots, layer] = ids
+            self.index(slots, torch.arange(start, stop))
         return batch
+
+    def index(self, slots, positions):
+        """The index layers of a forward, after its gates; none here."""
 
     def decode(self, req, steps):
         """Decode steps, which compute only new positions and are never forced."""
@@ -117,6 +126,7 @@ class _Engine:
             slots = self._alloc(req, position, position + 1)
             for layer in LAYOUT.moe_layer_ids:
                 self.host[slots, layer] = self.gate(torch.tensor([position]), layer)[0]
+            self.index(slots, torch.tensor([position]))
             req.output_ids.append(100 + position)
 
     def retract(self, req):
@@ -134,7 +144,7 @@ class _Engine:
 
     def finish(self, req):
         self.collect(req)
-        self.forcing.commit_on_finish(req)
+        self.forcing.commit_on_finish(req, req_to_token=self.req_to_token)
 
     def rows(self, req, start, stop):
         slots = self.req_to_token[req.kv.req_pool_idx, start:stop]
@@ -355,7 +365,9 @@ class TestRoutedExpertsForcing(CustomTestCase):
                     attempts[0].routed_experts = attempts[0].routed_experts[:-1]
                 elif spoil == "missing":
                     attempts[0].routed_experts = None
-                engine.forcing.commit_on_finish(attempts[0])
+                engine.forcing.commit_on_finish(
+                    attempts[0], req_to_token=engine.req_to_token
+                )
                 self.assertEqual(engine.forcing.dropped_commits, 1)
                 _, refusal = engine.request("s", tokens + [4], force_len=9)
                 self.assertEqual(
@@ -409,6 +421,269 @@ class TestRoutedExpertsForcing(CustomTestCase):
                     topk_config=GATE,
                     packed=False,
                 )
+
+
+INDEX_LAYERS, INDEX_TOPK = 2, 4
+
+
+class _PackedHostCache(indexer_topk.NvmeMmapHostCache):
+    """Stores rows negated, as the Elias-Fano cache stores them packed."""
+
+    def write_rows(self, out_cache_loc, topk):
+        super().write_rows(out_cache_loc, -topk)
+
+    def _decode_rows(self, stored):
+        return -stored
+
+
+def _indexer_capturer(tmp, cache_cls=indexer_topk.NvmeMmapHostCache):
+    """The capturer of the rank that keeps indexer rows, or of one that keeps none."""
+    cache = cache_cls and cache_cls(
+        512, INDEX_LAYERS, INDEX_TOPK, "test", cache_dir=tmp, evict_interval_bytes=0
+    )
+    capturer = indexer_topk.IndexerTopkCapturer.__new__(
+        indexer_topk.IndexerTopkCapturer
+    )
+    BaseTopkCapturer.__init__(
+        capturer,
+        512,
+        1,
+        INDEX_LAYERS,
+        INDEX_TOPK,
+        "cpu",
+        "test",
+        allocate_host_cache=False,
+        allocate_device_cache=False,
+        host_cache=cache,
+    )
+    capturer.num_indexer_layers, capturer.index_topk = INDEX_LAYERS, INDEX_TOPK
+    return capturer
+
+
+class _IndexerEngine(_Engine):
+    """An engine whose index layers select by weight version and position, take
+    the forward's forced rows, and capture what they attend."""
+
+    def __init__(self, capturer, **kwargs):
+        super().__init__(indexer=capturer, **kwargs)
+        self.capturer = capturer
+        # What each index layer attended in the last forward: [rows, layers, topk].
+        self.attended = None
+
+    @staticmethod
+    def selection(positions, version):
+        layers = torch.arange(INDEX_LAYERS)[None, :, None]
+        ranks = torch.arange(INDEX_TOPK)[None, None, :]
+        rows = 1000 * version + 100 * layers + 10 * positions[:, None, None] + ranks
+        return rows.to(torch.int32)
+
+    def index(self, slots, positions):
+        selected = self.selection(positions, self.version)
+        if (forced := get_forward().routed_experts_forced) is not None:
+            for slot in range(INDEX_LAYERS):
+                if (held := forced.indexer_topk(slot)) is not None:
+                    rows, topk = held
+                    selected[:, slot].index_copy_(0, rows, topk)
+        self.attended = selected
+        if self.capturer.has_host_cache:
+            self.capturer.host_cache.write_rows(slots, selected)
+
+
+class TestIndexerForcing(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        self.tmp = enter_scope(self, tempfile.TemporaryDirectory())
+
+    def engine(self, cache_cls=indexer_topk.NvmeMmapHostCache, **kwargs):
+        capturer = _indexer_capturer(self.tmp, cache_cls)
+        self.addCleanup(capturer.destroy)
+        engine = _IndexerEngine(capturer, **kwargs)
+        set_global_routed_experts_forcing(engine.forcing)
+        return engine
+
+    def held_files(self):
+        return [
+            name
+            for _, _, names in os.walk(self.tmp)
+            for name in names
+            if ".rows" in name
+        ]
+
+    def test_recomputed_rows_attend_and_capture_the_held_top_k(self):
+        """A retract's re-prefill and the next turn's prefill run under newer
+        weights; every held row attends the top-k first computed for it, which is
+        also what the capture cache then holds for the client."""
+        for cache_cls in (indexer_topk.NvmeMmapHostCache, _PackedHostCache):
+            with self.subTest(cache_cls.__name__):
+                engine = self.engine(cache_cls)
+                prompt = list(range(10, 16))
+                turn1, _ = engine.request("s", prompt, force_len=0)
+                engine.extend(turn1, 0, 6)
+                turn1.output_ids.append(99)
+                engine.decode(turn1, 3)
+                first = engine.selection(torch.arange(9), version=0)
+
+                engine.retract(turn1)  # rows [0, 9) are held
+                (snapshot,) = turn1.routed_experts_forcing_state.held.segments
+                self.assertEqual(len(snapshot.indexer), 9)
+                engine.version = 1
+                batch = engine.extend(turn1, 0, 10)
+                self.assertEqual(batch.forced_rows.tolist(), list(range(9)))
+                self.assertTrue(torch.equal(batch.indexer, first))
+                self.assertTrue(torch.equal(engine.attended[:9], first))
+                # Row 9 was never computed before: it selects for itself.
+                self.assertTrue(
+                    torch.equal(
+                        engine.attended[9:],
+                        engine.selection(torch.tensor([9]), version=1),
+                    )
+                )
+                turn1.output_ids.append(98)
+                engine.decode(turn1, 2)
+                engine.finish(turn1)
+                slots = engine.req_to_token[turn1.kv.req_pool_idx, :12]
+                committed = engine.capturer.host_cache.read_rows(slots)
+                if cache_cls is _PackedHostCache:
+                    committed = -committed
+                self.assertTrue(torch.equal(committed[:9], first))
+
+                tokens = prompt + list(turn1.output_ids) + [7, 8, 9]
+                turn2, refusal = engine.request("s", tokens, force_len=12)
+                self.assertIsNone(refusal)
+                engine.version = 2
+                # A chunked prefill: each chunk takes its own rows.
+                for start, stop in ((0, 5), (5, 16)):
+                    batch = engine.extend(turn2, start, stop)
+                    forced = min(stop, 12) - start
+                    self.assertEqual(batch.forced_rows.tolist(), list(range(forced)))
+                    self.assertTrue(
+                        torch.equal(
+                            engine.attended[:forced], committed[start : start + forced]
+                        )
+                    )
+
+    def test_mixed_batch_forces_only_the_held_rows(self):
+        """Two requests in one extend: the held rows of the second sit after the
+        first one's rows."""
+        engine = self.engine()
+        fresh, _ = engine.request("a", [1, 2, 3], force_len=0)
+        held, _ = engine.request("b", list(range(10, 16)), force_len=0)
+        engine.extend(held, 0, 6)
+        held.output_ids.append(99)
+        engine.decode(held, 2)
+        engine.retract(held)  # rows [0, 8)
+        batch = engine.forcing.build_batch(
+            reqs=[fresh, held], prefix_lens=[0, 2], extend_lens=[3, 7]
+        )
+        self.assertEqual(batch.forced_rows.tolist(), [3, 4, 5, 6, 7, 8])
+        self.assertTrue(
+            torch.equal(batch.indexer, engine.selection(torch.arange(2, 8), version=0))
+        )
+        # Decode rows appended to the extend are never forced.
+        self.assertEqual(batch.padded_to(12).forced_rows.tolist(), [3, 4, 5, 6, 7, 8])
+
+    def test_rank_that_keeps_no_rows_forces_the_same_rows(self):
+        """Only the rank that sends outputs keeps indexer rows; the others hold
+        the same ranges and take the rows it broadcasts."""
+        engine = self.engine(cache_cls=None)
+        turn1, _ = engine.request("s", list(range(10, 16)), force_len=0)
+        engine.extend(turn1, 0, 6)
+        turn1.output_ids.append(99)
+        engine.decode(turn1, 3)
+        engine.retract(turn1)
+        (snapshot,) = turn1.routed_experts_forcing_state.held.segments
+        self.assertIsNone(snapshot.indexer)
+        batch = engine.forcing.build_batch(
+            reqs=[turn1], prefix_lens=[0], extend_lens=[10]
+        )
+        self.assertEqual(batch.forced_rows.tolist(), list(range(9)))
+        self.assertIsNone(batch.indexer)
+        with forcing_forward(batch, device="cpu"):
+            forced = get_forward().routed_experts_forced
+            for layer in LAYOUT.moe_layer_ids:
+                ids, weights, logits = engine.gate(torch.arange(10), layer)
+                forced.force_routing(
+                    topk_ids=ids,
+                    topk_weights=weights,
+                    router_logits=logits,
+                    layer_id=layer,
+                    topk_config=GATE,
+                    packed=False,
+                )
+            for slot in range(INDEX_LAYERS):
+                rows, topk = forced.indexer_topk(slot)
+                self.assertEqual(rows.tolist(), list(range(9)))
+                self.assertEqual(topk.shape, (9, INDEX_TOPK))
+        engine.extend(turn1, 0, 10)
+        turn1.output_ids.append(98)
+        engine.finish(turn1)
+        self.assertEqual(self.held_files(), [])
+
+    def test_unforced_index_layer_fails_the_forward(self):
+        engine = self.engine()
+        req, _ = engine.request("s", list(range(10, 16)), force_len=0)
+        engine.extend(req, 0, 6)
+        req.output_ids.append(99)
+        engine.decode(req, 2)
+        engine.retract(req)
+        batch = engine.forcing.build_batch(reqs=[req], prefix_lens=[0], extend_lens=[9])
+        with self.assertRaisesRegex(RuntimeError, r"capture slots \[1\]"):
+            with forcing_forward(batch, device="cpu"):
+                forced = get_forward().routed_experts_forced
+                for layer in LAYOUT.moe_layer_ids:
+                    ids, weights, logits = engine.gate(torch.arange(9), layer)
+                    forced.force_routing(
+                        topk_ids=ids,
+                        topk_weights=weights,
+                        router_logits=logits,
+                        layer_id=layer,
+                        topk_config=GATE,
+                        packed=False,
+                    )
+                forced.indexer_topk(0)
+
+    def test_held_files_go_with_their_rows(self):
+        """A retract's file goes with its request, a committed turn's with its
+        session's eviction; a cut turn keeps only its own rows."""
+        engine = self.engine(max_tokens=20)
+        prompt = list(range(10, 16))
+        turn1, _ = engine.request("s", prompt, force_len=0)
+        engine.extend(turn1, 0, 6)
+        turn1.output_ids.append(99)
+        engine.decode(turn1, 3)
+        engine.retract(turn1)
+        self.assertEqual(len(self.held_files()), 1)
+        engine.extend(turn1, 0, 10)
+        turn1.output_ids.append(98)
+        engine.finish(turn1)  # commits rows [0, 10) in a file of the turn
+        tokens = prompt + list(turn1.output_ids) + [7]
+        del turn1
+        gc.collect()
+        self.assertEqual(len(self.held_files()), 1)
+
+        # A retried turn 2 that forces fewer rows than the session holds.
+        turn2, refusal = engine.request("s", tokens, force_len=8)
+        self.assertIsNone(refusal)
+        engine.extend(turn2, 0, 12)
+        turn2.output_ids.append(97)
+        engine.finish(turn2)  # rows [0, 8) of the cut turn, then [8, 12)
+        (cut, own) = engine.forcing.store.admit(
+            "s", token_ids=tokens + [97], force_len=12
+        ).rows.segments
+        self.assertEqual((len(cut.indexer), len(own.indexer)), (8, 4))
+        self.assertIsNone(cut.indexer.base)
+        del turn2, cut, own
+        gc.collect()
+        self.assertEqual(len(self.held_files()), 2)
+
+        other, _ = engine.request("t", list(range(40, 52)), force_len=0)
+        engine.extend(other, 0, 12)
+        other.output_ids.append(1)
+        engine.finish(other)  # 12 + 12 rows exceed the budget: "s" is evicted
+        del other
+        gc.collect()
+        self.assertEqual(len(self.held_files()), 1)
 
 
 class TestCreate(CustomTestCase):

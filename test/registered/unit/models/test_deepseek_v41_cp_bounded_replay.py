@@ -421,6 +421,8 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                 enable_decoder_swa_bounded_replay=True,
                 enable_prefill_cp=True,
                 attn_cp_size=4,
+                enable_routed_experts_forcing=False,
+                enable_return_indexer_topk=False,
             )
             with (
                 mock.patch.object(deepseek_v4_hook, "resolving_view", return_value=cfg),

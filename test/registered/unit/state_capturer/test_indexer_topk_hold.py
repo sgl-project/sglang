@@ -19,6 +19,9 @@ from sglang.srt.runtime_context import restore_context, snapshot_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.state_capturer import indexer_topk as mod
 from sglang.srt.state_capturer.base import BaseTopkCapturer
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    set_global_routed_experts_forcing,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -232,6 +235,29 @@ class TestIndexerTopkHold(unittest.TestCase):
         engine.capturer.host_cache = None
         engine.capturer.snapshot_on_retract(req, req_to_token=engine.pool.req_to_token)
         self.assertIsNone(req.held_indexer_topk)
+
+    def test_forcing_holds_the_rows_of_its_requests(self):
+        """Routed-experts forcing holds the indexer rows of a session's request
+        itself, and its re-prefill captures them again: nothing to hold here."""
+        engine = self.engine()
+        forcing = SimpleNamespace(indexer=engine.capturer)
+        set_global_routed_experts_forcing(forcing)
+        req = engine.request()
+        engine.prefill(req)
+        engine.decode(req, 2)
+        req.routed_experts_forcing_state = object()
+        engine.retract(req)
+        self.assertIsNone(req.held_indexer_topk)
+        # A request without a session key is not forced, nor is any request when
+        # forcing does not replay the indexer.
+        for state, indexer in ((None, engine.capturer), (object(), None)):
+            forcing.indexer = indexer
+            req = engine.request()
+            engine.prefill(req)
+            engine.decode(req, 2)
+            req.routed_experts_forcing_state = state
+            engine.retract(req)
+            self.assertEqual(req.held_indexer_topk.end, 8)
 
     def test_destroy_removes_held_files(self):
         engine = self.engine()

@@ -96,7 +96,10 @@ from sglang.srt.layers.attention.dsv4.v41_indexer import (
     make_candidate_indexer,
     make_full_topk_indexer,
 )
-from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import prefill_k_slots
+from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import (
+    force_prefill_selection,
+    prefill_k_slots,
+)
 from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
     SparseTableBackend,
 )
@@ -145,6 +148,7 @@ from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_spec,
@@ -4153,9 +4157,28 @@ class DeepseekV4AttnBackend(
                 self.prefill_candidates.consume_prefill(inputs, published)
             else:
                 self.full_topk_indexer.topk_prefill(inputs)
+            self._force_low_ratio_prefill_topk(layer.layer_id, inputs)
             self._capture_low_ratio_prefill_topk(
                 layer.layer_id, inputs.out_raw_indices[: inputs.x.shape[0]]
             )
+
+    def _force_low_ratio_prefill_topk(
+        self, layer_id: int, inputs: PrefillInputs
+    ) -> None:
+        """Routed-experts forcing: the forced rows attend the top-k first computed
+        for them. Before capture, which records it; forced extends run eagerly, so
+        only this path selects for them."""
+        if (forced := get_forward().routed_experts_forced) is None:
+            return
+        slot = self._indexer_capturer_slots.get(layer_id)
+        if slot is None or (held := forced.indexer_topk(slot)) is None:
+            return
+        if inputs.req_rows is None or self.forward_metadata.late_layer_tail is not None:
+            raise RuntimeError(
+                "indexer top-k forcing needs every row of the extend in order; "
+                "prefill CP and decoder SWA bounded replay run other rows"
+            )
+        force_prefill_selection(inputs, *held)
 
     def _low_ratio_index_topk_captured(self, layer, projected_q, projected_w) -> None:
         ratio = layer.compress_ratio

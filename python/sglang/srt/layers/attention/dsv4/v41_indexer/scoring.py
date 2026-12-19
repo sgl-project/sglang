@@ -268,6 +268,29 @@ def prefill_index_plan(inputs: PrefillInputs) -> Optional[PrefillIndexPlan]:
     )
 
 
+def force_prefill_selection(
+    inputs: PrefillInputs, rows: torch.Tensor, selection: torch.Tensor
+) -> None:
+    """Replace the selection of the query rows ``rows`` with ``selection``:
+    ``[len(rows), topk]`` int32 request-local compressed positions, -1 padded.
+    A position its row does not see is dropped."""
+    plans, ratio = inputs.index_plans, inputs.compress_ratio
+    plan = (
+        plans[ratio]
+        if plans is not None and ratio in plans
+        else prefill_index_plan(inputs)
+    )
+    if plan is None:
+        return  # No row sees a compressed position: every selection is empty.
+    topk = selection.shape[1]
+    selection = torch.where(selection < plan.compress_lens[rows, None], selection, -1)
+    inputs.out_raw_indices[:, :topk].index_copy_(0, rows, selection)
+    if inputs.out_page_indices is not None:
+        columns = plan.request_starts[rows, None] + selection.clamp_min(0)
+        slots = torch.where(selection >= 0, inputs.k_slots[columns], -1)
+        inputs.out_page_indices[:, :topk].index_copy_(0, rows, slots.to(torch.int32))
+
+
 def get_deep_gemm_prefill_data(inputs: PrefillInputs) -> Optional[DeepGEMMPrefillData]:
     """None when the chunk has no row or no visible compressed position."""
     ratio = inputs.compress_ratio

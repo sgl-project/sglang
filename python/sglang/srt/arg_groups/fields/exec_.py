@@ -192,13 +192,16 @@ class ExecFeatures(msgspec.Struct):
         "Reuse a session's first-computed routed experts when the engine recomputes "
         "its tokens (see the routed_experts_session_key request field). Requires "
         "--enable-return-routed-experts and --moe-runner-backend triton, "
-        "flashinfer_cutlass or flashinfer_trtllm_routed.",
+        "flashinfer_cutlass or flashinfer_trtllm_routed. With "
+        "--enable-return-indexer-topk on DeepSeek-V4.1 (CUDA), those tokens also "
+        "attend their first-computed indexer top-k, which the rank that sends "
+        "outputs keeps on disk next to the capture cache.",
     ] = False
     routed_experts_forcing_max_tokens: A[
         int,
         "Maximum tokens of held routed experts per TP rank, in host memory or "
-        "--routed-experts-forcing-dir; the least recently used sessions are evicted "
-        "first.",
+        "--routed-experts-forcing-dir, and of held indexer rows; the least recently "
+        "used sessions are evicted first.",
     ] = 4_000_000
     routed_experts_forcing_dir: A[
         Optional[str],
@@ -212,8 +215,9 @@ class ExecFeatures(msgspec.Struct):
         bool,
         "Enable returning indexer topk indices of layers with indexer with "
         "responses. A retracted request returns the rows it captured before the "
-        "retract, held on disk next to the capture cache; its re-prefill still "
-        "attends its own top-k. Not supported with pipeline parallelism.",
+        "retract, held on disk next to the capture cache; its re-prefill attends "
+        "its own top-k unless --enable-routed-experts-forcing replays them. Not "
+        "supported with pipeline parallelism.",
     ] = False
     indexer_topk_encoding: A[
         str,

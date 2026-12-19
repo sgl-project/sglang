@@ -306,6 +306,69 @@ class TestHeldRoutesStore(CustomTestCase):
             gc.collect()
             self.assertEqual(os.listdir(directory), [])
 
+    def test_indexer_rows_follow_their_segment(self):
+        """A segment's indexer rows are cut with it, and the store copies a cut
+        view to a file of its own so that it does not pin the turn's file."""
+        with tempfile.TemporaryDirectory() as directory:
+
+            def indexer_rows(name, start, n):
+                rows = np.arange(start * 4, (start + n) * 4, dtype=np.int32)
+                path = os.path.join(directory, name)
+                rows.tofile(path)
+                return FileRows.of_file(path, dtype=np.int32, shape=(n, 2, 2))
+
+            def segment(name, start, n):
+                return RouteSegment(
+                    start=start,
+                    routes=_segment(start, n).routes,
+                    indexer=indexer_rows(name, start, n),
+                )
+
+            with self.assertRaisesRegex(ValueError, "3 indexer rows for 4 routes"):
+                RouteSegment(
+                    start=0,
+                    routes=_segment(0, 4).routes,
+                    indexer=indexer_rows("short", 0, 3),
+                )
+            gc.collect()
+            held = (
+                HeldRoutes().extended(segment("a", 0, 6)).extended(segment("b", 6, 4))
+            )
+            self.assertEqual(
+                list(held.indexer_spans(4, 9)),
+                [
+                    (os.path.join(directory, "a"), 4, 2),
+                    (os.path.join(directory, "b"), 0, 3),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "hold no indexer rows"):
+                list(_held(4).indexer_spans(0, 2))
+
+            store = HeldRoutesStore(max_tokens=1000)
+            first = store.admit("s", token_ids=range(11), force_len=0)
+            store.commit("s", token_ids=range(11), rows=held, admission=first)
+            del held
+            tokens = list(range(9)) + [50, 51, 52]
+            admission = store.admit("s", token_ids=tokens, force_len=8)
+            cut = admission.rows.segments[1].indexer
+            self.assertEqual(cut.span, (os.path.join(directory, "b"), 0, 2))
+            rows = admission.rows.extended(segment("c", 8, 3))
+            store.commit("s", token_ids=tokens, rows=rows, admission=admission)
+            del admission, rows, cut
+            gc.collect()
+            # "b" went with its last reference; its two kept rows are in a copy.
+            a, copy, c = sorted(os.listdir(directory))
+            self.assertEqual((a, c), ("a", "c"))
+            self.assertRegex(copy, r"^b\.\d+$")
+            kept = store.admit("s", token_ids=tokens, force_len=11).rows
+            np.testing.assert_array_equal(
+                np.concatenate([np.asarray(s.indexer) for s in kept.segments]).ravel(),
+                np.arange(44),
+            )
+            del kept, store
+            gc.collect()
+            self.assertEqual(os.listdir(directory), [])
+
 
 class TestForcingBatch(CustomTestCase):
     def test_unforced_recompute_tokens(self):

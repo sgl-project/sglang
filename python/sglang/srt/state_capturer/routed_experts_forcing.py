@@ -6,6 +6,11 @@ engine first computed for it; a request whose routes the engine no longer holds
 is refused before it runs. This keeps R3 (rollout routing replay) exact when
 a session's tokens are recomputed: the trainer replays the experts that sampled
 each token. Held routes live in routed_experts_store.py.
+
+Where the attention backend replays an indexer top-k (DeepSeek-V4.1 on CUDA) and
+the server captures it, the forced tokens also attend the indexer top-k first
+computed for them. Only the rank that sends outputs keeps those rows, next to
+the capture cache; it broadcasts a forward's rows to the other attention-TP ranks.
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.state_capturer.routed_experts_store import (
     Admission,
+    FileRows,
     ForcingBatch,
     HeldRoutes,
     HeldRoutesStore,
@@ -41,6 +47,7 @@ if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
     from sglang.srt.layers.moe.topk import TopKConfig
     from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.state_capturer.indexer_topk import IndexerTopkCapturer
     from sglang.srt.state_capturer.routed_experts import RoutedExpertsCapturer
 
 logger = logging.getLogger(__name__)
@@ -96,8 +103,11 @@ class RoutedExpertsForcing:
         host_table: torch.Tensor,
         pin_memory: bool,
         directory: Optional[str] = None,
+        indexer: Optional[IndexerTopkCapturer] = None,
     ):
         self.layout = layout
+        # Set when the indexer top-k is forced too.
+        self.indexer = indexer
         self.store = HeldRoutesStore(max_tokens, directory=directory)
         self.layer_ordinals = {
             layer_id: i for i, layer_id in enumerate(layout.moe_layer_ids)
@@ -113,8 +123,9 @@ class RoutedExpertsForcing:
         model: torch.nn.Module,
         capturer: RoutedExpertsCapturer,
         expert_location: Optional[ExpertLocationMetadata],
+        indexer: Optional[IndexerTopkCapturer] = None,
     ) -> RoutedExpertsForcing:
-        """Build forcing for the loaded model.
+        """Build forcing for the loaded model, and for ``indexer``'s top-k if given.
 
         Raises ValueError if the model cannot be forced.
         """
@@ -148,6 +159,7 @@ class RoutedExpertsForcing:
             host_table=capturer.host_cache.buffer,
             pin_memory=is_pin_memory_available(),
             directory=get_exec().features.routed_experts_forcing_dir,
+            indexer=indexer,
         )
 
     def capability(self) -> dict:
@@ -210,13 +222,46 @@ class RoutedExpertsForcing:
                 held_end=end,
                 force_len=state.force_len,
             )
-        return build_forcing_batch(
+        batch = build_forcing_batch(
             held=held,
             prefix_lens=prefix_lens,
             extend_lens=extend_lens,
             layout=self.layout,
             pin_memory=self._pin_memory,
         )
+        if batch is None or self.indexer is None:
+            return batch
+        return msgspec.structs.replace(
+            batch,
+            forced_rows=torch.nonzero(batch.mask).flatten(),
+            indexer=self._held_indexer_rows(held, prefix_lens, extend_lens),
+        )
+
+    def _held_indexer_rows(
+        self,
+        held: Sequence[HeldRoutes],
+        prefix_lens: Sequence[int],
+        extend_lens: Sequence[int],
+    ) -> Optional[torch.Tensor]:
+        """The indexer top-k of an extend's forced rows, in row order; None on a
+        rank that keeps no indexer rows."""
+        if not self.indexer.has_host_cache:
+            return None
+        spans = []
+        for held_routes, prefix_len, extend_len in zip(
+            held, prefix_lens, extend_lens, strict=True
+        ):
+            stop = min(prefix_len + extend_len, held_routes.end)
+            if stop > prefix_len:
+                spans.extend(held_routes.indexer_spans(prefix_len, stop))
+        return self.indexer.read_held(spans, pin_memory=self._pin_memory)
+
+    def _hold_indexer_rows(self, slots: torch.Tensor) -> Optional[FileRows]:
+        """The captured indexer rows of ``slots`` in a file of their own; None
+        where they are not forced or this rank keeps none."""
+        if self.indexer is None or not self.indexer.has_host_cache:
+            return None
+        return self.indexer.hold(slots)
 
     def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request computed past its held rows.
@@ -237,13 +282,17 @@ class RoutedExpertsForcing:
         slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
         rows = self.layout.narrow(self._host_table[slots].numpy())
         state.held = state.held.extended(
-            RouteSegment(start=start, routes=self.store.keep(rows))
+            RouteSegment(
+                start=start,
+                routes=self.store.keep(rows),
+                indexer=self._hold_indexer_rows(slots),
+            )
         )
         state.retract_snapshots += 1
 
-    def commit_on_finish(self, req: Req) -> None:
+    def commit_on_finish(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Commit the session's rows: held rows below the force length, then this
-        request's collected routed experts.
+        request's collected routed experts, with the indexer rows of its KV slots.
 
         A commit that cannot apply drops the key's rows instead of raising in the
         result loop, so the session's next turn is refused.
@@ -262,9 +311,13 @@ class RoutedExpertsForcing:
         try:
             if req.routed_experts is None:
                 raise ValueError("no routed experts were collected")
+            slots = req_to_token[
+                req.kv.req_pool_idx, state.force_len : len(tokens) - 1
+            ].to("cpu", torch.int64)
             own = RouteSegment(
                 start=state.force_len,
                 routes=self.layout.narrow(np.asarray(req.routed_experts)),
+                indexer=self._hold_indexer_rows(slots),
             )
             rows = state.held.truncated(state.force_len).extended(own)
             if self.store.commit(
@@ -323,25 +376,72 @@ def admit_forcing_request(req: Req, *, key: str) -> Optional[str]:
     return forcing.admit(req, key=key)
 
 
+def forces_indexer_topk(req: Req) -> bool:
+    """Whether the request's recomputed tokens attend the indexer top-k first
+    computed for them: forcing then holds those rows itself."""
+    forcing = get_global_routed_experts_forcing()
+    return (
+        forcing is not None
+        and forcing.indexer is not None
+        and req.routed_experts_forcing_state is not None
+    )
+
+
 @contextlib.contextmanager
 def forcing_forward(batch: ForcingBatch, *, device) -> Iterator[None]:
-    """Expose one extend forward's forced rows to every MoE gate it runs."""
+    """Expose one extend forward's forced rows to every MoE gate and index layer
+    it runs."""
+    forcing = get_global_routed_experts_forcing()
     forced = _ForcedForward(
         batch=batch.to_device(device),
-        layer_ordinals=get_global_routed_experts_forcing().layer_ordinals,
+        layer_ordinals=forcing.layer_ordinals,
+        indexer=_forced_indexer_topk(batch, forcing.indexer, device=device),
     )
     with get_forward().scoped(routed_experts_forced=forced):
         yield
     forced.check_every_layer_forced()
 
 
-class _ForcedForward:
-    """One extend forward's forced rows on the device, and the gates that took them."""
+def _forced_indexer_topk(
+    batch: ForcingBatch, capturer: Optional[IndexerTopkCapturer], *, device
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """``(forced token rows, their [forced, layers, topk] int32 top-k)`` on the
+    device, received from the rank that keeps indexer rows; None if not forced."""
+    if batch.forced_rows is None:
+        return None
+    rows = batch.forced_rows.to(device, non_blocking=True)
+    if batch.indexer is not None:
+        topk = batch.indexer.to(device, non_blocking=True)
+    else:
+        topk = torch.empty(
+            (rows.shape[0], capturer.num_indexer_layers, capturer.index_topk),
+            dtype=torch.int32,
+            device=device,
+        )
+    parallel = get_parallel()
+    if parallel.attn_tp_size > 1:
+        # Every rank forces the same rows, so the shapes agree; the rank that
+        # sends outputs is the group's rank 0.
+        parallel.attn_tp_group.broadcast(topk, src=0)
+    return rows, topk
 
-    def __init__(self, *, batch: ForcingBatch, layer_ordinals: dict[int, int]):
+
+class _ForcedForward:
+    """One extend forward's forced rows on the device, and the gates and index
+    layers that took them."""
+
+    def __init__(
+        self,
+        *,
+        batch: ForcingBatch,
+        layer_ordinals: dict[int, int],
+        indexer: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    ):
         self._batch = batch
         self._layer_ordinals = layer_ordinals
         self._forced_layers: set[int] = set()
+        self._indexer = indexer
+        self._forced_indexer_slots: set[int] = set()
 
     def force_routing(
         self,
@@ -374,6 +474,15 @@ class _ForcedForward:
             apply_routed_scaling_factor_on_output=topk_config.apply_routed_scaling_factor_on_output,
         )
 
+    def indexer_topk(self, slot: int) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """``(forced token rows, their [forced, topk] top-k)`` of the index layer
+        at capture slot ``slot``, which must attend it; None if not forced."""
+        if self._indexer is None:
+            return None
+        self._forced_indexer_slots.add(slot)
+        rows, topk = self._indexer
+        return rows, topk[:, slot]
+
     def check_every_layer_forced(self) -> None:
         # A gate that routes outside select_experts would recompute held rows freely.
         missing = self._layer_ordinals.keys() - self._forced_layers
@@ -382,6 +491,14 @@ class _ForcedForward:
                 "routed-experts forcing never reached the gates of MoE layers "
                 f"{sorted(missing)}"
             )
+        if self._indexer is not None:
+            # Likewise an index layer that selects outside the forced path.
+            slots = set(range(self._indexer[1].shape[1]))
+            if missing := slots - self._forced_indexer_slots:
+                raise RuntimeError(
+                    "routed-experts forcing never reached the index layers at "
+                    f"capture slots {sorted(missing)}"
+                )
 
 
 def _gate_problems(configs: Sequence[TopKConfig], *, top_k: int) -> list[str]:

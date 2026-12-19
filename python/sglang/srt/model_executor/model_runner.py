@@ -1355,11 +1355,20 @@ class ModelRunner:
             or self.is_draft_worker
         ):
             return
+        # The DeepSeek-V4.1 CUDA backend replays the top-k of its index layers.
+        forces_indexer = (
+            self.device == "cuda"
+            and torch.version.cuda is not None
+            and bool(
+                getattr(self.model_config.hf_text_config, "index_source_layer_ids", ())
+            )
+        )
         set_global_routed_experts_forcing(
             RoutedExpertsForcing.create(
                 model=self.model,
                 capturer=get_global_experts_capturer(),
                 expert_location=get_global_expert_location_metadata(),
+                indexer=get_global_indexer_capturer() if forces_indexer else None,
             )
         )
 
