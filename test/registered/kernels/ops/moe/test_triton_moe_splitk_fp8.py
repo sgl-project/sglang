@@ -2,11 +2,14 @@
 
 import math
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.moe import fused_moe_triton_kernels
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
+    _is_sm90,
     invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant,
     select_triton_moe_splitk_fp8,
 )
@@ -14,6 +17,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     sglang_per_token_group_quant_fp8,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.moe.moe_runner.triton_utils import fused_moe
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
     _maybe_select_splitk_fp8,
     fused_experts_impl,
@@ -151,9 +155,158 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
             select_triton_moe_splitk_fp8(1, 8, 256, 512, 7168, num_sms=0), 1
         )
 
+    def test_is_sm90_accepts_hopper_and_rejects_blackwell(self):
+        cases = [
+            ((8, 9), False),
+            ((9, 0), True),
+            ((10, 0), False),
+            ((12, 0), False),
+        ]
+        try:
+            for cap, expected in cases:
+                with self.subTest(capability=cap):
+                    _is_sm90.cache_clear()
+                    with (
+                        mock.patch.object(fused_moe_triton_kernels, "_is_cuda", True),
+                        mock.patch.object(
+                            torch.cuda, "is_available", return_value=True
+                        ),
+                        mock.patch.object(
+                            torch.cuda, "get_device_capability", return_value=cap
+                        ),
+                    ):
+                        self.assertEqual(_is_sm90(0), expected)
+        finally:
+            _is_sm90.cache_clear()
+
+    def test_maybe_select_splitk_fp8_scale_and_arch_guards_cpu(self):
+        hidden = torch.empty((1, 4096), device="cpu", dtype=torch.bfloat16)
+        w1 = torch.empty((16, 768, 4096), device="cpu", dtype=torch.float8_e4m3fn)
+        w1_scale = torch.empty((16, 6, 32), device="cpu", dtype=torch.float32)
+
+        base_kwargs = dict(
+            num_tokens=1,
+            topk=8,
+            num_experts=16,
+            n_full=768,
+            k=4096,
+            block_size_m=16,
+            hidden_states=hidden,
+            w1=w1,
+            w1_scale=w1_scale,
+            b1=None,
+            a1_scale=None,
+            a2_scale=None,
+            use_fp8_w8a8=True,
+            use_int8_w8a8=False,
+            use_int8_w8a16=False,
+            use_int4_w4a16=False,
+            per_channel_quant=False,
+            block_shape=[128, 128],
+            w2_block_shape=None,
+            activation="silu",
+            is_gated=True,
+            apply_router_weight_on_input=False,
+            gemm1_alpha=None,
+            gemm1_limit=None,
+            hooks=None,
+            fuse_swiglu_interleaved=False,
+        )
+
+        try:
+            with (
+                mock.patch.object(fused_moe, "_is_cuda", True),
+                mock.patch.object(fused_moe_triton_kernels, "_is_cuda", True),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(
+                    fused_moe_triton_kernels, "_get_cuda_sm_count", return_value=78
+                ),
+                get_context().override_server_args(
+                    enable_deterministic_inference=False
+                ),
+                envs.SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8.override(True),
+            ):
+                _is_sm90.cache_clear()
+                with mock.patch.object(
+                    torch.cuda, "get_device_capability", return_value=(9, 0)
+                ):
+                    self.assertGreater(_maybe_select_splitk_fp8(**base_kwargs), 1)
+                    self.assertGreater(
+                        _maybe_select_splitk_fp8(
+                            **{
+                                **base_kwargs,
+                                "a1_scale": torch.empty(
+                                    (1, 32), device="cpu", dtype=torch.float32
+                                ),
+                            }
+                        ),
+                        1,
+                    )
+                    # Reject non-3D w1_scale (e.g., per-channel / per-tensor)
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{
+                                **base_kwargs,
+                                "w1_scale": torch.empty(
+                                    (16, 6), device="cpu", dtype=torch.float32
+                                ),
+                            }
+                        ),
+                        1,
+                    )
+                    # Reject UE8M0 uint8 w1_scale and format_ue8m0-tagged scales
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{
+                                **base_kwargs,
+                                "w1_scale": torch.empty(
+                                    (16, 6, 32), device="cpu", dtype=torch.uint8
+                                ),
+                            }
+                        ),
+                        1,
+                    )
+                    ue8m0_tagged = torch.empty(
+                        (16, 6, 32), device="cpu", dtype=torch.float32
+                    )
+                    ue8m0_tagged.format_ue8m0 = True
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{**base_kwargs, "w1_scale": ue8m0_tagged}
+                        ),
+                        1,
+                    )
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{**base_kwargs, "scale_ue8m0": True}
+                        ),
+                        1,
+                    )
+                    # Reject non-float32 (e.g., UE8M0 uint8) a1_scale
+                    self.assertEqual(
+                        _maybe_select_splitk_fp8(
+                            **{
+                                **base_kwargs,
+                                "a1_scale": torch.empty(
+                                    (1, 32), device="cpu", dtype=torch.uint8
+                                ),
+                            }
+                        ),
+                        1,
+                    )
+
+                # Reject SM100 (Blackwell) default auto-enable
+                _is_sm90.cache_clear()
+                with mock.patch.object(
+                    torch.cuda, "get_device_capability", return_value=(10, 0)
+                ):
+                    self.assertEqual(_maybe_select_splitk_fp8(**base_kwargs), 1)
+        finally:
+            _is_sm90.cache_clear()
+
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
-        "requires SM90+ CUDA device",
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+        "requires SM90 CUDA device",
     )
     def test_maybe_select_splitk_fp8_guards(self):
         hidden = torch.empty((1, 4096), device="cuda", dtype=torch.bfloat16)
@@ -171,6 +324,7 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
             w1=w1,
             w1_scale=w1_scale,
             b1=None,
+            a1_scale=None,
             a2_scale=None,
             use_fp8_w8a8=True,
             use_int8_w8a8=False,
@@ -191,6 +345,43 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
         with get_context().override_server_args(enable_deterministic_inference=False):
             with envs.SGLANG_ENABLE_TRITON_MOE_SPLITK_FP8.override(True):
                 self.assertGreater(_maybe_select_splitk_fp8(**base_kwargs), 1)
+                self.assertEqual(
+                    _maybe_select_splitk_fp8(
+                        **{
+                            **base_kwargs,
+                            "w1_scale": torch.empty(
+                                (128, 6), device="cuda", dtype=torch.float32
+                            ),
+                        }
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    _maybe_select_splitk_fp8(
+                        **{
+                            **base_kwargs,
+                            "w1_scale": torch.empty(
+                                (128, 6, 32), device="cuda", dtype=torch.uint8
+                            ),
+                        }
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    _maybe_select_splitk_fp8(
+                        **{
+                            **base_kwargs,
+                            "a1_scale": torch.empty(
+                                (1, 32), device="cuda", dtype=torch.uint8
+                            ),
+                        }
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    _maybe_select_splitk_fp8(**{**base_kwargs, "scale_ue8m0": True}),
+                    1,
+                )
                 self.assertEqual(
                     _maybe_select_splitk_fp8(**{**base_kwargs, "hooks": object()}), 1
                 )
@@ -255,8 +446,8 @@ class TestTritonMoeSplitKFp8Gating(CustomTestCase):
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9,
-    "requires SM90+ CUDA device for WGMMA Split-K FP8 MoE",
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+    "requires SM90 CUDA device for WGMMA Split-K FP8 MoE",
 )
 class TestTritonMoeSplitKFp8Accuracy(CustomTestCase):
     def _run_compare(self, hidden, w1, w2, w1_s, w2_s, tw, tids, **extra_kwargs):

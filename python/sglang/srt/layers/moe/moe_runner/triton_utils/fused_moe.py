@@ -19,7 +19,7 @@ from sglang.kernels.ops.activation.silu_and_mul_block_quant import (
     silu_and_mul_block_quant_two_group,
 )
 from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
-    _is_sm90_or_newer,
+    _is_sm90,
     act_and_mul_triton,
     invoke_fused_moe_kernel,
     invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant,
@@ -202,6 +202,8 @@ def _maybe_select_splitk_fp8(
     gemm1_limit: Optional[float],
     hooks: Optional[Any],
     fuse_swiglu_interleaved: bool,
+    a1_scale: Optional[torch.Tensor] = None,
+    scale_ue8m0: bool = False,
     paged_expert_info: Optional[Any] = None,
 ) -> int:
     """Return a Split-K factor > 1 when the FP8 block-128 Split-K decode path applies."""
@@ -228,7 +230,12 @@ def _maybe_select_splitk_fp8(
         and is_gated
         and b1 is None
         and a2_scale is None
+        and not scale_ue8m0
         and w1_scale is not None
+        and w1_scale.ndim == 3
+        and w1_scale.dtype == torch.float32
+        and not getattr(w1_scale, "format_ue8m0", False)
+        and (a1_scale is None or a1_scale.dtype == torch.float32)
         and w1.dtype == torch.float8_e4m3fn
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and not apply_router_weight_on_input
@@ -249,7 +256,7 @@ def _maybe_select_splitk_fp8(
     ):
         return 1
     device_index = hidden_states.device.index or 0
-    if not _is_sm90_or_newer(device_index):
+    if not _is_sm90(device_index):
         return 1
     return select_triton_moe_splitk_fp8(
         num_tokens=num_tokens,
@@ -807,6 +814,7 @@ def _fused_moe_kernel_sequence(
         w1=w1,
         w1_scale=w1_scale,
         b1=b1,
+        a1_scale=a1_scale,
         a2_scale=a2_scale,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,

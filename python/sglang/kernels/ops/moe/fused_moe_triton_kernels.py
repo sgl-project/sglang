@@ -1197,10 +1197,10 @@ def _get_cuda_sm_count(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=8)
-def _is_sm90_or_newer(device_index: int) -> bool:
+def _is_sm90(device_index: int) -> bool:
     if not _is_cuda or not torch.cuda.is_available():
         return False
-    return torch.cuda.get_device_capability(device_index)[0] >= 9
+    return torch.cuda.get_device_capability(device_index)[0] == 9
 
 
 def select_triton_moe_splitk_fp8(
@@ -1530,11 +1530,13 @@ def invoke_fused_moe_splitk_fp8_gemm1_swiglu_quant(
 
     if A.dtype == torch.float8_e4m3fn:
         assert A_scale is not None
+        assert A_scale.dtype == torch.float32
     else:
         if _is_cuda:
             A, A_scale = sglang_per_token_group_quant_fp8(A, group_k)
         else:
             A, A_scale = per_token_group_quant_fp8(A, group_k)
+    assert B_scale.ndim == 3
     assert triton.cdiv(A.shape[-1], group_k) == A_scale.shape[-1]
     assert triton.cdiv(B.shape[-2], group_n) == B_scale.shape[-2]
     assert triton.cdiv(B.shape[-1], group_k) == B_scale.shape[-1]
