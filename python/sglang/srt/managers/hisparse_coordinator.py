@@ -72,7 +72,8 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import default_prefault_threads
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_platform
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
@@ -682,22 +683,34 @@ class HiSparseCoordinator:
                     raise ValueError(
                         "HiSparse device_buffer_size must cover top-k and tail columns."
                     )
-                self.mem_pool_host = MLATokenToKVPoolHost(
-                    buffer_info=self.mem_pool_device.get_device_pool_infos()[
-                        0
-                    ].buffer_info,
-                    device_capacity_tokens=self.mem_pool_device.size
-                    if self.mem_pool_device.host_capacity_tokens is None
-                    else self.mem_pool_device.host_capacity_tokens,
-                    start_layer=self.mem_pool_device.start_layer,
-                    end_layer=self.mem_pool_device.end_layer,
-                    target_layer_num=self.mem_pool_device.layer_num,
-                    host_to_device_ratio=host_to_device_ratio,
-                    host_size=0,
-                    page_size=self.mem_pool_device.page_size,
-                    layout="layer_first",
-                    override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                # Only the decode rank accesses the Mooncake destination.
+                # Its children can safely omit the mapping with MADV_DONTFORK.
+                parallel_host = (
+                    tail_slots > 0
+                    and get_platform().is_cuda
+                    and get_disagg().disaggregation_mode == "decode"
+                    and get_disagg().disaggregation_transfer_backend == "mooncake"
+                    and not get_disagg().enable_pd_role_switch
+                    and get_parallel().tp_size == 1
                 )
+                # Eight workers were measured on a 122 GiB KPool cache.
+                with default_prefault_threads(8 if parallel_host else 0):
+                    self.mem_pool_host = MLATokenToKVPoolHost(
+                        buffer_info=self.mem_pool_device.get_device_pool_infos()[
+                            0
+                        ].buffer_info,
+                        device_capacity_tokens=self.mem_pool_device.size
+                        if self.mem_pool_device.host_capacity_tokens is None
+                        else self.mem_pool_device.host_capacity_tokens,
+                        start_layer=self.mem_pool_device.start_layer,
+                        end_layer=self.mem_pool_device.end_layer,
+                        target_layer_num=self.mem_pool_device.layer_num,
+                        host_to_device_ratio=host_to_device_ratio,
+                        host_size=0,
+                        page_size=self.mem_pool_device.page_size,
+                        layout="layer_first",
+                        override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                    )
                 self.item_size_bytes = self.mem_pool_host.token_stride_size
         self.page_size = self.mem_pool_device.page_size
         # Model layer id -> layer index of the device and host buffers; None when
