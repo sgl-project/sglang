@@ -1250,6 +1250,11 @@ class BufferModePipeline:
             **self._storage_write_kwargs(entry),
         )
         self.ongoing_backup[operation_id] = entry
+        cache = self._cache
+        if cache.enable_storage_metrics and cache.storage_metrics_collector is not None:
+            cache.storage_metrics_collector.log_backup_submitted_tokens(
+                len(snapshot.key.token_ids)
+            )
 
     def _storage_write_kwargs(self, entry: _UnifiedBufferBackupEntry) -> dict:
         if entry.kv_event_metadata is None:
