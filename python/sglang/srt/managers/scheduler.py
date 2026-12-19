@@ -170,6 +170,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BeginWeightUpdateReqInput,
+    CancellationRetirementReq,
     CheckpointReqInput,
     CheckWeightsReqInput,
     ClearHiCacheReqInput,
@@ -281,6 +282,9 @@ from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.rankers.base import prefill_work
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     get_batch_result_processor_class,
+)
+from sglang.srt.managers.scheduler_components.cancellation_retirement import (
+    CancellationRetirement,
 )
 from sglang.srt.managers.scheduler_components.checkpoint_manager import (
     SchedulerCheckpointManager,
@@ -566,6 +570,9 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
+    # Disabled until startup snapshots the opt-in and the capability verdict.
+    enable_cancel_retirement_receipts: bool = False
+    _cancel_retirement_static_scope: str = "feature_disabled"
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -883,6 +890,8 @@ class Scheduler(
         self.init_batch_result_processor()
 
         self.init_internal_state()
+
+        self.maybe_init_cancel_retirement_static_scope()
 
         self.init_rank_consensus_checker()
 
@@ -1617,6 +1626,9 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
+        # Whether the deferred chunk abort captured one object: a receipt's
+        # cancellation retries against it, legacy dispatch prefix-matches.
+        self._pending_chunked_abort_targeted = False
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -2227,6 +2239,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (CancellationRetirementReq, self.handle_cancellation_retirement),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
@@ -2641,6 +2654,8 @@ class Scheduler(
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
         """
+        if self.enable_cancel_retirement_receipts:
+            self.cancellation_retirement.poll()
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
             released = self.uocr_runtime.released
@@ -3921,6 +3936,7 @@ class Scheduler(
                 routing_key=recv_req.routing_key,
                 extra_key=recv_req.extra_key,
                 cache_salt=recv_req.cache_salt,
+                request_instance_id=recv_req.request_instance_id,
                 http_worker_ipc=recv_req.http_worker_ipc,
                 dllm_config=self.dllm_config,
                 time_stats=recv_req.time_stats,
@@ -4917,16 +4933,26 @@ class Scheduler(
             # it. Drop the marker once the request is actually gone.
             if req.finished() or not req.kv.holds_kv:
                 self._pending_chunked_abort_req = None
+                self._pending_chunked_abort_targeted = False
+                if self.enable_cancel_retirement_receipts:
+                    self.cancellation_retirement.poll()
                 return
             # The request moved to another scheduler queue after abort_request
             # deferred it, so retry against its current location.
+            target = (
+                req if getattr(self, "_pending_chunked_abort_targeted", False) else None
+            )
             self._pending_chunked_abort_req = None
+            self._pending_chunked_abort_targeted = False
+            # Only receipt cancellation captures an object. Legacy prefix and
+            # PD transport dispatch retain their existing retry semantics.
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
-                )
+                ),
+                target=target,
             )
             return
 
@@ -4943,7 +4969,10 @@ class Scheduler(
         )
 
         self._pending_chunked_abort_req = None
+        self._pending_chunked_abort_targeted = False
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
+        if self.enable_cancel_retirement_receipts:
+            self.cancellation_retirement.poll()
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -6012,6 +6041,10 @@ class Scheduler(
         )
         if forward_steps is not None:
             forward_steps.forward_processed(getattr(result, "forward_launch", None))
+        # Requests finish only in a step's processing; a receipt only resolves
+        # once the request left every scheduler queue and host step.
+        if self.enable_cancel_retirement_receipts:
+            self.cancellation_retirement.poll()
 
     def _reqs_finishing_inflight(self, batch: ScheduleBatch) -> List[Req]:
         """Requests whose step in flight commits their last output by length."""
@@ -7468,20 +7501,131 @@ class Scheduler(
         inflight_reqs.update(self.request_lists().get(ListKind.HISPARSE_STAGING, ()))
         return inflight_reqs
 
-    def _collect_inflight_batches(self) -> list[ScheduleBatch | None]:
+    def _collect_inflight_batches(
+        self, *, include_all_steps: bool = False
+    ) -> list[ScheduleBatch | None]:
         if get_parallel().pp_size == 1:
             inflight_batches = [self.running_batch, self.last_batch]
         else:
             inflight_batches = [*self.running_mbs, *self.mbs]
-        if self.enable_continuous_input_polling and self.inflight_steps:
-            # Polling can run intake before the newest queued batch becomes last_batch.
+        if (
+            include_all_steps or self.enable_continuous_input_polling
+        ) and self.inflight_steps:
+            # Polling may run intake before a queued batch becomes last_batch.
             inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
 
-    def _abort_waiting(self, recv_req: AbortReq) -> None:
+    def init_cancellation_retirement(self) -> None:
+        self.cancellation_retirement = CancellationRetirement(
+            send_control_output=self.send_control_output,
+            static_scope=self._cancel_retirement_static_scope,
+            find_target=self._find_cancellation_retirement_target,
+            pending_chunked_abort=lambda: self._pending_chunked_abort_req,
+            abort=lambda req: self.abort_request(
+                AbortReq(rid=req.rid), target=req, check_retirements=False
+            ),
+        )
+
+    def maybe_init_cancel_retirement_static_scope(self) -> None:
+        self.enable_cancel_retirement_receipts = (
+            envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+        )
+        self._cancel_retirement_static_scope = (
+            self._cancellation_retirement_static_scope_error()
+        )
+        self.init_cancellation_retirement()
+
+    def _cancellation_retirement_static_scope_error(self) -> str:
+        if not self.enable_cancel_retirement_receipts:
+            return "feature_disabled"
+        parallel = get_parallel()
+        if any(
+            getattr(parallel, name) != 1
+            for name in (
+                "nnodes",
+                "tp_size",
+                "dp_size",
+                "pp_size",
+                "attn_cp_size",
+                "dcp_size",
+                "attn_dp_size",
+            )
+        ):
+            return "distributed_scheduler"
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            return "disaggregated_scheduler"
+        if (
+            not CancellationRetirement.cache_supported(self.tree_cache)
+            or self.enable_hierarchical_cache
+            or self.enable_hicache_storage
+            or self.enable_lmcache
+            or self.enable_session_radix_cache
+            or self.is_hybrid_swa
+            or self.is_hybrid_ssm
+            or self.enable_hisparse
+            or get_memory().enable_unified_cache_external_linker
+            or get_memory().radix_cache_backend is not None
+            or self.tree_cache.req_to_token_pool.holds_state_slots
+            or self.decode_offload_manager is not None
+        ):
+            return "unsupported_cache_ownership"
+        if use_mlx():
+            return "unsupported_mlx_backend"
+        if (
+            self.rust_server is not None
+            or not self.spec_algorithm.is_none()
+            or self.dllm_config is not None
+            or self.uocr_runtime is not None
+            or self.model_config.is_multimodal
+            or self.mm_receiver is not None
+        ):
+            return "unsupported_execution_mode"
+        return ""
+
+    def _iter_cancellation_retirement_candidates(self):
+        for requests in self.request_lists().values():
+            yield from requests
+        # Even without continuous polling, a filtered row can still belong to
+        # a launch whose result has not been processed.
+        for batch in self._collect_inflight_batches(include_all_steps=True):
+            if batch is not None:
+                yield from batch.reqs
+                yield from batch.launched_reqs or ()
+        if self._pending_chunked_abort_req is not None:
+            yield self._pending_chunked_abort_req
+
+    def _find_cancellation_retirement_target(
+        self, target_rid: str, request_instance_id: str
+    ) -> Optional[Req]:
+        match = None
+        for req in self._iter_cancellation_retirement_candidates():
+            if (
+                req.rid != target_rid
+                or req.request_instance_id != request_instance_id
+                or not request_instance_id
+            ):
+                continue
+            if req is match:
+                continue
+            if match is not None:
+                # Two identity-distinct matches are already enough to reject.
+                return None
+            match = req
+        return match
+
+    def handle_cancellation_retirement(
+        self, recv_req: CancellationRetirementReq
+    ) -> None:
+        self.cancellation_retirement.handle(recv_req)
+
+    def _abort_waiting(self, recv_req: AbortReq, target: Optional[Req] = None) -> None:
         is_decode = self.disaggregation_mode == DisaggregationMode.DECODE
         is_prefill = self.disaggregation_mode == DisaggregationMode.PREFILL
-        for req in [r for r in self.waiting_queue if recv_req.matches(r.rid)]:
+        if target is not None:
+            requests = [target] if target.owner_list is self.waiting_queue else []
+        else:
+            requests = [r for r in self.waiting_queue if recv_req.matches(r.rid)]
+        for req in requests:
             if is_prefill:
                 # A PD prefill request may hold KV its sender still reads; abort
                 # the sender before that KV is freed.
@@ -7493,12 +7637,17 @@ class Scheduler(
             )
             logger.debug(f"Abort queued request. {req.rid=}")
 
-    def _abort_chunked(self, recv_req: AbortReq) -> None:
+    def _abort_chunked(self, recv_req: AbortReq, target: Optional[Req] = None) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
         the next schedule."""
         if (chunked_req := self.chunked_req) is not None:
-            if recv_req.matches(chunked_req.rid):
+            if (
+                chunked_req is target
+                if target is not None
+                else recv_req.matches(chunked_req.rid)
+            ):
                 self._pending_chunked_abort_req = chunked_req
+                self._pending_chunked_abort_targeted = target is not None
                 if recv_req.rid != chunked_req.rid:
                     # Matched by prefix only: the reason belongs to another
                     # request, so keep whatever this one already recorded.
@@ -7509,16 +7658,28 @@ class Scheduler(
                     status_code=reason.get("status_code"),
                 )
 
-    def abort_request(self, recv_req: AbortReq):
-        # Encoder waiters were already aborted in arrival order by
-        # mm_receiver.process_waiting_requests; scanning them again here would
-        # also hit requests that arrived after this AbortReq.
-        for request_list in self.request_lists().values():
-            request_list.abort(recv_req)
+    def abort_request(
+        self,
+        recv_req: AbortReq,
+        target: Optional[Req] = None,
+        check_retirements: bool = True,
+    ):
+        if target is None:
+            # Encoder waiters were already aborted in arrival order by
+            # mm_receiver.process_waiting_requests; scanning them again here would
+            # also hit requests that arrived after this AbortReq.
+            for request_list in self.request_lists().values():
+                request_list.abort(recv_req)
+        else:
+            self._abort_waiting(recv_req, target)
+            self._abort_chunked(recv_req, target)
 
-        # Delete requests in the running batch
-        for req in self.collect_inflight_reqs():
-            if not req.finished() and recv_req.matches(req.rid):
+        # Delete requests in the running batch. An exact target needs no
+        # second set of every live request merely to select itself again.
+        running = (target,) if target is not None else self.collect_inflight_reqs()
+        for req in running:
+            matches = req is target if target is not None else recv_req.matches(req.rid)
+            if not req.finished() and matches:
                 # A running request is finished through `request_finish` and
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
@@ -7532,6 +7693,8 @@ class Scheduler(
                     )
                 else:
                     req.request_finish(FINISH_ABORT())
+        if check_retirements and self.enable_cancel_retirement_receipts:
+            self.cancellation_retirement.poll()
 
     def pause_generation(self, recv_req: PauseGenerationReqInput):
         assert recv_req.mode in ("in_place", "retract")

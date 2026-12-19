@@ -262,12 +262,13 @@ def retract_all(
         if not request_retirer.retract(
             req, evict_for_req_count=len(reqs) - idx, offload_kv=False
         ):
-            req.request_finish(
-                FINISH_ABORT(
-                    unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
-                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            if req.to_finish is None:
+                req.request_finish(
+                    FINISH_ABORT(
+                        unresumable_abort_message(is_bidir=req.bidir_prefix_len >= 0),
+                        status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
                 )
-            )
             reqs_to_abort.append(req)
     return reqs_to_abort
 
@@ -281,7 +282,8 @@ def _retract_to_abort(
 ) -> None:
     """Record `reason` and retract without a host backup; the caller ends the
     request with `RequestRetirer.abort_retracted`."""
-    req.request_finish(reason)
+    if req.to_finish is None:
+        req.request_finish(reason)
     request_retirer.retract(
         req, evict_for_req_count=evict_for_req_count, offload_kv=False
     )
@@ -312,6 +314,9 @@ def _retract_victim(
         req, evict_for_req_count=evict_for_req_count, offload_kv=True
     ):
         return True
+    if req.to_finish is not None:
+        # Retraction must preserve the pending cancellation or timeout.
+        return False
     # No backup or rebuild exists and the device KV is already freed.
     if get_disagg().disaggregation_mode != "decode":
         message = unresumable_abort_message()

@@ -134,9 +134,11 @@ class RequestRetirer:
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
+        if req.to_finish is not None:
+            resumable = False
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.
-        if get_disagg().disaggregation_mode != "decode":
+        elif get_disagg().disaggregation_mode != "decode":
             resumable = req.resumable_by_reprefill
         elif offload_kv:
             resumable = backup_kv_cache(
@@ -172,6 +174,7 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+        req.retraction_aborted = True
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.
