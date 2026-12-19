@@ -510,7 +510,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
         ):
             self.assertIs(actual, expected)
 
-    def test_sidecar_draft_swa_is_in_initial_reservation(self):
+    def test_sidecar_draft_swa_is_excluded_from_target_reservation(self):
         from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
         from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 
@@ -536,10 +536,13 @@ class TestV41KVPoolLayouts(CustomTestCase):
             hicache_io_backend="kernel",
             hicache_host_memory_mode="cache",
         )
-        draft_page_bytes = draft.swa_kv_pool.paged_buffer_info().page_bytes
-        draft_layers = len(draft.swa_kv_pool.kv_buffer)
+        expected_bytes = 2 * sum(
+            layer[0].nbytes for layer in pool.swa_kv_pool.kv_buffer
+        )
         with (
             patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(assembler, "is_npu", return_value=True),
+            patch.object(assembler, "memfabric_host_memory_enabled", return_value=True),
             patch.object(
                 assembler, "_deepseek_v4_num_host_pages", return_value=(3, 2, 0)
             ),
@@ -550,7 +553,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 partial(DeepSeekV4PagedHostPool, pin_memory=False),
             ),
             patch.object(assembler, "HybridCacheController"),
-            patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
+            patch.object(assembler, "ensure_memfabric_host_capacity") as reserve,
         ):
             assembler.build_deepseek_v4_hicache_stack(
                 params=params,
@@ -558,10 +561,7 @@ class TestV41KVPoolLayouts(CustomTestCase):
                 load_cache_event=None,
                 storage_backend=None,
             )
-        self.assertEqual(
-            reserve.call_args.kwargs["sidecar_draft_swa_layer_bytes"],
-            [2 * draft_page_bytes] * draft_layers,
-        )
+        reserve.assert_called_once_with(expected_bytes)
 
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,
