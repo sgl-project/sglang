@@ -1140,9 +1140,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         return fused_select
 
     def _defer_target_verify_gather(self) -> Optional[LogitsProcessor]:
+        target_model = self.target_worker.model_runner.model
+        if getattr(target_model, "suppress_token_ids", None):
+            # Token suppression runs after softcapping on full logits, so skip deferred gather.
+            return None
         processors = [
             module
-            for module in self.target_worker.model_runner.model.modules()
+            for module in target_model.modules()
             if isinstance(module, LogitsProcessor)
         ]
         if len(processors) != 1:
@@ -2062,7 +2066,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         target_model = self._target_worker.model_runner.model
-        embed_module = target_model.get_input_embeddings()
+        embed_module = unwrap_lora_layer(target_model.get_input_embeddings())
 
         if saved.get("per_position"):
             raise NotImplementedError(

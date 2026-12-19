@@ -68,6 +68,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -82,7 +83,9 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_server_args,
+    get_spec,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cpu
 
 logger = logging.getLogger(__name__)
@@ -107,7 +110,26 @@ def get_attention_sliding_window_size(config):
 
 
 Gemma4MLP = Gemma3MLP
-Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
+
+
+class Gemma4TextScaledWordEmbedding(VocabParallelEmbedding):
+    """Vocab-parallel embedding whose forward multiplies lookups by embed_scale."""
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        padding_idx: Optional[int] = None,
+        embed_scale: float = 1.0,
+        *,
+        prefix: str = "",
+    ):
+        super().__init__(num_embeddings, embedding_dim, prefix=prefix)
+        self.padding_idx = padding_idx
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return super().forward(input_ids) * self.embed_scale
 
 
 class Gemma4GGUFEmbedding(VocabParallelEmbedding):
@@ -120,13 +142,52 @@ class Gemma4GGUFEmbedding(VocabParallelEmbedding):
 
 
 def make_gemma4_embedding(
-    num_embeddings, embedding_dim, padding_idx, *, embed_scale, quant_config
+    num_embeddings,
+    embedding_dim,
+    padding_idx,
+    *,
+    embed_scale,
+    quant_config,
+    enable_vocab_parallel: bool = True,
+    prefix: str = "",
 ):
-    if quant_config is None or quant_config.get_name() != "gguf":
-        return Gemma4TextScaledWordEmbedding(
-            num_embeddings, embedding_dim, padding_idx, embed_scale=embed_scale
+    if quant_config is not None and quant_config.get_name() == "gguf":
+        return Gemma4GGUFEmbedding(
+            num_embeddings, embedding_dim, embed_scale, quant_config
         )
-    return Gemma4GGUFEmbedding(num_embeddings, embedding_dim, embed_scale, quant_config)
+    if enable_vocab_parallel:
+        return Gemma4TextScaledWordEmbedding(
+            num_embeddings,
+            embedding_dim,
+            padding_idx,
+            embed_scale=embed_scale,
+            prefix=prefix,
+        )
+    return Gemma3TextScaledWordEmbedding(
+        num_embeddings, embedding_dim, padding_idx, embed_scale=embed_scale
+    )
+
+
+def _should_use_vocab_parallel_embedding(
+    enable_vocab_parallel: bool, *, lm_head_is_tied: bool, pp_world_size: int
+) -> bool:
+    if not enable_vocab_parallel:
+        return False
+    parallel = get_parallel()
+    if parallel.attn_dp_enabled or parallel.enable_dp_lm_head:
+        return False
+    if parallel.tp_size > 1:
+        spec = get_spec()
+        if spec.speculative_token_map is not None:
+            algo = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+            if algo == SpeculativeAlgorithm.DFLASH and lm_head_is_tied:
+                return False
+            # Gemma4ForConditionalGeneration (and Unified) export embed_tokens as
+            # both embed and head whenever PP == 1, even when lm_head is untied
+            # or materialized separately for CPU AMX.
+            if algo == SpeculativeAlgorithm.EAGLE and pp_world_size == 1:
+                return False
+    return True
 
 
 def load_tied_lm_head(
@@ -917,6 +978,8 @@ class Gemma4TextModel(PreTrainedModel):
         config: Gemma4TextConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        enable_vocab_parallel: bool = True,
+        lm_head_is_tied: Optional[bool] = None,
     ) -> None:
         super().__init__(config=config)
         self.config = config
@@ -961,6 +1024,16 @@ class Gemma4TextModel(PreTrainedModel):
                     "(--tp-size) instead of PP."
                 )
 
+        if lm_head_is_tied is None:
+            lm_head_is_tied = self.pp_group.world_size == 1 and getattr(
+                config, "tie_word_embeddings", True
+            )
+        use_vocab_parallel = _should_use_vocab_parallel_embedding(
+            enable_vocab_parallel,
+            lm_head_is_tied=lm_head_is_tied,
+            pp_world_size=self.pp_group.world_size,
+        )
+
         if self.pp_group.is_first_rank:
             self.embed_tokens = make_gemma4_embedding(
                 config.vocab_size,
@@ -968,6 +1041,8 @@ class Gemma4TextModel(PreTrainedModel):
                 self.padding_idx,
                 embed_scale=self.config.hidden_size**0.5,  # embedded normalizer
                 quant_config=quant_config,
+                enable_vocab_parallel=use_vocab_parallel,
+                prefix=add_prefix("embed_tokens", prefix),
             )
         else:
             self.embed_tokens = PPMissingLayer()
@@ -983,6 +1058,7 @@ class Gemma4TextModel(PreTrainedModel):
                 self.padding_idx,
                 embed_scale=self.hidden_size_per_layer_input**0.5,
                 quant_config=quant_config,
+                enable_vocab_parallel=False,
             )
 
             self.per_layer_model_projection = ReplicatedLinear(
@@ -1412,8 +1488,8 @@ class Gemma4ForCausalLM(PreTrainedModel):
         # here when PP is active.
         if self.pp_group.world_size > 1:
             return
-        if isinstance(self.model.embed_tokens, Gemma4GGUFEmbedding):
-            # The head already shares the packed embedding module.
+        if isinstance(self.model.embed_tokens, VocabParallelEmbedding):
+            # The head already shares the vocab-parallel embedding module.
             return
         super().tie_weights(*args, **kwargs)
 
@@ -1708,11 +1784,14 @@ class Gemma4ForCausalLM(PreTrainedModel):
                 "PP rank and lm_head on the last; use --pp-size 1 if you "
                 "need this API."
             )
-        embed = self._shard_weight(
-            self.model.embed_tokens.weight, draft_embedding=draft_embedding
-        )
-        head = self._shard_weight(self.lm_head.weight, draft_embedding=draft_embedding)
-        return embed, head
+
+        def _export_weight(module):
+            base = unwrap_lora_layer(module)
+            if isinstance(base, VocabParallelEmbedding) and base.tp_size > 1:
+                return base.weight
+            return self._shard_weight(base.weight, draft_embedding=draft_embedding)
+
+        return _export_weight(self.model.embed_tokens), _export_weight(self.lm_head)
 
     def get_embed_and_head_for_draft(self, draft_embedding):
         return self.get_embed_and_head(draft_embedding=draft_embedding)

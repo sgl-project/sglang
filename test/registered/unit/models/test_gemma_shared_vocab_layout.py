@@ -4,6 +4,7 @@ import copy
 import socket
 import unittest
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import torch
 from transformers import (
@@ -174,16 +175,16 @@ def share(model, draft):
     )
 
 
-def changed_scope(changed, *, size=4, rank=3):
+def changed_scope(changed, *, size=4, rank=3, tp_group=None):
     if not changed:
         return nullcontext()
     return get_parallel().override(
         tp_size=size,
         tp_rank=rank,
-        tp_group=None,
+        tp_group=tp_group,
         attn_tp_size=size,
         attn_tp_rank=rank,
-        attn_tp_group=None,
+        attn_tp_group=tp_group,
         attn_dp_size=1,
         attn_dp_rank=0,
         attn_cp_size=1,
@@ -250,6 +251,38 @@ class TestGemmaSharedVocabLayout(CustomTestCase):
                 )
             self.assertIs(
                 find_draft_embedding_param(draft)[1], draft.model.embed_tokens.weight
+            )
+
+    def test_gemma4_sharded_export_does_not_double_shard(self):
+        fake_tp = SimpleNamespace(rank_in_group=3, world_size=4, cpu_group=None)
+        for kind in ("gemma4", "gemma4_mm"):
+            for tied in (True, False):
+                for vocab, expected_rows in ((512, 128), (513, 144)):
+                    with (
+                        self.subTest(kind=kind, tied=tied, vocab=vocab),
+                        changed_scope(True, tp_group=fake_tp),
+                    ):
+                        model = build_source(kind, tied=tied, vocab=vocab)
+                        # source_weights() mirrors gemma4_mm's existing (embed, embed) export.
+                        embed, head = fill_source(model)
+                        self.assertEqual(embed.shape[0], expected_rows)
+                        draft = build_draft(vocab=vocab, embedding_only=True)
+                        actual_embed, actual_head = share(model, draft)
+                        self.assertIs(actual_embed, embed)
+                        self.assertIs(actual_head, head)
+
+    def test_gemma4_replicated_fallback_preserves_draft_slicing(self):
+        with get_parallel().override(attn_dp_enabled=True):
+            model = build_source("gemma4", tied=True, vocab=512)
+        self.assertIsInstance(model.model.embed_tokens, torch.nn.Embedding)
+        embed, head = fill_source(model)
+        with changed_scope(True):
+            draft = build_draft(vocab=512, embedding_only=True)
+        for result, weight in zip(share(model, draft), (embed, head)):
+            torch.testing.assert_close(result, weight[384:512], rtol=0, atol=0)
+            self.assertEqual(
+                result.untyped_storage().data_ptr(),
+                weight.untyped_storage().data_ptr(),
             )
 
     def test_native_gemma4_mtp_keeps_full_target_embedding(self):
