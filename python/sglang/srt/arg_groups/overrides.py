@@ -1652,6 +1652,33 @@ def _attention_backend_fa3_fp8_fallback(view: Any) -> dict:
 
 
 @register_post_process
+def _attention_backend_flashinfer_head_dim_fallback(view: Any) -> dict:
+    if (
+        view.attention_backend != "flashinfer"
+        and view.prefill_attention_backend != "flashinfer"
+    ):
+        return {}
+    if _deterministic_flashinfer_serves_head_dims(view):
+        return {}
+    model_config = model_config_of(view)
+    logger.warning(
+        "FlashInfer FA2 prefill does not support head_dim=%s "
+        "(v_head_dim=%s, swa_head_dim=%s, swa_v_head_dim=%s); "
+        "falling back to triton.",
+        model_config.head_dim,
+        model_config.v_head_dim,
+        model_config.swa_head_dim,
+        model_config.swa_v_head_dim,
+    )
+    updates = {}
+    if view.attention_backend == "flashinfer":
+        updates["attention_backend"] = "triton"
+    if view.prefill_attention_backend == "flashinfer":
+        updates["prefill_attention_backend"] = "triton"
+    return updates
+
+
+@register_post_process
 def _fa4_page_constraint(view: Any) -> dict:
     if (
         (

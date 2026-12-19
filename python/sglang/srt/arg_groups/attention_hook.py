@@ -18,6 +18,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     _attention_backend_default,
     _attention_backend_fa3_fp8_fallback,
+    _attention_backend_flashinfer_head_dim_fallback,
     _attention_backend_platform_fallbacks,
     _cutedsl_prefill_backend_fill,
     _deterministic_aiter_prefill_page_size,
@@ -245,6 +246,7 @@ def handle_attention_backend_compatibility(server_args: Any):
             )
 
     run_post_process_pass(server_args, _attention_backend_fa3_fp8_fallback)
+    run_post_process_pass(server_args, _attention_backend_flashinfer_head_dim_fallback)
 
     run_post_process_pass(server_args, _fa4_page_constraint)
 
