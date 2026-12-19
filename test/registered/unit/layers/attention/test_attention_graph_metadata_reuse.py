@@ -1,6 +1,7 @@
 """CUDA graph variants must retain the metadata storage replay refreshes."""
 
 import unittest
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -218,6 +219,273 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
             backend.forward_decode_metadata.seq_lens_k.data_ptr(),
             captured[0].data_ptr(),
         )
+
+    def _trtllm_mla_cpu_env(
+        self, *, num_draft_tokens: int, page_size: int = 64, max_kv_len: int = 256
+    ):
+        @contextmanager
+        def _ctx():
+            num_pages = max_kv_len // page_size
+            req_to_token = torch.zeros((4, max_kv_len), dtype=torch.int32)
+            for req in range(4):
+                for page in range(num_pages):
+                    page_id = 10 * (req + 1) + page
+                    start = page * page_size
+                    req_to_token[req, start : start + page_size] = (
+                        page_id * page_size + torch.arange(page_size, dtype=torch.int32)
+                    )
+            model_runner = SimpleNamespace(
+                device="cpu",
+                model=torch.nn.Module(),
+                model_config=SimpleNamespace(
+                    num_attention_heads=16,
+                    get_num_kv_heads=lambda _tp: 1,
+                    kv_lora_rank=512,
+                    qk_nope_head_dim=128,
+                    qk_rope_head_dim=64,
+                    v_head_dim=128,
+                ),
+                req_to_token_pool=SimpleNamespace(
+                    size=4, row_width=max_kv_len, req_to_token=req_to_token
+                ),
+                token_to_kv_pool=None,
+                runner_ids=SimpleNamespace(is_translating=False),
+                page_size=page_size,
+                kv_cache_dtype=torch.bfloat16,
+                dtype=torch.bfloat16,
+                max_running_requests=4,
+                sliding_window_size=None,
+                is_draft_worker=False,
+            )
+            orig_zeros = torch.zeros
+
+            def _no_pin_zeros(*args, pin_memory=False, **kwargs):
+                return orig_zeros(*args, **kwargs)
+
+            parallel = SimpleNamespace(
+                attn_tp_size=1, attn_dcp_size=1, dcp_enabled=False
+            )
+            schedule = SimpleNamespace(
+                page_size=page_size, disable_chunked_prefix_cache=True
+            )
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft_tokens,
+                speculative_draft_window_size=None,
+            )
+            patches = (
+                (
+                    mla,
+                    "BatchPrefillWithRaggedKVCacheWrapper",
+                    {"create": True, "side_effect": lambda *a, **k: object()},
+                ),
+                (
+                    mla,
+                    "BatchMLAPagedAttentionWrapper",
+                    {"create": True, "side_effect": lambda *a, **k: object()},
+                ),
+                (
+                    mla,
+                    "FlashInferMLAIndicesUpdaterPrefill",
+                    {"side_effect": lambda *a, **k: object()},
+                ),
+                (
+                    mla,
+                    "FlashInferMLAIndicesUpdaterDecode",
+                    {"side_effect": lambda *a, **k: object()},
+                ),
+                (
+                    mla,
+                    "get_buffer",
+                    {"side_effect": lambda _k, _fn: torch.empty(1, dtype=torch.uint8)},
+                ),
+                (
+                    trtllm_mla,
+                    "get_buffer",
+                    {"side_effect": lambda _k, _fn: torch.empty(1, dtype=torch.int8)},
+                ),
+                (
+                    mla,
+                    "get_disagg",
+                    {"return_value": SimpleNamespace(disaggregation_mode="null")},
+                ),
+                (mla, "get_schedule", {"return_value": schedule}),
+                (
+                    mla,
+                    "get_exec",
+                    {
+                        "return_value": SimpleNamespace(
+                            kernel=SimpleNamespace(flashinfer_mla_disable_ragged=True)
+                        )
+                    },
+                ),
+                (
+                    mla,
+                    "get_platform",
+                    {"return_value": SimpleNamespace(is_sm100=False)},
+                ),
+                (mla, "get_cuda_graph_max_batch_size", {"side_effect": lambda n: n}),
+                (trtllm_mla, "get_parallel", {"return_value": parallel}),
+                (trtllm_mla, "get_schedule", {"return_value": schedule}),
+                (trtllm_mla, "get_spec", {"return_value": spec}),
+                (trtllm_mla, "_jit_fixup_module", {}),
+                (
+                    trtllm_mla,
+                    "make_persistent_multi_ctas_kv_counter_buffer",
+                    {"return_value": torch.empty(1, dtype=torch.int8)},
+                ),
+                (trtllm_mla, "megakernel_enabled", {"return_value": False}),
+                (trtllm_mla, "can_use_set_mla_kv_concat_q", {"return_value": False}),
+                (
+                    trtllm_mla,
+                    "can_use_set_mla_kv_concat_q_fp8",
+                    {"return_value": False},
+                ),
+                (mla.torch, "zeros", {"side_effect": _no_pin_zeros}),
+            )
+            with ExitStack() as stack:
+                for target, attr, kwargs in patches:
+                    stack.enter_context(patch.object(target, attr, **kwargs))
+                yield model_runner
+
+        return _ctx()
+
+    def test_init_cuda_graph_state_gating_and_no_parent_buffers(self):
+        for skip_prefill, num_draft_tokens, expect_pad in (
+            (False, 4, True),
+            (True, 4, False),
+            (False, 0, False),
+        ):
+            with (
+                self.subTest(
+                    skip_prefill=skip_prefill, num_draft_tokens=num_draft_tokens
+                ),
+                self._trtllm_mla_cpu_env(num_draft_tokens=num_draft_tokens) as runner,
+            ):
+                backend = trtllm_mla.TRTLLMMLABackend(runner, skip_prefill=skip_prefill)
+                backend.decode_cuda_graph_metadata = {"stale": object()}
+
+                backend.init_cuda_graph_state(max_bs=4, max_num_tokens=16)
+                self.assertEqual(backend.decode_cuda_graph_metadata, {})
+                self.assertFalse(hasattr(backend, "cuda_graph_kv_indices"))
+                self.assertEqual(backend.padded_q_buffer is not None, expect_pad)
+                self.assertEqual(backend.unpad_output_buffer is not None, expect_pad)
+
+    def test_multistep_draft_capture_and_replay_page_boundary_without_cpu_lens(self):
+        page_size = 64
+
+        class _CpuFlashMLAKvIndices:
+            def __getitem__(self, grid):
+                def _run(
+                    req_to_token,
+                    req_pool_indices,
+                    page_kernel_lens,
+                    kv_start_idx,
+                    kv_indices,
+                    _req_stride,
+                    _kv_stride,
+                    PAGED_SIZE=64,
+                ):
+                    for pid in range(grid[0]):
+                        req_idx = int(req_pool_indices[pid])
+                        start = (
+                            int(kv_start_idx[pid]) if kv_start_idx is not None else 0
+                        )
+                        end = start + int(page_kernel_lens[pid])
+                        num_paged = (end - start + PAGED_SIZE - 1) // PAGED_SIZE
+                        for page in range(num_paged):
+                            token = int(
+                                req_to_token[req_idx, start + page * PAGED_SIZE]
+                            )
+                            kv_indices[pid, page] = token // PAGED_SIZE
+
+                return _run
+
+        def _expected_pages(req_idx: int, length: int, width: int):
+            num_paged = (length + page_size - 1) // page_size
+            return [
+                10 * (req_idx + 1) + p if p < num_paged else -1 for p in range(width)
+            ]
+
+        with (
+            self._trtllm_mla_cpu_env(
+                num_draft_tokens=4, page_size=page_size, max_kv_len=256
+            ) as runner,
+            patch.object(
+                trtllm_mla,
+                "create_flashmla_kv_indices_triton",
+                _CpuFlashMLAKvIndices(),
+            ),
+        ):
+            multi = trtllm_mla.TRTLLMMLAMultiStepDraftBackend(
+                runner, topk=1, speculative_num_steps=4
+            )
+            self.assertFalse(multi.needs_cpu_seq_lens)
+            multi.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+            self.assertFalse(hasattr(multi, "cuda_graph_kv_indices"))
+            for i, step in enumerate(multi.attn_backends):
+                self.assertEqual(step.speculative_step_id, i)
+                self.assertFalse(hasattr(step, "cuda_graph_kv_indices"))
+                self.assertIsNone(step.padded_q_buffer)
+                self.assertIsNone(step.unpad_output_buffer)
+
+            seq_lens = torch.tensor([1, 1], dtype=torch.int64)
+            fb = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=2,
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int32),
+                seq_lens=seq_lens,
+                seq_lens_cpu=None,
+                seq_lens_sum=None,
+                iteration_ids=None,
+                spec_info=None,
+                ragged_verify_layout=None,
+            )
+
+            # Capture once with seq_lens_cpu=None.
+            multi.init_forward_metadata_out_graph(fb, in_capture=True)
+            multi.init_forward_metadata_in_graph(fb)
+            captured = [
+                (
+                    step.forward_decode_metadata.seq_lens_k,
+                    step.forward_decode_metadata.block_kv_indices,
+                )
+                for step in multi.attn_backends
+            ]
+            for i, (lens_k, block_table) in enumerate(captured):
+                torch.testing.assert_close(lens_k, (seq_lens + i + 1).to(torch.int32))
+                for row in range(2):
+                    self.assertEqual(
+                        block_table[row, :4].tolist(),
+                        _expected_pages(row, int(seq_lens[row]) + i + 1, 4),
+                    )
+
+            # Run replay metadata prep twice with different page-boundary lengths
+            # and seq_lens_cpu=None: step 0 at prefix_len=64 must get 65 and include
+            # page 1; row 1 crosses from 1 page to 2 pages across steps/replays.
+            for replay_lens in ([64, 62], [128, 63]):
+                expected_committed = torch.tensor(replay_lens, dtype=torch.int64)
+                seq_lens.copy_(expected_committed)
+                multi.init_forward_metadata_out_graph(fb)
+                multi.init_forward_metadata_in_graph(fb)
+                torch.testing.assert_close(seq_lens, expected_committed)
+                for i, step in enumerate(multi.attn_backends):
+                    cap_lens, cap_table = captured[i]
+                    self.assertEqual(
+                        step.forward_decode_metadata.seq_lens_k.data_ptr(),
+                        cap_lens.data_ptr(),
+                    )
+                    self.assertEqual(
+                        step.forward_decode_metadata.block_kv_indices.data_ptr(),
+                        cap_table.data_ptr(),
+                    )
+                    torch.testing.assert_close(
+                        cap_lens, (seq_lens + i + 1).to(torch.int32)
+                    )
+                    for row, prefix_len in enumerate(replay_lens):
+                        self.assertEqual(
+                            cap_table[row, :4].tolist(),
+                            _expected_pages(row, prefix_len + i + 1, 4),
+                        )
 
 
 if __name__ == "__main__":
