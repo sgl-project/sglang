@@ -472,7 +472,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and not model_runner.is_draft_worker
             and not self.ragged_verify_mode
             and not get_foundry_adapter().enabled
-            and not model_runner.enable_elastic_ep
+            and epilogue.supports_runner(self)
         ):
             self._dflash_epilogue = epilogue
             self.logits_graph_variants += (VERIFY_DFLASH_GREEDY,)
@@ -811,7 +811,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Gating inside the kernel would still run the TP argmax on sampled rows.
         if (
             self._dflash_epilogue is not None
-            and self._dflash_epilogue.can_replay(forward_batch)
+            and self._dflash_epilogue.can_replay(forward_batch, padded=padded)
             and (
                 processor is None
                 or padded
@@ -1684,6 +1684,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _init_capture_attn_metadata(self, attn_backend, forward_batch) -> None:
         """The attention backend's out-of-graph metadata prep for one capture."""
+        # The backend resolves checkpoint slots before the capture hook runs.
+        if (
+            get_capture_logits_variant() == VERIFY_DFLASH_GREEDY
+            and self._dflash_epilogue.fold_kda
+            and self._verify_checkpoint_ids is not None
+        ):
+            forward_batch.mamba_track_indices = self._verify_checkpoint_ids[
+                : forward_batch.batch_size
+            ]
         attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
 
     def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:

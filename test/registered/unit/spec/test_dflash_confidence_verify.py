@@ -86,6 +86,116 @@ def test_greedy_graph_selection_across_verify_steps():
             assert select() is None, field
 
 
+def test_kda_verify_uses_allocator_page(monkeypatch):
+    """DCP8 must use the 512-token checkpoint grid even with 64-token local pages."""
+    from unittest.mock import Mock
+
+    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+
+    worker = Mock(
+        device="cpu", block_size=6, page_size=64, _need_mamba_verify_commit=True
+    )
+    worker._tp_sync.enabled.return_value = False
+    runner = worker.target_worker.model_runner
+    runner.decode_graph_runner_cls = None
+    runner.token_to_kv_pool_allocator.page_size = 512
+    runner.attn_backend = Mock(spec=HybridAttnBackend)
+    backend = Mock(spec=HybridLinearAttnBackend)
+    runner.attn_backend.target_verify_backend.return_value = backend
+    pool = types.SimpleNamespace(replayssm_is_kda=True)
+    backend.linear_attn_backend = types.SimpleNamespace(state_pool=pool)
+    worker._can_capture_kda_commit = lambda b: (
+        worker_mod.DFlashWorkerV2._can_capture_kda_commit(worker, b)
+    )
+    execution = Mock()
+    execution.graph.cuda_graph_config.decode = types.SimpleNamespace(
+        backend=worker_mod.Backend.FULL, bs=[1, 2, 4]
+    )
+    execution.mamba.enable_mamba_extra_buffer = True
+    monkeypatch.setattr(worker_mod, "get_exec", lambda: execution)
+    monkeypatch.setattr(
+        worker_mod,
+        "get_parallel",
+        lambda: types.SimpleNamespace(pp_size=1, attn_dp_enabled=False),
+    )
+    monkeypatch.setattr(worker_mod, "is_cuda", lambda: True)
+    monkeypatch.setattr(worker_mod, "is_dmtp_draft_config", lambda _: False)
+    monkeypatch.setattr(worker_mod, "SIMULATE_ACC_LEN", 0)
+    monkeypatch.setattr(worker_mod, "mamba_track_grid", lambda page: max(page, 256))
+    build = worker_mod.DFlashWorkerV2._maybe_build_verify_epilogue
+    flag = envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH
+    with envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE.override(True):
+        with flag.override(False):
+            assert not build(worker).fold_kda
+        with flag.override(True):
+            worker._verify_epilogue = build(worker)
+            assert worker._verify_epilogue.fold_kda
+            runner.attn_backend = backend
+            pool.replayssm_is_kda = False
+            assert not build(worker).fold_kda
+    verify = Mock()
+    verify.batch.tree_cache.page_size = 512
+    eligible = worker_mod.DFlashWorkerV2._can_fold_greedy_accept
+    assert eligible(worker, verify, None)
+    verify.batch.tree_cache.page_size = 64
+    assert not eligible(worker, verify, None)
+
+
+@pytest.mark.parametrize("tracking", [False, True])
+def test_kda_replay_requires_exact_live_slots(tracking):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.speculative import dflash_verify_epilogue as ve
+
+    epilogue = ve.DFlashVerifyEpilogue(
+        max_bs=4,
+        block_size=3,
+        device="cpu",
+        logits_processor=None,
+        fold_kda=True,
+        track_interval=8 if tracking else None,
+    )
+    model = SimpleNamespace(attn_backend=object(), enable_elastic_ep=False)
+    runner = SimpleNamespace(
+        model_runner=model,
+        attn_backend=model.attn_backend,
+        require_mlp_tp_gather=False,
+        enable_two_batch_overlap=False,
+    )
+    assert epilogue.supports_runner(runner)
+    with patch.object(model, "enable_elastic_ep", True):
+        assert not epilogue.supports_runner(runner)
+    for field in ("attn_backend", "require_mlp_tp_gather", "enable_two_batch_overlap"):
+        with patch.object(runner, field, True):
+            assert not epilogue.supports_runner(runner)
+    ids = torch.arange(4)
+    spec = SimpleNamespace(fold_greedy_accept=True, draft_token=torch.arange(12))
+    batch = SimpleNamespace(
+        batch_size=4,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=spec,
+        mamba_track_indices=ids if tracking else None,
+    )
+    assert not epilogue.can_replay(batch, padded=False)
+    epilogue.captured_bs.add(4)
+    assert epilogue.can_replay(batch, padded=False)
+    assert not epilogue.can_replay(batch, padded=True)
+    for obj, field, value in (
+        (spec, "draft_token", spec.draft_token[:-3]),
+        (spec, "fold_greedy_accept", False),
+        (batch, "mamba_track_indices", ids[:-1]),
+        (batch, "mamba_track_indices", None if tracking else ids),
+        (ve, "has_replay_hooks", lambda: True),
+    ):
+        with patch.object(obj, field, value):
+            assert not epilogue.can_replay(batch, padded=False), field
+
+
 def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
     worker = types.SimpleNamespace(
         _selector_sample=None,

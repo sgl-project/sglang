@@ -1002,6 +1002,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._init_verify_planner()
         self._fused_select = self._maybe_build_fused_select()
 
+    def _can_capture_kda_commit(self, backend) -> bool:
+        if not (
+            self._need_mamba_verify_commit
+            and envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.get()
+            and self.block_size > 1
+        ):
+            return False
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend.target_verify_backend()
+        return (
+            isinstance(backend, HybridLinearAttnBackend)
+            and backend.linear_attn_backend.state_pool.replayssm_is_kda
+        )
+
     def _maybe_build_verify_epilogue(self) -> Optional[DFlashVerifyEpilogue]:
         target_runner = self.target_worker.model_runner
         decode_graph = get_exec().graph.cuda_graph_config.decode
@@ -1018,11 +1037,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             and SIMULATE_ACC_LEN <= 0
         ):
             return None
+        fold_kda = self._can_capture_kda_commit(target_runner.attn_backend)
         epilogue = DFlashVerifyEpilogue(
             max_bs=max(decode_graph.bs),
             block_size=int(self.block_size),
             device=self.device,
             logits_processor=self._target_logits_processor,
+            fold_kda=fold_kda,
+            track_interval=(
+                # DCP partitions the worker page but the radix tree uses the full page.
+                mamba_track_grid(target_runner.token_to_kv_pool_allocator.page_size)
+                if fold_kda and get_exec().mamba.enable_mamba_extra_buffer
+                else None
+            ),
         )
         target_runner.dflash_verify_epilogue = epilogue
         target_runner.capture_tail_hooks.append(epilogue.capture_hook)
@@ -1185,6 +1212,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             and layout is None
             and verify.batch.sampling_info.facts.all_greedy
             and self._can_skip_verify_logits(verify)
+            and (
+                self._verify_epilogue.track_interval is None
+                or self._verify_epilogue.track_interval
+                == mamba_track_grid(verify.batch.tree_cache.page_size)
+            )
         )
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
@@ -4318,7 +4350,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_lens=accept.accept_lens,
             )
 
-        if self._need_mamba_verify_commit:
+        # The runner can fall back after the worker requests a greedy graph.
+        if self._need_mamba_verify_commit and not (
+            verify_input.replayed_greedy_accept and epilogue.fold_kda
+        ):
             assert seq_lens_pre_verify is not None
             self._update_target_mamba_state_after_verify(
                 batch=batch,
