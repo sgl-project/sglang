@@ -47,6 +47,61 @@ class TorchNativeAttnBackend(AttentionBackend):
         k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
         return (k_pos <= q_pos) & (k_pos >= q_pos - sliding_window_size)
 
+    @staticmethod
+    def _get_logit_cap(layer: RadixAttention) -> float:
+        if not layer.logit_cap or layer.logit_cap <= 0:
+            return 0.0
+        if layer.logit_capping_method != "tanh":
+            raise ValueError(
+                f"Unsupported logit capping method: {layer.logit_capping_method}"
+            )
+        return layer.logit_cap
+
+    def _softcapped_attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        scaling: float,
+        logit_cap: float,
+        causal: bool,
+        sliding_window_size: Optional[int],
+    ) -> torch.Tensor:
+        # SDPA cannot apply a nonlinearity between scaling and masking.
+        # Group query heads by KV head and bound the size of the score tensor
+        # by processing only a block of new queries at a time.
+        heads, q_len, dim = query.shape
+        kv_heads, kv_len, _ = key.shape
+        output = query.new_empty(q_len, heads, value.size(-1))
+        if query.dtype in (torch.float16, torch.bfloat16):
+            query, key = query.float(), key.float()
+        key_t = key.transpose(1, 2)
+        if sliding_window_size is None or sliding_window_size < 0:
+            sliding_window_size = kv_len
+        block_size = 128
+        for start in range(0, q_len, block_size):
+            q = query[:, start : start + block_size]
+            rows = q.size(1)
+            # Queries follow the cached prefix. Skip keys outside the whole block.
+            offset = kv_len - q_len + start
+            left = max(0, offset - sliding_window_size)
+            right = offset + rows if causal else kv_len
+            scores = torch.bmm(q.reshape(kv_heads, -1, dim), key_t[:, :, left:right])
+            scores.mul_(scaling).div_(logit_cap).tanh_().mul_(logit_cap)
+            if rows > 1 and (causal or sliding_window_size < kv_len):
+                mask = self._make_sliding_window_mask(
+                    q_len=rows,
+                    kv_len=right - left,
+                    sliding_window_size=sliding_window_size,
+                    device=query.device,
+                    query_offset=offset - left,
+                )
+                scores.view(heads, rows, -1).masked_fill_(~mask, -torch.inf)
+            probs = scores.softmax(dim=-1).to(value.dtype)
+            out = torch.bmm(probs, value[:, left:right]).view(heads, rows, -1)
+            output[start : start + rows] = out.transpose(0, 1)
+        return output
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
@@ -73,6 +128,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        logit_cap: float = 0.0,
     ):
         """Run the extend forward by using torch native sdpa op.
 
@@ -123,14 +179,6 @@ class TorchNativeAttnBackend(AttentionBackend):
                 start_kv = 0
                 end_kv = start_kv + seq_len_kv
             per_req_query = query[:, start_q:end_q, :]
-            per_req_query_redudant = torch.empty(
-                (per_req_query.shape[0], seq_len_kv, per_req_query.shape[2]),
-                dtype=per_req_query.dtype,
-                device=per_req_query.device,
-            )
-
-            per_req_query_redudant[:, prefill_seq_len_q:, :] = per_req_query
-
             # get key and value from cache. per_req_tokens contains the kv cache
             # index for each token in the sequence.
             req_pool_idx = req_pool_indices[seq_idx]
@@ -142,6 +190,27 @@ class TorchNativeAttnBackend(AttentionBackend):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
+
+            if logit_cap:
+                output[start_q:end_q] = self._softcapped_attention(
+                    per_req_query,
+                    per_req_key,
+                    per_req_value,
+                    scaling,
+                    logit_cap,
+                    causal,
+                    sliding_window_size,
+                )
+                start_q, start_kv = end_q, end_kv
+                continue
+
+            per_req_query_redudant = torch.empty(
+                (per_req_query.shape[0], seq_len_kv, per_req_query.shape[2]),
+                dtype=per_req_query.dtype,
+                device=per_req_query.device,
+            )
+
+            per_req_query_redudant[:, prefill_seq_len_q:, :] = per_req_query
 
             attn_mask = None
             is_causal = causal
@@ -186,6 +255,7 @@ class TorchNativeAttnBackend(AttentionBackend):
         causal=False,
         is_cross_attn=False,
         sliding_window_size: Optional[int] = None,
+        logit_cap: float = 0.0,
     ):
         """Run the decode forward by using torch native sdpa op.
 
@@ -243,6 +313,19 @@ class TorchNativeAttnBackend(AttentionBackend):
                 # scaled_dot_product_attention() expects query, key, and value to have the same dtype
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
+
+            if logit_cap:
+                output[start_q:end_q] = self._softcapped_attention(
+                    per_req_query,
+                    per_req_key,
+                    per_req_value,
+                    scaling,
+                    logit_cap,
+                    causal,
+                    sliding_window_size,
+                )
+                start_q, start_kv = end_q, end_kv
+                continue
 
             attn_mask = None
             is_causal = causal
@@ -326,6 +409,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             forward_batch.extend_prefix_lens,
             forward_batch.extend_seq_lens,
             forward_batch.encoder_lens,
+            logit_cap=self._get_logit_cap(layer),
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=causal,
@@ -396,6 +480,7 @@ class TorchNativeAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
             forward_batch.encoder_lens,
+            logit_cap=self._get_logit_cap(layer),
             scaling=layer.scaling,
             enable_gqa=use_gqa,
             causal=False,
