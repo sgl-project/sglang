@@ -175,6 +175,7 @@ sglang_service! {
     list_models(ListModelsRequest) -> ListModelsResponse;
     detokenize(DetokenizeRequest) -> DetokenizeResponse;
     abort(AbortRequest) -> AbortResponse;
+    shutdown(ShutdownRequest) -> ShutdownResponse;
     set_internal_state(SetInternalStateRequest) -> SetInternalStateResponse;
     start_profile(StartProfileRequest) -> ProfileResponse;
     stop_profile(StopProfileRequest) -> ProfileResponse;
