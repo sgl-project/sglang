@@ -1,4 +1,4 @@
-"""CPU coverage for mRoPE DP vision-encoder helpers."""
+"""CPU coverage for mRoPE position and DP vision-encoder helpers."""
 
 import unittest
 from types import SimpleNamespace
@@ -17,6 +17,7 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import get_rope_index
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     DP_ENCODER_RANK_KEY,
@@ -264,6 +265,38 @@ class TestDpEncoderRankIsNotTakenFromInput(CustomTestCase):
             MultimodalProcessorOutput(input_ids=[1], mm_items=[item])
         )
         self.assertNotIn(DP_ENCODER_RANK_KEY, mm_inputs.mm_items[0].model_specific_data)
+
+
+class TestPerFrameVideoGrid(CustomTestCase):
+    def test_intern_s2_preview_splits_the_video_grid_per_frame(self):
+        """Intern-S2-preview's processor, like Qwen3-VL's, gives each temporal step of
+        a video's grid its own vision block after a timestamp, so a (2, h, w) grid is
+        two blocks of (1, h, w); unsplit, the second block finds no grid."""
+        vision_start, video, image, vision_end = 10, 11, 12, 13
+        frame = [vision_start] + [video] * 4 + [vision_end]
+        input_ids = torch.tensor([[1, 2, *frame, 3, *frame, 4]])
+
+        positions, delta = get_rope_index(
+            spatial_merge_size=2,
+            image_token_id=image,
+            video_token_id=video,
+            vision_start_token_id=vision_start,
+            model_type="intern_s2_preview",
+            input_ids=input_ids,
+            video_grid_thw=torch.tensor([[2, 4, 4]]),
+        )
+
+        # Each frame is a 2x2 block after the merge; text after a block resumes
+        # at the block's largest position plus one.
+        self.assertEqual(
+            positions[:, 0].tolist(),
+            [
+                [0, 1, 2, 3, 3, 3, 3, 5, 6, 7, 8, 8, 8, 8, 10, 11],
+                [0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 8, 9, 9, 10, 11],
+                [0, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11],
+            ],
+        )
+        self.assertEqual(delta.flatten().tolist(), [12 - 16])
 
 
 if __name__ == "__main__":
