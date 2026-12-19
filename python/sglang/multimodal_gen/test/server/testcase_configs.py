@@ -56,6 +56,7 @@ class ToleranceConfig:
     runtime_peak_vram: float = 0.02
     host_anon: float = 0.02
     load: float | None = None
+    profile_name: str = "pr_test"
 
     @classmethod
     def load_profile(cls, all_tolerances: dict, profile_name: str) -> ToleranceConfig:
@@ -68,9 +69,8 @@ class ToleranceConfig:
                 f"No tolerance profile found for '{profile_name}' and no default 'pr_test' profile exists."
             )
 
-        print(f"--- Performance Tolerance Profile: {actual_profile} ---")
-
         return cls(
+            profile_name=actual_profile,
             e2e=float(os.getenv("SGLANG_E2E_TOLERANCE", tol_data["e2e"])),
             denoise_stage=float(
                 os.getenv("SGLANG_STAGE_TIME_TOLERANCE", tol_data["denoise_stage"])
@@ -174,6 +174,7 @@ class BaselineConfig:
     scenarios: dict[str, ScenarioConfig]
     step_fractions: Sequence[float]
     tolerances: ToleranceConfig
+    runner_prefix: str | None = None
 
     @classmethod
     def load(cls, path: Path) -> BaselineConfig:
@@ -183,6 +184,7 @@ class BaselineConfig:
 
         # runner pools with the same gpu can have different host-side latency
         runner_name = os.environ.get("RUNNER_NAME", "")
+        runner_prefix = None
         for prefix, overrides in data.get("runner_overrides", {}).items():
             if runner_name.startswith(prefix):
                 for name, metrics in overrides.items():
@@ -193,7 +195,7 @@ class BaselineConfig:
                             scenario[key] = {**scenario[key], **value}
                         else:
                             scenario[key] = value
-                print(f"--- Performance Runner Baseline: {prefix} ---")
+                runner_prefix = prefix
                 break
 
         # Get tolerance profile, defaulting to 'pr_test'
@@ -212,6 +214,7 @@ class BaselineConfig:
             scenarios=scenarios,
             step_fractions=tuple(data["sampling"]["step_fractions"]),
             tolerances=tolerances,
+            runner_prefix=runner_prefix,
         )
 
     def update(self, path: Path):
