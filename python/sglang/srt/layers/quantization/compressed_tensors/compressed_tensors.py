@@ -213,14 +213,38 @@ class CompressedTensorsConfig(QuantizationConfig):
         return True
 
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
-        self.target_scheme_map = hf_to_sglang_mapper.apply_dict(self.target_scheme_map)
-        self.ignore = hf_to_sglang_mapper.apply_list(self.ignore)
-        self.sparsity_scheme_map = hf_to_sglang_mapper.apply_dict(
-            self.sparsity_scheme_map
+        from sglang.srt.model_loader.auto_loader import WeightsMapper
+
+        # Catch-all "" prefix rules apply to dotted layer paths only,
+        # not bare names ("Linear", "lm_head") or "re:" patterns.
+        non_path_mapper = WeightsMapper(
+            orig_to_new_substr=hf_to_sglang_mapper.orig_to_new_substr,
+            orig_to_new_prefix={
+                k: v for k, v in hf_to_sglang_mapper.orig_to_new_prefix.items() if k
+            },
+            orig_to_new_suffix=hf_to_sglang_mapper.orig_to_new_suffix,
         )
-        self.sparsity_ignore_list = hf_to_sglang_mapper.apply_list(
-            self.sparsity_ignore_list
-        )
+
+        def map_target(name: str) -> Optional[str]:
+            is_path = "." in name and not name.startswith("re:")
+            mapper = hf_to_sglang_mapper if is_path else non_path_mapper
+            mapped = mapper.apply_list([name])
+            return mapped[0] if mapped else None
+
+        def map_list(names: List[str]) -> List[str]:
+            return [new for name in names if (new := map_target(name)) is not None]
+
+        def map_dict(mapping: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                new: value
+                for name, value in mapping.items()
+                if (new := map_target(name)) is not None
+            }
+
+        self.target_scheme_map = map_dict(self.target_scheme_map)
+        self.ignore = map_list(self.ignore)
+        self.sparsity_scheme_map = map_dict(self.sparsity_scheme_map)
+        self.sparsity_ignore_list = map_list(self.sparsity_ignore_list)
         # kv_cache_scheme is deliberately not remapped: it holds schema fields
         # (type/num_bits/strategy), never module names, and apply_dict drops
         # keys a mapper deletion rule happens to match.
