@@ -75,12 +75,18 @@ def _hip_write_slots(pool, layer, out_cache_loc):
         patch.object(
             fused_set_kv_buffer, "get_kv_layers", return_value=pool.layer_router
         ),
+        patch.object(
+            fused_set_kv_buffer,
+            "get_attn_backend",
+            return_value=SimpleNamespace(get_fused_rope_q_dtype=lambda *args: None),
+        ),
     ):
         arg = fused_set_kv_buffer.create_fused_set_kv_buffer_arg(
             torch.zeros(out_cache_loc.numel(), _HEADS * _DIM),
             layer,
             SimpleNamespace(out_cache_loc=out_cache_loc),
         )
+    assert "q_out_dtype" not in arg
     slots = arg["slot_mapping"]
     if arg["swa_slot_mapping"] is not None:
         slots = arg["swa_slot_mapping"][slots]
