@@ -167,6 +167,9 @@ class QuantizationConfig(ABC):
     # None means the global default applies; a config sets it to decide for
     # itself whether its MXFP8 weights are converted to block-FP8 at load.
     convert_mxfp8_to_block_fp8: Optional[bool] = None
+    # Why a model built with this config rejects online weight updates; None
+    # means it accepts them.
+    derived_weight_cache_error: Optional[str] = None
 
     def __init__(self):
         super().__init__()

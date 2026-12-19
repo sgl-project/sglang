@@ -372,6 +372,21 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    # Mark the model, not its layers: another model, such as a draft, may
+    # register some of those layers as its own. Ask the configs the layers were
+    # built with, not the one passed in: a model may drop it (LongCat NextN with
+    # `mtp` unquantized) or build from a copy (Hunyuan V4 NextN).
+    for module in model.modules():
+        # Not every module has a quant method, nor every method a config.
+        layer_config = getattr(
+            getattr(module, "quant_method", None), "quant_config", None
+        )
+        if (
+            isinstance(layer_config, QuantizationConfig)
+            and layer_config.derived_weight_cache_error is not None
+        ):
+            model._derived_weight_cache_error = layer_config.derived_weight_cache_error
+            break
     return model
 
 
@@ -2140,6 +2155,13 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        if (
+            model_config.quantization == "w4afp8"
+            and runner_backend.is_flashinfer_cutlass()
+        ):
+            # FlashInfer stores FC1 up-first and SM90-interleaved; the structural
+            # signature only sees the pre-load shapes, which match native.
+            shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
         return shard_config
 
     @staticmethod
