@@ -18,7 +18,9 @@ import math
 import os
 from typing import Optional
 
+import numpy as np
 import torch
+from PIL import Image as PILImage
 from transformers import AutoTokenizer
 from transformers.image_processing_backends import TorchvisionBackend
 from transformers.image_processing_utils import BatchFeature
@@ -219,8 +221,222 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
         super()._validate_preprocess_kwargs(**kwargs)
 
 
+class MuseGlimmerVideoProcessor:
+    """Video preprocessor matching Muse Glimmer 1.0 (vcr=1) and 1.5 (vcr=4/16)."""
+
+    def __init__(
+        self,
+        patch_size: int = 14,
+        temporal_patch_size: int = 2,
+        merge_size: int = 2,
+        video_compression_ratio: int = 1,
+        max_video_frame_tokens: int = 144,
+        num_frames: int = 96,
+        fps: float = 2.0,
+        do_resize: bool = True,
+        do_rescale: bool = True,
+        rescale_factor: float = 1 / 255,
+        do_normalize: bool = True,
+        image_mean=None,
+        image_std=None,
+        **kwargs,
+    ):
+        pool_factor = (
+            math.isqrt(video_compression_ratio) if video_compression_ratio >= 1 else 0
+        )
+        if video_compression_ratio < 1 or pool_factor * pool_factor != video_compression_ratio:
+            raise ValueError(
+                "`video_compression_ratio` must be a positive perfect square "
+                f"(e.g. 1, 4, 16), got {video_compression_ratio}."
+            )
+        self.patch_size = int(patch_size)
+        self.temporal_patch_size = int(temporal_patch_size)
+        self.merge_size = int(merge_size)
+        self.video_compression_ratio = int(video_compression_ratio)
+        self.pool_factor = pool_factor
+        self.max_video_frame_tokens = int(max_video_frame_tokens)
+        self.num_frames = int(num_frames)
+        self.fps = float(fps)
+        self.do_resize = bool(do_resize)
+        self.do_rescale = bool(do_rescale)
+        self.rescale_factor = float(rescale_factor)
+        self.do_normalize = bool(do_normalize)
+        self.image_mean = (
+            list(image_mean) if image_mean is not None else list(IMAGENET_STANDARD_MEAN)
+        )
+        self.image_std = (
+            list(image_std) if image_std is not None else list(IMAGENET_STANDARD_STD)
+        )
+
+    def sample_frame_indices(
+        self,
+        total_frames: int,
+        avg_fps: float,
+        num_frames: Optional[int] = None,
+        fps: Optional[float] = None,
+    ) -> tuple[list[int], list[float]]:
+        """Uniformly sample an even multiple of ``temporal_patch_size`` frames."""
+        sampling_fps = float(fps if fps is not None else self.fps)
+        max_frames = int(num_frames if num_frames is not None else self.num_frames)
+        pt = self.temporal_patch_size
+        src_fps = float(avg_fps) if avg_fps and avg_fps > 0 else 24.0
+        n = int(total_frames * sampling_fps / src_fps)
+        n = min(max(pt, n), max_frames, total_frames)
+        n = max(pt, (n // pt) * pt)
+        indices = torch.linspace(0, total_frames - 1, n, dtype=torch.float64).long().tolist()
+        timestamps = [float(i) / src_fps for i in indices]
+        return indices, timestamps
+
+    def preprocess_video(
+        self,
+        video,
+        num_frames: Optional[int] = None,
+        fps: Optional[float] = None,
+        max_video_frame_tokens: Optional[int] = None,
+        video_compression_ratio: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[float]]:
+        """Decode (if wrapper), resize, normalize, and temporally patchify one video.
+
+        Returns ``(pixel_values_videos, video_grid_thw, group_timestamps)``.
+        """
+        vcr = (
+            self.video_compression_ratio
+            if video_compression_ratio is None
+            else int(video_compression_ratio)
+        )
+        pool_factor = math.isqrt(vcr) if vcr >= 1 else 0
+        if vcr < 1 or pool_factor * pool_factor != vcr:
+            raise ValueError(
+                f"`video_compression_ratio` must be a positive perfect square, got {vcr}."
+            )
+        pt = self.temporal_patch_size
+        max_tokens = (
+            self.max_video_frame_tokens
+            if max_video_frame_tokens is None
+            else int(max_video_frame_tokens)
+        )
+        sampling_fps = float(fps if fps is not None else self.fps)
+
+        # Decode VideoDecoderWrapper or consume pre-decoded frames.
+        already_resized = False
+        if hasattr(video, "get_frames_at") and hasattr(video, "avg_fps"):
+            total_frames = len(video)
+            indices, frame_timestamps = self.sample_frame_indices(
+                total_frames=total_frames,
+                avg_fps=video.avg_fps,
+                num_frames=num_frames,
+                fps=sampling_fps,
+            )
+            # Chunk decoding to stay well under VideoDecoderWrapper's per-call
+            # MAX_DECODED_BYTES (1280 MiB) cap on long 720p/1080p/4K videos, and
+            # resize each chunk immediately so peak RAM stays bounded.
+            src_h, src_w = getattr(video, "frame_shape", (0, 0))
+            if src_h > 0 and src_w > 0:
+                frame_bytes = src_h * src_w * 3
+                chunk_frames = max(1, (256 << 20) // frame_bytes)
+                if self.do_resize:
+                    resized_h, resized_w = get_aspect_ratio_preserving_size(
+                        height=src_h,
+                        width=src_w,
+                        patch_size=self.patch_size * self.merge_size * pool_factor,
+                        max_tokens=max_tokens,
+                    )
+                    already_resized = True
+                else:
+                    resized_h, resized_w = src_h, src_w
+            else:
+                chunk_frames = 32
+                resized_h = resized_w = 0
+
+            pil_frames = []
+            for start_idx in range(0, len(indices), chunk_frames):
+                chunk = video.get_frames_at(indices[start_idx : start_idx + chunk_frames])
+                if isinstance(chunk, torch.Tensor):
+                    chunk = chunk.cpu().numpy()
+                for f in chunk:
+                    img = PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
+                    if already_resized:
+                        img = img.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
+                    pil_frames.append(img)
+        elif isinstance(video, (np.ndarray, torch.Tensor)):
+            arr = video.cpu().numpy() if isinstance(video, torch.Tensor) else video
+            if arr.ndim == 4 and arr.shape[1] in (1, 3, 4) and arr.shape[-1] not in (1, 3, 4):
+                arr = np.transpose(arr, (0, 2, 3, 1))
+            pil_frames = [
+                PILImage.fromarray(f.astype(np.uint8, copy=False)).convert("RGB")
+                for f in arr
+            ]
+            frame_timestamps = [
+                float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
+                for i in range(len(pil_frames))
+            ]
+        else:
+            pil_frames = [
+                f.convert("RGB")
+                if isinstance(f, PILImage.Image)
+                else PILImage.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB")
+                for f in video
+            ]
+            frame_timestamps = [
+                float(i) / (sampling_fps if sampling_fps > 0 else 2.0)
+                for i in range(len(pil_frames))
+            ]
+
+        if not pil_frames:
+            raise ValueError("Video must contain at least one frame.")
+
+        # Pad to a multiple of temporal_patch_size by repeating the final frame.
+        rem = len(pil_frames) % pt
+        if rem != 0:
+            pad = pt - rem
+            pil_frames.extend([pil_frames[-1]] * pad)
+            frame_timestamps.extend([frame_timestamps[-1]] * pad)
+
+        width, height = pil_frames[0].size
+        if self.do_resize and not already_resized:
+            resized_h, resized_w = get_aspect_ratio_preserving_size(
+                height=height,
+                width=width,
+                patch_size=self.patch_size * self.merge_size * pool_factor,
+                max_tokens=max_tokens,
+            )
+            pil_frames = [
+                f.resize((resized_w, resized_h), PILImage.Resampling.LANCZOS)
+                for f in pil_frames
+            ]
+        else:
+            resized_h, resized_w = height, width
+
+        # Convert to [T, C, H, W], rescale, normalize, and round to bf16 parity.
+        frames_np = np.stack([np.asarray(f, dtype=np.uint8) for f in pil_frames], axis=0)
+        tensor = torch.from_numpy(frames_np).permute(0, 3, 1, 2).to(torch.float32)
+        if self.do_rescale:
+            if math.isclose(self.rescale_factor, 1.0 / 255.0, rel_tol=1e-7):
+                tensor = tensor / 255.0
+            else:
+                tensor = tensor * self.rescale_factor
+        if self.do_normalize:
+            mean = torch.tensor(self.image_mean, dtype=torch.float32).view(1, 3, 1, 1)
+            std = torch.tensor(self.image_std, dtype=torch.float32).view(1, 3, 1, 1)
+            tensor = (tensor - mean) / std
+        tensor = tensor.to(torch.bfloat16)
+
+        grid_t = tensor.shape[0] // pt
+        grid_h = resized_h // self.patch_size
+        grid_w = resized_w // self.patch_size
+        p = self.patch_size
+        patches = tensor.view(grid_t, pt, 3, grid_h, p, grid_w, p)
+        patches = patches.permute(0, 3, 5, 1, 2, 4, 6).contiguous()
+        pixel_values_videos = patches.reshape(grid_t * grid_h * grid_w, pt * 3 * p * p)
+        video_grid_thw = torch.tensor([[grid_t, grid_h, grid_w]], dtype=torch.long)
+        group_timestamps = [frame_timestamps[g * pt] for g in range(grid_t)]
+        return pixel_values_videos, video_grid_thw, group_timestamps
+
+
 class MuseGlimmerProcessor(ProcessorMixin):
-    """Expands one ``<|patch|>`` placeholder into an image's patch-token run."""
+    """Expands ``<|patch|>`` and ``<|video|>`` placeholders into vision token runs."""
+
+    attributes = ["image_processor", "tokenizer"]
 
     def __init__(
         self,
@@ -229,8 +445,17 @@ class MuseGlimmerProcessor(ProcessorMixin):
         chat_template=None,
         **kwargs,
     ):
+        video_processor = kwargs.pop("video_processor", None)
         self.image_token = "<|patch|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.video_token = "<|video|>"
+        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
+        self.vid_start_token_id = tokenizer.convert_tokens_to_ids("<|vid_start|>")
+        self.vid_end_token_id = tokenizer.convert_tokens_to_ids("<|vid_end|>")
+        self.vid_frame_separator_token_id = tokenizer.convert_tokens_to_ids(
+            "<|vid_frame_separator|>"
+        )
+        self.video_processor = video_processor or MuseGlimmerVideoProcessor()
 
         super().__init__(
             image_processor=image_processor,
@@ -253,10 +478,14 @@ class MuseGlimmerProcessor(ProcessorMixin):
         image_processor = MuseGlimmerImageProcessor(
             **_load_image_processor_kwargs(pretrained_model_name_or_path, revision)
         )
+        video_processor = MuseGlimmerVideoProcessor(
+            **_load_video_processor_kwargs(pretrained_model_name_or_path, revision)
+        )
         return cls(
             image_processor=image_processor,
             tokenizer=tokenizer,
             chat_template=tokenizer.chat_template,
+            video_processor=video_processor,
         )
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
@@ -300,3 +529,36 @@ def _load_image_processor_kwargs(model_path: str, revision: Optional[str]) -> di
         for key, value in image_processor_config.items()
         if key != "image_processor_type"
     }
+
+
+def _load_video_processor_kwargs(model_path: str, revision: Optional[str]) -> dict:
+    """Read video_processor from processor_config.json with config.json vcr fallback."""
+    local = os.path.join(model_path, PROCESSOR_CONFIG_NAME)
+    config_file = (
+        local
+        if os.path.isfile(local)
+        else cached_file(model_path, PROCESSOR_CONFIG_NAME, revision=revision)
+    )
+    with open(config_file) as f:
+        config = json.load(f)
+    video_processor_config = {
+        key: value
+        for key, value in config.get("video_processor", {}).items()
+        if key != "video_processor_type"
+    }
+    if "video_compression_ratio" not in video_processor_config:
+        try:
+            local_cfg = os.path.join(model_path, "config.json")
+            cfg_file = (
+                local_cfg
+                if os.path.isfile(local_cfg)
+                else cached_file(model_path, "config.json", revision=revision)
+            )
+            with open(cfg_file) as f:
+                model_cfg = json.load(f)
+            vcr = model_cfg.get("vision_config", {}).get("video_compression_ratio")
+            if vcr is not None:
+                video_processor_config["video_compression_ratio"] = vcr
+        except Exception:
+            pass
+    return video_processor_config

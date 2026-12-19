@@ -3123,6 +3123,11 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
+        quant_method = self._build_mha_quant_method(
+            num_layers=self.layer_info.num_effective_layers
+        )
+        if quant_method is not None:
+            kwargs["quant_method"] = quant_method
         token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,

@@ -298,13 +298,13 @@ def handle_kv4_compatibility(server_args: Any) -> None:
             else None
         )
         supported_native_spec_algorithms = {
+            "DFLASH",
             "EAGLE",
             "EAGLE3",
             "NEXTN",
             "NGRAM",
         }
         if uses_sm100_trtllm_nvfp4 and speculative_algorithm in (
-            "DFLASH",
             "DSPARK",
         ):
             # These workers commit only a prefix of a dense candidate block
