@@ -63,7 +63,7 @@ export const config = {
           id: "nvfp4",
           label: "NVFP4 (4-bit)",
           disabled: (s) => s.hw !== "b200",
-          disableReason: "Use BF16 KV with NVFP4 weights on RTX and DGX Spark. Four-bit KV is available only on B200.",
+          disableReason: false,
           flags: ["--kv-cache-dtype nvfp4"],
         },
       ],
