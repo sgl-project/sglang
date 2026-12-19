@@ -1087,14 +1087,18 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 )
             self._swa_per_token = swa_kv_elements * kv_size
         else:
-            full_kv_elements = model_config.get_num_kv_heads(tp_size) * (
-                model_config.head_dim + model_config.v_head_dim
-            )
+            n = model_config.get_num_kv_heads(tp_size)
+            full_kv_elements = n * (model_config.head_dim + model_config.v_head_dim)
             swa_kv_elements = model_config.get_swa_num_kv_heads(tp_size) * (
                 model_config.swa_head_dim + model_config.swa_v_head_dim
             )
-            # Full layer per-token memory (bytes)
-            self._full_per_token = full_kv_elements * kv_size
+            if self.kv_cache_dtype_str == "nvfp4" and kvc.full_only_nvfp4 is not None:
+                self._full_per_token = kvc.full_only_nvfp4.compute_cell_size(
+                    n, model_config.head_dim, 1, kv_size
+                )
+                swa_kv_size = torch.bfloat16.itemsize
+            else:
+                self._full_per_token = full_kv_elements * kv_size
 
             # SWA layer per-token memory (bytes)
             self._swa_per_token = swa_kv_elements * swa_kv_size
