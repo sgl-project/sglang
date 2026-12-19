@@ -79,6 +79,10 @@ class KvStatus(_Message):
     failure_reason: Optional[str] = None
 
 
+class KvStatusWithGeneration(KvStatus):
+    generation: Optional[int] = None
+
+
 class AbortNotification(_Message):
     """Decode rank -> prefill rank. The return address and generation are absent
     when decode does not wait for an ack."""
@@ -124,6 +128,10 @@ class Bootstrap(_Message):
     host: str
     port: int
     required_dst_info_num: int
+
+
+class BootstrapWithGeneration(Bootstrap):
+    generation: int
 
 
 class ChunkReady(_Message):

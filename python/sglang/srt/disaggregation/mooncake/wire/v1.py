@@ -27,10 +27,13 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.wire.legacy import AuxData
 
 TRANSPORT_VER = 1
+BOOTSTRAP_GENERATION_VER = 2
 
 BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
+    **common_v1.generation_bodies(BOOTSTRAP_GENERATION_VER),
+    (MsgType.AUX_DATA, BOOTSTRAP_GENERATION_VER): WireAuxData,
 }
 
 

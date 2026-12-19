@@ -36,11 +36,17 @@ from sglang.srt.disaggregation.common.header import (
 )
 from sglang.srt.disaggregation.common.messages import (
     AbortNotification,
+    BootstrapWithGeneration,
     KvStatus,
+    KvStatusWithGeneration,
     StagingReq,
     WireAuxData,
 )
-from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
+from sglang.srt.disaggregation.common.negotiation import (
+    LEGACY_WIRE,
+    WireVersion,
+    negotiate_versions,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -3553,6 +3559,46 @@ def _describe_wire_struct(struct):
     return lines
 
 
+class TestDeferredBootstrapWire(unittest.TestCase):
+    def test_generation_negotiation_and_roundtrip(self):
+        for manager, transport, old_ver in (
+            (MooncakeKVManager, TransportId.MOONCAKE, 1),
+            (NixlKVManager, TransportId.NIXL, 2),
+        ):
+            with self.subTest(transport=transport):
+                decode = manager._control_versions(
+                    DisaggregationMode.DECODE, deferred=True, language_only=False
+                )
+                epd = manager._control_versions(
+                    DisaggregationMode.PREFILL, deferred=True, language_only=True
+                )
+                pd = manager._control_versions(
+                    DisaggregationMode.PREFILL, deferred=True, language_only=False
+                )
+                early = manager._control_versions(
+                    DisaggregationMode.DECODE, deferred=False, language_only=False
+                )
+                self.assertEqual(pd, early)
+                self.assertEqual(
+                    negotiate_versions(local=decode, remote=pd), WireVersion(1, old_ver)
+                )
+                self.assertIsNone(negotiate_versions(local=early, remote=epd))
+                version = negotiate_versions(local=decode, remote=epd)
+                self.assertEqual(version, WireVersion(1, old_ver + 1))
+                codec = WireCodec(
+                    transport=transport, versions=decode, bodies=manager.wire_bodies
+                )
+                for body in (
+                    BootstrapWithGeneration(42, "decode", 2, 1, 7),
+                    KvStatusWithGeneration(42, int(KVPoll.Failed), 1, "error", 7),
+                ):
+                    self.assertEqual(
+                        codec.decode(codec.encode(body, version=version)).body, body
+                    )
+                    with self.assertRaises(ValueError):
+                        codec.encode(body, version=WireVersion(1, old_ver))
+
+
 class TestMooncakeWireHv1Tv1(CustomTestCase):
     """Mooncake's (hv1, tv1) frames parse to what its frozen legacy frames do."""
 
@@ -3911,7 +3957,9 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager._peer_agents = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.NIXL,
-            versions=NixlKVManager.supported_versions,
+            versions=NixlKVManager._control_versions(
+                DisaggregationMode.DECODE, deferred=True, language_only=False
+            ),
             bodies=NixlKVManager.wire_bodies,
         )
         return manager
@@ -3946,7 +3994,12 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 )
 
         manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
-        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+        for version in (
+            LEGACY_WIRE,
+            self.HV1_TV1,
+            WireVersion(1, 2),
+            WireVersion(1, 3),
+        ):
             with self.subTest(version=version):
                 info = manager._parse_prefill_inbound(
                     manager.build_registration_frames(version=version)
@@ -4120,7 +4173,11 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.generation_bodies(3),
+            },
         )
         self.assertEqual(
             {

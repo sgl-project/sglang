@@ -460,6 +460,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
     supported_versions = {0: (0, 0), 1: (1, 2)}
+    generation_transport_ver = nixl_v1.BOOTSTRAP_GENERATION_VER
     wire_bodies = nixl_v1.BODIES
 
     def __init__(
@@ -3831,6 +3832,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
     def _on_transfer(self, info: TransferInfo) -> None:
+        if (
+            self.deferred_bootstrap is not None
+            and not self.deferred_bootstrap.accepts_transfer(
+                info.room, (info.endpoint, info.dst_port)
+            )
+        ):
+            return
         room, agent_name = info.room, info.agent_name
         if room not in self.transfer_infos:
             self.transfer_infos[room] = {}

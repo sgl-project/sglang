@@ -279,6 +279,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
+    generation_transport_ver = mooncake_v1.BOOTSTRAP_GENERATION_VER
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -4159,6 +4160,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
 
     def _on_transfer(self, info: TransferInfo) -> None:
+        if (
+            self.deferred_bootstrap is not None
+            and not self.deferred_bootstrap.accepts_transfer(
+                info.room, (info.endpoint, info.dst_port)
+            )
+        ):
+            return
         room = info.room
         mooncake_session_id = info.mooncake_session_id
         required_dst_info_num = info.required_dst_info_num

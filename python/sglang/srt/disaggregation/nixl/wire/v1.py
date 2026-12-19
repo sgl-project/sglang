@@ -27,7 +27,12 @@ from sglang.srt.disaggregation.nixl.peer_info import (
 # TV2 adds the DSA KV format to the REGISTER export. All message bodies
 # and the TV1 export remain byte-compatible with their original versions.
 TRANSPORT_VER = 1
-BODIES = {**common_v1.shared_bodies(TRANSPORT_VER), **common_v1.shared_bodies(2)}
+BOOTSTRAP_GENERATION_VER = 3
+BODIES = {
+    **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(2),
+    **common_v1.generation_bodies(BOOTSTRAP_GENERATION_VER),
+}
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -87,7 +92,7 @@ def encode_export(export: NixlExport) -> bytes:
 
 def decode_export(buf: bytes, transport_ver: int = 1) -> NixlExport:
     try:
-        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
+        decoder = _export_v2_decoder if transport_ver >= 2 else _export_decoder
         return decoder.decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
@@ -131,7 +136,7 @@ def encode_register(
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    export_type = NixlExportV2 if transport_ver == 2 else NixlExport
+    export_type = NixlExportV2 if transport_ver >= 2 else NixlExport
     export = export_type(
         agent_name=info.agent_name,
         agent_metadata=info.agent_metadata,
@@ -141,7 +146,7 @@ def encode_register(
         num_slots=info.dst_num_slots,
         state_data_lens=[list(lens) for lens in info.dst_state_data_lens],
         unified_layout=_encode_unified_layout(info.dst_unified_layout),
-        **({"dsa_kv_format": info.dst_dsa_kv_format} if transport_ver == 2 else {}),
+        **({"dsa_kv_format": info.dst_dsa_kv_format} if transport_ver >= 2 else {}),
     )
     register = WireRegister(
         host=info.endpoint,

@@ -18,9 +18,11 @@ from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     Bootstrap,
+    BootstrapWithGeneration,
     ChunkReady,
     Inbound,
     KvStatus,
+    KvStatusWithGeneration,
     StagingReq,
     StagingRsp,
     Watermark,
@@ -54,6 +56,17 @@ def shared_bodies(
 ) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
     """The shared bodies, keyed as a backend's ``wire_bodies`` is."""
     return {(t, transport_ver): body for t, body in SHARED_BODY_TYPES.items()}
+
+
+def generation_bodies(
+    transport_ver: int,
+) -> Dict[Tuple[MsgType, int], Type[msgspec.Struct]]:
+    """Only newer transports echo a receiver generation on bootstrap wakeups."""
+    return {
+        **shared_bodies(transport_ver),
+        (MsgType.BOOTSTRAP, transport_ver): BootstrapWithGeneration,
+        (MsgType.KV_STATUS, transport_ver): KvStatusWithGeneration,
+    }
 
 
 # ======== REGISTER ========
