@@ -18,6 +18,27 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 class TestHcConsumer(unittest.TestCase):
+    def test_draft_stage_fusion_requires_sm90_decode_eligibility(self):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4CudaDecoderLayer
+        from sglang.srt.models.deepseek_v4_dspark import DSparkV4CudaStage
+
+        # SM100/gfx950 may enable prefill MegaMHC but must keep the draft seam
+        # materialized. Only enabled SM90 supports both phases.
+        for phases in ((False, False), (True, False), (True, True)):
+            with self.subTest(phases=phases):
+                stage = DSparkV4CudaStage.__new__(DSparkV4CudaStage)
+                torch.nn.Module.__init__(stage)
+                stage.mega_mhc_enabled_phases = phases
+                result = object()
+                with patch.object(
+                    DeepseekV4CudaDecoderLayer, "forward", return_value=result
+                ) as forward:
+                    self.assertIs(stage.forward(None, object(), object()), result)
+                self.assertEqual(
+                    forward.call_args.kwargs.get("allow_cross_layer_fusion", True),
+                    phases[1],
+                )
+
     def test_dspark_tap_hands_materialized_stream_to_next_layer(self):
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
