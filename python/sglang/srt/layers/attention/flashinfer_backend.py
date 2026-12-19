@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import DraftProjection, ReadBinding
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -360,6 +361,27 @@ class FlashInferAttnBackend(AttentionBackend):
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+
+    draft_projection: DraftProjection | None = None
+
+    def read_binding(self, batch, *, window=False):
+        meta = self.forward_metadata
+        wrappers = (
+            meta.decode_wrappers
+            if isinstance(meta, DecodeMetadata)
+            else meta.prefill_wrappers
+        )
+        if not wrappers or (window and len(wrappers) < 2):
+            return None
+        # The wrapper may have copied the input into graph-owned storage.
+        wrapper = wrappers[0 if window else -1]
+        return ReadBinding.packed(
+            wrapper._paged_kv_indices_buf,
+            wrapper._paged_kv_indptr_buf,
+            stores=meta.swa_out_cache_loc if window else None,
+            window_origin=window,
+            draft=None if window else self.draft_projection,
+        )
 
     def __init__(
         self,
@@ -2809,6 +2831,18 @@ class FlashInferMultiStepDraftBackend:
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
+        self.checked_draft_limit = (
+            model_runner.max_total_num_tokens + self.page_size
+            if self.draft_window_size
+            and self.topk == 1
+            and getattr(model_runner, "canary_manager", None) is not None
+            else 0
+        )
+        self.draft_read_status = (
+            torch.empty((max_bs, 8), dtype=torch.int64, device=model_runner.device)
+            if self.checked_draft_limit
+            else None
+        )
         self.runner_ids = model_runner.runner_ids
 
     def _step_writes(self, forward_batch, step: int):
@@ -2878,16 +2912,37 @@ class FlashInferMultiStepDraftBackend:
         # One launch, the larger of the two tilings: the host-plan path never
         # drops below its 512-token blocks.
         num_token_blocks = max(num_token_blocks, num_blocks)
+        physical = None
+        if self.checked_draft_limit:
+            from sglang.srt.mem_cache.kv.alloc.prepared_read import (
+                bind_draft_projections,
+                prepare_draft_table,
+            )
+
+            physical = prepare_draft_table(
+                src,
+                kv_indices_buffer,
+                forward_batch.seq_lens[:num_seqs],
+                self.checked_draft_limit,
+                page_size=self.page_size,
+                status=self.draft_read_status,
+            )
+            bind_draft_projections(
+                self.attn_backends,
+                physical,
+                sink=self.draft_sink_size,
+                recent=self.draft_window_size,
+            )
         self.generate_draft_decode_kv_indices[
             (self.speculative_num_steps * num_token_blocks, num_seqs, self.topk)
         ](
             src.row_ids,
-            src.ids,
+            physical.rows.ids if physical is not None else src.ids,
             forward_batch.seq_lens,
             kv_indices_buffer,
             self.kv_indptr,
             forward_batch.positions,
-            src.row_stride,
+            physical.rows.ids.stride(0) if physical is not None else src.row_stride,
             kv_indices_buffer.shape[1],
             self.kv_indptr.shape[1],
             next_power_of_2(num_seqs),
@@ -2897,6 +2952,8 @@ class FlashInferMultiStepDraftBackend:
             self.draft_window_size,
             self.draft_sink_size,
             ENTRY_PAGE_SIZE=src.entry_page_size,
+            PROJECT=physical is not None,
+            producer_lanes=physical.lanes if physical is not None else None,
             v2p=src.v2p,
             TRANSLATE=src.v2p is not None,
             # A single token block without the host plan is the historical
@@ -2990,12 +3047,13 @@ class FlashInferMultiStepDraftBackend:
             )
 
         def call_fn(i, forward_batch):
-            forward_batch.spec_info.kv_indptr = (
-                forward_batch.spec_info.kv_indptr.clone()
-            )
-            forward_batch.spec_info.kv_indices = (
-                forward_batch.spec_info.kv_indices.clone()
-            )
+            if not self.checked_draft_limit:
+                forward_batch.spec_info.kv_indptr = (
+                    forward_batch.spec_info.kv_indptr.clone()
+                )
+                forward_batch.spec_info.kv_indices = (
+                    forward_batch.spec_info.kv_indices.clone()
+                )
             if self.window_rail:
                 forward_batch.spec_info.window_kv_indptr = (
                     forward_batch.spec_info.window_kv_indptr.clone()

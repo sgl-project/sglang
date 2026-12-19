@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
 
 """
@@ -828,6 +829,16 @@ class AiterAttnBackend(AttentionBackend):
     muse_extend_fly_gfx1250: bool = False
     muse_reuse_extend_metadata: bool = False
     muse_reuse_verify_lengths: bool = False
+
+    def read_binding(self, batch, *, window=False):
+        meta = self.forward_metadata
+        if window:
+            return ReadBinding.table(
+                meta.swa_page_table, self.page_size, meta.swa_out_cache_loc
+            )
+        if meta.kv_indices is not None and meta.kv_indices.ndim == 2:
+            return ReadBinding.table(meta.kv_indices, self.page_size)
+        return ReadBinding.packed(meta.kv_indices, meta.kv_indptr)
 
     def __init__(
         self,

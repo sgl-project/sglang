@@ -27,6 +27,11 @@ if TYPE_CHECKING:
 class HybridAttnBackend(AttentionBackend):
     """Support different backends for prefill and decode."""
 
+    def read_binding(self, batch, *, window=False):
+        return self._select_backend(batch.forward_mode).read_binding(
+            batch, window=window
+        )
+
     def __init__(
         self,
         model_runner: ModelRunner,

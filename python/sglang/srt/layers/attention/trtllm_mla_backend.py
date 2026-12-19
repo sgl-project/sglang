@@ -48,6 +48,7 @@ from sglang.kernels.ops.attention.utils import (
     mla_quantize_and_rope_for_fp8,
     mla_quantize_without_rope_for_fp8,
 )
+from sglang.kernels.ops.kvcache.physical_ids import ReadBinding
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
@@ -220,6 +221,18 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def update_verify_buffers_to_fill_after_draft(self, spec_info, cuda_graph_bs):
         pass
+
+    def read_binding(self, batch, *, window=False):
+        fm = batch.forward_mode
+        if window:
+            return None
+        if fm.is_decode_or_idle() or fm.is_target_verify() or fm.is_draft_extend_v2():
+            return ReadBinding.table(
+                self._decode_metadata(batch).block_kv_indices, self.page_size
+            )
+        if self.forward_prefill_metadata.fallback_to_flashinfer_impl:
+            return super().read_binding(batch)
+        return None
 
     def __init__(
         self,

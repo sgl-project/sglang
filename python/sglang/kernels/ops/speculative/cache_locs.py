@@ -148,7 +148,7 @@ def _load_token_ids(
     entries when token-granular, ``entry * ps + pos % ps`` when page-granular;
     with ``TRANSLATE``, virtual ids mapped through ``v2p`` on the way out."""
     if ENTRY_PAGE_SIZE == 1:
-        ids = tl.load(row_ptr + pos, mask=mask)
+        ids = tl.load(row_ptr + pos, mask=mask, other=0)
     else:
         entry = tl.load(row_ptr + pos // ENTRY_PAGE_SIZE, mask=mask, other=0)
         ids = entry.to(tl.int64) * ENTRY_PAGE_SIZE + pos % ENTRY_PAGE_SIZE
@@ -181,6 +181,8 @@ def generate_draft_decode_kv_indices(
     # The source's page table (`ReadTable.v2p`), applied with TRANSLATE.
     v2p=None,
     TRANSLATE: tl.constexpr = False,
+    PROJECT: tl.constexpr = False,
+    producer_lanes=None,
 ):
     # window_size > 0 restricts the draft (not the target) to sink_size prefix
     # tokens + the most-recent window_size; window_size == 0 is the identity.
@@ -201,6 +203,23 @@ def generate_draft_decode_kv_indices(
     num_seqs = tl.num_programs(axis=1)
     topk = tl.num_programs(axis=2)
 
+    if PROJECT:
+        # The last, unused step holds the full checked table. Steps [0,N-1)
+        # consume it, with clipping applied only while emitting the CSR.
+        if iters == num_steps - 1:
+            # One program per lane hands the completed table to step zero.
+            # Other programs only read column 2. Ordered launches serialize
+            # this handoff with the table producer and all step validators.
+            if (blk == 0) & (topk_id == 0):
+                status = producer_lanes + bid * 8 + 3
+                prior = tl.load(status)
+                # -2 - step denotes the next expected consumer. An old
+                # handoff means the full producer did not run this time.
+                tl.store(
+                    status,
+                    tl.where(prior == 9223372036854775807, -2, tl.maximum(prior, 0)),
+                )
+            return
     kv_indices += kv_indices_stride * iters
     kv_indptr += kv_indptr_stride * iters
     iters += 1
@@ -208,6 +227,13 @@ def generate_draft_decode_kv_indices(
     load_offset = tl.arange(0, bs_upper)
     seq_lens = tl.load(paged_kernel_lens + load_offset, mask=load_offset < bid, other=0)
     seq_len = tl.load(paged_kernel_lens + bid)
+    if PROJECT:
+        # Never read an unfilled row on replay, including padded lanes.
+        # Clamp size arithmetic as well as masking the individual loads.
+        capacity = row_stride - (num_steps - 1)
+        seq_len = tl.maximum(0, tl.minimum(seq_len, capacity))
+        seq_lens = tl.maximum(0, tl.minimum(seq_lens, capacity))
+        live = tl.load(producer_lanes + bid * 8 + 2) > 0
     if window_size > 0:
         cap = window_size + sink_size
         seq_lens = tl.minimum(seq_lens, cap)
@@ -223,7 +249,10 @@ def generate_draft_decode_kv_indices(
     # Update kv_indices
     kv_offset = cum_seq_len * topk + bid * iters * topk + topk_id * (seq_len_w + iters)
     kv_ptr = kv_indices + kv_offset
-    token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid) * row_stride
+    if PROJECT:
+        token_pool_ptr = req_to_token + bid * row_stride
+    else:
+        token_pool_ptr = req_to_token + tl.load(req_pool_indices + bid) * row_stride
 
     num_loop = tl.cdiv(seq_len_w, BLOCK_SIZE)
     if NUM_STEPS != 0 and blk >= num_loop and blk > 0:
@@ -237,8 +266,17 @@ def generate_draft_decode_kv_indices(
                 copy_offset,
                 recent_start + copy_offset - s_eff,
             )
+            read_mask = mask
+            if PROJECT:
+                read_mask = mask & live
             data = _load_token_ids(
-                token_pool_ptr, src, mask, v2p, page_size, ENTRY_PAGE_SIZE, TRANSLATE
+                token_pool_ptr,
+                src,
+                read_mask,
+                v2p,
+                page_size,
+                ENTRY_PAGE_SIZE,
+                TRANSLATE,
             )
             tl.store(kv_ptr + copy_offset, data, mask=mask)
             copy_offset += BLOCK_SIZE
@@ -251,8 +289,17 @@ def generate_draft_decode_kv_indices(
                 copy_offset,
                 recent_start + copy_offset - s_eff,
             )
+            read_mask = mask
+            if PROJECT:
+                read_mask = mask & live
             data = _load_token_ids(
-                token_pool_ptr, src, mask, v2p, page_size, ENTRY_PAGE_SIZE, TRANSLATE
+                token_pool_ptr,
+                src,
+                read_mask,
+                v2p,
+                page_size,
+                ENTRY_PAGE_SIZE,
+                TRANSLATE,
             )
             tl.store(kv_ptr + copy_offset, data, mask=mask)
 
@@ -261,10 +308,13 @@ def generate_draft_decode_kv_indices(
     if blk == 0:
         extend_offset = tl.arange(0, iter_upper)
         if page_size == 1 or topk == 1:
+            read_mask = extend_offset < iters
+            if PROJECT:
+                read_mask = read_mask & live
             extend_data = _load_token_ids(
                 token_pool_ptr,
                 seq_len + topk_id * num_steps + tl.arange(0, iter_upper),
-                extend_offset < iters,
+                read_mask,
                 v2p,
                 page_size,
                 ENTRY_PAGE_SIZE,

@@ -1761,6 +1761,9 @@ class HybridLinearAttnBackend(AttentionBackend):
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         return self.full_attn_backend.resolve(forward_mode)
 
+    def read_binding(self, batch, *, window=False):
+        return self.full_attn_backend.read_binding(batch, window=window)
+
     def __init__(
         self,
         full_attn_backend: AttentionBackend,

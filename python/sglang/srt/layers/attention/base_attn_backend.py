@@ -170,6 +170,14 @@ class AttentionBackend(ABC):
         """Return token-major K/V buffers and physical slots for a fused writer."""
         return None
 
+    def read_binding(self, batch, *, window=False):
+        """The physical input bound for this launch, or None if unaudited.
+
+        Only queried by consumers that need a checked, stable view. Never
+        return scheduler storage or infer the layout from the model name.
+        """
+        return None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.
 
