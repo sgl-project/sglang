@@ -11,7 +11,7 @@ import threading
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import torch
@@ -204,6 +204,23 @@ class TestLegacyMediaDecodeDevice(CustomTestCase):
             video.get_frames_at([0])
 
         self.assertEqual(set(self.cuda.used), {1})
+
+    def test_video_fallback_and_reopen_use_explicit_cpu(self):
+        decoder = Mock(side_effect=[RuntimeError("CUDA failed"), object(), object()])
+        with patch.multiple(
+            VIDEO,
+            _BACKEND="torchcodec",
+            VideoDecoder=decoder,
+            _try_cuda_backend=lambda: True,
+            create=True,
+        ):
+            with self._load(b"video", Modality.VIDEO) as video, video.on_cpu():
+                self.assertFalse(video.decodes_on_cuda)
+
+        self.assertEqual(
+            [call.kwargs.get("device") for call in decoder.call_args_list],
+            ["cuda:1", "cpu", "cpu"],
+        )
 
     def test_processors_that_never_decode_on_the_gpu_open_no_context(self):
         """set_device opens a CUDA context, about 0.5 GiB on the serving GPU,
