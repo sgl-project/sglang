@@ -13,6 +13,7 @@
 # ==============================================================================
 
 import logging
+import math
 from array import array
 from typing import Iterable, List, Optional, Tuple
 
@@ -433,7 +434,9 @@ class MuseGlimmerModel(nn.Module):
 
 
 def muse_glimmer_bilinear_pos_embed_lookup(
-    grid_thw: torch.Tensor, num_grid_per_side: int
+    grid_thw: torch.Tensor,
+    num_grid_per_side: int,
+    use_ij_pos_encoding: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Bilinear resample of the position-embedding grid; returns (indices, weights) to gather-and-sum."""
     side = num_grid_per_side
@@ -442,9 +445,12 @@ def muse_glimmer_bilinear_pos_embed_lookup(
     weight_parts: List[List[torch.Tensor]] = [[] for _ in range(4)]
 
     for t, h, w in grid_thw.tolist():
-        # Matches the trainer reference, which samples the position grid with
-        # `meshgrid(pos_h, pos_w, indexing="xy")`: height and width swap roles.
-        t, h, w = int(t), int(w), int(h)
+        # 1.0 samples the position grid with `meshgrid(pos_h, pos_w, indexing="xy")`
+        # (height and width swap roles); 1.5+ (`use_ij_pos_encoding=True`) uses `indexing="ij"`.
+        if use_ij_pos_encoding:
+            t, h, w = int(t), int(h), int(w)
+        else:
+            t, h, w = int(t), int(w), int(h)
         h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
         w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
 
@@ -514,6 +520,7 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ):
         super().__init__()
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = bool(getattr(config, "use_ij_pos_encoding", False))
         self.patch_embedding = ReplicatedLinear(
             config.patch_temporal * 3 * config.patch_size**2,
             config.hidden_size,
@@ -530,7 +537,9 @@ class MuseGlimmerVisionPatchEmbedder(nn.Module):
     ) -> torch.Tensor:
         embeddings, _ = self.patch_embedding(pixel_values)
         indices, weights = muse_glimmer_bilinear_pos_embed_lookup(
-            grid_thw, self.num_grid_per_side
+            grid_thw,
+            self.num_grid_per_side,
+            use_ij_pos_encoding=self.use_ij_pos_encoding,
         )
         indices = indices.to(embeddings.device)
         weights = weights.to(device=embeddings.device, dtype=torch.float32)
@@ -640,6 +649,8 @@ class MuseGlimmerVisionModel(nn.Module):
         self.config = config
         self.merge_size = config.merge_size
         self.patch_size = config.patch_size
+        self.video_compression_ratio = int(getattr(config, "video_compression_ratio", 1))
+        self.video_pool_factor = math.isqrt(self.video_compression_ratio)
         # Square position grid; the window is the full extent of that grid.
         self.window_size = config.pos_emb_height * config.patch_size
         self.attention_types = config.attention_types
@@ -711,8 +722,50 @@ class MuseGlimmerVisionModel(nn.Module):
 
         return torch.cat(outputs, dim=0)
 
-    def forward(
-        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor
+    def _pool_video_features(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Average contiguous ``pool_factor x pool_factor`` blocks before pixel shuffle."""
+        dim = hidden_states.shape[-1]
+        pooled_chunks = []
+        offset = 0
+        for frames, height, width in grid_thw.tolist():
+            frames, height, width = int(frames), int(height), int(width)
+            if height % pool_factor != 0 or width % pool_factor != 0:
+                raise ValueError(
+                    f"Video patch grid ({height}, {width}) must be divisible by "
+                    f"pool_factor={pool_factor}."
+                )
+            n = frames * height * width
+            chunk = hidden_states[offset : offset + n]
+            chunk = (
+                chunk.view(
+                    frames,
+                    height // pool_factor,
+                    pool_factor,
+                    width // pool_factor,
+                    pool_factor,
+                    dim,
+                )
+                .float()
+                .mean(dim=(2, 4))
+                .to(hidden_states.dtype)
+                .reshape(-1, dim)
+            )
+            pooled_chunks.append(chunk)
+            offset += n
+        pooled_grid_thw = torch.stack(
+            [
+                grid_thw[:, 0],
+                grid_thw[:, 1] // pool_factor,
+                grid_thw[:, 2] // pool_factor,
+            ],
+            dim=-1,
+        )
+        return torch.cat(pooled_chunks, dim=0), pooled_grid_thw
+
+    def _forward_chunk(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
     ) -> torch.Tensor:
         pixel_values = pixel_values.to(device=self.device, dtype=self.dtype)
         hidden_states = self.patch_embedder(pixel_values, grid_thw)
@@ -765,7 +818,43 @@ class MuseGlimmerVisionModel(nn.Module):
 
         hidden_states = hidden_states[permute_inv(window_index)]
         hidden_states = self.ln_post(hidden_states)
+        if pool_factor > 1:
+            hidden_states, grid_thw = self._pool_video_features(
+                hidden_states, grid_thw, pool_factor
+            )
         return self.pixel_shuffle(hidden_states, grid_thw)
+
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, pool_factor: int = 1
+    ) -> torch.Tensor:
+        max_patches_per_chunk = 16384
+        total_patches = int(pixel_values.shape[0])
+        if total_patches <= max_patches_per_chunk:
+            return self._forward_chunk(pixel_values, grid_thw, pool_factor=pool_factor)
+
+        # Each temporal group attends only to itself; chunk along temporal-group
+        # boundaries to bound peak VRAM on long videos without altering math.
+        outputs = []
+        offset = 0
+        for t, h, w in grid_thw.tolist():
+            t, h, w = int(t), int(h), int(w)
+            patches_per_group = h * w
+            groups_per_chunk = max(1, max_patches_per_chunk // patches_per_group)
+            rem = t
+            while rem > 0:
+                g = min(rem, groups_per_chunk)
+                n = g * patches_per_group
+                chunk_grid = torch.tensor([[g, h, w]], dtype=grid_thw.dtype)
+                outputs.append(
+                    self._forward_chunk(
+                        pixel_values[offset : offset + n],
+                        chunk_grid,
+                        pool_factor=pool_factor,
+                    )
+                )
+                offset += n
+                rem -= g
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
 class MuseGlimmerVisionAdapter(nn.Module):
@@ -1005,6 +1094,21 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
         features = self.vision_tower(pixel_values, image_grid_thw)
+        features = self.vision_adapter(features)
+        features, _ = self.vision_projection(features)
+        return self.perception_emb_norm(features)
+
+    def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        pixel_values = torch.cat([item.feature for item in items], dim=0)
+        video_grid_thw = torch.cat([item.video_grid_thw for item in items], dim=0).cpu()
+        assert pixel_values.dim() == 2, pixel_values.dim()
+        assert video_grid_thw.dim() == 2, video_grid_thw.dim()
+
+        features = self.vision_tower(
+            pixel_values,
+            video_grid_thw,
+            pool_factor=self.vision_tower.video_pool_factor,
+        )
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
         return self.perception_emb_norm(features)

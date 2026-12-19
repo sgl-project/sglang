@@ -1327,6 +1327,7 @@ class DFlashDraftModel(nn.Module):
             self.supports_quantization
             or self.is_nemotron_35_draft
             or (draft_config.has_own_lm_head and quant_config is not None)
+            or (isinstance(self, DFlash2DraftModel) and quant_config is not None)
         )
         self.own_lm_head = None
         self._own_lm_head_loaded = False
@@ -1774,7 +1775,7 @@ class DFlashDraftModel(nn.Module):
                     continue
                 param = params_dict[resolved_name]
                 if resolved_name.endswith("fc.weight"):
-                    if self.is_nemotron_35_draft or self.own_lm_head is not None:
+                    if self.quantizable:
                         expected_shape = (
                             int(self.config.hidden_size),
                             int(self.num_context_features * self.target_hidden_size),
