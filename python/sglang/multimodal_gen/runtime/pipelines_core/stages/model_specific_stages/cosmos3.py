@@ -2696,7 +2696,7 @@ class Cosmos3DecodingStage(PipelineStage):
         if has_audio:
             if not diffusion_envs.SGLANG_USE_NVENC:
                 return None
-            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
                 supports_nvenc,
             )
 
@@ -2861,7 +2861,7 @@ class Cosmos3DecodingStage(PipelineStage):
             if output_file_paths is not None:
                 audio, audio_sample_rate = self._decode_audio(batch, device)
                 if audio is not None:
-                    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                    from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
                         _maybe_mux_audio_into_mp4,
                     )
 

@@ -12,6 +12,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.geometry.mesh import MeshRender
 from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
     DiffusersExecutionStage,
     DiffusersPipeline,
@@ -24,9 +25,8 @@ from sglang.multimodal_gen.runtime.pipelines.sana_video import (
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
 )
-from sglang.multimodal_gen.runtime.utils.mesh3d_utils import (
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.hunyuan3d.preprocessing import (
     ImageProcessorV2,
-    MeshRender,
 )
 
 
