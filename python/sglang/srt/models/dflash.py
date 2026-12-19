@@ -582,6 +582,12 @@ class DFlashAttention(nn.Module):
         return k_by_head.view_as(k)
 
     def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        if _is_npu and k.dim() == 2:
+            # Ascend fused_rope_qk_mqa expects 3D [tokens, num_heads, head_dim].
+            k_3d = k.view(-1, self.num_kv_heads, self.head_dim)
+            dummy_q = k_3d.new_empty(k_3d.shape)
+            _, k_3d = self.rotary_emb(positions, dummy_q, k_3d)
+            return k_3d.view_as(k)
         # Match K shape so RoPE kernel head-count check passes on all backends.
         dummy_q = k.new_empty(k.shape)
         _, k = self.rotary_emb(positions, dummy_q, k)
@@ -916,8 +922,11 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
-        # NVIDIA only: the Triton kernel is not validated on ROCm.
-        if _is_cuda and hidden_states.is_cuda and hidden_states.dim() == 2:
+        # NVIDIA and Ascend NPU: the Triton kernel is not validated on ROCm.
+        if (
+            (_is_cuda and hidden_states.is_cuda)
+            or (_is_npu and hidden_states.device.type == "npu")
+        ) and hidden_states.dim() == 2:
             return dflash_grouped_conv(
                 hidden_states=hidden_states,
                 delta=delta,
@@ -1274,6 +1283,14 @@ class DFlashDraftModel(nn.Module):
         if self.use_hc:
             config = _hc_draft_config(config)
         self.config = config
+        self._dflash_quarot_config = None
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                get_dflash_quarot_config,
+            )
+
+            self._dflash_quarot_config = get_dflash_quarot_config()
+        self.register_buffer("_quarot_q", None, persistent=False)
 
         hidden_size = int(config.hidden_size)
         num_layers = int(config.num_hidden_layers)
@@ -1638,6 +1655,24 @@ class DFlashDraftModel(nn.Module):
             y = F.linear(target_hidden, shard)
         return parallel.tp_group.all_gather(y, dim=-1)
 
+    def unrotate_target_embeds(self, embeds: torch.Tensor) -> torch.Tensor:
+        """Map borrowed target QuaRot embeddings (e @ Q) back into draft space (e)."""
+        q = self._quarot_q
+        if q is None:
+            return embeds
+        if q.dtype != embeds.dtype:
+            q = q.to(embeds.dtype)
+        return F.linear(embeds, q)
+
+    def rotate_hidden_for_target_lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Map unrotated draft hidden states into the rotated target lm_head space (h @ Q)."""
+        q = self._quarot_q
+        if q is None:
+            return hidden
+        if q.dtype != hidden.dtype:
+            q = q.to(hidden.dtype)
+        return torch.matmul(hidden, q)
+
     @torch.no_grad()
     def forward(
         self,
@@ -1648,9 +1683,11 @@ class DFlashDraftModel(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
+        used_own_embed = False
         if input_embeds is None:
             if self.embed_tokens is not None:
                 input_embeds = self.embed_tokens(input_ids)
+                used_own_embed = True
             elif hasattr(self, "forward_embed"):
                 input_embeds = self.forward_embed(input_ids)
             else:
@@ -1658,6 +1695,12 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
+        if (
+            not used_own_embed
+            and self._quarot_q is not None
+            and self.embed_tokens is None
+        ):
+            input_embeds = self.unrotate_target_embeds(input_embeds)
         dt = self._embed_cast_dtype
         # Cast first: the adapter's weight has the draft's dtype.
         hidden_states = self.input_adapter(
@@ -1810,6 +1853,14 @@ class DFlashDraftModel(nn.Module):
                             f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
+                    if self._dflash_quarot_config is not None:
+                        from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                            fold_dflash_quarot_fc,
+                        )
+
+                        loaded_weight = fold_dflash_quarot_fc(
+                            loaded_weight, self._dflash_quarot_config
+                        )
                 if resolved_name.startswith(domino_weights) and tuple(
                     loaded_weight.shape
                 ) != tuple(param.shape):
@@ -1874,6 +1925,17 @@ class DFlashDraftModel(nn.Module):
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
+        if self._dflash_quarot_config is not None:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                load_dflash_quarot_matrix,
+            )
+
+            fc_weight = self.fc.weight
+            self._quarot_q = load_dflash_quarot_matrix(
+                self._dflash_quarot_config,
+                device=fc_weight.device,
+                dtype=fc_weight.dtype,
+            )
         self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):
@@ -2122,7 +2184,7 @@ class CandidateSelector(nn.Module):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
-        if scores.is_cuda:
+        if scores.is_cuda or scores.device.type == "npu":
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
                 scores=scores,
@@ -2341,9 +2403,11 @@ class DFlash2DraftModel(DFlashDraftModel):
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        rotate_fn = getattr(self, "rotate_hidden_for_target_lm_head", None)
+        lm_hidden = rotate_fn(hidden) if rotate_fn is not None else hidden
         if self.hot_head_weight is not None:
             w = self.hot_head_weight
-            h = hidden.to(w.dtype)
+            h = lm_hidden.to(w.dtype)
             backend = get_bf16_gemm_backend()
             if (
                 (backend.is_cutedsl() or backend.is_gemv())
@@ -2360,7 +2424,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         )
         if fused:
             ids, vals, _ = candidate_topk(
-                hidden,
+                lm_hidden,
                 self.lm_head,
                 self.candidate_selector.top_k,
                 merged_unary_transform=(
@@ -2370,7 +2434,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             )
             return ids, vals
         ids, vals, _ = candidate_topk(
-            hidden, self.lm_head, self.candidate_selector.top_k
+            lm_hidden, self.lm_head, self.candidate_selector.top_k
         )
         return ids, self._transform_unary_logits(vals)
 
