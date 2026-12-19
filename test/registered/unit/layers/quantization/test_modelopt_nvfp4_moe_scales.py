@@ -551,13 +551,14 @@ class TestG1ScaleC(CustomTestCase):
 
 
 def _generate_fp4_moe_weights(
-    num_experts: int, hidden: int, inter: int, is_gated: bool
+    num_experts: int, hidden: int, inter: int, is_gated: bool, seed: int = 0
 ):
     """Packed FP4 weights + E4M3 block scales in checkpoint layout, no zeros."""
     gate_up = (2 if is_gated else 1) * inter
+    gen = torch.Generator().manual_seed(seed)
 
     def u8(*shape):
-        return torch.randint(1, 255, shape, dtype=torch.uint8)
+        return torch.randint(1, 255, shape, dtype=torch.uint8, generator=gen)
 
     w13 = u8(num_experts, gate_up, hidden // 2)
     w13_scale = u8(num_experts, gate_up, hidden // 16).view(torch.float8_e4m3fn)
@@ -568,6 +569,43 @@ def _generate_fp4_moe_weights(
 
 def _byte_sum(t: torch.Tensor) -> int:
     return t.view(torch.uint8).to(torch.int64).sum().item()
+
+
+def _assert_w13_halves_padded(
+    test_case: unittest.TestCase,
+    padded: torch.Tensor,
+    original: torch.Tensor,
+    inter: int,
+    padded_inter: int,
+    orig_k: int,
+) -> None:
+    """Assert gated W13 (or its row-aligned scale) keeps both halves intact."""
+    # Compare raw uint8 bytes so FP8 NaN bit patterns (0x7f) check bit-exact.
+    padded_u8 = padded.view(torch.uint8)
+    original_u8 = original.view(torch.uint8)
+    torch.testing.assert_close(
+        padded_u8[:, :inter, :orig_k], original_u8[:, :inter, :], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        padded_u8[:, padded_inter : padded_inter + inter, :orig_k],
+        original_u8[:, inter:, :],
+        rtol=0,
+        atol=0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, inter:padded_inter, :]).item(),
+        0,
+    )
+    test_case.assertEqual(
+        torch.count_nonzero(padded_u8[:, padded_inter + inter :, :]).item(),
+        0,
+    )
+    if padded.shape[2] > orig_k:
+        test_case.assertEqual(
+            torch.count_nonzero(padded_u8[:, :, orig_k:]).item(),
+            0,
+        )
+    test_case.assertEqual(_byte_sum(padded), _byte_sum(original))
 
 
 class TestAlignFp4MoeWeights(CustomTestCase):
@@ -619,13 +657,64 @@ class TestAlignFp4MoeWeights(CustomTestCase):
             num_experts, hidden, inter, is_gated=True
         )
 
-        p_w13, _, p_w2, _, out_inter, out_hidden = _align_fp4_moe_weights(
-            w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+        p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+            _align_fp4_moe_weights(
+                w13, w13_scale, w2, w2_scale, is_gated=True, intermediate_alignment=16
+            )
         )
 
         self.assertEqual((out_inter, out_hidden), (1008, hidden))
         self.assertEqual(p_w13.shape, (num_experts, 2 * 1008, hidden // 2))
+        self.assertEqual(p_w13_scale.shape, (num_experts, 2 * 1008, hidden // 16))
         self.assertEqual(p_w2.shape, (num_experts, hidden, 1008 // 2))
+        self.assertEqual(p_w2_scale.shape, (num_experts, hidden, 1008 // 16))
+        _assert_w13_halves_padded(self, p_w13, w13, inter, 1008, hidden // 2)
+        _assert_w13_halves_padded(
+            self, p_w13_scale, w13_scale, inter, 1008, hidden // 16
+        )
+        torch.testing.assert_close(p_w2[:, :, : inter // 2], w2, rtol=0, atol=0)
+        self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+        self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
+
+    def test_gated_pads_intermediate_and_hidden_preserving_halves(self):
+        # Covers combined intermediate+hidden padding and hidden-only padding
+        # (padded_intermediate == intermediate) with 16-aligned NVFP4 blocks.
+        for hidden, inter, inter_align, hidden_align, exp_h, exp_i in (
+            (256, 112, 128, 512, 512, 128),
+            (2688, 240, 128, 256, 2816, 256),
+            (2688, 256, 16, 256, 2816, 256),
+        ):
+            with self.subTest(hidden=hidden, inter=inter, inter_align=inter_align):
+                w13, w13_scale, w2, w2_scale = _generate_fp4_moe_weights(
+                    2, hidden, inter, is_gated=True
+                )
+                p_w13, p_w13_scale, p_w2, p_w2_scale, out_inter, out_hidden = (
+                    _align_fp4_moe_weights(
+                        w13,
+                        w13_scale,
+                        w2,
+                        w2_scale,
+                        is_gated=True,
+                        intermediate_alignment=inter_align,
+                        hidden_alignment=hidden_align,
+                    )
+                )
+                self.assertEqual((out_inter, out_hidden), (exp_i, exp_h))
+                self.assertEqual(p_w13.shape, (2, 2 * exp_i, exp_h // 2))
+                self.assertEqual(p_w13_scale.shape, (2, 2 * exp_i, exp_h // 16))
+                self.assertEqual(p_w2.shape, (2, exp_h, exp_i // 2))
+                self.assertEqual(p_w2_scale.shape, (2, exp_h, exp_i // 16))
+                self.assertEqual(p_w13_scale.dtype, w13_scale.dtype)
+                self.assertEqual(p_w2_scale.dtype, w2_scale.dtype)
+                _assert_w13_halves_padded(self, p_w13, w13, inter, exp_i, hidden // 2)
+                _assert_w13_halves_padded(
+                    self, p_w13_scale, w13_scale, inter, exp_i, hidden // 16
+                )
+                torch.testing.assert_close(
+                    p_w2[:, :hidden, : inter // 2], w2, rtol=0, atol=0
+                )
+                self.assertEqual(_byte_sum(p_w2), _byte_sum(w2))
+                self.assertEqual(_byte_sum(p_w2_scale), _byte_sum(w2_scale))
 
 
 if __name__ == "__main__":
