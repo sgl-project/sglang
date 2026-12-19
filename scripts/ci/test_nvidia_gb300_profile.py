@@ -564,13 +564,24 @@ const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         ):
             later = next(step for step in steps if step.get("name") == name)
             self.assertLess(steps.index(health), steps.index(later))
-        # Keep the ordinary composite call for existing host callers.
-        host = next(
+        # Host runners run trusted health checks from .ci-prefetch before HF prefetch,
+        # with a fallback to the repo-local action only if .ci-prefetch checkout failed.
+        trusted_host = next(
+            step
+            for step in steps
+            if step.get("uses") == "./.ci-prefetch/.github/actions/check-pr-test-health"
+        )
+        prefetch = next(
+            step for step in steps if step.get("name") == "Prefetch Hugging Face models"
+        )
+        self.assertIn("!inputs.nvidia_gb300", trusted_host["if"])
+        self.assertLess(steps.index(trusted_host), steps.index(prefetch))
+        host_fallback = next(
             step
             for step in steps
             if step.get("uses") == "./.github/actions/check-pr-test-health"
         )
-        self.assertIn("!inputs.nvidia_gb300", host["if"])
+        self.assertIn("!inputs.nvidia_gb300", host_fallback["if"])
 
     def test_gpu_job_retains_artifact_identity_and_private_cache_cleanup(self):
         steps = self.stage["jobs"]["run"]["steps"]

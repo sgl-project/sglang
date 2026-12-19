@@ -229,8 +229,9 @@ jobs:
           # commit first and the checkout keeps no credentials (persist-credentials: false).
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' }}
 
-      # HF_TOKEN reaches only the prefetch action, run from this checkout of the
-      # workflow's own commit before any step runs PR code: the tests hold no token.
+      # Run health/maintenance checks and HF prefetch from this trusted checkout
+      # of the workflow's own commit before any step runs PR code: HF_TOKEN
+      # reaches only prefetch-hf-models, and failed PRs exit before downloading.
       - name: Check out the prefetch scripts
         if: ${{ !inputs.nvidia_gb300 }}
         id: prefetch_scripts
@@ -242,10 +243,20 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            .github/actions/check-maintenance/
+            .github/actions/check-pr-test-health/
             .github/actions/prefetch-hf-models/
+            .github/scripts/check-pr-test-health.cjs
+            .github/scripts/ci-labels.cjs
             scripts/ci/utils/prefetch_hf_models.py
             scripts/ci/utils/prefetch_policy.json
             scripts/ci/utils/prefetch_requirements.txt
+
+      - uses: ./.ci-prefetch/.github/actions/check-pr-test-health
+        if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome == 'success' }}
+
+      - uses: ./.ci-prefetch/.github/actions/check-maintenance
+        if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome == 'success' }}
 
       - name: Prefetch Hugging Face models
         if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome == 'success' }}
@@ -255,6 +266,14 @@ jobs:
         with:
           hf-token: ${{ secrets.HF_TOKEN }}
           repo-ids: ${{ join(fromJson(fromJson(inputs.check_changes).prefetch_repos || '{}')[inputs.self_name][matrix.partition], ' ') }}
+
+      # Fallback if .ci-prefetch checkout failed (in which case prefetch above
+      # was skipped and HF_TOKEN was never used).
+      - uses: ./.github/actions/check-pr-test-health
+        if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome != 'success' }}
+
+      - uses: ./.github/actions/check-maintenance
+        if: ${{ !inputs.nvidia_gb300 && steps.prefetch_scripts.outcome != 'success' }}
 
       - name: Resolve runner_config
         if: ${{ !inputs.nvidia_gb300 }}
@@ -276,9 +295,6 @@ jobs:
       - name: Export rdma_devices to job env
         run: echo "SGLANG_CI_RDMA_ALL_DEVICES=${{ steps.rc.outputs.rdma_devices || needs.nvidia-checks.outputs.rdma_devices || '' }}" >> "$GITHUB_ENV"
 
-      - uses: ./.github/actions/check-pr-test-health
-        if: ${{ !inputs.nvidia_gb300 }}
-
       # The job-pod workspace cannot resolve repo-local composite actions.
       # Call the same health logic directly before each shard installs or runs.
       - name: Check PR test health (NVIDIA)
@@ -293,9 +309,6 @@ jobs:
           script: |
             const { checkPrTestHealth } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/check-pr-test-health.cjs`);
             await checkPrTestHealth({ github, context, core });
-
-      - uses: ./.github/actions/check-maintenance
-        if: ${{ !inputs.nvidia_gb300 }}
 
       - name: Download artifacts (v4)
         if: ${{ fromJson(inputs.check_changes).sgl_kernel == 'true' && steps.rc.outputs.artifact_version == 'v4' }}

@@ -453,28 +453,43 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
         stage = _workflow("_diffusion-pr-test-stage.yml")
         steps = stage["jobs"]["run"]["steps"]
         prefetch_step = next(s for s in steps if s.get("id") == "prefetch_scripts")
+        self.assertNotIn("if", prefetch_step)
+        trusted_health = next(
+            s
+            for s in steps
+            if s.get("uses") == "./.ci-prefetch/.github/actions/check-pr-test-health"
+        )
+        trusted_maint = next(
+            s
+            for s in steps
+            if s.get("uses") == "./.ci-prefetch/.github/actions/check-maintenance"
+        )
+        download_step = next(
+            s for s in steps if s.get("name") == "Prefetch Hugging Face models"
+        )
+        self.assertLess(steps.index(trusted_health), steps.index(download_step))
+        self.assertLess(steps.index(trusted_maint), steps.index(download_step))
         self.assertTrue(
             _eval_gha_expr(
-                prefetch_step["if"],
+                download_step["if"],
                 {
                     "inputs.partition_plan": "",
                     "inputs.prefetch_suite_models": False,
                     "inputs.run_llada_metrics": True,
+                    "steps.prefetch_scripts.outcome": "success",
                 },
             )
         )
         self.assertFalse(
             _eval_gha_expr(
-                prefetch_step["if"],
+                download_step["if"],
                 {
                     "inputs.partition_plan": "",
                     "inputs.prefetch_suite_models": False,
                     "inputs.run_llada_metrics": False,
+                    "steps.prefetch_scripts.outcome": "success",
                 },
             )
-        )
-        download_step = next(
-            s for s in steps if s.get("name") == "Prefetch Hugging Face models"
         )
         self.assertIn("inclusionAI/LLaDA-Image", download_step["with"]["repo-ids"])
 

@@ -111,6 +111,9 @@ jobs:
       job_timeout_minutes: 240
       run_timeout_minutes: 240
       partition_plan: ${{ needs.compute-diffusion-partitions.outputs.plan-1gpu }}
+      # Cap concurrent 1-gpu-h100 shards per PR so one diffusion PR cannot occupy
+      # a quarter of the shared 16-GPU pool at once; serialize scheduled runs.
+      max_parallel: ${{ (github.event_name == 'schedule' && inputs.test_parallel_dispatch != 'true') && 1 || 2 }}
     secrets: inherit
 
   multimodal-gen-test-1-5090:
