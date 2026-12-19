@@ -28,6 +28,10 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     sequence_model_parallel_all_gather,
 )
+from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_ring_parallel_world_size,
+    get_ulysses_parallel_world_size,
+)
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
     run_stage_blocks,
 )
@@ -67,6 +71,10 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     apply_flashinfer_rope_qk_inplace,
 )
+from sglang.multimodal_gen.runtime.layers.usp import (
+    finish_usp_input_exchange,
+    start_usp_input_exchange,
+)
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     ModulateProjection,
     PatchEmbed,
@@ -96,6 +104,7 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_rocm = current_platform.is_rocm()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -947,7 +956,9 @@ class WanTransformerBlock(nn.Module):
                     else self.norm_k(key)
                 )
         query, key, value = (
-            tensor.squeeze(1).unflatten(2, (local_heads, self.dim_head))
+            None
+            if tensor is None
+            else tensor.squeeze(1).unflatten(2, (local_heads, self.dim_head))
             for tensor in (query, key, value)
         )
         return query, key, value, roped
@@ -1041,8 +1052,16 @@ class WanTransformerBlock(nn.Module):
             norm_hidden_states, hidden_states = self.ffn_residual_norm1(
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
-        query, key, value = self._project_qkv(norm_hidden_states)
-        attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
+        attn_output = (
+            self._overlapped_self_attention(
+                norm_hidden_states, freqs_cis, rope_cos_sin_cache, complex_freqs
+            )
+            if self._overlaps_value_exchange(rope_cos_sin_cache)
+            else None
+        )
+        if attn_output is None:
+            query, key, value = self._project_qkv(norm_hidden_states)
+            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
         if attn_output is None:
             attn_output = self._self_attention(
                 query,
@@ -1066,6 +1085,90 @@ class WanTransformerBlock(nn.Module):
             text_kv,
         )
 
+    def _overlaps_value_exchange(self, rope_cos_sin_cache: torch.Tensor | None) -> bool:
+        """Whether this call can project V first and exchange it under the Q|K
+        GEMM. Decided before the projection runs, so it only reads config: the
+        norm-RoPE-into-blocks path owns the projection's output when it
+        applies, and a ring group or a non-Ulysses attention has no exchange
+        to cover.
+
+        ROCm only. The two facts this rests on were measured there: that a
+        column split of the fused projection reproduces its result bit for bit,
+        and that a GEMM is the only work RCCL overlaps. Neither is established
+        for cuBLAS, whose tiling for [2 * dim, dim] need not round like the one
+        it picks for [3 * dim, dim].
+        """
+        return (
+            _is_rocm
+            and type(self.attn1) is USPAttention
+            and get_ulysses_parallel_world_size() > 1
+            and get_ring_parallel_world_size() == 1
+            and not self.use_offline_qk_rotation
+            and not (
+                _is_cuda and self.fuse_qk_norm_rope and rope_cos_sin_cache is not None
+            )
+            and not torch.compiler.is_compiling()
+        )
+
+    def _overlapped_self_attention(
+        self,
+        norm_hidden_states: torch.Tensor,
+        freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        rope_cos_sin_cache: torch.Tensor | None,
+        complex_freqs: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Self-attention with V's Ulysses exchange hidden under the Q|K GEMM.
+
+        V needs no q/k norm and no RoPE, so projecting it alone lets its
+        exchange fly while the Q|K projection runs. Measured on gfx1250: RCCL
+        cannot overlap the FMHA it feeds, but a GEMM covers 60% of it. Both
+        GEMMs keep the fused weight's tiling, so the projection is bit-exact
+        against the single [3 * dim, dim] one. None when the shapes decline.
+        """
+        fused = (
+            self._fused_qkv(norm_hidden_states.device)
+            if request_allows_lossless()
+            else None
+        )
+        if fused is None:
+            return None
+        weight, bias = fused
+        dim = self.to_q.weight.shape[0]
+        value = apply_unquantized_linear(
+            norm_hidden_states, weight[2 * dim :], bias[2 * dim :]
+        )
+        v_pending = start_usp_input_exchange(
+            value.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+            "wan_self_attn_v",
+        )
+        query, key = apply_unquantized_linear(
+            norm_hidden_states, weight[: 2 * dim], bias[: 2 * dim]
+        ).split(dim, dim=-1)
+        if v_pending is None:
+            return self._self_attention(
+                query,
+                key,
+                value,
+                freqs_cis,
+                rope_cos_sin_cache,
+                complex_freqs=complex_freqs,
+            )
+        query, key, _, roped = self._norm_qk(
+            query, key, None, self.local_num_heads, rope_cos_sin_cache
+        )
+        query, key = self._apply_rope(
+            query, key, freqs_cis, rope_cos_sin_cache, roped, complex_freqs
+        )
+        # Q/K match V's shape and layout, so the exchange that took V takes them.
+        q_pending = start_usp_input_exchange(query, "wan_self_attn_q")
+        k_pending = start_usp_input_exchange(key, "wan_self_attn_k")
+        return self.attn1(
+            finish_usp_input_exchange(q_pending),
+            finish_usp_input_exchange(k_pending),
+            finish_usp_input_exchange(v_pending),
+            qkv_pre_all_to_all=True,
+        )
+
     def _self_attention(
         self,
         query: torch.Tensor,
@@ -1079,8 +1182,33 @@ class WanTransformerBlock(nn.Module):
         query, key, value, roped = self._norm_qk(
             query, key, value, self.local_num_heads, rope_cos_sin_cache
         )
+        query, key = self._apply_rope(
+            query, key, freqs_cis, rope_cos_sin_cache, roped, complex_freqs
+        )
 
-        # Apply rotary embeddings
+        if (
+            self.use_offline_qk_rotation
+            and self.attn1.backend is AttentionBackendEnum.FA
+            and query.shape[1:3] == key.shape[1:3]
+            and key.shape == value.shape
+            and (query.shape[0] * query.shape[1]) % 64 == 0
+        ):
+            self.q_rot = self.q_rot.to(device=query.device, dtype=query.dtype)
+            self.k_rot = self.k_rot.to(device=key.device, dtype=key.dtype)
+            query = torch.matmul(query, self.q_rot)
+            key = torch.matmul(key, self.k_rot)
+
+        return self.attn1(query, key, value)
+
+    def _apply_rope(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        freqs_cis: tuple[torch.Tensor, torch.Tensor],
+        rope_cos_sin_cache: torch.Tensor | None,
+        roped: bool,
+        complex_freqs: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         cos, sin = freqs_cis
         if roped:
             pass
@@ -1112,20 +1240,7 @@ class WanTransformerBlock(nn.Module):
                 sin=sin,
                 cos_sin_cache=rope_cos_sin_cache,
             )
-
-        if (
-            self.use_offline_qk_rotation
-            and self.attn1.backend is AttentionBackendEnum.FA
-            and query.shape[1:3] == key.shape[1:3]
-            and key.shape == value.shape
-            and (query.shape[0] * query.shape[1]) % 64 == 0
-        ):
-            self.q_rot = self.q_rot.to(device=query.device, dtype=query.dtype)
-            self.k_rot = self.k_rot.to(device=key.device, dtype=key.dtype)
-            query = torch.matmul(query, self.q_rot)
-            key = torch.matmul(key, self.k_rot)
-
-        return self.attn1(query, key, value)
+        return query, key
 
 
 class WanTransformerBlock_VSA(nn.Module):

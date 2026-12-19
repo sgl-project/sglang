@@ -6,6 +6,7 @@ accelerator."""
 
 import math
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -314,6 +315,78 @@ class TestPackedQKVRowViewPredicate(CustomTestCase):
         t = wide[..., ::2]
         self.assertNotEqual(t.stride(-1), 1)
         self.assertFalse(usp_mod._packed_qkv_row_view_is_free(t))
+
+
+@unittest.skipIf(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    "requires CUDA or XPU",
+)
+class TestSplitInputExchange(CustomTestCase):
+    """``start_usp_input_exchange`` must place the gathered sequence exactly
+    where the packed q|k|v exchange does. It packs destination-major, one
+    tensor at a time, so that the received chunks need no transpose on the way
+    out -- a different layout reaching the same placement, which is a
+    derivation rather than a restatement of the packed path."""
+
+    def _run_all_ranks(self, fn, world):
+        sends, recvs = [], None
+        group = object()
+
+        class _Work:
+            def wait(self):
+                return None
+
+        def fake_a2a(output, input, group=None, async_op=False):
+            if recvs is None:  # recording pass
+                sends.append(input.detach().clone())
+            else:
+                output.copy_(recvs.pop(0).reshape(output.shape))
+            return _Work() if async_op else None
+
+        with (
+            patch(f"{_USP}.dist.all_to_all_single", fake_a2a),
+            patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=world),
+            patch(
+                f"{_USP}.get_sp_group",
+                return_value=SimpleNamespace(ulysses_group=group),
+            ),
+        ):
+            for r in range(world):
+                fn(r)
+            recvs = [
+                torch.cat([s.flatten().chunk(world)[r] for s in sends])
+                for r in range(world)
+            ]
+            return [fn(r) for r in range(world)]  # replay pass
+
+    def test_split_exchange_gathers_the_same_rows(self):
+        for world, s_global, h_global, d in ((4, 128, 8, 64), (2, 48, 6, 32)):
+            torch.manual_seed(1234)
+            s_local, h_local = s_global // world, h_global // world
+            full = torch.randn(
+                1, s_global, h_global, d, dtype=torch.bfloat16, device=get_device()
+            )
+            shards = [
+                full[:, r * s_local : (r + 1) * s_local].contiguous()
+                for r in range(world)
+            ]
+
+            def exchange(r):
+                pending = usp_mod.start_usp_input_exchange(shards[r], "test_split")
+                return usp_mod.finish_usp_input_exchange(pending)
+
+            got = self._run_all_ranks(exchange, world)
+            for r in range(world):
+                spec = full[:, :, r * h_local : (r + 1) * h_local]
+                self.assertTrue(torch.equal(got[r], spec), f"rank{r}")
+
+    def test_declines_a_batch_it_cannot_view(self):
+        """The free output view is only free for one batch row; b > 1 would
+        need the packed path's permute, so the caller must be sent back to the
+        synchronous exchange rather than handed a wrong placement."""
+        batched = torch.randn(2, 16, 8, 32, dtype=torch.bfloat16, device=get_device())
+        with patch(f"{_USP}.get_ulysses_parallel_world_size", return_value=4):
+            self.assertIsNone(usp_mod.start_usp_input_exchange(batched, "test_split"))
 
 
 if __name__ == "__main__":
