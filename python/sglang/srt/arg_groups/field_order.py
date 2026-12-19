@@ -622,5 +622,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
+    "wave_prefill_size",
+    "wave_ttft_budget_ms",
 )
 # fmt: on

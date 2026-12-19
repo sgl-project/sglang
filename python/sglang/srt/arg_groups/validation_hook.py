@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -391,6 +392,9 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
         "parallelism: allocatable slots per microbatch are bounded by "
         "pp-max-micro-batch-size, so the threshold may never be reached"
     )
+    assert getattr(cfg, "wave_prefill_size", 0) <= 1, (
+        "--wave-prefill-size > 1 is not supported with pipeline parallelism"
+    )
 
 
 def check_server_args(server_args: Any):
@@ -685,6 +689,27 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--gc-freeze-every-batches requires --gc-freeze-after-batches > 0."
         )
+
+    if cfg.wave_prefill_size < 0:
+        raise ValueError("--wave-prefill-size must be >= 0.")
+    if not math.isfinite(cfg.wave_ttft_budget_ms) or cfg.wave_ttft_budget_ms < 0:
+        raise ValueError("--wave-ttft-budget-ms must be a finite number >= 0.")
+    if cfg.wave_prefill_size > 1:
+        if attn_dp_enabled_of(cfg):
+            raise ValueError(
+                "--wave-prefill-size > 1 is not supported with attention DP "
+                "(--attn-dp-size)."
+            )
+        if cfg.disaggregation_mode != "null":
+            raise ValueError(
+                "--wave-prefill-size > 1 is not supported with PD disaggregation "
+                "(--disaggregation-mode)."
+            )
+        if cfg.chunked_prefill_size is not None and cfg.chunked_prefill_size <= 0:
+            raise ValueError(
+                "--wave-prefill-size > 1 requires chunked prefill to be enabled "
+                "(--chunked-prefill-size > 0)."
+            )
 
     if cfg.kv_canary_sweep_interval > 0 and cfg.kv_canary == "none":
         raise ValueError(
