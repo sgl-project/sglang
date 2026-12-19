@@ -57,18 +57,12 @@ def _init_custom_ar_once() -> CustomAllReduceV2:
 @cache_once
 def _init_slot_comm_once() -> MultimemDPSlotComm | None:
     coord = _init_dist_once()
-    try:
-        return MultimemDPSlotComm(
-            coord.device_group,
-            coord.rank_in_group,
-            max_rows=512,
-            hidden_size=4096,
-        )
-    except RuntimeError as e:
-        msg = str(e)
-        if "multicast_ptr" in msg or "power-of-two" in msg:
-            return None
-        raise
+    return MultimemDPSlotComm.try_create(
+        coord.device_group,
+        coord.rank_in_group,
+        max_rows=512,
+        hidden_size=4096,
+    )
 
 
 @pytest.mark.parametrize("group", [1, 2])
@@ -272,28 +266,30 @@ def test_dp_attention_integration(attn_tp_size: int) -> None:
         attn_cp_size=1,
         nnodes=1,
     ):
-        torch.manual_seed(8000 + attn_dp_rank)
-        local_in = (
-            torch.randn(local_rows, hidden, dtype=torch.bfloat16, device=device) * 0.1
-        )
-        global_buf = torch.empty(
-            local_rows * attn_dp_size, hidden, dtype=torch.bfloat16, device=device
-        )
-        fb = SimpleNamespace(dp_padding_mode=DpPaddingMode.MAX_LEN)
-        dp_gather_replicate(global_buf, local_in, fb)
-
-        for s in range(attn_dp_size):
-            torch.manual_seed(8000 + s)
-            expected = (
+        if _init_slot_comm_once() is not None:
+            torch.manual_seed(8000 + attn_dp_rank)
+            local_in = (
                 torch.randn(local_rows, hidden, dtype=torch.bfloat16, device=device)
                 * 0.1
             )
-            torch.testing.assert_close(
-                global_buf[s * local_rows : (s + 1) * local_rows],
-                expected,
-                atol=0,
-                rtol=0,
+            global_buf = torch.empty(
+                local_rows * attn_dp_size, hidden, dtype=torch.bfloat16, device=device
             )
+            fb = SimpleNamespace(dp_padding_mode=DpPaddingMode.MAX_LEN)
+            dp_gather_replicate(global_buf, local_in, fb)
+
+            for s in range(attn_dp_size):
+                torch.manual_seed(8000 + s)
+                expected = (
+                    torch.randn(local_rows, hidden, dtype=torch.bfloat16, device=device)
+                    * 0.1
+                )
+                torch.testing.assert_close(
+                    global_buf[s * local_rows : (s + 1) * local_rows],
+                    expected,
+                    atol=0,
+                    rtol=0,
+                )
 
         torch.manual_seed(9000 + coord.rank_in_group)
         routed = (

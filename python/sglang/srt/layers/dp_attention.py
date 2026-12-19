@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import weakref
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -780,7 +779,11 @@ def _dp_gather_via_all_reduce(
 
 
 _DP_SLOT_COMM_MAX_ROWS = 512
-_dp_slot_comm_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_dp_slot_comm_cache: dict = {}
+
+
+def clear_dp_slot_comm_cache() -> None:
+    _dp_slot_comm_cache.clear()
 
 
 def _get_dp_slot_comm(hidden_size: int):
@@ -789,9 +792,9 @@ def _get_dp_slot_comm(hidden_size: int):
     device_group = tp_group.device_group
     if device_group is None:
         return None
-    group_cache = _dp_slot_comm_cache.get(device_group)
-    if group_cache is not None and hidden_size in group_cache:
-        return group_cache[hidden_size]
+    key = (id(device_group), hidden_size)
+    if key in _dp_slot_comm_cache:
+        return _dp_slot_comm_cache[key]
     if (
         tp_group.world_size <= 1
         or (tp_group.world_size & (tp_group.world_size - 1)) != 0
@@ -802,9 +805,6 @@ def _get_dp_slot_comm(hidden_size: int):
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    if group_cache is None:
-        group_cache = {}
-        _dp_slot_comm_cache[device_group] = group_cache
     if parallel.nnodes > 1:
         from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
             is_one_nvlink_clique,
@@ -817,23 +817,19 @@ def _get_dp_slot_comm(hidden_size: int):
             tp_group.cpu_group,
             torch.device("cuda", torch.cuda.current_device()),
         ):
-            group_cache[hidden_size] = None
+            _dp_slot_comm_cache[key] = None
             return None
-    try:
-        from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
-            MultimemDPSlotComm,
-        )
+    from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
+        MultimemDPSlotComm,
+    )
 
-        comm = MultimemDPSlotComm(
-            device_group,
-            tp_group.rank_in_group,
-            _DP_SLOT_COMM_MAX_ROWS,
-            hidden_size,
-        )
-    except Exception as e:
-        logger.warning("multimem DP slot comm disabled (%s)", e)
-        comm = None
-    group_cache[hidden_size] = comm
+    comm = MultimemDPSlotComm.try_create(
+        device_group,
+        tp_group.rank_in_group,
+        _DP_SLOT_COMM_MAX_ROWS,
+        hidden_size,
+    )
+    _dp_slot_comm_cache[key] = comm
     return comm
 
 

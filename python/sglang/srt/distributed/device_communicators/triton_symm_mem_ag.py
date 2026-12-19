@@ -592,6 +592,44 @@ class MultimemAllGatherer:
 
 
 class MultimemDPSlotComm:
+    @classmethod
+    def try_create(
+        cls,
+        group,
+        rank_in_group: int,
+        max_rows: int,
+        hidden_size: int,
+        max_blocks: int = 128,
+        skip_gather_entry_sync: bool = False,
+    ) -> "MultimemDPSlotComm | None":
+        world_size = group.size()
+        if world_size <= 1 or (world_size & (world_size - 1)) != 0:
+            return None
+        max_numel = max_rows * hidden_size
+        symm_mem.set_signal_pad_size(
+            max(symm_mem.get_signal_pad_size(), max_blocks * world_size * 4)
+        )
+        gather_state = create_state(
+            group=group,
+            rank_in_group=rank_in_group,
+            max_tokens=1,
+            hidden_size=max_numel,
+        )
+        if gather_state.symm_mem_hdl.multicast_ptr == 0:
+            logger.warning(
+                "multimem DP slot comm disabled (no multicast for world_size=%d)",
+                world_size,
+            )
+            return None
+        obj = cls.__new__(cls)
+        obj.world_size = world_size
+        obj.max_numel = max_numel
+        obj.max_blocks = max_blocks
+        obj.skip_gather_entry_sync = skip_gather_entry_sync
+        obj.gather_state = gather_state
+        obj.rank_in_group = rank_in_group
+        return obj
+
     def __init__(
         self,
         group,
@@ -601,28 +639,19 @@ class MultimemDPSlotComm:
         max_blocks: int = 128,
         skip_gather_entry_sync: bool = False,
     ):
-        self.world_size = group.size()
-        if self.world_size <= 1 or (self.world_size & (self.world_size - 1)) != 0:
-            raise RuntimeError(
-                f"MultimemDPSlotComm requires power-of-two world_size > 1, got {self.world_size}"
-            )
-        self.max_numel = max_rows * hidden_size
-        self.max_blocks = max_blocks
-        self.skip_gather_entry_sync = skip_gather_entry_sync
-        symm_mem.set_signal_pad_size(
-            max(symm_mem.get_signal_pad_size(), max_blocks * self.world_size * 4)
-        )
-        self.gather_state = create_state(
+        created = self.try_create(
             group=group,
             rank_in_group=rank_in_group,
-            max_tokens=1,
-            hidden_size=self.max_numel,
+            max_rows=max_rows,
+            hidden_size=hidden_size,
+            max_blocks=max_blocks,
+            skip_gather_entry_sync=skip_gather_entry_sync,
         )
-        if self.gather_state.symm_mem_hdl.multicast_ptr == 0:
+        if created is None:
             raise RuntimeError(
-                f"multicast_ptr is unavailable for world_size={self.world_size}"
+                f"MultimemDPSlotComm unavailable for world_size={group.size()}"
             )
-        self.rank_in_group = rank_in_group
+        self.__dict__.update(created.__dict__)
 
     def fits(self, global_rows: int, hidden: int, num_slots: int) -> bool:
         if (
