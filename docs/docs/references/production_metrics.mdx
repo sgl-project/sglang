@@ -150,10 +150,10 @@ sglang:spec_num_draft_tokens{engine_type="unified",model_name="qwen/qwen2.5-0.5b
 
 ## Waiting uncached prefill tokens
 
-`sglang:num_waiting_uncached_tokens` exports the same estimate as `/v1/loads`'s `num_waiting_uncached_tokens` (`SchedulerLoadInquirer.get_num_waiting_uncached_tokens()`): uncached prompt tokens in the waiting queue (minus matched prefix cache and confirmed storage prefetch spans when prefix matching ran on the waiting queue, or scaled by `1 - recent_cache_hit_rate` otherwise) plus the remaining unprefilled tokens of an active chunked prefill request.
+`sglang:num_waiting_uncached_tokens` exports the same estimate as `/v1/loads`'s `num_waiting_uncached_tokens` (`SchedulerLoadInquirer.get_num_waiting_uncached_tokens()`): uncached prompt tokens in the waiting queue (minus matched prefix cache and confirmed storage prefetch spans when prefix matching ran on the waiting queue, or scaled by `1 - recent_cache_hit_rate` otherwise), disaggregated prefill bootstrap-queue requests, and the remaining unprefilled tokens of an active chunked prefill request.
 
 - Disaggregated decode workers always report `0`.
-- While batches run, the gauge updates on each prefill stats report and every `--decode-log-interval` decode steps (default `40`). During no-batch stalls (or idle attention-DP collective steps), it refreshes on the same ~50 ms cadence (`LOAD_STALL_REFRESH_S`) as `/v1/loads` (writing only on the first value and subsequent changes); on transition to fully idle, it resets immediately to `0`.
+- While batches run, the gauge updates on each prefill stats report and every `--decode-log-interval` decode steps (default `40`). During no-batch stalls it refreshes on the ~50 ms `LOAD_STALL_REFRESH_S` cadence as `/v1/loads` does, and on idle attention-DP collective steps it reuses the step's load snapshot (throttling fallback scans to `LOAD_STALL_REFRESH_S`), writing only on the first value and subsequent changes; on transition to fully idle, it resets immediately to `0`.
 - Like other per-rank scheduler gauges (`multiprocess_mode="mostrecent"`), series are split by `tp_rank`, `pp_rank`, `moe_ep_rank`, and (when DP is enabled) `dp_rank`. To aggregate across DP ranks and replicas without double-counting `tp_rank`/`pp_rank`/`moe_ep_rank` (for example, when `--enable-metrics-for-all-schedulers` is set), deduplicate those rank labels per replica/DP rank first: `sum by (model_name) (max without (tp_rank, pp_rank, moe_ep_rank) (sglang:num_waiting_uncached_tokens))`.
 
 ## Request-level time per output token (TPOT)
