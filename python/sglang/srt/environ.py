@@ -924,6 +924,10 @@ class Envs:
     # forward ends; only the last stage, which samples the first token, sends the aux.
     # Set to 0 to disable; layouts outside the verified set keep the regular path.
     SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
+    # PP PD prefill (Mooncake): use local results when every request's decode is
+    # known before admission to pull the last prefill stage and needs no ring data.
+    # Other micro-batches keep the output ring. Set to 0 as a kill switch.
+    SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
@@ -1763,6 +1767,11 @@ class Envs:
     # SGLANG_CACHE_DIR; set to an empty string to keep compilation
     # process-local. Must be trusted: cached objects are loaded into the process.
     SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))
+    # Kernel choices of `--mm-attention-backend auto`, one file per GPU and
+    # software stack; set to an empty string to measure on every start.
+    SGLANG_VISION_ATTENTION_AUTO_CACHE_DIR = EnvStr(
+        lambda: _default_cache_subdir("vision_attention_auto")
+    )
 
     # ===================================================================
     # Kernel development: JIT build cache, diagnostics and benchmarks
@@ -2970,6 +2979,7 @@ class Envs:
     # ===================================================================
     SGLANG_PLATFORM = EnvStr("")
     SGLANG_PLUGINS = EnvStr("")
+    SGLANG_REQUIRED_PLUGINS = EnvTuple(())
     # Keep the legacy exact "1" check in sync with the simulator bootstrap.
     SGLANG_USE_CPU_ENGINE = EnvStr("0")
     # Read by the NVIDIA megakernel plugin, not by SGLang: a comma-separated
@@ -3019,12 +3029,15 @@ class Envs:
     # that depth up, the queue takes only requests whose media it admitted in
     # the last minute (a video's sibling prompts), so its top slots go to media
     # already in progress. New media turned away there gets a 429, counted as
-    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
-    # answers 503. 0 keeps per-request admission.
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue
+    # answers 503 by default. 0 keeps per-request admission.
     SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
     # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
     # stage queue shares (8192 by default).
     SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
+    # Rust frontend: report a full MM queue (including exhausted MM offload
+    # permits) as load shedding, without changing admission or other stages.
+    SGLANG_MM_QUEUE_FULL_SHED = EnvBool(False)
 
     # ===================================================================
     # Weight Cache Daemon
