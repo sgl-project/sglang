@@ -17,24 +17,11 @@ def validate_version(version: str) -> bool:
 
 
 def parse_version(version: str) -> Tuple[int, int, int, int, int]:
+    """Return (major, minor, patch, phase, serial) for version comparisons.
+
+    Rank release candidates (0), stable releases (1), and post-releases (2)
+    before comparing their serial numbers, as in get_version_tag.py.
     """
-    Parse version string into comparable components.
-
-    Returns: (major, minor, patch, pre_release, post_release)
-    - pre_release: -1000 + rc_number for rcN, 0 for stable (rc0 < rc1 < stable)
-    - post_release: N for .postN, 0 otherwise
-
-    The pre_release field uses negative numbers to ensure RC versions come before
-    stable versions when tuples are compared. Python compares tuples element by
-    element, so (0, 5, 3, -1000, 0) < (0, 5, 3, 0, 0) ensures rc0 < stable.
-
-    Examples:
-    - "0.5.3rc0" → (0, 5, 3, -1000, 0)  # rc0 comes before stable
-    - "0.5.3rc1" → (0, 5, 3, -999, 0)   # rc1 comes after rc0
-    - "0.5.3"    → (0, 5, 3, 0, 0)      # stable version
-    - "0.5.3.post1" → (0, 5, 3, 0, 1)   # post comes after stable
-    """
-    # Match version components
     match = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:rc(\d+)|\.post(\d+))?$", version)
     if not match:
         raise ValueError(f"Invalid version format: {version}")
@@ -43,14 +30,10 @@ def parse_version(version: str) -> Tuple[int, int, int, int, int]:
     major, minor, patch = int(major), int(minor), int(patch)
 
     if rc is not None:
-        # RC version: pre_release = -1000 + rc_number (ensures rc0 < rc1 < ... < stable)
-        return (major, minor, patch, -1000 + int(rc), 0)
-    elif post is not None:
-        # Post version: post_release = N
-        return (major, minor, patch, 0, int(post))
-    else:
-        # Stable version
-        return (major, minor, patch, 0, 0)
+        return (major, minor, patch, 0, int(rc))
+    if post is not None:
+        return (major, minor, patch, 2, int(post))
+    return (major, minor, patch, 1, 0)
 
 
 def compare_versions(v1: str, v2: str) -> int:
