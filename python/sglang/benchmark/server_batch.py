@@ -806,7 +806,9 @@ def run_one_case(
             payload["lora_path"] = bench_args.lora_name[0]
         else:
             payload["lora_path"] = list(
-                itertools.islice(bench_args.sample_lora_names(), batch_size)
+                itertools.islice(
+                    bench_args.sample_lora_names(seed=bench_args.seed), batch_size
+                )
             )
 
     # Over several listeners, /metrics catches up with the requests sent through
