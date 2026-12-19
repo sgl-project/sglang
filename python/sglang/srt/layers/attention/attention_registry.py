@@ -64,10 +64,7 @@ def _check_runner_linear_attn_facts(runner) -> None:
     """Fail unless this runner's model, and the recurrent state it binds, are
     the ones its role's linear-attention kernels were resolved for."""
     from sglang.srt.configs.model_execution import model_execution_config
-    from sglang.srt.layers.attention.linear.selection import (
-        LinearAttnFamily,
-        linear_attn_model_facts,
-    )
+    from sglang.srt.layers.attention.linear.selection import linear_attn_model_facts
     from sglang.srt.mem_cache.kv.decl import STATE_PART
     from sglang.srt.utils import is_cuda
 
@@ -93,8 +90,8 @@ def _check_runner_linear_attn_facts(runner) -> None:
     if facts == resolved:
         return
     if (
-        facts.family is LinearAttnFamily.GDN
-        and resolved.family is LinearAttnFamily.GDN
+        facts.runs_gdn_kernels
+        and resolved.runs_gdn_kernels
         and facts.state_dtype != resolved.state_dtype
     ):
         raise RuntimeError(
