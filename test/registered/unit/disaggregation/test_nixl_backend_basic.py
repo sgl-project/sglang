@@ -715,7 +715,7 @@ class TestNixlTransferWorker(CustomTestCase):
             for i in (0, 8, 100, 108)  # (window, DCP rank) packs
         ]
         try_pack = MagicMock(side_effect=packs)
-        dcp_pack_module = types.ModuleType("sglang.srt.disaggregation.common.dcp_pack")
+        dcp_pack_module = types.ModuleType("sglang.srt.disaggregation.common.dcp.pack")
         dcp_pack_module.try_pack_dcp_src = try_pack
         submitted = []
 
@@ -738,7 +738,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
         with patch.dict(
             sys.modules,
-            {"sglang.srt.disaggregation.common.dcp_pack": dcp_pack_module},
+            {"sglang.srt.disaggregation.common.dcp.pack": dcp_pack_module},
         ):
             self._run_worker_once(mgr, chunk)
 
