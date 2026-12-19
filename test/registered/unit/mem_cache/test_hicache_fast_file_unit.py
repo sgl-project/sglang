@@ -397,6 +397,32 @@ class TestDirectIO(FastFileTestBase):
         self.assertEqual(b.batch_get_v1(["page"], indices), [True])
         self.assertTrue(torch.all(pool.kv_buffer[:, 0:2] == 9))
 
+    def test_pool_without_page_buffers_registers_as_staging(self):
+        """A pool that cannot expose per-page buffers (mamba with PLE slot side
+        states raises NotImplementedError) is a staged pool, not a startup
+        failure: the probe answers the capability, it does not throw."""
+        b = self.make_backend()
+        pool = _FakePageFirstPool()
+        pool.get_page_buffer_meta = mock.Mock(
+            side_effect=NotImplementedError("registered slot side states")
+        )
+        b.register_mem_pool_host(pool)
+        self.assertFalse(b._pool_direct_io[PoolName.KV])
+
+        indices = torch.tensor([0, 1])
+        pool.kv_buffer[:, 0:2].fill_(9)
+        self.assertEqual(b.batch_set_v1(["page"], indices), [True])
+        pool.kv_buffer.zero_()
+        self.assertEqual(b.batch_get_v1(["page"], indices), [True])
+        self.assertTrue(torch.all(pool.kv_buffer[:, 0:2] == 9))
+
+    def test_other_probe_failures_still_propagate(self):
+        b = self.make_backend()
+        pool = _FakePageFirstPool()
+        pool.get_page_buffer_meta = mock.Mock(side_effect=ValueError("bad pool"))
+        with self.assertRaises(ValueError):
+            b.register_mem_pool_host(pool)
+
     def test_v2_uses_direct_io_for_a_registered_sidecar_pool(self):
         b = self.make_backend(read_workers=2)
         pool = _FakePageFirstPool()

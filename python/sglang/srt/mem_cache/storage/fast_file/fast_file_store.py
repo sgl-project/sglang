@@ -274,7 +274,14 @@ class HiCacheFastFile(HiCacheFile):
         ):
             return False
         probe = torch.arange(host_pool.page_size, dtype=torch.int64)
-        return host_pool.get_page_buffer_meta(probe) is not None
+        try:
+            return host_pool.get_page_buffer_meta(probe) is not None
+        except NotImplementedError:
+            # A capability the pool does not have, not a failure: pools that
+            # carry slot side states (mamba with PLE state) cannot expose
+            # per-page buffers, and the staged whole-page path stores the page
+            # instead.
+            return False
 
     # ----- buffers and vectored I/O ------------------------------------------
 
