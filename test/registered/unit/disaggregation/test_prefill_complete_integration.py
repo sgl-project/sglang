@@ -596,6 +596,7 @@ class TestAllocationIntegration(CustomTestCase):
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
+        scheduler._pp_pd_local_result_on = False
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.transfer_backend = TransferBackend.MOONCAKE
         scheduler.tree_cache = Mock()
