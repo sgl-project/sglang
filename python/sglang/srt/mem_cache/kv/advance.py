@@ -76,6 +76,36 @@ def tracking_up_to(table: ReqToTokenPool, kv, up_to: int) -> TrackingAdvance:
     )
 
 
+def retires_at_allocator_page() -> bool:
+    """Whether window retirement keeps the allocator's page whatever the prefix
+    tree pages at: padded CP sharding and DCP lay out window rows by it."""
+    from sglang.srt.layers.cp.base import is_cp_sharded_padded
+    from sglang.srt.runtime_context import get_parallel
+
+    return is_cp_sharded_padded() or get_parallel().dcp_enabled
+
+
+def retirement_page_size(allocator_page_size: int, page_size: Optional[int]) -> int:
+    """The page a window retirement aligns to: the allocator's, or an explicit
+    ``page_size`` that is a positive multiple of it. Under padded CP or DCP an
+    explicit ``page_size`` must equal the allocator's page."""
+    if page_size is None:
+        return allocator_page_size
+    if retires_at_allocator_page():
+        if page_size != allocator_page_size:
+            raise ValueError(
+                f"window retirement page_size {page_size} differs from the "
+                f"allocator page size {allocator_page_size} under padded CP or DCP"
+            )
+        return page_size
+    if page_size <= 0 or page_size % allocator_page_size != 0:
+        raise ValueError(
+            f"window retirement page_size {page_size} is not a positive multiple "
+            f"of the allocator page size {allocator_page_size}"
+        )
+    return page_size
+
+
 def coalesce_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Merge adjacent half-open ranges so a split that falls mid-page frees that page once."""
     merged: list[tuple[int, int]] = []

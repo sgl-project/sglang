@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
-from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, tree_page_override
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -337,6 +337,24 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
         raise ValueError(
             "A sharded --cp-kv-layout does not support radix caching or streaming "
             "sessions; set --disable-radix-cache and drop --enable-streaming-session."
+        )
+
+    # Window retirement follows a prefix-tree page that differs from the
+    # allocator's only on the static pools (`tree_page_retirement`); release
+    # still aligns a prefill-aware window's eviction floor to the allocator page.
+    if (
+        cache.supports_swa()
+        and tree_page_override(cache) is not None
+        and (
+            cache.token_to_kv_pool_allocator.storage is not None
+            or ctx.tp_worker.model_runner.prefill_aware_swa
+        )
+    ):
+        raise NotImplementedError(
+            f"A prefix-tree page size ({cache.page_size}) that differs from the "
+            f"allocator page size ({cache.token_to_kv_pool_allocator.page_size}) "
+            "is not supported for sliding-window layers on unified memory pools "
+            "or with prefill-aware sliding windows."
         )
 
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache

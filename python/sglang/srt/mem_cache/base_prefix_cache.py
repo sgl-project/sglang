@@ -25,6 +25,7 @@ from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.kv.advance import retires_at_allocator_page
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -231,6 +232,31 @@ def evictable_by_sub_pool(tree_cache, allocator=None) -> dict[str, int]:
             tree_cache.mamba_evictable_size() if tree_cache.supports_mamba() else 0
         )
     return evictable
+
+
+def tree_page_override(tree_cache) -> Optional[int]:
+    """The prefix tree's page when it shares prefixes at a page other than its
+    allocator's, outside padded CP and DCP; otherwise None."""
+    if not tree_cache.supports_prefix_sharing():
+        return None
+    page_size = tree_cache.page_size
+    if (
+        page_size == tree_cache.token_to_kv_pool_allocator.page_size
+        or retires_at_allocator_page()
+    ):
+        return None
+    return page_size
+
+
+def tree_page_retirement(tree_cache) -> dict[str, int]:
+    """Keyword arguments for ``StaticKVStorage.advance`` that retire
+    ``tree_cache``'s windows at its own page (`tree_page_override`). Empty for
+    every other tree, and for unified storage, so those calls keep their
+    shape."""
+    page_size = tree_page_override(tree_cache)
+    if page_size is None or tree_cache.token_to_kv_pool_allocator.storage is not None:
+        return {}
+    return {"page_size": page_size}
 
 
 @dataclasses.dataclass
