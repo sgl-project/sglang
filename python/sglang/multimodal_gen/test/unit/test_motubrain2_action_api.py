@@ -1507,6 +1507,10 @@ class NativeOutputValidityTest(unittest.TestCase):
                     "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory",
                     return_value=80,
                 ),
+                patch(
+                    "sglang.multimodal_gen.runtime.platforms.current_platform.get_available_gpu_memory_without_context",
+                    return_value=80,
+                ),
             ):
                 ok_sa = ServerArgs(
                     model_path=str(root),
