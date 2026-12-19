@@ -873,6 +873,16 @@ class TraceReqContextAsync:
             self.root_span = None
 
     # -- cross-process serialization ------------------------------------
+    def get_trace_carrier(self) -> Optional[Dict[str, str]]:
+        """Return a W3C traceparent carrier pointing at this request's root span
+        Other tracing modules create their own TraceReqContext for the same request,
+        but need make their root span a child of this request's root span,
+        so both appear under one trace instead of two unrelated traces.
+        """
+        if not self.tracing_enable:
+            return None
+
+        return self._root_span_carrier or None
 
     def copy_for_thread(self) -> TraceReqContextAsync:
         if not self.tracing_enable:
