@@ -69,9 +69,18 @@ class ShortestPrefillFirstRanker(BaseRanker):
 
         waiting_queue.sort(key=key)
         self._sort_calls += 1
-        if waiting_queue and self._sort_calls % 128 == 1:
+        if (
+            waiting_queue
+            and self._sort_calls % 128 == 1
+            and logger.isEnabledFor(logging.INFO)
+        ):
+            # The queue head can stay short while a long prompt waits indefinitely.
+            earliest = min(r.arrival_processed_tokens for r in waiting_queue)
             logger.info(
-                "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d",
+                "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d"
+                " max_waited_prefill_tokens=%d aging_factor=%g",
                 len(waiting_queue),
                 prefill_work(self.tree_cache, waiting_queue[0]),
+                max(0, processed_tokens - earliest),
+                self.aging_factor,
             )
