@@ -435,6 +435,14 @@ register_op(
     spec.HIP_ONLY,
     module="vattn_asm_gfx950",
 )
+register_kernel(
+    KernelSpec(
+        op="attention.qsa_prefill_filtered_topk",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.qsa_filtered_topk_gfx950:qsa_prefill_filtered_topk",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 for _mod, _fn in [
     ("helion.kda_decode", "helion_fused_recurrent_kda_packed_decode"),
     ("helion.kda_replayssm", "helion_fused_recurrent_kda_replayssm_decode"),

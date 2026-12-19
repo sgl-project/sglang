@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
 )
+from sglang.srt.layers.attention.qsa import prefill_filtered_topk
 from sglang.srt.layers.attention.qsa.config import is_qwen_qsa, parse_qsa_profile
 from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
@@ -443,6 +444,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._kv_shard_pool is not None:
             self.needs_cpu_seq_lens = True
         self.device = getattr(runner, "device", None)
+        if self.device is not None:
+            # Before any CUDA-graph capture, so captured prefill graphs can take it.
+            prefill_filtered_topk.prepare(self.device)
         model_config = getattr(runner, "model_config", None)
         config = getattr(model_config, "hf_text_config", None)
         if config is None:

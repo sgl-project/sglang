@@ -379,6 +379,11 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # QSA relative prefill on gfx950 (MI355X): calls of >= 7168 rows with >= 16384
+    # compressed keys take the exact top-k from the keys above a sampled per-row
+    # threshold instead of a full top-k. Default on; false (0/no/off) keeps the stock
+    # top-k everywhere. Other platforms and archs never take it.
+    SGLANG_ENABLE_QSA_PREFILL_FILTERED_TOPK = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
