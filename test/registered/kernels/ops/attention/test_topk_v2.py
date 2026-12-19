@@ -1300,6 +1300,82 @@ def test_topk_v2_split_short_row_zero_bin_page_table(lens, width) -> None:
         _assert_topk_values(scores[row, :n], torch.tensor(our_raw[row]), k)
 
 
+_needs_persistent_cluster_pdl = pytest.mark.skipif(
+    is_hip()
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] not in (9, 10),
+    reason="CUDA persistent cluster PDL path (sm90 / sm100)",
+)
+
+
+@_needs_persistent_cluster_pdl
+@torch.inference_mode()
+def test_topk_v2_persistent_cluster_indices_pdl_sync() -> None:
+    """TopKMode::INDICES must wait on the persistent cluster pool before retiring.
+
+    With batch=40 and seq=131072 on sm90/sm100, all rows route to
+    topk_persistent_cluster_kernel while topk_main_kernel<3, INDICES> has no
+    staging epilogue. Without PDLWaitPrimary<kPDLFinal>(), topk_main_kernel
+    retires ahead of the pool and releases same-stream consumers (both eager
+    and CUDA-graph replay) while out still holds stale sentinel values.
+    """
+    torch.manual_seed(20260083)
+    device = "cuda"
+    batch, seq, k = 40, 131072, 2048
+    scores = torch.randn(batch, seq, dtype=torch.float32, device=device)
+    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device=device)
+    metadata = plan_topk_v2(seq_lens)
+    torch.cuda.synchronize()
+    assert int(metadata[0, 1].item()) == batch, (
+        f"expected all {batch} rows in persistent cluster pool, got {int(metadata[0, 1].item())}"
+    )
+
+    ref_raw = _reference(scores, seq_lens, k)
+    scores_cpu = scores.cpu()
+    lens_cpu = seq_lens.cpu()
+    permit_err = 0 if _topk_mode() != MODE_FAST else MAX_PERMIT_ERROR
+
+    out = torch.empty((batch, k), dtype=torch.int32, device=device)
+    out_snap = torch.empty_like(out)
+
+    def _run_step() -> None:
+        out.fill_(-777)
+        topk_transform_paged_v2(scores, seq_lens, None, out, PAGE_SIZE, metadata)
+        out_snap.copy_(out)
+
+    # Warm up JIT and allocator before timing-sensitive checks and graph capture.
+    _run_step()
+    torch.cuda.synchronize()
+
+    for it in range(20):
+        _run_step()
+        torch.cuda.synchronize()
+        snap_cpu = out_snap.cpu()
+        stale = int((snap_cpu == -777).sum().item())
+        assert stale == 0, (
+            f"eager iter {it}: consumer observed {stale} stale -777 slots"
+        )
+        _assert_topk_close(
+            scores_cpu, ref_raw, snap_cpu.tolist(), batch, lens_cpu, k, permit_err
+        )
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _run_step()
+    for it in range(20):
+        out_snap.fill_(-999)
+        graph.replay()
+        torch.cuda.synchronize()
+        snap_cpu = out_snap.cpu()
+        stale = int((snap_cpu == -777).sum().item())
+        assert stale == 0, (
+            f"graph iter {it}: consumer observed {stale} stale -777 slots"
+        )
+        _assert_topk_close(
+            scores_cpu, ref_raw, snap_cpu.tolist(), batch, lens_cpu, k, permit_err
+        )
+
+
 if __name__ == "__main__":
     if "--mode-check" in sys.argv:
         _mode_check()
