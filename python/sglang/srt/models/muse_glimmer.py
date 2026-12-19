@@ -52,6 +52,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -61,7 +62,7 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.utils import permute_inv
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_cuda
 
 _is_cuda = is_cuda()
@@ -953,6 +954,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     hf_to_sglang_mapper = _VENDOR_TO_SGLANG
     checkpoint_uses_vendor_names = True
     builds_vision_tower = True
+    supports_vision_tower_skip = True
 
     def __init__(
         self,
@@ -962,7 +964,7 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
     ):
         super().__init__(config, quant_config=quant_config, prefix=prefix)
         self.language_model_only = bool(config.language_model_only)
-        if self.language_model_only:
+        if should_skip_vision_tower(config):
             self.builds_vision_tower = False
             self.vision_tower = None
             self.vision_adapter = None
@@ -999,12 +1001,13 @@ class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         image_grid_thw = torch.cat([item.image_grid_thw for item in items], dim=0).cpu()
         assert pixel_values.dim() == 2, pixel_values.dim()
         assert image_grid_thw.dim() == 2, image_grid_thw.dim()
 
-        features = self.vision_tower(pixel_values, image_grid_thw)
+        features = vision_tower(pixel_values, image_grid_thw)
         features = self.vision_adapter(features)
         features, _ = self.vision_projection(features)
         return self.perception_emb_norm(features)

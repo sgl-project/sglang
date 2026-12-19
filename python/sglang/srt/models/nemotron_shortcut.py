@@ -71,7 +71,11 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.mm_utils import (
+    general_mm_embed_routine,
+    pad_mm_tokens,
+    require_vision_tower,
+)
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -85,7 +89,7 @@ from sglang.srt.models.nemotron_shortcut_vision import (
     nemotron_shortcut_image_features,
 )
 from sglang.srt.models.pixtral import PixtralHFVisionModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 
 logger = logging.getLogger(__name__)
 
@@ -813,6 +817,7 @@ class NemotronShortcutModel(nn.Module):
 
 
 class NemotronShortcutForConditionalGeneration(nn.Module):
+    supports_vision_tower_skip = True
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(
@@ -828,7 +833,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         self.config = config
         self.text_config = text_config
         self.quant_config = quant_config
-        self.has_vision = not config.language_model_only
+        self.has_vision = not should_skip_vision_tower(config)
         self.model = NemotronShortcutModel(
             text_config,
             quant_config,
@@ -854,8 +859,11 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         return pad_mm_tokens(input_ids, mm_inputs)
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
+        vision_tower = require_vision_tower(
+            self.model.vision_tower, type(self).__name__
+        )
         return nemotron_shortcut_image_features(
-            vision_tower=self.model.vision_tower,
+            vision_tower=vision_tower,
             projector=self.model.multi_modal_projector,
             items=items,
         )

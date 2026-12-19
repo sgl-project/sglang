@@ -146,6 +146,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -232,6 +233,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_platform,
+    should_skip_vision_tower,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -5065,6 +5067,7 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    supports_vision_tower_skip = True
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5114,7 +5117,7 @@ class DeepseekV4ForCausalLM(
         if (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
+            and not should_skip_vision_tower(config)
         ):
             if (
                 get_parallel().pp_group.world_size != 1
@@ -5246,6 +5249,7 @@ class DeepseekV4ForCausalLM(
 
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
+        require_vision_tower(self.vision, type(self).__name__)
 
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
@@ -5795,9 +5799,10 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
-                    ):
+                    elif (
+                        self.config.vision_n_layers <= 0
+                        or getattr(self.config, "language_model_only", False)
+                    ) and name.endswith(".gate.e_score_correction_bias_vl"):
                         skip_group = "gate.bias_vl"
                     if skip_group is not None:
                         skipped_by_group[skip_group] = (

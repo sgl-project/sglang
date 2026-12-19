@@ -42,6 +42,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -63,7 +64,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.gemma4_validation import (
     validate_gemma4_vision_inputs,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import cpu_has_amx_support, flatten_nested_list, is_cpu, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,7 @@ class Gemma4MultimodalEmbedder(nn.Module):
 
 
 class Gemma4ForConditionalGeneration(PreTrainedModel):
+    supports_vision_tower_skip = True
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
 
@@ -194,7 +196,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         # at the input-embedding stage, so they live on the first PP rank only.
         # --language-model-only builds neither: multimodal requests are rejected
         # before they reach the model.
-        if config.language_model_only:
+        if should_skip_vision_tower(config):
             self.vision_tower = None
             self.embed_vision = None
             self.audio_tower = None
@@ -494,7 +496,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        vt = self.vision_tower
+        vt = require_vision_tower(self.vision_tower, type(self).__name__)
 
         all_embeds = []
         for item in items:
@@ -557,7 +559,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         the batch dimension so each frame is encoded independently, then pooled
         dynamically based on the input patch count and pooling_kernel_size.
         """
-        vt = self.vision_tower
+        vt = require_vision_tower(self.vision_tower, type(self).__name__)
 
         all_embeds = []
         for item in items:

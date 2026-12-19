@@ -127,6 +127,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     get_schedule,
     get_spec,
+    is_pure_pd_decode,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
     pre_capture_activation_reserve_mb,
@@ -316,7 +317,7 @@ def mm_runtime_reservation_gb(
     the KV budget so it doesn't have to fit in the runtime slack."""
     if not is_multimodal:
         return 0.0
-    reserved_mb = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
+    reserved_mb = 0 if is_pure_pd_decode() else envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     if mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
         reserved_mb += envs.SGLANG_MM_FEATURE_CACHE_MB.get()
     if reserved_mb > 0:

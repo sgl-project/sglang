@@ -20,6 +20,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -47,7 +48,11 @@ from sglang.srt.models.minimax_vl_common import (
     merge_vit_qkv_weights,
 )
 from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import (
     get_device_sm,
     is_cuda,
@@ -66,6 +71,7 @@ _device_sm = get_device_sm()
 
 
 class MiniMaxM3SparseForConditionalGeneration(nn.Module):
+    supports_vision_tower_skip = True
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
     )
@@ -112,7 +118,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         projector_hidden_size = getattr(config, "projector_hidden_size", None)
 
         self.vision_tower = None
-        if not self.language_model_only:
+        if not should_skip_vision_tower(config):
             # Vision model skips quantization: CLIP dimensions (head_dim=80) are not
             # compatible with MXFP8 kernel alignment requirements (128).
             self.vision_tower = MiniMaxVLVisionModel(
@@ -244,10 +250,12 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return get_image_feature(self.vision_tower, items, self.use_data_parallel)
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
+        return get_image_feature(vision_tower, items, self.use_data_parallel)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        return get_video_feature(self.vision_tower, items, self.use_data_parallel)
+        vision_tower = require_vision_tower(self.vision_tower, type(self).__name__)
+        return get_video_feature(vision_tower, items, self.use_data_parallel)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens
@@ -398,7 +406,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
                 )
                 continue
 
-            if self.language_model_only:
+            if self.language_model_only or self.vision_tower is None:
                 # No tower to fill, and the qkv shards would otherwise be held in
                 # host memory until the merge below.
                 continue

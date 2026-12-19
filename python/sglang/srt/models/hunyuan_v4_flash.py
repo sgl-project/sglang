@@ -71,6 +71,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternMultimodalTokens,
     prepare_mm_inputs,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import (
     MM_PAD_SHIFT_VALUE,
@@ -94,7 +95,12 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_forward, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_forward,
+    get_parallel,
+    get_spec,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -1605,6 +1611,7 @@ _RENAMED_WEIGHTS = (
 
 
 class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
+    supports_vision_tower_skip = True
     packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
 
     @classmethod
@@ -1620,18 +1627,20 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         self.num_fused_shared_experts = 0
         self.visual = None
         self.visual_token_ids = None
-        if (
+        has_vision_config = (
             isinstance(config, HYV4FlashConfig)
             and config.vision_config is not None
             and not config.language_model_only
-        ):
+        )
+        if has_vision_config:
             if text_config.mrope_section is None:
                 raise ValueError("Hy4-Flash vision serving requires mrope_section")
-            self.visual = HYV4VisionTransformer(
-                config.vision_config, quant_config=None, prefix="visual"
-            )
             self.visual_token_ids = (config.image_token_id, config.video_token_id)
-        self.is_mrope_enabled = self.visual is not None
+            if not should_skip_vision_tower(config):
+                self.visual = HYV4VisionTransformer(
+                    config.vision_config, quant_config=None, prefix="visual"
+                )
+        self.is_mrope_enabled = has_vision_config
         self.model = HYV4FlashModel(
             text_config,
             quant_config,
@@ -1705,7 +1714,7 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         return self.model.embed_tokens
 
     def pad_input_ids(self, input_ids, mm_inputs: MultimodalInputs):
-        if mm_inputs and mm_inputs.mm_items and self.visual is None:
+        if mm_inputs and mm_inputs.mm_items and self.visual_token_ids is None:
             raise RuntimeError(
                 "Hy4-Flash was loaded language_model_only; multimodal inputs are "
                 "not supported."
@@ -1720,9 +1729,10 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         return self._get_visual_feature(items, "video_grid_thw")
 
     def _get_visual_feature(self, items, grid_key: str) -> torch.Tensor:
+        visual = require_vision_tower(self.visual, type(self).__name__)
         pixel_values = torch.cat([item.feature for item in items], dim=0)
         grid_thw = torch.cat([getattr(item, grid_key) for item in items], dim=0)
-        return torch.cat(self.visual(pixel_values, grid_thw.tolist()), dim=0)
+        return torch.cat(visual(pixel_values, grid_thw.tolist()), dim=0)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

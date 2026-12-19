@@ -245,6 +245,8 @@ class DeepseekV4ModelNextN(nn.Module):
 
 
 class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
+    supports_vision_tower_skip = False
+
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
         mapper = super().get_hf_to_sglang_mapper(config)

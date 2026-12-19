@@ -39,6 +39,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
@@ -50,7 +51,7 @@ from sglang.srt.models.qwen3_vl_moe import (
 from sglang.srt.multimodal.mrope_rope_index import (
     _get_feat_extract_output_lengths,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import is_cpu, is_npu, logger
 
 _is_cpu = is_cpu()
@@ -455,16 +456,23 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         super().__init__(
             config, quant_config, prefix, language_model_cls=Qwen3MoeLLMModel
         )
-        self.audio_tower = Qwen3OmniMoeAudioEncoder(config.audio_config, quant_config)
-        self.visual = Qwen3OmniMoeVisionEncoder(
-            config.vision_config,
-            quant_config=quant_config,
-            norm_eps=getattr(config, "rms_norm_eps", 1e-6),
-            prefix=add_prefix("visual", prefix),
-        )
+        if should_skip_vision_tower(config):
+            self.audio_tower = None
+            self.visual = None
+        else:
+            self.audio_tower = Qwen3OmniMoeAudioEncoder(
+                config.audio_config, quant_config
+            )
+            self.visual = Qwen3OmniMoeVisionEncoder(
+                config.vision_config,
+                quant_config=quant_config,
+                norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+                prefix=add_prefix("visual", prefix),
+            )
 
     def get_audio_feature(self, items: List[MultimodalDataItem]):
-        device = next(self.audio_tower.parameters()).device
+        audio_tower = require_vision_tower(self.audio_tower, type(self).__name__)
+        device = next(audio_tower.parameters()).device
         feature_attention_mask = (
             torch.cat([item.feature_attention_mask for item in items], dim=0)
             .type(torch.long)
@@ -489,6 +497,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 
 
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
+    supports_vision_tower_skip = True
+
     def __init__(
         self,
         config: Qwen3VLMoeConfig,
@@ -546,6 +556,10 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if (
+                "visual" in name or "audio_tower" in name
+            ) and self.thinker.visual is None:
+                continue
             name = name.replace(r"model.language_model.", r"model.")
 
             if ("talker" in name or "code2wav" in name) and not self.enable_talker:
