@@ -31,10 +31,14 @@ pub enum Error {
     #[error("to_scheduler channel full")]
     QueueFull(QueueStage),
 
+    /// A worker could not start a multimodal offload. Preserve the legacy
+    /// display text and MM counter; the opt-in response names the resource.
+    #[error("to_scheduler channel full")]
+    MmOffloadFull,
+
     /// MM family admission turned the request away: its media is new and the
     /// MM queue is at or above its high-water mark (`FamilyAdmission`).
-    /// Surfaced as 429, not a full queue's 503, so a router does not count it
-    /// toward ejecting the engine.
+    /// Always surfaced as 429 so a router does not count it toward ejection.
     #[error("mm queue above its high-water mark: new media refused")]
     MmFamilyShed,
 
