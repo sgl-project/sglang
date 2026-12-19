@@ -24,6 +24,7 @@ from torch import nn
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models.pixtral import PatchMerger, PixtralHFVisionModel
+from sglang.srt.multimodal.evs.evs_core import compute_retention_mask
 
 
 class NemotronShortcutMultiModalProjector(nn.Module):
@@ -77,3 +78,38 @@ def nemotron_shortcut_image_features(
                 projector(features, [(height // patch_size, width // patch_size)])
             )
     return torch.cat(outputs, dim=0)
+
+
+def evs_video_embeddings(
+    *,
+    features: torch.Tensor,
+    grid: int,
+    pruning_rate: float,
+    labels: List[List[int]],
+    break_id: int,
+    end_id: int,
+    embed_tokens: nn.Module,
+) -> torch.Tensor:
+    """Embeddings of one video's EVS span (see `evs_video_prompt`).
+
+    features: [frames * grid * grid, hidden]. Each grid row holds its kept frame
+    tokens, then its break token (the end token on the last row); the frame
+    labels sit between grids.
+    """
+    num_frames = features.shape[0] // (grid * grid)
+    keep = compute_retention_mask(features, (num_frames, grid, grid), 1, pruning_rate)
+    kept_per_row = keep.view(num_frames, grid, grid).sum(-1).tolist()
+    ids: List[int] = []
+    slots: List[int] = []
+    for frame, row_counts in enumerate(kept_per_row):
+        if frame:
+            ids += labels[frame - 1]
+        for row, count in enumerate(row_counts):
+            slots += range(len(ids), len(ids) + count)
+            # Any in-vocabulary id; the frame token overwrites its embedding.
+            ids += [0] * count
+            ids.append(end_id if row == grid - 1 else break_id)
+    device = features.device
+    out = embed_tokens(torch.tensor(ids, device=device)).to(features.dtype)
+    out[torch.tensor(slots, device=device)] = features[keep]
+    return out
