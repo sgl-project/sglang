@@ -42,6 +42,34 @@ class TestAttnResMixLargeTokens(CustomTestCase):
         self.assertTrue(torch.isfinite(out).all())
         self.assertTrue(torch.equal(out[-n:], tail))
 
+    def test_non_multiple_of_block_h(self):
+        g = torch.Generator(device="cuda").manual_seed(0)
+        t, nb, nvb, eps = 16, 8, 3, 1e-6
+        for h in (1, 17, 512, 1023, 1024, 1025, 1536):
+            with self.subTest(h=h):
+                prefix = torch.randn(t, h, generator=g, device="cuda").bfloat16()
+                bank = torch.randn(t, nb, h, generator=g, device="cuda").bfloat16()
+                proj = SimpleNamespace(
+                    weight=torch.randn(1, h, generator=g, device="cuda") * h**-0.5
+                )
+                norm = SimpleNamespace(
+                    weight=1 + 0.1 * torch.randn(h, generator=g, device="cuda"),
+                    variance_epsilon=eps,
+                )
+
+                out = _mix_fused(prefix, bank, nvb, proj, norm)
+
+                rows = torch.cat(
+                    [bank[:, :nvb].float(), prefix.unsqueeze(1).float()], dim=1
+                )
+                rms = torch.rsqrt(rows.square().mean(-1, keepdim=True) + eps)
+                cw = norm.weight.float() * proj.weight.float()
+                scores = (rows * rms * cw).sum(-1)
+                ref = (torch.softmax(scores, dim=-1).unsqueeze(-1) * rows).sum(1)
+
+                self.assertTrue(torch.isfinite(out).all())
+                torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
