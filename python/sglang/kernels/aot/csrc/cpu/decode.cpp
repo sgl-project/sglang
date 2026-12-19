@@ -2,6 +2,7 @@
 #include "gemm.h"
 #include "vec.h"
 #include "vec_pack.h"
+#include "workspace.h"
 
 namespace {
 
@@ -1993,7 +1994,8 @@ void decode_attention_cpu(
         } else if (is_mla) {
           // MLA
           TORCH_CHECK(key.has_value() && value.has_value(), "MLA requires key and value tensors");
-          auto buffer = at::empty({num_threads, size_per_thread}, key.value().options());
+          cpu::Workspace ws;
+          scalar_t* buffer = ws.alloc<scalar_t>(num_threads * size_per_thread);
           decode_attention_mla_kernel_impl<scalar_t, packed_t, index_t, BLOCK_N>(
               output.data_ptr<scalar_t>(),
               attn_logits.data_ptr<float>(),
@@ -2005,7 +2007,7 @@ void decode_attention_cpu(
               req_to_token.data_ptr<index_t>(),
               req_pool_indices.data_ptr<int64_t>(),
               seq_lens.data_ptr<int64_t>(),
-              buffer.data_ptr<scalar_t>(),
+              buffer,
               sinks_tensor.data_ptr<scalar_t>(),
               num_seqs,
               num_heads,
