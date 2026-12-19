@@ -383,3 +383,165 @@ def compile_sum4_ptrs_add_rmsnorm_mxfp8():
     launch_sum4_ptrs_add_rmsnorm_mxfp8.kernel_name = name
     launch_sum4_ptrs_add_rmsnorm_mxfp8.compile_hints = PRELOAD_HINTS
     return launch_sum4_ptrs_add_rmsnorm_mxfp8
+
+
+_INT8_ROWB = H + (H // 32) * 2  # 6528 B
+_INT8_Q_DW = H // 4             # 1536 dwords
+_INT8_SIGN_XOR = -2139062144    # 0x80808080
+_INT8_BIAS = 8388736.0          # 2^23 + 128.0
+
+
+def _slab_acc_ptrs_int8(tx, lane, wave, row, arg_srcs, mask, slab_cm: int = 0):
+    """Four INT8-b32 rank slabs (6528 B/row) at independent pointers -> FP32 sum in rank order."""
+    qvs, sdws = [], []
+    row_off = fx.Int64(row) * _INT8_ROWB
+    m_sc = mask & (lane < 16)
+    sc_off = fx.Int32(_INT8_Q_DW) + wave * 16 + lane
+    for rank in range_constexpr(4):
+        xr = buffer_ops.create_buffer_resource_from_addr(
+            arg_srcs[rank] + row_off, num_records_bytes=_INT8_ROWB
+        )
+        qvs.append(Vec(buffer_ops.buffer_load(xr, tx * 4, vec_width=4, dtype=fx.Int32, mask=mask, cache_modifier=slab_cm)))
+        sdws.append(
+            fx.Int32(buffer_ops.buffer_load(xr, sc_off, vec_width=1, dtype=fx.Int32, mask=m_sc, cache_modifier=slab_cm))
+        )
+    acc = [fx.Float32(0.0)] * 16
+    bperm_addr = (lane // 4) * 4
+    even_grp = ((lane // 2) & 1) == 0
+    for rank in range_constexpr(4):
+        w_sc = fx.Int32(fx.rocdl.ds_bpermute(T.i32, bperm_addr, sdws[rank]))
+        s16 = even_grp.select(w_sc & 0xFFFF, (w_sc >> 16) & 0xFFFF)
+        scale = (s16 << 16).bitcast(fx.Float32)
+        qv = qvs[rank]
+        for d in range_constexpr(4):
+            u = fx.Int32(qv[d]) ^ fx.Int32(_INT8_SIGN_XOR)
+            for i in range_constexpr(4):
+                b = (u >> (8 * i)) & 0xFF
+                kf = (fx.Int32(0x4B000000) | b).bitcast(fx.Float32) - fx.Float32(_INT8_BIAS)
+                acc[d * 4 + i] = fx.Float32(fx.math.fma(kf, scale, acc[d * 4 + i]))
+    return acc
+
+
+def _pre_rowq_ptrs_int8(tx, lane, wave, row, arg_srcs, rr, wr, resr, slab_cm: int = 0):
+    has = tx < 384
+
+    def ld(rs, v):
+        return bf16x8(
+            Vec(
+                buffer_ops.buffer_load(
+                    rs, tx * 8 + v * 4, vec_width=4, dtype=fx.Int32, mask=has
+                )
+            )
+        )
+
+    rv = ld(rr, 0) + ld(rr, 1)
+    wv = ld(wr, 0) + ld(wr, 1)
+    acc = _slab_acc_ptrs_int8(tx, lane, wave, row, arg_srcs, has, slab_cm)
+    packed = [pk_bf16(acc[2 * i], acc[2 * i + 1]) for i in range_constexpr(8)]
+    xv = bf16x8(packed[:4]) + bf16x8(packed[4:])
+    s = [xv[i] + rv[i] for i in range_constexpr(16)]
+    res = [pk_bf16(s[2 * i], s[2 * i + 1]) for i in range_constexpr(8)]
+    for v in range_constexpr(2):
+        buffer_ops.buffer_store(
+            Vec.from_elements(res[v * 4 : v * 4 + 4], fx.Int32),
+            resr,
+            tx * 8 + v * 4,
+            mask=has,
+        )
+    fma = lambda a, b2: fx.Float32(fx.math.fma(a, a, b2 * b2))  # noqa: E731
+    e = [fma(s[4 * i], s[4 * i + 2]) for i in range_constexpr(4)]
+    o = [fma(s[4 * i + 1], s[4 * i + 3]) for i in range_constexpr(4)]
+    ssq = ((e[0] + e[1]) + (e[2] + e[3])) + ((o[0] + o[1]) + (o[2] + o[3]))
+    return wave_sum_lane63(ssq), s, wv, has
+
+
+def compile_sum4_ptrs_int8_add_rmsnorm_mxfp8(slab_cm: int | None = None):
+    import os as _os
+    if slab_cm is None:
+        slab_cm = int(_os.getenv("M31_V18_RS_SUM_CM", "0"))
+    SCM = slab_cm
+    name = f"sum4_ptrs_int8_cm{SCM}_add_rmsnorm_mxfp8_rowmajor_h6144_ranks4"
+
+    @fx.struct
+    class Shared:
+        part: fx.Array[fx.Float32, NW]
+
+    @flyc.kernel(name=name, known_block_size=[64 * NW, 1, 1])
+    def kernel(
+        i32_m: fx.Int32,
+        i32_sr: fx.Int32,
+        i32_so: fx.Int32,
+        arg_s0: fx.Int64,
+        arg_s1: fx.Int64,
+        arg_s2: fx.Int64,
+        arg_s3: fx.Int64,
+        arg_r: fx.Int64,
+        arg_w: fx.Int64,
+        arg_res: fx.Int64,
+        arg_q: fx.Int64,
+        arg_s: fx.Int64,
+        i64_q_bytes: fx.Int64,
+        i64_s_bytes: fx.Int64,
+        i32_eps: fx.Int32,
+    ):
+        _set_fp16_ovfl()
+        tx = fx.thread_idx.x
+        row, live = xcd_row(fx.block_idx.x, i32_m)
+        if live:
+            lane = tx % 64
+            wave = fx.Int32(fx.rocdl.readfirstlane(T.i32, tx // 64))
+            smem = fx.SharedAllocator().allocate(Shared).peek()
+            part = smem.part.ptr
+            nb = H * 2
+            rr = buffer_ops.create_buffer_resource_from_addr(
+                arg_r + fx.Int64(row) * fx.Int64(i32_sr * 2), num_records_bytes=nb
+            )
+            wr = buffer_ops.create_buffer_resource_from_addr(arg_w, num_records_bytes=nb)
+            resr = buffer_ops.create_buffer_resource_from_addr(
+                arg_res + fx.Int64(row) * fx.Int64(i32_so * 2), num_records_bytes=nb
+            )
+            qr = buffer_ops.create_buffer_resource_from_addr(arg_q, num_records_bytes=i64_q_bytes)
+            sr = buffer_ops.create_buffer_resource_from_addr(arg_s, num_records_bytes=i64_s_bytes)
+            acc2, s, wv, has = _pre_rowq_ptrs_int8(
+                tx, lane, wave, row, (arg_s0, arg_s1, arg_s2, arg_s3), rr, wr, resr, SCM
+            )
+            if lane == 63:
+                part[wave] = acc2
+            fx.gpu.barrier()
+            rstd = rsqrt_rn(
+                _block_sum([part[i] for i in range_constexpr(NW)]),
+                i32_eps.bitcast(fx.Float32),
+            )
+            _tail_rowq(tx, row, lane, s, wv, rstd, has, qr, sr)
+
+    @flyc.jit
+    def launch_sum4_ptrs_int8_add_rmsnorm_mxfp8(
+        arg_s0: fx.Int64,
+        arg_s1: fx.Int64,
+        arg_s2: fx.Int64,
+        arg_s3: fx.Int64,
+        arg_r: fx.Int64,
+        arg_w: fx.Int64,
+        arg_q: fx.Int64,
+        arg_s: fx.Int64,
+        arg_res: fx.Int64,
+        i64_q_bytes: fx.Int64,
+        i64_s_bytes: fx.Int64,
+        i32_m: fx.Int32,
+        i32_sr: fx.Int32,
+        i32_so: fx.Int32,
+        i32_eps: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(
+            i32_m, i32_sr, i32_so,
+            arg_s0, arg_s1, arg_s2, arg_s3,
+            arg_r, arg_w, arg_res, arg_q, arg_s,
+            i64_q_bytes, i64_s_bytes, i32_eps,
+        ).launch(
+            grid=(fx.Int64(xcd_grid(i32_m)), 1, 1), block=(64 * NW, 1, 1), stream=stream
+        )
+
+    launch_sum4_ptrs_int8_add_rmsnorm_mxfp8.kernel_name = name
+    launch_sum4_ptrs_int8_add_rmsnorm_mxfp8.compile_hints = PRELOAD_HINTS
+    return launch_sum4_ptrs_int8_add_rmsnorm_mxfp8

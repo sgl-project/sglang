@@ -68,12 +68,31 @@ def _noop():
     pass
 
 
+_INT8_RS_ROWB = H + (H // 32) * 2  # 6528 B
+
+
 @functools.cache
 def _sum_norm_ptrs_kernel():
     from amd_kernels.collectives.pull_collectives_ranks4.sum4_add_rmsnorm_mxfp8 import (
         compile_sum4_ptrs_add_rmsnorm_mxfp8,
     )
     return compile_sum4_ptrs_add_rmsnorm_mxfp8()
+
+
+@functools.cache
+def _stage_rows_int8_kernel():
+    from amd_kernels.collectives.pull_collectives_ranks4.slots4_stage_rows_int8 import (
+        compile_slots4_stage_rows_int8,
+    )
+    return compile_slots4_stage_rows_int8()
+
+
+@functools.cache
+def _sum_norm_ptrs_int8_kernel():
+    from amd_kernels.collectives.pull_collectives_ranks4.sum4_add_rmsnorm_mxfp8 import (
+        compile_sum4_ptrs_int8_add_rmsnorm_mxfp8,
+    )
+    return compile_sum4_ptrs_int8_add_rmsnorm_mxfp8()
 
 
 @functools.cache
@@ -141,6 +160,12 @@ class SdmaSeqParallelHandoffs:
         s = torch.empty((rows, H // 32), dtype=torch.uint8, device=dev)
         self._sum_norm(stage.data_ptr(), res, w, 1e-6, q, s)
         self._sum_norm_ptrs([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], res, w, 1e-6, q, s)
+        if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+            stage_i8 = self._stage_int8(slots, slots[:, 0].contiguous())
+            self._sum_norm_ptrs_int8(
+                [stage_i8.data_ptr() + p * rows * _INT8_RS_ROWB for p in range(WORLD)],
+                res, w, 1e-6, q, s,
+            )
         out = self._sum4([stage.data_ptr() + p * rows * H * 2 for p in range(WORLD)], rows)
         gemma_add_rmsnorm_mxfp8_row_major(out, res, w, 1e-6)
         if os.getenv("M31_V16_COPY6_COMPACT", "1") != "0":
@@ -191,6 +216,19 @@ class SdmaSeqParallelHandoffs:
                       struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
         return res_out
 
+    def _stage_int8(self, slots, shared) -> torch.Tensor:
+        """Slot sum + shared + block-32 BF16-scale INT8 -> ``[4 rows, 6528]`` uint8 stage buffer."""
+        from amd_kernels.collectives.pull_collectives_ranks4.host import _run_compiled
+
+        total = slots.shape[0]
+        assert slots.shape == (total, 4, H) and shared.shape == (total, H) and total % WORLD == 0
+        for x in (slots, shared):
+            assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.device == self.device
+        stage = torch.empty((total, _INT8_RS_ROWB), dtype=torch.uint8, device=self.device)
+        _run_compiled(_stage_rows_int8_kernel(), slots.data_ptr(), shared.data_ptr(), stage.data_ptr(),
+                      total, torch.cuda.current_stream(self.device))  # fmt: skip
+        return stage
+
     def _sum_norm_ptrs(self, srcs: list[int], residual, weight, eps, q, scale):
         """``sum4_ptrs_add_rmsnorm_mxfp8`` on four independent bf16 slabs -> codes into ``q``, scales into ``scale``."""
         from amd_kernels.collectives.pull_collectives_ranks4.host import _run_compiled
@@ -200,6 +238,19 @@ class SdmaSeqParallelHandoffs:
         assert weight.shape == (H,) and weight.dtype == torch.bfloat16
         res_out = torch.empty_like(residual)
         _run_compiled(_sum_norm_ptrs_kernel(), *srcs, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
+                      scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
+                      struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
+        return res_out
+
+    def _sum_norm_ptrs_int8(self, srcs: list[int], residual, weight, eps, q, scale):
+        """``sum4_ptrs_int8_add_rmsnorm_mxfp8`` on four independent 6528B/row INT8-b32 slabs."""
+        from amd_kernels.collectives.pull_collectives_ranks4.host import _run_compiled
+
+        rows = residual.shape[0]
+        assert residual.shape == (rows, H) and residual.dtype == torch.bfloat16 and residual.is_contiguous()
+        assert weight.shape == (H,) and weight.dtype == torch.bfloat16
+        res_out = torch.empty_like(residual)
+        _run_compiled(_sum_norm_ptrs_int8_kernel(), *srcs, residual.data_ptr(), weight.data_ptr(), q.data_ptr(),
                       scale.data_ptr(), res_out.data_ptr(), q.numel(), scale.numel(), rows, H, H,
                       struct.unpack("<i", struct.pack("<f", eps))[0], torch.cuda.current_stream(self.device))  # fmt: skip
         return res_out
@@ -327,10 +378,8 @@ class SdmaSeqParallelHandoffs:
         codes, scales = self._codes_gather_slot(rows, between)
         return codes, scales, r
 
-    def _reduce_scatter_push(self, full: torch.Tensor, rows, between):
-        """Block p of this rank's bf16 ``[4 rows, H]`` ``full`` -> slot ``rank`` of peer p's reduce-scatter region;
-        returns the region's four slabs' addresses with this rank's own block read from ``full``."""
-        block = rows * H * 2
+    def _reduce_scatter_push_bytes(self, full: torch.Tensor, rows: int, row_bytes: int, between):
+        block = rows * row_bytes
         items = [(p, full.data_ptr() + p * block, self.rank * block, block) for p in self._peers()]
         seq = self.t.push(RS, items, keep=(full,))
         between()
@@ -338,15 +387,26 @@ class SdmaSeqParallelHandoffs:
         region = self.t.region(RS).data_ptr()
         return [full.data_ptr() + p * block if p == self.rank else region + p * block for p in range(WORLD)]
 
+    def _reduce_scatter_push(self, full: torch.Tensor, rows, between):
+        """Block p of this rank's bf16 ``[4 rows, H]`` ``full`` -> slot ``rank`` of peer p's reduce-scatter region;
+        returns the region's four slabs' addresses with this rank's own block read from ``full``."""
+        return self._reduce_scatter_push_bytes(full, rows, H * 2, between)
+
     def ffn_norm_gather(self, ffn_out, residual, norm_weight, eps, between=_noop):
         rows = residual.shape[0]
         q, s = self._codes_slot(rows)
         if isinstance(ffn_out, tuple):
-            stage = self._stage(*ffn_out)
-            srcs = self._reduce_scatter_push(stage, rows, between)
-            if os.getenv("M31_V13_SDMA_NO_RS_COPY", "1") != "0":
+            if os.getenv("M31_V18_PREFILL_RS_INT8", "1") != "0":
+                stage = self._stage_int8(*ffn_out)
+                srcs = self._reduce_scatter_push_bytes(stage, rows, _INT8_RS_ROWB, between)
+                r = self._sum_norm_ptrs_int8(srcs, residual, norm_weight, eps, q, s)
+            elif os.getenv("M31_V13_SDMA_NO_RS_COPY", "1") != "0":
+                stage = self._stage(*ffn_out)
+                srcs = self._reduce_scatter_push(stage, rows, between)
                 r = self._sum_norm_ptrs(srcs, residual, norm_weight, eps, q, s)
             else:
+                stage = self._stage(*ffn_out)
+                self._reduce_scatter_push(stage, rows, between)
                 # sum4_add_rmsnorm_mxfp8 reads the four slabs contiguously: this rank's block joins the region
                 block = rows * H * 2
                 region = self.t.region(RS)
