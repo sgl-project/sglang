@@ -42,6 +42,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import (
+    ColumnParallelLinearWithLoRA,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     get_forward_context,
@@ -645,13 +648,14 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             return None
         ctx = get_forward_context_or_none()
         req = ctx.forward_batch if ctx is not None else None
+        projections = (ColumnParallelLinear, ColumnParallelLinearWithLoRA)
         if req is None or not all(
             type(block) is AnimaTransformerBlock
             and "forward" not in vars(block)
             and type(block.attn2) is AnimaAttention
             and "forward" not in vars(block.attn2)
-            and type(block.attn2.to_k) is ColumnParallelLinear
-            and type(block.attn2.to_v) is ColumnParallelLinear
+            and type(block.attn2.to_k) in projections
+            and type(block.attn2.to_v) in projections
             for block in self.transformer_blocks
         ):
             return None
@@ -669,8 +673,13 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             "anima_kv", {}
         )
         key = (id(self), branch)
+        # Adapters are fixed within a loop, but their scale may change each
+        # step. Replace stale K/V instead of retaining a copy per scale.
+        signature = (context.device, context.dtype, req.runtime_lora_scale)
         entry = cache.get(key)
-        if entry is None or entry[0] is not source or entry[1] != context.dtype:
+        if entry is None or entry[0] is not source or entry[1] != signature:
+            cache.pop(key, None)
+            del entry
             tokens = math.prod(context.shape[:-1])
             if (
                 req.do_classifier_free_guidance
@@ -694,7 +703,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     block.attn2.project_context_kv(context)
                     for block in self.transformer_blocks
                 ]
-            cache[key] = (source, context.dtype, kvs)
+            cache[key] = (source, signature, kvs)
             return kvs
         return entry[2]
 
