@@ -28,6 +28,7 @@ _DEFAULT_EVICT_LOW_WATERMARK = 0.85
 _DEFAULT_PREEVICT_INTERVAL_MS = 10
 _DEFAULT_EVICT_BATCH_SIZE = 128
 _DEFAULT_STALE_TEMP_AGE_S = 3600.0
+_MAX_CONSECUTIVE_UNLINK_FAILURES = 8
 
 
 def setting(extra_config: dict, key: str, default: Any) -> Any:
@@ -495,9 +496,9 @@ class LRUFileEvictor:
     def _evict_one_lru_locked(self) -> tuple[str, int]:
         """Evict the oldest evictable entry. Caller holds ``_lock``.
 
-        Returns ``(outcome, freed_bytes)`` with outcome ``evicted``,
-        ``skipped`` (in-flight write, re-pinned at MRU) or ``stop`` (nothing
-        evictable, or unlink failed and the entry stays at LRU).
+        Outcomes are ``evicted``, ``skipped`` for in-flight writes, ``failed``
+        for unlink errors, and ``stop`` for an empty index. Skipped and failed
+        entries move to MRU and stay charged.
         """
         if not self._lru:
             return "stop", 0
@@ -514,8 +515,7 @@ class LRUFileEvictor:
         except OSError as exc:
             logger.warning(f"HiCacheFastFile eviction failed for {evict_stem}: {exc}")
             self._lru[evict_stem] = evict_size
-            self._lru.move_to_end(evict_stem, last=False)
-            return "stop", 0
+            return "failed", 0
         if self._on_evict is not None:
             self._on_evict(evict_stem)
         self._total_bytes -= evict_size
@@ -524,12 +524,14 @@ class LRUFileEvictor:
     def _evict_while(self, should_continue, max_entries: Optional[int] = None) -> int:
         """Evict oldest entries while ``should_continue(reclaimed_bytes)``.
 
-        Bounded so it cannot spin once every remaining entry is an in-flight
-        write. Caller holds ``_lock``. Returns the disk bytes reclaimed.
+        Bound the work when no victim can be removed or the filesystem
+        repeatedly rejects unlinks. Caller holds ``_lock``. Returns the disk
+        bytes reclaimed.
         """
         reclaimed = 0
         evicted_entries = 0
         attempts_left = len(self._lru)
+        failures_left = _MAX_CONSECUTIVE_UNLINK_FAILURES
         while (
             self._lru
             and attempts_left > 0
@@ -539,9 +541,14 @@ class LRUFileEvictor:
             outcome, freed = self._evict_one_lru_locked()
             if outcome == "stop":
                 break
-            if outcome == "skipped":
+            if outcome == "failed":
+                failures_left -= 1
+                if failures_left == 0:
+                    break
+            if outcome in ("failed", "skipped"):
                 attempts_left -= 1
                 continue
+            failures_left = _MAX_CONSECUTIVE_UNLINK_FAILURES
             reclaimed += freed
             evicted_entries += 1
             attempts_left = len(self._lru)
