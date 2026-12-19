@@ -323,7 +323,6 @@ def test_pack_tiles_kernel_compiles_once_per_mode(monkeypatch) -> None:
 def _masked_dense_reference(meta, used, q, k, v, gate, sparsity):
     """fp32 reference over the padded tile layout with the top-k tile mask."""
     n_tiles = meta.num_tiles
-    seq_pad = n_tiles * VSA_H3_TILE_ELEMS
     valid = meta.pack_index >= 0
     src = meta.pack_index.clamp(min=0).long()
 

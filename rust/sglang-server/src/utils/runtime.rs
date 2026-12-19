@@ -23,7 +23,9 @@ use crate::HttpLayer;
 use crate::message::config::RuntimeConfig;
 use crate::message::detok::DetokMsg;
 
-use super::threads::{frontend_cpu_set, join_all_with_timeout, pin_current, spawn_pool};
+use super::threads::{
+    ThreadPanics, frontend_cpu_set, join_all_with_timeout, pin_current, spawn_pool,
+};
 use crate::tokenizer_manager::channel::{
     FromSchedulerRx, FromSchedulerTx, ToSchedulerRx, ToSchedulerTx, from_scheduler, to_scheduler,
 };
@@ -36,6 +38,11 @@ use crate::{
 /// A pipeline stage that owns its channel handles + config and runs a blocking
 /// loop until its inbox closes.
 pub trait Runnable: Send + 'static {
+    /// Whether a panic ending this stage leaves the server unable to serve
+    /// any request, so that it is reported as a fatal failure (see
+    /// [`Runtime::wait_fatal_failure`]) rather than only failing health.
+    const FATAL_ON_PANIC: bool = false;
+
     fn run(self);
 }
 
@@ -51,14 +58,19 @@ pub struct Runtime {
     mm_wiring: crate::multi_modality::worker::MmWiring,
     /// The shared core, which runs the MM pool processor's media hooks.
     core: crate::api_server::handlers::CoreHandle,
+    /// Intake's generation push count (see [`crate::Server::pushed_counters`]).
+    pub(crate) pushed: Arc<crate::tokenizer_manager::channel::PushedCounters>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// Where the workers' panics are recorded, for health to read.
+    thread_panics: Arc<ThreadPanics>,
     /// The single shutdown sender.
     shutdown_tx: Mutex<Option<flume::Sender<()>>>,
-    /// Disconnects with `shutdown_tx`, ending a [`Runtime::wait_startup_failure`].
+    /// Disconnects with `shutdown_tx`, ending a [`Runtime::wait_fatal_failure`].
     shutdown_rx: flume::Receiver<()>,
-    /// The error of a failed startup warmup, sent at most once.
-    startup_failure_rx: flume::Receiver<String>,
+    /// A fatal failure (see [`Runtime::wait_fatal_failure`]); the first one
+    /// is kept.
+    fatal_failure_rx: flume::Receiver<String>,
     /// Set once the API listeners have closed and the drain's end is no
     /// longer held (see [`Runtime::hold_drain_end`]).
     listeners_closed: Arc<AtomicBool>,
@@ -134,7 +146,7 @@ impl Runtime {
         workers: usize,
     ) -> Result<(), String> {
         let ctx = Arc::new(
-            crate::multi_modality::worker::MmContext::new(spec)?
+            crate::multi_modality::worker::MmContext::new(spec, self.mm_wiring.tokenizer.clone())?
                 .with_limits(self.mm_wiring.limits.clone()),
         );
         self.spawn_mm_pool(workers, ctx);
@@ -161,46 +173,78 @@ impl Runtime {
     /// (`mm-publisher-{i}`, see `MmProcessor::feature_publishers`), likewise
     /// unpinned.
     fn spawn_mm_pool(&self, workers: usize, ctx: Arc<crate::multi_modality::worker::MmContext>) {
-        use crate::multi_modality::worker::{MmPublisher, MmWorker};
+        use crate::multi_modality::worker::{
+            MM_PUBLISHER_POOL, MM_WORKER_POOL, MmPublisher, MmWorker, OffloadLane,
+        };
         if !self.core.set_mm_processor(ctx.processor.clone()) {
-            tracing::warn!("MM workers started again; admission keeps the first processor");
+            tracing::warn!("MM workers started again; keeping the first pool");
+            return;
         }
         let workers = workers.max(1);
+        // The installed processor's limit, which admission also reads.
+        let offload = self.core.mm_offload_limit().map(|limit| {
+            OffloadLane::new(
+                self.mm_wiring.runtime.clone(),
+                limit.min(self.mm_wiring.stage_channel_cap).max(1),
+            )
+        });
         let mut threads = self.threads.lock().unwrap();
         let publishers = ctx.processor.feature_publishers();
         let publish_tx = (publishers > 0).then(|| {
             // A worker hands a request on without waiting unless each
             // worker's last one still waits for a publisher.
             let (publish_tx, publish_rx) = flume::bounded(workers);
-            spawn_pool("mm-publisher", None, publishers, &mut threads, |_| {
-                MmPublisher::new(
-                    publish_rx.clone(),
-                    self.mm_wiring.tm_tx.clone(),
-                    ctx.clone(),
-                )
-            });
+            spawn_pool(
+                MM_PUBLISHER_POOL,
+                None,
+                publishers,
+                &self.thread_panics,
+                &mut threads,
+                |_| {
+                    MmPublisher::new(
+                        publish_rx.clone(),
+                        self.mm_wiring.tm_tx.clone(),
+                        ctx.clone(),
+                        self.thread_panics.clone(),
+                    )
+                },
+            );
             publish_tx
         });
-        spawn_pool("mm-worker", None, workers, &mut threads, |_| {
-            let worker = MmWorker::new(
-                self.mm_wiring.mm_rx.clone(),
-                self.mm_wiring.tm_tx.clone(),
-                ctx.clone(),
-            );
-            match &publish_tx {
-                Some(publish_tx) => worker.publishing_to(publish_tx.clone()),
-                None => worker,
-            }
-        });
+        spawn_pool(
+            MM_WORKER_POOL,
+            None,
+            workers,
+            &self.thread_panics,
+            &mut threads,
+            |_| {
+                let worker = MmWorker::new(
+                    self.mm_wiring.mm_rx.clone(),
+                    self.mm_wiring.tm_tx.clone(),
+                    ctx.clone(),
+                    self.thread_panics.clone(),
+                );
+                let worker = match &publish_tx {
+                    Some(publish_tx) => worker.publishing_to(publish_tx.clone()),
+                    None => worker,
+                };
+                match &offload {
+                    Some(lane) => worker.offloading(lane.clone()),
+                    None => worker,
+                }
+            },
+        );
     }
 
-    /// Block until the startup warmup fails, returning its error, or until
-    /// the runtime shuts down (`None`, whether the warmup succeeded, was
-    /// skipped, or never finished). The launching process takes the server
-    /// down on a failure, as Python's server does.
-    pub fn wait_startup_failure(&self) -> Option<String> {
+    /// Block until the server fails fatally, returning the error, or until
+    /// the runtime shuts down (`None`). A failure is a failed startup warmup,
+    /// or the panic of a stage the server cannot serve without (see
+    /// [`Runnable::FATAL_ON_PANIC`]). The launching process takes the server
+    /// down on a failure, as Python's server does after a failed warmup or a
+    /// crashed scheduler.
+    pub fn wait_fatal_failure(&self) -> Option<String> {
         flume::Selector::new()
-            .recv(&self.startup_failure_rx, |failure| failure.ok())
+            .recv(&self.fatal_failure_rx, |failure| failure.ok())
             .recv(&self.shutdown_rx, |_| None)
             .wait()
     }
@@ -363,8 +407,12 @@ fn notify_drained(name: &str) {
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
-    let (startup_failure_tx, startup_failure_rx) = flume::bounded::<String>(1);
+    let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
     let mut threads = Vec::new();
+    let panics = Arc::new(ThreadPanics::new(
+        cfg.server_args.metrics.as_ref(),
+        Some(fatal_failure_tx.clone()),
+    ));
     let cpus = frontend_cpu_set(&cfg);
     // Validated before anything is spawned, so a bad bucket list fails startup
     // cleanly.
@@ -379,6 +427,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
         to_scheduler(cfg.rust_server_args.to_scheduler_cap);
+    // Intake's generation push count, which `/v1/loads` reports against the
+    // scheduler's snapshot.
+    let pushed = to_scheduler_tx.pushed();
     let (from_scheduler_tx, from_scheduler_rx): (FromSchedulerTx, FromSchedulerRx) =
         from_scheduler(cfg.rust_server_args.from_scheduler_cap);
 
@@ -388,9 +439,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let (tokenizer_tx, tokenizer_rx) =
         flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
     // Encoding → MM worker pool. Bounded like the other stage edges so a slow
-    // pool back-pressures instead of buffering unboundedly.
-    let (mm_worker_tx, mm_worker_rx) =
-        flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
+    // pool back-pressures instead of buffering unboundedly; its own bound
+    // when `SGLANG_MM_QUEUE_CAPACITY` sets one.
+    let (mm_worker_tx, mm_worker_rx) = flume::bounded::<crate::message::request::Request>(
+        cfg.server_args
+            .mm_queue_capacity_or(cfg.rust_server_args.stage_channel_cap),
+    );
     let detokenizer_worker_num = cfg.server_args.detokenizer_worker_num;
     let mut detokenizer_tx = Vec::with_capacity(detokenizer_worker_num);
     let mut detokenizer_rx = Vec::with_capacity(detokenizer_worker_num);
@@ -432,6 +486,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // `skip_tokenizer_init`.
         (!cfg.server_args.tokenizer_path.is_empty()).then_some(&*cfg.server_args.tokenizer_path),
         cfg.server_args.revision.as_deref(),
+        &cfg.server_args.tokenizer_backend,
         skip_tokenizer_init,
     )?
     .map(Arc::new);
@@ -450,6 +505,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         ),
         None => detokenizer::DetokenizerBackend::Skip,
     };
+    let mm_tokenizer = tokenizer.clone();
 
     // The potentially slow/fallible tokenizer load above happens before the
     // ports become visible. Own both sockets before starting any worker or
@@ -474,7 +530,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // owned `detok_rx` Vec is moved out element-by-element via the iterator.
         let count = detokenizer_rx.len();
         let mut detokenizer_rxs = detokenizer_rx.into_iter();
-        spawn_pool("detokenizer", cpus, count, &mut threads, |i| {
+        spawn_pool("detokenizer", cpus, count, &panics, &mut threads, |i| {
             detokenizer::DetokenizerWorker::new(
                 i,
                 detokenizer_rxs.next().unwrap(),
@@ -493,15 +549,17 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // Workers share the MPMC inbox (`tok_rx`) and the read-only backend, so
         // each gets a cheap clone of both.
         spawn_pool(
-            "tokenizer",
+            tokenizer::TOKENIZER_POOL,
             cpus,
             cfg.server_args.tokenizer_worker_num,
+            &panics,
             &mut threads,
             |_i| {
                 tokenizer::TokenizerWorker::new(
                     tokenizer_rx.clone(),
                     tok_manager_tx.clone(),
                     tokenizer.clone(),
+                    panics.clone(),
                 )
             },
         );
@@ -519,7 +577,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let mut from_scheduler_rx = Some(from_scheduler_rx); // moved into the single worker
         let activity = response_activity.clone();
         let shutdown_rx = shutdown_rx.clone();
-        spawn_pool("from-scheduler", cpus, 1, &mut threads, |_| {
+        spawn_pool("from-scheduler", cpus, 1, &panics, &mut threads, |_| {
             tokenizer_manager::from_scheduler::Dispatcher::new(
                 from_scheduler_rx.take().unwrap(),
                 senders.clone(),
@@ -528,6 +586,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             )
         });
     }
+
+    let local_mm =
+        cfg.server_args.model_is_multimodal() && !cfg.server_args.external_encoder_handoff;
 
     // --- TokenizerManager to_scheduler loop ---
     {
@@ -541,12 +602,13 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // tokenizer/detok pools — lifts that ceiling.
         let limits = tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args);
         let mm = tokenizer_manager::to_scheduler::MmDispatch {
-            enabled: cfg.server_args.model_is_multimodal(),
+            enabled: local_mm,
             tx: mm_worker_tx,
         };
+        let family_high_water = cfg.server_args.mm_family_admission_high_water;
         let mut parts = Some((tok_manager_rx, to_scheduler_tx)); // moved into the single worker
         let shutdown_rx = shutdown_rx.clone();
-        spawn_pool("to-scheduler", cpus, 1, &mut threads, |_| {
+        spawn_pool("to-scheduler", cpus, 1, &panics, &mut threads, |_| {
             let (tok_manager_rx, to_scheduler_tx) = parts.take().unwrap();
             tokenizer_manager::to_scheduler::Intake::new(
                 tok_manager_rx,
@@ -557,6 +619,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 mm.clone(),
                 shutdown_rx.clone(),
             )
+            .with_family_admission(family_high_water)
         });
     }
 
@@ -568,10 +631,11 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         crate::api_server::handlers::CoreConfig {
             response_capacity: cfg.rust_server_args.stage_channel_cap,
             response_activity: response_activity.clone(),
+            thread_panics: panics.clone(),
             startup_ready: cfg.server_args.skip_server_warmup,
             is_disaggregation: cfg.server_args.is_disaggregation(),
             mm_limits: cfg.server_args.limit_mm_data_per_request.clone(),
-            multimodal: cfg.server_args.model_is_multimodal(),
+            multimodal: local_mm,
             peer_endpoints: crate::api_server::core::peer_endpoints(
                 &cfg.server_args.deployment_info,
                 cfg.server_args.deployment_info.dp_rank.unwrap_or(0),
@@ -586,11 +650,21 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
+    core.set_pushed_counters(pushed.clone());
     if cfg.server_args.custom_warmups_pending {
         core.hold_for_custom_warmups();
     }
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
+    // Built here, so the MM pool can run offload futures on it; its worker
+    // and blocking threads pin on start.
+    let api_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.rust_server_args.http_api_worker_num)
+        .enable_all()
+        .on_thread_start(move || pin_current(cpus.as_ref()))
+        .build()
+        .expect("build api runtime");
+    let api_handle = api_runtime.handle().clone();
     let listeners_closed = Arc::new(AtomicBool::new(false));
     let own_listeners_closed = Arc::new(AtomicBool::new(false));
     let drain_end_gate = Arc::new(DrainEndGate::default());
@@ -621,15 +695,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
             .spawn(move || {
-                // This thread runs `block_on` (the listeners' accept loops);
-                // the runtime's worker and blocking threads pin on start.
+                // This thread runs `block_on` (the listeners' accept loops).
                 pin_current(cpus.as_ref());
-                let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder
-                    .worker_threads(cfg.rust_server_args.http_api_worker_num)
-                    .enable_all()
-                    .on_thread_start(move || pin_current(cpus.as_ref()));
-                let rt = builder.build().expect("build api runtime");
+                let rt = api_runtime;
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
@@ -638,15 +706,31 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         cfg.rust_server_args.metrics_listener,
                         http_layer,
                         cfg.generate_hook.clone(),
+                        cfg.generate_body_hook.clone(),
+                        cfg.keep_received_body,
                         shutdown_rx.clone(),
-                        startup_failure_tx,
+                        fatal_failure_tx,
                         hicache_manager,
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
+                        let kv_event_relay = cfg
+                            .server_args
+                            .deployment_info
+                            .kv_event_relay
+                            .as_ref()
+                            .map(|relay| {
+                                api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
+                            });
                         tokio::join!(
                             http,
-                            api_server::grpc::app::serve(listener, service, core, shutdown_rx)
+                            api_server::grpc::app::serve(
+                                listener,
+                                service,
+                                kv_event_relay,
+                                core,
+                                shutdown_rx
+                            )
                         );
                     } else {
                         http.await;
@@ -693,12 +777,17 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             mm_rx: mm_worker_rx,
             tm_tx: tok_manager_tx,
             limits: tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args),
+            tokenizer: mm_tokenizer,
+            runtime: api_handle,
+            stage_channel_cap: cfg.rust_server_args.stage_channel_cap,
         },
         core,
+        pushed,
         threads: Mutex::new(threads),
+        thread_panics: panics,
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         shutdown_rx,
-        startup_failure_rx,
+        fatal_failure_rx,
         listeners_closed,
         own_listeners_closed,
         drain_end_gate,
@@ -737,9 +826,11 @@ mod tests {
             },
             server_args: Arc::new(test_server_args()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         }
     }
 
@@ -1256,6 +1347,62 @@ mod tests {
         rt.request_shutdown();
     }
 
+    /// A graceful drain ends the open `SubscribeKvEvents` streams, which never
+    /// end by themselves, instead of waiting out the graceful-close timeout.
+    #[test]
+    fn grpc_drain_ends_kv_event_streams() {
+        use sglang_api_types::api::v1::kv_events_client::KvEventsClient;
+        use std::time::Duration;
+
+        use crate::message::config::{DeploymentInfo, KvEventRelaySource};
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            deployment_info: DeploymentInfo {
+                // No publisher binds it: the stream stays open and idle.
+                kv_event_relay: Some(KvEventRelaySource {
+                    endpoint: format!("ipc:///tmp/sglang-test-{}", uuid::Uuid::new_v4()),
+                    block_size: 1,
+                }),
+                ..Default::default()
+            },
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        // Multi-threaded, as in `grpc_drains_with_http`.
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stream = client_runtime.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect("connect gRPC client");
+            KvEventsClient::new(channel)
+                .subscribe_kv_events(proto::SubscribeKvEventsRequest {})
+                .await
+                .expect("SubscribeKvEvents RPC")
+                .into_inner()
+        });
+
+        rt.begin_drain(false);
+        let status = client_runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), stream.message()).await
+            })
+            .expect("the drain left the KV event stream open")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        wait_drain_complete(&rt);
+        drop(stream);
+        rt.request_shutdown();
+    }
+
     /// Regression: `request_shutdown` must actually stop the API server — it joins
     /// the api thread once the listener closes, so the port stops accepting.
     /// (Previously it set an unread flag and the port kept accepting.)
@@ -1276,9 +1423,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1427,9 +1576,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1486,6 +1637,110 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// When `--metrics-server-port` runs the Python parent metrics listener,
+    /// `MetricsConfig::mount_metrics_route` is `false`: the offset-0 Rust
+    /// listener stops mounting `/metrics` (404) while still flushing frontend
+    /// samples into `PROMETHEUS_MULTIPROC_DIR`.
+    #[test]
+    fn mount_metrics_route_toggle_gates_base_listener_and_keeps_flushing() {
+        use std::io::{Read, Write};
+
+        use crate::message::config::{MetricsConfig, should_mount_metrics_listener};
+
+        // Exercise the exact `lib.rs` listener-gating helper directly.
+        let probe_dir = std::env::temp_dir();
+        let default_cfg = MetricsConfig::for_dir(&probe_dir);
+        assert!(default_cfg.mount_metrics_route);
+        let disabled_cfg = MetricsConfig {
+            mount_metrics_route: false,
+            ..MetricsConfig::for_dir(&probe_dir)
+        };
+        assert!(should_mount_metrics_listener(None, Some(&default_cfg)));
+        assert!(should_mount_metrics_listener(Some(0), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&default_cfg)));
+        assert!(!should_mount_metrics_listener(None, Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(0), Some(&disabled_cfg)));
+        assert!(!should_mount_metrics_listener(Some(1), Some(&disabled_cfg)));
+        assert!(should_mount_metrics_listener(None, None));
+        assert!(!should_mount_metrics_listener(Some(1), None));
+
+        for (mount_metrics_route, expected) in [(true, "200"), (false, "404")] {
+            // Exclusively create a brand-new multiproc_dir per leg (never
+            // pre-clean an existing path) so each leg owns an empty directory.
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            let dir = (0u64..1000)
+                .find_map(|attempt| {
+                    let candidate = base.join(format!(
+                        "runtime-mount-metrics-route-{pid}-{mount_metrics_route}-{attempt}"
+                    ));
+                    match std::fs::create_dir(&candidate) {
+                        Ok(()) => Some(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                        Err(err) => panic!(
+                            "failed to create isolated multiproc dir {}: {err}",
+                            candidate.display()
+                        ),
+                    }
+                })
+                .expect("exhausted unique multiproc dir attempts");
+
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let metrics_cfg = MetricsConfig {
+                mount_metrics_route,
+                ..MetricsConfig::for_dir(&dir)
+            };
+            cfg.rust_server_args.metrics_listener =
+                should_mount_metrics_listener(None, Some(&metrics_cfg));
+            cfg.server_args = Arc::new(ServerArgs {
+                metrics: Some(metrics_cfg),
+                ..test_server_args()
+            });
+            let rt = start(cfg, None).expect("start runtime");
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.write_all(b"GET /metrics HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            conn.read_to_string(&mut response).unwrap();
+            if !mount_metrics_route {
+                // Verify the periodic frontend flush task writes fresh `.db` files
+                // into this leg's empty `multiproc_dir` even without `/metrics`.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut wrote_nonempty_db = false;
+                while std::time::Instant::now() < deadline {
+                    if std::fs::read_dir(&dir)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .any(|e| {
+                            e.path().extension().and_then(|s| s.to_str()) == Some("db")
+                                && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                        })
+                    {
+                        wrote_nonempty_db = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert!(
+                    wrote_nonempty_db,
+                    "expected periodic frontend flush to write non-empty .db file under {}",
+                    dir.display()
+                );
+            }
+            rt.request_shutdown();
+            let status = response.split(' ').nth(1).unwrap_or_default();
+            assert_eq!(
+                status, expected,
+                "mount_metrics_route={mount_metrics_route}"
+            );
+            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
     /// Regression: a >2MB body must reach the JSON layer and fail on its
     /// *content* (unknown field → 4xx), never on size (413).
     #[test]
@@ -1505,9 +1760,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1616,6 +1873,320 @@ mod tests {
                     "{response}"
                 );
             }
+            rt.request_shutdown();
+        }
+    }
+
+    /// Hold the sole worker or the sole offload permit while exercising the
+    /// actual native HTTP error path. Only the former fills the MM FIFO.
+    #[test]
+    fn mm_capacity_refusals_name_the_resource_on_http_and_in_process() {
+        use crate::{
+            GenerateRequest, MediaError, MmData, MmItem, MmProcessOutput, MmProcessor,
+            OffloadFuture, OffloadRequest, TokenIds,
+        };
+        use std::time::{Duration, Instant};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        struct Gated {
+            offload: bool,
+            started: flume::Sender<()>,
+            release: flume::Receiver<()>,
+        }
+        impl MmProcessor for Gated {
+            fn process(&self, _: TokenIds, _: MmData) -> Result<MmProcessOutput, MediaError> {
+                self.started.send(()).unwrap();
+                self.release.recv_timeout(WAIT).unwrap();
+                Err(MediaError::Client("gate released".into()))
+            }
+
+            fn offload_limit(&self) -> Option<usize> {
+                self.offload.then_some(1)
+            }
+
+            fn offload(&self, _: OffloadRequest<'_>) -> Result<Option<OffloadFuture>, MediaError> {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                Ok(Some(Box::pin(async move {
+                    // Reaching the future proves the worker took its permit.
+                    started.send(()).unwrap();
+                    let _ = tokio::time::timeout(WAIT, release.recv_async()).await;
+                    Err(MediaError::Client("gate released".into()))
+                })))
+            }
+        }
+
+        for (offload, shed, code, message) in [
+            (false, false, 503, "to_scheduler channel full"),
+            (false, true, 429, "mm queue full"),
+            (true, true, 429, "mm offload permits exhausted"),
+            (true, false, 503, "to_scheduler channel full"),
+        ] {
+            let (addr, _) = free_loopback_addrs();
+            let mut cfg = test_config(addr, None);
+            let args = Arc::make_mut(&mut cfg.server_args);
+            args.model_config.is_multimodal = true;
+            args.mm_queue_capacity = 1;
+            args.mm_queue_full_shed = shed;
+            let rt = start(cfg, None).expect("start runtime");
+            let (started, busy) = flume::unbounded();
+            let (unblock, release) = flume::unbounded();
+            rt.start_mm_workers_with_processor(
+                Arc::new(Gated {
+                    offload,
+                    started,
+                    release,
+                }),
+                1,
+                false,
+            );
+            let post = |stream: bool| {
+                send_http(
+                    addr,
+                    "POST",
+                    "/generate",
+                    &format!(
+                        r#"{{"input_ids":[1,2,3],"image_data":"data:image/png;base64,AAAA","stream":{stream}}}"#
+                    ),
+                )
+            };
+            let active = post(false);
+            busy.recv_timeout(WAIT)
+                .expect("first request holds capacity");
+            let queued = (!offload).then(|| {
+                let queued = post(false);
+                let deadline = Instant::now() + WAIT;
+                while !rt.mm_wiring.mm_rx.is_full() {
+                    assert!(Instant::now() < deadline, "MM queue never filled");
+                    std::thread::yield_now();
+                }
+                queued
+            });
+            for stream in [false, true] {
+                let response = read_response(post(stream));
+                let status = if stream { 200 } else { code };
+                assert!(
+                    response.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{response}"
+                );
+                if stream {
+                    assert!(
+                        response.contains("data:") && response.contains("[DONE]"),
+                        "{response}"
+                    );
+                }
+                assert!(
+                    response.contains(&format!(r#""code":{code}"#)),
+                    "{response}"
+                );
+                assert!(
+                    response.contains(&format!(r#""message":"{message}""#)),
+                    "{response}"
+                );
+            }
+            if !offload {
+                let request = GenerateRequest {
+                    input_ids: Some(vec![1, 2, 3]),
+                    mm: Some(Box::new(MmData {
+                        image_data: vec![MmItem::Source("data:image/png;base64,AAAA".into())],
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                };
+                let error = rt
+                    .mm_wiring
+                    .runtime
+                    .block_on(async {
+                        tokio::time::timeout(WAIT, rt.core.process_multimodal(request))
+                            .await
+                            .unwrap()
+                    })
+                    .err()
+                    .expect("in-process MM also sees the full queue");
+                assert_eq!(error.http_status().as_u16(), code);
+                assert_eq!(error.to_string(), message);
+            }
+            for conn in std::iter::once(active).chain(queued) {
+                unblock.send(()).unwrap();
+                assert!(read_response(conn).contains("gate released"));
+            }
+            rt.request_shutdown();
+        }
+    }
+
+    /// A panic the only MM worker catches around one request fails only that
+    /// request: it is answered with a 500 at once, counted in the pool's
+    /// `request` series, and health stays 200. The worker goes on, so the
+    /// next request through it reaches the scheduler and completes, and a
+    /// drain is not held open.
+    #[test]
+    fn mm_request_panic_fails_only_that_request() {
+        use crate::multi_modality::encoded::MmEncodedEntry;
+        use crate::multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor};
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        /// Panics on its first request; an empty result after that.
+        #[derive(Default)]
+        struct PanicsOnce(AtomicBool);
+        impl MmProcessor for PanicsOnce {
+            fn process(
+                &self,
+                input_ids: crate::message::types::TokenIds,
+                _mm: crate::message::request::MmData,
+            ) -> Result<MmProcessOutput, MediaError> {
+                if !self.0.swap(true, Ordering::SeqCst) {
+                    panic!("injected MM worker panic");
+                }
+                Ok(MmProcessOutput {
+                    input_ids,
+                    result: MmEncodedEntry {
+                        items: Vec::new(),
+                        token_ids: None,
+                        mrope: None,
+                    },
+                    extension: None,
+                })
+            }
+        }
+        let panics = crate::api_server::core::ExtensionCounter::register(
+            "sglang:frontend_thread_panics_total",
+            "",
+        );
+        let series = |kind| [("thread_pool", "mm-worker"), ("kind", kind)];
+
+        let (addr, _) = free_loopback_addrs();
+        let mut cfg = test_config(addr, None);
+        let mut server_args = test_server_args();
+        server_args.model_config.is_multimodal = true;
+        cfg.server_args = Arc::new(server_args);
+        let rt = start(cfg, None).expect("start runtime");
+        rt.start_mm_workers_with_processor(Arc::new(PanicsOnce::default()), 1, false);
+        let before = panics
+            .value(&series("request"))
+            .expect("series created at zero");
+        let deaths_before = panics.value(&series("thread_death"));
+        let stop = &AtomicBool::new(false);
+        let ring = &rt.from_scheduler_tx;
+        std::thread::scope(|scope| {
+            // Scheduler output keeps moving, so the deep probe passes unless
+            // health is failed. Bounded, so a failed assertion cannot hang.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            scope.spawn(move || {
+                while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    ring.push(crate::message::response::frame_health_ack());
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let health = read_response(send_http(addr, "GET", "/health", ""));
+            assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+            let generate = |rid: &str| {
+                format!(
+                    r#"{{"rid":"{rid}","input_ids":[1,2,3],"image_data":"data:image/png;base64,AAAA"}}"#
+                )
+            };
+            let started = Instant::now();
+            let response = read_response(send_http(addr, "POST", "/generate", &generate("bad")));
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(response.contains("panicked"), "{response}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            // Recorded before the 500 is sent.
+            assert_eq!(panics.value(&series("request")), Some(before + 1));
+            assert_eq!(panics.value(&series("thread_death")), deaths_before);
+
+            // The same worker serves the next request: it reaches the
+            // scheduler ring (behind the startup GC freeze and the probe).
+            let good = send_http(addr, "POST", "/generate", &generate("good"));
+            let rid = loop {
+                assert!(
+                    rt.to_scheduler_rx.wait(Duration::from_secs(5)),
+                    "the request after the panic never reached the scheduler"
+                );
+                let found = rt
+                    .to_scheduler_rx
+                    .drain(16)
+                    .into_iter()
+                    .find_map(|request| {
+                        let header = rmpv::decode::read_value(&mut &request.header[..]).ok()?;
+                        let rid = header.as_array()?.get(1)?.as_str()?;
+                        rid.starts_with("good").then(|| rid.to_owned())
+                    });
+                if let Some(rid) = found {
+                    break rid;
+                }
+            };
+            assert!(rt.from_scheduler_tx.push(terminal_token_frame(rid, &[7])));
+            let response = read_response(good);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+            assert!(
+                rt.fatal_failure_rx.is_empty(),
+                "a request panic is not fatal"
+            );
+            for path in ["/health", "/health_generate"] {
+                let response = read_response(send_http(addr, "GET", path, ""));
+                assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+
+        rt.begin_drain(false);
+        wait_drain_complete(&rt);
+        assert_eq!(
+            rt.core.drain_force_reason(),
+            None,
+            "the drain was not forced"
+        );
+        rt.request_shutdown();
+    }
+
+    /// A panic in a stage the server cannot serve without (intake, or the
+    /// scheduler-output dispatcher) is also a fatal failure naming the thread,
+    /// for the launching process to take the server down at once.
+    #[test]
+    fn singleton_stage_panic_is_a_fatal_failure() {
+        use crate::tokenizer_manager::from_scheduler::DISPATCH_TAG_TEST_PANIC;
+        use crate::tokenizer_manager::to_scheduler::TEST_PANIC_RID;
+        use std::time::{Duration, Instant};
+
+        let panics = crate::api_server::core::ExtensionCounter::register(
+            "sglang:frontend_thread_panics_total",
+            "",
+        );
+        for stage in ["to-scheduler", "from-scheduler"] {
+            let (addr, _) = free_loopback_addrs();
+            let rt = start(test_config(addr, None), None).expect("start runtime");
+            let series = [("thread_pool", stage), ("kind", "thread_death")];
+            let before = panics.value(&series).expect("series created at zero");
+            let _request = if stage == "to-scheduler" {
+                let body = format!(r#"{{"rid":"{TEST_PANIC_RID}","input_ids":[1]}}"#);
+                Some(send_http(addr, "POST", "/generate", &body))
+            } else {
+                let frame = bytes::Bytes::from_static(&[DISPATCH_TAG_TEST_PANIC]);
+                assert!(rt.from_scheduler_tx.push(frame));
+                None
+            };
+            let failure = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| rt.wait_fatal_failure());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !waiter.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !waiter.is_finished() {
+                    // Unblocks the wait: nothing was reported.
+                    rt.request_shutdown();
+                }
+                waiter.join().unwrap()
+            });
+            let failure = failure.unwrap_or_else(|| panic!("{stage}: no fatal failure"));
+            assert!(
+                failure.starts_with(&format!("frontend thread {stage}-0 panicked: injected")),
+                "{failure}"
+            );
+            assert_eq!(panics.value(&series), Some(before + 1), "{stage}");
+            let health = read_response(send_http(addr, "GET", "/health_generate", ""));
+            assert!(health.starts_with("HTTP/1.1 503"), "{stage}: {health}");
             rt.request_shutdown();
         }
     }
@@ -1914,9 +2485,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),
@@ -1964,7 +2537,7 @@ mod tests {
         );
     }
 
-    /// A startup warmup the scheduler fails reaches `wait_startup_failure`,
+    /// A startup warmup the scheduler fails reaches `wait_fatal_failure`,
     /// which the launching process turns into Python's teardown; the health
     /// endpoint never reports the server ready.
     #[test]
@@ -1978,7 +2551,7 @@ mod tests {
         let rt = start(cfg, None).expect("start runtime");
         fail_warmup(&rt);
         let failure = std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| rt.wait_startup_failure());
+            let waiter = scope.spawn(|| rt.wait_fatal_failure());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !waiter.is_finished() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2012,7 +2585,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         rt.request_shutdown();
-        assert_eq!(rt.wait_startup_failure(), None);
+        assert_eq!(rt.wait_fatal_failure(), None);
     }
 
     /// With `custom_warmups_pending`, the server is not serving and freezes no

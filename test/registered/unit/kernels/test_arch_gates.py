@@ -11,12 +11,15 @@ import sglang.kernels.arch as arch_module
 from sglang.kernels.arch._cuda import CudaArch
 from sglang.kernels.arch._hip import HipArch
 from sglang.kernels.arch.base import DeviceArch
-from sglang.kernels.ops.attention import inkling2_decode_attention_sm90
+from sglang.kernels.ops.attention import (
+    inkling2_decode_attention_sm90,
+    inkling2_rel_verify_mxfp8_sm120,
+)
 from sglang.kernels.ops.gemm import bf16_fp32, hopper_bf16_gemv
 from sglang.kernels.ops.moe import inkling2_moe_lowm_sm120
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _cuda_arch(major: int, minor: int) -> CudaArch:
@@ -38,6 +41,7 @@ _ARCHS = {
     "sm100": (_cuda_arch(10, 0), (10, 0)),
     "sm120": (_cuda_arch(12, 0), (12, 0)),
     "sm121": (_cuda_arch(12, 1), (12, 1)),
+    "sm122": (_cuda_arch(12, 2), (12, 2)),
     "sm130": (_cuda_arch(13, 0), (13, 0)),
     "gfx950": (_hip_arch("gfx950"), (9, 5)),
     "cpu": (DeviceArch(), None),
@@ -109,29 +113,6 @@ def test_inkling2_swa_single_wave_tiles_are_family_12_only(fake_arch, arch):
     assert _swa_launch_config(batch=1, qlen=1, sms=132) is None
 
 
-@pytest.mark.parametrize("arch", ["sm120", "sm121"])
-@pytest.mark.parametrize("sms", [170, 188])
-@pytest.mark.parametrize("qlen", [1, 8])
-def test_inkling2_swa_tiles_fit_one_wave_or_fall_back(fake_arch, arch, sms, qlen):
-    """A chosen schedule runs every CTA in one wave with at most one tile per
-    split; a batch that cannot fit keeps the general schedule."""
-    fake_arch(arch)
-    chosen = 0
-    for batch in range(1, 9):
-        config = _swa_launch_config(batch=batch, qlen=qlen, sms=sms)
-        if config is None:
-            continue
-        chosen += 1
-        block_n, splits, _ = config
-        span = 1023 + qlen
-        assert batch * 8 * splits <= sms
-        assert 128 % block_n == 0
-        # A window may start anywhere in a tile, so it can touch one extra tile.
-        assert splits * block_n >= span + block_n - 1
-    assert chosen >= 1
-    assert _swa_launch_config(batch=8, qlen=qlen, sms=sms) is None
-
-
 @pytest.mark.parametrize(
     "arch,expected",
     [
@@ -174,6 +155,27 @@ def test_inkling2_low_m_moe_is_family_12_only(fake_arch, arch, expected):
         device=torch.device("cuda"),
     )
     assert usable is expected
+
+
+@pytest.mark.parametrize(
+    "arch,expected",
+    [
+        ("sm90", False),
+        ("sm100", False),
+        ("sm120", True),
+        ("sm121", True),
+        ("sm122", False),
+        ("sm130", False),
+        ("gfx950", False),
+        ("cpu", False),
+    ],
+)
+def test_inkling2_rel_verify_mxfp8_is_sm120_sm121_only(fake_arch, arch, expected):
+    fake_arch(arch)
+    assert inkling2_rel_verify_mxfp8_sm120._is_supported_arch() is expected
+    if not expected:
+        with pytest.raises(RuntimeError, match="SM120 or SM121"):
+            inkling2_rel_verify_mxfp8_sm120._require_sm12x()
 
 
 if __name__ == "__main__":

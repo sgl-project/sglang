@@ -1,6 +1,6 @@
 """Group metadata fixtures for tests that do not initialize distributed groups."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 from sglang.srt.runtime_context import SpawnRanks, get_parallel
@@ -49,6 +49,42 @@ def publish(*args, **kwargs):
 def parallel_scope(**values):
     with get_parallel().override(**_group_metadata(values)) as parallel:
         yield parallel
+
+
+def _unsharded_layout():
+    return dict(
+        tp_size=1,
+        tp_rank=0,
+        tp_group=None,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        attn_tp_group=None,
+        attn_dp_size=1,
+        attn_dp_rank=0,
+        attn_cp_size=1,
+        attn_cp_rank=0,
+        moe_tp_size=1,
+        moe_tp_rank=0,
+        moe_ep_size=1,
+        moe_ep_rank=0,
+        moe_ep_group=None,
+        moe_dp_size=1,
+        moe_dp_rank=0,
+    )
+
+
+def loading_scope(changed):
+    """Optionally load with a different topology from the one used for construction."""
+    if not changed:
+        return nullcontext()
+    return parallel_scope(**_unsharded_layout())
+
+
+def loading_override(changed):
+    """Use the runtime override directly for loaders without group fixtures."""
+    if not changed:
+        return nullcontext()
+    return get_parallel().override(**_unsharded_layout())
 
 
 def rank_size(layer, *, kv=False):

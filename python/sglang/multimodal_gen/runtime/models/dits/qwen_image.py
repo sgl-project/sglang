@@ -1534,7 +1534,13 @@ class QwenImageTransformerBlock(nn.Module):
             not nunchaku_enabled
             and dim == 3072
             and capability is not None
-            and capability.major == 10
+            and (
+                capability.major == 10
+                or (
+                    current_platform.is_cuda()
+                    and (capability.major, capability.minor) == (12, 0)
+                )
+            )
         ):
             img_fc1 = self.img_mlp.net[0].proj
             txt_fc1 = self.txt_mlp.net[0].proj
@@ -1685,6 +1691,12 @@ class QwenImageTransformerBlock(nn.Module):
 
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         fc1 = mlp.net[0].proj
+        if x_bias is None and (
+            type(fc1) not in (ColumnParallelLinear, ReplicatedLinear)
+            or not isinstance(fc1.quant_method, ModelOptFp4LinearMethod)
+            or fc1.quant_method.quant_config.dynamic_input_scale
+        ):
+            return None
         result = try_fused_scale_residual_norm_scale_shift_nvfp4(
             residual,
             x,

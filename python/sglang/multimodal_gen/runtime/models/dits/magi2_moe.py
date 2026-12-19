@@ -7,6 +7,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.multimodal_gen.runtime.managers.forward_context import request_allows
+
 # gate * sigmoid(alpha * gate) * (up + 1), gate clamped above and up both ways;
 # swiglu_no_interleaved_with_alpha_and_limit in the Triton runner.
 SWIGLU7_ALPHA = 1.702
@@ -19,6 +21,34 @@ ROUTE_NORM_EPS = 1e-12
 # moe_align_block_size runs 1024 threads and writes prefix[num_experts], so more
 # than this takes an illegal memory access. Experts run in head chunks that fit.
 MAX_KERNEL_EXPERTS = 1023
+
+
+def _tensor_key(t):
+    # Inference tensors carry no version counter (and cannot be mutated in place).
+    try:
+        version = t._version
+    except RuntimeError:
+        version = 0
+    return (t.data_ptr(), version, tuple(t.shape))
+
+
+class DerivedWeight:
+    """A weight derived from parameters, owned by the module that uses it.
+
+    Rebuilt whenever a source parameter's storage or version changes (reload,
+    offload round trip, in-place update), so it can never outlive its source.
+    """
+
+    def __init__(self) -> None:
+        self._key = None
+        self._value = None
+
+    def get(self, build, *sources):
+        key = tuple(_tensor_key(t) for t in sources)
+        if key != self._key:
+            self._value = build()
+            self._key = key
+        return self._value
 
 
 class Magi2MultiHeadRouter(nn.Module):
@@ -52,6 +82,33 @@ class Magi2MultiHeadRouter(nn.Module):
             "expert_bias",
             torch.zeros(num_heads * num_experts, dtype=torch.float32),
             persistent=True,
+        )
+        # bf16x3 split of the fp32 gate for the fused CUDA router.
+        self._gate_bf16x3 = DerivedWeight()
+
+    def route_ranked(self, tokens: torch.Tensor):
+        """Fused CUDA routing that also histograms the experts for the grouped
+        GEMMs: ``(ids int32, weights, ranks, counts)``, or None where it does not
+        apply. The gate GEMM runs at fp32 precision on bf16x3 terms."""
+        if not (
+            tokens.is_cuda
+            and tokens.dtype == torch.bfloat16
+            and self.score_func == "sigmoid"
+        ):
+            return None
+        from sglang.kernels.ops.diffusion import magi2_route_tokens, magi2_split_bf16x3
+
+        gate3 = self._gate_bf16x3.get(lambda: magi2_split_bf16x3(self.gate), self.gate)
+        return magi2_route_tokens(
+            tokens,
+            gate3,
+            self.expert_bias,
+            self.top_k,
+            self.route_scale,
+            self.route_norm,
+            ROUTE_NORM_EPS,
+            torch.int32,
+            with_ranks=True,
         )
 
     def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -214,6 +271,24 @@ class Magi2MultiHeadExperts(nn.Module):
             out[:, start:stop] = chunk.view(num_tokens, stop - start, self.head_dim)
         return out.reshape(-1, self.head_dim)
 
+    def forward_ranked(self, tokens, topk_ids, topk_weights, ranks, counts):
+        """All local heads in one call on ids from ``route_ranked``: its histogram
+        replaces the align sort, so there is no expert-count limit and no head
+        chunking."""
+        from sglang.kernels.ops.diffusion import magi2_moe_bf16_ranked
+
+        return magi2_moe_bf16_ranked(
+            tokens.contiguous().bfloat16(),
+            topk_ids,
+            ranks,
+            counts,
+            topk_weights,
+            self.w13_weight.bfloat16(),
+            self.w2.bfloat16(),
+            SWIGLU7_ALPHA,
+            SWIGLU7_LIMIT,
+        ).type_as(tokens)
+
 
 class Magi2MultiHeadMoE(nn.Module):
     """A rank owns a contiguous run of whole heads, keeping top-k rank-local so no expert score crosses a rank."""
@@ -273,11 +348,35 @@ class Magi2MultiHeadMoE(nn.Module):
         num_tokens = hidden_states.shape[0]
 
         owned = self._gather_owned_heads(hidden_states)
-        topk_ids, topk_weights = self.router(owned)
         flat = owned.reshape(-1, self.head_dim)
-        out = self.experts(flat, topk_ids, topk_weights)
+        out = self._ranked_moe(owned, flat)
+        if out is None:
+            topk_ids, topk_weights = self.router(owned)
+            out = self.experts(flat, topk_ids, topk_weights)
         out = out.view(owned.shape[0], self.local_num_heads, self.head_dim)
         return self._scatter_owned_heads(out, num_tokens=num_tokens)
+
+    # Opaque to dynamo, like the experts: the router histogram is an atomic side
+    # output consumed by the expert sort.
+    @torch._dynamo.disable()
+    def _ranked_moe(
+        self, owned: torch.Tensor, flat: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Fused routing and grouped expert GEMMs, or None for the unfused path.
+        Same math in bf16 with fp32 accumulation, but not the summation order of
+        ``fused_experts``, so only requests that allow lossless run it."""
+        if not (owned.is_cuda and request_allows("lossless")):
+            return None
+        from sglang.kernels.ops.diffusion import magi2_moe_ranked_supported
+
+        if not magi2_moe_ranked_supported(
+            owned.device, self.head_dim, self.experts.intermediate_size
+        ):
+            return None
+        routed = self.router.route_ranked(owned)
+        if routed is None:
+            return None
+        return self.experts.forward_ranked(flat, *routed)
 
     def _gather_owned_heads(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Trade the sequence shard for a head shard, giving ``[num_tokens * ep_size, local_num_heads, head_dim]``."""

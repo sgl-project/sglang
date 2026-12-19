@@ -15,8 +15,8 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
+import math
 import os
 import platform
 import re
@@ -26,8 +26,9 @@ from contextlib import contextmanager
 from ctypes import byref
 from functools import lru_cache
 from importlib.util import find_spec
-from typing import Any, Iterator, List, Optional, Tuple
+from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
+import msgspec
 import psutil
 import torch
 
@@ -47,6 +48,7 @@ __all__ = [
     "is_xpu",
     "register_xpu_device_properties_for_dynamo",
     "is_npu",
+    "is_mlu",
     "is_host_cpu_x86",
     "is_host_cpu_arm64",
     "is_cpu",
@@ -80,6 +82,8 @@ __all__ = [
     "async_h2d_stack",
     "async_h2d_tensor",
     "async_d2h",
+    "MappedHostTensor",
+    "allocate_mapped_host_tensor",
     "get_dispatch_device_backend",
     "get_device_module",
     "create_device_stream",
@@ -216,9 +220,7 @@ def is_host_cpu_arm64() -> bool:
 
 @lru_cache(maxsize=1)
 def is_cpu() -> bool:
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") != "1":
-        return False
-    return is_host_cpu_x86() or is_host_cpu_arm64()
+    return current_platform.is_cpu()
 
 
 @lru_cache(maxsize=1)
@@ -239,7 +241,27 @@ def is_mps() -> bool:
 
 @lru_cache(maxsize=1)
 def is_sail() -> bool:
-    return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
+    return (
+        torch.version.hip is None
+        and torch.cuda.is_available()
+        and "ZW" in torch.cuda.get_device_name()
+    )
+
+
+def tensor_from_pointer(
+    pointer: int,
+    nbytes: int,
+    *,
+    shape=None,
+    dtype: torch.dtype = torch.uint8,
+    device_id: int,
+) -> torch.Tensor:
+    """Use non-owning storage; the caller controls the underlying pages' lifetime."""
+    device = current_platform.get_device(device_id)
+    storage = torch._C._construct_storage_from_data_pointer(pointer, device, nbytes)
+    if shape is None:
+        shape = (nbytes,)
+    return torch.empty(0, dtype=dtype, device=device).set_(storage, 0, shape)
 
 
 def is_float4_e2m1fn_x2(dtype) -> bool:
@@ -296,6 +318,15 @@ def is_blackwell_supported() -> bool:
 
 
 is_blackwell = is_blackwell_supported
+
+
+@lru_cache(maxsize=1)
+def is_integrated_gpu() -> bool:
+    """True when the GPU's memory is host memory (GB10 / DGX Spark). A
+    Grace-coupled discrete GPU (GH200, GB200) reports False."""
+    if not is_cuda():
+        return False
+    return bool(torch.cuda.get_device_properties(0).is_integrated)
 
 
 @lru_cache(maxsize=1)
@@ -390,14 +421,13 @@ def xpu_has_xmx_support():
 
 
 @lru_cache(maxsize=1)
-def is_flashinfer_available():
-    """
-    Check whether flashinfer is available.
-    As of Oct. 6, 2024, it is only available on NVIDIA GPUs.
-    """
-    if not get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true"):
-        return False
-    return importlib.util.find_spec("flashinfer") is not None and is_cuda()
+def is_flashinfer_available() -> bool:
+    """Check whether FlashInfer is enabled, supported, and installed."""
+    return (
+        get_bool_env_var("SGLANG_IS_FLASHINFER_AVAILABLE", default="true")
+        and current_platform.capabilities.supports_flashinfer
+        and find_spec("flashinfer") is not None
+    )
 
 
 def is_nvidia_cublas_version_ge_12_9():
@@ -490,9 +520,11 @@ def get_available_gpu_memory(
 
         if empty_cache:
             empty_device_cache(torch.xpu)
-        used_memory = torch.xpu.memory_allocated(gpu_id)
-        total_gpu_memory = torch.xpu.get_device_properties(gpu_id).total_memory
-        free_gpu_memory = total_gpu_memory - used_memory
+        from sglang.srt.platforms.xpu import query_xpu_memory_info
+
+        free_gpu_memory, total_gpu_memory = query_xpu_memory_info(gpu_id)
+        allocator_free = max(0, total_gpu_memory - torch.xpu.memory_reserved(gpu_id))
+        free_gpu_memory = min(free_gpu_memory, allocator_free)
 
     elif device == "hpu":
         num_gpus = torch.hpu.device_count()
@@ -658,6 +690,74 @@ def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
     return host
 
 
+class _MappedHostOwner:
+    def __init__(self, host: torch.Tensor):
+        # PyTorch retains this owner, keeping the host allocation pinned for all views.
+        self.host = host
+        self.__cuda_array_interface__ = {
+            "shape": (host.numel() * host.element_size(),),
+            "typestr": "|u1",
+            "data": (host.data_ptr(), False),
+            "version": 3,
+        }
+
+
+class MappedHostTensor(msgspec.Struct, frozen=True):
+    """Aliased CPU (``host``) and CUDA (``device``) views over one pinned host buffer.
+
+    Writes should go through ``host`` to avoid device-to-device copies on ``device``.
+    """
+
+    host: torch.Tensor
+    device: torch.Tensor
+
+
+def allocate_mapped_host_tensor(
+    shape: Sequence[int],
+    *,
+    dtype: torch.dtype,
+    device: torch.device | str | None = None,
+    zero: bool = False,
+    context: str = "",
+) -> MappedHostTensor:
+    """Allocate pinned host memory and return aliased CPU and CUDA views."""
+    shape_tuple = tuple(shape)
+    if any(dim < 0 for dim in shape_tuple):
+        raise ValueError(
+            f"Mapped host tensor shape must be non-negative, got {shape_tuple!r}."
+        )
+    target_device = (
+        torch.get_default_device() if device is None else torch.device(device)
+    )
+    num_bytes = math.prod(shape_tuple) * dtype.itemsize
+    prefix = f" ({context})" if context else ""
+    location = (
+        f"Mapped host tensor{prefix} "
+        f"(device={target_device}, "
+        f"requested={num_bytes / 2**30:.2f} GiB / {num_bytes} bytes)"
+    )
+    if target_device.type != "cuda":
+        raise ValueError(f"{location}: requires a CUDA device, got {target_device}.")
+    try:
+        # Allocation may run under a default CUDA device (e.g. model init).
+        raw_host = torch.empty(
+            num_bytes, dtype=torch.uint8, device="cpu", pin_memory=True
+        )
+        if zero:
+            raw_host.zero_()
+        host = raw_host.view(dtype).view(shape_tuple)
+        with torch.cuda.device(target_device):
+            raw_device = torch.as_tensor(_MappedHostOwner(host), device=target_device)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"{location}: allocation or CUDA mapping failed: {exc}"
+        ) from exc
+    device_view = raw_device.view(dtype).view(shape_tuple)
+    if device_view.data_ptr() != host.data_ptr() or not device_view.is_cuda:
+        raise RuntimeError(f"{location}: device view did not alias the host memory")
+    return MappedHostTensor(host=host, device=device_view)
+
+
 def get_dispatch_device_backend():
     if is_cuda_alike():
         dispatch_key = "CUDA"
@@ -760,8 +860,8 @@ def get_amdgpu_memory_capacity():
         )
 
 
-def _get_device_sm_via_nvml() -> Optional[int]:
-    # Compute capability of torch device 0, read while torch.cuda stays
+def _get_device_sm_via_nvml(device_id: int = 0) -> Optional[int]:
+    # Compute capability of the torch device, read while torch.cuda stays
     # uninitialized; None when NVML cannot answer and the caller falls back.
     try:
         import pynvml
@@ -778,11 +878,12 @@ def _get_device_sm_via_nvml() -> Optional[int]:
         )
         return None
     try:
-        idx = getter(0)
+        idx = getter(device_id)
     except Exception:
         logger.debug(
-            "get_device_sm: torch.cuda._get_nvml_device_index(0) failed, "
+            "get_device_sm: torch.cuda._get_nvml_device_index(%s) failed, "
             "using torch.cuda",
+            device_id,
             exc_info=True,
         )
         return None
@@ -801,15 +902,54 @@ def _get_device_sm_via_nvml() -> Optional[int]:
         return None
 
 
-def get_device_sm():
+def local_worker_gpu_id(
+    base_gpu_id: int,
+    gpu_id_step: int,
+    tp_size_per_node: int,
+    tp_rank: int,
+    pp_rank: int = 0,
+    pp_size_per_node: int = 1,
+    dp_gpu_offset: int = 0,
+) -> int:
+    return (
+        base_gpu_id
+        + dp_gpu_offset
+        + ((pp_rank % pp_size_per_node) * tp_size_per_node)
+        + (tp_rank % tp_size_per_node) * gpu_id_step
+    )
+
+
+def local_worker_rank_ranges(
+    nnodes: int, node_rank: int, pp_size: int, tp_size: int
+) -> Tuple[range, range, int, int]:
+    """The PP and TP ranks the launcher places on `node_rank`, as
+    (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node)."""
+    pp_size_per_node = max(pp_size // nnodes, 1)
+    nnodes_per_pp_rank = max(nnodes // pp_size, 1)
+    pp_rank_range = range(
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank),
+        pp_size_per_node * (node_rank // nnodes_per_pp_rank + 1),
+    )
+
+    nnodes_per_tp_group = nnodes_per_pp_rank
+    tp_size_per_node = tp_size // nnodes_per_tp_group
+    tp_rank_range = range(
+        tp_size_per_node * (node_rank % nnodes_per_tp_group),
+        tp_size_per_node * (node_rank % nnodes_per_tp_group + 1),
+    )
+
+    return pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node
+
+
+def get_device_sm(device_id: Optional[int] = None):
     if torch.cuda.is_available() or is_musa():
         # Called at import time (e.g. by the DeepGEMM configurer): initializing
         # torch.cuda here would create a context and poison fork() startup.
         if not is_musa() and not torch.cuda.is_initialized():
-            sm = _get_device_sm_via_nvml()
+            sm = _get_device_sm_via_nvml(0 if device_id is None else device_id)
             if sm is not None:
                 return sm
-        major, minor = torch.cuda.get_device_capability()
+        major, minor = torch.cuda.get_device_capability(device_id)
         return major * 10 + minor
     return 0
 
@@ -1117,6 +1257,9 @@ def is_mnnvl_fabric_device() -> bool:
     by NVML: the GPU has completed NVLink fabric registration."""
     if not (hasattr(torch, "cuda") and torch.cuda.is_available()):
         return False
+    if is_sail():
+        # SAIL is a fabric candidate device; PCCL decides the final communication mode.
+        return True
     name = (torch.cuda.get_device_name(0) or "").upper()
     if any(tag in name for tag in ("GB200", "GB300")):
         return True
@@ -1252,15 +1395,15 @@ def get_device_core_count(device_id: int = 0) -> int:
     return 0
 
 
-def get_device_capability(device_id: int = 0) -> Tuple[int, int]:
+def get_device_capability(device_id: Optional[int] = None) -> Tuple[int, int]:
     major, minor = None, None
     if (hasattr(torch, "cuda") and torch.cuda.is_available()) or is_musa():
         major, minor = torch.cuda.get_device_capability(device_id)
 
     if hasattr(torch, "xpu") and torch.xpu.is_available():
-        major, minor, *_ = torch.xpu.get_device_capability(device_id)["version"].split(
-            "."
-        )
+        major, minor, *_ = torch.xpu.get_device_capability(
+            0 if device_id is None else device_id
+        )["version"].split(".")
         # Currently XPU version does not contain capability information.
         major, minor = None, None
 
@@ -1315,7 +1458,9 @@ def get_compiler_backend(mode=None) -> str:
 
 
 def set_cuda_arch():
-    if is_flashinfer_available():
+    if (
+        current_platform.is_cuda() or current_platform.is_sail()
+    ) and is_flashinfer_available():
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
         os.environ["FLASHINFER_CUDA_ARCH_LIST"] = (
@@ -1471,9 +1616,13 @@ def parse_lscpu_topology():
         raise RuntimeError(f"Unexpected error running 'lscpu': {e}")
 
     cpu_info = []
+    has_l3 = False
     for line in output.splitlines():
         # Parse only data lines (skip comments)
         if line.startswith("#"):
+            # The column header ends in L3 only when lscpu lists one; some hosts stop at L2.
+            if line.startswith("# CPU,"):
+                has_l3 = line.rstrip().endswith("L3")
             continue
         parts = line.split(",")
         numa_parts = parts[:4]  # CPU, Core, Socket, Node
@@ -1483,7 +1632,7 @@ def parse_lscpu_topology():
         # 5 elements expected: [cpu, core, socket, node, L3]
         for p in numa_parts:
             line_info.append(int(p) if p.isdigit() else 0)
-        l3_cache_index = int(cache_parts[-1]) if cache_parts[-1] else 0
+        l3_cache_index = int(cache_parts[-1]) if has_l3 and cache_parts[-1] else 0
         line_info.append(l3_cache_index)
         cpu_info.append(line_info)
 
