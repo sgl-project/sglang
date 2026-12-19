@@ -245,15 +245,14 @@ def handle_xpu_backends(server_args: Any):
                 "_handle_xpu_backends",
                 enable_fused_qk_norm_rope=True,
             )
-        # Decode graph is opt-in on XPU: unless the user explicitly set
-        # --cuda-graph-backend-decode (or --cuda-graph-config), keep it
-        # disabled so the default startup doesn't require graph capture.
+        # Decode uses the native full XPU graph backend by default. Preserve
+        # explicit per-phase configuration, including an explicit disable.
         if (Phase.DECODE, "backend") not in server_args._cuda_graph_config_locked:
             declare_resolution(
                 server_args,
                 "_handle_xpu_backends",
                 cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.FULL
                 ),
             )
         elif cfg.cuda_graph_config.decode.backend not in (
