@@ -27,6 +27,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -193,19 +194,37 @@ class HummingRunnerCore(MoeRunnerCore):
             "use_f16_accum": envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             "gemm_type": humming_gemm_type.value,
         }
+        # Use the same batch-invariant tables for expert alignment and launch.
+        supports_batch_invariance = (
+            humming_gemm_type == HummingGemmType.INDEXED
+            and self.num_experts == self.global_num_experts
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (8, 0)
+        )
+        exec_published = get_context().is_config_namespace_published("exec")
+        invariant_config = {}
+        if (
+            supports_batch_invariance
+            and exec_published
+            and get_exec().deterministic.enable_deterministic_inference
+        ):
+            invariant_config["use_batch_invariant"] = True
+            compute_config.update(invariant_config)
         w13_tuning_config = HummingMethod.get_default_tuning_configs(
             layer=self.layer,
             use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             gemm_type=humming_gemm_type,
             sublayer_name="w13",
+            **invariant_config,
         )
         w2_tuning_config = HummingMethod.get_default_tuning_configs(
             layer=self.layer,
             use_f16_accum=envs.SGLANG_HUMMING_USE_F16_ACCUM.get(),
             gemm_type=humming_gemm_type,
             sublayer_name="w2",
+            **invariant_config,
         )
-        self.humming_gemm_configs[humming_gemm_type.value] = {
+        configs = {
             "compute_config": compute_config,
             "w13_tuning_config": w13_tuning_config,
             "w2_tuning_config": w2_tuning_config,
@@ -214,7 +233,10 @@ class HummingRunnerCore(MoeRunnerCore):
             "w2_tuning_config_str": json.dumps(w2_tuning_config),
         }
 
-        return self.humming_gemm_configs[humming_gemm_type.value]
+        # A standalone call before publication must not pin non-invariant tuning.
+        if exec_published or not supports_batch_invariance:
+            self.humming_gemm_configs[humming_gemm_type.value] = configs
+        return configs
 
     def estimate_local_valid_shape_m(
         self,
