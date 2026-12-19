@@ -749,7 +749,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         chunked_req: Optional[Req] = None,
         dllm_config: Optional[DllmConfig] = None,
         has_bidir_reqs: Optional[bool] = None,
+        device: Optional[Union[str, torch.device]] = None,
     ):
+        """``device`` is where the batch's forward inputs are built: the model
+        runner's device. It defaults to the request pool's device, which can
+        differ when request bookkeeping is kept on the host."""
         return_logprob = any(req.return_logprob for req in reqs)
 
         return_hidden_states_mode = get_batch_return_hidden_states_mode(reqs)
@@ -767,7 +771,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 if has_bidir_reqs is None
                 else has_bidir_reqs
             ),
-            device=req_to_token_pool.device,
+            device=req_to_token_pool.device if device is None else device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,

@@ -1995,6 +1995,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.tree_cache,
                 batch.model_config,
                 batch.spec_algorithm,
+                device=self.device,
             )
             draft_batch.prepare_for_idle()
             draft_batch.global_num_tokens = batch.global_num_tokens

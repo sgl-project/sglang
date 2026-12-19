@@ -568,6 +568,8 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # The model runner's device, from the worker; None until __init__ reads it.
+    device: Optional[str] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -4956,6 +4958,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            device=device,
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
@@ -5755,6 +5758,7 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
             has_bidir_reqs=batch_has_bidir,
+            device=self.device,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(

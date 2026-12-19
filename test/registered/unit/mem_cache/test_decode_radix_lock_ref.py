@@ -665,6 +665,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             tree_cache=cache,
             model_config=None,
             spec_algorithm=None,
+            device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):

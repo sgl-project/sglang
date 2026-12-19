@@ -401,6 +401,7 @@ class SchedulerDllmMixin:
             self.model_config,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
+            device=self.device,
         )
         new_batch.prepare_for_extend()
         self.sampling_params_pool.write(new_batch.reqs)

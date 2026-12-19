@@ -141,6 +141,7 @@ def _speculative_step(scheduler: Scheduler) -> int:
         ),
         model_config=model_runner.model_config,
         spec_algorithm=scheduler.spec_algorithm,
+        device=model_runner.device,
     )
     worker = scheduler.draft_worker
     try:
