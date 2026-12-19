@@ -77,6 +77,7 @@ from sglang.srt.models.utils import (
 from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_mm, get_parallel
 from sglang.srt.utils import is_cpu, is_cuda, is_npu
 
@@ -440,12 +441,24 @@ class Qwen2_5_VisionTransformer(nn.Module):
         return self.patch_embed.proj.weight.device
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         max_grid_size = int(grid_thw[:, 1:].max())
-        # The vision rotary forward takes 1-D position_ids on the input device (grid_thw is CPU).
+        # The vision rotary forward takes 1-D position_ids on the input device.
         rotary_pos_emb_full = self.rotary_pos_emb(
             torch.arange(max_grid_size, device=self.device)
         )
+        if current_platform.is_cuda() and grid_thw.is_cuda:
+            from sglang.srt.layers.rotary_embedding.vision_rotary_triton import (
+                triton_vision_rot_pos_emb,
+            )
+
+            return triton_vision_rot_pos_emb(
+                grid_thw,
+                rotary_pos_emb_full,
+                self.spatial_merge_size,
+                device=rotary_pos_emb_full.device,
+            )
+
+        pos_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
         rotary_pos_emb = rotary_pos_emb_full[pos_ids].flatten(1)
         return rotary_pos_emb
 
