@@ -40,6 +40,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         unreplayable=(),
         disaggregation_mode="null",
         indexer_logits_gb=0,
+        sampling_headroom_gb=0,
     ):
         config = MemoryPoolConfig(max_total_num_tokens=1024)
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
@@ -53,7 +54,9 @@ class TestPostCaptureHeadroom(CustomTestCase):
             post_capture_unreplayable_shapes=list(unreplayable),
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
-            sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=0),
+            sampling_prewarm_result=SimpleNamespace(
+                sampling_headroom_bytes=int(sampling_headroom_gb * _GIB)
+            ),
             canary_manager=None,
             kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,
@@ -89,9 +92,6 @@ class TestPostCaptureHeadroom(CustomTestCase):
                 kv_pool_runtime,
                 "pre_capture_activation_reserve_mb",
                 return_value=_ACTIVATION_RESERVE_GB * 1024,
-            ),
-            patch.object(
-                kv_pool_runtime, "graph_pool_borrow_enabled", return_value=True
             ),
             patch.object(
                 kv_pool_runtime, "mm_runtime_reservation_gb", return_value=_MM_GB
@@ -161,6 +161,40 @@ class TestPostCaptureHeadroom(CustomTestCase):
         self.assertEqual(
             self._budget(eager_gap=True, transient_gb=1),
             self._expected(_ACTIVATION_RESERVE_GB),
+        )
+
+    def test_sampling_headroom_is_reserved_on_top_of_the_margin(self):
+        """prewarm_sampling() measures a real sampling_headroom_bytes; this
+        adds to the fixed margin, independent of graph-pool borrowing."""
+        self.assertEqual(
+            self._budget(sampling_headroom_gb=2.0),
+            self._expected(kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB + 2.0),
+        )
+
+    def test_unmeasured_sampling_headroom_does_not_change_existing_sizing(self):
+        """sampling_headroom_bytes defaults to 0 (prewarm_sampling() never ran, or
+        post-capture sizing is not in play); the margin alone must still govern."""
+        self.assertEqual(
+            self._budget(transient_gb=1.5, sampling_headroom_gb=0),
+            self._expected(1.5 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB),
+        )
+
+    def test_sampling_headroom_adds_even_when_smaller_than_the_transient(self):
+        """A measured sampling headroom smaller than the already-accumulated
+        headroom must still add bytes on top of it, not be discarded by a
+        max() comparison against that larger value."""
+        self.assertEqual(
+            self._budget(transient_gb=1.5, sampling_headroom_gb=0.5),
+            self._expected(1.5 + kv_pool_runtime.POST_CAPTURE_FIXED_MARGIN_GB + 0.5),
+        )
+
+    def test_sampling_headroom_adds_on_top_of_an_activation_reserve(self):
+        """An eager decode gap raises the base to the activation reserve
+        (test_eager_decode_gap_keeps_activation_reserve), and a measured
+        sampling need still adds to it."""
+        self.assertEqual(
+            self._budget(eager_gap=True, transient_gb=1, sampling_headroom_gb=1.0),
+            self._expected(_ACTIVATION_RESERVE_GB + 1.0),
         )
 
 
