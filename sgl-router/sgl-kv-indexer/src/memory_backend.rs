@@ -695,12 +695,15 @@ fn recompute_worker_subtrees(
     roots: impl IntoIterator<Item = i64>,
 ) {
     let kind = state.workers.get(worker_id).and_then(fast_path_kind);
-    let mut queue: VecDeque<i64> = roots.into_iter().collect();
-    let mut visited = HashSet::new();
-    while let Some(hash) = queue.pop_front() {
-        if !visited.insert(hash) {
-            continue;
+    let mut queue = VecDeque::new();
+    let mut in_queue = HashSet::new();
+    for hash in roots {
+        if in_queue.insert(hash) {
+            queue.push_back(hash);
         }
+    }
+    while let Some(hash) = queue.pop_front() {
+        in_queue.remove(&hash);
         let Some(block) = state.blocks.get(&hash) else {
             continue;
         };
@@ -716,12 +719,18 @@ fn recompute_worker_subtrees(
             .is_some_and(|kind| parent_complete && block_servable(state, hash, worker_id, kind));
         let children: Vec<i64> = block.children.iter().copied().collect();
         let block = state.blocks.get_mut(&hash).expect("block exists");
-        if complete {
-            block.prefix_complete_workers.insert(worker_id.to_string());
+        let changed = if complete {
+            block.prefix_complete_workers.insert(worker_id.to_string())
         } else {
-            block.prefix_complete_workers.remove(worker_id);
+            block.prefix_complete_workers.remove(worker_id)
+        };
+        if changed {
+            for child in children {
+                if in_queue.insert(child) {
+                    queue.push_back(child);
+                }
+            }
         }
-        queue.extend(children);
     }
 }
 
@@ -1022,5 +1031,57 @@ mod tests {
             external_children_held_by_worker(&state, "worker-a", &reported_hashes, 1,),
             vec![4]
         );
+    }
+
+    #[test]
+    fn revoke_descendant_before_ancestor_invalidates_prefix() {
+        let backend = InMemoryKvIndexerBackend::new();
+        let action = |kind, tier, parent, hashes: Vec<i64>| ExternalKvAction {
+            r#type: kind,
+            tier,
+            parent_block_hash: parent,
+            hashes,
+            ..Default::default()
+        };
+        let batch = |actions| ApplyExternalKvBatchRequest {
+            worker_id: "w".into(),
+            worker_address: "http://w".into(),
+            actions,
+            ..Default::default()
+        };
+
+        backend
+            .apply(batch(vec![
+                action(
+                    ExternalKvActionType::ActionReport as i32,
+                    TierType::TierHbm as i32,
+                    None,
+                    vec![1, 2, 3],
+                ),
+                action(
+                    ExternalKvActionType::ActionReport as i32,
+                    TierType::TierDram as i32,
+                    Some(2),
+                    vec![3],
+                ),
+            ]))
+            .unwrap();
+
+        backend
+            .apply(batch(vec![action(
+                ExternalKvActionType::ActionRevoke as i32,
+                TierType::TierHbm as i32,
+                None,
+                vec![3, 2],
+            )]))
+            .unwrap();
+
+        let result = backend
+            .do_match_prefix(MatchExternalKvPrefixRequest {
+                hashes: vec![1, 2, 3],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(result.best_prefix_blocks, 1);
     }
 }
