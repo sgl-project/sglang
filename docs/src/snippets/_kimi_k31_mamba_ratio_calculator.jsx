@@ -237,8 +237,10 @@ export const KimiK31MambaRatioCalculator = () => {
 
   const inputStyle = {
     width: "100%",
+    height: "34px",
     boxSizing: "border-box",
-    padding: "8px 10px",
+    padding: "0 10px",
+    lineHeight: "normal",
     border: `1px solid ${colors.ctrlBorder}`,
     borderRadius: "6px",
     background: colors.input,
@@ -261,8 +263,11 @@ export const KimiK31MambaRatioCalculator = () => {
     background: colors.input,
     color: colors.text,
     fontSize: "12px",
-    lineHeight: 1.2,
-    whiteSpace: "nowrap",
+    lineHeight: 1.25,
+    whiteSpace: "normal",
+    maxWidth: "100%",
+    overflowWrap: "anywhere",
+    boxSizing: "border-box",
   };
   const codeBarStyle = {
     display: "flex",
@@ -277,7 +282,7 @@ export const KimiK31MambaRatioCalculator = () => {
   const codeBoxStyle = {
     flex: "1 1 auto",
     minWidth: 0,
-    padding: "1px 0 0",
+    padding: 0,
     margin: 0,
     border: 0,
     background: "transparent",
@@ -390,14 +395,18 @@ export const KimiK31MambaRatioCalculator = () => {
         </span>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
           {derivedChips.map((c) => (
-            <span key={c} style={chipStyle}>{c}</span>
+            <span key={c} className="sg-mamba-chip" style={chipStyle}><span>{c}</span></span>
           ))}
         </div>
       </div>
 
       {!valid ? (
-        <div style={{ color: colors.error, fontSize: "12px" }}>
-          Enter a valid request length.
+        <div role="alert" style={{ color: colors.error, fontSize: "12px" }}>
+          {!(length > 0)
+            ? "Enter a valid request length."
+            : 96 % attnTp !== 0
+              ? `Attention TP (${attnTp}) must divide 96 KDA heads evenly.`
+              : "Unable to compute a valid ratio for the current configuration."}
         </div>
       ) : (
         <div
@@ -435,23 +444,23 @@ export const KimiK31MambaRatioCalculator = () => {
             >
               <span style={copyStackStyle}>
                 <span style={{ ...copyLayerStyle, visibility: !copied ? "visible" : "hidden" }} aria-hidden={!!copied || undefined}>
-                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <rect x="9" y="9" width="12" height="12" rx="2.5" />
-                    <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+                    <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
                   </svg>
                   <span>Copy</span>
                 </span>
                 <span style={{ ...copyLayerStyle, visibility: copied === "copied" ? "visible" : "hidden" }} aria-hidden={copied !== "copied" || undefined}>
-                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.1} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <path d="M20 6 9 17l-5-5" />
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
                   </svg>
                   <span>Copied</span>
                 </span>
                 <span style={{ ...copyLayerStyle, visibility: copied === "failed" ? "visible" : "hidden" }} aria-hidden={copied !== "failed" || undefined}>
-                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-                    <path d="M12 9v4" />
-                    <path d="M12 17h.01" />
+                  <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+                    <path d="M8 6.55v2.75" />
+                    <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
                   </svg>
                   <span>Failed</span>
                 </span>
