@@ -81,7 +81,14 @@ struct FusedQNormRopeParams {
   float eps;
 };
 
-template <typename DType, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kUsePDL, bool kApplyNorm>
+template <
+    typename DType,
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    typename PosT,
+    bool kUsePDL,
+    bool kApplyNorm,
+    bool kOutFp8 = false>
 Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams params) {
   using namespace device;
 
@@ -96,6 +103,13 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
   static_assert(kRopeDim == kWarpThreads * 2, "1 (real, imag) pair per lane");
 
   using Storage = AlignedVector<DType, kVecSize>;
+  // kOutFp8: q_output is fp8 e4m3. Each value is rounded to DType first and then cast, which is
+  // what running the DType kernel and copying its output to fp8 gives, bit for bit.
+#ifdef USE_ROCM
+  static_assert(!kOutFp8, "fp8 output is CUDA only");
+#endif
+  using OutT = std::conditional_t<kOutFp8, fp8_e4m3_t, DType>;
+  using OutStorage = AlignedVector<OutT, kVecSize>;
 
   const auto warp_id = threadIdx.x / kWarpThreads;
   const auto lane_id = threadIdx.x % kWarpThreads;
@@ -109,7 +123,7 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
   const auto input_ptr =
       static_cast<const DType*>(params.q_input) + batch_id * params.q_input_stride_batch + head_id * kHeadDim;
   const auto output_ptr =
-      static_cast<DType*>(params.q_output) + batch_id * params.q_output_stride_batch + head_id * kHeadDim;
+      static_cast<OutT*>(params.q_output) + batch_id * params.q_output_stride_batch + head_id * kHeadDim;
   const auto position = static_cast<int32_t>(static_cast<const PosT*>(params.positions)[batch_id]);
 
   __shared__ Storage s_rope[kFusedQNumWarps][kRopeSize];
@@ -161,6 +175,13 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
     if (i == kLocalSize - 1 && is_rope_lane) {
       const auto rope_id = lane_id - (kWarpThreads - kRopeSize);
       s_rope[warp_id][rope_id] = input_vec[i];
+    } else if constexpr (kOutFp8) {
+      OutStorage out_vec;
+#pragma unroll
+      for (int j = 0; j < kVecSize; ++j) {
+        out_vec[j] = static_cast<OutT>(cast<float>(input_vec[i][j]));
+      }
+      tile::Memory<OutStorage>{lane_id, kWarpThreads}.store(output_ptr, out_vec, i);
     } else {
       gmem.store(output_ptr, input_vec[i], i);
     }
@@ -195,14 +216,24 @@ Q_KERNEL void fused_q_norm_rope(const __grid_constant__ FusedQNormRopeParams par
         x_real * freq_imag + x_imag * freq_real,
     };
   }
-  mem_elem.store(output_ptr + (kHeadDim - kRopeDim), cast<DType2>(rotated));
+  const auto rotated_dtype = cast<DType2>(rotated);
+  if constexpr (kOutFp8) {
+    const auto [out_real, out_imag] = cast<fp32x2_t>(rotated_dtype);
+    AlignedVector<OutT, 2> out_pair;
+    out_pair[0] = static_cast<OutT>(out_real);
+    out_pair[1] = static_cast<OutT>(out_imag);
+    tile::Memory<AlignedVector<OutT, 2>>{lane_id, kWarpThreads}.store(output_ptr + (kHeadDim - kRopeDim), out_pair);
+  } else {
+    mem_elem.store(output_ptr + (kHeadDim - kRopeDim), rotated_dtype);
+  }
 }
 
 // kApplyNorm = false only rotates the rope tail while copying Q into a (padded) output.
-template <typename DType, int64_t kHeadDim, int64_t kRopeDim, bool kApplyNorm, bool kUsePDL>
+template <typename DType, int64_t kHeadDim, int64_t kRopeDim, bool kApplyNorm, bool kUsePDL, bool kOutFp8 = false>
 struct FusedQNormRopeKernel {
+  using OutT = std::conditional_t<kOutFp8, fp8_e4m3_t, DType>;
   template <typename PosT>
-  static constexpr auto kernel = fused_q_norm_rope<DType, kHeadDim, kRopeDim, PosT, kUsePDL, kApplyNorm>;
+  static constexpr auto kernel = fused_q_norm_rope<DType, kHeadDim, kRopeDim, PosT, kUsePDL, kApplyNorm, kOutFp8>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
@@ -224,7 +255,7 @@ struct FusedQNormRopeKernel {
         .verify(q_input);
     TensorMatcher({B, H, kHeadDim})  //
         .with_strides({-1, kHeadDim, 1})
-        .with_dtype<DType>()
+        .with_dtype<OutT>()
         .with_device(device_)
         .verify(q_output);
     TensorMatcher({-1, kRopeDim})  //
