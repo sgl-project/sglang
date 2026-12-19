@@ -484,6 +484,8 @@ class _GenerationStreamAccumulator:
     completion_tokens: list = field(default_factory=list)
     request_stats: list = field(default_factory=list)
     has_request_stats: bool = False
+    prompt_token_ids: list = field(default_factory=list)
+    has_prompt_token_ids: bool = False
     # OutputSink.RUST only; see BatchTokenIDOutput.prompt_tokens.
     prompt_tokens: Optional[list] = None
     cached_tokens: Optional[list] = None
@@ -694,6 +696,14 @@ class _GenerationStreamAccumulator:
                 self.has_request_stats = True
             else:
                 self.request_stats.append(None)
+
+            prompt_ids = req.origin_input_ids_unpadded
+            if prompt_ids is not None and req.take_prompt_token_ids_due():
+                # Copy: a streaming session extends/trims this array in place.
+                self.prompt_token_ids.append(array("q", prompt_ids))
+                self.has_prompt_token_ids = True
+            else:
+                self.prompt_token_ids.append(None)
 
         if req.finished():
             self.weight_versions.append(
@@ -995,4 +1005,7 @@ class _GenerationStreamAccumulator:
                 else None
             ),
             dp_ranks=dp_ranks,
+            prompt_token_ids=(
+                self.prompt_token_ids if self.has_prompt_token_ids else None
+            ),
         )

@@ -470,6 +470,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             token_steps=recv_obj.token_steps,
             beam_search_output=recv_obj.beam_search_output,
             dp_ranks=recv_obj.dp_ranks,
+            prompt_token_ids=recv_obj.prompt_token_ids,
         )
 
     def handle_detokenize_release_req(self, recv_req: DetokenizeReleaseReq):

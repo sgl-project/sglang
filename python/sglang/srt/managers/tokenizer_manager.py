@@ -308,6 +308,26 @@ def _validate_watermark_request(sampling_params: SamplingParams) -> None:
         raise ValueError("beam search is not supported with watermarking")
 
 
+def _needs_scheduler_prompt_token_ids(obj, mm_inputs) -> bool:
+    """Whether prompt expansion happens scheduler-side, so it must send IDs back."""
+    return bool(
+        obj.return_prompt_token_ids
+        and obj.need_wait_for_mm_inputs
+        and mm_inputs is None
+        and obj.session_params is None
+    )
+
+
+def _capture_prompt_token_ids(obj, tokenized_obj, state: ReqState) -> None:
+    """Record tokenizer-side prompt IDs unless the scheduler sends them back."""
+    if not obj.return_prompt_token_ids:
+        return
+    if getattr(tokenized_obj, "return_prompt_token_ids", False):
+        return
+    if tokenized_obj.input_ids is not None:
+        state.prompt_token_ids = list(tokenized_obj.input_ids)
+
+
 def _reject_missing_dispatched_encoder_embedding(request_obj, mm_inputs):
     """Do not silently turn a failed EPD request into local vision work."""
     disagg = get_disagg()
@@ -1393,8 +1413,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if obj.is_single:
                     tokenized_obj = await self._tokenize_one_request(obj)
                     state = self.rid_to_state[obj.rid]
-                    if obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_obj.input_ids)
+                    _capture_prompt_token_ids(obj, tokenized_obj, state)
                     await self._send_with_disconnect_monitor(
                         self._send_one_request(tokenized_obj), obj, request
                     )
@@ -2676,6 +2695,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 token_indices_to_pool=obj.token_indices_to_pool,
                 encoder_urls=obj.encoder_urls,
                 mm_routing_labels=obj.mm_routing_labels_by_modality(),
+                return_prompt_token_ids=_needs_scheduler_prompt_token_ids(
+                    obj, mm_inputs
+                ),
             )
         elif isinstance(obj, EmbeddingReqInput):
             # Resolve unresolved embed overrides now that input_ids are available
@@ -3450,8 +3472,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for i in range(batch_size):
                     tmp_obj = obj[i]
                     state = request_states[tmp_obj.rid]
-                    if tmp_obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+                    _capture_prompt_token_ids(tmp_obj, tokenized_objs[i], state)
 
                 await self._send_with_disconnect_monitor(
                     self._send_batch_request(tokenized_objs), obj, request
@@ -3479,8 +3500,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         tmp_obj = obj[i]
                         tokenized_obj = await self._tokenize_one_request(tmp_obj)
                         state = self.rid_to_state[tmp_obj.rid]
-                        if tmp_obj.return_prompt_token_ids:
-                            state.prompt_token_ids = list(tokenized_obj.input_ids)
+                        _capture_prompt_token_ids(tmp_obj, tokenized_obj, state)
                         await self._send_with_disconnect_monitor(
                             self._send_one_request(tokenized_obj), tmp_obj, request
                         )
@@ -3528,6 +3548,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
+                tokenized_obj.return_prompt_token_ids = False
                 self._init_req_state(tmp_obj)
                 state = self.rid_to_state[tmp_obj.rid]
                 request_states[tmp_obj.rid] = state
@@ -3575,8 +3596,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     state.lora_released = True
                     request_states[tmp_obj.rid] = state
                     tokenized_obj.time_stats = state.time_stats
-                    if tmp_obj.return_prompt_token_ids:
-                        state.prompt_token_ids = list(tokenized_objs[i].input_ids)
+                    _capture_prompt_token_ids(tmp_obj, tokenized_objs[i], state)
                     samples.append((tmp_obj, tokenized_obj, state))
                 sample_requests.append(samples)
 
@@ -4129,6 +4149,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     meta_info["indexer_topk"] = val
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]
+
+            if (
+                getattr(recv_obj, "prompt_token_ids", None) is not None
+                and (scheduler_prompt_ids := recv_obj.prompt_token_ids[i]) is not None
+            ):
+                state.prompt_token_ids = list(scheduler_prompt_ids)
 
             state.finished = recv_obj.finished_reasons[i] is not None
 

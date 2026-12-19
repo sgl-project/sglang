@@ -354,6 +354,7 @@ class Req(ReqDllmMixin):
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
         return_indexer_topk: bool = False,
+        return_prompt_token_ids: bool = False,
         eos_token_ids: Optional[Set[int]] = None,
         bootstrap_host: Optional[str] = None,
         bootstrap_port: Optional[int] = None,
@@ -623,6 +624,9 @@ class Req(ReqDllmMixin):
         self.send_token_offset: int = 0
         # Whether the DetokenizeHeader went out, so the detokenizer holds its state.
         self.detokenize_header_sent = False
+        # Whether scheduler-expanded prompt token IDs should be sent back once.
+        self.return_prompt_token_ids = return_prompt_token_ids
+        self.prompt_token_ids_sent = False
         # TODO (Byron): send_output_token_logprobs_offset and send_token_offset can be different in disaggregation mode
         # because the decode server does not have the first output token logprobs
         self.send_output_token_logprobs_offset: int = 0
@@ -1274,6 +1278,13 @@ class Req(ReqDllmMixin):
         due = not self.detokenize_header_sent
         self.detokenize_header_sent = True
         return due
+
+    def take_prompt_token_ids_due(self) -> bool:
+        """Whether this output carries the expanded prompt IDs (first only)."""
+        if not self.return_prompt_token_ids or self.prompt_token_ids_sent:
+            return False
+        self.prompt_token_ids_sent = True
+        return True
 
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
         max_len_tail_str = max(

@@ -204,6 +204,32 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
                 f"{name} process exited with code {process.returncode}",
             )
 
+    def test_return_prompt_token_ids(self):
+        """prompt_token_ids must be the expanded prompt under --language-only."""
+        client = openai.Client(api_key="sk-123456", base_url=f"{self.lb_url}/v1")
+        response = client.chat.completions.create(
+            model="default",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                        },
+                        {"type": "text", "text": "Describe this image briefly."},
+                    ],
+                },
+            ],
+            temperature=0,
+            max_tokens=16,
+            extra_body={"return_prompt_token_ids": True},
+        )
+
+        prompt_token_ids = response.choices[0].prompt_token_ids
+        self.assertIsInstance(prompt_token_ids, list)
+        self.assertEqual(len(prompt_token_ids), response.usage.prompt_tokens)
+
 
 class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
     """
