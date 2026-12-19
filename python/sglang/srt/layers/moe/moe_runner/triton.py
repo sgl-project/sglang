@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import contextvars
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Generator, List, Optional
 
 import torch
 
@@ -75,6 +77,26 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     fuse_swiglu_interleaved: bool = False
 
 
+_triton_deferred_sum_enabled: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "triton_deferred_sum_enabled", default=False
+)
+
+
+@contextmanager
+def triton_deferred_sum_context(
+    enabled: bool = True,
+) -> Generator[None, None, None]:
+    token = _triton_deferred_sum_enabled.set(enabled)
+    try:
+        yield
+    finally:
+        _triton_deferred_sum_enabled.reset(token)
+
+
+def is_triton_deferred_sum_enabled() -> bool:
+    return _triton_deferred_sum_enabled.get()
+
+
 def _topk_ids_may_be_nonlocal(config: MoeRunnerConfig) -> bool:
     # only expert parallelism can route a token to an expert this rank does not hold
     return config.num_experts is None or config.num_experts != config.num_local_experts
@@ -134,6 +156,7 @@ class TritonRunnerCore(MoeRunnerCore):
             self.config.num_experts is None
             or self.config.num_experts != self.config.num_local_experts
         )
+        defer_sum = is_triton_deferred_sum_enabled() and hooks is None
 
         out = _fused_moe_kernel_sequence(
             runner_input.hidden_states,
@@ -166,7 +189,7 @@ class TritonRunnerCore(MoeRunnerCore):
             is_gated=self.config.is_gated,
             no_combine=self.config.no_combine,
             no_combine_keep_router_weight=self.config.no_combine_keep_router_weight,
-            inplace=self.config.inplace,
+            inplace=False if defer_sum else self.config.inplace,
             apply_router_weight_on_input=self.config.apply_router_weight_on_input,
             routed_scaling_factor=self.config.routed_scaling_factor,
             gemm1_alpha=self.config.gemm1_alpha,
@@ -175,6 +198,7 @@ class TritonRunnerCore(MoeRunnerCore):
             hooks=hooks,
             swiglu_limit=self.config.swiglu_limit,
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
+            defer_sum=defer_sum,
             w2_block_shape=quant_info.w2_block_shape,
             paged_expert_info=self.config.paged_expert_info,
         )
@@ -260,9 +284,13 @@ def fused_experts_none_to_triton(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
-    sm120_output = _try_routed_bf16_sm120(dispatch_output, quant_info, runner_config)
-    if sm120_output is not None:
-        return StandardCombineInput(hidden_states=sm120_output)
+    defer_sum = is_triton_deferred_sum_enabled()
+    if not defer_sum:
+        sm120_output = _try_routed_bf16_sm120(
+            dispatch_output, quant_info, runner_config
+        )
+        if sm120_output is not None:
+            return StandardCombineInput(hidden_states=sm120_output)
 
     if quant_info.use_mxfp8 and is_hip() and is_gfx95_supported():
         from sglang.kernels.ops.moe.mxfp8_moe_amd_gfx95 import (
@@ -335,6 +363,7 @@ def fused_experts_none_to_triton(
             fuse_swiglu_interleaved=quant_info.fuse_swiglu_interleaved,
             w2_block_shape=quant_info.w2_block_shape,
             paged_expert_info=runner_config.paged_expert_info,
+            defer_sum=defer_sum,
         )
 
     return StandardCombineInput(

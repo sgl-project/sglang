@@ -6,7 +6,9 @@ store are left out). Each takes the communicator and its launch configuration ex
 ``cluster_size`` CTAs, one 16-byte vector per thread, so ``hidden_size / 8 / cluster_size`` must be whole warps, at
 most 1024 threads.
 
-- MiniMax M3: :func:`all_reduce_residual_norm`, :func:`moe_finalize_all_reduce_residual_norm` (1-shot or 2-shot)
+- Residual + RMSNorm (MiniMax M3, DeepSeek, Qwen3-MoE, GLM-4/5-MoE): :func:`all_reduce_residual_norm`,
+  :func:`moe_finalize_all_reduce_residual_norm`, :func:`topk_sum_all_reduce_residual_norm` (1-shot with multicast when
+  the plane has a multicast VA, or 2-shot)
 - Qwen4 decode: :func:`moe_finalize_shared_gate_all_reduce`
 - DeepSeek V4: :func:`all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post`,
   :func:`moe_finalize_all_reduce_mhc_post_combine_norm`, :func:`moe_finalize_all_reduce_mhc_post_combine_norm_quant`
@@ -131,6 +133,51 @@ def moe_finalize_all_reduce_residual_norm(
         gemm2_out,
         expanded_idx_to_permuted_idx,
         expert_weights,
+        shared_output,
+        residual,
+        residual_out,
+        norm_weight,
+        float(eps),
+    )
+    return out, residual_out
+
+
+def topk_sum_all_reduce_residual_norm(
+    comm: Communicator,
+    partial: torch.Tensor,
+    routed_scale: float,
+    shared_output: Optional[torch.Tensor],
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``bf16(routed_scale * sum_k partial[:, k])`` of ``partial [T, K, H]``, plus ``shared_output`` when given, as
+    this rank's partial, then the residual + RMSNorm epilogue of :func:`all_reduce_residual_norm`.
+
+    :returns: ``(out, residual_out)``; ``residual_out`` defaults to ``residual`` (updated in place).
+    """
+    assert partial.ndim == 3, partial.shape
+    out = torch.empty_like(residual)
+    residual_out = residual if residual_out is None else residual_out
+    if partial.shape[0] == 0:
+        return out, residual_out
+    _module(
+        "residual_rms_norm",
+        "topk_sum_all_reduce_residual_norm",
+        comm.world_size,
+        residual.shape[1],
+        cluster_size,
+        two_shot,
+        partial.shape[1],
+    ).run(
+        comm,
+        out,
+        partial,
+        float(routed_scale),
         shared_output,
         residual,
         residual_out,

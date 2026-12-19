@@ -154,8 +154,8 @@ def final_norm(
             for a producer-specific finalize handoff, returning (normed,
             updated residual); capture then gets that residual, borrowed.
             Without it, a handoff is completed unfused first. Its gamma is
-            layernorm.gemma_weight, so the final norm must then be a
-            GemmaRMSNorm.
+            resolved via ``fused_norm_gamma(layernorm)`` (supporting both
+            ``RMSNorm`` and ``GemmaRMSNorm``).
         skip_empty: Skip the ordinary norm on a zero-row completed output.
         **read_kwargs: Extra arguments forwarded to the two-input final norm.
 
@@ -174,8 +174,18 @@ def final_norm(
     if isinstance(hidden_states, DeferredFinalize):
         if residual is None:
             raise RuntimeError("invalid final deferred MoE handoff")
+        from sglang.srt.layers.layer_boundary.fusions.norm import fused_norm_gamma
+
+        gamma = fused_norm_gamma(layernorm)
+        if gamma is None:
+            raise RuntimeError(
+                f"final norm {type(layernorm).__name__} does not support deferred MoE finalize"
+            )
+        post_residual_addition = read_kwargs.get("post_residual_addition")
+        if post_residual_addition is not None:
+            residual = residual + post_residual_addition
         hidden_states, residual = finalize_norm.finalize(
-            handoff=hidden_states, residual=residual, gamma=layernorm.gemma_weight
+            handoff=hidden_states, residual=residual, gamma=gamma
         )
         if capture is not None:
             capture(residual)

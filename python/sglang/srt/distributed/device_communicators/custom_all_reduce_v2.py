@@ -518,9 +518,9 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
-        # only graph-input registration opens IPC handles
+        # only pull graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (
-            IPCManager() if self._supports_graph_inputs else None
+            IPCManager() if self._supports_graph_inputs and self._has_pull else None
         )
         self._vmm_graph_input_manager = VmmGraphInputManager(
             obj=self,

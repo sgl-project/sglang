@@ -203,7 +203,7 @@ class CuteDSLFusion:
         """Finish a deferred MoE finalize with the all-reduce, residual add and
         input norm, when this layer's kernel takes the batch; otherwise the
         handoff is completed by its producer's own tail."""
-        if not isinstance(owed, MoeDeferredFinalize):
+        if not isinstance(owed, MoeDeferredFinalize) or owed.is_topk_sum:
             return None
         gamma = fused_norm_gamma(plan.norm)
         if gamma is None or not self._finalize_eligible(plan, forward_batch, owed.m):
