@@ -303,6 +303,7 @@ def _configure_tokenizer_manager_for_mm_tokenize(manager, pool, process_mm_data_
     manager.mm_processor = SimpleNamespace(
         cudaipc_mmfeature_pool=pool,
         prefer_tokenized_input=False,
+        generates_input_ids_from_raw_prompt=True,
         process_mm_data_async=process_mm_data_async,
         finalize_cache_identities=lambda mm_inputs: None,
         hash_executor=SimpleNamespace(set_pad_values=AsyncMock()),
