@@ -695,6 +695,19 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_sparse_exchange_counts_receivers_not_experts(self):
+        old = list(range(16))
+        for count in (4, 5):
+            new = old.copy()
+            slots = slice(0, 2 * count, 2)
+            new[slots] = old[slots][1:] + [old[0]]
+            peers = transport._make_comm_rank_lookup(old, new, 2)
+            self.assertEqual(transport._prefer_all_to_all(peers, 8), count == 5)
+
+        # Six experts move, but only three ranks need to participate.
+        peers = transport._make_comm_rank_lookup(old, old[2:6] + old[:2] + old[6:], 2)
+        self.assertFalse(transport._prefer_all_to_all(peers, 8))
+
     def test_single_row_rotation_needs_no_gather_indices(self):
         from sglang.srt.hardware_backend.npu.eplb import exchange
 

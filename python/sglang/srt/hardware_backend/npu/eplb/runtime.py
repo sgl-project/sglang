@@ -40,6 +40,7 @@ from sglang.srt.hardware_backend.npu.eplb.transport import (
     _hccl_batch_plan,
     _hccl_batch_size,
     _make_comm_rank_lookup,
+    _prefer_all_to_all,
     _submit_hccl_batches,
     _use_layer_batches,
     _warm_migration_group,
@@ -400,9 +401,7 @@ class NpuEplbRuntime:
             old_layout, new_layout, self.spec.local_experts
         )
         weights, staging = self.weights[layer], self._weight_staging
-        # Decide globally, including ranks with no sends or receives. For
-        # isolated moves avoid involving all peers in a collective per field.
-        if self.use_all_to_all and len(comm_ranks) >= self.world_size:
+        if self.use_all_to_all and _prefer_all_to_all(comm_ranks, self.world_size):
             first = self.rank * self.spec.local_experts
             slots = slice(first, first + self.spec.local_experts)
             rows = stage_all_to_all(
