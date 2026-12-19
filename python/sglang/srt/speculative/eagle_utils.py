@@ -44,6 +44,7 @@ from sglang.srt.speculative.sharded_verify import (
     spec_allows_vocab_shards,
 )
 from sglang.srt.speculative.spec_info import SpecInputType
+from sglang.srt.speculative.verify_policy import verify_uses_greedy
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -649,24 +650,6 @@ def _verify_coins(
     return coins, coins_for_final_sampling
 
 
-def _verify_uses_greedy(
-    *,
-    is_all_greedy: bool,
-    is_cpu: bool,
-    is_hip: bool,
-    is_xpu: bool,
-    use_rejection_sampling: bool,
-) -> bool:
-    """Whether EAGLE verify must commit argmax instead of taking the sampling path.
-
-    HIP has no CUDA/MUSA sampling-verify kernels, so it used to be listed here
-    unconditionally. Rejection sampling routes it through the pure-Triton chain
-    sampler instead, so only a HIP run without that still has to go greedy. Every
-    other platform reduces to the original predicate.
-    """
-    return is_all_greedy or is_cpu or is_xpu or (is_hip and not use_rejection_sampling)
-
-
 def _can_use_sparse_uno_tree_target_sampling(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
@@ -895,13 +878,16 @@ def _tree_accept(
     device = batch.device
     bs = len(batch.seq_lens)
     predict_shape = list(next_token_logits.shape)[:-1]
-    use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-    greedy = _verify_uses_greedy(
+    spec = get_spec()
+    use_rejection_sampling = spec.speculative_use_rejection_sampling
+    greedy = verify_uses_greedy(
         is_all_greedy=sampling_info.facts.all_greedy,
         is_cpu=_is_cpu,
         is_hip=_is_hip,
         is_xpu=_is_xpu,
         use_rejection_sampling=use_rejection_sampling,
+        speculative_algorithm=spec.speculative_algorithm if _is_hip else None,
+        has_target_only_sampler=tree_speculative_sampling_target_only is not None,
     )
     sparse = not greedy and _can_use_sparse_uno_tree_target_sampling(
         uno_target_max_top_k,
