@@ -4,6 +4,8 @@ The path replaces the AITER path on consumer RDNA (gfx11 / gfx120) and on gfx942
 (CDNA3, no FP4 MoE kernel); other AMD GPUs, including gfx1250, keep AITER.
 With EP > 1 the dispatcher maps experts owned by other ranks to -1; the W4A16
 path must drop those slots instead of indexing with -1 (a GPU memory fault).
+On gfx942 batches of up to 64 rows of one shape leave triton_kernels for
+moe.w4a16_experts_gfx942; everything else must stay.
 """
 
 import importlib
@@ -13,6 +15,7 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -22,8 +25,9 @@ from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
 )
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=40, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=70, stage="base-b", runner_config="1-gpu-small-amd")
 
 try:
     import triton_kernels  # noqa: F401
@@ -37,7 +41,9 @@ EP_SIZE = 2
 LOCAL_EXPERTS = NUM_EXPERTS // EP_SIZE
 
 
-def _random_weights(seed: int) -> dict[str, torch.Tensor]:
+def _random_weights(
+    seed: int, hidden: int = HIDDEN, intermediate: int = INTERMEDIATE
+) -> dict[str, torch.Tensor]:
     g = torch.Generator(device="cuda").manual_seed(seed)
 
     def u8(shape, low=0, high=256):
@@ -47,10 +53,14 @@ def _random_weights(seed: int) -> dict[str, torch.Tensor]:
 
     # Scales stay near e8m0 bias 127 so outputs remain finite.
     return {
-        "w13_weight": u8((NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 2)),
-        "w2_weight": u8((NUM_EXPERTS, HIDDEN, INTERMEDIATE // 2)),
-        "w13_weight_scale": u8((NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN // 32), 118, 124),
-        "w2_weight_scale": u8((NUM_EXPERTS, HIDDEN, INTERMEDIATE // 32), 118, 124),
+        "w13_weight": u8((NUM_EXPERTS, 2 * intermediate, hidden // 2)),
+        "w2_weight": u8((NUM_EXPERTS, hidden, intermediate // 2)),
+        "w13_weight_scale": u8(
+            (NUM_EXPERTS, 2 * intermediate, hidden // 32), low=118, high=124
+        ),
+        "w2_weight_scale": u8(
+            (NUM_EXPERTS, hidden, intermediate // 32), low=118, high=124
+        ),
     }
 
 
@@ -177,6 +187,179 @@ class TestQuarkMxfp4MoeW4A16ExpertParallel(unittest.TestCase):
         scheme, layer = _build_rank(self.weights, slice(None), oai)
         out = _run(scheme, layer, self.hidden_states, self.topk_weights, self.topk_ids)
         self.assertEqual(out.shape, self.hidden_states.shape)
+
+
+class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
+    # The one shape moe.w4a16_experts_gfx942 covers: MiniMax-M3.1 at TP4.
+    COVERED_HIDDEN, COVERED_INTERMEDIATE, COVERED_TOP_K = 6144, 768, 4
+
+    @classmethod
+    def setUpClass(cls):
+        hip = current_arch().hip
+        if hip is None or hip.gcn_arch != "gfx942" or not _has_triton_kernels:
+            raise unittest.SkipTest("needs gfx942 and triton_kernels")
+        cls.kernel_module = importlib.import_module(
+            "sglang.kernels.ops.moe.w4a16_experts_gfx942"
+        )
+        cls.weights = _random_weights(
+            seed=2, hidden=cls.COVERED_HIDDEN, intermediate=cls.COVERED_INTERMEDIATE
+        )
+
+    # (scheme, layer) over the covered shape, SwiGLU-OAI unless config says otherwise.
+    def _covered(self, **config):
+        base = dict(
+            activation="silu",
+            gemm1_alpha=1.702,
+            gemm1_clamp_limit=7.0,
+            top_k=self.COVERED_TOP_K,
+        )
+        return _build_rank(
+            weights=self.weights,
+            experts=slice(None),
+            runner_config=MoeRunnerConfig(**base | config),
+        )
+
+    # A batch as the keywords of _run.
+    def _batch(self, num_tokens: int, top_k: int = COVERED_TOP_K) -> dict:
+        g = torch.Generator(device="cuda").manual_seed(num_tokens)
+        hidden_states = 0.1 * torch.randn(
+            num_tokens,
+            self.COVERED_HIDDEN,
+            dtype=torch.bfloat16,
+            device="cuda",
+            generator=g,
+        )
+        logits = torch.randn(num_tokens, NUM_EXPERTS, device="cuda", generator=g)
+        topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
+        return dict(
+            hidden_states=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids.to(torch.int32),
+        )
+
+    # The kernel's entry, wrapped so that its calls are counted.
+    def _kernel_calls(self):
+        entry = self.kernel_module.w4a16_experts_gfx942
+        return mock.patch.object(
+            self.kernel_module, "w4a16_experts_gfx942", wraps=entry
+        )
+
+    def _assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
+        kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
+        try:
+            stock = _run(scheme, layer, **batch)
+        finally:
+            scheme._w4a16_experts = kernel
+        got, want = from_kernel.double(), stock.double()
+        # The two paths add the same products in another order: 1.2e-4, 0.26% here.
+        # One routing weight off by 1% is 1.2e-3; a row routed to other experts 0.4.
+        self.assertLess(float((got - want).norm() / want.norm()), 1e-3)
+        same = from_kernel.view(torch.int16) == stock.view(torch.int16)
+        self.assertGreaterEqual(float(same.float().mean()), 0.99)
+
+    def test_a_scheme_has_the_kernel_handle_before_its_weights_are_processed(self):
+        # The dispatch reads the field on every call,
+        # also when the weight processing returned before it built the handle.
+        scheme = QuarkW4A4MXFp4MoE(
+            weight_config={"qscheme": "per_group"},
+            input_config={"qscheme": "per_group", "is_dynamic": True},
+        )
+        self.assertIsNone(scheme._w4a16_experts)
+
+    def test_only_batches_up_to_the_row_limit_take_the_kernel(self):
+        scheme, layer = self._covered()
+        self.assertIsNotNone(scheme._w4a16_experts)
+        limit = quark_w4a4_mxfp4_moe._W4A16_EXPERTS_GFX942_MAX_ROWS
+        small, large = self._batch(limit), self._batch(limit + 1)
+
+        with self._kernel_calls() as kernel:
+            from_kernel = _run(scheme, layer, **small)
+            self.assertEqual(kernel.call_count, 1)
+            past_limit = _run(scheme, layer, **large)
+            self.assertEqual(kernel.call_count, 1)
+
+        self._assert_matches_triton_kernels(
+            scheme=scheme, layer=layer, batch=small, from_kernel=from_kernel
+        )
+        scheme._w4a16_experts = None
+        self.assertTrue(torch.equal(past_limit, _run(scheme, layer, **large)))
+
+    def test_the_kernel_reads_the_gate_up_rows_as_the_loader_orders_them(self):
+        # The kernel reads w13 in place, as the loader leaves it: gate rows first;
+        # a loader that reorders the rows must fail here, in both forms of gate/up.
+        scheme, layer = self._covered()
+        for num_tokens in (1, 33):  # every slot one pair; slots of up to 16 pairs
+            batch = self._batch(num_tokens)
+            with self.subTest(num_tokens=num_tokens):
+                with self._kernel_calls() as kernel:
+                    from_kernel = _run(scheme, layer, **batch)
+                    self.assertEqual(kernel.call_count, 1)
+                self._assert_matches_triton_kernels(
+                    scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
+                )
+
+    def test_a_row_that_names_an_expert_twice_counts_it_as_triton_kernels_does(self):
+        # No router does this; the two paths must still agree on what it means.
+        scheme, layer = self._covered()
+        batch = self._batch(8)
+        batch["topk_ids"][::2, 2] = batch["topk_ids"][::2, 0]
+
+        with self._kernel_calls() as kernel:
+            from_kernel = _run(scheme, layer, **batch)
+            self.assertEqual(kernel.call_count, 1)
+
+        self._assert_matches_triton_kernels(
+            scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
+        )
+
+    def test_other_shapes_stay_on_triton_kernels(self):
+        scheme, _ = _build_rank(
+            weights=_random_weights(seed=0),
+            experts=slice(None),
+            runner_config=MoeRunnerConfig(
+                activation="silu",
+                gemm1_alpha=1.702,
+                gemm1_clamp_limit=7.0,
+                top_k=self.COVERED_TOP_K,
+            ),
+        )
+        self.assertIsNone(scheme._w4a16_experts)
+
+    def test_what_the_kernel_is_not_for_stays_on_triton_kernels(self):
+        # The kernel is SwiGLU-OAI with a clamp, takes top_k columns alone,
+        # and is not batch invariant: its sums follow the batch's routing.
+        for name, config, deterministic in (
+            ("no clamp", dict(gemm1_alpha=None, gemm1_clamp_limit=None), False),
+            ("fused shared experts", dict(num_fused_shared_experts=1), False),
+            ("deterministic inference", {}, True),
+        ):
+            with (
+                self.subTest(case=name),
+                mock.patch.object(
+                    quark_w4a4_mxfp4_moe,
+                    "batch_invariant_or_deterministic",
+                    return_value=deterministic,
+                ),
+            ):
+                scheme, layer = self._covered(**config)
+                self.assertIsNone(scheme._w4a16_experts)
+                with self._kernel_calls() as kernel:
+                    _run(scheme, layer, **self._batch(8))
+                    self.assertEqual(kernel.call_count, 0)
+
+    def test_a_batch_the_kernel_does_not_take_stays_on_triton_kernels(self):
+        scheme, layer = self._covered()
+        batch = self._batch(8)
+        more_columns = self._batch(8, top_k=self.COVERED_TOP_K + 1)
+        other_dtype = batch | {
+            "hidden_states": batch["hidden_states"].to(torch.float16)
+        }
+
+        for name, case in (("columns", more_columns), ("dtype", other_dtype)):
+            with self.subTest(batch=name), self._kernel_calls() as kernel:
+                out = _run(scheme, layer, **case)
+                self.assertEqual(kernel.call_count, 0)
+                self.assertEqual(out.dtype, case["hidden_states"].dtype)
 
 
 if __name__ == "__main__":

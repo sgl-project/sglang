@@ -20,6 +20,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import (
     _aiter_situ_uses_gu_interleaved_weights,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
@@ -124,6 +125,9 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
 _TRITON_W4A16_NUM_WARPS = 8
+# The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
+# it measured faster than triton_kernels on MI300X at 1, 2, 4 ... 64 rows.
+_W4A16_EXPERTS_GFX942_MAX_ROWS = 64
 
 
 def _clamped_swiglu_oai(
@@ -184,6 +188,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         self.static_input_scales = not self.input_quant.get("is_dynamic")
         self.with_bias = False
+        # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
+        self._w4a16_experts = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1276,10 +1282,48 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
+        # Holds the swizzled tensors' addresses: build it again if one is replaced;
+        # gate_up.py reads w13 as left here, gate rows first; reorder both or neither.
+        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(layer)
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
         torch.cuda.empty_cache()
+
+    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module):
+        cfg = self.moe_runner_config
+        # The kernel has no unclamped SwiGLU and takes top_k routed columns alone;
+        # its sums follow the batch's routing, so deterministic inference skips it.
+        if (
+            _arch != "gfx942"
+            or not self._w4a16_clamp_limit
+            or cfg.num_fused_shared_experts
+            or batch_invariant_or_deterministic()
+        ):
+            return None
+        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
+
+        assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
+        experts = prepare(
+            w13=self.w13_triton_weight.storage.data,
+            s13=self.w13_precision_config.b_mx_scale.storage.data,
+            w2=self.w2_triton_weight.storage.data,
+            s2=self.w2_precision_config.b_mx_scale.storage.data,
+            num_experts=self.num_experts,
+            # fp4x2: two K a byte
+            hidden_size=2 * layer.w13_weight.shape[2],
+            intermediate_size=self.intermediate_size,
+            top_k=cfg.top_k,
+            alpha=self._w4a16_alpha,
+            limit=self._w4a16_clamp_limit,
+        )
+        if experts is not None:
+            logger.info_once(
+                "Quark MXFP4 W4A16 on gfx942: batches of up to "
+                f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
+                "moe.w4a16_experts_gfx942."
+            )
+        return experts
 
     def _apply_triton_w4a16(
         self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
@@ -1300,6 +1344,26 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             # view(num_tokens, top_k, -1) cannot infer the hidden dim. Return the
             # empty combine input before the grouped GEMMs. x is (0, hidden_size).
             return StandardCombineInput(hidden_states=x)
+
+        # A batch of up to 64 rows, a decode step or a prefill that short,
+        # runs on gfx942 in a hand-written kernel over the same weights.
+        if (
+            self._w4a16_experts is not None
+            and num_tokens <= _W4A16_EXPERTS_GFX942_MAX_ROWS
+            and top_k == self.moe_runner_config.top_k
+            and x.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
+                w4a16_experts_gfx942,
+            )
+
+            out = w4a16_experts_gfx942(
+                layer=self._w4a16_experts,
+                x=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+            return StandardCombineInput(hidden_states=out)
 
         # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
         # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
