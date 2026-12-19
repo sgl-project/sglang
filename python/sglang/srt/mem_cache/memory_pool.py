@@ -3501,6 +3501,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def _quantized_scales(self, global_layer_id: int, k_scale, v_scale):
+        # A caller's layer scale is the checkpoint value; a global-scale method
+        # stores with the pool's converted scales, as the attention backends do.
+        if k_scale is not None and self.quant_method.needs_global_scale():
+            k_scale = v_scale = None
         if k_scale is None and hasattr(self.quant_method, "k_scales_gpu"):
             k_scale = self.quant_method.k_scales_gpu[
                 global_layer_id : global_layer_id + 1
@@ -3767,6 +3771,23 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         v_scale: Optional[float] = None,
         layer_id_override: Optional[int] = None,
     ):
+        if self.dtype == torch.float4_e2m1fn_x2:
+            # The quantized writer stores the block scales; rows past commit_lens
+            # go to the reserved slot 0, as in MHAView's MXFP8 prefix commit.
+            valid = (
+                torch.arange(loc_2d.shape[1], device=loc_2d.device)[None, :]
+                < commit_lens.to(loc_2d.device)[:, None]
+            )
+            self.set_kv_buffer(
+                layer,
+                KVWriteLoc(torch.where(valid, loc_2d, 0).reshape(-1), physical=True),
+                cache_k,
+                cache_v,
+                k_scale,
+                v_scale,
+                layer_id_override=layer_id_override,
+            )
+            return
         _set_mha_kv_buffer_prefix_valid(
             self,
             layer,
