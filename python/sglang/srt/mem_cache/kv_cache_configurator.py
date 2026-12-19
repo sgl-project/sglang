@@ -467,6 +467,15 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+def _kv_end_layer(layer_info: ModelLayerInfo) -> int:
+    """Return KV pool end layer, falling back to end_layer for test stubs."""
+    effective = getattr(layer_info, "effective_kv_end_layer", None)
+    if effective is not None:
+        return effective
+    kv_end = getattr(layer_info, "kv_end_layer", None)
+    return layer_info.end_layer if kv_end is None else kv_end
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -1400,7 +1409,7 @@ class KVCacheConfigurator:
             ctx=UnifiedBuildContext(
                 device=self.device,
                 start_layer=self.layer_info.start_layer,
-                end_layer=self.layer_info.end_layer,
+                end_layer=_kv_end_layer(self.layer_info),
                 enable_memory_saver=get_exec().features.enable_memory_saver,
                 need_sort=get_disagg().disaggregation_mode in ("decode", "prefill"),
                 lazy_compaction=_should_enable_lazy_compaction(),
@@ -2374,7 +2383,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             shard_spec=target_pool.shard_spec,
             shard_group=target_pool.shard_group,
         )
@@ -2519,7 +2528,7 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             compression_ratios=compression_ratios,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             enable_hisparse=get_memory().enable_hisparse,
             online_mtp_max_draft_tokens=(max_speculative_num_draft_tokens() or 0),
             unified_fp8=unified_fp8,
@@ -2670,7 +2679,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
         )
         return token_to_kv_pool
 
@@ -2835,7 +2844,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             use_combined_kv_buffer=self.use_combined_kv_buffer,
             modelslim_cache_layout=self.modelslim_cache_layout,
             **dsa_pool_kwargs,
@@ -2860,7 +2869,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             modelslim_cache_layout=self.modelslim_cache_layout,
         )
         return token_to_kv_pool
@@ -2943,7 +2952,7 @@ class KVCacheConfigurator:
             ),
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             index_head_dim=get_dsa_index_head_dim(self.model_config.hf_config),
             index_kpool=get_dsa_index_kpool(self.model_config.hf_config),
             index_kpool_compress=get_dsa_index_kpool_compress(
@@ -3026,7 +3035,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
         )
         return token_to_kv_pool
 
@@ -3069,7 +3078,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             **mla_pool_kwargs,
         )
         return token_to_kv_pool
@@ -3193,7 +3202,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             enable_hisparse=enable_hisparse,
             **hisparse_kwargs,
         )
@@ -3220,7 +3229,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
         )
 
     def _build_hybrid_linear_kv_pool(
@@ -3525,7 +3534,7 @@ class KVCacheConfigurator:
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
-            end_layer=self.layer_info.end_layer,
+            end_layer=_kv_end_layer(self.layer_info),
             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
             **pool_kwargs,
         )
