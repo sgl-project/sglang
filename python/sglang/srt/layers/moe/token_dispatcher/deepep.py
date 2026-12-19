@@ -799,15 +799,31 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         """Quantize to the wire format the dispatch carries; a platform that
         dispatches extra formats (int8/mxfp4/channel-wise fp8) overrides this."""
         if deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and self.use_fp8:
-            # TODO hard code 128 block quant,use fp8 communication
             hidden_states = sglang_per_token_group_quant_fp8(
                 hidden_states,
-                128,
+                # Must match the checkpoint's weight-scale granularity: a
+                # g128 quant on a g32-blocked (MXFP8) checkpoint silently
+                # halves activation fidelity, and the grouped GEMM recipe
+                # derived from the scale width then disagrees with the weights.
+                self._dispatch_quant_group_size(),
                 column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_tma_aligned=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                 scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
             )
         return hidden_states
+
+    def _dispatch_quant_group_size(self) -> int:
+        """Activation quant granularity the dispatcher's FP8 wire format uses.
+
+        Mirrors DeepEPv2Dispatcher's ``activation_scale_block_size``: the
+        checkpoint's weight_block_size when the consumer GEMMs run the MXFP8
+        (1,32) recipe, 128 for block-FP8 checkpoints. Falls back to 128 when
+        the quant config does not state a granularity (per-tensor FP8).
+        """
+        weight_block_size = (self.quant_config or {}).get("weight_block_size")
+        if weight_block_size is None:
+            return 128
+        return weight_block_size[1]
 
     def _get_quantization_kwargs(self, buffer: Buffer) -> dict:
         if not _is_npu:

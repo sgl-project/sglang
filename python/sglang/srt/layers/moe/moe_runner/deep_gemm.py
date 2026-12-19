@@ -1664,6 +1664,11 @@ def pre_permute_deepep_normal_to_deep_gemm(
     deterministic = get_exec().deterministic.enable_deterministic_inference
     buffer_init = torch.zeros if deterministic else torch.empty
 
+    # Activation-scale granularity: the dispatcher quantized the wire at the
+    # checkpoint's weight-block granularity, and the scale buffers and the
+    # grouped-GEMM recipe below must state the same value.
+    quant_block_size = quant_info.block_shape[1] if quant_info.block_shape else 128
+
     input_tensor = buffer_init(
         (all_tokens, K),
         device=hidden_states.device,
@@ -1672,13 +1677,13 @@ def pre_permute_deepep_normal_to_deep_gemm(
     if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
         # TODO check whether need `zeros`
         input_tensor_scale = torch.zeros(
-            (ceil_div(K // 128, 4), all_tokens),
+            (ceil_div(K // quant_block_size, 4), all_tokens),
             device=hidden_states.device,
             dtype=torch.int,
         ).transpose(0, 1)
     else:
         input_tensor_scale = buffer_init(
-            (all_tokens, K // 128),
+            (all_tokens, K // quant_block_size),
             device=hidden_states.device,
             dtype=torch.float32,
         )
@@ -1710,6 +1715,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
         m_indices,
         output_index,
         scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+        quant_block_size=quant_block_size,
     )
     dispose_tensor(hidden_states)
     if hidden_states_scale is not None:
@@ -1722,7 +1728,7 @@ def pre_permute_deepep_normal_to_deep_gemm(
         hidden_states_scale=input_tensor_scale,
         use_masked_gemm=False,
         m_indices=m_indices,
-        activation_scale_block_size=128,
+        activation_scale_block_size=quant_block_size,
     )
 
 

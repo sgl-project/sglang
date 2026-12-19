@@ -3421,6 +3421,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         else getattr(layer, "_aiter_gate_up_interleaved", None),
                     ),
                     "use_mxfp8": self.use_mxfp8,
+                    # The MoE weight-scale granularity the dispatcher-side FP8
+                    # activation quant must match (DeepEP normal dispatch).
+                    "weight_block_size": self.weight_block_size,
                 }
             )
 
