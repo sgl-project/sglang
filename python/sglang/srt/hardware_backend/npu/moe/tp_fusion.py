@@ -1,4 +1,4 @@
-from functools import cache
+from functools import cache, lru_cache
 from types import SimpleNamespace
 
 import torch
@@ -25,6 +25,12 @@ def _gmm1_kernel(packed: bool):
     )
 
     return NPUW4A8MXFP4MoEMethod() if packed else NPUMXFP8MoEMethod("w13")
+
+
+@lru_cache(maxsize=8)
+def _group_end(rows, device, stream):
+    # A stream-local entry is ready for reuse without a cross-stream wait.
+    return torch.full((1,), rows, dtype=torch.int64, device=device)
 
 
 def try_shared_gmm1(mlp, x: torch.Tensor):
@@ -104,7 +110,7 @@ def try_shared_gmm1(mlp, x: torch.Tensor):
 
     info = SimpleNamespace(w13_weight=weight, w13_weight_scale=scale)
     # A singleton count is already cumulative. Avoid launching cumsum.
-    ends = torch.full((1,), x.shape[0], dtype=torch.int64, device=x.device)
+    ends = _group_end(x.shape[0], x.device, torch.npu.current_stream(x.device))
     operand = _gmm1_kernel(packed).apply_fused_gmm1_swiglu(
         info, x, ends, None, group_list_type=0
     )
