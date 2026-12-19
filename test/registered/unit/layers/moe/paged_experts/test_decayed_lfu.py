@@ -629,6 +629,68 @@ class TestDecayedLFUPolicy(CustomTestCase):
                 ):
                     handle_moe_kernel_config(SimpleNamespace())
 
+    def test_large_decay_half_life_emits_non_fatal_warning(self):
+        class _StopAfterPagedExpertsValidation(Exception):
+            pass
+
+        def _run_paged_experts_validation(**overrides):
+            base = dict(
+                enable_paged_experts=True,
+                paged_experts_enable_disk=False,
+                paged_experts_host_memory_gb=None,
+                paged_experts_replacement_policy="decayed_lfu",
+                paged_experts_decay_half_life=16.0,
+            )
+            base.update(overrides)
+            with (
+                patch(
+                    "sglang.srt.arg_groups.moe_hook.resolving_view",
+                    return_value=SimpleNamespace(**base),
+                ),
+                patch(
+                    "sglang.srt.arg_groups.moe_hook.run_post_process_pass",
+                    side_effect=_StopAfterPagedExpertsValidation,
+                ),
+            ):
+                with self.assertRaises(_StopAfterPagedExpertsValidation):
+                    handle_moe_kernel_config(SimpleNamespace())
+
+        for large_hl in (64.0, 128.0):
+            with self.subTest(large_hl=large_hl):
+                with self.assertLogs(
+                    "sglang.srt.arg_groups.moe_hook", level="WARNING"
+                ) as logs:
+                    _run_paged_experts_validation(
+                        paged_experts_decay_half_life=large_hl
+                    )
+                self.assertTrue(
+                    any("8-32 steps" in msg and ">= 64" in msg for msg in logs.output),
+                    logs.output,
+                )
+
+        no_warn_cases = (
+            dict(paged_experts_decay_half_life=8.0),
+            dict(paged_experts_decay_half_life=16.0),
+            dict(paged_experts_decay_half_life=32.0),
+            dict(paged_experts_decay_half_life=63.9),
+            dict(
+                paged_experts_replacement_policy="lru",
+                paged_experts_decay_half_life=128.0,
+            ),
+            dict(
+                enable_paged_experts=False,
+                paged_experts_replacement_policy="lru",
+                paged_experts_decay_half_life=16.0,
+            ),
+        )
+        for case in no_warn_cases:
+            with self.subTest(case=case):
+                with patch(
+                    "sglang.srt.arg_groups.moe_hook.logger.warning"
+                ) as mock_warn:
+                    _run_paged_experts_validation(**case)
+                mock_warn.assert_not_called()
+
 
 class TestDecayedLFUExecutorFusedHostCopy(CustomTestCase):
     def test_device_executor_forwards_fused_host_copy_to_decayed_lfu_and_skips_gather(

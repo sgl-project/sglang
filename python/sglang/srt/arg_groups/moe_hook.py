@@ -136,6 +136,17 @@ def handle_moe_kernel_config(server_args: Any):
         raise ValueError(
             "The argument paged-experts-decay-half-life requires --enable-paged-experts."
         )
+    if (
+        cfg.enable_paged_experts
+        and cfg.paged_experts_replacement_policy == "decayed_lfu"
+        and float(half_life) >= 64.0
+    ):
+        logger.warning(
+            "--paged-experts-decay-half-life=%s is >= 64 steps; half-lives >= 64 "
+            "can retain stale experts and regress significantly vs LRU at large K. "
+            "Recommended range is 8-32 steps (default: 16.0).",
+            half_life,
+        )
 
     run_post_process_pass(server_args, _moe_runner_backend_quant_constraints)
 

@@ -1242,8 +1242,10 @@ class ExecMoe(msgspec.Struct):
     paged_experts_decay_half_life: A[
         float,
         "Half-life in forward steps for --paged-experts-replacement-policy decayed_lfu "
-        "(default: 16.0). Must be finite with a positive normal float32 reciprocal strictly "
-        "below 512.0 (half-life > 1/512).",
+        "(default: 16.0). Recommended range: 8-32 steps; half-lives >= 64 steps (and "
+        "plain LFU) can retain stale experts and regress significantly vs LRU at large K. "
+        "Must be finite with a positive normal float32 reciprocal strictly below 512.0 "
+        "(half-life > 1/512).",
     ] = 16.0
 
     # -------------------------------------------------------------------------

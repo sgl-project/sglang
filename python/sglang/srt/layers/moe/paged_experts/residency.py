@@ -126,6 +126,10 @@ class DecayedLFUPolicy:
     the relative priority order matches the true decayed frequency exactly. Every distinct expert
     used in a step adds 1 to its decayed count; a missing expert evicts the lowest-priority slot
     unused in this wave (lowest slot index on ties) and enters with frequency 1.
+
+    Recommended ``half_life`` range is ``8``-``32`` steps (default ``16.0``); half-lives
+    ``>= 64`` steps (and plain LFU) can retain stale experts and regress significantly vs LRU
+    at large cache sizes ``K``.
     """
 
     def __init__(
