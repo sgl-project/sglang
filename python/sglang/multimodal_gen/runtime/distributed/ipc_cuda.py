@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Keep CUDA tensors off the pickle path for local scheduler hops.
+"""Keep CUDA tensors off the control socket for local scheduler hops.
 
 Two hops share the same tree walk:
 
 - ComfyUI / DiffGenerator ↔ rank-0: replace tensors with ``CudaIpcRef``
-  handles before pickle, rebuild with ``UntypedStorage._new_shared_cuda``
-- ComfyUI multi-rank recv: detach tensors for NCCL, pickle the skeleton,
+  handles before encoding, rebuild with ``UntypedStorage._new_shared_cuda``
+- ComfyUI multi-rank recv: detach tensors for NCCL, encode the skeleton,
   attach them again (not the disagg extract path)
 """
 
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,20 +26,8 @@ logger = init_logger(__name__)
 # and the allocation must stay alive until the consumer maps it.
 # Do not LRU-evict: a live handle that is dropped before the peer maps it
 # silently corrupts the hop.
-_PRODUCER_TENSORS: OrderedDict[tuple[bytes, int], torch.Tensor] = OrderedDict()
+_PRODUCER_TENSORS: dict[tuple[bytes, int, bytes, int], torch.Tensor] = {}
 _WARNED_ASYNC_ALLOC = False
-
-
-def _producer_key(handle: bytes, storage_offset_bytes: int) -> tuple[bytes, int]:
-    return (handle, storage_offset_bytes)
-
-
-def _retain_producer_tensor(
-    handle: bytes, storage_offset_bytes: int, tensor: torch.Tensor
-) -> None:
-    key = _producer_key(handle, storage_offset_bytes)
-    _PRODUCER_TENSORS[key] = tensor
-    _PRODUCER_TENSORS.move_to_end(key)
 
 
 def release_retained_producer_tensors() -> None:
@@ -50,7 +37,7 @@ def release_retained_producer_tensors() -> None:
 
 @dataclass
 class CudaIpcRef:
-    """Picklable CUDA IPC handle plus enough metadata to rebuild the tensor."""
+    """Serializable CUDA IPC handle plus enough metadata to rebuild the tensor."""
 
     dtype: str
     shape: tuple[int, ...]
@@ -64,6 +51,15 @@ class CudaIpcRef:
     ref_counter_offset: int
     event_handle: bytes
     event_sync_required: bool
+
+    def _producer_key(self):
+        # Views can share one allocation, but each export has its own counter.
+        return (
+            self.handle,
+            self.storage_offset_bytes,
+            self.ref_counter_handle,
+            self.ref_counter_offset,
+        )
 
     @classmethod
     def from_tensor(cls, tensor: torch.Tensor) -> CudaIpcRef:
@@ -94,7 +90,8 @@ class CudaIpcRef:
             event_handle=event_handle,
             event_sync_required=bool(event_sync_required),
         )
-        _retain_producer_tensor(handle, int(storage_offset_bytes), tensor)
+        if handle is not None and storage_size_bytes:
+            _PRODUCER_TENSORS[ref._producer_key()] = tensor
         return ref
 
     def materialize(self) -> torch.Tensor:
@@ -104,10 +101,13 @@ class CudaIpcRef:
                 self.shape, dtype=dtype, device=f"cuda:{self.device_index}"
             )
 
-        local = _PRODUCER_TENSORS.pop(
-            _producer_key(self.handle, self.storage_offset_bytes), None
-        )
+        local = _PRODUCER_TENSORS.pop(self._producer_key(), None)
         if local is not None:
+            # No peer mapping will consume this export's reference. As in
+            # PyTorch's CUDA storage cache hit, release it exactly once.
+            torch.UntypedStorage._release_ipc_counter_cuda(
+                self.ref_counter_handle, self.ref_counter_offset
+            )
             return local.detach().clone()
 
         torch.cuda._lazy_init()
@@ -152,7 +152,7 @@ def _spill_one(value: Any) -> Any:
             return CudaIpcRef.from_tensor(value)
         except RuntimeError as exc:
             # cudaMallocAsync (ComfyUI default) cannot export IPC handles.
-            # Leave the tensor in place so pickle falls back to a host copy.
+            # Leave the tensor in place so the encoder falls back to a host copy.
             msg = str(exc)
             if "shareIpcHandle" not in msg and "cudaMallocAsync" not in msg:
                 raise
@@ -160,7 +160,7 @@ def _spill_one(value: Any) -> Any:
             if not _WARNED_ASYNC_ALLOC:
                 _WARNED_ASYNC_ALLOC = True
                 logger.warning(
-                    "CUDA IPC export failed (%s); falling back to a host pickle "
+                    "CUDA IPC export failed (%s); falling back to a host MessagePack "
                     "copy. ComfyUI's default cudaMallocAsync pool cannot export "
                     "IPC handles.",
                     exc,

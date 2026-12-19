@@ -2,10 +2,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_rank,
     get_tp_world_size,
     get_world_group,
+)
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    broadcast_values,
+    gather_to_rank,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -14,13 +20,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
     TensorUpdateChecker,
 )
+from sglang.multimodal_gen.runtime.post_training.weight_wire import decode_named_tensors
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     WeightsUpdater,
     get_updatable_modules,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import MultiprocessingSerializer
-from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
@@ -70,22 +75,31 @@ class GPUWorkerPostTrainingMixin:
         if error is not None:
             return False, error
 
-        monkey_patch_torch_reductions()
         try:
-            named_tensors = MultiprocessingSerializer.deserialize(payload)
+            shared_group = None
+            if req.payload_gpu_uuids is None and len(req.serialized_named_tensors) == 1:
+                world = get_world_group()
+                if world.world_size > 1:
+                    shared_group = world
+            named_tensors = decode_named_tensors(payload, shared_group=shared_group)
         except Exception as e:
             return False, f"Failed to deserialize serialized_named_tensors: {e}"
 
         self._restore_server_lora()
         updater = WeightsUpdater(self.pipeline)
-        return updater.update_weights_from_tensor(
-            named_tensors=named_tensors,
-            load_format=req.load_format,
-            target_modules=req.target_modules,
-            weight_update_mode=req.weight_update_mode,
-            lora_alpha=req.lora_alpha,
-            lora_rank=req.lora_rank,
-        )
+        try:
+            return updater.update_weights_from_tensor(
+                named_tensors=named_tensors,
+                load_format=req.load_format,
+                target_modules=req.target_modules,
+                weight_update_mode=req.weight_update_mode,
+                lora_alpha=req.lora_alpha,
+                lora_rank=req.lora_rank,
+            )
+        finally:
+            # Keep the IPC mapping alive through the last device copy.
+            if torch.cuda.is_available():
+                torch.cuda.current_stream().synchronize()
 
     def update_weights_from_tensor_checker(
         self,
@@ -106,11 +120,9 @@ class GPUWorkerPostTrainingMixin:
         if self.sp_group.world_size == 1:
             return result
 
-        import torch
-
         is_sp_root = self.sp_group.rank_in_group == 0
         gathered_results = [None] * self.sp_group.world_size if is_sp_root else None
-        torch.distributed.gather_object(
+        gather_to_rank(
             result,
             gathered_results,
             dst=self.sp_group.first_rank,
@@ -138,7 +150,7 @@ class GPUWorkerPostTrainingMixin:
                 final_result = result
 
         final_result_holder = [final_result]
-        torch.distributed.broadcast_object_list(
+        broadcast_values(
             final_result_holder,
             src=self.sp_group.first_rank,
             group=self.sp_cpu_group,
