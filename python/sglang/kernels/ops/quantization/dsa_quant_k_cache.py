@@ -300,8 +300,13 @@ def _quantize_k_cache_fast_kernel(
             y_s_bits = tl.maximum(y_s, 1e-4).to(tl.int32, bitcast=True)
             y_s_exp = (y_s_bits >> 23) + ((y_s_bits & 0x7FFFFF) != 0).to(tl.int32)
             y_s = (y_s_exp << 23).to(tl.float32, bitcast=True)
-        y_s_inv = 1.0 / y_s
-        y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(
+            y_scaled = y * (1.0 / y_s)
+        else:
+            # Guard exact-zero and subnormal y_s where 1.0 / y_s overflows to +inf
+            # (causing 0.0 * inf = NaN, which tl.clamp maps to +FP8_MAX).
+            safe_y_s = tl.where(y_s > 0.0, y_s, 1.0)
+            y_scaled = tl.where(y == 0.0, 0.0, y / safe_y_s)
+        y_q = tl.clamp(y_scaled, FP8_MIN, FP8_MAX).to(
             output_nope_q_ptr.dtype.element_ty
         )
 
