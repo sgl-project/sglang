@@ -752,11 +752,6 @@ def build_url_citations(
     An annotation names the span of the answer it belongs to, so a result the
     answer never spells out is not reported as a citation of text citing it.
     """
-    spans: dict[str, tuple[int, int]] = {}
-    for match in _ANSWER_URL.finditer(answer):
-        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
-        if url and url not in spans:
-            spans[url] = (match.start(), match.start() + len(url))
     titles: dict[str, str] = {}
     for execution in executions:
         if execution.error:
@@ -765,6 +760,20 @@ def build_url_citations(
             url = item.get("final_url") or item.get("url")
             if url and url not in titles:
                 titles[url] = item.get("title") or url
+
+    # The "!" in /Yahoo! can belong to the source. Of URLs differing only
+    # in trailing punctuation, prefer the longest one the answer spells out.
+    by_stem: dict[str, list[str]] = {}
+    for url in titles:
+        by_stem.setdefault(url.rstrip(_URL_SENTENCE_PUNCTUATION), []).append(url)
+
+    spans: dict[str, tuple[int, int]] = {}
+    for match in _ANSWER_URL.finditer(answer):
+        raw = match.group()
+        candidates = by_stem.get(raw.rstrip(_URL_SENTENCE_PUNCTUATION), ())
+        url = max((u for u in candidates if raw.startswith(u)), key=len, default=None)
+        if url is not None and url not in spans:
+            spans[url] = (match.start(), match.start() + len(url))
     citations = [
         {
             "type": "url_citation",
