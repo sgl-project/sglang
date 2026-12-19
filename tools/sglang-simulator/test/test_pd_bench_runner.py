@@ -786,6 +786,9 @@ class _FixedEstimator:
     def est_excursion(self, nbytes: int, req_id: str, wave_index: int) -> float:
         return self.excursion
 
+    def finish_request(self, req_id: str) -> None:
+        pass
+
 
 def _options(**config):
     return resolve_wave_options(
@@ -873,6 +876,9 @@ class _LinearEstimator:
 
     def est_excursion(self, nbytes: int, req_id: str, wave_index: int) -> float:
         return 0.0
+
+    def finish_request(self, req_id: str) -> None:
+        pass
 
 
 def _flow(req_id, src, dst, emit=0.0):
@@ -1072,6 +1078,22 @@ def test_excursion_is_reproducible_per_request():
     second = KVTransferEstimator(_network("RDMA", seed=7))
     second.est_excursion(32_000_000, req_id="other", wave_index=0)
     assert _draws(first) == _draws(second)
+
+
+def test_schedule_releases_excursion_rng_after_last_wave():
+    estimator = KVTransferEstimator(_network("RDMA", seed=7))
+    reference = KVTransferEstimator(_network("RDMA", seed=7))
+    requests = [_request("b", emits=(0.0, 0.0, 0.0)), _request("r")]
+
+    scheduled = schedule_edge(requests, estimator)
+
+    for request in requests:
+        expected = sum(
+            reference.est_excursion(w.nbytes, request.req_id, w.wave_index)
+            for w in request.waves
+        )
+        assert scheduled[request.req_id].excursion_s == pytest.approx(expected)
+    assert not estimator.excursion._req_rngs
 
 
 def test_configured_bandwidth_wins_over_the_accelerator():
