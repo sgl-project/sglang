@@ -10,7 +10,15 @@ import logging
 import time
 from contextlib import AsyncExitStack
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Optional,
+    Union,
+)
 
 import jinja2
 import meteorjson
@@ -81,6 +89,8 @@ from sglang.srt.entrypoints.openai.protocol import (
     UsageInfo,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
+    SYSTEM_BLOCK_LABEL,
+    USER_MESSAGE_LABEL,
     custom_tool_description,
     custom_tool_names,
     custom_tool_parameters,
@@ -90,6 +100,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     encode_custom_tool_input,
     encode_reasoning_state,
     label_developer_content,
+    label_instruction_content,
     namespace_function_names,
     namespace_functions,
     response_tool_name,
@@ -98,6 +109,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
+    flat_namespace_tool_name,
 )
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
@@ -501,10 +513,42 @@ class OpenAIServingResponses(OpenAIServingChat):
         if arguments_error is not None:
             return self.create_error_response(arguments_error, param="input")
 
+        collision_error = self._replayed_call_collision(request)
+        if collision_error is not None:
+            return self.create_error_response(collision_error, param="input")
+
         tool_adapter = None
-        if self._tool_adapter_cls is not None:
+        tool_adapter_cls = self._tool_adapter_cls
+        # Muse / native-namespace renderers render namespaces themselves, and
+        # Harmony has its own tool-name wire format; for the other models,
+        # without a shell tool the Beam adapter only flattens namespace members.
+        if (
+            tool_adapter_cls is None
+            and not self.use_harmony
+            and self.tool_call_parser != "muse"
+            and not self._renders_natively(request)
+            and any(tool.type == "namespace" for tool in request.tools)
+            and not any(tool.type == "shell" for tool in request.tools)
+        ):
+            if any(
+                tool.type == "namespace"
+                and (
+                    tool.defer_loading is True
+                    or any(
+                        isinstance(member, dict) and member.get("defer_loading") is True
+                        for member in (tool.tools or [])
+                    )
+                )
+                for tool in request.tools
+            ):
+                return self.create_error_response(
+                    "Deferred namespace tools (defer_loading=true) are not supported by this model",
+                    param="tools",
+                )
+            tool_adapter_cls = BeamToolAdapter
+        if tool_adapter_cls is not None:
             try:
-                request, tool_adapter = self._tool_adapter_cls.from_request(
+                request, tool_adapter = tool_adapter_cls.from_request(
                     request,
                     tool_call_parser=self.tool_call_parser,
                     input_items=self._response_input_history(request),
@@ -1664,6 +1708,18 @@ class OpenAIServingResponses(OpenAIServingChat):
             chat_tools and self.tool_call_parser and request.tool_choice != "none"
         )
 
+    def _can_emit_tool_calls(
+        self, request: ResponsesRequest, chat_tools: list[Tool]
+    ) -> bool:
+        """Whether the response can report a call at all: with nothing callable,
+        or under `none`, every message is the final answer, so holding the stream
+        to label its phase only delays the client."""
+        if not chat_tools or request.effective_tool_choice() == "none":
+            return False
+        return self._tool_call_parsing_enabled(
+            request, chat_tools
+        ) or self._uses_required_tool_json(request, chat_tools)
+
     @staticmethod
     def _tool_parsing_active(request: ResponsesRequest, chat_tools: list) -> bool:
         return bool(
@@ -2003,6 +2059,59 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool.type == TOOL_SEARCH for tool in request.tools
         )
 
+    def _namespace_call_namer(self) -> Optional[Callable[[str, str], str]]:
+        """How this model names a namespace member in a call the history replays:
+        Muse's dotted form, a native encoder's own name, or the flat joined name a
+        generic renderer is offered."""
+        if self.tool_call_parser == "muse":
+            return lambda namespace, name: f"{namespace}.{name}"
+        adapter = self._encoding_adapter
+        encoder = adapter.native_encoder if adapter is not None else None
+        if encoder is not None:
+            return encoder.namespace_call_name
+        return flat_namespace_tool_name
+
+    def _replayed_call_collision(self, request: ResponsesRequest) -> Optional[str]:
+        """Why a replayed namespace-member call would stand for another tool: this
+        renderer replays it under a name built from its namespace and own name, and
+        the current request can declare that name for an unrelated tool. The
+        declaration check sees only this request's tools, so the clash is left to
+        reach the prompt and attribute the earlier call and result to that tool."""
+        if self._renders_natively(request):
+            # The native path binds stored calls in conversion order and already
+            # reports a moved or redefined name.
+            return None
+        namer = self._namespace_call_namer()
+        if namer is None:
+            return None
+        declared: dict[str, Optional[tuple]] = {}
+        for tool in request.tools:
+            if tool.type == "namespace" and tool.name:
+                for member in namespace_functions(tool):
+                    declared[namer(tool.name, member["name"])] = (
+                        tool.name,
+                        member["name"],
+                    )
+            elif tool.type in ("function", "custom") and tool.name:
+                declared.setdefault(tool.name, None)
+        for item in self._history_items(request):
+            if not isinstance(item, dict) or item.get("type") not in (
+                "function_call",
+                "custom_tool_call",
+            ):
+                continue
+            namespace, name = item.get("namespace"), item.get("name")
+            if not namespace or not isinstance(name, str):
+                continue
+            alias = namer(namespace, name)
+            if alias in declared and declared[alias] != (namespace, name):
+                return (
+                    f"The history called {namespace}.{name} as {alias!r}, which this "
+                    "request declares as a different tool; declare the namespace the "
+                    "call was made with, or rename that tool"
+                )
+        return None
+
     def _response_tools_to_chat_tools(self, request: ResponsesRequest) -> list[Tool]:
         if request._tool_state.chat_tools is not None:
             return list(request._tool_state.chat_tools)
@@ -2190,12 +2299,24 @@ class OpenAIServingResponses(OpenAIServingChat):
             ],
         }
 
+    @staticmethod
+    def _replayed_tool_name(
+        message: dict, namespace_call_name: Optional[Callable[[str, str], str]]
+    ) -> Any:
+        """The name a namespaced call is replayed under, as this model declares and
+        parses that member; a call without a namespace keeps its own name."""
+        name = message.get("name")
+        namespace = message.get("namespace")
+        if not namespace or namespace_call_name is None:
+            return name
+        return namespace_call_name(namespace, name)
+
     @classmethod
     def _normalize_response_message_for_chat(
         cls,
         message: Any,
         *,
-        tool_call_parser: Optional[str] = None,
+        namespace_call_name: Optional[Callable[[str, str], str]] = None,
         keep_media: bool = True,
     ) -> Any:
         """Convert one Responses-API input item to a chat-completions message."""
@@ -2231,15 +2352,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                 raw = meteorjson.dumps(raw).decode("utf-8")
             else:
                 raw = "{}"
-            name = message.get("name")
-            if tool_call_parser == "muse" and message.get("namespace"):
-                name = f"{message['namespace']}.{name}"
+            name = cls._replayed_tool_name(message, namespace_call_name)
             return cls._chat_tool_call_message(message, name, raw)
         if msg_type == "custom_tool_call":
             # Replay through the same single-string shim the tool was offered as.
+            name = cls._replayed_tool_name(message, namespace_call_name)
             return cls._chat_tool_call_message(
                 message,
-                message.get("name"),
+                name,
                 encode_custom_tool_input(message.get("input") or ""),
             )
         if msg_type in ("function_call_output", "custom_tool_call_output"):
@@ -2394,15 +2514,24 @@ class OpenAIServingResponses(OpenAIServingChat):
                 }
             )
 
+        explicit_system_ids: set[int] = set()
+        namespace_call_name = self._namespace_call_namer()
         for input_item in self._response_input_history(request):
             if tool_adapter is not None:
                 input_item = tool_adapter.input_item(input_item)
+            raw_role = (
+                input_item.get("role")
+                if isinstance(input_item, dict)
+                else getattr(input_item, "role", None)
+            )
             normalized = self._normalize_response_message_for_chat(
                 input_item,
-                tool_call_parser=self.tool_call_parser,
+                namespace_call_name=namespace_call_name,
                 keep_media=self.tokenizer_manager.model_config.is_multimodal,
             )
             if normalized is not None:
+                if raw_role == "system":
+                    explicit_system_ids.add(id(normalized))
                 messages.append(normalized)
 
         # One Responses-API assistant turn maps to multiple input items
@@ -2415,12 +2544,191 @@ class OpenAIServingResponses(OpenAIServingChat):
         if self.supports_inline_system:
             return messages
 
+        def _as_parts(content: Any) -> list:
+            if isinstance(content, list):
+                return list(content)
+            if isinstance(content, str) and content:
+                return [{"type": "text", "text": content}]
+            return []
+
+        def _is_text_part(part: Any) -> bool:
+            return isinstance(part, dict) and part.get("type") == "text"
+
+        def _join_parts(first: list, second: list) -> list:
+            """Concatenate two chat part lists. A template renders adjacent text
+            parts with nothing between them, so a text boundary keeps its blank
+            line inside one part rather than relying on how parts are joined."""
+            if not first or not second:
+                return first + second
+            joined = [*first]
+            head, *tail = second
+            if _is_text_part(joined[-1]) and _is_text_part(head):
+                joined[-1] = {
+                    "type": "text",
+                    "text": f"{joined[-1]['text']}\n\n{head['text']}",
+                }
+            else:
+                joined.append(head)
+            return [*joined, *tail]
+
+        def _merge_user_contents(first: Any, second: Any) -> Any:
+            if not first:
+                return second
+            if not second:
+                return first
+            if isinstance(first, str) and isinstance(second, str):
+                return f"{first}\n\n{second}"
+            return _join_parts(_as_parts(first), _as_parts(second))
+
+        def _has_media(content: Any) -> bool:
+            """Whether the content carries media of its own. Models that place media
+            at placeholders written in the text count them per turn, so one turn's
+            media would land in the other turn's placeholders once folded together."""
+            return any(
+                isinstance(part, dict) and part.get("type") not in (None, "text")
+                for part in _as_parts(content)
+            )
+
+        def _append_user_message(instructions: Any, user_content: Any) -> Any:
+            """Fold the user message after an instruction block, marked so the two
+            still read as separate parts of one turn."""
+            if not instructions:
+                return user_content
+            if not user_content:
+                return instructions
+            if isinstance(instructions, str) and isinstance(user_content, str):
+                return f"{instructions}\n\n{USER_MESSAGE_LABEL}\n{user_content}"
+            return _join_parts(
+                _as_parts(instructions),
+                _as_parts(
+                    label_instruction_content(
+                        user_content, USER_MESSAGE_LABEL, part_type="text"
+                    )
+                ),
+            )
+
         # Most chat templates expect a single leading ``system`` message;
-        # coalesce any ``instructions`` + interleaved ``developer`` entries.
+        # coalesce the ``instructions`` + ``developer`` entries that precede the
+        # conversation. A later one stays in place as a (labelled) user turn
+        # (keeping tool calls contiguous with their results, and merging into
+        # an adjacent user turn so strict alternation templates still render).
         system_chunks: list[str] = []
         other_msgs: list = []
+        pending_instructions: list = []
+
+        def _append_to_prev_or_new_user(content: Any, turn: Optional[dict]) -> None:
+            """Place a user turn, folding it into the one before it when that is a
+            user turn too: templates that alternate roles reject two in a row. Only
+            content that carries no media of its own folds: an instruction never
+            does, so it folds even into a user turn that has an image, and the roles
+            keep alternating. Content that does carry media stays a turn of its own,
+            whichever turn before it had media, so its image keeps a placeholder of
+            its own instead of landing on the other turn's."""
+            if (
+                other_msgs
+                and isinstance(other_msgs[-1], dict)
+                and other_msgs[-1].get("role") == "user"
+                and not _has_media(content)
+            ):
+                prev = dict(other_msgs[-1])
+                prev["content"] = _merge_user_contents(prev.get("content"), content)
+                other_msgs[-1] = prev
+            elif turn is None:
+                other_msgs.append({"role": "user", "content": content})
+            else:
+                other_msgs.append({**turn, "content": content})
+
+        def _take_pending() -> Any:
+            combined = pending_instructions[0]
+            for extra in pending_instructions[1:]:
+                combined = _merge_user_contents(combined, extra)
+            pending_instructions.clear()
+            return combined
+
+        def _flush_pending_to_prev_or_new() -> None:
+            if not pending_instructions:
+                return
+            _append_to_prev_or_new_user(_take_pending(), None)
+
+        def _last_user_index() -> int:
+            for index in range(len(other_msgs) - 1, -1, -1):
+                msg = other_msgs[index]
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    return index
+            return -1
+
+        def _moves_thinking_boundary() -> bool:
+            """Whether a user turn appended here would rewrite an earlier assistant
+            block. dsv32 frames assistant thinking by position: it renders a thinking
+            block for the assistant turns that follow the last user one and rejects a
+            turn there that carries neither reasoning nor a call. So where those turns
+            still render one, a user turn would drop their reasoning and re-prefill
+            everything after them; a plain reply is the opposite case, valid only
+            behind a new user boundary."""
+            if getattr(self, "chat_encoding_spec", None) != "dsv32":
+                return False
+            turns = [
+                msg
+                for msg in other_msgs[_last_user_index() + 1 :]
+                if isinstance(msg, dict) and msg.get("role") == "assistant"
+            ]
+            return bool(turns) and all(
+                msg.get("reasoning_content") or msg.get("tool_calls") for msg in turns
+            )
+
+        def _after_completed_tool_result() -> bool:
+            if not other_msgs or not isinstance(other_msgs[-1], dict):
+                return False
+            if other_msgs[-1].get("role") != "tool":
+                return False
+            idx = len(other_msgs) - 1
+            while (
+                idx >= 0
+                and isinstance(other_msgs[idx], dict)
+                and other_msgs[idx].get("role") == "tool"
+            ):
+                idx -= 1
+            if (
+                idx < 0
+                or not isinstance(other_msgs[idx], dict)
+                or other_msgs[idx].get("role") != "assistant"
+            ):
+                return False
+            tool_calls = other_msgs[idx].get("tool_calls") or []
+            return len(other_msgs) - 1 - idx == len(tool_calls)
+
+        def _flush_instruction(*, trailing: bool) -> None:
+            """Place a pending instruction that arrives after the last user turn.
+
+            A user turn keeps the generation marker the encoder writes for the answer
+            that follows it, and folds into the user turn before it so no template
+            sees two in a row. Where that would rewrite an earlier assistant block the
+            prefix matters more: a system message renders in place, is not counted as
+            a user turn, and leaves the thinking boundary where it is. On replay
+            (trailing=False), only a completed tool result re-opens <think>/</think>
+            in encoding_dsv32, so a developer update after a reasoned text reply stays
+            a user turn to preserve the assistant boundary."""
+            if not pending_instructions:
+                return
+            if _moves_thinking_boundary() and (
+                trailing or _after_completed_tool_result()
+            ):
+                content = _take_pending()
+                if content:
+                    other_msgs.append({"role": "system", "content": content})
+                return
+            _flush_pending_to_prev_or_new()
+
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
+                if other_msgs:
+                    content = m.get("content")
+                    if id(m) in explicit_system_ids:
+                        content = label_instruction_content(
+                            content, SYSTEM_BLOCK_LABEL, part_type="text"
+                        )
+                    pending_instructions.append(content)
+                    continue
                 content = m.get("content")
                 if isinstance(content, str):
                     system_chunks.append(content)
@@ -2431,7 +2739,33 @@ class OpenAIServingResponses(OpenAIServingChat):
                             if isinstance(text, str):
                                 system_chunks.append(text)
             else:
+                if (
+                    pending_instructions
+                    and isinstance(m, dict)
+                    and m.get("role") == "tool"
+                    and other_msgs
+                    and isinstance(other_msgs[-1], dict)
+                    and (
+                        other_msgs[-1].get("role") == "tool"
+                        or (
+                            other_msgs[-1].get("role") == "assistant"
+                            and other_msgs[-1].get("tool_calls")
+                        )
+                    )
+                ):
+                    other_msgs.append(m)
+                    continue
+                if (
+                    pending_instructions
+                    and isinstance(m, dict)
+                    and m.get("role") == "user"
+                ):
+                    content = _append_user_message(_take_pending(), m.get("content"))
+                    _append_to_prev_or_new_user(content, m)
+                    continue
+                _flush_instruction(trailing=False)
                 other_msgs.append(m)
+        _flush_instruction(trailing=True)
         if system_chunks:
             return [
                 {"role": "system", "content": "\n\n".join(system_chunks)}
@@ -2879,10 +3213,8 @@ class OpenAIServingResponses(OpenAIServingChat):
         tool_adapter=None,
     ) -> AsyncGenerator[str, None]:
         pending: list[dict] = []
-        can_call_tools = (
-            bool(self._response_tools_to_chat_tools(request))
-            and request.effective_tool_choice() != "none"
-        )
+        chat_tools = self._response_tools_to_chat_tools(request)
+        can_call_tools = self._can_emit_tool_calls(request, chat_tools)
         response_id = request.request_id
         stream_owner: object | None = None
         if self.enable_response_store and request.store:

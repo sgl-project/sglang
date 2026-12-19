@@ -48,6 +48,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     _MediaInputValidationError,
 )
 from sglang.srt.entrypoints.tool import Tool
+from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
@@ -1576,8 +1577,9 @@ INLINE_SYSTEM_TEMPLATE = (
 def test_inline_instruction_keeps_history_prefix(
     encoding_spec, chat_template_name, jinja_template, preserve
 ):
-    """An appended developer instruction stays in place when the renderer supports
-    inline system; hoisting it rewrites the prompt prefix and defeats KV reuse."""
+    """An appended developer instruction stays in place: as a system message when the
+    renderer supports inline system, else as a labelled user turn. Hoisting it into
+    the leading system message rewrites the prompt prefix and defeats KV reuse."""
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
     tokenizer_manager.tokenizer.chat_template = jinja_template
@@ -1605,13 +1607,605 @@ def test_inline_instruction_keeps_history_prefix(
             model="x", instructions="Stable instructions", input=history + appended
         )
     )
+    assert after[: len(before)] == before
+    assert after[len(before)]["role"] == ("system" if preserve else "user")
     if preserve:
-        assert after[: len(before)] == before
-        assert after[len(before)]["role"] == "system"
-        assert "New instruction" in after[len(before)]["content"]
+        assert (
+            after[len(before)]["content"] == "Developer instructions:\nNew instruction"
+        )
+        assert after[len(before) + 1]["content"] == "Next turn"
     else:
-        assert [m["role"] for m in after].count("system") == 1
-        assert "New instruction" in after[0]["content"]
+        assert [m["role"] for m in after] == ["system", "user", "assistant", "user"]
+        assert (
+            after[len(before)]["content"]
+            == "Developer instructions:\nNew instruction\n\nUser message:\nNext turn"
+        )
+
+
+def test_late_system_and_tool_interleaved_instruction_on_non_inline():
+    """On non-inline templates, a late explicit system update keeps a System
+    instructions label, and a developer update between a function call and its
+    output stays after the tool output so call/result remain contiguous."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    late_sys = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "system", "content": "System update"},
+                {"role": "user", "content": "Next"},
+            ],
+        )
+    )
+    assert [m["role"] for m in late_sys] == ["system", "user", "assistant", "user"]
+    assert (
+        late_sys[-1]["content"]
+        == "System instructions:\nSystem update\n\nUser message:\nNext"
+    )
+
+    tool_interleaved = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable",
+            input=[
+                {"role": "user", "content": "Run"},
+                {
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "ls",
+                    "arguments": "{}",
+                },
+                {"role": "developer", "content": "Keep brief"},
+                {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+                {"role": "user", "content": "Done"},
+            ],
+        )
+    )
+    assert [m["role"] for m in tool_interleaved] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "user",
+    ]
+    assert (
+        tool_interleaved[-1]["content"]
+        == "Developer instructions:\nKeep brief\n\nUser message:\nDone"
+    )
+
+
+def test_late_instruction_and_user_message_keep_their_boundary():
+    """A folded turn marks where the user's own words start, in string and multipart
+    content alike, so the instruction is not read as part of the user's request.
+    Multipart keeps one text part: a template renders adjacent parts with nothing
+    between them, so a separate label part would glue the two texts together."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "What changed?"}],
+                },
+            ],
+        )
+    )
+    assert merged[-1]["content"] == [
+        {
+            "type": "text",
+            "text": "Developer instructions:\nPrefer short answers"
+            "\n\nUser message:\nWhat changed?",
+        }
+    ]
+
+    # An image first in the user's content stays under its label, not the instruction.
+    leading_image = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "http://x/y.png"},
+                        {"type": "input_text", "text": "What is this?"},
+                    ],
+                },
+            ],
+        )
+    )
+    assert leading_image[-1]["content"] == [
+        {
+            "type": "text",
+            "text": "Developer instructions:\nPrefer short answers\n\nUser message:",
+        },
+        {
+            "type": "image_url",
+            "image_url": {"url": "http://x/y.png", "detail": "auto"},
+        },
+        {"type": "text", "text": "What is this?"},
+    ]
+
+
+def test_late_instruction_between_user_messages_keeps_one_user_turn():
+    """A developer update that lands between two user messages folds into one user
+    turn: templates that alternate user/assistant reject two user turns in a row."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Environment context"},
+                {"role": "developer", "content": "New instruction"},
+                {"role": "user", "content": "Question"},
+            ],
+        )
+    )
+    assert [m["role"] for m in merged] == ["system", "user"]
+    assert merged[-1]["content"] == (
+        "Environment context\n\nDeveloper instructions:\nNew instruction"
+        "\n\nUser message:\nQuestion"
+    )
+
+
+def test_late_system_image_keeps_chat_content_parts():
+    """A late system update carrying only an image is labelled with a chat ``text``
+    part: a Responses ``input_text`` part makes the rendered request invalid."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Existing"},
+                {"role": "assistant", "content": "Answer"},
+                {
+                    "role": "system",
+                    "content": [{"type": "input_image", "image_url": "http://x/y.png"}],
+                },
+                {"role": "user", "content": "Look"},
+            ],
+        )
+    )
+    assert merged[-1]["content"] == [
+        {"type": "text", "text": "System instructions:"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "http://x/y.png", "detail": "auto"},
+        },
+        {"type": "text", "text": "User message:\nLook"},
+    ]
+    # The rendered request is what /v1/responses validates: an ``input_text`` part
+    # here would fail it, and the turn would come back as a 400.
+    ChatCompletionRequest(model="x", messages=merged)
+
+
+def test_late_instruction_keeps_each_turn_media_in_place():
+    """A user turn with media of its own is not folded into the user turn before it:
+    a model that places media at placeholders written in the text counts them per
+    turn, so folding would drop the later image into the earlier turn's placeholder.
+    Text-only turns still fold, which is what alternation-strict templates need."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    def image_urls(message):
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        return [
+            part["image_url"]["url"]
+            for part in content
+            if part.get("type") == "image_url"
+        ]
+
+    merged = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Look <image>"},
+                        {"type": "input_image", "image_url": "http://x/a.png"},
+                    ],
+                },
+                {"role": "developer", "content": "Prefer short answers"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "http://x/b.png"},
+                        {"type": "input_text", "text": "What is this?"},
+                    ],
+                },
+            ],
+        )
+    )
+    users = [m for m in merged if m["role"] == "user"]
+    assert len(users) == 2
+    assert image_urls(users[0]) == ["http://x/a.png"]
+    assert image_urls(users[1]) == ["http://x/b.png"]
+
+    text_only = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            instructions="Stable instructions",
+            input=[
+                {"role": "user", "content": "Environment context"},
+                {"role": "developer", "content": "Prefer short answers"},
+                {"role": "user", "content": "Question"},
+            ],
+        )
+    )
+    assert [m["role"] for m in text_only] == ["system", "user"]
+
+
+def test_late_instruction_before_a_media_turn_keeps_the_image_in_its_own_turn():
+    """The reverse direction: a text-only user turn, an instruction, then a user turn
+    that carries an image. What decides the fold is the content being placed, and that
+    content has media, so the turns stay separate and the image keeps a placeholder of
+    its own after the earlier turn's text, rather than landing on one that turn already
+    had or in front of it. Folding here would move the image either way."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = INLINE_SYSTEM_TEMPLATE
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    def image_urls(message):
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        return [
+            part["image_url"]["url"]
+            for part in content
+            if part.get("type") == "image_url"
+        ]
+
+    def with_first_turn(first_text):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                instructions="Stable instructions",
+                input=[
+                    {"role": "user", "content": first_text},
+                    {"role": "developer", "content": "Prefer short answers"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": "http://x/b.png"},
+                            {"type": "input_text", "text": "What is this?"},
+                        ],
+                    },
+                ],
+            )
+        )
+
+    # A plain first turn, and one whose text already carries a placeholder of its own.
+    for first_text in ("Environment context", "Look <image>"):
+        merged = with_first_turn(first_text)
+        assert [m["role"] for m in merged] == ["system", "user", "user"]
+        assert merged[1]["content"] == first_text
+        assert image_urls(merged[1]) == []
+        assert image_urls(merged[2]) == ["http://x/b.png"]
+
+        # DeepSeek-VL2 places media at placeholders written in the text, so the
+        # rendered turns show where the image actually sits.
+        conv = generate_chat_conv(
+            ChatCompletionRequest(model="x", messages=merged), "deepseek-vl2"
+        )
+        assert [image.url for image in conv.image_data] == ["http://x/b.png"]
+        user_turns = [
+            content for role, content in conv.messages if role == conv.roles[0]
+        ]
+        assert len(user_turns) == 2
+        assert user_turns[0] == first_text
+        assert user_turns[1].count("<image>") == 1
+        assert user_turns[1].index("<image>") < user_turns[1].index("What is this?")
+
+
+def test_late_instruction_folds_into_a_user_turn_that_has_media():
+    """An instruction carries no media of its own, so it folds into the user turn
+    before it even when that turn has an image: the fold cannot move that image out of
+    the placeholder that came with it, and templates that alternate roles reject two
+    user turns in a row. Skipping the fold left exactly that when the instruction was
+    the last item, or when an assistant turn came next."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager(is_multimodal=True)
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value=None
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    def with_input(*items):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                instructions="Stable instructions",
+                input=list(items),
+            )
+        )
+
+    image_turn = {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "Look <image>"},
+            {"type": "input_image", "image_url": "http://x/a.png"},
+        ],
+    }
+    instruction = {"role": "developer", "content": "Prefer short answers"}
+
+    last = with_input(image_turn, instruction)
+    assert [m["role"] for m in last] == ["system", "user"]
+    assert last[-1]["content"] == [
+        {"type": "text", "text": "Look <image>"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "http://x/a.png", "detail": "auto"},
+        },
+        {"type": "text", "text": "Developer instructions:\nPrefer short answers"},
+    ]
+
+    before_an_answer = with_input(
+        image_turn, instruction, {"role": "assistant", "content": "Seen"}
+    )
+    assert [m["role"] for m in before_an_answer] == ["system", "user", "assistant"]
+
+    # A model that places media at placeholders written in the text counts them per
+    # turn, so the folded turn must still hold one placeholder for the one image it
+    # carried, and the instruction must read as the block that follows it.
+    conv = generate_chat_conv(
+        ChatCompletionRequest(model="x", messages=last), "deepseek-vl2"
+    )
+    assert [image.url for image in conv.image_data] == ["http://x/a.png"]
+    user_turn = next(
+        content for role, content in conv.messages if role == conv.roles[0]
+    )
+    assert user_turn.count("<image>") == 1
+    assert user_turn.index("<image>") < user_turn.index("Prefer short answers")
+
+
+def test_late_instruction_after_tool_result_keeps_the_dsv32_prefix():
+    """dsv32 renders an assistant thinking block only after the last user message, so
+    an instruction that arrives after a tool result goes in as a system message: a
+    user turn would move that boundary, rewrite the earlier assistant block and force
+    the tool result to be re-prefilled while a background command runs."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    history = [
+        {"role": "user", "content": "Run"},
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking about results"}],
+        },
+        {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok " * 2000},
+    ]
+    update = [{"role": "developer", "content": "Prefer short answers"}]
+
+    def messages_with(extra):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                instructions="Stable instructions",
+                input=history + extra,
+            )
+        )
+
+    before, after = messages_with([]), messages_with(update)
+    assert [m["role"] for m in after] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "system",
+    ]
+
+    def render(messages, thinking_mode="thinking"):
+        return encoding_dsv32.encode_messages(
+            messages, thinking_mode=thinking_mode, drop_thinking=False
+        )
+
+    for mode, marker in (
+        ("thinking", encoding_dsv32.thinking_start_token),
+        ("chat", encoding_dsv32.thinking_end_token),
+    ):
+        prefix, prompt = render(before, mode), render(after, mode)
+        expected_prefix = prefix.removesuffix(f"\n\n{marker}")
+        assert prompt.startswith(expected_prefix)
+        assert prompt.endswith(
+            f"</function_results>\n\nDeveloper instructions:\nPrefer short answers\n\n{marker}"
+        )
+    assert "thinking about results" in render(after, "thinking")
+
+    # Replaying the next tool turn must keep that earlier developer update as a
+    # system message so the first call's reasoning and prefix stay intact.
+    next_turn = update + [
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking about next step"}],
+        },
+        {"type": "function_call", "call_id": "c2", "name": "pwd", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c2", "output": "/tmp"},
+    ]
+    replayed = messages_with(next_turn)
+    assert [m["role"] for m in replayed] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "system",
+        "assistant",
+        "tool",
+    ]
+    for mode, marker in (
+        ("thinking", encoding_dsv32.thinking_start_token),
+        ("chat", encoding_dsv32.thinking_end_token),
+    ):
+        turn1, turn2 = render(after, mode), render(replayed, mode)
+        assert turn2.startswith(turn1)
+        assert turn2.endswith(f"</function_results>\n\n{marker}")
+    replayed_thinking = render(replayed, "thinking")
+    assert "thinking about results" in replayed_thinking
+    assert "thinking about next step" in replayed_thinking
+
+
+def test_late_instruction_after_a_plain_reply_keeps_the_generation_marker():
+    """A plain assistant reply is invalid past the dsv32 thinking boundary: the encoder
+    rejects an assistant turn after the last user one that carries neither reasoning nor
+    a call. So an instruction that follows such a reply stays a user turn, which also
+    keeps it inside the user message instead of in front of the next answer. Where the
+    earlier assistant turn does render a thinking block, the instruction still goes in
+    as a system message, so the reasoning and the reusable prefix survive."""
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+    tokenizer_manager = MockTokenizerManager()
+    tokenizer_manager.tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    template_manager = MockTemplateManager()
+    with patch.object(
+        OpenAIServingResponses, "_resolve_chat_encoding_spec", return_value="dsv32"
+    ):
+        serving = OpenAIServingResponses(tokenizer_manager, template_manager)
+
+    update = {"role": "developer", "content": "Prefer short answers"}
+    plain_history = [
+        {"role": "user", "content": "Run"},
+        {"role": "assistant", "content": "Done"},
+    ]
+    reasoned_history = [
+        {"role": "user", "content": "Run"},
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking it over"}],
+        },
+        {"role": "assistant", "content": "Done"},
+    ]
+
+    def messages_with(history, *, with_update=True):
+        return serving._construct_input_messages(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                instructions="Stable instructions",
+                input=history + ([update] if with_update else []),
+            )
+        )
+
+    def render(messages, thinking_mode="thinking"):
+        return encoding_dsv32.encode_messages(
+            messages, thinking_mode=thinking_mode, drop_thinking=False
+        )
+
+    plain = messages_with(plain_history)
+    assert [m["role"] for m in plain] == ["system", "user", "assistant", "user"]
+    assert plain[-1]["content"] == "Developer instructions:\nPrefer short answers"
+    # The instruction sits inside the user turn, ahead of the marker the encoder writes
+    # for the answer that follows it. As a system message it would have trailed that
+    # marker, and the encoder rejects the plain reply outright in thinking mode.
+    assert render(plain).endswith(encoding_dsv32.thinking_start_token)
+    assert render(plain, "chat").endswith(encoding_dsv32.thinking_end_token)
+
+    reasoned = messages_with(reasoned_history)
+    assert [m["role"] for m in reasoned] == ["system", "user", "assistant", "system"]
+    without = messages_with(reasoned_history, with_update=False)
+    prompt = render(reasoned)
+    assert prompt.startswith(render(without))
+    assert "thinking it over" in prompt
+
+    # On replay after a reasoned text reply, dsv32 only re-opens <think> after a
+    # completed tool result, so the developer update becomes a user turn to keep
+    # the assistant boundary intact (never gluing "Prefer short answersplan</think>").
+    replayed_reasoned = serving._construct_input_messages(
+        ResponsesRequest(
+            model="x",
+            store=False,
+            instructions="Stable instructions",
+            input=reasoned_history
+            + [
+                update,
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "plan"}],
+                },
+                {"role": "assistant", "content": "Next"},
+            ],
+        )
+    )
+    assert [m["role"] for m in replayed_reasoned] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+    replayed_prompt = render(replayed_reasoned)
+    assert "Prefer short answersplan</think>" not in replayed_prompt
+    assert (
+        "<｜User｜>Developer instructions:\nPrefer short answers<｜Assistant｜><think>plan</think>Next"
+        in replayed_prompt
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])

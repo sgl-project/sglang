@@ -211,26 +211,44 @@ def decode_custom_tool_input_prefix(buffer: str) -> str:
 
 
 DEVELOPER_BLOCK_LABEL = "Developer instructions:"
+SYSTEM_BLOCK_LABEL = "System instructions:"
+# Marks the user's own words when a template that takes no inline system folds a
+# late instruction and the following user message into one turn.
+USER_MESSAGE_LABEL = "User message:"
 
 
-def label_developer_content(content: Any) -> Any:
-    """Prefix a ``developer`` message's text with its tier label.
+def label_instruction_content(
+    content: Any,
+    label: str = DEVELOPER_BLOCK_LABEL,
+    *,
+    part_type: str = "input_text",
+) -> Any:
+    """Prefix a ``developer`` or late ``system`` message's text with its tier label.
 
     Chat templates recognize system/user/assistant/tool, so a developer message
     collapses to ``system``. Labelling the block keeps the tier legible instead
     of flattening it into the surrounding instructions, where a model can read
     it as one more conversational turn and let a later user message win.
+
+    ``part_type`` is the content-part tag of the caller's format: ``input_text``
+    for the Responses form, ``text`` once the message is already chat format.
     """
     if isinstance(content, str):
-        return f"{DEVELOPER_BLOCK_LABEL}\n{content}"
+        return f"{label}\n{content}"
     if isinstance(content, list):
-        for index, part in enumerate(content):
-            if isinstance(part, dict) and isinstance(part.get("text"), str):
-                labelled = dict(part)
-                labelled["text"] = f"{DEVELOPER_BLOCK_LABEL}\n{part['text']}"
-                return [*content[:index], labelled, *content[index + 1 :]]
-        return [{"type": "input_text", "text": DEVELOPER_BLOCK_LABEL}, *content]
+        head = content[0] if content else None
+        # Only a leading text part can carry the label: labelling one behind an
+        # image would read that image as part of the labelled block.
+        if isinstance(head, dict) and isinstance(head.get("text"), str):
+            labelled = dict(head)
+            labelled["text"] = f"{label}\n{head['text']}"
+            return [labelled, *content[1:]]
+        return [{"type": part_type, "text": label}, *content]
     return content
+
+
+def label_developer_content(content: Any) -> Any:
+    return label_instruction_content(content, DEVELOPER_BLOCK_LABEL)
 
 
 _REASONING_STATE_PREFIX = "sglang-reasoning-v1."
