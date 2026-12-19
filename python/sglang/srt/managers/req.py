@@ -459,8 +459,8 @@ class Req(ReqDllmMixin):
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
-        self._think_implicit_end_matcher: Optional[TokenSequenceMatcher] = None
-        self._think_implicit_end_match_len = 0
+        self._think_implicit_end_matchers: Optional[List[TokenSequenceMatcher]] = None
+        self._think_implicit_end_match_lens: Optional[List[int]] = None
         self._think_start_match_len = 0
 
         # The request clips its limits in place; the incoming params stay as
@@ -1848,13 +1848,20 @@ class Req(ReqDllmMixin):
                 self.mark_reasoning_over(0)
                 return
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
-        if think_implicit_end_ids and self._think_implicit_end_matcher is None:
-            self._think_implicit_end_matcher = TokenSequenceMatcher(
-                think_implicit_end_ids
+        if think_implicit_end_ids and self._think_implicit_end_matchers is None:
+            sequences = (
+                [think_implicit_end_ids]
+                if isinstance(think_implicit_end_ids[0], int)
+                else think_implicit_end_ids
             )
+            matchers = [TokenSequenceMatcher(seq) for seq in sequences if seq]
+            if matchers:
+                self._think_implicit_end_matchers = matchers
+                self._think_implicit_end_match_lens = [0] * len(matchers)
 
         matched = self._think_end_match_len
-        implicit_matched = self._think_implicit_end_match_len
+        implicit_matchers = self._think_implicit_end_matchers
+        implicit_lens = self._think_implicit_end_match_lens
         base_tokens = self.reasoning_tokens
         for position, token in enumerate(token_id):
             if token == think_end_lookahead_id:
@@ -1868,24 +1875,17 @@ class Req(ReqDllmMixin):
                 self.reasoning_tokens = end_idx
                 self.mark_reasoning_over(end_idx)
                 return
-            if self._think_implicit_end_matcher is not None:
-                implicit_matched = self._think_implicit_end_matcher.advance(
-                    implicit_matched, token
-                )
-                if implicit_matched == len(self._think_implicit_end_matcher):
-                    end_idx = max(
-                        0,
-                        base_tokens
-                        + position
-                        + 1
-                        - len(self._think_implicit_end_matcher),
-                    )
-                    self.reasoning_tokens = end_idx
-                    self.mark_reasoning_over(end_idx)
-                    return
+            if implicit_matchers is not None:
+                for idx, matcher in enumerate(implicit_matchers):
+                    m_len = matcher.advance(implicit_lens[idx], token)
+                    implicit_lens[idx] = m_len
+                    if m_len == len(matcher):
+                        end_idx = max(0, base_tokens + position + 1 - len(matcher))
+                        self.reasoning_tokens = end_idx
+                        self.mark_reasoning_over(end_idx)
+                        return
 
         self._think_end_match_len = matched
-        self._think_implicit_end_match_len = implicit_matched
         self.reasoning_tokens = base_tokens + len(token_id)
 
     def update_self_opened_reasoning_tokens(

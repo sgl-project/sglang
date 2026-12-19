@@ -50,8 +50,8 @@ class FakeReq(SimpleNamespace):
     reasoning_tokens = 0
     _think_end_matcher = None
     _think_end_match_len = 0
-    _think_implicit_end_matcher = None
-    _think_implicit_end_match_len = 0
+    _think_implicit_end_matchers = None
+    _think_implicit_end_match_lens = None
     _think_start_match_len = 0
 
     def mark_reasoning_over(self, end_idx: int) -> None:

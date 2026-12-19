@@ -1650,6 +1650,12 @@ class OpenAIServingChat(OpenAIServingBase):
             and request.messages
             and request.messages[-1].role == "assistant"
         ):
+            if request._inline_reasoning_open is not None:
+                return (
+                    InitialReasoningState.OPEN
+                    if request._inline_reasoning_open
+                    else InitialReasoningState.CLOSED
+                )
             # When thinking is disabled, only an explicit unclosed think opener
             # inside the assistant continuation itself leaves reasoning open.
             return (

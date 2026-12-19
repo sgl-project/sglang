@@ -315,6 +315,17 @@ async fn chat_completions(
         previous_content,
         ..Default::default()
     };
+    let require_reasoning = match (
+        reasoning_parser.as_deref(),
+        reasoning_options.previous_content.as_deref(),
+    ) {
+        (Some(parser), Some(prev)) => sglang_processor::continuation_in_reasoning(
+            parser,
+            prev,
+            reasoning_options.force_reasoning == Some(true),
+        ),
+        _ => reasoning_options.force_reasoning == Some(true),
+    };
     let mut prompt = Some(Box::new(rendered));
     for index in 0..choices_per_prompt {
         let rid = Rid::from_client(&format!("{response_id}-{index}"));
@@ -342,7 +353,7 @@ async fn chat_completions(
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // Python's thinking mode: the grammar starts after the reasoning,
             // which the scheduler also counts.
-            require_reasoning: reasoning_options.force_reasoning == Some(true),
+            require_reasoning,
             mm: (!images.is_empty() || !videos.is_empty()).then(|| {
                 Box::new(MmData {
                     image_data: images.clone(),
@@ -1260,6 +1271,10 @@ pub(crate) fn starts_in_reasoning(reasoning_parser: Option<&str>, prompt: &str) 
             reasoning_parser,
             Some("deepseek-v4" | "deepseek_v4" | "deepseekv4" | "glm45" | "qwen3")
         ) && prompt.trim_end_matches('\n').ends_with("<think>"))
+        || (reasoning_parser == Some("kimi_k3")
+            && prompt
+                .trim_end_matches('\n')
+                .ends_with("<|open|>think<|sep|>"))
 }
 
 /// The chat route decides `<think>` from the request, as Python does, but
@@ -2376,5 +2391,27 @@ mod tests {
             }
             responder.await.unwrap();
         }
+    }
+
+    #[test]
+    fn starts_in_reasoning_and_continuation_boundaries() {
+        assert!(super::starts_in_reasoning(
+            Some("kimi_k3"),
+            "<|open|>message role=\"assistant\"<|sep|><|open|>think<|sep|>"
+        ));
+        assert!(!super::starts_in_reasoning(
+            Some("kimi_k3"),
+            "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>"
+        ));
+        assert!(!sglang_processor::continuation_in_reasoning(
+            "qwen3",
+            "<think>done</think>Answer:",
+            true
+        ));
+        assert!(sglang_processor::continuation_in_reasoning(
+            "qwen3",
+            "<think>a</think>b<think>c",
+            false
+        ));
     }
 }

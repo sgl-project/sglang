@@ -440,6 +440,7 @@ from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
     ReasoningParser,
 )
+from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
 from sglang.srt.rust_server.server import (
@@ -1102,21 +1103,40 @@ class Scheduler(
                 self.model_config.self_opened_think_start_ids = (
                     detector.get_self_opened_think_start_token_ids(self.tokenizer)
                 )
-                optional_start_id = (
-                    detector.get_optional_think_start_token_id(self.tokenizer)
+                optional_start_ids = (
+                    [optional_id]
                     if isinstance(detector, BaseReasoningFormatDetector)
-                    else None
+                    and (
+                        optional_id := detector.get_optional_think_start_token_id(
+                            self.tokenizer
+                        )
+                    )
+                    is not None
+                    else (
+                        detector.get_think_start_token_ids(self.tokenizer)
+                        if isinstance(detector, ResponseTemplateReasoningDetector)
+                        else None
+                    )
                 )
                 self.model_config.think_start_ids = (
-                    self.model_config.self_opened_think_start_ids
-                    or ([optional_start_id] if optional_start_id is not None else None)
+                    self.model_config.self_opened_think_start_ids or optional_start_ids
                 )
-                if detector.tool_start_token:
-                    implicit_end_ids = self.tokenizer.encode(
-                        detector.tool_start_token, add_special_tokens=False
+                implicit_end_tokens = (
+                    detector.get_think_implicit_end_tokens()
+                    if isinstance(detector, BaseReasoningFormatDetector)
+                    else (
+                        (detector.tool_start_token,)
+                        if detector.tool_start_token
+                        else ()
                     )
-                    if implicit_end_ids:
-                        self.model_config.think_implicit_end_ids = implicit_end_ids
+                )
+                implicit_end_sequences = []
+                for marker in implicit_end_tokens:
+                    encoded = self.tokenizer.encode(marker, add_special_tokens=False)
+                    if encoded and encoded not in implicit_end_sequences:
+                        implicit_end_sequences.append(encoded)
+                if implicit_end_sequences:
+                    self.model_config.think_implicit_end_ids = implicit_end_sequences
             else:
                 logger.warning(
                     "Reasoning parser think_end_token %r (tool_start_token %r) has "

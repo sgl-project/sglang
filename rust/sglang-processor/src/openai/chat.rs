@@ -562,8 +562,19 @@ pub fn lower_chat(
         _ => None,
     };
 
+    let require_reasoning = match (parser, previous_content.as_deref()) {
+        (Some(config), Some(prev)) => config.continuation_in_reasoning(prev, thinking),
+        _ => thinking,
+    };
+
     let mut lowered = generate_body(
-        &request, &kwargs, model, prompt_ids, thinking, headers, settings,
+        &request,
+        &kwargs,
+        model,
+        prompt_ids,
+        require_reasoning,
+        headers,
+        settings,
     )?;
     lowered.custom_labels = labels;
     let Some(sampling_params_or_list::Value::One(sampling)) = lowered

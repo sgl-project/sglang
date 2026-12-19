@@ -203,6 +203,7 @@ def update_req_reasoning_tokens(
     model_config: Any,
 ) -> None:
     """Advance ``req``'s reasoning boundary and token count from committed tokens."""
+    # shortcut: single-block reasoning prefix tracking (matches reasoning_tokens and ReasonerGrammarBackend); upgrade to multi-span tracking if interleaved mid-answer thinking needs stop exemption.
     if req._is_reasoning_over:
         return
 
@@ -226,7 +227,22 @@ def update_req_reasoning_tokens(
             return
 
     lookahead_id = model_config.think_end_lookahead_id
-    implicit_end_ids = model_config.think_implicit_end_ids
+    implicit_end_ids = None
+    sp = req.sampling_params
+    if (
+        sp.ignore_stop_in_reasoning
+        and (sp.stop_strs or sp.stop_regex_strs)
+        and model_config.think_implicit_end_ids
+    ):
+        raw_implicit = model_config.think_implicit_end_ids
+        sequences = [raw_implicit] if isinstance(raw_implicit[0], int) else raw_implicit
+        filtered = [
+            seq
+            for seq in sequences
+            if seq and not (lookahead_id is not None and seq == [lookahead_id])
+        ]
+        if filtered:
+            implicit_end_ids = filtered
 
     if state == InitialReasoningState.SELF_OPENED:
         think_start_ids = (

@@ -164,6 +164,9 @@ class SchedulerDllmMixin:
                     self.metrics_reporter.num_generated_tokens += new_tokens
 
                     req.output_ids.extend(next_token_ids)
+                    self.batch_result_processor._maybe_update_reasoning_tokens(
+                        req, next_token_ids
+                    )
                     req.update_finish_state(new_accepted_len=new_tokens)
                     self._finish_dllm_request_if_needed(req, release_ops)
                     continue
@@ -202,6 +205,9 @@ class SchedulerDllmMixin:
 
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
+                self.batch_result_processor._maybe_update_reasoning_tokens(
+                    req, list(next_token_ids)
+                )
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
                 self._finish_dllm_request_if_needed(req, release_ops)
 

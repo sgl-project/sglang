@@ -366,10 +366,13 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         output_strs = []
         for i in range(bs):
             s = states[i]
+            finished_reason = recv_obj.finished_reasons[i]
             if s is None:
+                if isinstance(finished_reason, dict):
+                    finished_reason.pop("_trim_str", None)
+                    finished_reason.pop("_trim_suffix_len", None)
                 output_strs.append("")
                 continue
-            finished_reason = recv_obj.finished_reasons[i]
             if finished_reason is not None:
                 self.detokenize_state_table.release(recv_obj.rids[i])
             output_strs.append(

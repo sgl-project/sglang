@@ -305,6 +305,49 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.matched_text, "E7")
         self.assertEqual(req.finished_reason.trim_suffix_len, 0)
 
+    def test_multi_implicit_end_and_default_path_skips_implicit_matcher(self):
+        # Multi-sequence implicit exits (e.g. Kimi K3 tools + response opener).
+        response_open_ids = [10, 11]
+        cfg = _make_model_config(
+            think_end_ids=[THINK_END_ID],
+            think_implicit_end_ids=[[TOOL_CALL_ID], response_open_ids],
+        )
+        req = _make_req(
+            [],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=True,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        for t in [STOP_ID, 10, 11, STOP_ID]:
+            req.output_ids.append(t)
+            update_req_reasoning_tokens(req, t, cfg)
+            req.update_finish_state(1)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.reasoning_tokens, 1)
+
+        # Default path (ignore_stop_in_reasoning=False) must not allocate implicit matchers.
+        req_default = _make_req(
+            [],
+            stop=["STOP"],
+            ignore_stop_in_reasoning=False,
+            require_reasoning=True,
+            initial_reasoning_state=InitialReasoningState.OPEN,
+        )
+        update_req_reasoning_tokens(req_default, [10, 11], cfg)
+        self.assertIsNone(req_default._think_implicit_end_matchers)
+
+    def test_beam_response_template_exposes_think_start_ids(self):
+        from sglang.srt.parser.beam import BeamReasoningDetector
+
+        class _BeamTok:
+            def encode(self, text, add_special_tokens=False):
+                return [50, 51] if text == "<|channel|>analysis<|message|>" else []
+
+        self.assertEqual(
+            BeamReasoningDetector().get_think_start_token_ids(_BeamTok()), [50, 51]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
