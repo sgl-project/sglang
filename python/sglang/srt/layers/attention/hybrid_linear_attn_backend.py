@@ -1396,7 +1396,8 @@ class MambaAttnBackendBase(AttentionBackend):
         selected by the integer index
         ``track_ssm_h_batch_src`` — a boolean mask would nonzero() and sync the
         stream once per layer); otherwise they fall back to the per-chunk
-        states ``h`` (already rounded to the activation dtype)."""
+        states ``h`` (rounded to the activation dtype, except on Ascend NPU
+        where it follows the state dtype)."""
         if forward_metadata.has_mamba_track_mask:
             # Triton always returns h; FlashInfer returns it only when checkpoints
             # were requested. Aligned-only tracking reads the final state below.

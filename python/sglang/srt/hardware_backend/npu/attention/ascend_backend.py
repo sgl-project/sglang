@@ -2739,6 +2739,18 @@ class AscendAttnBackend(AttentionBackend):
                 q_descale=q_descale,
             )
 
+        # A decision checkpoint's full-attention layers read the whole prompt, which
+        # the causal kernels below cannot express.
+        is_noncausal = layer.attn_type == AttentionType.ENCODER_ONLY
+
+        # Both MLA branches below (prefix-cache hit and plain prefill) run causal
+        # kernels only, so refuse such a layer before the branch is picked.
+        if self.use_mla and is_noncausal:
+            raise NotImplementedError(
+                "MLA attention on Ascend is causal only; "
+                "ENCODER_ONLY layers are not supported."
+            )
+
         if not self.use_mla:
             # Detect CP mode for prefill (context parallel)
             is_cp_mode = (
@@ -2746,6 +2758,12 @@ class AscendAttnBackend(AttentionBackend):
                 and forward_batch.attn_cp_metadata is not None
                 and self.attn_cp_size > 1
             )
+            # Refuse before the CP branch below writes K/V into the pool.
+            if is_cp_mode and is_noncausal:
+                raise NotImplementedError(
+                    "Prefill CP attention on Ascend is causal only; "
+                    "ENCODER_ONLY layers are not supported."
+                )
 
             # In cross attention layer, when there is no vision input,the values of k and v is None
             if save_kv_cache and k is not None and v is not None:
@@ -2784,6 +2802,11 @@ class AscendAttnBackend(AttentionBackend):
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
             if self.use_quant_flash_attn:
+                if is_noncausal:
+                    raise NotImplementedError(
+                        "Quantized flash attention on Ascend is causal only; "
+                        "ENCODER_ONLY layers are not supported."
+                    )
                 num_token_padding = q.shape[0]
                 query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 query = query[: forward_batch.global_num_token_non_padded_cpu]
@@ -2840,7 +2863,14 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
+            if is_noncausal and sinks is not None:
+                raise NotImplementedError(
+                    "Attention sinks are not supported for ENCODER_ONLY layers on Ascend."
+                )
+
+            if not is_noncausal and (
+                sinks is not None or (self._is_swa_layer(layer) and self.use_fia)
+            ):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
                 if self._is_swa_layer(layer):
                     block_tables = self.forward_metadata.block_tables_swa
@@ -2987,7 +3017,7 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if self.use_fia:
+            if self.use_fia and not is_noncausal:
                 if self._can_use_tnd(layer):
                     """FIA supports multi-bs in the current version of CANN"""
                     q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3083,7 +3113,7 @@ class AscendAttnBackend(AttentionBackend):
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
-            elif self.use_fa:
+            elif self.use_fa and not is_noncausal:
                 from flash_attn_npu_3 import flash_attn_with_kvcache
 
                 q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)

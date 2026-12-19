@@ -183,6 +183,12 @@ PERSIMMON_8B_CHAT_WEIGHTS_PATH = os.path.join(
 PHI_4_MULTIMODAL_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "microsoft/Phi-4-multimodal-instruct"
 )
+PPLX_DECIDER_V1_1_27B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "perplexity-ai/pplx-decider-v1.1-27b"
+)
+PPLX_DECIDER_V1_27B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "perplexity-ai/pplx-decider-v1-27b"
+)
 QWEN2_5_7B_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "Qwen/Qwen2.5-7B-Instruct"
 )
