@@ -214,6 +214,9 @@ def flash_attn_with_kvcache(
 
 
 class MusaFlashAttentionBackend(FlashAttentionBackend):
+    # Its own forward_extend; not audited for the store-before-read order.
+    stores_extend_kv_before_reading_prefix = False
+
     @property
     def fa3_upgrades_to_fa4(self) -> bool:
         """MUSA FA3 always runs the MATE kernels; the FA4 upgrade is CUDA-only.
