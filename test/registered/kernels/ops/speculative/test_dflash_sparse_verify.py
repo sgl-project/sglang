@@ -120,7 +120,7 @@ def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
                 torch.zeros(sampling_info.top_ks.shape[0], BLOCK, dtype=torch.long)
             ),
         ),
-        max_top_k=draft_input.max_top_k,
+        draft_input=draft_input,
         shard_width=shards[0].shape[1],
     )
     packed = {}

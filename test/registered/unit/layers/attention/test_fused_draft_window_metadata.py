@@ -663,6 +663,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             iteration_ids=plan,
             out_cache_loc=None,
             spec_info=None,
+            _attn_output=None,
         )
         if write:
             plan.bind(batch, self.reader)

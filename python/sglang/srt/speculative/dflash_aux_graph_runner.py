@@ -110,8 +110,10 @@ class DFlashAuxGraphRunner:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
         corrector_locs: Optional[torch.Tensor] = None,
+        copy_hidden: bool = True,
     ) -> torch.cuda.CUDAGraph:
-        """Copy a batch into the static inputs and return the graph to replay."""
+        """Copy a batch into the static inputs and return the graph to replay; with
+        ``copy_hidden`` False the caller copies ``target_hidden`` into ``hidden``."""
         bs = int(commit_lens.shape[0])
         bucket = self.bucket_for(bs)
         rows = bs * self.block_size
@@ -127,7 +129,8 @@ class DFlashAuxGraphRunner:
         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
             for dst, src in zip(small_dsts, small_srcs):
                 dst.copy_(src)
-        self.hidden[:rows].copy_(target_hidden)
+        if copy_hidden:
+            self.hidden[:rows].copy_(target_hidden)
         if bucket > bs:
             padded_rows = bucket * self.block_size
             # The corrector writes every location it gets, so padding points at its sink row 0.
