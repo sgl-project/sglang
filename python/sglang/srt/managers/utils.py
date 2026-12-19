@@ -34,6 +34,7 @@ from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.dllm.overlap import DllmBlock
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
@@ -149,6 +150,14 @@ class GenerationBatchResult:
     # FDFO dLLM batching: per-request accepted block length and carried algo state.
     accept_length_per_req_cpu: Optional[List[int]] = None
     dllm_algo_state: Optional[List[Any]] = None
+    # Block identities at launch. The corresponding token tensor is copied
+    # independently, so the next forward can consume its device rows.
+    dllm_blocks: Optional[tuple[DllmBlock, ...]] = None
+    dllm_block_done: Optional[torch.Tensor] = None
+    # The canvas decision can precede sampling and self-conditioning.
+    dllm_output_ready: Optional[torch.cuda.Event] = None
+    # Host stop bits are sufficient for scheduling a continuing canvas.
+    dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
     # Replays that rebuilt cached SWA rows before this forward; a draft worker
     # that keeps per-token state rebuilds its own rows from them.
@@ -263,7 +272,9 @@ class GenerationBatchResult:
         """True when this iter produced next tokens (sampled, or a beam placeholder);
         False when none were produced this rank/split (a non-last PP rank or a
         non-final prefill split)."""
-        return isinstance(self.next_token_ids, torch.Tensor)
+        return self.dllm_blocks is None and isinstance(
+            self.next_token_ids, torch.Tensor
+        )
 
     @property
     def has_draft_proposals(self) -> bool:
@@ -302,6 +313,11 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
+        if self.dllm_block_done is not None:
+            self.dllm_block_done = _async_d2h(self.dllm_block_done)
+            if self.dllm_output_ready is not None:
+                self.dllm_decision_ready = torch.cuda.Event()
+                self.dllm_decision_ready.record()
         self.next_token_ids = _async_d2h(self.next_token_ids)
 
         if self.accept_lens is not None:
