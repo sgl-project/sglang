@@ -874,6 +874,11 @@ def run_one_case(
     missing = recorder.missing_indices()
     if missing:
         raise RuntimeError(f"No stream chunk received for request indices {missing}.")
+    unfinished = recorder.unfinished_indices()
+    if unfinished:
+        raise RuntimeError(
+            f"Stream ended before request indices {unfinished} finished."
+        )
     last_ttft = recorder.all_started_time - tic
 
     # Compute metrics
