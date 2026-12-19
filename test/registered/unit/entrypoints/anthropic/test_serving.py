@@ -16,7 +16,10 @@ from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
     AnthropicMessage,
     AnthropicMessagesRequest,
 )
-from sglang.srt.entrypoints.anthropic.serving import AnthropicServing  # noqa: E402
+from sglang.srt.entrypoints.anthropic.serving import (  # noqa: E402
+    AnthropicServing,
+    _native_message,
+)
 from sglang.srt.entrypoints.openai.protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -440,6 +443,265 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIn("SGLang docs", tool_message["content"])
         self.assertIn("https://docs.sglang.ai", tool_message["content"])
         self.assertIn("Anthropic API notes", tool_message["content"])
+
+    def _document_request(self, document):
+        return self._anthropic_request(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [document, {"type": "text", "text": "Summarize it."}],
+                }
+            ]
+        )
+
+    def _user_text(self, request):
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        content = chat_request.model_dump(exclude_none=True)["messages"][0]["content"]
+        if isinstance(content, str):
+            return content
+        return "\n".join(part["text"] for part in content)
+
+    def test_text_document_is_rendered_before_the_question(self):
+        request = self._document_request(
+            {
+                "type": "document",
+                "title": "Release notes",
+                "context": "Internal draft",
+                "citations": {"enabled": True},
+                "cache_control": {"type": "ephemeral"},
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "The scheduler now batches prefill.",
+                },
+            }
+        )
+
+        text = self._user_text(request)
+
+        self.assertIn("Title: Release notes", text)
+        self.assertIn("Context: Internal draft", text)
+        self.assertIn("Content: The scheduler now batches prefill.", text)
+        self.assertLess(text.index("batches prefill"), text.index("Summarize it."))
+
+    def test_content_document_joins_its_text_blocks(self):
+        for content in (
+            "first part\nsecond part",
+            [
+                {"type": "text", "text": "first part"},
+                {"type": "text", "text": "second part"},
+            ],
+        ):
+            with self.subTest(content=content):
+                request = self._document_request(
+                    {
+                        "type": "document",
+                        "source": {"type": "content", "content": content},
+                    }
+                )
+
+                self.assertIn(
+                    "Content: first part\nsecond part", self._user_text(request)
+                )
+
+    def test_tool_result_document_content_is_flattened(self):
+        request = self._tool_result_request(
+            [
+                {
+                    "type": "document",
+                    "title": "Lookup result",
+                    "source": {
+                        "type": "text",
+                        "media_type": "text/plain",
+                        "data": "42 rows matched",
+                    },
+                }
+            ]
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        tool_message = chat_request.model_dump()["messages"][0]
+
+        self.assertEqual(tool_message["role"], "tool")
+        self.assertIn("Lookup result", tool_message["content"])
+        self.assertIn("42 rows matched", tool_message["content"])
+
+    def test_unreadable_document_sources_become_a_note(self):
+        sources = {
+            "base64": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": "JVBERi0=",
+            },
+            "url": {"type": "url", "url": "https://example.com/a.pdf"},
+            "file": {"type": "file", "file_id": "file_1"},
+        }
+        for source_type, source in sources.items():
+            with self.subTest(source_type=source_type):
+                request = self._document_request(
+                    {"type": "document", "title": "Q3 report", "source": source}
+                )
+
+                text = self._user_text(request)
+
+                self.assertIn("Title: Q3 report", text)
+                self.assertIn(f"cannot read '{source_type}' document sources", text)
+                self.assertNotIn("JVBERi0=", text)
+                self.assertIn("Summarize it.", text)
+
+    def test_content_document_keeps_images_in_source_order(self):
+        image_source = {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgo=",
+        }
+        request = self._document_request(
+            {
+                "type": "document",
+                "title": "Chart",
+                "source": {
+                    "type": "content",
+                    "content": [
+                        {"type": "image", "source": image_source},
+                        {"type": "text", "text": "caption"},
+                    ],
+                },
+            }
+        )
+
+        chat_request = self._serving()._convert_to_chat_completion_request(request)
+        parts = chat_request.model_dump(exclude_none=True)["messages"][0]["content"]
+
+        self.assertEqual(
+            [part["type"] for part in parts], ["text", "image_url", "text", "text"]
+        )
+        self.assertEqual(parts[0]["text"], "Title: Chart")
+        self.assertEqual(
+            parts[1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo="
+        )
+        self.assertEqual(parts[2]["text"], "caption")
+
+    def test_malformed_or_empty_documents_are_rejected(self):
+        sources = {
+            "empty text": {"type": "text", "media_type": "text/plain", "data": ""},
+            "non-string text": {"type": "text", "data": ["a"]},
+            "missing content": {"type": "content"},
+            "non-list content": {"type": "content", "content": 5},
+            "unknown content block": {
+                "type": "content",
+                "content": [{"type": "tool_use", "id": "t", "name": "n"}],
+            },
+            "missing type": {},
+        }
+        for name, source in sources.items():
+            with self.subTest(name):
+                request = self._document_request({"type": "document", "source": source})
+
+                with self.assertRaisesRegex(ValueError, "document"):
+                    self._serving()._convert_to_chat_completion_request(request)
+
+    def test_document_image_with_unusable_source_is_rejected(self):
+        image_sources = {
+            "empty base64 data": {"type": "base64", "media_type": "image/png"},
+            "non-dict source": "iVBORw0KGgo=",
+        }
+        for name, image_source in image_sources.items():
+            document = {
+                "type": "document",
+                "title": "Chart",
+                "source": {
+                    "type": "content",
+                    "content": [{"type": "image", "source": image_source}],
+                },
+            }
+            requests = {
+                "user message": self._document_request(document),
+                "tool result": self._tool_result_request([document]),
+            }
+            for placement, request in requests.items():
+                with self.subTest(name, placement=placement):
+                    with self.assertRaisesRegex(ValueError, "document image source"):
+                        self._serving()._convert_to_chat_completion_request(request)
+
+    def test_file_image_in_a_document_becomes_a_note(self):
+        request = self._document_request(
+            {
+                "type": "document",
+                "source": {
+                    "type": "content",
+                    "content": [
+                        {"type": "text", "text": "caption"},
+                        {
+                            "type": "image",
+                            "source": {"type": "file", "file_id": "file_1"},
+                        },
+                    ],
+                },
+            }
+        )
+
+        text = self._user_text(request)
+
+        self.assertIn("caption\n[Image not shown", text)
+        self.assertIn("Summarize it.", text)
+
+    def test_document_outside_user_content_is_rejected(self):
+        document = {
+            "type": "document",
+            "source": {"type": "text", "media_type": "text/plain", "data": "body"},
+        }
+        user = {"role": "user", "content": "hello"}
+        placements = {
+            "top-level system": {"system": [document], "messages": [user]},
+            "system message": {
+                "messages": [user, {"role": "system", "content": [document]}]
+            },
+            "assistant message": {
+                "messages": [user, {"role": "assistant", "content": [document]}, user]
+            },
+        }
+        for name, overrides in placements.items():
+            with self.subTest(name):
+                request = self._anthropic_request(**overrides)
+
+                with self.assertRaisesRegex(ValueError, "user messages"):
+                    self._serving()._convert_to_chat_completion_request(request)
+
+    def test_native_rendering_receives_document_as_text_and_image_blocks(self):
+        image = {
+            "type": "image",
+            "source": {"type": "url", "url": "https://example.com/a.png"},
+        }
+        document = {
+            "type": "document",
+            "title": "Lookup result",
+            "source": {
+                "type": "content",
+                "content": [{"type": "text", "text": "42 rows matched"}, image],
+            },
+        }
+        message = AnthropicMessage.model_validate(
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [document],
+                    },
+                    document,
+                ],
+            }
+        )
+
+        native = _native_message(message)["content"]
+
+        expected = [
+            {"type": "text", "text": "Title: Lookup result\nContent: 42 rows matched"},
+            image,
+        ]
+        self.assertEqual(native[0]["content"], expected)
+        self.assertEqual(native[1:], expected)
 
     def test_mixed_tool_reference_content_preserves_part_order(self):
         request = self._tool_result_request(

@@ -353,8 +353,100 @@ def _text_from_search_result(item: dict[str, Any]) -> str:
     return "\n".join(search_parts)
 
 
+def _is_file_source(source: Any) -> bool:
+    return isinstance(source, dict) and source.get("type") == "file"
+
+
+def _document_blocks(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """A document as Anthropic text and image blocks, in source order; its title
+    and context lead the first text."""
+    source = item.get("source") or {}
+    source_type = source.get("type")
+    if source_type == "text":
+        parts = [{"type": "text", "text": source.get("data")}]
+    elif source_type == "content":
+        content = source.get("content")
+        parts = (
+            [{"type": "text", "text": content}] if isinstance(content, str) else content
+        )
+        if not isinstance(parts, list):
+            raise ValueError(
+                "document content source requires a string or a list of blocks"
+            )
+    elif source_type in ("base64", "url", "file"):
+        # Rejecting would fail every later turn; the block stays in the history.
+        parts = [
+            {
+                "type": "text",
+                "text": f"[Document not shown: this server cannot read "
+                f"{source_type!r} document sources]",
+            }
+        ]
+    else:
+        raise ValueError(
+            f"document source type {source_type!r} is not supported; "
+            "use a 'text' or 'content' source"
+        )
+
+    blocks: list[dict[str, Any]] = []
+    for part in parts:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "image" and _is_file_source(part.get("source")):
+            part = {
+                "type": "text",
+                "text": "[Image not shown: this server cannot read 'file' image sources]",
+            }
+            kind = "text"
+        if kind == "text" and isinstance(part.get("text"), str):
+            if not part["text"]:
+                continue
+            if blocks and blocks[-1]["type"] == "text":
+                blocks[-1]["text"] += "\n" + part["text"]
+            else:
+                blocks.append({"type": "text", "text": part["text"]})
+        elif kind == "image" and part.get("source"):
+            blocks.append({"type": "image", "source": part["source"]})
+        else:
+            raise ValueError(
+                "document sources support text and image blocks with string text only"
+            )
+    if not blocks:
+        raise ValueError("document has no content")
+
+    header = []
+    if item.get("title"):
+        header.append(f"Title: {item['title']}")
+    if item.get("context"):
+        header.append(f"Context: {item['context']}")
+    if blocks[0]["type"] == "text":
+        header.append(f"Content: {blocks[0]['text']}")
+        blocks[0]["text"] = "\n".join(header)
+    elif header:
+        blocks.insert(0, {"type": "text", "text": "\n".join(header)})
+    return blocks
+
+
+def _check_document_placement(request: AnthropicMessagesRequest) -> None:
+    contents = [request.system] + [
+        message.content for message in request.messages if message.role != "user"
+    ]
+    for content in contents:
+        for block in content if isinstance(content, list) else []:
+            if block.type == "document":
+                raise ValueError(
+                    "document blocks are supported in user messages and tool "
+                    "results only"
+                )
+
+
 def _native_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [native for native in map(_native_block, blocks) if native is not None]
+    native_blocks = []
+    for block in blocks:
+        if block["type"] == "document":
+            native_blocks.extend(_document_blocks(block))
+        elif (native := _native_block(block)) is not None:
+            native_blocks.append(native)
+    return native_blocks
 
 
 def _native_block(block: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -462,6 +554,8 @@ class AnthropicServing:
             _without_cleared_messages(anthropic_request)
         )
         block_types = _block_types(anthropic_request)
+        if "document" in block_types:
+            _check_document_placement(anthropic_request)
         if "tool_removal" in block_types:
             raise ValueError(
                 "tool_removal blocks are not supported; a tool cannot be withdrawn "
@@ -512,6 +606,22 @@ class AnthropicServing:
 
             return None
 
+        def _document_openai_parts(item: dict[str, Any]) -> list[dict[str, Any]]:
+            if (item.get("citations") or {}).get("enabled"):
+                logger.info("Anthropic document citations requested — no-op locally")
+            parts = []
+            for block in _document_blocks(item):
+                if block["type"] == "image":
+                    block = _convert_anthropic_image_source_to_openai_part(
+                        block["source"]
+                    )
+                    if block is None:
+                        raise ValueError(
+                            "document image source requires base64 data or a url"
+                        )
+                parts.append(block)
+            return parts
+
         def _convert_tool_result_content(
             content: Any,
         ) -> tuple[list[Union[str, list[dict]]], str]:
@@ -557,6 +667,11 @@ class AnthropicServing:
                             tool_content_parts.append(
                                 {"type": "text", "text": search_text}
                             )
+                    elif item_type == "document":
+                        for part in _document_openai_parts(item):
+                            if part["type"] == "text":
+                                tool_text_parts.append(part["text"])
+                            tool_content_parts.append(part)
 
                 tool_text = "\n".join(tool_text_parts)
                 # GLM templates expand references only at the start of a tool
@@ -766,6 +881,11 @@ class AnthropicServing:
                     search_text = _text_from_search_result(block.model_dump())
                     if search_text:
                         content_parts.append({"type": "text", "text": search_text})
+
+                elif block.type == "document":
+                    content_parts.extend(
+                        _document_openai_parts(block.model_dump(exclude_none=True))
+                    )
 
                 elif block.type == "tool_use":
                     tool_call = {
