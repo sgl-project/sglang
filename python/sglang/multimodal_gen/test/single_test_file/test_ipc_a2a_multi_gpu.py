@@ -98,7 +98,7 @@ def _worker() -> int:
         IPC_A2A_MULTI,
         ulysses_pipelined_attention,
     )
-    from sglang.multimodal_gen.runtime.layers.usp import (
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
         _usp_all_to_all_single,
         _usp_input_all_to_all_packed_qkv,
         _usp_output_all_to_all,

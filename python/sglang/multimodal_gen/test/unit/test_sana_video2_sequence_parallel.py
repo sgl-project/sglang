@@ -21,7 +21,7 @@ from sglang.multimodal_gen.configs.sample.sana_video2 import SanaVideo2SamplingP
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     maybe_init_distributed_environment_and_model_parallel,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 from sglang.multimodal_gen.runtime.models.dits.sana_video2 import (
     GatedLinearAttention,
     GatedSoftmaxAttention,

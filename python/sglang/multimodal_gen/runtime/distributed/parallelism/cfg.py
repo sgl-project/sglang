@@ -5,12 +5,12 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
+from sglang.multimodal_gen.configs.cfg_policy import (
     _apply_cfg_postprocess,
     _unwrap,
     _wrap,
 )
+from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     cfg_model_parallel_all_gather,
     cfg_model_parallel_all_reduce,
@@ -25,7 +25,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
+    from sglang.multimodal_gen.configs.cfg_policy import (
         CFGBranch,
         CFGPolicy,
     )

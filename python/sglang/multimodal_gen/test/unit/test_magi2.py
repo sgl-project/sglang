@@ -26,7 +26,7 @@ from sglang.multimodal_gen.configs.sample.magi2 import (
 )
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )

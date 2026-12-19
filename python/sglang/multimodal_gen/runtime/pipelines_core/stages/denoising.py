@@ -42,6 +42,11 @@ from sglang.kernels.ops.diffusion import (
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _unwrap,
+    _wrap,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
@@ -81,15 +86,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-    run_two_branch_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGPolicy,
-    _unwrap,
-    _wrap,
-)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
@@ -97,7 +93,11 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
+    run_two_branch_cfg_parallel,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
     overlap_stage_outputs,
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer

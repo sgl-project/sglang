@@ -57,7 +57,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     gather_seq,
     shard_like,
     shard_seq,

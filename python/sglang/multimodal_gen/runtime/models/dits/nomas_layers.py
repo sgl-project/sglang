@@ -35,8 +35,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_ctx,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_qkv,
+)
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
-from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_qkv
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 

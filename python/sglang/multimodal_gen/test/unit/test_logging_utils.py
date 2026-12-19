@@ -46,7 +46,7 @@ class TestLogOnceTakesFormatArgs(unittest.TestCase):
     The helpers took only the message, so every caller that formatted lazily --
     the way logger.warning wants -- raised TypeError instead of logging. Three
     call sites did, and each sat on a branch that rarely runs, so the bug was
-    invisible: cfg_parallel_utils only reaches its call when a CFG-parallel
+    invisible: the CFG helper only reaches its call when a CFG-parallel
     group has more ranks than branches, which input validation used to reject
     outright. Removing that rejection turned the latent TypeError into a crash
     on the first single-branch request.

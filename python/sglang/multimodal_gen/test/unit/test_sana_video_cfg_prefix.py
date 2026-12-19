@@ -4,12 +4,12 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.models.dits import sana_video
 
 
 def test_pair_handoff_exists_only_within_the_native_step(monkeypatch):
-    from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch
+    from sglang.multimodal_gen.configs.cfg_policy import CFGBranch
     from sglang.multimodal_gen.runtime.pipelines import sana_video as pipeline
 
     policy = CFGPolicy([CFGBranch("cond", True, {}), CFGBranch("uncond", False, {})])

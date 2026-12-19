@@ -19,11 +19,6 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.scheduler_mixin import (
     SchedulerDisaggMixin,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
-)
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     GetDisaggStatsReq,
@@ -44,9 +39,14 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     is_local_endpoint,
     spill_large_arrays_to_file_refs,
+)
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
 )
 from sglang.multimodal_gen.runtime.managers.cpu_worker import CPUWorker
 from sglang.multimodal_gen.runtime.managers.dynamic_batch_admission import (

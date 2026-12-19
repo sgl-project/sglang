@@ -10,11 +10,11 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.multimodal_gen.runtime.layers import usp as usp_mod
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp as usp_mod
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import CustomTestCase
 
-_USP = "sglang.multimodal_gen.runtime.layers.usp"
+_USP = "sglang.multimodal_gen.runtime.layers.attention.parallel.usp"
 
 
 @unittest.skipIf(

@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.gemm.convrot_int8 import convrot_int8_supported_capabilities
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import join_seqs
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import join_seqs
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,

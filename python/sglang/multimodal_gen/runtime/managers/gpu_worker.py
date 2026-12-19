@@ -1467,7 +1467,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            drop_a2a_staging_buffers,
+        )
 
         IPC_A2A.drop_staging()
         IPC_A2A_MULTI.drop_staging()

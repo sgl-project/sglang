@@ -93,6 +93,14 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
     supports_pipelined_attention,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    uncached_a2a_staging,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
     claim_deferred_component_attn_backend,
@@ -118,14 +126,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
-)
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _ring_attention_varlen,
-    _usp_all_gather,
-    _usp_input_all_to_all_packed_qkv,
-    _usp_output_all_to_all,
-    ulysses_head_group_pipelined_attention,
-    uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (

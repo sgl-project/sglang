@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.moss_image import (
     MOSSImageArchConfig,
     MOSSImageDiTConfig,
@@ -19,7 +20,6 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     _map_tensors,
     _signature_kwargs,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.moss_image import (
     MOSSImageTransformer,
@@ -682,7 +682,7 @@ def test_prepared_conditioning_requires_matching_latents(small_model, shape):
 def test_denoising_stage_prepares_actual_cfg_branches(
     small_model, use_cfg, quality, monkeypatch
 ):
-    from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+    from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.moss_image import (
         MOSSImageDenoisingStage,
     )

@@ -12,15 +12,13 @@ import zmq
 import zmq.asyncio
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime import (
-    ipc_array,
-)
 from sglang.multimodal_gen.runtime import scheduler_client as scheduler_client_module
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ReleaseRealtimeSessionReq,
     ShutdownReq,
 )
+from sglang.multimodal_gen.runtime.ipc import array as ipc_array
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.realtime.session import RealtimeSessionCache

@@ -152,7 +152,7 @@ def test_drop_staging_clears_cached_buffers_and_nothing_else():
 def test_drop_a2a_staging_buffers_clears_the_ulysses_cache():
     import torch
 
-    from sglang.multimodal_gen.runtime.layers import usp
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 
     usp._A2A_STAGING_BUFFERS[("qkv", torch.float16, 0)] = torch.empty(
         8, dtype=torch.float16

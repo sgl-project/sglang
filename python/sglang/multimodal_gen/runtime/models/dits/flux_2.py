@@ -52,7 +52,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     get_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,

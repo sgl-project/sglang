@@ -83,7 +83,9 @@ def resolve_prepared_sage_route(
     transport=None,
 ):
     """Resolve rank-consistent hardware and packed geometry before exchange."""
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        sage_ulysses,
+    )
 
     group = None
     if transport is None:

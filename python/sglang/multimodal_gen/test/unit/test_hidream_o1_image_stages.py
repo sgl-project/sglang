@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import torch
 from einops import rearrange
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
     HiDreamO1ImageDitConfig,
 )
@@ -23,7 +24,6 @@ from sglang.multimodal_gen.configs.sample.hidream_o1_image import (
     HiDreamO1ImageSamplingParams,
 )
 from sglang.multimodal_gen.registry import _get_config_info, get_model_info
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.layers.attention.layer import LocalAttention
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import hidream_o1_image as hidream_dit

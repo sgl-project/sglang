@@ -16,6 +16,10 @@ import torch
 from PIL import Image, ImageOps
 from torch import Tensor
 
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGBranch,
+    CFGPolicy,
+)
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
     prefer_conditioning_cache,
@@ -25,17 +29,13 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGBranch,
-    CFGPolicy,
-)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_sp_world_size,
     get_tp_group,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,

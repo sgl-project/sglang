@@ -41,7 +41,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -1193,7 +1193,7 @@ class QwenImageCrossAttention(nn.Module):
         # The segmented pre-all-to-all emits Ulysses layout; K/V-gather takes
         # the join_seqs path and exchanges inside the attention instead.
         if sp_text_sharded and self.attn.sp_attention_mode == "ulysses":
-            from sglang.multimodal_gen.runtime.layers.usp import (
+            from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                 _ipc_input_a2a_qkv_segmented,
             )
 

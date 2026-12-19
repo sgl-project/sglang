@@ -589,7 +589,7 @@ class Magi2BlockGridAttention(nn.Module):
         from sglang.multimodal_gen.runtime.distributed.parallel_state import (
             get_ulysses_parallel_world_size,
         )
-        from sglang.multimodal_gen.runtime.layers.usp import (
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all,
             _usp_output_all_to_all,
         )
