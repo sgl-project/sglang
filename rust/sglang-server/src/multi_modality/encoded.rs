@@ -6,39 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use sglang_api_types::ipc::v1::{MmItemMeta, MmMeta};
+pub use sglang_api_types::ipc::v1::{MmMetaValue, MmModality, MmTokenIds};
 use sglang_mm::pipeline::{Tensor, TensorData};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MmModality {
-    Image,
-    Video,
-    Audio,
-}
-
-/// Placeholder and boundary tokens consumed by `MultimodalProcessorOutput`.
-/// External processors fill these; the built-in path leaves them `None` and
-/// Python reads them from its spec.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct MmTokenIds {
-    pub im_token_id: Option<i64>,
-    pub im_start_id: Option<i64>,
-    pub im_end_id: Option<i64>,
-    pub video_token_id: Option<i64>,
-    pub audio_token_id: Option<i64>,
-    pub audio_start_id: Option<i64>,
-    pub audio_end_id: Option<i64>,
-}
-
-/// A processor-owned per-item attribute: a scalar (a clip index, a count) or
-/// a short list (a `[t, h, w]` grid).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum MmMetaValue {
-    Int(i64),
-    Ints(Vec<i64>),
-}
 
 /// The element type of a feature tensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,57 +158,32 @@ fn valid_tensor_shape(tensor: &Tensor) -> bool {
         == Some(tensor.data.len())
 }
 
-/// The `mm.meta` sidecar, msgpack-encoded with named maps so Python decodes it
-/// straight into dicts: per-item metadata in `items` order (the item's feature
-/// is the `mm.feature.{i}` buffer and its auxiliary tensors are `mm.aux.{i}.{j}`),
-/// the token ids, and the M-RoPE delta (its positions are the `mm.mrope` buffer).
-#[derive(Serialize)]
-pub(super) struct MmMeta<'a> {
-    pub items: Vec<MmItemMeta<'a>>,
-    pub token_ids: Option<&'a MmTokenIds>,
-    pub mrope_delta: Option<i64>,
-}
-
-#[derive(Serialize)]
-pub(super) struct MmItemMeta<'a> {
-    pub modality: MmModality,
-    pub hash: u64,
-    pub identity: [u8; 32],
-    pub offsets: &'a [(u32, u32)],
-    pub model_specific_data: &'a BTreeMap<String, MmMetaValue>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub auxiliary_tensor_names: Vec<&'a str>,
-}
-
-impl<'a> MmMeta<'a> {
-    pub fn of(entry: &'a MmEncodedEntry) -> Result<Self, String> {
-        Ok(Self {
-            items: entry
-                .items
-                .iter()
-                .map(|item| {
-                    Ok(MmItemMeta {
-                        modality: item.modality,
-                        hash: item.hash,
-                        identity: item.cache_identity()?,
-                        offsets: &item.offsets,
-                        model_specific_data: &item.model_specific_data,
-                        auxiliary_tensor_names: item
-                            .auxiliary_tensors
-                            .keys()
-                            .map(String::as_str)
-                            .collect(),
-                    })
+/// Borrow the processor's metadata for the named MessagePack map. The
+/// scheduler reads each item's feature and auxiliary buffers separately.
+pub(super) fn encode_metadata(entry: &MmEncodedEntry) -> Result<Vec<u8>, String> {
+    let meta = MmMeta {
+        items: entry
+            .items
+            .iter()
+            .map(|item| {
+                Ok(MmItemMeta {
+                    modality: item.modality,
+                    hash: item.hash,
+                    identity: item.cache_identity()?,
+                    offsets: &item.offsets,
+                    model_specific_data: &item.model_specific_data,
+                    auxiliary_tensor_names: item
+                        .auxiliary_tensors
+                        .keys()
+                        .map(String::as_str)
+                        .collect(),
                 })
-                .collect::<Result<_, String>>()?,
-            token_ids: entry.token_ids.as_ref(),
-            mrope_delta: entry.mrope.as_ref().map(|m| m.delta),
-        })
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        rmp_serde::to_vec_named(self).map_err(|e| format!("mm.meta encode: {e}"))
-    }
+            })
+            .collect::<Result<_, String>>()?,
+        token_ids: entry.token_ids.as_ref(),
+        mrope_delta: entry.mrope.as_ref().map(|m| m.delta),
+    };
+    rmp_serde::to_vec_named(&meta).map_err(|e| format!("mm.meta encode: {e}"))
 }
 
 /// The BLAKE3 digest of a feature's bytes: the one pass over them that an
@@ -398,6 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn metadata_matches_python_scheduler_fixture() {
+        use base64::Engine as _;
+        let mut image = item();
+        image.hash = u64::MAX;
+        image.identity = Some([7; 32]);
+        let entry = MmEncodedEntry {
+            items: vec![image],
+            token_ids: Some(MmTokenIds {
+                im_token_id: Some(42),
+                ..Default::default()
+            }),
+            mrope: None,
+        };
+        let fixture = include_str!("../../../sglang-api-types/testdata/mm_meta.b64");
+        let encoded = encode_metadata(&entry).unwrap();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.encode(encoded),
+            fixture.trim()
+        );
+    }
+
+    #[test]
     fn metadata_exports_all_digest_bytes() {
         let first = item();
         let expected = first.hash_identity().unwrap();
@@ -407,7 +374,7 @@ mod tests {
             mrope: None,
         };
         let exported = |entry: &MmEncodedEntry| {
-            let encoded = MmMeta::of(entry).unwrap().encode().unwrap();
+            let encoded = encode_metadata(entry).unwrap();
             let decoded: serde_json::Value = rmp_serde::from_slice(&encoded).unwrap();
             decoded["items"][0]["identity"].clone()
         };

@@ -16,7 +16,9 @@ use sglang_processor::MmOutput;
 use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
 
-use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
+use super::encoded::{
+    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, encode_metadata,
+};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
 use crate::message::config::MmSpec;
 use crate::message::finish_reason::AbortReason;
@@ -694,7 +696,7 @@ fn make_buffers(
     feature_shm: bool,
     processor: &dyn MmProcessor,
 ) -> Result<Vec<Buffer>, String> {
-    let meta = MmMeta::of(&entry)?.encode()?;
+    let meta = encode_metadata(&entry)?;
     let MmEncodedEntry { items, mrope, .. } = entry;
     let published = processor.publish_features(&items)?;
     if published.len() != items.len() {
