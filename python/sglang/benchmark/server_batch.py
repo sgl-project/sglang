@@ -373,8 +373,6 @@ def _http_session(trust_env: bool) -> requests.Session:
 def _warmup_cache(
     url: str,
     input_ids: List[List[int]],
-    input_len: int,
-    cache_hit_rate: float,
     dataset_name: str = "random",
     image_data: Optional[List] = None,
     trust_env: bool = True,
@@ -383,26 +381,20 @@ def _warmup_cache(
 
     Args:
         url: Server URL
-        input_ids: List of input token id lists
-        input_len: Length of input tokens
-        cache_hit_rate: Fraction of input tokens to cache (0.0-1.0)
+        input_ids: Prefix token IDs to populate for each request
         dataset_name: Name of the dataset (used to determine if image data should be included)
         image_data: Optional image data for VLM models
         trust_env: False to skip the environment's proxy (see `_http_session`)
     """
-    cached_token_len = int(input_len * cache_hit_rate)
-    if cached_token_len <= 0:
+    if not input_ids:
         return
 
     print(
-        f"Warming up cache with {cache_hit_rate * 100:.1f}% hit rate "
-        f"({cached_token_len} tokens per request)"
+        f"Warming up cache with {sum(map(len, input_ids))} tokens "
+        f"across {len(input_ids)} requests"
     )
-    # Create prefix input_ids for cache warming
-    cache_warmup_input_ids = [ids[:cached_token_len] for ids in input_ids]
-
     cache_warmup_payload = {
-        "input_ids": cache_warmup_input_ids,
+        "input_ids": input_ids,
         "sampling_params": {
             "temperature": 0.0,
             "max_new_tokens": 1,  # Minimal output, just to populate cache
@@ -818,20 +810,32 @@ def run_one_case(
         if baseline is not None:
             prompt_tokens_sent = baseline[1]
 
-    # Warm up cache if cache_hit_rate > 0.0, each prefix on the listener (DP
-    # rank) that serves its prompt below.
+    # Warm each prefix on the same listener as the corresponding request.
     if bench_args.cache_hit_rate > 0.0:
+        rate = bench_args.cache_hit_rate
+        ragged = bool(bench_args.input_len_list)
+        if ragged:
+            warmup_ids = [ids[: int(len(ids) * rate)] for ids in input_ids]
+        else:
+            cached_token_len = int(input_len * rate)
+            warmup_ids = (
+                [ids[:cached_token_len] for ids in input_ids]
+                if cached_token_len
+                else []
+            )
+
         if prompt_tokens_sent is not None:
-            cached_token_len = int(input_len * bench_args.cache_hit_rate)
-            prompt_tokens_sent += sum(len(ids[:cached_token_len]) for ids in input_ids)
+            prompt_tokens_sent += sum(map(len, warmup_ids))
         for gen_base, indices in zip(
-            gen_bases, _round_robin_parts(len(input_ids), len(gen_bases))
+            gen_bases, _round_robin_parts(len(warmup_ids), len(gen_bases))
         ):
+            if ragged:
+                # A short prompt can round down to an empty prefix. Skip it
+                # without shifting the remaining prompts onto other ranks.
+                indices = [i for i in indices if warmup_ids[i]]
             _warmup_cache(
                 url=gen_base,
-                input_ids=[input_ids[i] for i in indices],
-                input_len=input_len,
-                cache_hit_rate=bench_args.cache_hit_rate,
+                input_ids=[warmup_ids[i] for i in indices],
                 dataset_name=bench_args.dataset_name,
                 image_data=(
                     [image_data[i] for i in indices] if image_data is not None else None
