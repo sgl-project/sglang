@@ -164,6 +164,23 @@ def _update_expert_weights_raw(
             update_layer_fn=update_expert_weights_single_layer,
         )
 
+    if (
+        envs.SGLANG_EPLB_FUSED_TRANSFER.get()
+        and ElasticEPStateManager.instance() is None
+    ):
+        from sglang.srt.eplb.fused_transfer import try_fused_transfer
+
+        if try_fused_transfer(
+            routed_experts_weights_of_layer,
+            old_expert_location_metadata,
+            new_expert_location_metadata,
+            update_layer_ids,
+            nnodes,
+            rank,
+            log_metrics=log_metrics,
+        ):
+            return {}
+
     temp_buffers = create_temp_buffers(
         routed_experts_weights_of_layer[update_layer_ids[0]]
     )
