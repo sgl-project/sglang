@@ -162,6 +162,17 @@ class TestMuseGlimmerDetector(CustomTestCase):
             },
         )
 
+    def test_nonfinite_parameters_fall_back_to_text(self):
+        for raw in ("NaN", "Infinity", "-Infinity", "1e999", '{"values":[-1e999]}'):
+            with self.subTest(raw=raw):
+                invoke = atem("get_weather", reading=raw, scale="1.25e2")
+                text = f"<|start|>assistant to=get_weather<|message|>{invoke}"
+                _, calls = self.parse(text)
+                self.assertEqual(
+                    calls, [("get_weather", {"reading": raw, "scale": 125.0})]
+                )
+                self.assert_streaming_matches(text)
+
     def test_multiline_parameter_value(self):
         value = 'line1\nline2\n"quoted"\n'
         text = (

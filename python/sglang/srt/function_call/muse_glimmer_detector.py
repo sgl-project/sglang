@@ -27,6 +27,7 @@ from sglang.srt.function_call.muse_glimmer_format import (
     has_atem_markers,
     partial_marker_len,
 )
+from sglang.srt.function_call.utils import _parse_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -48,8 +49,11 @@ def _is_tool_channel(recipient: Optional[str]) -> bool:
 
 def _decode_value(raw: str):
     try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
+        # Keep non-finite literals and overflowing exponents out of the JSON arguments.
+        return json.loads(
+            raw, parse_constant=_parse_finite_float, parse_float=_parse_finite_float
+        )
+    except ValueError:
         return raw
 
 
