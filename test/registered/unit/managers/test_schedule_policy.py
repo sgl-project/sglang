@@ -3,9 +3,12 @@ import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
 
+from parameterized import parameterized
+
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.schedule_policies import planner as planner_module
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.planner import (
     FORCED_SKIP_MAX_IN_A_ROW,
@@ -99,6 +102,20 @@ class TestPolicyOrder(_ServerArgsTestCase):
             order = planner.calc_priority(list(queue))
             self.assertTrue(planner.bounded_lpm_active)
             self.assertCountEqual(map(id, order), map(id, queue))
+
+    @parameterized.expand([("shortest-prefill-first", 48), ("dfs-weight", 96)])
+    def test_skip_in_batch_matching_when_it_cannot_affect_ranking(self, policy, length):
+        cache = RadixCache.create_simulated(page_size=64)
+        planner = _make_planner(policy, tree_cache=cache)
+        shared = [1] * 32
+        first = _make_req("first", "", shared + [2] * (length - len(shared)))
+        second = _make_req("second", "", shared + [3] * (length - len(shared)))
+        tree = planner._in_batch_prefix_tree
+        with patch.object(tree, "match_prefix", wraps=tree.match_prefix) as probe:
+            planner.calc_priority([first, second])
+        probe.assert_not_called()
+        self.assertIs(first.last_node, cache.root_node)
+        self.assertIs(second.last_node, cache.root_node)
 
     def test_priority_scheduling_puts_the_chosen_priority_first(self):
         for policy in ("fcfs", "lof", "lpm"):
@@ -303,6 +320,31 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             req.time_stats.wait_queue_entry_time = arrived
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
+
+    @parameterized.expand(
+        [(32, 63, False), (32, 64, True), (65, 127, False), (65, 128, True)]
+    )
+    def test_shared_prefix_deferral_uses_whole_pages(
+        self, threshold, shared_len, defer_follower
+    ):
+        planner = _make_planner(
+            "shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(page_size=64),
+        )
+        shared = [1] * shared_len
+        leader = _make_req("leader", "", shared + [2])
+        follower = _make_req("follower", "", shared + [3, 3])
+        unrelated = _make_req("unrelated", "", [4] * 256)
+        with patch.object(
+            planner_module, "IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", threshold
+        ):
+            ordered = planner.calc_priority([unrelated, follower, leader])
+        self.assertEqual(
+            [req.rid for req in ordered],
+            ["leader", "unrelated", "follower"]
+            if defer_follower
+            else ["leader", "follower", "unrelated"],
+        )
 
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
