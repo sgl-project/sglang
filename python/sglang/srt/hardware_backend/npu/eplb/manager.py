@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from torch.profiler import record_function
 
+from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
     _CircularBuffer,
@@ -172,15 +173,18 @@ class _AsyncStatAccumulator(_StatAccumulator):
         # Failures inside device collectives propagate to the serving worker.
         if window.source_totals is not None:
             if local_totals is not None:
-                dist.all_gather_into_tensor(
-                    window.source_totals, local_totals, group=group
-                )
+                all_gather_single(window.source_totals, local_totals, group=group)
             else:
                 dist.reduce(window.source_totals, dst=0, group=group)
         if window.active_sources is not None:
             dist.reduce(window.active_sources, dst=0, group=group)
-        # Only the planner reads the per-step counts.
-        dist.reduce(counts, dst=0, group=group)
+        # Only the planner reads the result, but HCCL AllReduce has higher
+        # bandwidth for large windows on Ascend 950 EP8. All ranks use the
+        # same recorder shape, independent of the number of local tokens.
+        if counts.nbytes > 8 * 1024 * 1024:
+            dist.all_reduce(counts, group=group)
+        else:
+            dist.reduce(counts, dst=0, group=group)
 
         # The planner owns the old buffer until its host copy finishes.
         # Publication only swaps ready objects. No fallible copy or device

@@ -10,6 +10,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 
+from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import (
@@ -551,7 +552,7 @@ class NpuEplbRuntime:
             # buffers before the first exchange, without reserving more HBM.
             send, recv = warmup_buffers
             if self.spec.source_groups == self.world_size:
-                dist.all_gather_into_tensor(
+                all_gather_single(
                     recv.view(torch.int64).flatten()[: self.world_size],
                     send.view(torch.int64)[:1],
                     group=self.snapshot_group,

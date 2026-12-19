@@ -736,7 +736,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 patch.object(runtime, "get_eplb_group", return_value=tp),
                 patch.object(runtime.dist, "all_reduce") as reduce,
                 patch.object(runtime.dist, "reduce") as to_root,
-                patch.object(runtime.dist, "all_gather_into_tensor") as gather,
+                patch.object(runtime, "all_gather_single") as gather,
                 patch.object(runtime.dist, "all_to_all_single") as exchange,
                 patch.object(runtime, "_warm_migration_group") as warm,
             ):
@@ -800,11 +800,11 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek, "static")
         with (
             torch.inference_mode(),
+            patch.object(manager, "all_gather_single") as gather,
             patch.multiple(
                 manager.dist,
                 get_rank=Mock(return_value=0),
                 get_world_size=Mock(return_value=2),
-                all_gather_into_tensor=Mock(),
                 reduce=Mock(),
             ),
         ):
@@ -816,7 +816,6 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 enough_samples=True,
             )
             manager.dist.reduce.assert_called_once_with(counts, dst=0, group=migration)
-            gather = manager.dist.all_gather_into_tensor
             gather.assert_called_once()
             out, local = gather.call_args.args
             self.assertIs(out, snapshot.source_totals)
@@ -888,6 +887,37 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         self.assertEqual(accumulator.window_samples, 0)
         self.assertIsNot(accumulator._global_physical_count_of_buffered_step, buffer)
 
+    def test_large_snapshot_all_reduces_counts_but_only_planner_keeps_them(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        spec = PlanningSpec(912, 114, None, 1, EplbAlgorithm.deepseek)
+        for rank in (0, 1):
+            accumulator = object.__new__(manager._AsyncStatAccumulator)
+            accumulator._enable = False
+            accumulator._previous_layouts = []
+            accumulator.window_samples = 100
+            buffer = manager._CircularBuffer((93, 912), 100, torch.int32, "meta")
+            accumulator._global_physical_count_of_buffered_step = buffer
+            group = object()
+            with patch.multiple(
+                manager.dist,
+                get_rank=Mock(return_value=rank),
+                all_reduce=Mock(),
+                reduce=Mock(),
+            ):
+                snapshot = accumulator.take_rebalance_snapshot(
+                    spec,
+                    None,
+                    Mock(return_value=(True, False)),
+                    group,
+                    enough_samples=True,
+                )
+                manager.dist.all_reduce.assert_called_once_with(
+                    buffer.get_all(), group=group
+                )
+                manager.dist.reduce.assert_not_called()
+            self.assertIs(snapshot.slot_counts, buffer.get_all() if rank == 0 else None)
+
     def test_incomplete_snapshot_keeps_all_recorders_and_skips_device_collectives(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
@@ -908,11 +938,12 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
                     with (
                         patch.object(manager, "get_exec") as config,
+                        patch.object(manager, "all_gather_single") as gather,
                         patch.multiple(
                             manager.dist,
                             get_rank=Mock(return_value=1),
-                            all_gather_into_tensor=Mock(),
                             reduce=Mock(),
+                            all_reduce=Mock(),
                         ),
                     ):
                         config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 0.9
@@ -926,7 +957,8 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                             )
                         )
                         manager.dist.reduce.assert_not_called()
-                        manager.dist.all_gather_into_tensor.assert_not_called()
+                        manager.dist.all_reduce.assert_not_called()
+                        gather.assert_not_called()
                     point = coordinator.ControlPoint
                     vote.assert_called_once_with(
                         point.RECORDER_WINDOW if gated else point.SNAPSHOT_PREPARE,
@@ -952,7 +984,10 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 vote = Mock(side_effect=[(False, True), (not reset_failed, False)])
                 spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
                 with patch.multiple(
-                    manager.dist, get_rank=Mock(return_value=1), reduce=Mock()
+                    manager.dist,
+                    get_rank=Mock(return_value=1),
+                    reduce=Mock(),
+                    all_reduce=Mock(),
                 ):
                     args = (spec, lambda _: True, vote, object())
                     take = accumulator.take_rebalance_snapshot
@@ -962,6 +997,7 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     else:
                         self.assertIsNone(take(*args, enough_samples=True))
                     manager.dist.reduce.assert_not_called()
+                    manager.dist.all_reduce.assert_not_called()
                 self.assertFalse(buffer.get_all().any())
                 self.assertEqual(
                     [call.args[0] for call in vote.call_args_list],
