@@ -2152,6 +2152,10 @@ class Envs:
     # The default syncs only the startup memory probes: ranks compute every per-step
     # decision alike. If TP ranks still diverge or hang, set "all" and report a repro.
     SGLANG_SPEC_TP_SYNC = EnvStr(_k31_gb_best("all,-dflash-accept-greedy", "init"))
+    # Number of frontier slots reserved per draft level for first-child spines
+    # when tree block verification (Tree HSD, topk > 1) is enabled. Clamped to
+    # [0, topk]; 1 keeps the primary first-child spine at full depth.
+    SGLANG_SPEC_TREE_HSD_SPINES = EnvInt(1)
     # Kill-switch for the draft-extend cuda graph. Draft extend then always runs
     # eager. Escape hatch for setups where the capture's memory pool costs more
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch

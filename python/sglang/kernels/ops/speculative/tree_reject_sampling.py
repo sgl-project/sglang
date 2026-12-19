@@ -7,13 +7,19 @@ Implements:
    eliminating intermediate ``(rows, V_d)`` allocations and running 4-6x
    faster than unfused ops.
 2. ``tree_speculative_sampling_triton``: Exact token-level recursive rejection
-   sampling without replacement (RRSw) on sampled draft trees with:
+   sampling without replacement (RRSw, ``block_verification=False``) and exact
+   tree block verification (Tree HSD, Algorithm 3 of Hierarchical Speculative
+   Decoding, ICLR 2026 Oral / arXiv:2601.05724, ``block_verification=True``)
+   on sampled draft trees with:
    - Zero-scatter reduced-vocabulary lookup (``USE_T2D``) over compact
      ``(bs, R, V_d)`` draft probabilities.
    - Zero ``residual_buf`` in-register residual recurrence over ``<= k`` scalar
      triples ``(inv_S, inv_Z, rej_tok)``.
    - Decoupled walk and final bonus sampling with low-batch vocabulary tiling
      (``batch_size < num_SMs``) bit-for-bit equal to single-CTA sampling.
+   - Low-batch first-spine parallel residual mass precomputation for Tree HSD
+     (``batch_size < min(num_SMs, 32)``) with early exit on full-spine accepts,
+     upper ``rho >= 1``, and ``coin >= rho``.
 """
 
 from typing import Optional
@@ -1131,6 +1137,714 @@ def _tree_final_sample_kernel(
     tl.store(Predicts + last_idx, final_token.to(Predicts.dtype.element_ty))
 
 
+@triton.jit
+def _hsd_single_residual_tile_sum(
+    TargetProbs,
+    DraftProbs,
+    T2D,
+    pid64,
+    w64,
+    w_qrow64,
+    rho_f32,
+    v_start,
+    stride_tp_b,
+    stride_tp_s,
+    stride_tp_v,
+    stride_dp_b,
+    stride_dp_r,
+    stride_dp_v,
+    VOCAB_SIZE: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    USE_T2D: tl.constexpr,
+):
+    """Sum of one tile of max(rho * P[pid, w, v] - Q[pid, w_qrow, v], 0)."""
+    v_offsets = v_start + tl.arange(0, BLOCK_V)
+    mask = v_offsets < VOCAB_SIZE
+    tp_base = TargetProbs + pid64 * stride_tp_b + w64 * stride_tp_s
+    p_val = tl.load(tp_base + v_offsets * stride_tp_v, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    q_val = _load_q_tile(
+        DraftProbs,
+        T2D,
+        pid64,
+        w_qrow64,
+        v_offsets,
+        mask,
+        stride_dp_b,
+        stride_dp_r,
+        stride_dp_v,
+        USE_T2D,
+    )
+    return tl.sum(tl.maximum(rho_f32 * p_val - q_val, 0.0), axis=0)
+
+
+@triton.jit
+def _tree_hsd_first_spine_mass_kernel(
+    Candidates,
+    RetriveNextToken,
+    RetriveNextSibling,
+    UniformSamples,
+    TargetProbs,
+    DraftProbs,
+    DraftProbsRow,
+    T2D,
+    FirstSpineMass,
+    stride_cand_b,
+    stride_cand_s,
+    stride_nt_b,
+    stride_nt_s,
+    stride_ns_b,
+    stride_ns_s,
+    stride_uni_b,
+    stride_uni_s,
+    stride_row_b,
+    stride_row_s,
+    stride_tp_b,
+    stride_tp_s,
+    stride_tp_v,
+    stride_dp_b,
+    stride_dp_r,
+    stride_dp_v,
+    VOCAB_SIZE: tl.constexpr,
+    BLOCK_REDUCE: tl.constexpr,
+    MAX_DEPTH: tl.constexpr,
+    MASS_TILES: tl.constexpr,
+    USE_T2D: tl.constexpr,
+):
+    """Parallel precomputation of first-spine residual masses S_1 .. S_{g-1}.
+
+    Grid: ``(batch_size, MAX_DEPTH - 1, MASS_TILES)``.
+    Each CTA traces the short first-child spine from root in scalar registers
+    and early-exits with zero vocabulary HBM reads whenever ``prefix`` cannot
+    be queried (full spine accepts, an upper level has ``rho >= 1.0``,
+    ``coin >= rho``, or ``rho >= 1.0`` with no remaining sibling).
+    """
+    pid64 = tl.program_id(0).to(tl.int64)
+    prefix = tl.program_id(1) + 1  # 1 .. MAX_DEPTH - 1
+    tile = tl.program_id(2)
+
+    cand_base = Candidates + pid64 * stride_cand_b
+    nt_base = RetriveNextToken + pid64 * stride_nt_b
+    ns_base = RetriveNextSibling + pid64 * stride_ns_b
+    uni_base = UniformSamples + pid64 * stride_uni_b
+    row_base = DraftProbsRow + pid64 * stride_row_b
+
+    zero_f64 = tl.zeros((), dtype=tl.float64)
+    one_f64 = tl.full((), 1.0, dtype=tl.float64)
+
+    cur = tl.load(nt_base).to(tl.int64)
+    qrow0 = tl.load(row_base).to(tl.int64)
+    valid_start = ((cur >= 0) & (qrow0 >= 0)).to(tl.int32)
+
+    cs = zero_f64
+    mx = zero_f64
+    rho = zero_f64
+    alive = tl.zeros((), dtype=tl.int32)
+    q0_valid = tl.zeros((), dtype=tl.int32)
+    g = tl.zeros((), dtype=tl.int32)
+    prev = tl.zeros((), dtype=tl.int64)
+    last_node = tl.zeros((), dtype=tl.int64)
+    w_node = tl.zeros((), dtype=tl.int64)
+    tried_node = tl.full((), -1, dtype=tl.int64)
+    rho_prefix = zero_f64
+    has_upper_one = tl.zeros((), dtype=tl.int32)
+
+    if valid_start == 1:
+        tok0 = tl.load(cand_base + cur * stride_cand_s).to(tl.int64)
+        p0 = tl.load(TargetProbs + pid64 * stride_tp_b + tok0 * stride_tp_v).to(
+            tl.float32
+        )
+        q0 = _load_q_scalar(
+            DraftProbs,
+            T2D,
+            pid64,
+            qrow0,
+            tok0,
+            stride_dp_b,
+            stride_dp_r,
+            stride_dp_v,
+            USE_T2D,
+        )
+        q0_ok = (q0 > 0.0) & (q0 <= 1.0)
+        q0_valid = q0_ok.to(tl.int32)
+        v0 = q0_ok & (p0 > 0.0)
+        p0_safe = tl.where(v0, p0.to(tl.float64), one_f64)
+        q0_safe = tl.where(v0, q0.to(tl.float64), one_f64)
+        cs = tl.where(v0, tl.log(p0_safe) - tl.log(q0_safe), zero_f64)
+        mx = tl.maximum(zero_f64, cs)
+        rho = tl.where(v0, tl.exp(cs - mx), zero_f64)
+        alive = v0.to(tl.int32)
+        prev = cur
+        last_node = cur
+        g = tl.full((), 1, dtype=tl.int32)
+        if prefix == 1:
+            w_node = cur
+            rho_prefix = rho
+        cur = tl.load(nt_base + cur * stride_nt_s).to(tl.int64)
+        if prefix == 1:
+            tried_node = cur
+
+    if MAX_DEPTH > 1:
+        for m in range(1, MAX_DEPTH):
+            if (valid_start == 1) & (q0_valid == 1) & (cur >= 0):
+                tok_m = tl.load(cand_base + cur * stride_cand_s).to(tl.int64)
+                qrow_prev = tl.load(row_base + prev * stride_row_s).to(tl.int64)
+                p_m = tl.load(
+                    TargetProbs
+                    + pid64 * stride_tp_b
+                    + prev * stride_tp_s
+                    + tok_m * stride_tp_v
+                ).to(tl.float32)
+                has_qr = qrow_prev >= 0
+                q_m_raw = _load_q_scalar(
+                    DraftProbs,
+                    T2D,
+                    pid64,
+                    tl.where(has_qr, qrow_prev, tl.zeros((), dtype=tl.int64)),
+                    tok_m,
+                    stride_dp_b,
+                    stride_dp_r,
+                    stride_dp_v,
+                    USE_T2D,
+                )
+                q_m = tl.where(has_qr, q_m_raw, tl.zeros((), dtype=tl.float32))
+                vm = (alive == 1) & (p_m > 0.0) & (q_m > 0.0) & (q_m <= 1.0)
+                p_safe = tl.where(vm, p_m.to(tl.float64), one_f64)
+                q_safe = tl.where(vm, q_m.to(tl.float64), one_f64)
+                cs = tl.where(vm, cs + tl.log(p_safe) - tl.log(q_safe), cs)
+                mx = tl.where(vm, tl.maximum(mx, cs), mx)
+                rho = tl.where(vm, tl.exp(cs - mx), zero_f64)
+                alive = vm.to(tl.int32)
+
+                j = m + 1
+                last_node = cur
+                g = tl.full((), j, dtype=tl.int32)
+                if j == prefix:
+                    w_node = cur
+                    rho_prefix = rho
+                next_cur = tl.load(nt_base + cur * stride_nt_s).to(tl.int64)
+                if j == prefix:
+                    tried_node = next_cur
+                if (j > prefix) & (next_cur >= 0) & (rho >= 1.0):
+                    has_upper_one = tl.full((), 1, dtype=tl.int32)
+                prev = cur
+                cur = next_cur
+
+    if (
+        (valid_start == 1)
+        & (q0_valid == 1)
+        & (prefix < g)
+        & (has_upper_one == 0)
+        & (rho_prefix > 0.0)
+    ):
+        coin_g = tl.load(uni_base + last_node * stride_uni_s).to(tl.float64)
+        if coin_g >= rho:
+            coin_p = tl.load(uni_base + w_node * stride_uni_s).to(tl.float64)
+            next_sib_p = tl.load(ns_base + tried_node * stride_ns_s).to(tl.int64)
+            w_qrow = tl.load(row_base + w_node * stride_row_s).to(tl.int64)
+            want = (w_qrow >= 0) & (
+                ((rho_prefix < 1.0) & (coin_p < rho_prefix))
+                | ((rho_prefix >= 1.0) & (next_sib_p >= 0))
+            )
+            if want:
+                tile_sum = _hsd_single_residual_tile_sum(
+                    TargetProbs,
+                    DraftProbs,
+                    T2D,
+                    pid64,
+                    w_node,
+                    w_qrow,
+                    rho_prefix.to(tl.float32),
+                    tile * BLOCK_REDUCE,
+                    stride_tp_b,
+                    stride_tp_s,
+                    stride_tp_v,
+                    stride_dp_b,
+                    stride_dp_r,
+                    stride_dp_v,
+                    VOCAB_SIZE,
+                    BLOCK_REDUCE,
+                    USE_T2D,
+                )
+                out_idx = (
+                    pid64 * (MAX_DEPTH - 1) + (prefix - 1).to(tl.int64)
+                ) * MASS_TILES + tile.to(tl.int64)
+                tl.store(FirstSpineMass + out_idx, tile_sum)
+
+
+@triton.jit
+def _tree_hsd_walk_kernel(
+    Predicts,
+    AcceptIndex,
+    AcceptTokenNum,
+    Candidates,
+    RetriveIndex,
+    RetriveNextToken,
+    RetriveNextSibling,
+    UniformSamples,
+    TargetProbs,
+    DraftProbs,
+    DraftProbsRow,
+    T2D,
+    StateInvS,
+    StateInvZ,
+    StateRejTok,
+    PathNodes,
+    RhoBuf,
+    FirstSpineMass,
+    FinalU,
+    FinalQRow,
+    FinalLastIdx,
+    FinalRho,
+    FinalSibIdx,
+    FinalNormSum,
+    stride_cand_b,
+    stride_cand_s,
+    stride_idx_b,
+    stride_idx_s,
+    stride_acc_b,
+    stride_acc_s,
+    stride_nt_b,
+    stride_nt_s,
+    stride_ns_b,
+    stride_ns_s,
+    stride_uni_b,
+    stride_uni_s,
+    stride_row_b,
+    stride_row_s,
+    stride_tp_b,
+    stride_tp_s,
+    stride_tp_v,
+    stride_dp_b,
+    stride_dp_r,
+    stride_dp_v,
+    VOCAB_SIZE: tl.constexpr,
+    DRAFT_VOCAB_SIZE: tl.constexpr,
+    BLOCK_REDUCE: tl.constexpr,
+    MAX_TOPK: tl.constexpr,
+    MAX_DEPTH: tl.constexpr,
+    MASS_TILES: tl.constexpr,
+    USE_T2D: tl.constexpr,
+    USE_PRECOMPUTED_MASS: tl.constexpr,
+):
+    """Walk one request's sampled draft tree with exact Tree HSD (Algorithm 3).
+
+    Each outer iteration block-verifies one first-child spine in fp64 log-ratio
+    space with zero ``residual_buf`` HBM writes and publishes the compact
+    FinalState for the decoupled bonus sampling pass.
+    """
+    pid64 = tl.program_id(0).to(tl.int64)
+    cand_base = Candidates + pid64 * stride_cand_b
+    idx_base = RetriveIndex + pid64 * stride_idx_b
+    acc_base = AcceptIndex + pid64 * stride_acc_b
+    nt_base = RetriveNextToken + pid64 * stride_nt_b
+    ns_base = RetriveNextSibling + pid64 * stride_ns_b
+    uni_base = UniformSamples + pid64 * stride_uni_b
+    row_base = DraftProbsRow + pid64 * stride_row_b
+    state_base = pid64 * MAX_TOPK
+    path_base = PathNodes + pid64 * MAX_DEPTH
+    rho_base = RhoBuf + pid64 * (MAX_DEPTH + 1)
+
+    root_global_idx = tl.load(idx_base)
+    tl.store(acc_base, root_global_idx.to(AcceptIndex.dtype.element_ty))
+    last_accepted_global_idx = root_global_idx.to(tl.int64)
+
+    u = tl.zeros((), dtype=tl.int64)
+    num_accept = tl.zeros((), dtype=tl.int32)
+    sib = tl.load(nt_base).to(tl.int64)
+    qrow = tl.load(row_base).to(tl.int64)
+    sib_idx = tl.zeros((), dtype=tl.int32)
+    z_q = tl.full((), 1.0, dtype=tl.float64)
+    rho_start = tl.full((), 1.0, dtype=tl.float32)
+    final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+
+    one_f32 = tl.full((), 1.0, dtype=tl.float32)
+    zero_f64 = tl.zeros((), dtype=tl.float64)
+    one_f64 = tl.full((), 1.0, dtype=tl.float64)
+
+    is_first_spine = tl.full((), 1, dtype=tl.int32)
+    keep_going = ((sib >= 0) & (qrow >= 0)).to(tl.int32)
+
+    while keep_going == 1:
+        # 1) Trace first-child spine starting at `sib`: nodes[0 .. g - 1].
+        cur = sib
+        g = tl.zeros((), dtype=tl.int32)
+        for step in range(MAX_DEPTH):
+            if cur >= 0:
+                tl.store(path_base + step, cur)
+                g = tl.full((), step + 1, dtype=tl.int32)
+                cur = tl.load(nt_base + cur * stride_nt_s).to(tl.int64)
+
+        # 2) Validate position 0 draw and compute fp64 capped prefix ratios rho[0..g].
+        tok0 = tl.load(cand_base + sib * stride_cand_s).to(tl.int64)
+        tok0_32 = tok0.to(tl.int32)
+        p0_raw = tl.load(
+            TargetProbs + pid64 * stride_tp_b + u * stride_tp_s + tok0 * stride_tp_v
+        ).to(tl.float32)
+        q0_raw = _load_q_scalar(
+            DraftProbs,
+            T2D,
+            pid64,
+            qrow,
+            tok0,
+            stride_dp_b,
+            stride_dp_r,
+            stride_dp_v,
+            USE_T2D,
+        )
+        r0_x, is_dup0 = _eval_residual_scalar(
+            p0_raw,
+            q0_raw,
+            tok0_32,
+            StateInvS,
+            StateInvZ,
+            StateRejTok,
+            pid64,
+            rho_start,
+            sib_idx,
+            MAX_TOPK,
+        )
+        q0_valid = (~is_dup0) & (q0_raw > 0.0) & (q0_raw <= 1.0) & (z_q > 1e-35)
+        if q0_valid:
+            inv_z_cur = (1.0 / z_q).to(tl.float32)
+            q0_cur = q0_raw.to(tl.float64) / z_q
+            tl.store(rho_base, one_f64)
+
+            v0 = (r0_x > 0.0) & (q0_cur > 0.0)
+            p0_safe = tl.where(v0, r0_x.to(tl.float64), one_f64)
+            q0_safe = tl.where(v0, q0_cur, one_f64)
+            cs = tl.where(v0, tl.log(p0_safe) - tl.log(q0_safe), zero_f64)
+            mx = tl.maximum(zero_f64, cs)
+            rho1 = tl.where(v0, tl.exp(cs - mx), zero_f64)
+            tl.store(rho_base + 1, rho1)
+            alive = v0.to(tl.int32)
+
+            if MAX_DEPTH > 1:
+                for m in range(1, MAX_DEPTH):
+                    if m < g:
+                        prev_node = tl.load(path_base + (m - 1))
+                        cur_node = tl.load(path_base + m)
+                        tok_m = tl.load(cand_base + cur_node * stride_cand_s).to(
+                            tl.int64
+                        )
+                        qrow_prev = tl.load(row_base + prev_node * stride_row_s).to(
+                            tl.int64
+                        )
+                        p_m = tl.load(
+                            TargetProbs
+                            + pid64 * stride_tp_b
+                            + prev_node * stride_tp_s
+                            + tok_m * stride_tp_v
+                        ).to(tl.float32)
+                        has_qr = qrow_prev >= 0
+                        q_m_raw = _load_q_scalar(
+                            DraftProbs,
+                            T2D,
+                            pid64,
+                            tl.where(has_qr, qrow_prev, tl.zeros((), dtype=tl.int64)),
+                            tok_m,
+                            stride_dp_b,
+                            stride_dp_r,
+                            stride_dp_v,
+                            USE_T2D,
+                        )
+                        q_m = tl.where(has_qr, q_m_raw, tl.zeros((), dtype=tl.float32))
+                        vm = (alive == 1) & (p_m > 0.0) & (q_m > 0.0) & (q_m <= 1.0)
+                        p_safe = tl.where(vm, p_m.to(tl.float64), one_f64)
+                        q_safe = tl.where(vm, q_m.to(tl.float64), one_f64)
+                        cs = tl.where(vm, cs + tl.log(p_safe) - tl.log(q_safe), cs)
+                        mx = tl.where(vm, tl.maximum(mx, cs), mx)
+                        rho_next = tl.where(vm, tl.exp(cs - mx), zero_f64)
+                        tl.store(rho_base + (m + 1), rho_next)
+                        alive = vm.to(tl.int32)
+
+            # 3) Backward scan j = g down to 1.
+            node_last = tl.load(path_base + (g - 1).to(tl.int64))
+            coin_g = tl.load(uni_base + node_last * stride_uni_s).to(tl.float64)
+            rho_g = tl.load(rho_base + g.to(tl.int64))
+
+            if coin_g < rho_g:
+                # Full spine accepted: commit nodes[0 .. g - 1] with 0 vocab scans.
+                for step in range(MAX_DEPTH):
+                    if step < g:
+                        node_s = tl.load(path_base + step)
+                        tok_s = tl.load(cand_base + node_s * stride_cand_s)
+                        tl.store(
+                            Predicts + last_accepted_global_idx,
+                            tok_s.to(Predicts.dtype.element_ty),
+                        )
+                        num_accept += 1
+                        g_idx = tl.load(idx_base + node_s * stride_idx_s)
+                        tl.store(
+                            acc_base + num_accept.to(tl.int64) * stride_acc_s,
+                            g_idx.to(AcceptIndex.dtype.element_ty),
+                        )
+                        last_accepted_global_idx = g_idx.to(tl.int64)
+                u = node_last
+                qrow = tl.load(row_base + u * stride_row_s).to(tl.int64)
+                rho_start = one_f32
+                sib_idx = tl.zeros((), dtype=tl.int32)
+                final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                keep_going = tl.zeros((), dtype=tl.int32)
+            else:
+                stopped_j = tl.zeros((), dtype=tl.int32)
+                stopped_rho = zero_f64
+                stopped_mass = tl.full((), -1.0, dtype=tl.float32)
+
+                if MAX_DEPTH > 1:
+                    for rev in range(MAX_DEPTH - 1):
+                        j = g - 1 - rev
+                        if (j >= 1) & (stopped_j == 0):
+                            w = tl.load(path_base + (j - 1).to(tl.int64))
+                            tried_j = tl.load(path_base + j.to(tl.int64))
+                            coin_j = tl.load(uni_base + w * stride_uni_s).to(tl.float64)
+                            rho_j = tl.load(rho_base + j.to(tl.int64))
+                            w_qrow_j = tl.load(row_base + w * stride_row_s).to(tl.int64)
+                            next_sib_j = tl.load(ns_base + tried_j * stride_ns_s).to(
+                                tl.int64
+                            )
+                            is_one = rho_j >= 1.0
+                            need_s_j = (w_qrow_j >= 0) & (
+                                (is_one & (next_sib_j >= 0) & (1 < MAX_TOPK))
+                                | ((~is_one) & (coin_j < rho_j))
+                            )
+                            s_j = tl.full((), -1.0, dtype=tl.float32)
+                            if need_s_j:
+                                s_j = tl.zeros((), dtype=tl.float32)
+                                if USE_PRECOMPUTED_MASS & (is_first_spine == 1):
+                                    m_base = (
+                                        pid64 * (MAX_DEPTH - 1) + (j - 1).to(tl.int64)
+                                    ) * MASS_TILES
+                                    for t in range(MASS_TILES):
+                                        s_j += tl.load(FirstSpineMass + m_base + t)
+                                else:
+                                    rho_j_f32 = rho_j.to(tl.float32)
+                                    for v_start in range(0, VOCAB_SIZE, BLOCK_REDUCE):
+                                        s_j += _hsd_single_residual_tile_sum(
+                                            TargetProbs,
+                                            DraftProbs,
+                                            T2D,
+                                            pid64,
+                                            w,
+                                            w_qrow_j,
+                                            rho_j_f32,
+                                            v_start,
+                                            stride_tp_b,
+                                            stride_tp_s,
+                                            stride_tp_v,
+                                            stride_dp_b,
+                                            stride_dp_r,
+                                            stride_dp_v,
+                                            VOCAB_SIZE,
+                                            BLOCK_REDUCE,
+                                            USE_T2D,
+                                        )
+                            if is_one:
+                                stopped_j = j
+                                stopped_rho = rho_j
+                                stopped_mass = s_j
+                            elif coin_j < rho_j:
+                                s_j64 = tl.maximum(s_j, 0.0).to(tl.float64)
+                                if coin_j * (s_j64 + (one_f64 - rho_j)) < s_j64:
+                                    stopped_j = j
+                                    stopped_rho = rho_j
+                                    stopped_mass = s_j
+
+                if stopped_j >= 1:
+                    # Commit nodes[0 .. stopped_j - 1] and transition to w = nodes[stopped_j - 1].
+                    for step in range(MAX_DEPTH):
+                        if step < stopped_j:
+                            node_s = tl.load(path_base + step)
+                            tok_s = tl.load(cand_base + node_s * stride_cand_s)
+                            tl.store(
+                                Predicts + last_accepted_global_idx,
+                                tok_s.to(Predicts.dtype.element_ty),
+                            )
+                            num_accept += 1
+                            g_idx = tl.load(idx_base + node_s * stride_idx_s)
+                            tl.store(
+                                acc_base + num_accept.to(tl.int64) * stride_acc_s,
+                                g_idx.to(AcceptIndex.dtype.element_ty),
+                            )
+                            last_accepted_global_idx = g_idx.to(tl.int64)
+
+                    w = tl.load(path_base + (stopped_j - 1).to(tl.int64))
+                    tried = tl.load(path_base + stopped_j.to(tl.int64))
+                    tok_tried = tl.load(cand_base + tried * stride_cand_s).to(tl.int64)
+                    tok_tried_32 = tok_tried.to(tl.int32)
+                    w_qrow = tl.load(row_base + w * stride_row_s).to(tl.int64)
+                    next_sib = tl.load(ns_base + tried * stride_ns_s).to(tl.int64)
+                    rho_j_f32 = stopped_rho.to(tl.float32)
+
+                    if (next_sib >= 0) & (w_qrow >= 0) & (1 < MAX_TOPK):
+                        if stopped_mass > 0.0:
+                            q_tried = _load_q_scalar(
+                                DraftProbs,
+                                T2D,
+                                pid64,
+                                w_qrow,
+                                tok_tried,
+                                stride_dp_b,
+                                stride_dp_r,
+                                stride_dp_v,
+                                USE_T2D,
+                            )
+                            tl.store(
+                                StateInvS + state_base,
+                                (1.0 / stopped_mass).to(tl.float32),
+                            )
+                            tl.store(StateInvZ + state_base, one_f32)
+                            tl.store(StateRejTok + state_base, tok_tried_32)
+                            u = w
+                            qrow = w_qrow
+                            rho_start = rho_j_f32
+                            sib_idx = tl.full((), 1, dtype=tl.int32)
+                            z_q = one_f64 - q_tried.to(tl.float64)
+                            if z_q <= 1e-3:
+                                # Avoid fp32 cancellation when q(tok_tried) ~= 1.0
+                                # (e.g. low temperature): sum remaining draft probs directly.
+                                d_tried = (
+                                    tl.load(T2D + tok_tried)
+                                    if USE_T2D
+                                    else tok_tried_32
+                                )
+                                dp_w_base = (
+                                    DraftProbs
+                                    + pid64 * stride_dp_b
+                                    + w_qrow * stride_dp_r
+                                )
+                                z_q = zero_f64
+                                for d_start in range(0, DRAFT_VOCAB_SIZE, BLOCK_REDUCE):
+                                    d_offs = d_start + tl.arange(0, BLOCK_REDUCE)
+                                    d_mask = d_offs < DRAFT_VOCAB_SIZE
+                                    q_d = tl.load(
+                                        dp_w_base + d_offs * stride_dp_v,
+                                        mask=d_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    q_d = tl.where(
+                                        (q_d >= 0.0)
+                                        & (q_d <= 1.0)
+                                        & (d_offs != d_tried),
+                                        q_d,
+                                        0.0,
+                                    )
+                                    z_q += tl.sum(q_d, axis=0).to(tl.float64)
+                            sib = next_sib
+                            final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                            keep_going = (z_q > 1e-35).to(tl.int32)
+                        else:
+                            # Degenerate rho_j * P[w] <= Q[w_qrow]: fallback to pure P[w].
+                            u = w
+                            qrow = w_qrow
+                            rho_start = one_f32
+                            sib_idx = tl.zeros((), dtype=tl.int32)
+                            final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                            keep_going = tl.zeros((), dtype=tl.int32)
+                    else:
+                        # No remaining siblings at w: sample final bonus from
+                        # max(rho_j * P[w] - Q[w_qrow], 0), reusing S_j if known.
+                        u = w
+                        qrow = w_qrow
+                        if w_qrow >= 0:
+                            tl.store(StateInvS + state_base, one_f32)
+                            tl.store(StateInvZ + state_base, one_f32)
+                            tl.store(StateRejTok + state_base, tok_tried_32)
+                            rho_start = rho_j_f32
+                            sib_idx = tl.full((), 1, dtype=tl.int32)
+                            final_norm_sum = stopped_mass
+                        else:
+                            rho_start = one_f32
+                            sib_idx = tl.zeros((), dtype=tl.int32)
+                            final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                        keep_going = tl.zeros((), dtype=tl.int32)
+                else:
+                    # Stopped at position 0: advance to next sibling of u.
+                    next_sib = tl.load(ns_base + sib * stride_ns_s).to(tl.int64)
+                    if sib_idx < MAX_TOPK:
+                        tl.store(StateInvS + state_base + sib_idx.to(tl.int64), one_f32)
+                        tl.store(
+                            StateInvZ + state_base + sib_idx.to(tl.int64), inv_z_cur
+                        )
+                        tl.store(
+                            StateRejTok + state_base + sib_idx.to(tl.int64), tok0_32
+                        )
+                        if (next_sib >= 0) & (sib_idx + 1 < MAX_TOPK):
+                            s_cur = tl.zeros((), dtype=tl.float32)
+                            z_q_next = zero_f64
+                            for v_start in range(0, VOCAB_SIZE, BLOCK_REDUCE):
+                                val, rem_q_tile = _eval_residual_tile_impl(
+                                    TargetProbs,
+                                    DraftProbs,
+                                    T2D,
+                                    StateInvS,
+                                    StateInvZ,
+                                    StateRejTok,
+                                    pid64,
+                                    u,
+                                    qrow,
+                                    rho_start,
+                                    sib_idx + 1,
+                                    v_start,
+                                    stride_tp_b,
+                                    stride_tp_s,
+                                    stride_tp_v,
+                                    stride_dp_b,
+                                    stride_dp_r,
+                                    stride_dp_v,
+                                    VOCAB_SIZE,
+                                    BLOCK_REDUCE,
+                                    MAX_TOPK,
+                                    USE_T2D,
+                                    True,
+                                )
+                                s_cur += tl.sum(val, axis=0)
+                                z_q_next += rem_q_tile.to(tl.float64)
+                            if s_cur > 0.0:
+                                tl.store(
+                                    StateInvS + state_base + sib_idx.to(tl.int64),
+                                    (1.0 / s_cur).to(tl.float32),
+                                )
+                                sib_idx += 1
+                                z_q = z_q_next
+                                sib = next_sib
+                                final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                                keep_going = (z_q > 1e-35).to(tl.int32)
+                            else:
+                                final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                                keep_going = tl.zeros((), dtype=tl.int32)
+                        else:
+                            sib_idx += 1
+                            final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                            keep_going = tl.zeros((), dtype=tl.int32)
+                    else:
+                        final_norm_sum = tl.full((), -1.0, dtype=tl.float32)
+                        keep_going = tl.zeros((), dtype=tl.int32)
+        else:
+            keep_going = tl.zeros((), dtype=tl.int32)
+
+        is_first_spine = tl.zeros((), dtype=tl.int32)
+
+    tl.store(AcceptTokenNum + pid64, num_accept.to(AcceptTokenNum.dtype.element_ty))
+    tl.store(FinalU + pid64, u)
+    tl.store(FinalQRow + pid64, qrow)
+    tl.store(FinalLastIdx + pid64, last_accepted_global_idx)
+    tl.store(FinalRho + pid64, rho_start)
+    tl.store(FinalSibIdx + pid64, sib_idx)
+    tl.store(FinalNormSum + pid64, final_norm_sum)
+
+
+def _should_precompute_first_spine_mass(
+    batch_size: int, num_tiles: int, device: torch.device
+) -> bool:
+    """Precompute first-spine residual masses across SMs for low batches."""
+    if num_tiles < 2 or device.type != "cuda":
+        return False
+    num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+    return batch_size < min(num_sms, 32)
+
+
 def _should_split_final_sampling(
     batch_size: int, num_tiles: int, device: torch.device
 ) -> bool:
@@ -1269,10 +1983,11 @@ def tree_speculative_sampling_triton(
     target_to_draft_id: Optional[torch.Tensor] = None,
     *,
     max_topk: Optional[int] = None,
+    block_verification: bool = False,
     _force_split: Optional[bool] = None,
     _block_v: Optional[int] = None,
 ) -> None:
-    """Lossless RRSw rejection sampling on sampled EAGLE draft trees.
+    """Lossless RRSw or Tree HSD rejection sampling on sampled EAGLE draft trees.
 
     Args:
         predicts: Flat output token buffer indexed by global entries in ``retrive_index``.
@@ -1292,6 +2007,8 @@ def tree_speculative_sampling_triton(
             ``[0, V_d)`` (``-1`` for non-hot tokens). When ``None``, ``V_d == V`` is assumed.
         max_topk: Upper bound on children per node (defaults to ``num_draft_tokens - 1``).
             Bucketed to a power of 2 for minimal Triton specialization.
+        block_verification: If ``True``, run exact Tree HSD (Algorithm 3) over
+            first-child spines instead of token-level RRSw.
     """
     batch_size, num_draft_tokens = candidates.shape
     if batch_size == 0:
@@ -1357,41 +2074,135 @@ def tree_speculative_sampling_triton(
         draft_probs.stride(2),
     )
 
-    _tree_rrsw_walk_kernel[(batch_size,)](
-        predicts,
-        accept_index,
-        accept_token_num,
-        candidates,
-        retrive_index,
-        retrive_next_token,
-        retrive_next_sibling,
-        uniform_samples,
-        target_probs,
-        draft_probs,
-        draft_probs_row,
-        t2d_arg,
-        state_inv_s,
-        state_inv_z,
-        state_rej_tok,
-        final_u,
-        final_qrow,
-        final_last_idx,
-        final_rho,
-        final_sib_idx,
-        final_norm_sum,
-        *strides,
-        VOCAB_SIZE=vocab_size,
-        BLOCK_REDUCE=block_reduce,
-        MAX_TOPK=max_k,
-        USE_T2D=use_t2d,
-        num_warps=num_warps,
-    )
-
     use_split = (
         _force_split
         if _force_split is not None
         else _should_split_final_sampling(batch_size, num_tiles, device)
     )
+
+    if block_verification:
+        max_depth = max(int(accept_index.shape[1]) - 1, 1)
+        path_nodes = torch.empty(
+            (batch_size, max_depth), dtype=torch.int64, device=device
+        )
+        rho_buf = torch.empty(
+            (batch_size, max_depth + 1), dtype=torch.float64, device=device
+        )
+        want_precompute = (
+            _force_split
+            if _force_split is not None
+            else _should_precompute_first_spine_mass(batch_size, num_tiles, device)
+        )
+        use_precomputed = bool(want_precompute) and (max_depth > 1)
+        if use_precomputed:
+            first_spine_mass = torch.empty(
+                (batch_size, max_depth - 1, num_tiles),
+                dtype=torch.float32,
+                device=device,
+            )
+            _tree_hsd_first_spine_mass_kernel[(batch_size, max_depth - 1, num_tiles)](
+                candidates,
+                retrive_next_token,
+                retrive_next_sibling,
+                uniform_samples,
+                target_probs,
+                draft_probs,
+                draft_probs_row,
+                t2d_arg,
+                first_spine_mass,
+                candidates.stride(0),
+                candidates.stride(1),
+                retrive_next_token.stride(0),
+                retrive_next_token.stride(1),
+                retrive_next_sibling.stride(0),
+                retrive_next_sibling.stride(1),
+                uniform_samples.stride(0),
+                uniform_samples.stride(1),
+                draft_probs_row.stride(0),
+                draft_probs_row.stride(1),
+                target_probs.stride(0),
+                target_probs.stride(1),
+                target_probs.stride(2),
+                draft_probs.stride(0),
+                draft_probs.stride(1),
+                draft_probs.stride(2),
+                VOCAB_SIZE=vocab_size,
+                BLOCK_REDUCE=block_reduce,
+                MAX_DEPTH=max_depth,
+                MASS_TILES=num_tiles,
+                USE_T2D=use_t2d,
+                num_warps=num_warps,
+            )
+        else:
+            first_spine_mass = state_inv_s
+
+        _tree_hsd_walk_kernel[(batch_size,)](
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            retrive_index,
+            retrive_next_token,
+            retrive_next_sibling,
+            uniform_samples,
+            target_probs,
+            draft_probs,
+            draft_probs_row,
+            t2d_arg,
+            state_inv_s,
+            state_inv_z,
+            state_rej_tok,
+            path_nodes,
+            rho_buf,
+            first_spine_mass,
+            final_u,
+            final_qrow,
+            final_last_idx,
+            final_rho,
+            final_sib_idx,
+            final_norm_sum,
+            *strides,
+            VOCAB_SIZE=vocab_size,
+            DRAFT_VOCAB_SIZE=draft_probs.shape[-1],
+            BLOCK_REDUCE=block_reduce,
+            MAX_TOPK=max_k,
+            MAX_DEPTH=max_depth,
+            MASS_TILES=num_tiles,
+            USE_T2D=use_t2d,
+            USE_PRECOMPUTED_MASS=use_precomputed,
+            num_warps=num_warps,
+        )
+    else:
+        _tree_rrsw_walk_kernel[(batch_size,)](
+            predicts,
+            accept_index,
+            accept_token_num,
+            candidates,
+            retrive_index,
+            retrive_next_token,
+            retrive_next_sibling,
+            uniform_samples,
+            target_probs,
+            draft_probs,
+            draft_probs_row,
+            t2d_arg,
+            state_inv_s,
+            state_inv_z,
+            state_rej_tok,
+            final_u,
+            final_qrow,
+            final_last_idx,
+            final_rho,
+            final_sib_idx,
+            final_norm_sum,
+            *strides,
+            VOCAB_SIZE=vocab_size,
+            BLOCK_REDUCE=block_reduce,
+            MAX_TOPK=max_k,
+            USE_T2D=use_t2d,
+            num_warps=num_warps,
+        )
+
     _launch_final_sampling(
         use_split=use_split,
         batch_size=batch_size,

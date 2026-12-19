@@ -167,11 +167,6 @@ class TestSampledTreeBoundsAndHook(CustomTestCase):
                 {"speculative_num_draft_tokens": 70},
                 "require speculative_num_draft_tokens",
             ),
-            # Block verification still gated to topk=1 in PR 1
-            (
-                {"speculative_use_block_verification": True},
-                "requires --speculative-eagle-topk=1",
-            ),
             # Unsupported platforms / topologies
             ({"device": "cpu"}, "requires CUDA or ROCm"),
             ({"pp_size": 2}, "pipeline parallelism"),

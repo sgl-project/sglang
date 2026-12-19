@@ -418,11 +418,27 @@ print(response.choices[0].message.content)
 ## Block verification
 
 For stochastic EAGLE, EAGLE3, or NEXTN decoding on NVIDIA CUDA or AMD ROCm, add
-`--speculative-use-block-verification`
-with `--speculative-eagle-topk 1`. The verifier reads the draft's proposal distribution
-in the target vocabulary. For an EAGLE3 draft with a reduced (hot) vocabulary, the
-distribution is scattered there through the draft's `d2t` map; this combination is not
-supported on a PD-disaggregation decode server.
+`--speculative-use-block-verification` (which automatically enables
+`--speculative-use-rejection-sampling`). Both chain drafts
+(`--speculative-eagle-topk 1`) and sampled draft trees
+(`--speculative-eagle-topk > 1`) are supported:
+
+- **Chain drafts (`topk = 1`)**: [Block verification](https://arxiv.org/abs/2403.10444)
+  checks every draft prefix and keeps the longest accepted prefix, using a
+  corresponding correction distribution to preserve target sampling. For an EAGLE3
+  draft with a reduced (hot) vocabulary, `q` is scattered onto the target vocabulary
+  through `d2t`; this combination is not supported on a PD-disaggregation decode
+  server.
+- **Sampled draft trees (`topk > 1`)**: Tree block verification
+  (Tree HSD, Algorithm 3 of
+  [Hierarchical Speculative Decoding, ICLR 2026 Oral](https://iclr.cc/virtual/2026/oral/10010024)
+  / [arXiv:2601.05724](https://arxiv.org/abs/2601.05724))
+  jointly block-verifies first-child spines on without-replacement sampled trees and
+  continues to the next untried sibling under the stop residual on partial stops.
+  `SGLANG_SPEC_TREE_HSD_SPINES` (default `1`) reserves that many frontier slots per
+  draft level for first-child spines so the primary spine reaches full depth without
+  biasing proposal draws. Reduced draft vocabularies are indexed directly via a
+  target-to-draft map without target-vocab scatter.
 
 The same flag applies to the DFlash family (`DFLASH` and `DSPARK`) on CUDA or ROCm
 when the draft samples its proposals: DSpark drafts, DFlash checkpoints with a
@@ -432,12 +448,9 @@ distribution, so `--speculative-use-rejection-sampling` is not needed. A DFlash 
 that proposes greedy tokens is a point mass, where block and token-wise verification
 accept the same prefixes; the server warns that the flag has no effect.
 
-[Block verification](https://arxiv.org/abs/2403.10444) checks every draft prefix and
-keeps the longest accepted prefix, including when an earlier prefix was rejected.
-It uses a corresponding correction distribution to preserve target sampling.
-Use `--speculative-use-rejection-sampling` alone for token-wise verification, which
-stops at the first rejected token.
-Greedy requests keep their existing verification behavior.
+Use `--speculative-use-rejection-sampling` alone for token-wise verification (RRSw
+for sampled trees), which verifies one token at a time. Greedy requests keep their
+existing verification behavior.
 
 Block verification adds vocabulary reductions during verification. Benchmark your
 model and workload to measure the effect on latency and throughput.

@@ -654,15 +654,35 @@ def _select_top_k_tokens_later(
     hidden_states: torch.Tensor,
     scores: torch.Tensor,
     topk: int,
+    spines: int = 0,
 ):
     topk_sq = topk * topk
 
     expand_scores = scores.unsqueeze(2) * topk_p.view(-1, topk, topk)
     # (b, topk, 1) * (b, topk, topk) -> (b, topk, topk)
+    flat_scores = expand_scores.flatten(start_dim=1)  # (b, topk * topk)
 
-    topk_cs_p, topk_cs_index = fast_topk(
-        expand_scores.flatten(start_dim=1), topk, dim=-1
-    )  # (b, topk)
+    if spines <= 0:
+        topk_cs_p, topk_cs_index = fast_topk(flat_scores, topk, dim=-1)  # (b, topk)
+    elif spines >= topk:
+        spine_idx = (
+            torch.arange(topk, dtype=torch.long, device=flat_scores.device) * topk
+        ).expand(flat_scores.shape[0], -1)
+        topk_cs_index = spine_idx
+        topk_cs_p = torch.gather(flat_scores, 1, spine_idx)
+    else:
+        # Reserve frontier rows 0..spines-1 for their first-drawn children
+        # (flat indices 0, k, ..., (spines - 1) * k) so first-child spines reach
+        # full depth; fill the remaining k - spines slots by highest path score.
+        spine_idx = (
+            torch.arange(spines, dtype=torch.long, device=flat_scores.device) * topk
+        ).expand(flat_scores.shape[0], -1)
+        masked_scores = flat_scores.clone()
+        masked_scores.scatter_(1, spine_idx, -1.0)
+        rest_p, rest_idx = fast_topk(masked_scores, topk - spines, dim=-1)
+        spine_p = torch.gather(flat_scores, 1, spine_idx)
+        topk_cs_index = torch.cat([spine_idx, rest_idx], dim=1)
+        topk_cs_p = torch.cat([spine_p, rest_p], dim=1)
 
     topk_index = topk_index.view(-1, topk_sq)
     input_ids = torch.gather(topk_index, 1, topk_cs_index).flatten()
@@ -690,11 +710,12 @@ def select_top_k_tokens(
     hidden_states: torch.Tensor,
     scores: torch.Tensor,
     topk: int,
+    spines: int = 0,
 ):
     if i == 0:
         return _select_top_k_tokens_first(topk_p, topk_index, hidden_states, topk)
     return _select_top_k_tokens_later(
-        i, topk_p, topk_index, hidden_states, scores, topk
+        i, topk_p, topk_index, hidden_states, scores, topk, spines=spines
     )
 
 

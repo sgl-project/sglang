@@ -1185,6 +1185,7 @@ def _tree_accept(
                 draft_probs_row=draft_probs_row,
                 target_to_draft_id=t2d,
                 max_topk=verify_input.tree_topk,
+                block_verification=get_spec().speculative_use_block_verification,
             )
         else:
             sampling_fn(
