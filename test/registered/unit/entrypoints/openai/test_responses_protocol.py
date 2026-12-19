@@ -5,6 +5,7 @@ from utils import make_serving  # noqa: F401 — bootstrap import
 
 from sglang.srt.entrypoints.openai.protocol import (
     PromptTokensDetails,
+    ResponsesLifecycleEvent,
     ResponsesRequest,
     ResponsesResponse,
     UsageInfo,
@@ -217,27 +218,20 @@ class ResponsesResponseFromRequestTestCase(CustomTestCase):
         self.assertNotIn("prompt_tokens", usage)
         self.assertNotIn("completion_tokens", usage)
 
-    def test_only_sdk_known_efforts_echoed_so_streaming_event_validates(self):
-        import openai.types.responses as ort
-
+    def test_effort_echoed_verbatim_and_accepted_by_lifecycle_stream_events(self):
         # OpenAI's Reasoning.effort literal is narrower than our tier list:
-        # "none" is a request-side extension and xhigh/max postdate it. Echoing
-        # one of those raises a ValidationError in the typed event below, which
-        # the stream generator builds before its try block -- the connection
-        # then dies without a single SSE byte.
+        # "none" is a request-side extension and xhigh/max postdate it. The
+        # streaming wire uses ResponsesLifecycleEvent, which wraps our own
+        # ResponsesResponse schema rather than the SDK's narrow one, so every
+        # tier echoes verbatim without breaking event validation.
         for effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
             resp = _in_progress_response(
                 ResponsesRequest(
                     model="x", input="hi", store=False, reasoning={"effort": effort}
                 )
             )
-            expected = (
-                effort if effort in ("minimal", "low", "medium", "high") else None
-            )
-            self.assertEqual(resp.reasoning["effort"], expected, effort)
-            ort.ResponseCreatedEvent(
-                type="response.created", sequence_number=0, response=resp.model_dump()
-            )
+            self.assertEqual(resp.reasoning["effort"], effort, effort)
+            ResponsesLifecycleEvent(type="response.created", response=resp)
 
 
 class InputItemStringIdTestCase(CustomTestCase):
