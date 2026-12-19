@@ -17,6 +17,8 @@ It uses TLX primitives; runtime requirements are in ``sglang/kernels/jit/utils/t
 The callers gate the architecture.
 """
 
+import math
+
 import torch
 
 
@@ -84,7 +86,15 @@ def qk_norm_rope_kv_cache(
     )
 
 
+# Eager split-decode scratch, one growable flat (mid, lse) pair per (device, stream): stream order serializes the
+# calls that share it, and it grows to the largest plan seen rather than one buffer per page-table width. The views
+# of each shape are kept until the pair grows.
 _PAGED_DECODE_WORKSPACES: dict = {}
+_PAGED_DECODE_MAX_VIEWS = 64
+# Scratch of captured graphs, per physical (mid, lse) shape and device. Never freed or regrown, so every graph that
+# captured it replays on live buffers; the number of captured shapes bounds it. Graphs of the same shapes share it,
+# so they must not replay concurrently.
+_PAGED_DECODE_GRAPH_WORKSPACES: dict = {}
 _PAGED_DECODE_SCALES: dict = {}
 
 
@@ -146,6 +156,39 @@ def paged_attention_decode_supported(
     )
 
 
+def _paged_decode_workspace(device, shapes):
+    if shapes is None:
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        key = (shapes, device)
+        ws = _PAGED_DECODE_GRAPH_WORKSPACES.get(key)
+        if ws is None:
+            ws = _PAGED_DECODE_GRAPH_WORKSPACES[key] = tuple(
+                torch.empty(shape, dtype=torch.float32, device=device)
+                for shape in shapes
+            )
+        return ws
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    entry = _PAGED_DECODE_WORKSPACES.get(key)
+    if entry is None:
+        entry = _PAGED_DECODE_WORKSPACES[key] = ([None, None], {})
+    bufs, views = entry
+    ws = views.get(shapes)
+    if ws is not None:
+        return ws
+    numels = [math.prod(shape) for shape in shapes]
+    for i, numel in enumerate(numels):
+        if bufs[i] is None or bufs[i].numel() < numel:
+            bufs[i] = torch.empty(numel, dtype=torch.float32, device=device)
+            views.clear()
+    if len(views) >= _PAGED_DECODE_MAX_VIEWS:
+        views.clear()
+    ws = views[shapes] = tuple(
+        buf[:numel].view(shape) for buf, numel, shape in zip(bufs, numels, shapes)
+    )
+    return ws
+
+
 def paged_attention_decode(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -165,48 +208,37 @@ def paged_attention_decode(
     With ``out_gate`` (``[T, HQ * 64]`` BF16, unit inner stride), ``out`` is ``rmsnorm_gate(attention, out_gate)``.
 
     ``seq_lens`` may be int32 or int64. The split plan depends on the batch size, the window and
-    ``max_context_len`` (the page table width times the page size, fixed per CUDA graph), and its workspace is
-    allocated once per plan key, so a captured graph replays with the same buffers.
+    ``max_context_len`` (the page table width times the page size, fixed per CUDA graph). Eager calls share one
+    scratch per stream; a call under capture gets scratch that stays allocated, so the graph replays on it.
     """
     from sglang.kernels.ops.attention import tlx_paged_attn_decode as m
 
-    norm_gate = out_gate is not None
-    key = (
-        q.shape[0],
-        q.shape[1],
-        k_cache.shape[2],
-        sliding_window,
-        max_context_len,
-        block_table.shape[1],
-        norm_gate,
-        q.device,
+    config = m.get_pa_decode_config(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        1,
+        max_context_len=max_context_len,
+        sliding_window=sliding_window,
+        kv_layout="NHD",
+        norm_gate=out_gate is not None,
     )
-    ws = _PAGED_DECODE_WORKSPACES.get(key)
-    if ws is None:
-        ws = _PAGED_DECODE_WORKSPACES[key] = m.paged_attention_decode_workspace(
-            q,
-            k_cache,
-            v_cache,
-            block_table,
-            1,
-            sliding_window,
-            max_context_len,
-            "NHD",
-            norm_gate=norm_gate,
-        )
-    return m.paged_attention_decode(
+    ws = _paged_decode_workspace(q.device, m.pa_decode_workspace_shapes(q, config))
+    return m.pa_decode_tlx(
+        out,
         q,
         k_cache,
         v_cache,
         seq_lens,
         block_table,
         sm_scale,
-        1,
-        sliding_window,
-        max_context_len,
-        out,
-        ws,
-        "NHD",
+        query_length=1,
+        max_context_len=max_context_len,
+        workspace=ws,
+        config=config,
+        sliding_window=sliding_window,
+        kv_layout="NHD",
         k_descale=_scale_1(k_descale, q.device),
         v_descale=_scale_1(v_descale, q.device),
         out_gate=out_gate,

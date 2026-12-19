@@ -236,16 +236,16 @@ register_op(
 
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 register_op(
-    "moe.tlx_moe",
-    KernelBackend.TLX,
-    spec.HIP_ONLY,
-    target="sglang.kernels.ops.moe.tlx_moe:moe",
-)
-register_op(
     "moe.tlx_moe_mxfp4_sort_quant",
     KernelBackend.TLX,
     spec.HIP_ONLY,
     target="sglang.kernels.ops.moe.tlx:moe_mxfp4_sort_quant",
+)
+register_op(
+    "moe.tlx_moe",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.tlx_moe:moe",
 )
 
 

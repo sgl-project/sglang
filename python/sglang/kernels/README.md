@@ -184,31 +184,15 @@ installed is not a capability; callers opt in.
 kernel is registered as `TLX`.
 
 TLX code lives in the operator groups as `ops/<group>/tlx_<op>.py` (kernels) and
-`ops/<group>/tlx.py` (SGLang wrappers). The kernel files below target gfx950
+`ops/<group>/tlx.py` (SGLang wrappers). The kernel files target gfx950
 (MI350X/MI355X) and are copied from the `tlx.ops` kernel library
 (`third_party/tlx/ops/` in facebookexperimental/triton, MIT license); each
 starts with a line naming its upstream path and commit, and the pre-commit
-config excludes them so their formatting stays upstream's. To re-sync one, copy the upstream file, re-apply
-the header and the import edits listed here, and update its commit.
+config excludes them so their formatting stays upstream's. To re-sync one, diff it against that commit to find its
+local edits (mostly imports of sibling files), copy the new upstream file, and re-apply the header and those edits.
 
-| File | Upstream (`third_party/tlx/ops/`) | Commit | Local edits |
-|---|---|---|---|
-| `gemm/tlx_mm.py` | `kernels/mm/gfx950.py` | `6f4f919e0` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `gemm_fixed_split_k` from `gemm/tlx_mm_invariance.py` |
-| `gemm/tlx_mm_invariance.py` | `_invariance.py` | `6f4f919e0` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
-| `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `6f4f919e0` | none |
-| `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `6f4f919e0` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
-| `layernorm/tlx_rmsnorm_gate.py` | `kernels/fused/rmsnorm_gate/gfx950.py` | `6f4f919e0` | none |
-| `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `6f4f919e0` | none |
-| `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `6f4f919e0` | none |
-| `attention/tlx_paged_attn_decode.py` | `kernels/paged_attn/gfx950_decode.py` | `6f4f919e0` | none |
-| `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `6f4f919e0` | `_register_matmul_core` and `_register_a_load_layout` from `gemm/tlx_mm.py` |
-| `moe/tlx_moe_mxfp4_sort_quant.py` | `kernels/fused/moe_mxfp4_sort_quant/gfx950.py` | `6f4f919e0` | none |
-
-`InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
-`_catalog.py`, whose op table SGLang does not use. Upstream's
-`kernels/moe/routing_gfx950.py` (`tlx.ops.moe_routing`) is not vendored: with
-triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
-tensor and a plain one fails `arith.select` verification on stock Triton.
+The runtime requirements (uTLX version, fbtriton-only primitives) are in `jit/utils/tlx_runtime.py` and the
+docstrings of the `tlx.py` wrappers.
 
 ## How it works
 

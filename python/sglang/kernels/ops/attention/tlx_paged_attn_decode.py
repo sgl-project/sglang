@@ -149,6 +149,11 @@ def _online_softmax_step(q, kt, v, m_i, l_i, acc, tile_page0, end_page, ctx_len,
         if HAS_WINDOW:
             vis = vis & (kt_abs[None, :] > (vis_limit + m_qpos[:, None] - window))
         qks = tl.where(vis, qk, float("-inf"))
+        # A masked score still multiplies its V row (0 * NaN = NaN): zero the rows no query row sees.
+        v_ok = page_ok & (kt_abs < ctx_len)
+        if HAS_WINDOW:
+            v_ok = v_ok & (kt_abs > vis_limit - window)
+        v = tl.where(v_ok[:, None], v, 0.0)
     m_ij = tl.max(qks, 1)
     m_new = tl.maximum(m_i, m_ij)
     p = tl.math.exp2(qks - m_new[:, None])
@@ -439,6 +444,11 @@ def _pa_decode_partition_kernel(
                 if HAS_WINDOW:
                     vis = vis & (kt_abs[None, :] > (vis_limit + m_qpos[:, None] - window))
                 qks = tl.where(vis, qk, float("-inf"))
+                # As in _online_softmax_step; uninitialized packed slots can hold NaN.
+                v_ok = page_ok & (kt_abs < ctx_len)
+                if HAS_WINDOW:
+                    v_ok = v_ok & (kt_abs > vis_limit - window)
+                v = tlx.require_layout(tl.where(v_ok[:, None], v, 0.0), pv_rhs_layout, pin=False)
             qks = tlx.require_layout(qks, qk_softmax_layout, pin=False)
 
             # Reduce register-local column bits, then same-row lanes, then the
@@ -1282,8 +1292,8 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
     )
 
 
-def allocate_pa_decode_workspace(query, key_cache, config):
-    """Allocate reusable FP32 split-decode workspace for ``config``.
+def pa_decode_workspace_shapes(query, config):
+    """Physical ``(mid, lse)`` FP32 shapes of the split-decode workspace for ``config``, or ``None`` for fused decode.
 
     B1/D64 uses a four-element physical row pad for the partial output.  The
     non-power-of-two split stride prevents MI350 memory-partition camping that
@@ -1296,15 +1306,19 @@ def allocate_pa_decode_workspace(query, key_cache, config):
     if shapes is None:
         return None
     mid_shape, lse_shape = shapes
-    mid_capacity_shape = mid_shape
     if num_seqs == 1 and config.query_length == 1 and query.shape[2] == 64:
-        mid_capacity_shape = (*mid_shape[:-1], mid_shape[-1] + 4)
+        mid_shape = (*mid_shape[:-1], mid_shape[-1] + 4)
+    return mid_shape, lse_shape
+
+
+def allocate_pa_decode_workspace(query, key_cache, config):
+    """Allocate reusable FP32 split-decode workspace for ``config`` (see ``pa_decode_workspace_shapes``)."""
+    shapes = pa_decode_workspace_shapes(query, config)
+    if shapes is None:
+        return None
     import torch
 
-    return (
-        torch.empty(mid_capacity_shape, dtype=torch.float32, device=query.device),
-        torch.empty(lse_shape, dtype=torch.float32, device=query.device),
-    )
+    return tuple(torch.empty(shape, dtype=torch.float32, device=query.device) for shape in shapes)
 
 
 def pa_decode_tlx(output,  # [num_tokens, num_q_heads, HEAD_DIM]
