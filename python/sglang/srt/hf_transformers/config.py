@@ -326,6 +326,16 @@ class HfModelConfigParser(ModelConfigParserBase):
 
         text_config = get_hf_text_config(config=config)
 
+        # Transformers v5 can default the text config to tied embeddings even
+        # when the checkpoint has a separate lm_head. Once parsed, that default
+        # is indistinguishable from an explicit nested override.
+        if (
+            config.model_type in ("qwen3_vl_moe", "gemma3")
+            and config_dict.get("tie_word_embeddings") is False
+            and "tie_word_embeddings" not in (config_dict.get("text_config") or {})
+        ):
+            text_config.tie_word_embeddings = False
+
         if (
             isinstance(model, str)
             and text_config is not None
