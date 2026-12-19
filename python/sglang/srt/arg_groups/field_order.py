@@ -614,5 +614,6 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "enable_aiter_mega_moe_tp",
 )
 # fmt: on
