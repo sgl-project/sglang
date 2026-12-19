@@ -25,6 +25,7 @@ from sglang.test.vlm_utils import (
     ImageOpenAITestMixin,
     TestOpenAIMLLMServerBase,
     VideoOpenAITestMixin,
+    resolve_media_url,
 )
 from sglang.utils import encode_image_base64
 
@@ -99,7 +100,9 @@ class TestQwen2VLContextLengthServer(CustomTestCase):
                         "content": [
                             {
                                 "type": "image_url",
-                                "image_url": {"url": IMAGE_MAN_IRONING_URL},
+                                "image_url": {
+                                    "url": resolve_media_url(IMAGE_MAN_IRONING_URL)
+                                },
                             },
                             {
                                 "type": "text",
