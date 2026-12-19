@@ -1891,6 +1891,9 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Overlap Qwen FP8/NVFP4 input quantization with routing on dual streams
+    # for Blackwell FlashInfer TRT-LLM MoE.
+    SGLANG_OPT_QWEN_ROUTER_QUANT_OVERLAP = EnvBool(True)
 
     # ===================================================================
     # DeepGEMM Mega MoE
