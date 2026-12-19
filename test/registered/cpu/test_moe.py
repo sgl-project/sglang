@@ -201,6 +201,71 @@ class TestFusedExperts:
         atol = rtol = precision[torch_output.dtype]
         torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
 
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_bf16_moe_m_block_merge(self, with_bias):
+        """Merged expert chunks include a partial final M block."""
+        m, n, k, e, topk = 194, 128, 256, 4, 2
+        previous_num_threads = torch.get_num_threads()
+        torch.set_num_threads(4)
+        try:
+            a = torch.randn((m, k), dtype=dtype) / 10
+            if with_bias:
+                w1, w1_bias = make_bf16_weights(e, 2 * n, k, with_bias=True)
+                w2, w2_bias = make_bf16_weights(e, k, n, with_bias=True)
+            else:
+                w1 = make_bf16_weights(e, 2 * n, k)
+                w2 = make_bf16_weights(e, k, n)
+                w1_bias = w2_bias = None
+
+            routing_logits = torch.full((m, e), -100.0, dtype=torch.float32)
+            routing_logits[: m // 2, 0] = 1.0
+            routing_logits[: m // 2, 1] = 0.0
+            routing_logits[m // 2 :, 2] = 1.0
+            routing_logits[m // 2 :, 3] = 0.0
+            routing_scores = torch.softmax(routing_logits, dim=-1)
+            topk_weights, topk_ids = torch.topk(routing_scores, topk, dim=-1)
+
+            packed_w1 = kernel.convert_weight_packed(w1)
+            packed_w2 = kernel.convert_weight_packed(w2)
+            if with_bias:
+                torch_output = torch_naive_fused_moe_gptoss(
+                    a,
+                    w1,
+                    w2,
+                    w1_bias,
+                    w2_bias,
+                    topk_weights,
+                    topk_ids,
+                    False,
+                    alpha,
+                    limit,
+                    e,
+                )
+            else:
+                torch_output = torch_naive_fused_moe(
+                    a, w1, w2, routing_logits, topk, False, activation="silu"
+                )
+
+            fused_output = run_fused_experts(
+                a,
+                packed_w1,
+                packed_w2,
+                topk_weights,
+                topk_ids,
+                quant=CPUQuantMethod.UNQUANT,
+                w1_bias=w1_bias,
+                w2_bias=w2_bias,
+                alpha=alpha if with_bias else None,
+                limit=limit if with_bias else None,
+                is_vnni=True,
+                inplace=False,
+            )
+
+            atol = rtol = precision[torch_output.dtype]
+            torch.testing.assert_close(torch_output, fused_output, atol=atol, rtol=rtol)
+        finally:
+            torch.set_num_threads(previous_num_threads)
+
     @pytest.mark.parametrize("m", [1, 32])
     @pytest.mark.parametrize("n", [128, 64])
     @pytest.mark.parametrize("k", [128, 64])
