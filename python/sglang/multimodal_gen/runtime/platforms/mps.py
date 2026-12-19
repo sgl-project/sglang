@@ -124,3 +124,10 @@ class MpsPlatform(Platform):
             torch.manual_seed(seed)
             # MPS doesn't have manual_seed_all like CUDA
             # The manual_seed above should be sufficient
+
+    @classmethod
+    def device_shares_host_memory(cls) -> bool:
+        return True
+
+    def tensor_on_device(self, t: torch.Tensor) -> bool:
+        return t.is_mps
