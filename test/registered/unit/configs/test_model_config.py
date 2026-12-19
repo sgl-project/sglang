@@ -17,16 +17,19 @@ from transformers import (
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
+    JOINT_SCHEMA_HEAD_ARCHITECTURES,
     ModelConfig,
     get_hybrid_layer_ids,
     is_embedding_gemma,
     is_hybrid_swa_model,
     is_layer_types_hybrid_swa_model,
     load_decision_config,
+    load_joint_head_config,
     register_model_config_factory,
 )
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
@@ -264,6 +267,66 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 self._checkpoint(checkpoint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+
+
+class TestJointSchemaHeadCheckpointConfig(CustomTestCase):
+    """A Clef checkpoint is its backbone plus joint_head_config.json, on Qwen3.5 or Qwen4."""
+
+    _HEAD = {
+        "dropout": 0.1,
+        "feedforward": 64,
+        "heads": 2,
+        "hidden_size": 16,
+        "layers": 1,
+        "routing_layers": 1,
+        "width": 8,
+    }
+
+    @staticmethod
+    def _save_qwen3_5(directory):
+        Qwen3_5Config(
+            architectures=["Qwen3_5ForConditionalGeneration"]
+        ).save_pretrained(directory)
+
+    @staticmethod
+    def _save_qwen4_moe(directory):
+        # Clef-2 ships a qwen4_moe config, which SGLang loads as Qwen4-Exp.
+        config = Qwen4ExpConfig().to_dict()
+        config["model_type"] = "qwen4_moe"
+        config["architectures"] = ["Qwen4MoeForConditionalGeneration"]
+        config["text_config"]["model_type"] = "qwen4_moe_text"
+        config["vision_config"]["model_type"] = "qwen4_moe_vision"
+        with open(os.path.join(directory, "config.json"), "w") as f:
+            json.dump(config, f)
+
+    def test_head_config_is_read_for_qwen3_5_and_qwen4(self):
+        for name, save in (
+            ("qwen3_5", self._save_qwen3_5),
+            ("qwen4_moe", self._save_qwen4_moe),
+        ):
+            for with_head in (True, False):
+                with (
+                    self.subTest(backbone=name, with_head=with_head),
+                    TemporaryDirectory() as checkpoint,
+                ):
+                    save(checkpoint)
+                    if with_head:
+                        path = os.path.join(checkpoint, "joint_head_config.json")
+                        with open(path, "w") as f:
+                            json.dump(self._HEAD, f)
+                    load_joint_head_config.cache_clear()
+                    config = ModelConfig(model_path=checkpoint)
+                    self.assertIn(
+                        config.hf_config.architectures[0],
+                        JOINT_SCHEMA_HEAD_ARCHITECTURES,
+                    )
+                    if with_head:
+                        expected = {
+                            k: v for k, v in self._HEAD.items() if k != "dropout"
+                        }
+                        self.assertEqual(config.joint_head_config, expected)
+                    else:
+                        self.assertIsNone(config.joint_head_config)
 
 
 class TestDefaultContextLength(CustomTestCase):

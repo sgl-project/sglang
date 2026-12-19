@@ -77,7 +77,11 @@ from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
-from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
+from sglang.srt.configs.model_config import (
+    JOINT_SCHEMA_HEAD_ARCHITECTURES,
+    load_joint_head_config,
+    load_pointer_head,
+)
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
@@ -2761,7 +2765,8 @@ def _execute_server_warmup(server_args: ServerArgs):
     model = get_model()
     if not model_info["is_generation"] and (
         (
-            model_info.get("architectures") == ["Qwen3_5ForConditionalGeneration"]
+            len(model_info.get("architectures") or ()) == 1
+            and model_info["architectures"][0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
             and load_joint_head_config(model.model_path, model.revision) is not None
         )
         or (

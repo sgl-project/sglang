@@ -444,6 +444,15 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
     return config
 
 
+# The architectures a Clef checkpoint loads as: Clef on Qwen3.5, and Clef-2 on
+# Qwen4, whose configs all load as Qwen4-Exp. Only joint_head_config.json tells
+# a Clef checkpoint apart from its plain backbone.
+JOINT_SCHEMA_HEAD_ARCHITECTURES = (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+)
+
+
 @lru_cache
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
@@ -458,7 +467,11 @@ def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional
     if path is None:
         return None
     with open(path) as f:
-        return json.load(f)
+        config = json.load(f)
+    # Clef-2 records its training dropout. The reference runs the head in eval
+    # mode, where dropout is the identity, so serving has no use for it.
+    config.pop("dropout", None)
+    return config
 
 
 # The values the Kev reference reads for head.pt fields that older checkpoints
@@ -922,7 +935,10 @@ class ModelConfig:
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
         self.joint_head_config = None
-        if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
+        if (
+            len(self.hf_config.architectures or ()) == 1
+            and self.hf_config.architectures[0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
+        ):
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
         if self.hf_config.architectures == ["Qwen3_5TextModel"]:
             self.pointer_head = load_pointer_head(self.model_path, revision)
