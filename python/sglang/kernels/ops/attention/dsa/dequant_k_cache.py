@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.kvcache.mxfp8_dequant_paged import _ue8m0_to_f32
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
 
 
@@ -19,17 +20,23 @@ def _infer_dsa_dims(dim_quant: int, tile_size: int = 128) -> tuple[int, int]:
     raise ValueError(f"Unsupported packed DSA KV row width: {dim_quant}")
 
 
-def _split_packed_rows(quant_k_cache: torch.Tensor, dim_nope: int, num_tiles: int):
-    """NoPE bytes, FP32 scales and BF16 RoPE of each packed row, with
+def _split_packed_rows(
+    quant_k_cache: torch.Tensor,
+    dim_nope: int,
+    num_tiles: int,
+    scale_dtype=torch.float32,
+):
+    """NoPE bytes, scales and BF16 RoPE of each packed row, with
     ``(PAGE_SIZE, [(page_stride, row_stride)] * 3)``; PAGE_SIZE is 1 for a flat
     run of rows."""
     dim_quant = quant_k_cache.shape[-1]
     paged = paged_layout(quant_k_cache)
     rows = quant_k_cache if paged is not None else quant_k_cache.view((-1, dim_quant))
+    scale_end = dim_nope + num_tiles * scale_dtype.itemsize
     parts = (
         rows[..., :dim_nope],
-        rows[..., dim_nope : dim_nope + num_tiles * 4].view(torch.float32),
-        rows[..., dim_nope + num_tiles * 4 :].view(torch.bfloat16),
+        rows[..., dim_nope:scale_end].view(scale_dtype),
+        rows[..., scale_end:].view(torch.bfloat16),
     )
     if paged is None:
         return parts, 1, [(0, part.stride(0)) for part in parts]
@@ -164,15 +171,23 @@ def dequantize_k_cache_paged_dsa(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
     group_size: int = 128,
+    *,
+    mxfp8: bool = False,
 ) -> torch.Tensor:
     """
     De-quantize the k-cache with paged layout
     Args:
         quant_k_cache: [total_num_tokens, 1, dim_quant] or [num_blocks, block_size, 1, dim_quant], the quantized k-cache in paged layout; the blocks may lie further apart than block_size rows (`paged_layout`)
         page_table_1_flattened: [num_tokens], the flattened page_table_1 with the page indices in each requests concatenated together
+        mxfp8: read packed UE8M0 scales for groups of 32 NoPE values.
+            Negative HiSparse padding slots produce zero rows.
     Returns:
         output: [num_tokens, 1, dim_nope + dim_rope], the de-quantized k-cache
     """
+    if mxfp8:
+        if group_size != 128:
+            raise ValueError("MXFP8 defines its own block size.")
+        group_size = 32
     dim_quant = quant_k_cache.shape[-1]
     dim_nope, dim_rope = _infer_dsa_dims(dim_quant)
 
@@ -194,7 +209,7 @@ def dequantize_k_cache_paged_dsa(
 
     # NoPE [:, :512], scales [:, 512:528], RoPE [:, 528:].
     (input_nope_q, input_nope_s, input_rope), page_size, strides = _split_packed_rows(
-        quant_k_cache, dim_nope, num_tiles
+        quant_k_cache, dim_nope, num_tiles, torch.uint8 if mxfp8 else torch.float32
     )
     (q_page, q_row), (s_page, s_row), (r_page, r_row) = strides
 
@@ -245,6 +260,17 @@ def _dequantize_k_cache_paged_kernel(
     token_id_paged = tl.load(page_table_1_ptr + token_id).to(tl.int64)
     raw_block_id = tl.program_id(1)
 
+    if input_nope_s_ptr.dtype.element_ty == tl.uint8:
+        # HiSparse pads short selections with -1. Never dereference those slots.
+        if token_id_paged < 0:
+            cols = raw_block_id * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
+            tl.store(
+                output_ptr + token_id * output_stride_0 + cols,
+                0,
+                mask=cols < DIM_NOPE + DIM_ROPE,
+            )
+            return
+
     if raw_block_id < NUM_NOPE_BLOCKS:
         # a. dequant nope
         effective_block_id = raw_block_id
@@ -274,6 +300,8 @@ def _dequantize_k_cache_paged_kernel(
 
         y_q = tl.load(ptr_q, mask=mask, other=0.0).to(tl.float32)
         y_s = tl.load(ptr_s)
+        if input_nope_s_ptr.dtype.element_ty == tl.uint8:
+            y_s = _ue8m0_to_f32(y_s.to(tl.int32))
 
         y = (y_q * y_s).to(output_ptr.dtype.element_ty)
 
