@@ -19,7 +19,7 @@ import logging
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable, List, Optional
+from typing import TYPE_CHECKING, Iterable, List, Optional, Protocol
 
 import torch
 import torch.distributed
@@ -81,6 +81,14 @@ def _compute_elastic_expert_layout(
     )
 
 
+class ExpertDispatchCache(Protocol):
+    def refresh(
+        self, location: ExpertLocationMetadata, layer_ids: Optional[List[int]]
+    ) -> None:
+        """Refresh derived dispatch tensors in place, or all layers if IDs are None."""
+        ...
+
+
 @dataclass
 class ExpertLocationMetadata:
     physical_to_logical_map: torch.Tensor  # (layers, num_physical_experts)
@@ -93,6 +101,9 @@ class ExpertLocationMetadata:
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # dispatch algorithm -> int32 (map, replica count), built on first use by mega_gate_maps
     _mega_gate_maps: dict = field(default_factory=dict, init=False, repr=False)
+    dispatch_cache: Optional[ExpertDispatchCache] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     # -------------------------------- properties ------------------------------------
 
@@ -373,9 +384,11 @@ class ExpertLocationMetadata:
                 mask_update = mask_update.to(self_field.device, non_blocking=True)
                 self_field[...] = torch.where(mask_update, other_field, self_field)
 
-        self._refresh_mega_gate_maps()
+        self._refresh_dispatch_maps(update_layer_ids)
 
-    def _refresh_mega_gate_maps(self) -> None:
+    def _refresh_dispatch_maps(self, layer_ids: Optional[List[int]] = None) -> None:
+        if self.dispatch_cache is not None:
+            self.dispatch_cache.refresh(self, layer_ids)
         for algorithm, (to_physical_map, logical_count) in self._mega_gate_maps.items():
             if algorithm == "static":
                 to_physical_map[..., 0].copy_(
@@ -406,7 +419,7 @@ class ExpertLocationMetadata:
         self.physical_to_logical_map_cpu = other.physical_to_logical_map_cpu
         self.ep_size = other.ep_size
         # MegaGate's cached int32 copies are not aliases; graphs replay them too.
-        self._refresh_mega_gate_maps()
+        self._refresh_dispatch_maps()
 
     # -------------------------------- usage ------------------------------------
 

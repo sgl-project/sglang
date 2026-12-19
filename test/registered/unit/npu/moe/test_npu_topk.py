@@ -516,6 +516,39 @@ class TestDsv41DynamicEplb(CustomTestCase):
                 self.assertEqual(output.topk_ids.shape[1], 2 + shared)
                 self.operator.assert_not_called()
 
+    def test_compact_only_for_sampled_top6_graphs_in_range(self):
+        table = torch.tensor([0, 2, 1], dtype=torch.int32)
+        starts = torch.tensor([0, 2], dtype=torch.int32)
+        for rows, topk, invariant, capturing, compact in (
+            (127, 6, False, True, False),
+            (128, 6, False, True, True),
+            (256, 6, False, True, True),
+            (257, 6, False, True, False),
+            (128, 6, True, True, False),
+            (128, 5, False, True, False),
+            (128, 6, False, False, False),
+        ):
+            self.ids = torch.zeros(rows, topk, dtype=torch.int32)
+            self.weights = torch.ones_like(self.ids, dtype=torch.float32)
+            self.info.rank_invariant = invariant
+            self.recorder.get_current_pass_count_buffer.return_value = torch.zeros(
+                3, dtype=torch.int32
+            )
+            self.operator.return_value = (self.ids, self.weights)
+            with patch.object(
+                dsv4_eplb, "compact_replica_map", return_value=(table, starts)
+            ) as pack:
+                self._run(capturing=capturing)
+            args, kwargs = self.operator.call_args
+            if compact:
+                self.assertEqual(pack.call_args.args[2], 3)
+                self.assertIs(args[2], table)
+                self.assertIs(kwargs["replica_offsets"], starts)
+            else:
+                pack.assert_not_called()
+                self.assertIs(args[2], self.info.partial_logical_to_all_physical_map)
+                self.assertNotIn("replica_offsets", kwargs)
+
     def test_launch_error_propagates_without_a_second_mapping(self):
         self.operator.side_effect = RuntimeError("routing kernel failure")
         with self.assertRaisesRegex(RuntimeError, "routing kernel failure"):

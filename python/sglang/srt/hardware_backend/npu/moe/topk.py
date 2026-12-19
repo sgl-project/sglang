@@ -192,6 +192,7 @@ def _finalize_topk_npu(
             expert_location_dispatch_info,
             num_token_non_padded,
             recorder,
+            layer_id=layer_id,
         )
     if fused is None:
         log2phy_prob = solve_lplb_prob(

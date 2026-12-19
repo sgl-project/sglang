@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.hardware_backend.npu.dsv4.fused_ops import get_dsv41_fused_op
+from sglang.srt.hardware_backend.npu.dsv4.replica_maps import compact_replica_map
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_context, process_model_config
 
@@ -19,6 +20,7 @@ def try_dsv41_dynamic_eplb_map(
     info: "ExpertLocationDispatchInfo",
     num_token_non_padded: Optional[torch.Tensor],
     recorder: "ExpertDistributionRecorder",
+    layer_id: Optional[int] = None,
 ) -> Optional[tuple[torch.Tensor, torch.Tensor, bool]]:
     """Fuse captured routing or eager counting, before advancing the RNG.
 
@@ -77,6 +79,17 @@ def try_dsv41_dynamic_eplb_map(
         or not counts.is_contiguous()
     ):
         return None
+    compact = None
+    if (
+        layer_id is not None
+        and not info.rank_invariant
+        and ids.shape[1] == 6
+        and 128 <= ids.shape[0] <= 256
+        and get_is_capture_mode()
+    ):
+        compact = compact_replica_map(
+            mapping, replicas, layer_id, info.num_physical_experts
+        )
     samples = None
     if not info.rank_invariant:
         samples = torch.randint(
@@ -85,11 +98,12 @@ def try_dsv41_dynamic_eplb_map(
     mapped, weights = operator(
         ids,
         weights,
-        mapping,
+        mapping if compact is None else compact[0],
         replicas,
         rank_invariant=info.rank_invariant,
         samples=samples,
         num_token_non_padded=num_token_non_padded,
         count_buf=counts,
+        **({"replica_offsets": compact[1]} if compact is not None else {}),
     )
     return mapped, weights, counts is not None
