@@ -362,6 +362,15 @@ def _init_parallel_groups(
         tp_size=tp_size,
     )
 
+    # Calculate before any process group exists. Only `moe_ep` receives the
+    # EP-specific size; WORLD and the other groups keep the default.
+    deepep_hccl_buffer_size = None
+    if backend == "hccl" and envs.SGLANG_NPU_AUTOTUNE_DEEPEP_HCCL.get():
+        from sglang.srt.hardware_backend.npu.deepep_hccl import (
+            get_deepep_hccl_buffer_size,
+        )
+
+        deepep_hccl_buffer_size = get_deepep_hccl_buffer_size(server_args)
     init_distributed_environment(
         backend=backend,
         world_size=world_size,
@@ -375,6 +384,7 @@ def _init_parallel_groups(
         elastic_mooncake_ep_enabled=elastic_mooncake_ep_enabled,
     )
     initialize_model_parallel(
+        deepep_hccl_buffer_size=deepep_hccl_buffer_size,
         enable_symm_mem=get_exec().comm.enable_symm_mem,
         # Only WORLD is extended during scale-up. The joiner's model-parallel
         # groups are fixed groups local to its launch cohort.
@@ -386,6 +396,13 @@ def _init_parallel_groups(
     initialize_dp_attention(server_args=server_args)
     if is_npu():
         register_sgl_tp_rank(gpu_id)
+    if backend == "hccl":
+        from sglang.srt.hardware_backend.npu.deepep_hccl import publish_buffer_size
+
+        # DeepEP's C++ window validation reads DEEPEP_HCCL_BUFFSIZE on its own,
+        # independent of the process-group options. Publish only after every
+        # process group exists so WORLD keeps the default HCCL configuration.
+        publish_buffer_size(deepep_hccl_buffer_size)
 
 
 def init_layer_runtime(*, model_config: ModelConfig) -> None:
