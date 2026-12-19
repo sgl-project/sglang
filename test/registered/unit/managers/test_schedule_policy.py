@@ -3,10 +3,14 @@ import unittest
 from array import array
 from unittest.mock import DEFAULT, MagicMock, patch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
-from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import (
+    FORCED_SKIP_MAX_IN_A_ROW,
+    SchedulePlanner,
+)
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
@@ -406,7 +410,7 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         continuation = self.make_req("continuation", 16384)
 
         def limit(waiting, budget, planner=self.planner, processed_tokens=0):
-            return planner.chunked_req_limit(
+            return planner.next_chunk_tokens(
                 continuation, waiting, budget, page, processed_tokens=processed_tokens
             )
 
@@ -432,16 +436,40 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
             ("budget below two pages", [self.make_req("short", 1)], 256),
         ]:
             with self.subTest(name):
-                self.assertIsNone(limit(waiting, budget))
+                self.assertEqual(limit(waiting, budget), budget)
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5
             )
             fresh_short = self.make_req("fresh_short", 10)
             fresh_short.arrival_processed_tokens = 40000
-            self.assertIsNone(
-                limit([fresh_short], 4096, planner=aging, processed_tokens=40000)
+            self.assertEqual(
+                limit([fresh_short], 4096, planner=aging, processed_tokens=40000),
+                4096,
             )
+
+
+class TestForcedChunkSkip(_ServerArgsTestCase):
+    def skips(self, planner, passes):
+        chunked = _make_req("chunked", "", list(range(64)))
+        return [
+            planner.next_chunk_tokens(chunked, [], 4096, 16, processed_tokens=0) == 0
+            for _ in range(passes)
+        ]
+
+    def test_forced_skips_agree_across_ranks_and_end(self):
+        for prob in (0.5, 1.0):
+            with (
+                self.subTest(prob=prob),
+                envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.override(prob),
+            ):
+                skips = self.skips(_make_planner("fcfs"), 64)
+                self.assertEqual(skips, self.skips(_make_planner("fcfs"), 64))
+                self.assertIn(True, skips)
+                runs = [
+                    len(list(g)) for skipped, g in itertools.groupby(skips) if skipped
+                ]
+                self.assertLessEqual(max(runs), FORCED_SKIP_MAX_IN_A_ROW)
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):
@@ -522,18 +550,19 @@ class TestShortestPrefillFirstWithPriority(CustomTestCase):
     def test_chunk_limit_reserves_for_higher_priority_only(self):
         policy = self.make_policy()
         # A shorter lower-priority request does not rank ahead of the chunk.
-        self.assertIsNone(
-            policy.chunked_req_limit(
+        self.assertEqual(
+            policy.next_chunk_tokens(
                 self.make_req("high_chunk", 16384, priority=10),
                 [self.make_req("low_short", 512, priority=0)],
                 4096,
                 256,
                 processed_tokens=0,
-            )
+            ),
+            4096,
         )
         # A longer higher-priority request does.
         self.assertEqual(
-            policy.chunked_req_limit(
+            policy.next_chunk_tokens(
                 self.make_req("low_chunk", 1024, priority=0),
                 [self.make_req("high_long", 2048, priority=10)],
                 4096,
