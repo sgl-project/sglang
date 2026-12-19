@@ -3033,6 +3033,14 @@ class KVCacheConfigurator:
                     f"{mla_pool_class.__name__}."
                 )
             mla_pool_kwargs["post_capture_active"] = True
+        if (
+            _is_hip
+            and self.is_draft_worker
+            and self.spec_algorithm.is_dflash()
+            and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        ):
+            # Only draft keys may saturate on FP8 writes.
+            mla_pool_kwargs["rocm_fp8_cast_on_write"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,

@@ -914,6 +914,62 @@ class TestDflashDraftKvBudget(CustomTestCase):
             memory_pool_config=None,
         )
 
+    def _fp8_pool(self, *, draft):
+        from dataclasses import replace
+
+        import torch
+
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache import kv_cache_configurator, memory_pool
+
+        with (
+            envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.override(True),
+            patch.object(kv_cache_configurator, "_is_hip", True),
+            patch.object(memory_pool, "is_hip", return_value=True),
+        ):
+            cfg = replace(
+                self._ring_target_configurator(page_size=1, num_layers=1),
+                is_draft_worker=draft,
+                use_mla_backend=True,
+                kv_cache_dtype=torch.float8_e4m3fn,
+            )
+            return cfg._build_mla_kv_pool(
+                max_total_num_tokens=8, mla_pool_class=memory_pool.MLATokenToKVPool
+            )
+
+    def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
+        """The saturating FP8 store must never change the target's keys."""
+        self.assertFalse(self._fp8_pool(draft=False).rocm_fp8_cast_on_write)
+        self.assertTrue(self._fp8_pool(draft=True).rocm_fp8_cast_on_write)
+
+    def test_draft_fp8_empty_and_strided_writes(self):
+        """Empty writes are no-ops. A strided key or RoPE slice must use its actual columns."""
+        import torch
+
+        from sglang.srt.platforms.cpu import CpuSRTPlatform
+
+        pool = self._fp8_pool(draft=True)
+        layer = SimpleNamespace(layer_id=0)
+        loc = torch.tensor([1, 3])
+        rows = torch.randn(2, 1, pool.kv_cache_dim, dtype=torch.bfloat16)
+        dst = pool.kv_buffer[0]
+        dst.zero_()
+        pool.set_kv_buffer(layer, loc[:0], rows[:0], None)
+        self.assertEqual(dst.count_nonzero().item(), 0)
+
+        for side in (0, 1):
+            parts = list(rows.split([pool.kv_lora_rank, pool.qk_rope_head_dim], dim=-1))
+            parts[side] = parts[side].repeat_interleave(2, dim=-1)[..., ::2]
+            dst.zero_()
+            with (
+                patch("sglang.srt.platforms.current_platform", CpuSRTPlatform()),
+                get_parallel().override(attn_dcp_rank=0),
+            ):
+                pool.set_mla_kv_buffer(layer, loc, *parts)
+            self.assertTrue(
+                torch.equal(dst[loc], rows.to(pool.dtype).view(torch.uint8))
+            )
+
     def test_draft_kv_ring_charge_matches_the_ring_pool(self):
         from sglang.srt.speculative.dflash_draft_ring import (
             draft_kv_ring_pool_rows_from_config,
