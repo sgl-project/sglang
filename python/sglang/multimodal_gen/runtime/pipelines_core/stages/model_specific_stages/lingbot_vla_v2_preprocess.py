@@ -15,6 +15,8 @@ from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
     QWEN3_VL_REVISION,
     ROBOTWIN_CAMERAS,
 )
+from sglang.multimodal_gen.runtime.vla.normalization import QuantileStats
+from sglang.multimodal_gen.runtime.vla.processor import VLAProcessor
 
 # Source: Robbyant/lingbot-vla-v2 assets/norm_stats/robotwin.json and
 # configs/robot_configs/robotwin.yaml. Values below are in wire order:
@@ -94,15 +96,9 @@ class LingBotVLA2Processor:
         self.image_keys = ROBOTWIN_CAMERAS if robotwin else BASE_CAMERAS
         self.resize = Resize((image_size, image_size))
         if robotwin:
-            # Upstream reads JSON statistics as NumPy float64, applying the
-            # transform before its final conversion back to model FP32.
-            self.state_low = torch.tensor(_STATE_Q01, dtype=torch.float64)
-            self.state_range = (
-                torch.tensor(_STATE_Q99, dtype=torch.float64) - self.state_low + 1e-6
-            )
-            self.action_low = torch.tensor(_ACTION_Q01, dtype=torch.float64)
-            self.action_range = (
-                torch.tensor(_ACTION_Q99, dtype=torch.float64) - self.action_low + 1e-6
+            self.processor = VLAProcessor(
+                state=QuantileStats.robotwin(_STATE_Q01, _STATE_Q99),
+                actions=QuantileStats.robotwin(_ACTION_Q01, _ACTION_Q99),
             )
 
     @classmethod
@@ -131,8 +127,8 @@ class LingBotVLA2Processor:
             )
         if self.robotwin:
             canonical = torch.zeros(55, dtype=torch.float32)
-            canonical[list(_CANONICAL_SLOTS)] = (
-                (value - self.state_low) / self.state_range * 2 - 1
+            canonical[list(_CANONICAL_SLOTS)] = self.processor.normalize_state(
+                value
             ).float()
             return canonical
         return value
@@ -209,5 +205,5 @@ class LingBotVLA2Processor:
             raise ValueError("Expected finite canonical actions of shape [50, 55]")
         if self.robotwin:
             selected = actions[..., _CANONICAL_SLOTS]
-            return (((selected + 1) / 2) * self.action_range + self.action_low).float()
+            return self.processor.denormalize_actions(selected).float()
         return actions
