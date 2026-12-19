@@ -235,6 +235,33 @@ class TestMinimaxM3DetectAndParse(CustomTestCase):
         self.assertAlmostEqual(args["ratio"], 0.5)
         self.assertIs(args["verbose"], True)
 
+    def test_integral_number_preserves_large_values(self):
+        for raw, expected in (
+            ("9007199254740993", 9007199254740993),
+            ("-9223372036854775807.0", -9223372036854775807),
+            ("9.007199254740993e15", 9007199254740993),
+            ("1e23", 10**23),
+            ("1.25", 1.25),
+            ("2.5e2", 250),
+        ):
+            segments = (
+                "<tool_call>",
+                '<invoke name="search">',
+                f"<query>{raw}",
+                "</query>",
+                f"<ratio>{raw}",
+                "</ratio>",
+                "</invoke>",
+                "</tool_call>",
+            )
+            with self.subTest(raw=raw):
+                calls, _ = _parse_segments(segments, self.tools)
+                for result in (calls, _stream_segments(segments, self.tools)):
+                    args = result[0]["args"]
+                    self.assertEqual(args["query"], raw)
+                    self.assertEqual(args["ratio"], expected)
+                    self.assertIsInstance(args["ratio"], type(expected))
+
     def test_nested_object_and_array(self):
         segments = (
             "<tool_call>",

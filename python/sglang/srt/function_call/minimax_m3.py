@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -500,6 +501,12 @@ class MinimaxM3Detector(BaseFormatDetector):
         if schema_types & NUMBER_TYPES:
             try:
                 parsed = float(value)
+                # A float can round an integral literal to a different integer.
+                # Recover it from the source, including decimal and exponent forms.
+                if parsed.is_integer() and abs(parsed) >= 2**53:
+                    exact = Decimal(value)
+                    if exact == exact.to_integral_value():
+                        return int(exact)
                 return parsed if parsed != int(parsed) else int(parsed)
             except (TypeError, ValueError):
                 pass
