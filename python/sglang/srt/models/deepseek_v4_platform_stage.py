@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt.layers.dp_attention import attn_tp_reduce_scatter_tensor
+from sglang.srt.layers.layer_boundary.adapters.attention import (
+    attn_tp_gather,
+    attn_tp_slice,
+)
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
@@ -152,6 +157,7 @@ class NonCudaDecoderMixin:
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
         input_ids_global: torch.Tensor,
+        mhc_sp: bool = False,
     ) -> mhc.HcState:
         """The layer's two hyper-connections, each collapsing with the previous one's
         pre-mix."""
@@ -176,6 +182,13 @@ class NonCudaDecoderMixin:
             mhc.fork_stats_stream(stats_stream)
             x = mhc.combine(self.attn_hc, state, quantized)
             precomputed = state.stats
+            if mhc_sp:
+                if x.shape[0] == input_ids.shape[0]:
+                    # The first layer and Engram start with full rows.
+                    residual = attn_tp_slice(residual)
+                    precomputed = tuple(attn_tp_slice(t) for t in precomputed)
+                else:
+                    x = attn_tp_gather(x.contiguous(), owned=True)
             state.release()
             del state
             world_size = self.self_attn.attn_tp_size
@@ -188,9 +201,14 @@ class NonCudaDecoderMixin:
                     positions=positions,
                     forward_batch=forward_batch,
                     x_quant=quantized[0] if quantized else None,
-                    defer_all_reduce=fuse_all_reduce_mhc,
+                    defer_all_reduce=mhc_sp or fuse_all_reduce_mhc,
                 )
             del x
+            if mhc_sp:
+                partial = y.partial
+                y = partial.new_empty((residual.shape[0], partial.shape[1]))
+                attn_tp_reduce_scatter_tensor(y, partial.contiguous())
+                del partial
             return mhc.run_attn_post(
                 self.attn_hc,
                 y,
@@ -218,6 +236,7 @@ class NonCudaDecoderMixin:
                 input_ids=input_ids,
                 input_ids_global=input_ids_global,
                 return_moe_output=fuse_all_reduce_mhc,
+                attn_tp_sharded=mhc_sp,
             )
             del x
             return mhc.run_moe_post(
@@ -362,6 +381,7 @@ class NonCudaDecoderMixin:
         input_ids: Optional[torch.Tensor],
         input_ids_global: Optional[torch.Tensor],
         return_moe_output: bool = False,
+        attn_tp_sharded: bool = False,
     ) -> Union[torch.Tensor, deepseek_v2.MoEOutput]:
         prepared = MoeRowTransport(
             self.mlp,
@@ -371,6 +391,7 @@ class NonCudaDecoderMixin:
             input_ids_global,
             boundary_reduction=self.boundary_reduction,
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
+            attn_tp_sharded=attn_tp_sharded,
         )
         with prepared.scope():
             return_moe_output = (
