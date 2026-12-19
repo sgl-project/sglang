@@ -487,6 +487,18 @@ class EngramHasher(nn.Module):
                 mm_pad_shift=MM_PAD_SHIFT_VALUE,
             )
         else:
+            if kmode == MODE_VERIFY:
+                verify_hash = getattr(_get_model_ops(), "try_engram_verify_hash", None)
+                if verify_hash is not None:
+                    result = verify_hash(
+                        self,
+                        input_ids,
+                        forward_batch.positions,
+                        req_slots,
+                        MM_PAD_SHIFT_VALUE,
+                    )
+                    if result is not None:
+                        return result
             hash_ids, tokens = self._torch_hash_ids(
                 input_ids,
                 forward_batch.positions,

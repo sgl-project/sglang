@@ -17,6 +17,7 @@ __all__ = [
     "engram_signed_root",
     "supports_engram_host_uva",
     "make_engram_offload_backend",
+    "try_engram_verify_hash",
 ]
 
 
@@ -76,3 +77,51 @@ def engram_signed_root(magnitude: torch.Tensor, dot: torch.Tensor) -> torch.Tens
     # sign bit, including negative zero, without executing copysign.
     negative = dot < 0 if is_npu_arch35() else dot.view(torch.int32) < 0
     return torch.where(negative, -magnitude, magnitude)
+
+
+def try_engram_verify_hash(
+    hasher,
+    input_ids: torch.Tensor,
+    positions: torch.Tensor,
+    req_slots: torch.Tensor,
+    mm_pad_shift: int,
+) -> torch.Tensor | None:
+    """Hash fixed-width verification blocks without committing any history."""
+    operator = _engram_op(input_ids.device.type, "embedding", "engram_verify_hash")
+    if operator is None:
+        return None
+    batch = req_slots.numel()
+    history = hasher.history
+    if (
+        hasher.max_ngram_size != 4
+        or not 4 * batch <= input_ids.numel() <= 8 * batch
+        or positions.shape != input_ids.shape
+        or history.shape[1:] != (3,)
+        or history.dtype != torch.int32
+        or hasher.multipliers.shape != (2, 4)
+        or hasher.primes.shape != (2, 3, 8)
+        or hasher.offsets.shape != (2, 24)
+    ):
+        return None
+    vectors = (input_ids, positions, req_slots)
+    tables = (hasher.token_map, hasher.multipliers, hasher.primes, hasher.offsets)
+    if (
+        any(
+            vector.ndim != 1 or vector.dtype not in (torch.int32, torch.int64)
+            for vector in vectors
+        )
+        or any(table.dtype != torch.int64 for table in tables)
+        or any(
+            not tensor.is_contiguous() or tensor.device != input_ids.device
+            for tensor in (*vectors, history, *tables)
+        )
+    ):
+        return None
+    return operator(
+        *vectors,
+        history,
+        *tables,
+        hasher.pad_id,
+        image_token_id=hasher.image_token_id,
+        mm_pad_shift=mm_pad_shift,
+    )
