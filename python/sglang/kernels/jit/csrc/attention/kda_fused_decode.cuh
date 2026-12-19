@@ -152,6 +152,7 @@ SGL_DEVICE void store_state4(StateT* ptr, float4 value) {
       *reinterpret_cast<float4*>(ptr) = value;
     }
   } else {
+    static_assert(std::is_same_v<StateT, __nv_bfloat16>, "KDA state must be fp32 or bf16");
     const __nv_bfloat162 lo = __floats2bfloat162_rn(value.x, value.y);
     const __nv_bfloat162 hi = __floats2bfloat162_rn(value.z, value.w);
     const uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
@@ -168,6 +169,7 @@ SGL_DEVICE float4 load_state4(const StateT* ptr) {
   if constexpr (std::is_same_v<StateT, float>) {
     return *reinterpret_cast<const float4*>(ptr);
   } else {
+    static_assert(std::is_same_v<StateT, __nv_bfloat16>, "KDA state must be fp32 or bf16");
     const uint2 packed = *reinterpret_cast<const uint2*>(ptr);
     const auto lo = device::cast<fp32x2_t>(*reinterpret_cast<const bf16x2_t*>(&packed.x));
     const auto hi = device::cast<fp32x2_t>(*reinterpret_cast<const bf16x2_t*>(&packed.y));
@@ -183,7 +185,7 @@ SGL_DEVICE float4 load_state4(const StateT* ptr) {
 
 // 1D TMA bulk copy gmem -> smem; the issuing thread arrives with expect-tx on
 // the mbarrier, completion is observed via ptx::mbar_wait_parity.
-template <int kStageChunkV, bool kEvictFirst = false, typename StateT>
+template <int kStageChunkV, bool kEvictFirst, typename StateT>
 SGL_DEVICE void tma_state_chunk_stage(
     StateT* s_state,
     const StateT* state,

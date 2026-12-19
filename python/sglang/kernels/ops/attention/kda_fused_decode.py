@@ -71,7 +71,7 @@ def max_fused_blocks(state_dtype: torch.dtype, device, default: float) -> float:
 
 @cache_once
 def precompile_kda_fused_decode(
-    num_heads: int, use_lower_bound: bool, state_bf16: bool = False
+    num_heads: int, use_lower_bound: bool, state_bf16: bool
 ) -> Module:
     """The module for one local head count, forget-gate form and state dtype."""
     # Measured on H200 at 8/16 heads: evict-first state traffic is 1-9% faster up
@@ -188,7 +188,9 @@ def kda_fused_decode(
     seg = H * 128
     out = torch.empty((B, seg), dtype=torch.bfloat16, device=mixed_qkv.device)
     module = precompile_kda_fused_decode(
-        H, lower_bound is not None, ssm_states.dtype == torch.bfloat16
+        num_heads=H,
+        use_lower_bound=lower_bound is not None,
+        state_bf16=ssm_states.dtype == torch.bfloat16,
     )
     module.run(
         mixed_qkv,
