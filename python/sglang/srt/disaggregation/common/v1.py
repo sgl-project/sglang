@@ -166,7 +166,7 @@ class TransferIndices(NamedTuple):
 
     kv: npt.NDArray[np.int32]
     aux: Optional[int]
-    state: List[List[int]]
+    state: List[npt.NDArray[np.int32]]
     device_kv: Optional[npt.NDArray[np.int32]]
 
 
@@ -185,7 +185,7 @@ def parse_transfer_indices(inbound: Inbound) -> TransferIndices:
     return TransferIndices(
         kv=inbound.int32s(transfer.kv_indices),
         aux=transfer.aux_index,
-        state=[inbound.int32s(ref).tolist() for ref in transfer.state_indices],
+        state=[inbound.int32s(ref) for ref in transfer.state_indices],
         device_kv=(
             None
             if transfer.device_kv_indices is None
