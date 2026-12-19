@@ -2456,7 +2456,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
         vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
-            if not isinstance(token_id, int):
+            if type(token_id) is not int:
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
             if token_id < 0 or token_id >= vocab_size:
                 raise ValueError(
