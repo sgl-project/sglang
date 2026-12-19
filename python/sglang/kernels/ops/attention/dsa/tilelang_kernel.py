@@ -1090,6 +1090,7 @@ def sparse_mla_fwd_decode_partial_fp8(
             T.fill(sumexp, 0)
             T.fill(m_i, -(2**30))
 
+            fp8_zero = T.cast(0, fp8_dtype)
             if has_tail:
                 T.copy(q_fp8[b_i, s_i, H0:H1, d_v:], q_tail_buf)
             T.copy(q_fp8[b_i, s_i, H0:H1, 0:group_size], q_tile0)
@@ -1109,24 +1110,36 @@ def sparse_mla_fwd_decode_partial_fp8(
 
                 for bi_i in T.Parallel(BI):
                     idx = indices[b_i, s_i, g_i, topk_block_i * BI + bi_i]
-                    valid = idx >= 0
-                    page_idx_shared[bi_i] = T.if_then_else(valid, idx, 0)
-                    mask[bi_i] = valid
+                    page_idx_shared[bi_i] = idx
+                    mask[bi_i] = idx >= 0
 
                 for bi_i, j in T.Parallel(BI, group_size):
                     page = page_idx_shared[bi_i]
-                    kv_tile0[bi_i, j] = kv_fp8[b_i, page, g_i, j]
-                    kv_tile1[bi_i, j] = kv_fp8[b_i, page, g_i, group_size + j]
+                    # A masked score cannot discard NaN from either QK or PV.
+                    valid = page >= 0
+                    row = T.if_then_else(valid, page, 0)
+                    kv_tile0[bi_i, j] = T.if_then_else(
+                        valid, kv_fp8[b_i, row, g_i, j], fp8_zero
+                    )
+                    kv_tile1[bi_i, j] = T.if_then_else(
+                        valid, kv_fp8[b_i, row, g_i, group_size + j], fp8_zero
+                    )
                     if num_main_tiles == 4:
-                        kv_tile2[bi_i, j] = kv_fp8[b_i, page, g_i, 2 * group_size + j]
-                        kv_tile3[bi_i, j] = kv_fp8[b_i, page, g_i, 3 * group_size + j]
+                        kv_tile2[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, 2 * group_size + j], fp8_zero
+                        )
+                        kv_tile3[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, 3 * group_size + j], fp8_zero
+                        )
 
                 if has_tail:
                     for bi_i, j in T.Parallel(BI, d_tail):
                         page = page_idx_shared[bi_i]
-                        k_tail_shared[bi_i, j] = kv_fp8[
-                            b_i, page, g_i, rope_offset_fp8 + j
-                        ]
+                        valid = page >= 0
+                        row = T.if_then_else(valid, page, 0)
+                        k_tail_shared[bi_i, j] = T.if_then_else(
+                            valid, kv_fp8[b_i, row, g_i, rope_offset_fp8 + j], fp8_zero
+                        )
 
                 for h_i, bi_i in T.Parallel(h_per_block, BI):
                     acc_s[h_i, bi_i] = T.if_then_else(
