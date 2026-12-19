@@ -13,6 +13,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.activation.silu_clamp_and_mul import (
+    apply_head_sigmoid_gate,
+    silu_clamp_and_mul,
+)
 from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
     fused_qk_gemma_rmsnorm_rope_gate,
 )
@@ -299,11 +303,8 @@ class Step5MLP(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
-        gate, up = gate_up.float().chunk(2, dim=-1)
-        activation = F.silu(gate).clamp(max=self.limit) * up.clamp(
-            min=-self.limit, max=self.limit
-        )
-        output, _ = self.down_proj(activation.to(hidden_states.dtype))
+        activation = silu_clamp_and_mul(gate_up, self.limit)
+        output, _ = self.down_proj(activation)
         return output
 
 
@@ -530,9 +531,10 @@ class Step5Attention(nn.Module):
             )
         else:
             output = self.attn(q, k, v, forward_batch)
-        output = output.view(-1, self.num_heads, self.head_dim)
-        output = output * gate.sigmoid().unsqueeze(-1)
-        output, _ = self.o_proj(output.flatten(1))
+        output = apply_head_sigmoid_gate(
+            output, gate, num_heads=self.num_heads, head_dim=self.head_dim
+        )
+        output, _ = self.o_proj(output)
         return output
 
     @eager_on_graph
