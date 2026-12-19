@@ -121,6 +121,8 @@ export const config = {
             requiresHw: ["gb300", "b300", "b200"] },
           { id: "deep_gemm",        label: "DeepGEMM W4A8", flags: ["--moe-runner-backend deep_gemm"],
             requiresHw: ["gb300", "b300", "b200"] },
+          { id: "humming",          label: "Humming W4A8", flags: ["--moe-runner-backend humming"],
+            requiresHw: ["h200"] },
           { id: "triton",           label: "Triton (BF16 dequant)", flags: ["--moe-runner-backend triton"] },
         ],
       },
@@ -363,7 +365,7 @@ export const config = {
       ],
     },
 
-    // ---- H200 (8x 141 GB, single node, TP4 Nano / TP8 Flash — full 1M sparse DSA via Mistral5DsaTritonBackend) ----
+    // ---- H200 (8x 141 GB, single node, TP4 Nano / TP4 Flash; Flash defaults to FA3 + Mistral5DsaTritonBackend sparse MQA, Humming W4A8 MoE) ----
     {
       match: { hw: "h200", variant: "nano", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
       verified: false,
@@ -401,15 +403,11 @@ export const config = {
     },
     {
       match: { hw: "h200", variant: "flash", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
-      verified: false,
-      warn: "Not yet live-verified on native Hopper (SM90) hardware: uses --attention-backend flashinfer (Mistral5DsaTritonBackend for full >2048 / 1M sparse DSA) with Triton BF16-dequant MoE at TP8.",
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--tp-size 8",
-        "--attention-backend flashinfer",
-        "--page-size 64",
-        "--mem-fraction-static 0.85",
+        "--tp-size 4",
         "--speculative-algorithm NEXTN",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
@@ -419,15 +417,11 @@ export const config = {
     },
     {
       match: { hw: "h200", variant: "flash", quant: "mxfp4", strategy: "high-throughput", nodes: "single" },
-      verified: false,
-      warn: "Not yet live-verified on native Hopper (SM90) hardware: uses --attention-backend flashinfer (Mistral5DsaTritonBackend for full >2048 / 1M sparse DSA) with Triton BF16-dequant MoE at TP8.",
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
-        "--tp-size 8",
-        "--attention-backend flashinfer",
-        "--page-size 64",
-        "--mem-fraction-static 0.85",
+        "--tp-size 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--host {{HOST_IP}}",
