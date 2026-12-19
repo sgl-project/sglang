@@ -1352,6 +1352,9 @@ class Envs:
     # ROCPROFILER_REGISTER_LIBRARY.
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
     SGLANG_ROCM_DISABLE_LINEARQUANT = EnvBool(False)
+    # Decode-sized BF16 lm_head on gfx942 from prebuilt code objects
+    # (kernels/ops/gemm/lmhead_gfx942), bit-identical to x @ weight.T.
+    SGLANG_ROCM_LMHEAD_GFX942 = EnvBool(True)
     USE_ROCM_AITER_ROPE_BACKEND = EnvStr("0")
     # Enable dual-stream MoE (shared experts vs routed experts) on the
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.

@@ -92,6 +92,7 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
+    is_gfx942_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -106,6 +107,7 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
+_is_gfx942 = is_hip() and is_gfx942_supported()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
 if _use_aiter_lm_head:
@@ -1914,10 +1916,15 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
+                if out is not None and out.dtype != lm_head.weight.dtype:
+                    out = None
+                logits = None
+                if _is_gfx942:
+                    from sglang.kernels.ops.gemm import lmhead_gfx942
+
+                    logits = lmhead_gfx942.try_lmhead_linear(lhs, lm_head.weight, out)
+                if logits is None:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
-                else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
