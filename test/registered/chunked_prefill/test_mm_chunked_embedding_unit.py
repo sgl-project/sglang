@@ -570,7 +570,7 @@ def test_embedding_evicted_between_chunks_is_not_encoded_again(monkeypatch, path
 
     chunks = [_prefill_chunk(encoder, item, *RUNS_VIDEO_CHUNKS[0])]
     # The cache holds the encoder output, so the rows are kept without a copy.
-    (kept,) = mm_schedule._prefill_rows.values()
+    (kept,) = mm_schedule._prefill_rows["req"].values()
     (cached,) = mm_schedule.embedding_cache.mm_cache.values()
     assert kept.first_row == 0
     assert kept.result.embedding is cached.embedding
@@ -596,7 +596,7 @@ def test_rows_in_a_buffer_the_encoder_reuses_are_copied():
 
     item, other = _video_item(), _video_item(78)
     chunks = [_prefill_chunk(encode, item, *RUNS_VIDEO_CHUNKS[0]).clone()]
-    (kept,) = mm_schedule._prefill_rows.values()
+    (kept,) = mm_schedule._prefill_rows["req"].values()
     (cached,) = mm_schedule.embedding_cache.mm_cache.values()
     assert kept.result.embedding is cached.embedding
     _prefill_chunk(encode, other, 0, RUNS_VIDEO_LEN)
@@ -722,7 +722,7 @@ def test_same_image_twice_in_a_request_reads_its_own_rows():
         )
         chunks.append(chunk)
         if prefix_len == 0:
-            (kept,) = mm_schedule._prefill_rows.values()
+            (kept,) = mm_schedule._prefill_rows["req"].values()
             assert kept.first_row > 0
 
     expected = _video_embedding(first)
@@ -812,7 +812,7 @@ def test_keeping_rows_leaves_the_cache_order_alone():
     assert list(mm_schedule.embedding_cache.mm_cache) == [
         item.cache_key for item in items
     ]
-    assert len(mm_schedule._prefill_rows) == 1
+    assert len(mm_schedule._prefill_rows["req"]) == 1
 
 
 def test_first_row_out_of_range_is_an_error():
@@ -1342,14 +1342,7 @@ def _held_tail(rid):
     mm_schedule._held_video_tails[rid] = mm_schedule._HeldVideoTail(
         item_key=b"k", group=0, chunk_start=1, epoch=0, rows=torch.zeros(1, HIDDEN)
     )
-    # Kept encoder rows share the tail's release points.
-    mm_schedule._prefill_rows[(rid, "item")] = mm_schedule._PrefillRows(
-        result=mm_schedule.EmbeddingResult(embedding=torch.zeros(1, HIDDEN))
-    )
-
-
-def _kept_rows_owners():
-    return {key[0] for key in mm_schedule._prefill_rows}
+    mm_schedule._prefill_rows[rid] = {("item",): object()}
 
 
 def _abort_without_session(req):
@@ -1387,7 +1380,7 @@ def test_every_request_exit_releases_only_its_own_held_tail(request_exit):
     )
     request_exit(req)
     assert set(mm_schedule._held_video_tails) == {"other"}
-    assert _kept_rows_owners() == {"other"}
+    assert set(mm_schedule._prefill_rows) == {"other"}
 
 
 def test_closing_a_session_releases_its_turns_held_tails():
@@ -1400,7 +1393,7 @@ def test_closing_a_session_releases_its_turns_held_tails():
     controller._has_live_readers.return_value = False
     SessionController._close(controller, "s")
     assert set(mm_schedule._held_video_tails) == {"other"}
-    assert _kept_rows_owners() == {"other"}
+    assert set(mm_schedule._prefill_rows) == {"other"}
 
 
 def test_a_weight_update_drops_every_held_tail():

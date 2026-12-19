@@ -428,13 +428,13 @@ def test_dllm_abort_drops_only_the_aborted_rows(published_server_args, kept_rows
         dllm_config=None, abort=scheduler._abort_dllm_req
     )
     move([req, survivor], scheduler.dllm_manager.waiting_queue)
-    kept_rows[(req.rid, "item")] = object()
-    kept_rows[(survivor.rid, "item")] = object()
+    kept_rows[req.rid] = {("item",): object()}
+    kept_rows[survivor.rid] = {("item",): object()}
 
     scheduler.abort_request(AbortReq(rid=req.rid))
 
     assert list(scheduler.dllm_manager.waiting_queue) == [survivor]
-    assert list(kept_rows) == [(survivor.rid, "item")]
+    assert set(kept_rows) == {survivor.rid}
 
 
 if __name__ == "__main__":

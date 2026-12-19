@@ -349,10 +349,8 @@ class _PrefillRows(msgspec.Struct, frozen=True):
     is_copy: bool = False  # a copy made here, not the encoder's or the cache's tensor
 
 
-# Keys start with the owning rid; otherwise a request with the same content,
-# at another prefill position, would consume or advance rows the owner still reads.
-# Released with the held video tails: release_held_video_tail, drop_held_video_tails.
-_prefill_rows: Dict[tuple, _PrefillRows] = {}
+# Requests with identical media can advance through the prompt independently.
+_prefill_rows: Dict[str, Dict[tuple, _PrefillRows]] = {}
 
 
 def _rows_key(
@@ -363,8 +361,7 @@ def _rows_key(
 ) -> Optional[tuple]:
     if owner is None:
         return None
-    return (
-        owner,
+    return owner, (
         kind,
         items[0].modality,
         tuple(item.cache_key for item in items),
@@ -375,7 +372,11 @@ def _rows_key(
 def _find_prefill_rows(
     key: Optional[tuple], chunk_start: int
 ) -> Optional[_PrefillRows]:
-    kept = _prefill_rows.get(key) if key is not None else None
+    if key is None:
+        return None
+    rid, item_key = key
+    by_item = _prefill_rows.get(rid)
+    kept = by_item.get(item_key) if by_item else None
     if kept is None or kept.next_token > chunk_start:
         return None
     return kept
@@ -391,9 +392,13 @@ def _keep_prefill_rows(
 ) -> None:
     if key is None:
         return
+    rid, item_key = key
     if last_token < chunk_end:
-        if _prefill_rows.get(key) is rows:
-            del _prefill_rows[key]
+        by_item = _prefill_rows.get(rid)
+        if by_item and by_item.get(item_key) is rows:
+            del by_item[item_key]
+            if not by_item:
+                del _prefill_rows[rid]
         return
     result, first_row, is_copy = rows.result, rows.first_row, rows.is_copy
     read = end_row - first_row
@@ -408,7 +413,7 @@ def _keep_prefill_rows(
         flat = result.embedding.reshape(-1, result.embedding.shape[-1])
         result = replace(result, embedding=flat[read:].clone())
         first_row, is_copy = end_row, True
-    _prefill_rows[key] = _PrefillRows(
+    _prefill_rows.setdefault(rid, {})[item_key] = _PrefillRows(
         result=result,
         first_row=first_row,
         next_token=chunk_end,
@@ -851,9 +856,7 @@ _FRAME_GROUPS_PER_GRAPH_CALL = 4
 
 def release_held_video_tail(rid: str) -> None:
     _held_video_tails.pop(rid, None)
-    # The request's kept encoder rows end where its tail does.
-    for key in [key for key in _prefill_rows if key[0] == rid]:
-        del _prefill_rows[key]
+    _prefill_rows.pop(rid, None)
 
 
 def drop_held_video_tails() -> None:
