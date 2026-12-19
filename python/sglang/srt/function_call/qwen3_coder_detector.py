@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
+    is_python_none,
     safe_literal_eval,
 )
 
@@ -119,6 +120,9 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     f"parameters for tool '{func_name}', directly returning the string value."
                 )
             return param_value
+
+        if is_python_none(param_value, param_config[param_name], parameters):
+            return None
 
         param_type = self._get_param_type(param_config[param_name])
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
