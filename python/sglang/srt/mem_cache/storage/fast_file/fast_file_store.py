@@ -157,6 +157,9 @@ class HiCacheFastFile(HiCacheFile):
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None
             ),
+            on_touch=(
+                self.metadata_cache.add if self.metadata_cache is not None else None
+            ),
         )
         if self.metadata_cache is not None:
             self._scan_existing_files_to_metadata_cache()
@@ -417,8 +420,6 @@ class HiCacheFastFile(HiCacheFile):
             logger.warning("Failed to read HiCacheFastFile page %s: %s", key, exc)
             return False
         self._evictor.touch(suffixed, tensor_path)
-        if self.metadata_cache is not None:
-            self.metadata_cache.add(suffixed)
         return True
 
     def _remove_corrupt_page(
@@ -431,8 +432,6 @@ class HiCacheFastFile(HiCacheFile):
                 if os.path.getsize(tensor_path) == expected_bytes:
                     # A writer replaced the page after the reader opened it.
                     self._evictor.touch(suffixed, tensor_path, size=expected_bytes)
-                    if self.metadata_cache is not None:
-                        self.metadata_cache.add(suffixed)
                     return
                 os.remove(tensor_path)
             except FileNotFoundError:
@@ -458,25 +457,23 @@ class HiCacheFastFile(HiCacheFile):
             # can outlive an external deletion.
             try:
                 actual_bytes = os.path.getsize(tensor_path)
+                if actual_bytes == value_bytes:
+                    if self._evictor.touch(suffixed, tensor_path, size=value_bytes):
+                        logger.debug("Key %s already exists. Skipped.", key)
+                        return True, 0
+                else:
+                    logger.warning(
+                        "Replacing wrong-sized HiCacheFastFile page %s: expected %d bytes, "
+                        "found %d",
+                        key,
+                        value_bytes,
+                        actual_bytes,
+                    )
             except FileNotFoundError:
-                actual_bytes = None
+                pass
             except OSError as exc:
                 logger.error("Failed to stat HiCacheFastFile page %s: %s", key, exc)
                 return False, 0
-            if actual_bytes == value_bytes:
-                logger.debug("Key %s already exists. Skipped.", key)
-                self._evictor.touch(suffixed, tensor_path, size=value_bytes)
-                if self.metadata_cache is not None:
-                    self.metadata_cache.add(suffixed)
-                return True, 0
-            if actual_bytes is not None:
-                logger.warning(
-                    "Replacing wrong-sized HiCacheFastFile page %s: expected %d bytes, "
-                    "found %d",
-                    key,
-                    value_bytes,
-                    actual_bytes,
-                )
             return self._publish_page_locked(key, suffixed, tensor_path, buffers)
 
     def _publish_page_locked(
