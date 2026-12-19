@@ -1,9 +1,9 @@
 """Unit tests for sglang.srt.hardware_backend.npu.cmo."""
 
 import unittest
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import torch
 
@@ -16,7 +16,11 @@ register_npu_ci(est_time=2, suite="extra-a-test-npu")
 maybe_stub_modules("sgl_kernel_npu")
 
 from sglang.srt.hardware_backend.npu import cmo  # noqa: E402
+from sglang.srt.hardware_backend.npu import stream_management as sm  # noqa: E402
 from sglang.srt.hardware_backend.npu import utils as npu_utils  # noqa: E402
+from sglang.srt.hardware_backend.npu.stream_management import (  # noqa: E402
+    clear_npu_streams_for_test,
+)
 
 
 class _FakeStream:
@@ -47,6 +51,7 @@ class _NpuPatch:
             "npu",
             SimpleNamespace(
                 Stream=self.stream_factory,
+                current_device=lambda: 0,
                 current_stream=MagicMock(return_value=self.current),
                 stream=self.stream_ctx,
                 is_available=lambda: False,
@@ -62,28 +67,30 @@ class _NpuPatch:
 
 class TestStreamGlobals(CustomTestCase):
     def setUp(self):
-        cmo.cmo_stream = None
-        cmo.share_stream = None
-        self.addCleanup(setattr, cmo, "cmo_stream", None)
-        self.addCleanup(setattr, cmo, "share_stream", None)
+        clear_npu_streams_for_test()
+        self.addCleanup(clear_npu_streams_for_test)
 
     def test_cmo_stream_get_set(self):
-        self.assertIsNone(cmo.get_cmo_stream())
-        stream = object()
-        cmo.set_cmo_stream(stream)
-        self.assertIs(cmo.get_cmo_stream(), stream)
+        npu = _NpuPatch()
+        with npu:
+            self.assertIsNone(cmo.get_cmo_stream())
+            stream = object()
+            cmo.set_cmo_stream(stream)
+            self.assertIs(cmo.get_cmo_stream(), stream)
 
     def test_share_stream_get_set(self):
-        self.assertIsNone(cmo.get_share_stream())
-        stream = object()
-        cmo.set_share_stream(stream)
-        self.assertIs(cmo.get_share_stream(), stream)
+        npu = _NpuPatch()
+        with npu:
+            self.assertIsNone(cmo.get_share_stream())
+            stream = object()
+            cmo.set_share_stream(stream)
+            self.assertIs(cmo.get_share_stream(), stream)
 
 
 class TestPrepareWeightCache(CustomTestCase):
     def setUp(self):
-        cmo.cmo_stream = None
-        self.addCleanup(setattr, cmo, "cmo_stream", None)
+        clear_npu_streams_for_test()
+        self.addCleanup(clear_npu_streams_for_test)
 
     def _run_prepare(self, cache, *, supported=True, **kwargs):
         npu = _NpuPatch()
@@ -98,19 +105,22 @@ class TestPrepareWeightCache(CustomTestCase):
 
     def test_none_cache_returns_early(self):
         npu, prefetch = self._run_prepare(None)
-        self.assertIsNone(cmo.get_cmo_stream())
+        with npu:
+            self.assertIsNone(cmo.get_cmo_stream())
         self.assertEqual(npu.streams, [])
         prefetch.assert_not_called()
 
     def test_unsupported_op_returns_early(self):
         npu, prefetch = self._run_prepare("weight", supported=False)
-        self.assertIsNone(cmo.get_cmo_stream())
+        with npu:
+            self.assertIsNone(cmo.get_cmo_stream())
         self.assertEqual(npu.streams, [])
         prefetch.assert_not_called()
 
     def test_list_cache_creates_stream_and_prefetches_each_weight(self):
         npu, prefetch = self._run_prepare(["w1", "w2"])
-        self.assertIs(cmo.get_cmo_stream(), npu.streams[0])
+        with npu:
+            self.assertIs(cmo.get_cmo_stream(), npu.streams[0])
         npu.streams[0].wait_stream.assert_called_once_with(npu.current)
         calls = prefetch.call_args_list
         self.assertEqual(len(calls), 2)
@@ -123,20 +133,127 @@ class TestPrepareWeightCache(CustomTestCase):
 
     def test_existing_stream_is_reused(self):
         existing = _FakeStream()
-        cmo.set_cmo_stream(existing)
+        with _NpuPatch():
+            cmo.set_cmo_stream(existing)
         npu, prefetch = self._run_prepare("weight")
-        self.assertIs(cmo.get_cmo_stream(), existing)
+        with npu:
+            self.assertIs(cmo.get_cmo_stream(), existing)
         self.assertEqual(npu.streams, [])
         existing.wait_stream.assert_called_once_with(npu.current)
         prefetch.assert_called_once_with("weight", "handle", 1_000_000_000)
 
 
+class TestFfnCmoJoin(CustomTestCase):
+    def setUp(self):
+        clear_npu_streams_for_test()
+        self.addCleanup(clear_npu_streams_for_test)
+        self.npu = _NpuPatch()
+        self.prefetch = MagicMock()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for ctx in (
+            self.npu,
+            patch.object(
+                cmo, "npu_data_move_ops", SimpleNamespace(prefetch=self.prefetch)
+            ),
+            patch.object(npu_utils, "is_npu_op_supported", return_value=True),
+        ):
+            stack.enter_context(ctx)
+        sm.warmup_npu_streams()
+        self.side = sm.get_cmo_stream()
+        self.main = self.npu.current
+
+    def test_idle_warm_stream_and_declined_hints(self):
+        with sm.join_cmo_after_ffn():
+            pass  # No boundary call, e.g. fused read.
+        for cache in (None, []):
+            with sm.join_cmo_after_ffn():
+                cmo.prepare_weight_cache("handle", cache)
+        with patch.object(npu_utils, "is_npu_op_supported", return_value=False):
+            with sm.join_cmo_after_ffn():
+                cmo.prepare_weight_cache("handle", "w")
+        self.prefetch.assert_not_called()
+        self.side.wait_stream.assert_not_called()
+        self.main.wait_stream.assert_not_called()
+
+    def test_join_after_mlp_only_once_and_no_stale_work(self):
+        with sm.join_cmo_after_ffn():
+            cmo.prepare_weight_cache("handle", ["gate", "down"])
+            cmo.prepare_weight_cache("hook", "weight")
+            self.main.wait_stream.assert_not_called()
+        with sm.join_cmo_after_ffn():
+            cmo.prepare_weight_cache("handle", None)
+        self.assertEqual(self.prefetch.call_count, 3)
+        self.assertEqual(self.side.wait_stream.call_count, 2)
+        self.main.wait_stream.assert_called_once_with(self.side)
+
+    def test_failure_after_first_hint_joins_and_restores_scope(self):
+        self.prefetch.side_effect = [None, RuntimeError("down")]
+        with self.assertRaisesRegex(RuntimeError, "down"):
+            with sm.join_cmo_after_ffn():
+                cmo.prepare_weight_cache("handle", ["gate", "down"])
+        with sm.join_cmo_after_ffn():
+            pass
+        self.main.wait_stream.assert_called_once_with(self.side)
+
+    def test_nested_scopes_keep_original_streams(self):
+        other = _FakeStream()
+        with sm.join_cmo_after_ffn():
+            cmo.prepare_weight_cache("handle", "outer")
+            sm.set_cmo_stream(other)
+            with sm.join_cmo_after_ffn():
+                cmo.prepare_weight_cache("handle", "inner")
+            self.main.wait_stream.assert_called_once_with(other)
+        self.assertEqual(
+            self.main.wait_stream.call_args_list, [call(other), call(self.side)]
+        )
+
+    def test_direct_cmo_and_explicit_waits_are_preserved(self):
+        with sm.join_cmo_after_ffn():
+            with sm.use_npu_stream(sm.INDEXER_WEIGHT_STREAM):
+                pass
+        self.main.wait_stream.assert_not_called()
+        with sm.join_cmo_after_ffn():
+            with sm.use_npu_stream(sm.CMO_STREAM):
+                pass
+        self.main.wait_stream.assert_called_once_with(self.side)
+        sm.wait_cmo_stream()
+        self.assertEqual(self.main.wait_stream.call_count, 2)
+
+    def test_capture_only_joins_a_participating_stream(self):
+        active = self.main
+        capturing = {self.main}
+
+        @contextmanager
+        def switch(stream):
+            nonlocal active
+            old, active = active, stream
+            try:
+                yield
+            finally:
+                active = old
+
+        torch.npu.Stream = _FakeStream
+        torch.npu.stream = switch
+        torch.npu.current_stream = lambda: active
+        torch.npu.is_current_stream_capturing = lambda: active in capturing
+        self.side.wait_stream.side_effect = lambda caller: capturing.add(self.side)
+        with sm.join_cmo_after_ffn():
+            pass
+        self.main.wait_stream.assert_not_called()
+        with sm.join_cmo_after_ffn():
+            cmo.prepare_weight_cache("handle", "gate")
+        self.main.wait_stream.assert_called_once_with(self.side)
+        with sm.join_cmo_after_ffn():
+            cmo.prepare_weight_cache("handle", "down")
+            capturing.remove(self.side)  # Previous segment already auto-joined.
+        self.main.wait_stream.assert_called_once_with(self.side)
+
+
 class TestWaitStreams(CustomTestCase):
     def setUp(self):
-        cmo.cmo_stream = None
-        cmo.share_stream = None
-        self.addCleanup(setattr, cmo, "cmo_stream", None)
-        self.addCleanup(setattr, cmo, "share_stream", None)
+        clear_npu_streams_for_test()
+        self.addCleanup(clear_npu_streams_for_test)
 
     def test_wait_cmo_stream_noop_without_stream(self):
         npu = _NpuPatch()
@@ -146,9 +263,9 @@ class TestWaitStreams(CustomTestCase):
 
     def test_wait_cmo_stream_waits_on_registered_stream(self):
         stream = _FakeStream()
-        cmo.set_cmo_stream(stream)
         npu = _NpuPatch()
         with npu:
+            cmo.set_cmo_stream(stream)
             cmo.wait_cmo_stream()
         npu.current.wait_stream.assert_called_once_with(stream)
 
@@ -160,17 +277,17 @@ class TestWaitStreams(CustomTestCase):
 
     def test_wait_share_stream_waits_on_registered_stream(self):
         stream = _FakeStream()
-        cmo.set_share_stream(stream)
         npu = _NpuPatch()
         with npu:
+            cmo.set_share_stream(stream)
             cmo.wait_share_stream()
         npu.current.wait_stream.assert_called_once_with(stream)
 
 
 class TestSharedExpertStream(CustomTestCase):
     def setUp(self):
-        cmo.share_stream = None
-        self.addCleanup(setattr, cmo, "share_stream", None)
+        clear_npu_streams_for_test()
+        self.addCleanup(clear_npu_streams_for_test)
 
     def test_creates_stream_and_returns_forward_result(self):
         npu = _NpuPatch()
@@ -179,19 +296,21 @@ class TestSharedExpertStream(CustomTestCase):
             result = cmo.shared_expert_on_independent_stream("hidden", forward)
         self.assertEqual(result, "shared-output")
         forward.assert_called_once_with("hidden")
-        self.assertIs(cmo.get_share_stream(), npu.streams[0])
+        with npu:
+            self.assertIs(cmo.get_share_stream(), npu.streams[0])
         npu.streams[0].wait_stream.assert_called_once_with(npu.current)
         self.assertEqual(npu.contexts, [npu.streams[0]])
 
     def test_reuses_existing_stream(self):
         existing = _FakeStream()
-        cmo.set_share_stream(existing)
         npu = _NpuPatch()
         forward = MagicMock(return_value=1)
         with npu:
+            cmo.set_share_stream(existing)
             cmo.shared_expert_on_independent_stream("hidden", forward)
         self.assertEqual(npu.streams, [])
-        self.assertIs(cmo.get_share_stream(), existing)
+        with npu:
+            self.assertIs(cmo.get_share_stream(), existing)
         existing.wait_stream.assert_called_once_with(npu.current)
 
 

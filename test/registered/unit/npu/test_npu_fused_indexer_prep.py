@@ -381,9 +381,8 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             mock.patch.object(npu_indexer, "rotary_mul", _ref_rotary_mul, create=True),
             mock.patch.object(
                 npu_indexer,
-                "get_indexer_weight_stream",
-                return_value=dummy_stream,
-                create=True,
+                "use_npu_stream",
+                side_effect=lambda name: contextlib.nullcontext(dummy_stream),
             ),
             mock.patch.object(npu_indexer, "get_attn_backend", return_value=backend),
             mock.patch.object(npu_indexer, "get_token_to_kv_pool", return_value=pool),
