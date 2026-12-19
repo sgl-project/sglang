@@ -357,6 +357,21 @@ class Inkling2DecoderLayer(nn.Module):
                 ),
             )
             return
+        if (
+            not self.mlp_sconv.is_dynamic
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and mlp.is_cuda
+            and mlp.dtype == torch.bfloat16
+            and mlp.shape[0] >= 256
+        ):
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: self.mlp_sconv.prefill_finalize_epilogue(
+                    mlp, attention, partial, forward_batch
+                ),
+            )
+            return
         mlp = self.mlp_sconv(mlp, positions, forward_batch)
         state.finalize_layer(self.layer_id, attention, mlp)
 
