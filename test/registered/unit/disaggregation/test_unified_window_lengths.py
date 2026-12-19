@@ -261,7 +261,9 @@ class TestUnifiedWindowLengths(CustomTestCase):
         host = assembler.target_window_host_pool(cache)
         self.assertEqual(host, storage.host_pool_name(target))
         self.assertNotEqual(host, "swa")
-        target_host = SimpleNamespace(size=64, page_size=4, layout="layer_first")
+        target_host = SimpleNamespace(
+            size=64, page_size=4, layout="layer_first", bind_draft_swa_sidecar=Mock()
+        )
         cache.cache_controller = SimpleNamespace(
             mem_pool_host=SimpleNamespace(
                 entry_map={
@@ -295,6 +297,9 @@ class TestUnifiedWindowLengths(CustomTestCase):
         self.assertEqual(entries, ["entry"])
         self.assertEqual(specs[0].indices_from_pool, host)
         self.assertEqual(build_host.call_args.kwargs["page_size"], 4)
+        target_host.bind_draft_swa_sidecar.assert_called_once_with(
+            build_host.return_value
+        )
 
     def test_window_retirement_names_its_window(self):
         """A pool of several windows has no default window to retire."""

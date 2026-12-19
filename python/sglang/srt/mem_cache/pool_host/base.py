@@ -795,6 +795,10 @@ class HostKVCache(abc.ABC):
         slots given by `peer_write_indices`; normal host pools never move
         slots, so they ignore it."""
 
+    def bind_draft_swa_sidecar(self, draft_swa_host_pool: HostKVCache) -> None:
+        """Bind the host pool of a draft SWA sidecar that follows this pool's
+        pages; normal host pools share no state with it, so they ignore it."""
+
     def backup_from_device_all_layer_physical(
         self, device_pool, host_indices, device_indices, io_backend
     ) -> None:
