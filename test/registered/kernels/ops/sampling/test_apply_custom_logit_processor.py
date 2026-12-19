@@ -4,7 +4,11 @@ import unittest
 import torch
 
 from sglang.srt.sampling.custom_logit_processor import apply_custom_logit_processor
-from sglang.srt.sampling.sampling_batch_info import ProcessorEntry, SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import (
+    ProcessorRows,
+    SamplingBatchInfo,
+    SamplingFacts,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -24,21 +28,16 @@ class TestApplyCustomLogitProcessorCUDA(CustomTestCase):
             top_ps=torch.ones(3, device="cuda"),
             top_ks=torch.zeros(3, dtype=torch.int32, device="cuda"),
             min_ps=torch.zeros(3, device="cuda"),
-            is_all_greedy=False,
-            is_any_greedy=False,
-            need_top_p_sampling=False,
-            need_top_k_sampling=False,
-            need_min_p_sampling=False,
             vocab_size=4,
-            has_custom_logit_processor=True,
+            facts=SamplingFacts(custom_logit_processor=True),
             custom_params=[{"token_id": 1}, None, {"token_id": 2}],
-            custom_logit_processor={
-                0: ProcessorEntry(
+            custom_logit_processors=[
+                ProcessorRows(
                     processor=processor,
-                    rows=[0, 2],
-                    indices=torch.tensor([0, 2], device="cuda"),
+                    rows_host=[0, 2],
+                    rows=torch.tensor([0, 2], device="cuda"),
                 )
-            },
+            ],
             device="cuda",
         )
 
@@ -70,9 +69,9 @@ class TestApplyCustomLogitProcessorCUDA(CustomTestCase):
             return logits.float() + 0.1
 
         info = self._make_info()
-        info.custom_logit_processor = {
-            0: dataclasses.replace(info.custom_logit_processor[0], processor=processor)
-        }
+        info.custom_logit_processors = [
+            dataclasses.replace(info.custom_logit_processors[0], processor=processor)
+        ]
         for width in (1, 3):
             with self.subTest(width=width):
                 logits = torch.zeros(3 * width, 4, dtype=torch.bfloat16, device="cuda")

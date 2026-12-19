@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.server_args import Backend
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.flux import (
+    FluxPipelineConfig,
+    effective_transformer_is_flux1_schnell,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.flux3_action import (
     FLUX3_ACTION_HF_PATHS,
     is_flux3_action_package,
@@ -37,14 +41,28 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.hunyuan import (
+    hunyuanvideo15_local_variant,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    is_lingbot_vla2_package,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    VIDU_S3_HF_ID,
+    is_vidu_s3_model,
 )
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_MODEL_IDS,
     is_sensenova_u1_adapter_only_model,
     is_sensenova_u1_model,
+)
+from sglang.multimodal_gen.configs.task_type import (
+    ModelTaskType,
+    infer_task_type_from_diffusers_class_name,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -191,6 +209,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "sana-video2": "SanaVideo2Pipeline",
     "sana_video2": "SanaVideo2Pipeline",
     "ming-image-0.1-design": "MingImagePipeline",
+    "ming-image-0.2-design-layer": "MingImagePipeline",
     "minimaxai/minimax-h3": "MiniMaxH3Pipeline",
     "minimax/minimax-h3": "MiniMaxH3Pipeline",
     "fastvideo/fastvideo-fasth3-8-step-v2": "FastH3Pipeline",
@@ -391,6 +410,9 @@ def _in_hf_cache_repo(normalized_path: str, repo_id: str) -> bool:
     return cache_repo_dir in normalized_path.split("/")
 
 
+_EXACT_HF_MODEL_IDS = SENSENOVA_U1_MODEL_IDS | {VIDU_S3_HF_ID.lower()}
+
+
 def _match_registered_hf_path(model_path: str) -> Optional[str]:
     """The registered HF id ``model_path`` names: exactly, by short name, or as
     a local HuggingFace cache path."""
@@ -400,11 +422,13 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     if model_path in _MODEL_HF_PATH_TO_NAME:
         logger.debug(f"Resolved model path '{model_path}' from exact path match.")
         return model_path
+    if is_vidu_s3_model(model_path):
+        return VIDU_S3_HF_ID
 
     # 2. Partial match: find the best (longest) match against all registered model hf paths.
     model_short_name = get_model_short_name(model_path.lower())
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         registered_model_name = get_model_short_name(registered_model_hf_id.lower())
 
@@ -423,7 +447,7 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     # -> models--black-forest-labs--flux.2-dev-nvfp4 (a whole path component)
     normalized_model_path = _normalize_hf_cache_path(model_path)
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         if _in_hf_cache_repo(normalized_model_path, registered_model_hf_id):
             logger.debug(
@@ -445,28 +469,60 @@ def has_registered_diffusion_model_path(model_path: str) -> bool:
     )
 
 
+def _flux1_schnell_config_info() -> ConfigInfo:
+    from sglang.multimodal_gen.configs.sample.flux import FluxSchnellSamplingParams
+
+    return ConfigInfo(
+        sampling_param_cls=FluxSchnellSamplingParams,
+        pipeline_config_cls=FluxPipelineConfig,
+    )
+
+
+def _pipeline_class_name(model_path: str, revision: str | None) -> str:
+    """The pipeline class the checkpoint's own index names, lowercased."""
+    name = get_non_diffusers_pipeline_name(model_path)
+    if name is None:
+        name = maybe_download_model_index(model_path, revision=revision).get(
+            "_class_name", ""
+        )
+    return name.lower()
+
+
 @lru_cache(maxsize=1)
 def _get_config_info(
-    model_path: str, model_id: Optional[str] = None
+    model_path: str,
+    model_id: Optional[str] = None,
+    revision: str | None = None,
+    transformer_path: str | None = None,
 ) -> Optional[ConfigInfo]:
     """
     Gets the ConfigInfo for a given model path using mappings and detectors.
+
+    ``transformer_path`` is the ``--component-paths.transformer`` override: it replaces
+    the transformer the loader reads, so its own config decides the default recipe.
     """
     load_external_model_package()
     all_model_hf_paths = sorted(_MODEL_HF_PATH_TO_NAME.keys(), key=len, reverse=True)
 
-    # 0. Explicit model_id override: match by short name
+    # 0. Explicit model_id override: match a complete repo ID or its short name
     if model_id is not None:
         model_id_lower = model_id.lower()
-        for registered_hf_id in all_model_hf_paths:
-            if get_model_short_name(registered_hf_id).lower() == model_id_lower:
-                logger.debug(
-                    f"Resolved model via explicit --model-id '{model_id}' → '{registered_hf_id}'."
-                )
-                return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
+        matches = {
+            repo: config_id
+            for repo, config_id in _MODEL_HF_PATH_TO_NAME.items()
+            if model_id_lower in (repo.lower(), get_model_short_name(repo).lower())
+        }
+        # Mirrors can share a short name without making the config ambiguous.
+        config_ids = set(matches.values())
+        if len(config_ids) == 1:
+            return _CONFIG_REGISTRY[config_ids.pop()]
+        reason = (
+            f"is ambiguous (use one of: {', '.join(sorted(matches))})"
+            if matches
+            else "did not match any registered model"
+        )
         logger.warning(
-            f"--model-id '{model_id}' did not match any registered model; "
-            "falling back to automatic detection."
+            "--model-id '%s' %s; falling back to automatic detection.", model_id, reason
         )
 
     # SenseNova Hub IDs require an exact match, while local checkpoints are
@@ -484,17 +540,39 @@ def _get_config_info(
     if is_flux3_image_package(model_path):
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[FLUX3_IMAGE_HF_PATHS[0]])
 
+    # A local HunyuanVideo-1.5 copy names its variant in its files; its directory
+    # name usually contains HunyuanVideo v1's short name.
+    hunyuanvideo15_repo = hunyuanvideo15_local_variant(model_path)
+    if hunyuanvideo15_repo in _MODEL_HF_PATH_TO_NAME:
+        return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[hunyuanvideo15_repo])
+
+    # A step-distilled transformer override takes the schnell recipe even when the base
+    # checkpoint resolves to another registered FLUX.1 model; the base pipeline class
+    # still has to be FLUX.1's.
+    if transformer_path is not None and effective_transformer_is_flux1_schnell(
+        model_path, transformer_path
+    ):
+        try:
+            base_pipeline_name = _pipeline_class_name(model_path, revision)
+        except Exception:
+            # An unreadable base index keeps the base's own registered config.
+            base_pipeline_name = ""
+        if base_pipeline_name == "fluxpipeline":
+            return _flux1_schnell_config_info()
+
     # 1/2/2b. Exact, short-name, or local HuggingFace cache path match
     registered_hf_id = _match_registered_hf_path(model_path)
     if registered_hf_id is not None:
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
 
     # 3. Use detectors
-    pipeline_name = get_non_diffusers_pipeline_name(model_path)
-    if pipeline_name is None:
-        config = maybe_download_model_index(model_path)
-        pipeline_name = config.get("_class_name", "")
-    pipeline_name = pipeline_name.lower()
+    pipeline_name = _pipeline_class_name(model_path, revision)
+    # Other families' transformer configs also set guidance_embeds to false, so the
+    # pipeline class has to be FLUX.1's.
+    if pipeline_name == "fluxpipeline" and effective_transformer_is_flux1_schnell(
+        model_path, transformer_path
+    ):
+        return _flux1_schnell_config_info()
     # A local checkpoint that ships modular_model_index.json next to model_index.json
     # may name a finer-grained pipeline there (the Wan-Animate-2 variants);
     # maybe_download_model_index reads the modular file only when model_index.json is
@@ -546,9 +624,27 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
+def _infer_diffusers_task_type(
+    model_path: str, revision: str | None = None
+) -> Optional[ModelTaskType]:
+    """Infer the task type from the diffusers pipeline class name."""
+    try:
+        model_index = maybe_download_model_index(model_path, revision=revision)
+        class_name = str(model_index.get("_class_name") or "")
+    except Exception:
+        return None
+    task_type = infer_task_type_from_diffusers_class_name(class_name)
+    if task_type is not None:
+        logger.info(
+            "Using task_type=%s for diffusers pipeline '%s'", task_type.name, class_name
+        )
+    return task_type
+
+
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
+    revision: str | None = None,
 ) -> ModelInfo:
     """
     Get model info for diffusers backend.
@@ -576,7 +672,7 @@ def _get_diffusers_model_info(
     # We use pre-defined static subclasses instead of make_dataclass so the config
     # class is pickle-safe for multiprocessing spawn (fixes #21453).
     if model_path is not None:
-        config_info = _get_config_info(model_path, model_id=model_id)
+        config_info = _get_config_info(model_path, model_id=model_id, revision=revision)
         if config_info is not None:
             sampling_param_cls = config_info.sampling_param_cls
             native_task_type = config_info.pipeline_config_cls.task_type
@@ -587,6 +683,12 @@ def _get_diffusers_model_info(
                 logger.debug(
                     "Inherited task_type=%s from native config for diffusers backend",
                     native_task_type.name,
+                )
+        else:
+            inferred = _infer_diffusers_task_type(model_path, revision=revision)
+            if inferred is not None:
+                pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
+                    inferred, DiffusersGenericPipelineConfig
                 )
 
     return ModelInfo(
@@ -601,6 +703,8 @@ def get_model_info(
     model_path: str,
     backend: Optional[Union[str, "Backend"]] = None,
     model_id: Optional[str] = None,
+    revision: str | None = None,
+    transformer_path: str | None = None,
 ) -> Optional[ModelInfo]:
     """
     Resolves all necessary classes (pipeline, sampling, config) for a given model path.
@@ -613,6 +717,7 @@ def get_model_info(
 
     Args:
         backend: Backend to use ('auto', 'sglang', 'diffusers'). If None, uses 'auto'.
+        transformer_path: The ``--component-paths.transformer`` override, if any.
 
     """
     # import Backend enum here to avoid circular imports
@@ -639,7 +744,9 @@ def get_model_info(
         logger.info(
             "Using diffusers backend for model '%s' (explicitly requested)", model_path
         )
-        return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+        return _get_diffusers_model_info(
+            model_path=model_path, model_id=model_id, revision=revision
+        )
 
     # External packages can map checkpoints without a model_index.json.
     load_external_model_package()
@@ -653,7 +760,9 @@ def get_model_info(
             "Falling back to diffusers backend.",
             model_path,
         )
-        return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+        return _get_diffusers_model_info(
+            model_path=model_path, model_id=model_id, revision=revision
+        )
 
     # 2. Get pipeline class - check non-diffusers models first
     pipeline_class_name = get_non_diffusers_pipeline_name(model_path)
@@ -665,13 +774,13 @@ def get_model_info(
     else:
         # Try to get from model_index.json
         try:
-            config = maybe_download_model_index(model_path)
+            config = maybe_download_model_index(model_path, revision=revision)
         except Exception as e:
             logger.error(f"Could not read model config for '{model_path}': {e}")
             if backend == Backend.AUTO:
                 logger.info("Falling back to diffusers backend")
                 return _get_diffusers_model_info(
-                    model_path=model_path, model_id=model_id
+                    model_path=model_path, model_id=model_id, revision=revision
                 )
             return None
 
@@ -683,7 +792,7 @@ def get_model_info(
             if backend == Backend.AUTO:
                 logger.info("Falling back to diffusers backend")
                 return _get_diffusers_model_info(
-                    model_path=model_path, model_id=model_id
+                    model_path=model_path, model_id=model_id, revision=revision
                 )
             return None
 
@@ -694,7 +803,9 @@ def get_model_info(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' has no native sglang support. "
                 f"Falling back to diffusers backend."
             )
-            return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+            return _get_diffusers_model_info(
+                model_path=model_path, model_id=model_id, revision=revision
+            )
         else:
             logger.error(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' is not a registered EntryClass in the framework. "
@@ -704,14 +815,21 @@ def get_model_info(
             return None
 
     # 3. Get configuration classes (sampling, pipeline config)
-    config_info = _get_config_info(model_path, model_id=model_id)
+    config_info = _get_config_info(
+        model_path,
+        model_id=model_id,
+        revision=revision,
+        transformer_path=transformer_path,
+    )
     if not config_info:
         if backend == Backend.AUTO:
             logger.warning(
                 f"Could not resolve native configuration for model '{model_path}'. "
                 f"Falling back to diffusers backend."
             )
-            return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+            return _get_diffusers_model_info(
+                model_path=model_path, model_id=model_id, revision=revision
+            )
         else:
             logger.error(
                 f"Could not resolve configuration for model '{model_path}'. "
@@ -738,6 +856,8 @@ _discover_and_register_configs()
 
 def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
+    if is_vidu_s3_model(model_path):
+        return "ViduS3Pipeline"
     if is_sensenova_u1_model(model_path):
         return "SenseNovaU1Pipeline"
     if is_flux3_action_package(model_path):
@@ -746,6 +866,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "PraxisPipeline"
     if is_flux3_image_package(model_path):
         return "Flux3ImagePipeline"
+    if is_lingbot_vla2_package(model_path):
+        return "LingBotVLA2Pipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)

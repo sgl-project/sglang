@@ -31,7 +31,11 @@ from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cance
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
+    OutputBatch,
+    Req,
+    close_request_resources,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.device_errors import (
@@ -144,6 +148,9 @@ class PipelineExecutor(ABC):
                 refresh=self._is_warmup_payload(payload),
             ):
                 yield
+        except BaseException:
+            close_request_resources(requests)
+            raise
         finally:
             self.finish_component_residency_request()
 
@@ -196,6 +203,38 @@ class PipelineExecutor(ABC):
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler:
             profiler.step_stage()
+
+    @staticmethod
+    def retain_stage_output(current, result):
+        if not isinstance(result, OutputBatch):
+            return result
+        if result.error:
+            raise RuntimeError(result.error)
+        current.extra["_deployment_result"] = result
+        current.output = result.output
+        current.audio = result.audio
+        current.audio_sample_rate = result.audio_sample_rate
+        if result.fps is not None:
+            current.fps = result.fps
+        return current
+
+    def stage_runner(self, server_args, run_stage):
+        """keep the request context across stage outputs; monolithic runs are untouched"""
+        if getattr(server_args, "stage_deployment", None) is None:
+            return run_stage
+
+        def run(stage, current):
+            result = run_stage(stage, current)
+            if isinstance(result, list):
+                if any(isinstance(item, OutputBatch) for item in result):
+                    return [
+                        self.retain_stage_output(req, item)
+                        for req, item in zip(current, result, strict=True)
+                    ]
+                return result
+            return self.retain_stage_output(current, result)
+
+        return run
 
     def execute_with_profiling(
         self,

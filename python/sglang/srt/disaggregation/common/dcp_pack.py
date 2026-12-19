@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+from functools import partial
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -21,17 +22,18 @@ def dcp_pack_buffer_bytes(
         raise ValueError(f"page_size must be positive, got {page_size}")
     if dcp_size <= 0:
         raise ValueError(f"dcp_size must be positive, got {dcp_size}")
-    if any(item_len < page_size for item_len in kv_item_lens):
+    active_item_lens = [item_len for item_len in kv_item_lens if item_len != 0]
+    if any(item_len < page_size for item_len in active_item_lens):
         raise ValueError(
-            "PD DCP pack requires each kv_item_len to span at least one page, "
+            "PD DCP pack requires each non-elided kv_item_len to span at least one page, "
             f"got {list(kv_item_lens)} with page_size={page_size}"
         )
-    if any(item_len % page_size != 0 for item_len in kv_item_lens):
+    if any(item_len % page_size != 0 for item_len in active_item_lens):
         raise ValueError(
             "PD DCP pack requires page-aligned kv_item_lens, "
             f"got {list(kv_item_lens)} with page_size={page_size}"
         )
-    token_item_lens = [item_len // page_size for item_len in kv_item_lens]
+    token_item_lens = [item_len // page_size for item_len in active_item_lens]
     rank_tokens = (max_tokens + dcp_size - 1) // dcp_size
     return dcp_size * rank_tokens * sum(token_item_lens)
 
@@ -54,7 +56,11 @@ def try_pack_dcp_src(
     if n == 0:
         empty = np.empty((0,), dtype=np.int64)
         return [], empty
-    required = n * sum(int(item_len) for item_len in token_item_lens)
+    active = [i for i, item_len in enumerate(token_item_lens) if int(item_len) > 0]
+    if not active:
+        base = pack_buffer.get_ptr() + pack_offset_bytes
+        return [base] * len(token_item_lens), np.arange(n, dtype=np.int64)
+    required = n * sum(int(token_item_lens[i]) for i in active)
     required_end = pack_offset_bytes + required
     if (
         pack_capacity_bytes is not None and required > pack_capacity_bytes
@@ -74,12 +80,24 @@ def try_pack_dcp_src(
     row_indices = torch.as_tensor(
         src_token_indices, device=pack.device, dtype=torch.int64
     )
+    active_ptrs = [kv_data_ptrs[i] for i in active]
+    active_lens = [token_item_lens[i] for i in active]
+    active_src_lens = (
+        [src_token_item_lens[i] for i in active]
+        if src_token_item_lens is not None
+        else None
+    )
     gather_stream = pack_buffer.get_gather_stream()
     gather_stream.wait_stream(pack_buffer.producer_stream())
     with device_stream_context(gather_stream):
-        copy_mla_rows_into_pack(
-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
-        )
+        if pack.device.type == "npu":
+            pack_buffer.pack_rows(
+                active_ptrs, row_indices, pack, active_lens, active_src_lens
+            )
+        else:
+            copy_mla_rows_into_pack(
+                active_ptrs, row_indices, pack, active_lens, active_src_lens
+            )
     gather_stream.synchronize()
 
     packed_ptrs: List[int] = []
@@ -120,6 +138,18 @@ def init_dcp_pack_buffers(
     )
 
     device_type = _bare_device_type(device_type)
+    if device_type == "npu":
+        from sglang.srt.hardware_backend.npu.dcp_pack import init_npu_dcp_pack_buffers
+
+        return init_npu_dcp_pack_buffers(
+            register_fn,
+            kv_args,
+            count,
+            dcp_size,
+            max_tokens,
+            device_type=device_type,
+            include_draft=include_draft,
+        )
     # copy_mla_rows_into_pack packs kv_data_ptrs as int64, which rejects XPU
     # pointers with bit 63 set; no buffers routes callers to per-token RDMA.
     if device_type != "cuda":
@@ -142,10 +172,24 @@ def init_dcp_pack_buffers(
     gpu_id = kv_args.gpu_id
     device = f"{device_type}:{gpu_id}"
     custom_mem_pool, _ = _get_custom_mem_pool(device)
+    make_buffer = partial(
+        StagingBuffer, size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool
+    )
+    return allocate_registered_pack_buffers(
+        register_fn, make_buffer, count, size_bytes, max_tokens
+    )
 
+
+def allocate_registered_pack_buffers(
+    register_fn,
+    make_buffer: Callable[[], StagingBuffer],
+    count: int,
+    size_bytes: int,
+    max_tokens: int,
+) -> List[StagingBuffer]:
     buffers = []
     for _ in range(count):
-        buf = StagingBuffer(size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool)
+        buf = make_buffer()
         register_fn(buf.get_ptr(), buf.get_size())
         buffers.append(buf)
     logger.info(
