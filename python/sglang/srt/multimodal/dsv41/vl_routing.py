@@ -16,6 +16,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
 )
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils import is_cuda
 
 
@@ -86,6 +87,7 @@ def vision_topk(
             num_token_non_padded,
             expert_location_dispatch_info,
             padded_rows_masked=True,
+            packed=packed_topk is not None,
         )
         if packed_topk is not None:
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
@@ -138,6 +140,7 @@ def _finish_vision_topk(
     num_token_non_padded,
     expert_location_dispatch_info,
     padded_rows_masked=False,
+    packed=False,
 ):
     config = moe.topk.topk_config
     use_mega_moe = get_moe_a2a_backend().is_megamoe()
@@ -151,6 +154,16 @@ def _finish_vision_topk(
             layer_id=moe.layer_id,
         )
         padded_rows_masked = False
+    # Routed-experts forcing, as in select_experts: before capture and the EPLB remap.
+    if (forced := get_forward().routed_experts_forced) is not None:
+        indices, weights = forced.force_routing(
+            topk_ids=indices,
+            topk_weights=weights,
+            router_logits=logits,
+            layer_id=moe.layer_id,
+            topk_config=config,
+            packed=packed,
+        )
     indices, weights, recorder_ids = _post_process_topk_ids(
         indices,
         weights,

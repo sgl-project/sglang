@@ -48,6 +48,7 @@ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_forward,
     get_model,
     get_parallel,
     get_resources,
@@ -284,6 +285,43 @@ class TestTopKRoutingInputs(CustomTestCase):
         self.assertEqual(output.topk_ids.tolist(), [[2, 4], [2, 4], [-1, -1], [-1, -1]])
         torch.testing.assert_close(output.topk_weights[:2, -1], torch.full((2,), 0.125))
         torch.testing.assert_close(output.topk_weights[2:], torch.zeros((2, 2)))
+
+    def test_vision_router_forces_routed_experts(self):
+        """DeepSeek-V4.1 routes every layer through vision_topk, not select_experts:
+        routed-experts forcing takes its rows there too."""
+        moe = SimpleNamespace(
+            topk=self._router(),
+            layer_id=0,
+            config=SimpleNamespace(image_token_id=99),
+            gate=SimpleNamespace(
+                e_score_correction_bias=torch.zeros(4),
+                e_score_correction_bias_vl=torch.zeros(4),
+            ),
+        )
+        input_ids = torch.tensor([1, 99, 1, 99])
+        calls = []
+
+        class Forced:
+            def force_routing(self, *, topk_ids, topk_weights, layer_id, packed, **_):
+                calls.append((layer_id, packed))
+                return topk_ids[[1, 0, 2, 3]], topk_weights
+
+        with patch(
+            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False
+        ):
+            with forward_context(
+                ForwardContext(attn_backend=object()), forward_batch=_batch(2)
+            ):
+                # Row 0 alone picks experts 2 and 3.
+                logits = self.logits.clone()
+                logits[0] = torch.tensor([0.0, 1.0, 8.0, 9.0])
+                gate = vision_topk(moe, logits, input_ids)
+                with get_forward().scoped(routed_experts_forced=Forced()):
+                    forced = vision_topk(moe, logits, input_ids)
+        self.assertEqual(calls, [(0, False)])
+        # Row 1 took row 0's experts before the placement remap and the padding mask.
+        self.assertNotEqual(forced.topk_ids[1].tolist(), gate.topk_ids[1].tolist())
+        self.assertEqual(forced.topk_ids[2:].tolist(), [[-1, -1], [-1, -1]])
 
     def test_vision_packed_output_follows_built_runner(self):
         """A requested MXFP4 fallback must not emit an unused packed-ID buffer."""
