@@ -1259,7 +1259,13 @@ class Scheduler(
         output_items = self._count_first_dim(output_batch.output)
         output_path_items = self._count_first_dim(output_batch.output_file_paths)
 
-        if output_items is None and output_path_items is None:
+        # Only the output rank materializes output / output_file_paths; on
+        # other TP/SP ranks both are None after a successful forward.
+        if (
+            output_items is None
+            and output_path_items is None
+            and self.worker.is_output_rank
+        ):
             logger.warning(
                 "Batched output has neither tensor outputs nor output_file_paths; cannot split safely."
             )
