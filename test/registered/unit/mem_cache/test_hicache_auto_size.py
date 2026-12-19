@@ -20,9 +20,9 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context, get_memory
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_distributed_test
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=35, suite="base-a-test-cpu")
 
 
 def _leaf(pool):
@@ -42,6 +42,76 @@ def _windowed(pool, full_layers=None, swa_layers=None):
         ],
     )
     return pool
+
+
+class _FakeMambaPool:
+    """The fields clamp_mamba_pool reads: 10 bytes per slot, one mapping."""
+
+    size_per_token = 10
+    page_size = 1
+    allocator = None
+    _buffer_device = "cpu"
+
+    def __init__(self, page_num=100):
+        self.page_num = page_num
+        self.size = page_num
+
+    def get_mapping_lengths(self):
+        return [self.size * self.size_per_token]
+
+
+def _clamp_then_book(pool, budget):
+    """mamba.py's order: clamp, then one booking preflight in the budget scope."""
+    with base.host_memory_budget_scope(budget):
+        rocm_budget.clamp_mamba_pool(pool, 0)
+        allocation_bytes, available_bytes = base.host_memory_preflight(
+            pool.get_mapping_lengths(), pool.allocator, pool._buffer_device
+        )
+        remaining = base._host_memory_budget.get()
+    return allocation_bytes, available_bytes, remaining
+
+
+def _cache_group_worker(rank):
+    """Ranks {0, 1} and {2, 3} each share a radix cache. Rank 1's budget holds 60
+    of the 100 requested slots, so both its cache peers take 60; the other group
+    keeps 100. Each rank books its final size once."""
+    groups = [torch.distributed.new_group([0, 1]), torch.distributed.new_group([2, 3])]
+    fake_parallel = Mock(
+        attn_cp_group=Mock(world_size=1),
+        attn_tp_group=Mock(world_size=2, cpu_group=groups[rank // 2]),
+        tp_group=Mock(world_size=4, cpu_group=torch.distributed.group.WORLD),
+    )
+    budget = 600 if rank == 1 else 2000
+    pool = _FakeMambaPool()
+    with (
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
+    ):
+        allocation_bytes, available_bytes, remaining = _clamp_then_book(pool, budget)
+    expected = 60 if rank < 2 else 100
+    assert pool.page_num == pool.size == expected, (rank, pool.page_num)
+    assert allocation_bytes <= available_bytes, (rank, allocation_bytes)
+    assert remaining[0] == budget - expected * 10, (rank, remaining)
+
+
+def _dp_tp_fallback_worker(rank, attn_dp_enabled):
+    """With attention-CP/TP groups of one rank, the DP rank's TP group agrees:
+    full TP without attention DP; nothing under pure attention DP, where every
+    rank owns its own cache."""
+    fake_parallel = Mock(
+        attn_dp_enabled=attn_dp_enabled,
+        attn_cp_group=Mock(world_size=1),
+        attn_tp_group=Mock(world_size=1),
+        tp_group=Mock(world_size=2, cpu_group=torch.distributed.group.WORLD),
+    )
+    pool = _FakeMambaPool()
+    with (
+        patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=fake_parallel),
+    ):
+        _clamp_then_book(pool, 2000 if rank == 0 else 450)
+    expected = 45 if rank == 1 or not attn_dp_enabled else 100
+    assert pool.page_num == expected, (rank, attn_dp_enabled, pool.page_num)
 
 
 class TestHiCacheAutoSize(CustomTestCase):
@@ -265,6 +335,55 @@ class TestRocmPinnableShare(CustomTestCase):
                 self.assertEqual(
                     rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
                 )
+
+    def test_clamp_without_torch_distributed_uses_the_local_budget(self):
+        pool = _FakeMambaPool()
+        with patch.object(rocm_budget, "is_gfx95_supported", return_value=True):
+            allocation_bytes, available_bytes, _ = _clamp_then_book(pool, 600)
+        self.assertEqual((pool.page_num, pool.size), (60, 60))
+        self.assertLessEqual(allocation_bytes, available_bytes)
+
+    def test_fixed_host_size_and_other_hardware_are_left_unchanged(self):
+        for host_size, gfx95 in ((5, True), (0, False)):
+            pool = _FakeMambaPool()
+            with (
+                patch.object(rocm_budget, "is_gfx95_supported", return_value=gfx95),
+                patch.object(rocm_budget.base, "host_memory_preflight") as preflight,
+            ):
+                rocm_budget.clamp_mamba_pool(pool, host_size)
+            self.assertEqual(pool.page_num, 100)
+            preflight.assert_not_called()
+
+    def test_hugepage_rounding_finds_the_largest_fit(self):
+        """Each mapping rounds up to 64 bytes, so the fit is not linear in slots."""
+        for requested, available, expected in ((100, 600, 57), (7, 64, 6)):
+
+            def rounded_preflight(lengths, allocator, device, book=True):
+                return sum(-(-length // 64) * 64 for length in lengths), available
+
+            pool = _FakeMambaPool(requested)
+            with (
+                patch.object(rocm_budget, "is_gfx95_supported", return_value=True),
+                patch.object(
+                    rocm_budget.base,
+                    "host_memory_preflight",
+                    side_effect=rounded_preflight,
+                ),
+            ):
+                rocm_budget.clamp_mamba_pool(pool, 0)
+            self.assertEqual(pool.page_num, expected, (requested, available))
+
+    def test_ratio_sized_pool_agrees_within_each_cache_group(self):
+        run_distributed_test(_cache_group_worker, world_size=4, backend="gloo")
+
+    def test_ratio_sized_pool_falls_back_to_the_dp_rank_tp_group(self):
+        for attn_dp_enabled in (False, True):
+            run_distributed_test(
+                _dp_tp_fallback_worker,
+                world_size=2,
+                backend="gloo",
+                attn_dp_enabled=attn_dp_enabled,
+            )
 
     def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
         """hipHostMalloc ignores the hugepage policy, so free hugepages must not let

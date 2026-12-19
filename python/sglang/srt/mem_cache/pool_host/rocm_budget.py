@@ -9,6 +9,8 @@ import resource
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host.common import (
@@ -85,29 +87,89 @@ def mamba_host_ratio(hicache_ratio: float) -> float:
     return hicache_ratio if ratio is None else ratio
 
 
-def clamp_mamba_pool(
-    pool: MambaPoolHost, host_size: float, allocation_bytes: int, available_bytes: int
-) -> tuple[int, int]:
+def _sync_cache_group_min(value: int) -> int:
+    """Minimum of ``value`` over the ranks of this PP stage that share its radix
+    cache: the groups UnifiedRadixCache reduces over (attention-CP, then
+    attention-TP, else the DP rank's TP group). They build the same host pools,
+    so each calls this once per Mamba pool.
+    """
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return value
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        groups = [
+            group
+            for group in (parallel.attn_cp_group, parallel.attn_tp_group)
+            if group.world_size > 1
+        ]
+        if not groups:
+            # get_dp_tp_group(): one rank per cache under pure attention DP.
+            dp_tp_group = (
+                parallel.attn_tp_group
+                if parallel.attn_dp_enabled
+                else parallel.tp_group
+            )
+            if dp_tp_group.world_size > 1:
+                groups = [dp_tp_group]
+    except RuntimeError:
+        return value
+    tensor = torch.tensor(value, dtype=torch.int64)
+    for group in groups:
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+        )
+    return int(tensor.item())
+
+
+def _resize(pool: MambaPoolHost, page_num: int) -> None:
+    pool.page_num = page_num
+    pool.size = page_num * pool.page_size
+
+
+def _fits(pool: MambaPoolHost, page_num: int) -> bool:
+    _resize(pool, page_num)
+    allocation_bytes, available_bytes = base.host_memory_preflight(
+        pool.get_mapping_lengths(), pool.allocator, pool._buffer_device, book=False
+    )
+    return allocation_bytes <= available_bytes
+
+
+def _largest_fitting_page_num(pool: MambaPoolHost) -> int:
+    """Most pages, up to the requested count, this rank's budget can hold (1 if
+    none fit; the caller's booking then fails). Probes without booking, and
+    binary-searches because hugepage rounding makes the size non-linear."""
+    requested = pool.page_num
+    if _fits(pool, requested):
+        return requested
+    low, high = 1, requested  # page counts below high may fit; high does not.
+    while high - low > 1:
+        middle = (low + high) // 2
+        if _fits(pool, middle):
+            low = middle
+        else:
+            high = middle
+    return low
+
+
+def clamp_mamba_pool(pool: MambaPoolHost, host_size: float) -> None:
     """On gfx950 a ratio-sized Mamba host pool that does not fit takes what the
-    pinnable budget left rather than failing: shrink it to ``available_bytes`` and
-    return its new preflight. Any other pool's preflight is returned unchanged."""
-    if not (
-        is_gfx95_supported() and allocation_bytes > available_bytes and host_size <= 0
-    ):
-        return allocation_bytes, available_bytes
-    page_bytes = pool.size_per_token * pool.page_size
-    pool.page_num = max(available_bytes // page_bytes, 1)
-    pool.size = pool.page_num * pool.page_size
-    logger.warning(
-        "HiCache Mamba host pool clamped to %d state slots (%.2f GB): "
-        "%.2f GB requested by the host-to-device ratio, %.2f GB available.",
-        pool.size,
-        pool.size * pool.size_per_token / 1e9,
-        allocation_bytes / 1e9,
-        available_bytes / 1e9,
-    )
-    return base.host_memory_preflight(
-        pool.get_mapping_lengths(),
-        pool.allocator,
-        pool._buffer_device,
-    )
+    pinnable budget leaves rather than failing. Every rank sharing the radix
+    cache takes the smallest fitting size, since they must expose the same
+    capacity. Only resizes the pool; the caller books it once afterwards."""
+    if not (is_gfx95_supported() and host_size <= 0):
+        return
+    requested = pool.page_num
+    # The collective runs on every rank: whether a rank fits is rank-local.
+    page_num = _sync_cache_group_min(_largest_fitting_page_num(pool))
+    _resize(pool, page_num)
+    if page_num < requested:
+        logger.warning(
+            "HiCache Mamba host pool clamped to %d state slots (%.2f GB) from the "
+            "%d the host-to-device ratio requested: the smallest pinnable budget "
+            "among the ranks sharing this cache.",
+            pool.size,
+            pool.size * pool.size_per_token / 1e9,
+            requested * pool.page_size,
+        )
