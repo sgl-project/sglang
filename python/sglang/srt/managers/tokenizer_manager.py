@@ -654,22 +654,41 @@ def _scheduler_time_stats(
 _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 
 
-# Grace period from ShutdownReq to SIGKILL for each scheduler.
-_SCHEDULER_EXIT_TIMEOUT_SECS = 15
+def scheduler_exit_timeout() -> float:
+    """Bound scheduler cleanup after the request drain, including RDMA teardown."""
+    setting = envs.SGLANG_SCHEDULER_EXIT_TIMEOUT
+    try:
+        timeout = setting.get()
+        if timeout is not None and 0 < timeout < float("inf"):
+            return timeout
+    except ValueError:
+        # An invalid override must not prevent process teardown.
+        pass
+    logger.warning(
+        "SGLANG_SCHEDULER_EXIT_TIMEOUT must be positive and finite. Using %.1fs.",
+        setting.default,
+    )
+    return setting.default
 
 
 def wait_for_schedulers_to_exit() -> None:
-    deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
+    timeout = scheduler_exit_timeout()
+    start = time.monotonic()
+    deadline = start + timeout
     while time.monotonic() < deadline and collect_scheduler_processes():
         time.sleep(0.1)
     stragglers = [proc.pid for proc in collect_scheduler_processes()]
+    elapsed = time.monotonic() - start
     if stragglers:
-        # SIGKILL here lands mid-release,
-        # which is how GPU memory survives a shutdown. Name the pids.
         logger.warning(
-            f"Schedulers still alive {_SCHEDULER_EXIT_TIMEOUT_SECS}s after "
-            f"ShutdownReq, killing them before they released: {stragglers}"
+            "Schedulers still alive %.1fs after ShutdownReq. Killing %s before "
+            "resource release finished. Check SGLANG_SCHEDULER_EXIT_TIMEOUT "
+            "and the container termination grace period.",
+            elapsed,
+            stragglers,
         )
+    else:
+        logger.info("Schedulers exited after %.1fs.", elapsed)
 
 
 def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:

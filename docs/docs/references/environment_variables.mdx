@@ -274,6 +274,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_DETECT_SLOW_RANK` | Detect and report ranks that fall behind during collective ops. | `false` |
 | `SGLANG_ENABLE_RANK_CONSENSUS_CHECKER` | Check for PP/TP-rank divergence.  Kill the server when divergence occurs.  Helpful for trouble-shooting server hangs issues. | `False` |
 | `SGLANG_FORCE_SHUTDOWN` | Force an immediate process-group shutdown on exit. | `false` |
+| `SGLANG_SCHEDULER_EXIT_TIMEOUT` | Seconds to allow schedulers to release resources after draining requests. Increase this for large pinned host pools or RDMA registrations. The container termination grace period must also cover draining and final process teardown. Invalid, nonpositive and nonfinite values fall back to 15 seconds. | `15.0` |
 | `SGLANG_PYSPY_DUMP_BEFORE_CRASH` | Capture a py-spy stack dump of all processes before crashing. | `true` |
 | `SGLANG_CUDA_COREDUMP` | Enable CUDA coredump generation (auto-injects the required `CUDA_*` env vars). | `false` |
 | `SGLANG_CUDA_COREDUMP_DIR` | Directory for CUDA coredumps. If unset, resolves to `RUNNER_TEMP` in CI, else `/tmp`. | Not set |

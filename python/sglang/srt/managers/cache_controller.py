@@ -705,8 +705,10 @@ class HiCacheController:
         Requirement: no in-flight requests. This call is expected to run on the scheduler
         thread (control path), not concurrently with prefetch/backup.
         """
-        if self.enable_storage:
-            raise RuntimeError("Storage backend already attached.")
+        if self.enable_storage or self.storage_backend is not None:
+            raise RuntimeError(
+                "Storage backend already attached or cleanup incomplete. Detach first."
+            )
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -869,36 +871,19 @@ class HiCacheController:
             self.storage_stop_event.clear()
             self._start_storage_threads()
         except Exception:
-            # Best-effort cleanup for partial init.
+            # On a failed registration, stop workers before closing the backend.
+            # Keep it reachable if cleanup fails so detach can retry.
             try:
-                self._stop_storage_threads()
+                HiCacheController.detach_storage_backend(self)
             except Exception:
-                pass
-            self._destroy_sync_groups(self.prefetch_hits_sync_groups)
-            self._destroy_sync_groups(self.prefetch_completion_sync_groups)
-            self.prefetch_hits_sync_groups = []
-            self.prefetch_completion_sync_groups = []
-            try:
-                if (
-                    hasattr(self, "storage_backend")
-                    and self.storage_backend is not None
-                ):
-                    if hasattr(self.storage_backend, "close"):
-                        self.storage_backend.close()
-            except Exception:
-                pass
-            self.storage_backend = None
-            self.storage_backend_type = None
-            self.enable_storage = False
-            self.page_get_func = self._generic_page_get
-            self.page_set_func = self._generic_page_set
+                logger.exception("Failed to roll back the storage backend attach.")
             raise
 
     def detach_storage_backend(self):
         """Detach (disable) storage backend at runtime.
 
         Requirement: no in-flight requests. This will stop storage threads and release
-        the backend instance (best-effort close).
+        the backend instance. A failed close leaves the backend available for retry.
         """
         # Idempotent cleanup: even if `enable_storage` is already False,
         # we may still have leftover resources (threads/backend/process group) from a
@@ -921,20 +906,14 @@ class HiCacheController:
         self.prefetch_hits_sync_groups = []
         self.prefetch_completion_sync_groups = []
 
-        # Best-effort close (some backends rely on GC/destructor).
-        try:
-            if (
-                hasattr(self, "storage_backend")
-                and self.storage_backend is not None
-                and hasattr(self.storage_backend, "close")
-            ):
-                self.storage_backend.close()
-        except Exception:
-            logger.exception("Failed to close storage backend cleanly.")
+        # A partial close can have unregistered some of the host buffers.
+        # Disable new IO but keep ownership of the backend until close succeeds.
+        self.enable_storage = False
+        if self.storage_backend is not None and hasattr(self.storage_backend, "close"):
+            self.storage_backend.close()
 
         self.storage_backend = None
         self.storage_backend_type = None
-        self.enable_storage = False
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
         # Now it's safe to clear the stop event for future re-attach.

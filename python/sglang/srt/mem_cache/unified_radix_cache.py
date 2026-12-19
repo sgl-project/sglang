@@ -831,18 +831,25 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
-        # Storage workers can still read host buffers after requests finish.
-        # If a worker cannot stop, retain the buffers instead of freeing them.
-        if self.cache_controller is not None:
-            self.cache_controller._stop_storage_threads()
-        if self.linker is not None:
-            self.linker.close()
+        # In-flight copies may still use a segment mapped by the storage client.
         if self.host_pool_group is not None:
-            # Restore and backup copies still in flight use the host buffers.
             for finish_event, _ in self._pending_restore_backups:
                 finish_event.synchronize()
             for event in self._backup_copy_events:
                 event.synchronize()
+
+        if self.cache_controller is not None:
+            if self.cache_controller.storage_backend is None:
+                self.cache_controller._stop_storage_threads()
+            else:
+                # The scheduler frees its pools before atexit. Stop workers
+                # and release registrations now, keeping the pools on failure.
+                success, message = self._storage_attachment.detach(shutdown=True)
+                if not success:
+                    raise RuntimeError(message)
+        if self.linker is not None:
+            self.linker.close()
+        if self.host_pool_group is not None:
             self.host_pool_group.destroy()
 
     @rank_consensus(
