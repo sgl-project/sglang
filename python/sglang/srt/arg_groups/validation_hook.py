@@ -8,6 +8,7 @@ import logging
 import os
 from typing import Any, Collection, Dict, List, Optional
 
+from sglang.srt.activation_monitors.validation import validate_configuration
 from sglang.srt.arg_groups.arg_utils import (
     _field_default,
     _field_to_cli_name,
@@ -439,6 +440,20 @@ def check_server_args(server_args: Any):
                 pp_size=cfg.pp_size,
             ),
         )
+
+    if cfg.activation_monitors is not None:
+        validate_configuration(cfg)
+
+    if (
+        cfg.activation_monitor_sidecar_probes
+        or cfg.activation_monitor_sidecar_endpoint is not None
+        or cfg.activation_monitor_sidecar_input_scores
+    ):
+        from sglang.srt.activation_monitors.sidecar_binding import (
+            validate_configuration as validate_sidecar_configuration,
+        )
+
+        validate_sidecar_configuration(cfg)
 
     assert not (cfg.disable_cuda_graph_padding and cfg.enable_torch_compile), (
         "--disable-cuda-graph-padding is incompatible with --enable-torch-compile. "

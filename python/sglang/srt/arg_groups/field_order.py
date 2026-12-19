@@ -614,5 +614,11 @@ POSITIONAL_FIELD_ORDER = (
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
     "metrics_server_port",
+    "activation_monitors",
+    "activation_monitor_sidecar_endpoint",
+    "activation_monitor_sidecar_probes",
+    "activation_monitor_sidecar_queue_bytes",
+    "activation_monitor_sidecar_input_scores",
+    "activation_monitor_score_owner",
 )
 # fmt: on

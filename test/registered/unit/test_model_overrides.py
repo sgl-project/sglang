@@ -317,6 +317,8 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "hicache_host_memory_mode",
                     "hicache_size",
                     "shared_experts_tp_size",
+                    "sidecar_args",
+                    "activation_monitor_score_owner",
                 }
             ),
         )

@@ -122,6 +122,7 @@ class _StreamedReq(FakeReq):
         self.return_routed_experts = False
         self.return_indexer_topk = False
         self.return_sampling_mask = False
+        self.return_activation_monitors = False
 
     def finished(self):
         return self._finished
@@ -265,7 +266,9 @@ def build_rust_frame_metadata_fixture() -> dict:
         with patch(
             "sglang.srt.managers.scheduler_components.output_streamer.get_observability",
             return_value=SimpleNamespace(
-                enable_metrics=False, enable_request_time_stats_logging=False
+                enable_metrics=False,
+                enable_request_time_stats_logging=False,
+                activation_monitors=None,
             ),
         ):
             streamer = SchedulerOutputStreamer(
@@ -426,7 +429,9 @@ def build_rust_frame_metadata_fixture() -> dict:
             patch(
                 f"{streamer_module}.get_observability",
                 return_value=SimpleNamespace(
-                    enable_request_time_stats_logging=False, enable_metrics=True
+                    enable_request_time_stats_logging=False,
+                    enable_metrics=True,
+                    activation_monitors=None,
                 ),
             ),
             patch(

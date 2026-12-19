@@ -12,7 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -135,6 +136,40 @@ def _assert_pages_equal(host_ref, device_ref, host_pages, device_pages) -> None:
         )
 
 
+def _bind_origin_history(pool, slots):
+    from sglang.srt.activation_monitors import sidecar_binding
+    from sglang.srt.activation_monitors.base import MonitorAllocation
+    from sglang.srt.runtime_context import get_context
+
+    # Only history reads are under test. No checkpoint, network or TP peers.
+    config = Mock(
+        spec=sidecar_binding.ProbeCheckpoint, tap_ids=(), pool_window=3, window_size=0
+    )
+    projector = SimpleNamespace(config=config, output_width=1, dtype=torch.float32)
+    model = SimpleNamespace(
+        model_path="test",
+        hf_config=SimpleNamespace(),
+        dtype=pool.dtype,
+        quantization=None,
+    )
+    allocation = MonitorAllocation(max_rows=1, device=slots.device, tap_specs={})
+    with (
+        get_context().override_server_args(),
+        get_context().parallel.override(
+            tp_group=SimpleNamespace(broadcast_object=lambda value: value)
+        ),
+        patch.object(
+            sidecar_binding.SidecarBinding,
+            "_build_projectors",
+            return_value=(("test", projector),),
+        ),
+        patch.object(sidecar_binding, "Publisher"),
+    ):
+        binding = sidecar_binding.SidecarBinding(allocation, model, revision=None)
+        binding.bind_cache(pool, SimpleNamespace(req_to_token=slots.view(1, -1)))
+    return binding
+
+
 @pytest.mark.parametrize(
     "layout,io_backend",
     [
@@ -161,6 +196,7 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
     head_num = 2  # Exercise the head dimension in page_head's permutation.
     pool = MHATokenToKVPool(
@@ -174,9 +210,11 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
         enable_memory_saver=False,
         enable_kv_cache_copy=True,
     )
-    origins = torch.arange((pool.size + PAGE_SIZE) * 2, device=DEVICE).reshape(-1, 2)
+    dst = _token_indices_for_pages(torch.tensor([2, 4]))
+    binding = _bind_origin_history(pool, dst[:2])
+    origins = pool.token_origins
+    origins.copy_(torch.arange(origins.numel(), device=DEVICE).view_as(origins))
     origins[0].zero_()
-    pool.token_origins = origins
     host = _registered_host_pool(
         MHATokenToKVPoolHost,
         buffer_info=pool.get_device_pool_infos()[0].buffer_info,
@@ -224,7 +262,6 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
         # A different computation can have valid origins at the same token slots.
         origins[:, 0].add_(1_000_000)
         origins[0].zero_()
-        dst = _token_indices_for_pages(torch.tensor([2, 4]))
         load_dst = dst.cpu() if io_backend == "direct" else dst
         stale_src, stale_dst = origins[src].clone(), origins[dst].clone()
         # Negative control: restoring KV alone must leave detectable stale origins.
@@ -244,6 +281,13 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
         pool.register_layer_transfer_counter(counter)
         counter.set_consumer(counter.update_producer())
         observed = torch.empty_like(expected)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            input_ids=torch.tensor([7], device=DEVICE),
+            req_pool_indices=torch.tensor([0], device=DEVICE),
+            seq_lens=torch.tensor([3], device=DEVICE),
+            extend_seq_lens=torch.tensor([1], device=DEVICE),
+        )
         consumer = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         consumer.wait_stream(torch.cuda.current_stream())
@@ -257,9 +301,10 @@ def test_kv_origins_follow_host_backup_and_restore(layout, io_backend):
                 counter.events[counter.producer_index].complete(layer)
         try:
             with torch.cuda.stream(consumer):
-                pool.layer_transfer_counter.wait_until(0)
+                binding.prepare(batch)
                 torch.index_select(origins, 0, dst, out=observed)
             consumer.synchronize()
+            torch.testing.assert_close(binding.history[0], expected[:2], rtol=0, atol=0)
             assert torch.equal(observed, expected)
         finally:
             stream.synchronize()

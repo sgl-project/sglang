@@ -307,6 +307,17 @@ def handle_grpc_args(server_args: Any):
             raise ValueError("--sidecar must not be empty.")
         if cfg.grpc_port is None:
             raise ValueError("--sidecar requires --grpc-port or SGLANG_GRPC_PORT.")
+    if cfg.sidecar == "sglang_activation_monitor_sidecar":
+        from sglang_activation_monitor_sidecar.__main__ import resolve_launch_routing
+
+        owner, sidecar_args = resolve_launch_routing(cfg.sidecar_args or [])
+        if owner is not None:
+            declare_resolution(
+                server_args,
+                "_handle_grpc_args",
+                activation_monitor_score_owner=owner,
+                sidecar_args=sidecar_args,
+            )
     # Native gRPC is incompatible with launch paths it doesn't wire into.
     if cfg.grpc_port is not None:
         if cfg.use_ray:

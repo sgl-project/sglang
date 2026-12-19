@@ -49,6 +49,7 @@ class RequestRetirer:
         sampling_params_pool: SamplingParamsPool,
         send_abort_output: Callable[[AbortReq, Req], None],
         stream_output: Callable[..., None],
+        on_sidecar_lifecycle: Optional[Callable[..., None]] = None,
     ):
         self.tree_cache = tree_cache
         self.beam_coordinator = beam_coordinator
@@ -57,6 +58,7 @@ class RequestRetirer:
         self.sampling_params_pool = sampling_params_pool
         self.send_abort_output = send_abort_output
         self.stream_output = stream_output
+        self.on_sidecar_lifecycle = on_sidecar_lifecycle
         # Called once per ended request; gamma-Ada records its latency.
         self.release_observer: Optional[Callable[[Req], None]] = None
 
@@ -79,6 +81,8 @@ class RequestRetirer:
             make_abort_req(req, finished_reason=finished_reason), req
         )
         self.release(req, checkpoint=checkpoint)
+        if self.on_sidecar_lifecycle is not None:
+            self.on_sidecar_lifecycle([req], "aborted")
 
     def retire_unadmitted(self, req: Req) -> None:
         """Finish a request rejected before it was queued. It holds no device KV,
@@ -172,6 +176,8 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+        if self.on_sidecar_lifecycle is not None:
+            self.on_sidecar_lifecycle([req], "aborted")
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.

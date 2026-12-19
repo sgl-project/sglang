@@ -52,6 +52,7 @@ import zmq
 import zmq.asyncio
 from pydantic import Discriminator, PlainValidator, StrictInt, Tag
 
+from sglang.srt.activation_monitors.output import MonitorOutputChunk
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
@@ -464,6 +465,7 @@ class GenerateReqInput:
     bidir_prefix_len: Optional[Union[List[StrictInt], StrictInt]] = field(
         default=None, kw_only=True
     )
+    return_activation_monitors: bool = field(default=False, kw_only=True)
 
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
@@ -1203,6 +1205,7 @@ class GenerateReqInput:
                 if isinstance(self.return_hidden_states, list)
                 else self.return_hidden_states
             ),
+            return_activation_monitors=self.return_activation_monitors,
             return_routed_experts=self.return_routed_experts,
             routed_experts_start_len=self.routed_experts_start_len,
             return_indexer_topk=self.return_indexer_topk,
@@ -1407,6 +1410,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     external_cache_store_start: Optional[int] = None
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
+
+    return_activation_monitors: bool = False
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2051,6 +2056,8 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
 
+    activation_monitor_output: Optional[List[Optional[MonitorOutputChunk]]] = None
+
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
@@ -2136,6 +2143,8 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    activation_monitor_output: Optional[List[Optional[MonitorOutputChunk]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

@@ -77,7 +77,13 @@ from sglang.srt.observability.req_time_stats import (
     DPControllerReqTimeStats,
     SchedulerReqTimeStats,
 )
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
+from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
+    get_parallel,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -90,6 +96,7 @@ from sglang.srt.utils.weight_versions import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.activation_monitors.output import MonitorOutputBuffer
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
@@ -380,6 +387,7 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        return_activation_monitors: bool = False,
         *,
         bidir_prefix_len: int = -1,
     ):
@@ -474,6 +482,8 @@ class Req(ReqDllmMixin):
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
         self.return_hidden_states = return_hidden_states
+        self.return_activation_monitors = return_activation_monitors
+        self.activation_monitor_output: Optional[MonitorOutputBuffer] = None
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states
         )
@@ -1583,6 +1593,7 @@ class Req(ReqDllmMixin):
         # to ensure shape consistency in KV cache.
         if self.input_embeds is not None:
             self.output_ids = array("q")
+            self.activation_monitor_output = None
             self.ignored_stop_token_len = None
             self.weight_version_events = truncate_weight_version_events(
                 self.weight_version_events, num_kept_tokens=self.send_token_offset
@@ -1677,7 +1688,7 @@ class Req(ReqDllmMixin):
         """
         # TODO: carry multimodal inputs and embeds; such requests are aborted.
         sp = self.sampling_params
-        return {
+        payload = {
             "input_ids": [int(x) for x in self.origin_input_ids]
             + [int(x) for x in self.output_ids[:-1]],
             "sampling_params": {
@@ -1707,6 +1718,15 @@ class Req(ReqDllmMixin):
             "routed_dp_rank": self.disagg_prefill_dp_rank,
             "disagg_prefill_dp_rank": self.disagg_prefill_dp_rank,
         }
+        if (
+            get_context().is_config_namespace_published("serving")
+            and get_serving().activation_monitor_score_owner is not None
+        ):
+            from sglang.srt.activation_monitors.request_id import is_reserved_rid
+
+            if is_reserved_rid(self.rid):
+                payload.pop("rid", None)
+        return payload
 
     def log_time_stats(self):
         # If overlap schedule, we schedule one decode batch ahead so this gets called twice.
