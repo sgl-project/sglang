@@ -8,7 +8,10 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.models.transformers import can_enable_torch_compile  # noqa: E402
+from sglang.srt.models.transformers import (  # noqa: E402
+    SequenceClassificationMixin,
+    can_enable_torch_compile,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -35,6 +38,28 @@ class TestCanEnableTorchCompile(CustomTestCase):
     def test_flat_dynamic_rope_disables_compile(self):
         config = _config({"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 2.0})
         self.assertFalse(can_enable_torch_compile(config))
+
+
+class _StubBase:
+    def __init__(self, *args, **kwargs):
+        self.config = SimpleNamespace(num_labels=1, pooling_type="LAST")
+        self.text_config = SimpleNamespace(hidden_size=8, num_labels=1)
+        self.ignore_unexpected_prefixes = ["classifier.", "score."]
+        self.pp_group = SimpleNamespace(is_last_rank=True)
+
+
+class _StubClassifier(SequenceClassificationMixin, _StubBase):
+    pass
+
+
+class TestSequenceClassificationMixin(CustomTestCase):
+    def test_builds_head_and_keeps_its_weights(self):
+        model = _StubClassifier()
+        self.assertEqual(model.classifier.weight.shape, (1, 8))
+        self.assertFalse(model.pooler.normalize)
+        self.assertNotIn("classifier.", model.ignore_unexpected_prefixes)
+        self.assertNotIn("score.", model.ignore_unexpected_prefixes)
+        self.assertIn("lm_head.", model.ignore_unexpected_prefixes)
 
 
 if __name__ == "__main__":
