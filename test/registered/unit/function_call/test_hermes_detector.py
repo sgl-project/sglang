@@ -136,6 +136,46 @@ class TestHermesDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Tokyo")
 
+    def test_streaming_unknown_tool_preserves_prior_state_and_trailing_call(self):
+        """Skipping an unknown tool call keeps prior indices/args and trailing calls."""
+        detector = HermesDetector()
+        chunks = [
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Beijing"}}</tool_call>',
+            '<tool_call>{"name": "unknown_tool", "arguments": {"x": 1}}</tool_call>',
+            '<tool_call>{"name": "search", "arguments": {"query": "hi"}}</tool_call>',
+        ]
+        all_calls = []
+        for chunk in chunks:
+            for result in detector.parse_streaming_segments(chunk, self.tools):
+                all_calls.extend(result.calls)
+
+        named = [(c.tool_index, c.name) for c in all_calls if c.name]
+        self.assertEqual(named, [(0, "get_weather"), (1, "search")])
+        search_params = "".join(
+            c.parameters for c in all_calls if c.tool_index == 1 and c.parameters
+        )
+        self.assertEqual(json.loads(search_params), {"query": "hi"})
+        self.assertEqual(len(detector.streamed_args_for_tool), 2)
+
+        detector_same_chunk = HermesDetector()
+        same_chunk = (
+            '<tool_call>{"name": "unknown_tool", "arguments": {"x": 1}}</tool_call>'
+            '<tool_call>{"name": "search", "arguments": {"query": "hi"}}</tool_call>'
+        )
+        trailing_calls = [
+            c
+            for result in detector_same_chunk.parse_streaming_segments(
+                same_chunk, self.tools
+            )
+            for c in result.calls
+        ]
+        self.assertEqual(
+            [(c.tool_index, c.name) for c in trailing_calls if c.name],
+            [(0, "search")],
+        )
+        trailing_params = "".join(c.parameters for c in trailing_calls if c.parameters)
+        self.assertEqual(json.loads(trailing_params), {"query": "hi"})
+
 
 if __name__ == "__main__":
     import unittest
