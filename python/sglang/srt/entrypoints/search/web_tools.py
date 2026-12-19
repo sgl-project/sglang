@@ -1,0 +1,646 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Model-agnostic built-in web_search and web_fetch tools for SGLang entrypoints."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import logging
+import re
+import uuid
+from typing import TYPE_CHECKING, Any, Callable, Literal
+from urllib.parse import urlparse
+
+import meteorjson
+import msgspec
+
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageGenericParam,
+    ChatCompletionRequest,
+    Function,
+    FunctionResponse,
+    Tool,
+    ToolCall,
+    WebSearchOptions,
+)
+from sglang.srt.entrypoints.search.base import SearchClientError
+from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.entrypoints.search.base import SearchClient
+
+logger = logging.getLogger(__name__)
+
+BUILTIN_WEB_SEARCH_NAME = "web_search"
+BUILTIN_WEB_FETCH_NAME = "web_fetch"
+MAX_FETCH_CHARS = 12_000
+MAX_SNIPPET_CHARS = 1_000
+
+_CONTEXT_SIZE_TO_NUM_RESULTS = {"low": 5, "medium": 10, "high": 20}
+
+MISSING_BACKEND_ERROR = (
+    "Built-in web search is not available on this server: set "
+    "SGLANG_WEB_SEARCH_PROVIDER (or a provider API key) to enable it."
+)
+
+MISSING_TOOL_PARSER_ERROR = (
+    "Built-in web_search requires --tool-call-parser to be configured on the "
+    "SGLang server."
+)
+
+
+class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Names and filters for one request's server-executed web tools."""
+
+    search_tool_name: str = BUILTIN_WEB_SEARCH_NAME
+    fetch_tool_name: str = BUILTIN_WEB_FETCH_NAME
+    allowed_domains: list[str] | None = None
+    blocked_domains: list[str] | None = None
+    location: str | dict[str, Any] | None = None
+    num_results: int | None = None
+
+    @property
+    def max_calls(self) -> int:
+        return max(1, envs.SGLANG_WEB_SEARCH_MAX_CALLS.get())
+
+    def kind_for_name(self, name: str | None) -> Literal["search", "fetch"] | None:
+        if name == self.search_tool_name:
+            return "search"
+        if name == self.fetch_tool_name:
+            return "fetch"
+        return None
+
+    def name_can_grow_into_builtin(self, partial_name: str) -> bool:
+        return self.search_tool_name.startswith(
+            partial_name
+        ) or self.fetch_tool_name.startswith(partial_name)
+
+
+class WebToolBudget(msgspec.Struct):
+    """Per-request counter capping server-executed web tool calls."""
+
+    total_used: int = 0
+
+    def consume(self) -> None:
+        self.total_used += 1
+
+    def exhausted(self, config: WebToolConfig) -> bool:
+        return self.total_used >= config.max_calls
+
+
+class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
+    """Outcome of one server-executed web_search or web_fetch call."""
+
+    call_id: str
+    formatted_output: str
+    results: list[dict[str, Any]] = []
+    error: str | None = None
+
+
+class WebToolSession(msgspec.Struct, frozen=True, kw_only=True):
+    """Built-in web tool state a chat request carries from routing to execution."""
+
+    config: WebToolConfig
+    user_tools: list[Tool]
+    builtin_tools: list[Tool]
+    # Every tool the caller can answer, message-scoped ones included, while
+    # ``user_tools`` holds only the top-level ones the prompt renders itself.
+    client_tool_names: set[str]
+    # internal turns always ask for usage; the caller may not have
+    client_include_usage: bool
+    continuous_usage_stats: bool = False
+
+
+def _pick_non_colliding_name(preferred: str, taken_names: set[str]) -> str:
+    if preferred not in taken_names:
+        return preferred
+    candidate = f"__sglang_{preferred}"
+    suffix = 1
+    while candidate in taken_names:
+        suffix += 1
+        candidate = f"__sglang_{preferred}_{suffix}"
+    return candidate
+
+
+def _domain_matches(host: str, rules: list[str]) -> bool:
+    """``host`` is already lowercased and root-dot-stripped by the caller."""
+    for rule in rules:
+        rule = rule.lower().strip().lstrip(".").rstrip(".")
+        if rule and (host == rule or host.endswith("." + rule)):
+            return True
+    return False
+
+
+def _check_url_policy(
+    url: str,
+    allowed_domains: list[str] | None,
+    blocked_domains: list[str] | None,
+) -> str | None:
+    try:
+        parsed = urlparse(url)
+        # .hostname and .port each re-parse the netloc, so each raises on its own
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return f"URL {url!r} is not a parseable URL."
+    if (parsed.scheme or "").lower() not in ("http", "https") or not host:
+        return f"URL {url!r} must be a valid http(s) URL."
+    if port == 0:
+        return f"URL {url!r} has no reachable port."
+    if parsed.username is not None or parsed.password is not None:
+        return f"URL {url!r} must not carry credentials."
+    try:
+        is_public = ipaddress.ip_address(host).is_global
+    except ValueError:
+        # A name resolves on the backend's network, so only an IP literal is judged.
+        is_public = True
+    if not is_public:
+        return f"URL {url!r} must name a public host."
+    if allowed_domains and not _domain_matches(host, allowed_domains):
+        return f"URL {url!r} is not in allowed_domains."
+    if blocked_domains and _domain_matches(host, blocked_domains):
+        return f"URL {url!r} is blocked by blocked_domains."
+    return None
+
+
+def collect_existing_tool_names(request: ChatCompletionRequest) -> set[str]:
+    """Tool names the request already declares, top-level and message-scoped."""
+    names = {tool.function.name for tool in request.tools or []}
+    for message in request.messages:
+        if isinstance(message, ChatCompletionMessageGenericParam):
+            names.update(tool.function.name for tool in message.tools or [])
+    return names
+
+
+def extract_chat_web_tool_config(
+    web_search_options: WebSearchOptions,
+    existing_names: set[str],
+) -> WebToolConfig:
+    """Build a WebToolConfig from Chat Completions ``web_search_options``."""
+    location = web_search_options.user_location
+    if isinstance(location, dict) and isinstance(location.get("approximate"), dict):
+        location = location["approximate"]
+    taken = set(existing_names)
+    search_name = _pick_non_colliding_name(BUILTIN_WEB_SEARCH_NAME, taken)
+    taken.add(search_name)
+    return WebToolConfig(
+        search_tool_name=search_name,
+        fetch_tool_name=_pick_non_colliding_name(BUILTIN_WEB_FETCH_NAME, taken),
+        # Kept as given: an allowlist of junk matches no host, which blocks
+        # every fetch rather than quietly widening what the caller allowed.
+        allowed_domains=web_search_options.allowed_domains or None,
+        blocked_domains=web_search_options.blocked_domains or None,
+        location=location,
+        num_results=_CONTEXT_SIZE_TO_NUM_RESULTS.get(
+            web_search_options.search_context_size
+        ),
+    )
+
+
+def build_builtin_chat_tools(config: WebToolConfig) -> list[Tool]:
+    """Synthesize OpenAI-format Tool schemas for the built-in web tools."""
+
+    def tool(name: str, description: str, argument: str, doc: str) -> Tool:
+        return Tool(
+            type="function",
+            function=Function(
+                name=name,
+                description=description,
+                parameters={
+                    "type": "object",
+                    "properties": {argument: {"type": "string", "description": doc}},
+                    "required": [argument],
+                    "additionalProperties": False,
+                },
+            ),
+        )
+
+    return [
+        tool(
+            config.search_tool_name,
+            "Search the live web and return ranked titles, URLs, and text snippets.",
+            "query",
+            "The web search query.",
+        ),
+        tool(
+            config.fetch_tool_name,
+            "Fetch and read the text contents of a web page by URL.",
+            "url",
+            "The full http(s) URL to fetch.",
+        ),
+    ]
+
+
+def split_web_tool_calls(
+    config: WebToolConfig,
+    tool_calls: list[ToolCall],
+) -> tuple[list[ToolCall], list[ToolCall]]:
+    """Partition parsed ToolCall objects into (builtin_calls, client_calls)."""
+    is_builtin = [
+        config.kind_for_name(call.function.name) is not None for call in tool_calls
+    ]
+    return (
+        [call for call, builtin in zip(tool_calls, is_builtin) if builtin],
+        [call for call, builtin in zip(tool_calls, is_builtin) if not builtin],
+    )
+
+
+class _StreamedCall(msgspec.Struct):
+    """One accumulating tool call, with the frames held until it is judged."""
+
+    id: str | None = None
+    name: str = ""
+    arguments: str = ""
+    frames: list[dict[str, Any]] = []
+    internal: list[dict[str, Any]] = []
+    # None until the name can no longer grow into a built-in one.
+    is_builtin: bool | None = None
+
+
+class WebToolCallStreamFilter:
+    """Split a turn's streamed tool-call deltas into client and built-in calls.
+
+    A name arrives in pieces, so a delta is held until the name it accumulates
+    can no longer grow into a built-in one; frames are then released in source
+    order with the caller's own calls renumbered from 0 over the hidden ones.
+    ``visible_call_id(position, name)`` renames a released call whose id counts
+    the hidden ones, as the Kimi-K2 ``functions.<name>:<idx>`` ids do.
+    """
+
+    def __init__(
+        self,
+        config: WebToolConfig,
+        client_tool_names: set[str],
+        *,
+        visible_call_id: Callable[[int, str], str] | None = None,
+    ):
+        self._config = config
+        self._client_tool_names = client_tool_names
+        self._visible_call_id = visible_call_id
+        self._calls: dict[int, _StreamedCall] = {}
+        self._client_indices: dict[int, int] = {}
+
+    def feed(
+        self,
+        tool_call_deltas: list[dict[str, Any]],
+        *,
+        internal_content: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Accumulate one chunk's deltas, returning the client-visible frames.
+
+        ``internal_content`` is token provenance that travels with the deltas
+        it describes, so a hidden call takes its own out of sight.
+        """
+        if internal_content and tool_call_deltas:
+            # One chunk opens at most one call, so its tokens belong to the
+            # first delta it carries.
+            first = self._call(tool_call_deltas[0])
+            first.internal.extend(internal_content)
+        for delta in tool_call_deltas:
+            call = self._call(delta)
+            if delta.get("id"):
+                call.id = delta["id"]
+            function = delta.get("function") or {}
+            call.name += function.get("name") or ""
+            call.arguments += function.get("arguments") or ""
+            call.frames.append(delta)
+            # arguments end the name
+            if call.is_builtin is None and (
+                function.get("arguments")
+                or not self._config.name_can_grow_into_builtin(call.name)
+            ):
+                call.is_builtin = self._config.kind_for_name(call.name) is not None
+        return self._release()
+
+    def flush(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Release calls no argument delta ever closed; an undeclared name
+        still a prefix of a built-in one is an unfinished internal call."""
+        for call in self._calls.values():
+            if call.is_builtin is None:
+                call.is_builtin = call.name not in self._client_tool_names and (
+                    not call.name or self._config.name_can_grow_into_builtin(call.name)
+                )
+        return self._release()
+
+    def builtin_calls(self) -> list[tuple[str, str, str]]:
+        """``(call_id, tool_name, raw_arguments)`` per runnable built-in call;
+        a name the model never finished is hidden but never run."""
+        return [
+            (call.id or f"call_{uuid.uuid4().hex[:24]}", call.name, call.arguments)
+            for _, call in sorted(self._calls.items())
+            if self._config.kind_for_name(call.name) is not None
+        ]
+
+    def has_client_calls(self) -> bool:
+        return any(call.is_builtin is False for call in self._calls.values())
+
+    def _call(self, delta: dict[str, Any]) -> _StreamedCall:
+        return self._calls.setdefault(delta.get("index", 0), _StreamedCall())
+
+    def _release(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        visible: list[dict[str, Any]] = []
+        internal: list[dict[str, Any]] = []
+        for index, call in sorted(self._calls.items()):
+            if call.is_builtin is None:
+                break
+            if not call.is_builtin:
+                visible.extend(
+                    self._renumber(index, call, frame) for frame in call.frames
+                )
+                internal.extend(call.internal)
+            call.frames = []
+            call.internal = []
+        return visible, internal or None
+
+    def _renumber(
+        self, index: int, call: _StreamedCall, delta: dict[str, Any]
+    ) -> dict[str, Any]:
+        if index not in self._client_indices:
+            self._client_indices[index] = len(self._client_indices)
+        position = self._client_indices[index]
+        renumbered = {**delta, "index": position}
+        if delta.get("id") and self._visible_call_id is not None:
+            renumbered["id"] = self._visible_call_id(position, call.name)
+        return renumbered
+
+
+def _replayable_arguments(raw_arguments: str) -> str:
+    """``raw_arguments`` if a chat template can render it, else an empty object.
+
+    The renderers reject arguments that are not a JSON object; replaying those
+    would fail the next turn instead of letting the model read the tool error.
+    """
+    try:
+        _parse_tool_arguments(raw_arguments)
+    except Exception:
+        return "{}"
+    return raw_arguments or "{}"
+
+
+def append_web_tool_turn(
+    messages: list[Any],
+    *,
+    content: str | None,
+    reasoning_content: str | None,
+    builtin_calls: list[tuple[str, str, str]],
+    executions: list[WebToolExecution],
+) -> None:
+    """Append the assistant + tool messages the next turn renders.
+
+    ``reasoning_content`` is replayed as given: an empty string is what a
+    preserved-reasoning template (Kimi-K2) requires back as a string.
+    """
+    messages.append(
+        ChatCompletionMessageGenericParam(
+            role="assistant",
+            content=content or None,
+            reasoning_content=reasoning_content,
+            tool_calls=[
+                ToolCall(
+                    id=call_id,
+                    type="function",
+                    function=FunctionResponse(
+                        name=name, arguments=_replayable_arguments(arguments)
+                    ),
+                )
+                for call_id, name, arguments in builtin_calls
+            ],
+        )
+    )
+    for execution in executions:
+        messages.append(
+            ChatCompletionMessageGenericParam(
+                role="tool",
+                tool_call_id=execution.call_id,
+                content=execution.formatted_output,
+            )
+        )
+
+
+def _truncate(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def _format_search_output(query: str, results: list[dict[str, Any]]) -> str:
+    if not results:
+        return f"Search results for: {query}\nNo results found."
+    lines = [f"Search results for: {query}"]
+    for position, item in enumerate(results, start=1):
+        highlights = [str(h) for h in item.get("highlights") or [] if h]
+        snippet = "\n".join(highlights) or str(
+            item.get("summary") or item.get("text") or ""
+        )
+        lines.append(f"\n[{position}] {item.get('title') or '(untitled)'}")
+        if item.get("url"):
+            lines.append(f"URL: {item['url']}")
+        if snippet:
+            lines.append(f"Snippet: {_truncate(snippet, MAX_SNIPPET_CHARS)}")
+    return "\n".join(lines)
+
+
+def _format_fetch_output(url: str, page: dict[str, Any] | None) -> str:
+    if not page:
+        return f"No page contents returned for {url}."
+    final_url = page.get("final_url") or page.get("url") or url
+    text = _truncate(str(page.get("text") or ""), MAX_FETCH_CHARS)
+    return f"Page: {page.get('title') or '(untitled)'}\nURL: {final_url}\n\n{text}"
+
+
+def _parse_tool_arguments(raw_arguments: str) -> dict[str, Any]:
+    stripped = raw_arguments.strip()
+    if not stripped:
+        return {}
+    parsed = meteorjson.loads(stripped)
+    if not isinstance(parsed, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    return parsed
+
+
+def _exception_message(exc: BaseException) -> str:
+    """TimeoutError and friends stringify to ``""``."""
+    return str(exc) or type(exc).__name__
+
+
+def _failed(call_id: str, message: str) -> WebToolExecution:
+    return WebToolExecution(call_id=call_id, formatted_output=message, error=message)
+
+
+def _failed_backend_call(
+    call_id: str, tool: str, exc: BaseException
+) -> WebToolExecution:
+    """An error body quotes the request, and a page URL can carry a signed
+    query, so only the exception type and status reach the log."""
+    detail = type(exc).__name__
+    if isinstance(exc, SearchClientError) and exc.status_code:
+        detail = f"{detail} (HTTP {exc.status_code})"
+    logger.warning("Web tool call %s (%s) failed: %s", call_id, tool, detail)
+    return _failed(call_id, f"{tool} failed: {_exception_message(exc)}")
+
+
+async def _execute_search(
+    backend: SearchClient, call_id: str, args: dict[str, Any], config: WebToolConfig
+) -> WebToolExecution:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return _failed(call_id, "web_search requires a non-empty 'query' argument.")
+    try:
+        data = await backend.search(
+            query,
+            num_results=config.num_results,
+            domains=config.allowed_domains,
+            exclude_domains=config.blocked_domains,
+            location=config.location,
+        )
+    except Exception as exc:
+        return _failed_backend_call(call_id, "web_search", exc)
+
+    results = list(data.get("results") or [])
+    if config.allowed_domains or config.blocked_domains:
+        results = [
+            result
+            for result in results
+            if _check_url_policy(
+                str(result.get("url") or ""),
+                config.allowed_domains,
+                config.blocked_domains,
+            )
+            is None
+        ]
+    return WebToolExecution(
+        call_id=call_id,
+        formatted_output=_format_search_output(query, results),
+        results=results,
+    )
+
+
+async def _execute_fetch(
+    backend: SearchClient, call_id: str, args: dict[str, Any], config: WebToolConfig
+) -> WebToolExecution:
+    url = str(args.get("url") or "").strip()
+    if not url:
+        return _failed(call_id, "web_fetch requires a non-empty 'url' argument.")
+    policy_error = _check_url_policy(
+        url, config.allowed_domains, config.blocked_domains
+    )
+    if policy_error:
+        return _failed(call_id, policy_error)
+    try:
+        data = await backend.contents([url])
+    except Exception as exc:
+        return _failed_backend_call(call_id, "web_fetch", exc)
+
+    results = list(data.get("results") or [])
+    if not results:
+        return WebToolExecution(
+            call_id=call_id, formatted_output=_format_fetch_output(url, None)
+        )
+    page = dict(results[0])
+    redirect_error = _check_url_policy(
+        str(page.get("final_url") or page.get("url") or url),
+        config.allowed_domains,
+        config.blocked_domains,
+    )
+    if redirect_error:
+        return _failed(call_id, redirect_error)
+    # a page the backend could not read carries ``error`` and no text; the
+    # value may be an empty string, which is still a failure
+    page_error = page.get("error")
+    if page_error is not None:
+        return _failed(call_id, f"web_fetch failed: {page_error or 'unknown error'}")
+    if page.get("text"):
+        page["text"] = _truncate(str(page["text"]), MAX_FETCH_CHARS)
+    return WebToolExecution(
+        call_id=call_id,
+        formatted_output=_format_fetch_output(url, page),
+        results=[page],
+    )
+
+
+async def execute_web_tool_calls(
+    backend: SearchClient,
+    calls: list[tuple[str, str, str]],
+    config: WebToolConfig,
+    *,
+    budget: WebToolBudget | None = None,
+) -> list[WebToolExecution]:
+    """Run built-in web calls concurrently, refusing the ones over budget."""
+
+    async def run(call_id: str, tool_name: str, raw_arguments: str) -> WebToolExecution:
+        try:
+            args = _parse_tool_arguments(raw_arguments)
+        except Exception as exc:
+            return _failed(
+                call_id,
+                f"Invalid tool arguments for {tool_name}: {_exception_message(exc)}",
+            )
+        if config.kind_for_name(tool_name) == "search":
+            return await _execute_search(backend, call_id, args, config)
+        return await _execute_fetch(backend, call_id, args, config)
+
+    results: list[WebToolExecution | None] = [None] * len(calls)
+    runnable: list[tuple[int, str, str, str]] = []
+    for position, (call_id, tool_name, raw_arguments) in enumerate(calls):
+        if config.kind_for_name(tool_name) is None:
+            raise ValueError(f"Tool {tool_name!r} is not a built-in web tool")
+        if budget is not None:
+            if budget.exhausted(config):
+                results[position] = _failed(
+                    call_id,
+                    f"Maximum web tool call limit ({config.max_calls}) exceeded.",
+                )
+                continue
+            budget.consume()
+        runnable.append((position, call_id, tool_name, raw_arguments))
+
+    executed = await asyncio.gather(*(run(*call[1:]) for call in runnable))
+    for (position, *_), execution in zip(runnable, executed):
+        results[position] = execution
+    return [execution for execution in results if execution is not None]
+
+
+# A URL as an answer writes one: markdown brackets, quotes and the parentheses
+# around a link end it, while a pair balanced inside the URL stays part of it
+# (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
+# its whole URL and not as the prefix of a deeper page the answer links instead.
+_URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
+_ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
+_URL_SENTENCE_PUNCTUATION = ".,;:!?"
+
+
+def build_url_citations(
+    executions: list[WebToolExecution], answer: str
+) -> list[dict[str, Any]]:
+    """``url_citation`` annotations for the sources ``answer`` quotes by URL.
+
+    An annotation names the span of the answer it belongs to, so a result the
+    answer never spells out is not reported as a citation of text citing it.
+    """
+    spans: dict[str, tuple[int, int]] = {}
+    for match in _ANSWER_URL.finditer(answer):
+        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
+        if url and url not in spans:
+            spans[url] = (match.start(), match.start() + len(url))
+    titles: dict[str, str] = {}
+    for execution in executions:
+        if execution.error:
+            continue
+        for item in execution.results:
+            url = item.get("final_url") or item.get("url")
+            if url and url not in titles:
+                titles[url] = item.get("title") or url
+    citations = [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "url": url,
+                "title": title,
+                "start_index": spans[url][0],
+                "end_index": spans[url][1],
+            },
+        }
+        for url, title in titles.items()
+        if url in spans
+    ]
+    return sorted(citations, key=lambda c: c["url_citation"]["start_index"])
