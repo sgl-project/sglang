@@ -172,6 +172,12 @@ class TileSchedulerArguments(ParamsBase):
     is_split_kv: cutlass.Constexpr[bool] = False
     head_swizzle: cutlass.Constexpr[bool] = False
     use_cluster_idx: cutlass.Constexpr[bool] = False
+    # Fixed-size split-KV (keys per split, 0 = off): the varlen scheduler gives each
+    # (m block, head, batch) only the splits that hold its keys (from mSeqUsedK), at
+    # most split_kv_target_ctas CTAs' worth of splits in parallel.
+    mSeqUsedK: Optional[cute.Tensor] = None
+    split_kv_size: cutlass.Constexpr[int] = 0
+    split_kv_target_ctas: cutlass.Constexpr[int] = 0
 
 
 class SingleTileScheduler:
@@ -828,6 +834,9 @@ class SingleTileVarlenScheduler:
         head_swizzle: cutlass.Constexpr[bool] = False
         cluster_shape_m: cutlass.Constexpr[int] = 1
         scheduling_mode: cutlass.Constexpr[SchedulingMode] = SchedulingMode.STATIC
+        mSeqUsedK: Optional[cute.Tensor] = None
+        split_kv_size: cutlass.Constexpr[int] = 0
+        split_kv_target_ctas: cutlass.Constexpr[int] = 0
 
         @staticmethod
         @cute.jit
@@ -879,7 +888,19 @@ class SingleTileVarlenScheduler:
                 head_swizzle=args.head_swizzle,
                 cluster_shape_m=args.cluster_shape_mn[0],
                 scheduling_mode=scheduling_mode,
+                mSeqUsedK=args.mSeqUsedK,
+                split_kv_size=args.split_kv_size,
+                split_kv_target_ctas=args.split_kv_target_ctas,
             )
+
+    @property
+    def _loops_over_splits(self) -> bool:
+        return (
+            self.params.is_split_kv
+            and self.params.split_kv_size > 0
+            and self.params.mSeqUsedK is not None
+            and self.params.scheduling_mode == SchedulingMode.STATIC
+        )
 
     def __init__(
         self,
@@ -956,7 +977,27 @@ class SingleTileVarlenScheduler:
         total_blocks_max = (
             total_blocks_max // params.cluster_shape_m * params.cluster_shape_m
         )
-        return (total_blocks_max * params.num_head, params.num_splits, Int32(1))
+        num_split_ctas = params.num_splits
+        if const_expr(
+            params.is_split_kv
+            and params.split_kv_size > 0
+            and params.split_kv_target_ctas > 0
+            and params.mSeqUsedK is not None
+            and params.scheduling_mode == SchedulingMode.STATIC
+        ):
+            # Each CTA walks its splits with stride grid_dim[1]; enough CTAs to fill
+            # split_kv_target_ctas, never more than the split count.
+            num_split_ctas = cutlass.min(
+                params.num_splits,
+                cutlass.max(
+                    Int32(1),
+                    cute.ceil_div(
+                        params.split_kv_target_ctas,
+                        total_blocks_max * params.num_head,
+                    ),
+                ),
+            )
+        return (total_blocks_max * params.num_head, num_split_ctas, Int32(1))
 
     @cute.jit
     def _get_num_m_blocks(self, lane: Int32, bidb_start: Int32) -> Int32:
@@ -1087,6 +1128,13 @@ class SingleTileVarlenScheduler:
                 head_idx = mh_block // num_m_blocks
                 block = mh_block - head_idx * num_m_blocks
             is_valid = self._is_first_block and batch_idx < params.num_batch
+            if const_expr(self._loops_over_splits):
+                # A split is a tile while it holds any of the batch's keys.
+                is_valid = (
+                    self._split_idx < params.num_splits
+                    and self._split_idx * params.split_kv_size
+                    < params.mSeqUsedK[batch_idx]
+                )
             if cutlass.const_expr(params.cluster_shape_m > 1):
                 bidx_in_cluster = cute.arch.block_in_cluster_idx()
                 block = block * params.cluster_shape_m + bidx_in_cluster[0]
@@ -1139,7 +1187,10 @@ class SingleTileVarlenScheduler:
             work = self.get_current_work()
             self.clc.consumer_release(loc=loc, ip=ip)
             return work
-        self._is_first_block = False
+        if const_expr(self._loops_over_splits):
+            self._split_idx += cute.arch.grid_dim()[1]
+        else:
+            self._is_first_block = False
         return self.get_current_work()
 
     def producer_tail(self, *, loc=None, ip=None):
