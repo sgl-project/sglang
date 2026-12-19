@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Model routing in the registry, without Hub access."""
 
+import importlib
 import json
+import py_compile
+import sys
+import zipfile
 
 import pytest
 
@@ -20,9 +24,11 @@ from sglang.multimodal_gen.runtime.models import registry as model_registry
 def clear_registry_cache():
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._builtin_pipeline_module.cache_clear()
     yield
     registry.get_model_info.cache_clear()
     registry._get_config_info.cache_clear()
+    registry._builtin_pipeline_module.cache_clear()
 
 
 def _checkpoint_dir(
@@ -60,6 +66,110 @@ def test_metadata_lookups_do_not_discover_native_pipelines(monkeypatch):
     info = registry.get_model_info(model, backend="diffusers")
     assert info.pipeline_cls.__name__ == "DiffusersPipeline"
     assert info.sampling_param_cls is QwenImageSamplingParams
+
+
+@pytest.fixture
+def undiscovered_pipelines(monkeypatch):
+    monkeypatch.setattr(registry, "_PIPELINE_REGISTRY", {})
+    monkeypatch.setattr(
+        registry, "_PIPELINE_CONFIG_REGISTRY", dict(registry._PIPELINE_CONFIG_REGISTRY)
+    )
+    monkeypatch.setattr(registry, "_BUILTIN_PIPELINES_DISCOVERED", False)
+
+
+def test_native_model_info_imports_only_its_own_pipeline(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    def unexpected_discovery():
+        pytest.fail("Serving one model must not import every native pipeline")
+
+    imported = []
+    register_pipeline_module = registry._register_pipeline_module
+
+    def record(module_name):
+        imported.append(module_name)
+        register_pipeline_module(module_name)
+
+    monkeypatch.setattr(
+        registry, "_discover_and_register_pipelines", unexpected_discovery
+    )
+    monkeypatch.setattr(registry, "_register_pipeline_module", record)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    info = registry.get_model_info(path)
+    assert info.sampling_param_cls is QwenImageSamplingParams
+    assert info.pipeline_cls.pipeline_name == "QwenImagePipeline"
+    assert imported == [info.pipeline_cls.__module__]
+
+
+def test_auto_backend_falls_back_when_the_pipeline_fails_to_import(
+    tmp_path, monkeypatch, undiscovered_pipelines
+):
+    module_name = registry._builtin_pipeline_module("QwenImagePipeline")
+    # None in sys.modules makes importing the module raise ImportError.
+    monkeypatch.setitem(sys.modules, module_name, None)
+    path = _checkpoint_dir(
+        tmp_path / "models--Qwen--Qwen-Image" / "snapshots",
+        index_class="QwenImagePipeline",
+    )
+    info = registry.get_model_info(path)
+    assert info.pipeline_cls.__name__ == "DiffusersPipeline"
+
+
+def test_every_builtin_pipeline_is_found_from_its_source():
+    registry._ensure_registry_initialized()
+    builtins = {
+        name: cls
+        for name, cls in registry._PIPELINE_REGISTRY.items()
+        if cls.__module__.startswith(registry._BUILTIN_PIPELINES_PACKAGE + ".")
+    }
+    assert builtins
+    for name, cls in builtins.items():
+        assert registry._builtin_pipeline_module(name) == cls.__module__, name
+
+
+_PACKAGED_PIPELINE = (
+    "from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (\n"
+    "    ComposedPipelineBase,\n"
+    ")\n"
+    "class PackagedPipeline(ComposedPipelineBase):\n"
+    "    pipeline_name = 'PackagedPipeline'\n"
+    "EntryClass = PackagedPipeline\n"
+)
+
+
+@pytest.mark.parametrize("packaging", ["bytecode", "zip"])
+def test_pipeline_packaged_without_a_source_file_is_found(
+    tmp_path, monkeypatch, request, undiscovered_pipelines, packaging
+):
+    """A pipeline module shipped as bytecode only, or inside a zip, imports
+    without a source file to open: the zip's source is read through its
+    loader, and a module with no source at all is left to discovery."""
+    module_name = registry._BUILTIN_PIPELINES_PACKAGE + "._packaged_pipeline"
+    if packaging == "bytecode":
+        entry = tmp_path / "bytecode"
+        entry.mkdir()
+        source = entry / "_packaged_pipeline.py"
+        source.write_text(_PACKAGED_PIPELINE)
+        py_compile.compile(
+            str(source), cfile=str(entry / "_packaged_pipeline.pyc"), doraise=True
+        )
+        source.unlink()
+    else:
+        entry = tmp_path / "pipelines.zip"
+        with zipfile.ZipFile(entry, "w") as archive:
+            archive.writestr("_packaged_pipeline.py", _PACKAGED_PIPELINE)
+    package = importlib.import_module(registry._BUILTIN_PIPELINES_PACKAGE)
+    monkeypatch.setattr(package, "__path__", [*package.__path__, str(entry)])
+    request.addfinalizer(lambda: sys.modules.pop(module_name, None))
+    importlib.invalidate_caches()
+
+    expected = None if packaging == "bytecode" else module_name
+    assert registry._builtin_pipeline_module("PackagedPipeline") == expected
+    registry._ensure_pipeline_registered("PackagedPipeline")
+    assert registry._PIPELINE_REGISTRY["PackagedPipeline"].__module__ == module_name
 
 
 @pytest.mark.parametrize("modular_class", [None, "SomeModularPipeline"])
