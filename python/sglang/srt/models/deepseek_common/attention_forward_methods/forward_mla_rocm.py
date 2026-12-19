@@ -1283,15 +1283,16 @@ class DeepseekMLARocmForwardMixin:
                     # exchange v_head_dim instead of kv_lora_rank per head.
                     projected = self._dcp_project_partials(attn_output)
                     lse = lse.contiguous()
-                    # One kernel pushes the peers' heads into their
-                    # CustomAllReduceV2 push slots and combines this rank's by
-                    # LSE; None when the push plane is off or too small.
-                    attn_bmm_output = dcp_push_combine_reduce(
-                        projected,
-                        lse,
-                        get_parallel().dcp_group,
-                        is_lse_base_on_e=is_lse_base_on_e,
-                    )
+                    # The push-combine kernel assumes wave32 and BF16.
+                    # Keep the existing A2A path on other architectures and dtypes.
+                    attn_bmm_output = None
+                    if _is_gfx1250_supported and projected.dtype == torch.bfloat16:
+                        attn_bmm_output = dcp_push_combine_reduce(
+                            projected,
+                            lse,
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                        )
                     if attn_bmm_output is None:
                         attn_bmm_output = dcp_a2a_lse_reduce(
                             projected,
