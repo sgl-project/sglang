@@ -7,6 +7,7 @@ https://github.com/Dao-AILab/flash-attention.
 |---|---|
 | Upstream tag | `fa4-v4.0.0.beta43` |
 | Upstream commit | `c3d14b2d2a112236824c13106848dbfb73d10087` |
+| Carried ahead of the tag | `9e034d47` (FA PR 3359, on upstream main after beta43, in no tag yet): its `interface.py` forward hunks, see below |
 | Previous base | `fc8cbad6b6b90220cf6ef8121c29e299a3ba7d9a` (2026-06-10, one commit after `fa4-v4.0.0.beta17`), never synced before |
 
 ## What is copied
@@ -49,6 +50,7 @@ pre-sync copy below.
 |---|---|---|
 | `interface.py` | `get_jit_cache` comes from `sglang.kernels.jit.cute_aot_cache` instead of `cache_utils.py`; `_get_jit_cache` alias | Compiled kernels go to SGLang's persistent JIT cache (`SGLANG_CUTE_AOT_CACHE_DIR`) |
 | `interface.py` | The 11 backward kernel names resolve on first use (`_LazyBackward`) instead of at import | The backward files are not vendored; calling a backward entry raises `ImportError` |
+| `interface.py` | The forward hunks of upstream commit `9e034d47` (FA PR 3359), verbatim: the compile key uses the cached `fwd_codegen_config`, which also clears `use_dynamic_varlen`; `.detach()` only for tensors that require grad | Per-call host time (about 20 us per call on B300). Drop this row at the next sync to a tag that contains `9e034d47` |
 | `pyproject.toml` | Dependency pins are SGLang's (`nvidia-cutlass-dsl[cu13]==4.8.0`, `quack-kernels==0.6.5`, `apache-tvm-ffi>=0.1.11,<0.2`) | Upstream only gives lower bounds (4.6.2 / 0.5.3); SGLang tests one pinned set |
 | `flash_fwd_mla_sm100.py`, `interface.py` | `forward_gqa` entry and optional `mValue` argument: P @ V reads a value tensor separate from the score latent; the interface passes `mValue` to the 2CTA MLA kernel at compile and at call | `flash_attn_gqa_512` (hd512 GQA with K != V); upstream has hd512 only with K = V. A kernel loaded from the persistent cache needs every argument |
 | `block_info.py`, `flash_fwd_sm100.py`, `interface.py` | Batch-invariant mode: `BlockInfo.batch_invariant` (in the compile key) for the generic SM100 forward; the selector is asked for the standard kernel (no SwapAB), for no 2CTA in the generic forward, and for the 2CTA MLA kernel; an open split count becomes one split | Deterministic inference, see below |
@@ -171,7 +173,7 @@ sed -E 's/^(\s*)(from|import) sglang\.kernels\.ops\.attention\.flash_attn\.cute\
 
 | File | Lines + / - |
 |---|---|
-| `interface.py` | 162 / 31 |
+| `interface.py` | 170 / 39 |
 | `flash_fwd_sm90.py` | 842 / 100 |
 | `flash_fwd.py` | 76 / 26 |
 | `config.py` | 63 / 7 |
