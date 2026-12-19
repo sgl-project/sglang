@@ -113,6 +113,20 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_len, 4)
 
+    def test_earliest_match_wins_over_config_order(self):
+        cases = [
+            ("stop strings", ["bc", "b"], None, "b", 2),
+            ("stop regexes", None, [r"bc", r"b"], "b", 2),
+            ("stop regex before stop string", ["bc"], [r"b"], "b", 2),
+        ]
+        for name, stop, stop_regex, expected, expected_len in cases:
+            with self.subTest(name=name):
+                req = _make_req([26, 27, 28], stop=stop, stop_regex=stop_regex)
+                req.update_finish_state(new_accepted_len=3)
+                self.assertTrue(req.finished())
+                self.assertEqual(req.finished_reason.matched, expected)
+                self.assertEqual(req.finished_len, expected_len)
+
     # --- regex matched() branch ---
     def test_stop_regex_midchunk(self):
         req = _make_req([10, 11, 70, 71, 20, 21], stop_regex=[r"XY"])

@@ -1389,60 +1389,77 @@ class Req(ReqDllmMixin):
         ):
             tail_str = self.tail_str(new_accepted_len)
 
+            # A speculative step can accept several tokens, so more than one
+            # configured stop can match. Keep the earliest one so output is
+            # trimmed at the first stop the accepted text reaches.
+            best_finished_len = None
+            best_finished_reason = None
+
+            def consider(finished_len, finished_reason):
+                nonlocal best_finished_len, best_finished_reason
+                if finished_len is None:
+                    return
+                if best_finished_len is None or finished_len < best_finished_len:
+                    best_finished_len = finished_len
+                    best_finished_reason = finished_reason
+
             # Check stop strings
-            if len(self.sampling_params.stop_strs) > 0:
-                for stop_str in self.sampling_params.stop_strs:
-                    if stop_str in tail_str:
-                        self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
-                        self.finished_len = self._locate_str_stop_finished_len(
+            for stop_str in self.sampling_params.stop_strs:
+                if stop_str in tail_str:
+                    consider(
+                        self._locate_str_stop_finished_len(
                             new_accepted_len, stop_str=stop_str
-                        )
-                        return True
+                        ),
+                        FINISH_MATCHED_STR(matched=stop_str),
+                    )
 
             # Check stop regex
-            if len(self.sampling_params.stop_regex_strs) > 0:
-                for stop_regex_str in self.sampling_params.stop_regex_strs:
-                    # Seatbelt, not validation: patterns are checked at ingress
-                    # (Python's `normalize`, or the rust server's stricter
-                    # `stop_regex_bound`). This runs per decode step on the hot
-                    # path, so an `re.error` escaping here would take the whole
-                    # scheduler down over one malformed request. Fail that request
-                    # instead.
-                    try:
-                        matched = re.search(stop_regex_str, tail_str)
-                    except (re.error, RecursionError) as e:
-                        logger.warning(
-                            "req %s: invalid stop_regex %r (%s); aborting the request",
-                            self.rid,
-                            stop_regex_str,
-                            e,
-                        )
+            for stop_regex_str in self.sampling_params.stop_regex_strs:
+                # Seatbelt, not validation: patterns are checked at ingress
+                # (Python's `normalize`, or the rust server's stricter
+                # `stop_regex_bound`). This runs per decode step on the hot
+                # path, so an `re.error` escaping here would take the whole
+                # scheduler down over one malformed request. Fail that request
+                # instead.
+                try:
+                    matched = re.search(stop_regex_str, tail_str)
+                except (re.error, RecursionError) as e:
+                    logger.warning(
+                        "req %s: invalid stop_regex %r (%s); aborting the request",
+                        self.rid,
+                        stop_regex_str,
+                        e,
+                    )
+                    if best_finished_reason is None:
                         self.finished_reason = FINISH_ABORT(
                             f"invalid stop_regex {stop_regex_str!r}: {e}",
                             HTTPStatus.BAD_REQUEST,
                             "BadRequestError",
                         )
-                        break
-                    if matched:
-                        finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len, stop_regex=stop_regex_str
-                        )
-                    elif new_accepted_len > 1:
-                        # An end-anchored pattern can match after a token
-                        # accepted mid-step but not after the last one.
-                        finished_len = self._locate_str_stop_finished_len(
-                            new_accepted_len,
-                            stop_regex=stop_regex_str,
-                            full_window_matched=False,
-                        )
-                    else:
-                        finished_len = None
-                    if finished_len is not None:
-                        self.finished_reason = FINISHED_MATCHED_REGEX(
-                            matched=stop_regex_str
-                        )
-                        self.finished_len = finished_len
-                        return True
+                    break
+                if matched:
+                    finished_len = self._locate_str_stop_finished_len(
+                        new_accepted_len, stop_regex=stop_regex_str
+                    )
+                elif new_accepted_len > 1:
+                    # An end-anchored pattern can match after a token
+                    # accepted mid-step but not after the last one.
+                    finished_len = self._locate_str_stop_finished_len(
+                        new_accepted_len,
+                        stop_regex=stop_regex_str,
+                        full_window_matched=False,
+                    )
+                else:
+                    finished_len = None
+                consider(
+                    finished_len,
+                    FINISHED_MATCHED_REGEX(matched=stop_regex_str),
+                )
+
+            if best_finished_reason is not None:
+                self.finished_reason = best_finished_reason
+                self.finished_len = best_finished_len
+                return True
 
         return False
 
