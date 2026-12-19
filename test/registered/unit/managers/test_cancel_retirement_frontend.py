@@ -22,7 +22,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE  # noqa: E402
 from sglang.srt.entrypoints import http_server  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.cancellation_retirement import (  # noqa: E402
@@ -48,7 +48,9 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
 )
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats  # noqa: E402
 from sglang.srt.runtime_context import (  # noqa: E402
+    SpawnRanks,
     create_context,
+    get_exec,
     get_serving,
     use_context,
 )
@@ -61,8 +63,12 @@ register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     async def asyncSetUp(self):
         self.tasks = []
-        self.args = ServerArgs(model_path="dummy", device="cpu")
-        self.scope = use_context(create_context(self.args, role="tokenizer"))
+        self.args = ServerArgs(
+            model_path="dummy", device="cpu", page_size=1, skip_tokenizer_init=True
+        )
+        self.scope = use_context(
+            create_context(self.args, role="tokenizer", ranks=SpawnRanks(world_rank=0))
+        )
         self.scope.__enter__()
         self.addCleanup(self.scope.__exit__, None, None, None)
         self.feature = envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True)
@@ -78,19 +84,24 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.addCleanup(self.sender.close, linger=0)
         self.sender.connect("inproc://cancel-retirement-frontend")
 
-        self.tm = TokenizerManager.__new__(TokenizerManager)
-        self.tm.server_args = self.args
-        self.tm.init_running_status()
-        self.tm.tokenizer_ipc_name = None
-        self.tm.send_to_scheduler = self.sender
-        self.tm.enable_metrics = False
-        self.tm.enable_lora = False
-        self.tm.enable_trace = False
-        self.tm.incremental_streaming_output = False
-        self.tm.disaggregation_mode = DisaggregationMode.NULL
-        self.tm.init_cancel_retirement_static_support()
-        self.tm._config_updates = []
-        self.tm.init_request_dispatcher()
+        def init_ipc(manager, port_args):
+            manager.tokenizer_ipc_name = None
+            manager.send_to_scheduler = self.sender
+
+        # Use the constructor's registry, dispatch table and feature snapshot.
+        with (
+            patch(
+                "sglang.srt.managers.tokenizer_manager.ModelConfig.from_server_args",
+                return_value=SimpleNamespace(
+                    is_generation=True,
+                    is_multimodal=False,
+                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+                ),
+            ),
+            patch.object(TokenizerManager, "init_ipc_channels", init_ipc),
+            patch.object(TokenizerManager, "init_metric_collector_watchdog"),
+        ):
+            self.tm = TokenizerManager(self.args, port_args=None)
 
         self.prior_state = http_server.get_global_state()
         http_server.set_global_state(SimpleNamespace(tokenizer_manager=self.tm))
@@ -123,6 +134,23 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         )
         self.tm.rid_to_state[rid] = state
         return state
+
+    def _tokenized(self, state):
+        return TokenizedGenerateReqInput(
+            rid=state.obj.rid,
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            time_stats=APIServerReqTimeStats(),
+        )
 
     async def _cancel(self, cancellation_id="cancel", rid="request", timeout=0):
         return await self.client.post(
@@ -187,34 +215,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
     async def test_pending_generation_send_requires_scheduler_retirement(self):
         state = self._state()
         state.dispatched = False
-        tokenized = TokenizedGenerateReqInput(
-            rid=state.obj.rid,
-            input_text="",
-            input_ids=array("q", [1]),
-            input_embeds=None,
-            mm_inputs=None,
-            token_type_ids=None,
-            sampling_params=SamplingParams(max_new_tokens=1),
-            return_logprob=False,
-            logprob_start_len=-1,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
-            time_stats=APIServerReqTimeStats(),
-        )
-        self.tm.mm_processor = None
-
-        async def prepare_mm(_):
-            return []
-
-        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
-            prepare_for_dispatch_async=prepare_mm,
-            cancel_for_dispatch=Mock(),
-        )
-        self.tm.positional_embeds_transport = SimpleNamespace(
-            prepare_for_dispatch=Mock(return_value=[]),
-            cancel_for_dispatch=Mock(),
-        )
+        tokenized = self._tokenized(state)
         loop = asyncio.get_running_loop()
         generation_send = loop.create_future()
         generation_started = asyncio.Event()
@@ -257,34 +258,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
     async def test_completed_generation_send_skips_enqueue_marker(self):
         """A send already complete on return needs no enqueue table mutation."""
         state = self._state()
-        tokenized = TokenizedGenerateReqInput(
-            rid=state.obj.rid,
-            input_text="",
-            input_ids=array("q", [1]),
-            input_embeds=None,
-            mm_inputs=None,
-            token_type_ids=None,
-            sampling_params=SamplingParams(max_new_tokens=1),
-            return_logprob=False,
-            logprob_start_len=-1,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
-            time_stats=APIServerReqTimeStats(),
-        )
-        self.tm.mm_processor = None
-
-        async def prepare_mm(_):
-            return []
-
-        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
-            prepare_for_dispatch_async=prepare_mm,
-            cancel_for_dispatch=Mock(),
-        )
-        self.tm.positional_embeds_transport = SimpleNamespace(
-            prepare_for_dispatch=Mock(return_value=[]),
-            cancel_for_dispatch=Mock(),
-        )
+        tokenized = self._tokenized(state)
         loop = asyncio.get_running_loop()
 
         class NoEnqueueWrites(dict):
@@ -578,21 +552,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
 
     async def test_send_one_request_reuses_the_state_lookup(self):
         state = self._state()
-        tokenized = TokenizedGenerateReqInput(
-            rid=state.obj.rid,
-            input_text="",
-            input_ids=array("q", [1]),
-            input_embeds=None,
-            mm_inputs=None,
-            token_type_ids=None,
-            sampling_params=SamplingParams(max_new_tokens=1),
-            return_logprob=False,
-            logprob_start_len=-1,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
-            time_stats=APIServerReqTimeStats(),
-        )
+        tokenized = self._tokenized(state)
 
         class CountingStates(dict):
             def __init__(self, *args, **kwargs):
@@ -606,19 +566,6 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         states = CountingStates(self.tm.rid_to_state)
         self.tm.rid_to_state = states
         self.tm._skip_dispatch_if_aborted = Mock(return_value=True)
-        self.tm.mm_processor = None
-
-        async def prepare_mm(_):
-            return []
-
-        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
-            prepare_for_dispatch_async=prepare_mm,
-            cancel_for_dispatch=Mock(),
-        )
-        self.tm.positional_embeds_transport = SimpleNamespace(
-            prepare_for_dispatch=Mock(return_value=[]),
-            cancel_for_dispatch=Mock(),
-        )
         await self.tm._send_one_request(tokenized)
         self.assertEqual(states.get_calls, 1)
         self.assertEqual(tokenized.request_instance_id, state.request_instance_id)
@@ -1016,6 +963,46 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             self.assertEqual(result.status, "unknown")
             self.assertIn("expired", result.reason.lower())
             self.assertIsNone(registry.lookup("late-cancel", "request"))
+
+    async def test_http_wait_for_generation_held_while_kv_is_released(self):
+        from test_scheduler_cancellation_retirement import make_cpu_scheduler
+
+        outputs = []
+        with get_exec().features.override(enable_memory_saver=True):
+            scheduler = make_cpu_scheduler(lambda output, req: outputs.append(output))
+        tags = scheduler.weight_updater.offload_tags
+        tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+        state = self._state()
+        await self.tm._send_one_request(self._tokenized(state))
+        generation = await self._next_request()
+        generation.unwrap_pickle_fields()
+        scheduler.process_input_requests([generation])
+        self.assertFalse(scheduler.waiting_queue)
+
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        # A different instance sharing the RID must still get an immediate reply.
+        stale = CancellationRetirementReq(
+            rid=control.rid, request_instance_id="stale", cancellation_id="other"
+        )
+        scheduler.process_input_requests([control, stale])
+        self.assertEqual([out.cancellation_id for out in outputs], ["other"])
+        self.assertEqual(outputs.pop().status, "unknown")
+
+        tags.remove(GPU_MEMORY_TYPE_KV_CACHE)
+        scheduler.process_input_requests([])
+        self.assertFalse(scheduler.waiting_queue)
+        self.assertEqual(
+            [type(output) for output in outputs],
+            [AbortReq, CancellationRetirementOutput],
+        )
+        for output in outputs:
+            self.tm._result_dispatcher(output)
+        response = await self._cancel()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "retired")
+        await self._no_request()
 
     async def test_http_retirement_follows_real_scheduler_cpu_resource_release(self):
         from test_scheduler_cancellation_retirement import (

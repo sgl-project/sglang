@@ -2767,6 +2767,10 @@ class CancellationRetirementReq(BaseReq, kw_only=True):
     # HTTP callers leave this unset and use rid as the generation target.
     target_rid: Optional[str] = None
 
+    @property
+    def generation_rid(self) -> Optional[str]:
+        return self.rid if self.target_rid is None else self.target_rid
+
 
 class CancellationRetirementOutput(BaseReq, kw_only=True):
     cancellation_id: str

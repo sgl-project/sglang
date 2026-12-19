@@ -238,9 +238,7 @@ class CancellationRetirement:
             return
         self.poll()
         entries = self.entries
-        target_rid = (
-            recv_req.rid if recv_req.target_rid is None else recv_req.target_rid
-        )
+        target_rid = recv_req.generation_rid
         # An IPC worker may have multiple concurrent control correlations.
         route = (recv_req.http_worker_ipc, recv_req.rid)
         if (entry := entries.get(recv_req.cancellation_id)) is not None:

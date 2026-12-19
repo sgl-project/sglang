@@ -567,8 +567,7 @@ class Scheduler(
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
     rust_server: Optional[RustServer] = None
-    # __new__-built test schedulers compute the static scope on demand; real
-    # initialization snapshots both the opt-in and the capability verdict.
+    # Disabled until startup snapshots the opt-in and the capability verdict.
     enable_cancel_retirement_receipts: bool = False
     _cancel_retirement_static_scope: str = "feature_disabled"
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
@@ -7452,13 +7451,17 @@ class Scheduler(
         inflight_reqs.update(self.request_lists().get(ListKind.HISPARSE_STAGING, ()))
         return inflight_reqs
 
-    def _collect_inflight_batches(self) -> list[ScheduleBatch | None]:
+    def _collect_inflight_batches(
+        self, *, include_all_steps: bool = False
+    ) -> list[ScheduleBatch | None]:
         if get_parallel().pp_size == 1:
             inflight_batches = [self.running_batch, self.last_batch]
         else:
             inflight_batches = [*self.running_mbs, *self.mbs]
-        if self.enable_continuous_input_polling and self.inflight_steps:
-            # Polling can run intake before the newest queued batch becomes last_batch.
+        if (
+            include_all_steps or self.enable_continuous_input_polling
+        ) and self.inflight_steps:
+            # Polling may run intake before a queued batch becomes last_batch.
             inflight_batches.extend(step.batch for step in self.inflight_steps)
         return inflight_batches
 
@@ -7532,17 +7535,12 @@ class Scheduler(
     def _iter_cancellation_retirement_candidates(self):
         for requests in self.request_lists().values():
             yield from requests
-        batches = self._collect_inflight_batches()
-        # Result intake may run between launches even without continuous input
-        # polling. Include each launch's immutable snapshot in identity lookup.
-        for item in self.result_queue:
-            # Overlap-MLX stores backend-specific pending jobs in this queue.
-            if isinstance(item, tuple) and len(item) == 2:
-                batches.append(item[0])
-        for batch in batches:
+        # Even without continuous polling, a filtered row can still belong to
+        # a launch whose result has not been processed.
+        for batch in self._collect_inflight_batches(include_all_steps=True):
             if batch is not None:
                 yield from batch.reqs
-                yield from getattr(batch, "launched_reqs", None) or ()
+                yield from batch.launched_reqs or ()
         if self._pending_chunked_abort_req is not None:
             yield self._pending_chunked_abort_req
 

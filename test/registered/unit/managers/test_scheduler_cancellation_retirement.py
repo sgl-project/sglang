@@ -19,7 +19,6 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     AbortReq,
@@ -35,14 +34,15 @@ from sglang.srt.managers.schedule_batch import (  # noqa: E402
     retract_decode,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.inflight_steps import (  # noqa: E402
+    InflightStep,
+)
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,
 )
-from sglang.srt.managers.scheduler_components.request_retirer import (  # noqa: E402
-    RequestRetirer,
-)
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator  # noqa: E402
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams  # noqa: E402
+from sglang.srt.mem_cache.kv_cache_builder import KVCacheBuildResult  # noqa: E402
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool  # noqa: E402
 from sglang.srt.mem_cache.radix_cache import RadixCache  # noqa: E402
 from sglang.srt.mem_cache.registry import (  # noqa: E402
@@ -57,31 +57,25 @@ from sglang.srt.runtime_context import (  # noqa: E402
 )
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool  # noqa: E402
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
-from sglang.test.scheduler_test_utils import empty_request_lists  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
-    scheduler = Scheduler.__new__(Scheduler)
-    scheduler.enable_cancel_retirement_receipts = True
-    empty_request_lists(scheduler)
-    scheduler.req_to_token_pool = ReqToTokenPool(8, 32, "cpu", False)
-    scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+def _cpu_cache(model_config, cache_enabled, legacy_cache):
+    rows = ReqToTokenPool(8, 32, "cpu", False)
+    allocator = TokenToKVPoolAllocator(
         size=32, dtype=torch.int64, device="cpu", kvcache=None, need_sort=False
     )
     params = CacheInitParams(
         disable=not cache_enabled,
-        req_to_token_pool=scheduler.req_to_token_pool,
-        token_to_kv_pool_allocator=scheduler.token_to_kv_pool_allocator,
+        req_to_token_pool=rows,
+        token_to_kv_pool_allocator=allocator,
         page_size=1,
     )
-    scheduler.model_config = SimpleNamespace(is_multimodal=False)
     if legacy_cache:
-        scheduler.tree_cache = RadixCache(params)
+        tree = RadixCache(params)
     else:
-        scheduler.tree_cache = default_radix_cache_factory(
+        tree = default_radix_cache_factory(
             TreeCacheBuildContext(
                 server_args=get_server_args(),
                 params=params,
@@ -90,54 +84,96 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
                 enable_hierarchical_cache=False,
                 disable_radix_cache=not cache_enabled,
                 tp_worker=None,
-                model_config=scheduler.model_config,
+                model_config=model_config,
                 tp_size=1,
                 tp_rank=0,
                 tp_group=None,
             )
         )
-    assert scheduler.disaggregation_mode is DisaggregationMode.NULL
-    for attr in (
-        "enable_hierarchical_cache",
-        "enable_hicache_storage",
-        "enable_lmcache",
-        "enable_session_radix_cache",
-        "is_hybrid_swa",
-        "is_hybrid_ssm",
-        "enable_hisparse",
-        "enable_continuous_input_polling",
+    return KVCacheBuildResult(
+        is_hybrid_swa=False,
+        is_hybrid_ssm=False,
+        sliding_window_size=None,
+        full_tokens_per_layer=None,
+        swa_tokens_per_layer=None,
+        req_to_token_pool=rows,
+        sampling_params_pool=SamplingParamsPool(
+            num_rows=8, vocab_size=32, device="cpu"
+        ),
+        token_to_kv_pool_allocator=allocator,
+        disable_radix_cache=not cache_enabled,
+        tree_cache=tree,
+    )
+
+
+def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
+    """Run Scheduler's real queue, dispatcher and retirement initialization."""
+    model = SimpleNamespace(
+        is_multimodal=False,
+        is_generation=True,
+        vocab_size=32,
+        token_id_vocab_size=32,
+        hf_eos_token_id={2},
+        hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        _resolved_model_arch="LlamaForCausalLM",
+    )
+    cache = _cpu_cache(model, cache_enabled, legacy_cache)
+
+    def init_worker(scheduler):
+        scheduler.tp_worker = Mock()
+        scheduler.tp_worker.model_runner.canary_manager = None
+        scheduler.draft_worker = None
+        scheduler.dp_tp_cpu_group = None
+        scheduler.pp_group = None
+        scheduler.dp_tp_group = Mock(world_size=1, first_rank=0, is_first_rank=True)
+        scheduler.max_total_num_tokens = 32
+        scheduler.max_running_requests = 8
+        scheduler.max_req_len = 32
+        scheduler.max_req_input_len = 28
+        scheduler.max_queued_requests = None
+        scheduler.external_corpus_manager = None
+        scheduler.beam_coordinator = Mock()
+        scheduler.memory_saver_adapter = None
+        scheduler.invariant_checker = Mock()
+
+    def init_ipc(scheduler, port_args):
+        scheduler.ipc_channels = Mock()
+        scheduler.ipc_channels.send_to_tokenizer.send_output = send_output
+
+    # Stub external startup, leaving the scheduler to build all request lists,
+    # launch tracking, the request retirer and the cancellation component.
+    with (
+        get_parallel().override(tp_group=Mock(cpu_group=None)),
+        patch("sglang.srt.managers.scheduler.bootstrap"),
+        patch(
+            "sglang.srt.managers.scheduler.ModelConfig.from_server_args",
+            return_value=model,
+        ),
+        patch(
+            "sglang.srt.managers.scheduler.kv_cache_builder.build_kv_cache",
+            return_value=cache,
+        ),
+        patch.multiple(
+            Scheduler,
+            init_model_worker=init_worker,
+            init_model_execution_configs=Mock(),
+            init_ipc_channels=init_ipc,
+            init_moe_gemm_config=Mock(),
+            init_mamba_backend=Mock(),
+            init_watch_dog_memory_saver_input_blocker=Mock(),
+            init_soft_watchdog=Mock(),
+            init_overlap=Mock(),
+            init_beam_coordinator=Mock(),
+            init_dp_attn_adapter=Mock(),
+            init_load_inquirer=Mock(),
+            init_invariant_checker=Mock(),
+            init_request_receiver=Mock(),
+            init_batch_result_processor=Mock(),
+            init_rank_consensus_checker=Mock(),
+            init_startup_timing_summary=Mock(),
+        ),
     ):
-        setattr(scheduler, attr, False)
-    scheduler.decode_offload_manager = None
-    scheduler.rust_server = None
-    scheduler.mm_receiver = None
-    scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-    scheduler.running_batch = ScheduleBatch(reqs=[])
-    scheduler.last_batch = None
-    scheduler.result_queue = deque()
-    scheduler._pending_chunked_abort_req = None
-    scheduler.invariant_checker = Mock()
-    scheduler.beam_coordinator = Mock()
-    scheduler.output_streamer = Mock()
-    scheduler.ipc_channels = SimpleNamespace(
-        send_to_tokenizer=SimpleNamespace(send_output=send_output)
-    )
-    # The retirer releases a request's sampling row through the whole pool; the
-    # penalty rows the receipt waits on live inside it.
-    scheduler.sampling_params_pool = SamplingParamsPool(
-        num_rows=8, vocab_size=32, device="cpu"
-    )
-    scheduler.request_retirer = RequestRetirer(
-        tree_cache=scheduler.tree_cache,
-        beam_coordinator=scheduler.beam_coordinator,
-        hisparse_coordinator=None,
-        uocr_runtime=None,
-        sampling_params_pool=scheduler.sampling_params_pool,
-        send_abort_output=scheduler.send_abort_output,
-        stream_output=Mock(),
-    )
-    scheduler.maybe_init_cancel_retirement_static_scope()
-    return scheduler
+        return Scheduler(get_server_args(), port_args=SimpleNamespace(nccl_port=0))
 
 
 def allocate_cpu_req(scheduler, rid="target", instance="instance-a"):
@@ -157,7 +193,10 @@ def allocate_cpu_req(scheduler, rid="target", instance="instance-a"):
 
 class TestSchedulerCancellationRetirement(CustomTestCase):
     def setUp(self):
-        enter_scope(self, published_topology(disaggregation_mode="null"))
+        enter_scope(
+            self,
+            published_topology(device="cpu", page_size=1, skip_tokenizer_init=True),
+        )
         enter_scope(self, envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True))
         self.outputs = []
         self.abort_outputs = []
@@ -280,6 +319,39 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertIsNone(req.penalty_index)
         self.assertEqual(self.outputs[-1][0].status, "retired")
 
+    def test_receipt_tracks_launch_snapshot_until_result_processing(self):
+        for polling in (False, True):
+            with self.subTest(polling=polling):
+                self.outputs.clear()
+                scheduler = self._scheduler()
+                scheduler.enable_continuous_input_polling = polling
+                req = self._req(scheduler)
+                batch = ScheduleBatch(reqs=[req])
+                batch.add_inflight_step()
+                step = InflightStep(batch.copy(), None)
+                scheduler.inflight_steps.push(step)
+                # Filtering removed the row. Only the launch still names it.
+                step.batch.reqs = []
+                self._cancel(scheduler, req)
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                req.finish_outside_step(FINISH_ABORT())
+                scheduler.request_retirer.release(req, checkpoint=False)
+                scheduler.cancellation_retirement.poll()
+                self.assertEqual(self.outputs, [])
+                done = scheduler.inflight_steps.popleft()
+                scheduler._on_step_processed(done.batch, done.result)
+                self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
+
+    def test_distinct_matches_across_queue_and_inflight_step_are_ambiguous(self):
+        scheduler = self._scheduler()
+        first, second = self._req(scheduler), self._req(scheduler)
+        move([first], scheduler.waiting_queue)
+        scheduler.inflight_steps.push(InflightStep(ScheduleBatch(reqs=[second]), None))
+        self._cancel(scheduler, first)
+        self.assertEqual(self.outputs[-1][0].status, "unknown")
+        self.assertFalse(first.finished())
+        self.assertIsNone(second.to_finish)
+
     def test_running_receipt_waits_for_each_launched_step_and_all_live_holders(self):
         scheduler = self._scheduler(cache_enabled=True)
         req = self._req(scheduler)
@@ -345,10 +417,6 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
     def test_running_timeout_reason_survives_decode_retraction(self):
         """Decode memory pressure must deliver the running timeout, not a retraction error."""
         scheduler = self._scheduler()
-        scheduler.max_queued_requests = None
-        scheduler.enable_priority_scheduling = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.processed_tokens_counter = 0
         req = self._req(scheduler)
         survivor = self._req(scheduler, "survivor", "instance-b")
         survivor.output_ids = array("q", [20])
@@ -408,10 +476,6 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
     def test_waitable_abort_does_not_resume_through_decode_retraction(self):
         """A canceled request must not re-enter prefill during decode retraction."""
         scheduler = self._scheduler()
-        scheduler.max_queued_requests = None
-        scheduler.enable_priority_scheduling = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.processed_tokens_counter = 0
         req = self._req(scheduler)
         survivor = self._req(scheduler, "survivor", "instance-b")
         survivor.output_ids = array("q", [20])
@@ -845,6 +909,13 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self._cancel(scheduler, old)
         # The chunk left the chunked slot for another queue, unreleased.
         scheduler.request_retirer.settle_output(old)
+        # Until the retry runs the pending marker is its only holder.
+        self.assertIs(
+            scheduler._find_cancellation_retirement_target(
+                old.rid, old.request_instance_id
+            ),
+            old,
+        )
         scheduler.running_batch = ScheduleBatch(reqs=[replacement])
         move([replacement], scheduler.running_reqs)
         scheduler.process_pending_chunked_abort()
