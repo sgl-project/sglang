@@ -455,35 +455,43 @@ class BufferModePipeline:
             for pool, tokens in self._host_staging_sizes(kv_tokens, aux_xfers)
         )
 
-    def _host_request_units_and_bytes(
+    def _host_request_units(
         self, kv_tokens: int, aux_xfers: Optional[list[PoolTransfer]]
-    ) -> tuple[int, Optional[int]]:
-        """Host staging in anchor-token units plus exact bytes on a shared arena."""
-        cc = self._cache.cache_controller
-        anchor = cc.mem_pool_host.anchor_entry.host_pool
+    ) -> int:
+        """Host staging in anchor-token accounting units."""
+        if not aux_xfers:
+            return kv_tokens
         if self._shared_host_domain() is None:
             # Aux transfers staged through the anchor's own host pool (an
             # entry aliasing it) occupy anchor tokens as well.
-            return kv_tokens + self._anchor_pool_aux_tokens(aux_xfers or []), None
+            return kv_tokens + self._anchor_pool_aux_tokens(aux_xfers)
+        anchor = self._cache.cache_controller.mem_pool_host.anchor_entry.host_pool
         num_bytes = self._host_staging_bytes(kv_tokens, aux_xfers)
-        return (
-            num_bytes + anchor.size_per_token - 1
-        ) // anchor.size_per_token, num_bytes
+        return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
 
     def _host_allocation_units_and_bytes(
         self,
         host_indices: Optional[torch.Tensor],
         aux_xfers: Optional[list[PoolTransfer]],
     ) -> tuple[int, Optional[int]]:
+        """Host staging in anchor-token units plus exact bytes on a shared arena."""
+        if self._shared_host_domain() is None:
+            if host_indices is None:
+                return 0, None
+            kv_tokens = len(host_indices)
+            if not aux_xfers:
+                return kv_tokens, None
+            return kv_tokens + self._anchor_pool_aux_tokens(aux_xfers), None
         if host_indices is None:
-            return 0, (0 if self._shared_host_domain() is not None else None)
-        return self._host_request_units_and_bytes(len(host_indices), aux_xfers)
-
-    def _host_request_units(
-        self, kv_tokens: int, aux_xfers: Optional[list[PoolTransfer]]
-    ) -> int:
-        """Host staging in anchor-token accounting units."""
-        return self._host_request_units_and_bytes(kv_tokens, aux_xfers)[0]
+            return 0, 0
+        anchor = self._cache.cache_controller.mem_pool_host.anchor_entry.host_pool
+        kv_tokens = len(host_indices)
+        if not aux_xfers:
+            return kv_tokens, kv_tokens * anchor.size_per_token
+        num_bytes = self._host_staging_bytes(kv_tokens, aux_xfers)
+        return (
+            num_bytes + anchor.size_per_token - 1
+        ) // anchor.size_per_token, num_bytes
 
     @staticmethod
     def _parked_hit_cache_key(operation, kv_tokens: int) -> tuple[int, Optional[int]]:
@@ -1274,7 +1282,10 @@ class BufferModePipeline:
                 keys = dict(self._write_intents(piece)).get(intent.pool)
                 if not keys:
                     continue  # covered since admission
-                if self._backup_oversize(*self._sizing(intent.pool, keys)):
+                inherited_ok = intent.oversize_checked and len(keys) <= len(intent.keys)
+                if not inherited_ok and self._backup_oversize(
+                    *self._sizing(intent.pool, keys)
+                ):
                     swept_tokens += len(keys) * page_size
                     continue
                 repaired = _UnifiedBackupIntent(
@@ -2382,16 +2393,29 @@ class BufferModePipeline:
             for transfer in operation.pool_transfers or ()
             if transfer.indices_from_pool is not None
         )
-        retained_units, retained_bytes = self._host_allocation_units_and_bytes(
-            host_indices[:num_tokens], aux_xfers
+        complete_read = num_tokens == len(host_indices)
+        retained_host_indices = (
+            host_indices if complete_read else host_indices[:num_tokens]
         )
         occupied_tokens = operation.buffer_host_occupied_units
-        if occupied_tokens is None:
-            occupied_tokens = (
-                retained_units
-                if num_tokens == len(host_indices)
-                else self.host_allocation_units(host_indices, aux_xfers)
+        occupied_bytes = getattr(operation, "buffer_host_occupied_bytes", None)
+        if (
+            complete_read
+            and occupied_tokens is not None
+            and (occupied_bytes is not None or self._shared_host_domain() is None)
+        ):
+            retained_units = occupied_tokens
+            retained_bytes = occupied_bytes
+        else:
+            retained_units, retained_bytes = self._host_allocation_units_and_bytes(
+                retained_host_indices, aux_xfers
             )
+            if occupied_tokens is None:
+                occupied_tokens = (
+                    retained_units
+                    if complete_read
+                    else self.host_allocation_units(host_indices, aux_xfers)
+                )
 
         staged = self._build_staged_prefetch(
             request,
@@ -2401,6 +2425,7 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
+            host_indices=retained_host_indices,
             retained_units=retained_units,
             retained_bytes=retained_bytes,
             media_identity=(
@@ -2412,7 +2437,7 @@ class BufferModePipeline:
             cache.discard_storage_prefetch_accounting(request)
             self.release_anchor_lock(request)
             cc.append_host_mem_release(
-                host_indices[:num_tokens], extra_pools=aux_xfers or None
+                retained_host_indices, extra_pools=aux_xfers or None
             )
             cc.prefetch_tokens_occupied -= occupied_tokens
             cache.prefetch_loaded_tokens_by_reqid[request] = 0
@@ -2445,6 +2470,7 @@ class BufferModePipeline:
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         *,
+        host_indices: Optional[torch.Tensor] = None,
         retained_units: Optional[int] = None,
         retained_bytes: Optional[int] = None,
     ) -> Optional[_StagedPrefetch]:
@@ -2466,7 +2492,11 @@ class BufferModePipeline:
             matched_len=len(prefix_tokens),
             num_tokens=num_tokens,
             occupied_tokens=occupied_tokens,
-            host_indices=info.host_indices[:num_tokens],
+            host_indices=(
+                host_indices
+                if host_indices is not None
+                else info.host_indices[:num_tokens]
+            ),
             aux_xfers=aux_xfers,
             hash_values=hash_values[: num_tokens // self._cache.page_size],
             operation_id=info.operation.id,

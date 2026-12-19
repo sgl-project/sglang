@@ -1190,8 +1190,15 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
             host_indices=torch.arange(2, dtype=torch.int64),
             alloc_len=2,
         )
+        pipeline._host_staging_sizes = Mock(
+            side_effect=AssertionError("should reuse cached read byte sizes")
+        )
         pipeline.stage_completed_prefetch(op_b.handle, 2, op_b.hash_value)
-        self.assertEqual(pipeline.staged_prefetches[op_b.handle].retained_bytes, 5)
+        staged_b = pipeline.staged_prefetches[op_b.handle]
+        self.assertIs(staged_b.host_indices, op_b.host_indices)
+        self.assertEqual(staged_b.retained_units, op_b.buffer_host_occupied_units)
+        self.assertEqual(staged_b.retained_bytes, 5)
+        self.assertEqual(pipeline._host_request_units(4, []), 4)
 
         parked = _make_hit_op(
             cache,
@@ -1218,9 +1225,6 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         )
         staged = []
         _stub_flush_helpers(pipeline, staged, page_size=1)
-        pipeline._host_staging_sizes = Mock(
-            side_effect=AssertionError("should reuse cached read byte sizes")
-        )
 
         pipeline.flush_pending_writes()
         pipeline.flush_pending_writes()
@@ -1264,8 +1268,8 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         self.assertEqual(len(pipeline.pending_write_queue), 1)
         self.assertEqual(len(oversize_calls), 1)
 
-        # 2) Split repair checks oversize once when building pieces: drops oversize
-        # piece immediately and marks surviving piece oversize_checked=True.
+        # 2) Split repair inherits oversize_checked for non-growing pieces in the
+        # same pool, while still checking and dropping a piece that grew oversize.
         pipeline.pending_write_queue.clear()
         pipeline.inflight_backup_pools.clear()
         pipeline._queued_span_refs.clear()
@@ -1293,7 +1297,7 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
 
         oversize_calls.clear()
         states = pipeline._refresh_pending_backup_intents()
-        self.assertEqual(len(oversize_calls), 2)
+        self.assertEqual(oversize_calls, [(1100, 0)])
         self.assertEqual(len(pipeline.pending_write_queue), 1)
         self.assertEqual(pipeline.pending_write_queue[0].snapshot.node_id, 11)
         self.assertTrue(pipeline.pending_write_queue[0].oversize_checked)
@@ -1306,7 +1310,7 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         pipeline.flush_pending_writes()
         self.assertEqual(staged, [])
         self.assertEqual(len(pipeline.pending_write_queue), 1)
-        self.assertEqual(len(oversize_calls), 2)
+        self.assertEqual(oversize_calls, [(1100, 0)])
 
     def test_independent_aux_pool_avail_ge_parked_need_skips_prefetch_scan(self):
         """With avail >= parked_need on an independent aux pool, active reads
