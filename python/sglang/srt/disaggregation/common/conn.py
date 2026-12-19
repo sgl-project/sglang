@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Callable,
     Dict,
     List,
     Literal,
@@ -85,6 +86,7 @@ from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
+    all_reduce_attn_tp_cp,
     check_stage_state_wires,
     check_state_wire,
     filter_kv_indices_for_cp_rank,
@@ -268,7 +270,8 @@ class SendRecord:
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
-        self.held: Optional[list] = None
+        # A prepared chunk list, or one send waiting for its decode prefix.
+        self.held: Optional[Union[list, Callable[[int], None]]] = None
 
 
 class CommonKVManager(BaseKVManager):
@@ -791,6 +794,11 @@ class CommonKVManager(BaseKVManager):
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
+        if holding and callable(record.held):
+            # Resuming a counted send under _status_lock. Do not hold it again.
+            kv_chunk.send_record = record
+            self._queue_transfer_chunk(kv_chunk)
+            return True
         if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
             return False
         with self._status_lock:
@@ -805,6 +813,21 @@ class CommonKVManager(BaseKVManager):
         self._queue_held_sends(room)
         return True
 
+    def withdraw_held_send(self, room: int, cp_group, tp_group) -> bool:
+        """Block local enqueue during the vote. A peer may already be sending."""
+        with self._status_lock:
+            record = self.send_record(room)
+            held, record.held = record.held, None
+        can_yield = bool(held) or self.is_dummy_cp_rank
+        [agreed] = all_reduce_attn_tp_cp([int(can_yield)], cp_group, tp_group)
+        if agreed:
+            self._forget_sends(room)
+        elif held:
+            with self._status_lock:
+                record.held = held
+            self._queue_held_sends(room)
+        return bool(agreed)
+
     def _queue_held_sends(self, room: int) -> None:
         """Queue the room's held sends once it leaves Bootstrapping; a failed or
         cleared room drops them."""
@@ -815,12 +838,24 @@ class CommonKVManager(BaseKVManager):
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
-            held, record.held = record.held, None
             # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
+                record.held = None
                 return
-            for kv_chunk in held:
-                self._queue_transfer_chunk(kv_chunk)
+            if not callable(record.held):
+                held, record.held = record.held, None
+                for kv_chunk in held:
+                    self._queue_transfer_chunk(kv_chunk)
+                return
+            try:
+                record.held(self.req_to_decode_prefix_len[room])
+                return
+            except Exception as exc:
+                reason = f"Failed to queue parked KV: {exc}"
+            finally:
+                record.held = None
+        # Failure notification takes the status lock and may contact peers.
+        self.conclude_failure(bootstrap_room=room, failure_reason=reason)
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -2864,6 +2899,9 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    defer_prefix = False
+    sent_prefix_len = 0
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -3077,6 +3115,42 @@ class CommonKVSender(BaseKVSender):
         send_aux: bool = True,
     ):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
+            return
+
+        if self.defer_prefix:
+            self.defer_prefix = False
+            mgr, room = self.kv_mgr, self.bootstrap_room
+            if mgr.is_dummy_cp_rank:
+                return
+
+            def send_suffix(prefix: int) -> None:
+                args = mgr.kv_args
+                if not 0 <= prefix <= num_kv_tokens or prefix % args.page_size:
+                    raise ValueError(f"Invalid decode prefix length {prefix}")
+                peers = mgr.transfer_infos[room].values()
+                if any(p.decode_prefix_len not in (None, prefix) for p in peers):
+                    raise ValueError("Decode ranks disagree on the cached prefix")
+                # Slice logical pages before the usual CP/shard split.
+                skip = prefix // args.page_size
+                pages = kv_indices[skip:]
+                for i, kind in enumerate(args.state_types):
+                    if kind in (StateType.DSA, StateType.BLOCK_SCALE):
+                        state_indices[i] = state_indices[i][skip:]
+                self.sent_prefix_len = prefix
+                self.init(len(pages), self.aux_index)
+                self.send(
+                    pages,
+                    state_indices,
+                    num_kv_tokens - prefix,
+                    indices_event,
+                    send_aux,
+                )
+
+            with mgr._status_lock:
+                record = mgr.send_record(room)
+                record.held = send_suffix
+                record.queued += 1
+            mgr._queue_held_sends(room)
             return
 
         kv_indices, index_slice, is_last_chunk, should_skip = (
