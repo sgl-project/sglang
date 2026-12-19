@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLABufferInfo,
     PageRowBufferInfo,
 )
+from sglang.srt.mem_cache.hicache_host_budget import hicache_pool_alloc_reporter
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -1907,14 +1908,34 @@ def build_unified_host_stack(
     )
 
 
+def _report_pinned_pool_alloc(
+    reporter: Optional[Callable[[int], None]], host_pool: Any
+) -> None:
+    if (
+        reporter is None
+        or getattr(host_pool, "_is_dummy", False)
+        or not getattr(host_pool, "pin_memory", False)
+    ):
+        return
+    size = getattr(host_pool, "size", 0)
+    size_per_token = getattr(host_pool, "size_per_token", 0)
+    nbytes = int(size) * int(size_per_token)
+    if nbytes > 0:
+        reporter(nbytes)
+
+
 def build_host_pool_group(*, config: HostPoolGroupConfig) -> HostPoolGroup:
+    reporter = hicache_pool_alloc_reporter.get()
     root_host_pool = build_kv_host_pool(
         kv_pool=config.root,
         page_size=config.transfer_page_size,
         mtp_draft_device_pools=config.packed_draft_device_pools,
     )
+    _report_pinned_pool_alloc(reporter, root_host_pool)
     return HostPoolGroup(
-        _build_pool_entries(config=config, root_host_pool=root_host_pool)
+        _build_pool_entries(
+            config=config, root_host_pool=root_host_pool, alloc_reporter=reporter
+        )
     )
 
 
@@ -1997,6 +2018,7 @@ def _build_pool_entries(
     root_host_pool: Any,
     root_host_evict_fn: Optional[Callable[[int], Any]] = None,
     device_translate: Optional[Callable[[Any], Any]] = None,
+    alloc_reporter: Optional[Callable[[int], None]] = None,
 ) -> list[PoolEntry]:
     """``device_translate`` maps controller ids to rows of ``config.root`` (a
     unified owner's view), which every entry here indexes."""
@@ -2017,6 +2039,7 @@ def _build_pool_entries(
         host_pool = _build_sidecar_host_pool(
             config=sidecar, root=config.root, root_host_pool=root_host_pool
         )
+        _report_pinned_pool_alloc(alloc_reporter, host_pool)
         entries.append(
             build_pool_entry(
                 name=sidecar.pool_name,
