@@ -458,6 +458,168 @@ class TestExtendAttention(CustomTestCase):
             is_causal=False,
         )
 
+    def _test_mla_extend_attention_once(
+        self, b_seq_len_prefix, b_seq_len_extend, num_heads=16, page_size=None
+    ):
+        # mla_extend_attention_cpu against bmm_cpu up-projections attended by
+        # extend_attention_cpu; DeepSeek-V2/V3 shapes, new tokens in the latent cache.
+        dtype = torch.bfloat16
+        kv_lora_rank, qk_nope_head_dim, qk_rope_head_dim, v_head_dim = 512, 128, 64, 128
+        head_size = qk_nope_head_dim + qk_rope_head_dim
+        B = len(b_seq_len_prefix)
+        b_seq_len_extend = torch.tensor(b_seq_len_extend, dtype=torch.int32)
+        b_seq_len = torch.tensor(b_seq_len_prefix, dtype=torch.int64) + b_seq_len_extend
+        extend_token_num = int(b_seq_len_extend.sum())
+        b_start_loc_extend = torch.zeros((B,), dtype=torch.int32)
+        b_start_loc_extend[1:] = torch.cumsum(b_seq_len_extend[:-1], 0)
+
+        # requests in shuffled rows of the pool; their tokens contiguous at an
+        # unaligned offset, or in shuffled pages
+        max_context_len = int(b_seq_len.max())
+        total_token_num = int(b_seq_len.sum()) + 7
+        b_req_idx = torch.randperm(B + 2)[:B]
+        req_to_tokens = torch.zeros((B + 2, max_context_len), dtype=torch.int32)
+        if page_size is None:
+            start = 3
+            for i in range(B):
+                req_to_tokens[b_req_idx[i], : b_seq_len[i]] = torch.arange(
+                    start, start + b_seq_len[i]
+                )
+                start += int(b_seq_len[i])
+        else:
+            num_pages = sum(-(-int(s) // page_size) for s in b_seq_len)
+            total_token_num = num_pages * page_size
+            pages = torch.randperm(num_pages)
+            for i in range(B):
+                n = -(-int(b_seq_len[i]) // page_size)
+                rows = pages[:n, None] * page_size + torch.arange(page_size)
+                req_to_tokens[b_req_idx[i], : b_seq_len[i]] = rows.flatten()[
+                    : b_seq_len[i]
+                ]
+                pages = pages[n:]
+
+        kv_buffer = torch.randn(
+            (total_token_num, 1, kv_lora_rank + qk_rope_head_dim), dtype=dtype
+        )
+        # kv_b_proj's weight [num_heads * (qk_nope_head_dim + v_head_dim), kv_lora_rank]
+        # as the AMX path packs it; the kernel reads W_UK^T and W_UV^T from it
+        w_kv = (
+            torch.randn(
+                (num_heads, qk_nope_head_dim + v_head_dim, kv_lora_rank), dtype=dtype
+            )
+            / kv_lora_rank**0.5
+        )
+        w_kv_packed = torch.ops.sgl_kernel.convert_weight_packed(
+            w_kv.view(-1, kv_lora_rank)
+        ).view_as(w_kv)
+        q_extend = (
+            torch.randn((extend_token_num, num_heads, head_size), dtype=dtype) * 2
+        )
+        sm_scale = 1.0 / (head_size**0.5)
+
+        o_extend = torch.empty((extend_token_num, num_heads, v_head_dim), dtype=dtype)
+        torch.ops.sgl_kernel.mla_extend_attention_cpu(
+            q_extend=q_extend,
+            o_extend=o_extend,
+            kv_buffer=kv_buffer,
+            w_kc=w_kv_packed[:, :qk_nope_head_dim],
+            w_vc=w_kv_packed[:, qk_nope_head_dim:],
+            req_to_token=req_to_tokens,
+            req_pool_indices=b_req_idx,
+            seq_lens=b_seq_len,
+            extend_seq_lens=b_seq_len_extend,
+            extend_start_loc=b_start_loc_extend,
+            max_len_extend=-1,
+            sm_scale=sm_scale,
+        )
+
+        k_buffer = torch.empty(
+            (int(b_seq_len.sum()), num_heads, head_size), dtype=dtype
+        )
+        v_buffer = torch.empty(
+            (int(b_seq_len.sum()), num_heads, v_head_dim), dtype=dtype
+        )
+        req_to_tokens_ref = torch.zeros((B, max_context_len), dtype=torch.int32)
+        extend_rows = []
+        start = 0
+        for i in range(B):
+            seq_len, prefix_len = (
+                int(b_seq_len[i]),
+                int(b_seq_len[i] - b_seq_len_extend[i]),
+            )
+            latent = kv_buffer[req_to_tokens[b_req_idx[i], :seq_len].long(), 0]
+            kv_c = latent[:, :kv_lora_rank].unsqueeze(0).expand(num_heads, -1, -1)
+            k = k_buffer[start : start + seq_len]
+            torch.ops.sgl_kernel.bmm_cpu(
+                k[..., :qk_nope_head_dim].transpose(0, 1),
+                kv_c,
+                w_kv[:, :qk_nope_head_dim].contiguous(),
+                False,
+                None,
+            )
+            k[..., qk_nope_head_dim:] = latent[:, None, kv_lora_rank:]
+            torch.ops.sgl_kernel.bmm_cpu(
+                v_buffer[start : start + seq_len].transpose(0, 1),
+                kv_c,
+                w_kv[:, qk_nope_head_dim:].contiguous(),
+                False,
+                None,
+            )
+            req_to_tokens_ref[i, :seq_len] = torch.arange(start, start + seq_len)
+            extend_rows.append(torch.arange(start + prefix_len, start + seq_len))
+            start += seq_len
+        extend_rows = torch.cat(extend_rows)
+
+        o_ref = torch.empty_like(o_extend)
+        torch.ops.sgl_kernel.extend_attention_cpu(
+            q_extend,
+            k_buffer[extend_rows],
+            v_buffer[extend_rows],
+            o_ref,
+            k_buffer,
+            v_buffer,
+            1.0,
+            1.0,
+            req_to_tokens_ref,
+            torch.arange(B, dtype=torch.int64),
+            b_seq_len,
+            b_seq_len_extend,
+            b_start_loc_extend,
+            int(b_seq_len_extend.max()),
+            sm_scale,
+            0.0,  # logit_cap
+            False,  # is_cross_attn
+            0,  # sliding_window_size
+            None,  # encoder_lens
+            None,  # sinks
+            None,  # tree_mask
+            True,  # is_causal
+        )
+
+        # Bit-equal with GCC at -O2 and -O3 (same GEMMs and softmax order); one bf16
+        # ulp is allowed, since contracting the softmax update is up to the compiler.
+        torch.testing.assert_close(o_extend, o_ref, atol=0, rtol=2**-7)
+
+    def test_mla_extend_attention(self):
+        for page_size in [None, 16]:
+            # a cached prefix ending inside a key block
+            self._test_mla_extend_attention_once(
+                b_seq_len_prefix=[97], b_seq_len_extend=[37], page_size=page_size
+            )
+            # mixed batch: 128 x 256 blocks with partial blocks, a one-row extend
+            self._test_mla_extend_attention_once(
+                b_seq_len_prefix=[300, 0, 1000],
+                b_seq_len_extend=[40, 300, 1],
+                page_size=page_size,
+            )
+            # 256 x 768 blocks, few heads
+            self._test_mla_extend_attention_once(
+                b_seq_len_prefix=[1500],
+                b_seq_len_extend=[1100],
+                num_heads=4,
+                page_size=page_size,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

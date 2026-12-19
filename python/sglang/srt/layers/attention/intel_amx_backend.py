@@ -53,6 +53,7 @@ class IntelAMXAttnBackend(AttentionBackend):
         ).shape[-1]
         self.decode_attention_fwd = torch.ops.sgl_kernel.decode_attention_cpu
         self.extend_attention_fwd = torch.ops.sgl_kernel.extend_attention_cpu
+        self.mla_extend_attention_fwd = torch.ops.sgl_kernel.mla_extend_attention_cpu
 
         # Number of KV splits used by decode_attention_cpu; attn_logits is
         # sized [bs, num_head, num_kv_splits, v_head_dim + 1] to match.
@@ -290,6 +291,26 @@ class IntelAMXAttnBackend(AttentionBackend):
             req_to_token, req_pool_indices = self._swa_kv_indices(
                 req_to_token, req_pool_indices, seq_lens
             )
+        if (
+            self.use_mla
+            # handle_attention_intel_amx keeps equal widths latent for prefix batches.
+            and key_buffer.shape[-1] != layer.qk_head_dim
+            and forward_batch.extend_prefix_lens_cpu is not None
+            and any(forward_batch.extend_prefix_lens_cpu)
+        ):
+            return self._forward_extend_latent_prefix(
+                q=q,
+                o=o,
+                layer=layer,
+                kv_buffer=key_buffer,
+                kv_lora_rank=value_buffer.shape[-1],
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                extend_seq_lens=extend_seq_lens,
+                extend_start_loc=extend_start_loc,
+                max_extend_len=max_extend_len,
+            )
         self.extend_attention_fwd(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k,
@@ -313,6 +334,42 @@ class IntelAMXAttnBackend(AttentionBackend):
             sinks,
             tree_mask,
             is_causal,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+    def _forward_extend_latent_prefix(
+        self,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        layer: RadixAttention,
+        kv_buffer: torch.Tensor,
+        kv_lora_rank: int,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        extend_seq_lens: torch.Tensor,
+        extend_start_loc: torch.Tensor,
+        max_extend_len: int,
+    ) -> torch.Tensor:
+        # extend_attention_cpu cannot read a latent prefix for per-head queries;
+        # the kernel reads it and the new rows, which forward_normal_prepare wrote.
+        qk_nope_head_dim = layer.qk_head_dim - (kv_buffer.shape[-1] - kv_lora_rank)
+        w_kv = layer.kv_b_proj.weight.view(
+            layer.tp_q_head_num, qk_nope_head_dim + layer.v_head_dim, kv_lora_rank
+        )
+        self.mla_extend_attention_fwd(
+            q_extend=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+            o_extend=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+            kv_buffer=kv_buffer,
+            w_kc=w_kv[:, :qk_nope_head_dim],
+            w_vc=w_kv[:, qk_nope_head_dim:],
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            extend_seq_lens=extend_seq_lens,
+            extend_start_loc=extend_start_loc,
+            max_len_extend=max_extend_len,
+            sm_scale=layer.scaling,
         )
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
