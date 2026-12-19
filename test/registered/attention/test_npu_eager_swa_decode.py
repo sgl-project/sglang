@@ -1,5 +1,3 @@
-"""Numerical regression for Ascend eager sliding-window decode with paged KV."""
-
 import unittest
 from types import SimpleNamespace
 
@@ -65,7 +63,6 @@ class TestEagerSwaDecode(CustomTestCase):
                     v.zero_()
                     for i, length in enumerate(lengths):
                         first = max(0, length - window)
-                        # Mark the excluded key, first visible key and current key.
                         for channel, pos in enumerate((first - 1, first, length - 1)):
                             if pos >= 0:
                                 v[table[i, pos // page], pos % page, channel] = 128

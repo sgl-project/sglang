@@ -4772,15 +4772,12 @@ class AscendAttnBackend(AttentionBackend):
 
                     pre_tokens = layer.sliding_window_size
                     if sinks is None:
-                        # A model window getter may already exclude the query token.
                         if (
                             pre_tokens != self.sliding_window_size
                             or pre_tokens + 1 != self.configured_sliding_window_size
                         ):
                             pre_tokens -= 1
 
-                        # Single-query BSND can read the band mask as dense.
-                        # Skip masking when all pages fit inside the window.
                         use_swa_mask = (
                             block_tables.shape[1] * block_size > pre_tokens + 1
                         )
@@ -4792,7 +4789,6 @@ class AscendAttnBackend(AttentionBackend):
                     batch_size = len(self.forward_metadata.seq_lens)
                     if use_tnd:
                         query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
-                        # TND uses cumulative Q lengths even with paged KV.
                         q_lens = list(range(1, batch_size + 1))
                     else:
                         query = q.view(
