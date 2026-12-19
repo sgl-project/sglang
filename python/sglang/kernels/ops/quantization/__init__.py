@@ -44,6 +44,16 @@ for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
 del _name
 
 
+register_kernel(
+    KernelSpec(
+        op="quantization.fp8_linear_prepack_cpu",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.quantization.fp8_cpu:fp8_linear_prepack_cpu",
+        capabilities=frozenset({CapabilityRequirement.CPU}),
+    )
+)
+
+
 def sgl_per_token_quant_fp8(
     input: torch.Tensor,
     output_q: torch.Tensor,
@@ -84,9 +94,16 @@ def sgl_per_token_group_quant_8bit(
     )
 
 
+def fp8_linear_prepack_cpu(weight, scales, block_size, weight_only=False):
+    return get_kernel("quantization.fp8_linear_prepack_cpu", KernelBackend.AOT)(
+        weight, scales, block_size, weight_only
+    )
+
+
 __all__ = [
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
+    "fp8_linear_prepack_cpu",
 ]
 
 

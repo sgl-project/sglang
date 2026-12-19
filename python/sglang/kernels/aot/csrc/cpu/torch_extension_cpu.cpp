@@ -354,14 +354,15 @@ at::Tensor int8_scaled_mm_cpu(
     bool is_vnni);
 
 // fp8 gemm
-at::Tensor fp8_scaled_mm_cpu(
+at::Tensor fp8_scaled_mm_dispatch_cpu(
     at::Tensor& mat1,
     at::Tensor& mat2,
     at::Tensor& scales2,
     std::vector<int64_t> block_size,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& input_scale);
 
 at::Tensor fp8_per_tensor_scaled_mm_cpu(
     at::Tensor& mat1,
@@ -565,6 +566,7 @@ void shm_reduce_scatter_tensor(at::Tensor& output_tensor, at::Tensor& data, int6
 // pack qkv
 at::Tensor pack_qkv_destination_major_cpu(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, int64_t world_size, at::Tensor& out);
+
 // rope
 void rotary_embedding_cpu(
     at::Tensor& positions,
@@ -716,6 +718,11 @@ void store_cache_cpu(
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
 
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+std::tuple<at::Tensor, at::Tensor>
+fp8_linear_prepack_cpu(at::Tensor& weight, const at::Tensor& scales, std::vector<int64_t> block_size, bool weight_only);
+#endif
+
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
 // will be modified in-place to avoid incorrect fusing and execution order on graph mode.
@@ -729,6 +736,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("gelu_and_mul_cpu", torch::kCPU, &gelu_and_mul_cpu);
   m.def("fused_sigmoid_mul_cpu(Tensor(a!) input, Tensor gate) -> ()");
   m.impl("fused_sigmoid_mul_cpu", torch::kCPU, &fused_sigmoid_mul_cpu);
+
+#if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
+  m.def(
+      "fp8_linear_prepack_cpu(Tensor weight, Tensor scales, int[] block_size, bool weight_only=False) -> (Tensor, "
+      "Tensor)");
+  m.impl("fp8_linear_prepack_cpu", torch::kCPU, &fp8_linear_prepack_cpu);
+#endif
 
   // norm
   m.def("rmsnorm_cpu(Tensor input, Tensor weight, float eps) -> Tensor");
@@ -961,8 +975,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // fp8 gemm
   m.def(
       "fp8_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, int[] block_size, Tensor? bias, ScalarType "
-      "out_dtype, bool is_vnni) -> Tensor");
-  m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+      "out_dtype, bool is_vnni, Tensor? input_scale=None) -> Tensor");
+  m.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_dispatch_cpu);
   m.def(
       "fp8_per_tensor_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType "
       "out_dtype, bool is_vnni) -> Tensor");

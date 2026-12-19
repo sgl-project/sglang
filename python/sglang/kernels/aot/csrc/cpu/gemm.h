@@ -464,3 +464,11 @@ void tinygemm_kernel(
     bool store_out,
     bool use_brgemm,
     bool do_dequant = true);
+
+at::Tensor fp8_w8a8_gemm(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& weight_scales,
+    const std::optional<at::Tensor>& input_scale,
+    const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype);

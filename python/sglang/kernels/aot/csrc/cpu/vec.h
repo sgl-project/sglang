@@ -99,9 +99,9 @@ inline __m128i cvtfp32_fp8e4m3(__m512 values) {
   return at::vec::cvtfp32_fp8e4m3(values);
 }
 
-#if defined(CPU_CAPABILITY_AVX10_2)
+#if defined(CPU_CAPABILITY_AMX_FP8)
 template <>
-__attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AVX10_2>(__m512 values) {
+__attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AMX_FP8>(__m512 values) {
   __m256i rounded_to_zero = _mm512_cvtps_ph(values, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
   __mmask16 inexact = _mm512_cmp_ps_mask(values, _mm512_cvtph_ps(rounded_to_zero), _CMP_NEQ_OQ);
   __m256i rounded_to_odd = _mm256_or_si256(rounded_to_zero, _mm256_maskz_set1_epi16(inexact, 1));

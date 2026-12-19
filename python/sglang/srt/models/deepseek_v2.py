@@ -1034,6 +1034,10 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if _is_cpu:
+                # shared_expert_cpu needs 2D W8A16 weights
+                self.shared_experts.gate_up_proj.cpu_w8a16_only = True
+                self.shared_experts.down_proj.cpu_w8a16_only = True
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -2513,6 +2517,10 @@ class DeepseekV2AttentionMLA(
                 prefix=add_prefix("q_b_proj", prefix),
                 parallel_group="attn_tp",
             )
+            if _is_cpu:
+                # qkv_proj_with_rope needs 2D W8A16 weights
+                self.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
+                self.q_b_proj.cpu_w8a16_only = True
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,

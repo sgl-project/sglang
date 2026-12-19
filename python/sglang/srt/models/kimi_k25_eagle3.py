@@ -123,6 +123,7 @@ class Eagle3MLADecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("self_attn.fused_qkv_a_proj_with_mqa", prefix),
         )
+        attn.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
         # Recompute fused-proj-dependent flags so they reflect the new input dim.
         attn.has_fused_proj = True
         attn._use_min_latency_fused_a_gemm = False

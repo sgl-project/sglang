@@ -3147,6 +3147,7 @@ def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
     replica.orig_dtype = getattr(layer, "orig_dtype", None)
     replica.deepgemm_mxfp8_input = getattr(layer, "deepgemm_mxfp8_input", False)
     replica.keep_plain_weight_layout = getattr(layer, "keep_plain_weight_layout", False)
+    replica.cpu_w8a16_only = layer.cpu_w8a16_only
     replica.prefix = f"{getattr(layer, 'prefix', 'q_b_proj')}.dcp_replica"
     replica.quant_method = layer.quant_method
     layer.quant_method.process_weights_after_loading(replica)
