@@ -4,7 +4,6 @@ import asyncio
 import base64
 import copy
 import logging
-import math
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -43,7 +42,8 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     AudioInput,
     MiMoAudioPipeline,
 )
-from sglang.srt.multimodal.processors.qwen_vl import smart_nframes
+from sglang.srt.multimodal.qwen_vl_media_processing import smart_nframes
+from sglang.srt.multimodal.vision_geometry import resize_to_pixel_budget
 from sglang.srt.runtime_context import get_device
 
 logger = logging.getLogger(__name__)
@@ -1328,16 +1328,9 @@ class MiMoProcessor:
             raise ValueError(
                 f"absolute aspect ratio must be smaller than 200, got {max(height, width) / min(height, width)}"
             )
-        h_bar = round(height / factor) * factor
-        w_bar = round(width / factor) * factor
-        if h_bar * w_bar > max_pixels:
-            beta = math.sqrt((height * width) / max_pixels)
-            h_bar = math.floor(height / beta / factor) * factor
-            w_bar = math.floor(width / beta / factor) * factor
-        elif h_bar * w_bar < min_pixels:
-            beta = math.sqrt(min_pixels / (height * width))
-            h_bar = math.ceil(height * beta / factor) * factor
-            w_bar = math.ceil(width * beta / factor) * factor
+        h_bar, w_bar = resize_to_pixel_budget(
+            height, width, factor, min_pixels, max_pixels
+        )
         return int(h_bar), int(w_bar)
 
     @staticmethod
