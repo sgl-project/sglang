@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import functools
 import math
+from collections import deque
+from dataclasses import dataclass, field
 from typing import List, Union
 
 import numpy as np
@@ -96,6 +98,214 @@ def tile_owners(
     return owners
 
 
+@dataclass
+class TileGrid:
+    """One tiled decode's latent tiles (row-major) and assembly layout."""
+
+    tiles: list[torch.Tensor]
+    rows: int
+    cols: int
+    y_overlap: list[int]
+    x_overlap: list[int]
+
+
+class TileDecodeSchedule:
+    """Decodes the tiles of the VAE's tiled decodes over the decode group.
+
+    The default schedules one temporal window at a time: each window's tiles
+    are dealt over the group (``_decode_tile_owners``, light-rank hand-off
+    included) and gathered before the next window starts.
+    """
+
+    def begin(self, vae, grids: list[TileGrid]) -> None:
+        """Every window grid of one ``decode_temporal`` call, in decode
+        order, before the first window decodes. The default does nothing."""
+
+    def decode(self, vae, grid: TileGrid, window: int | None) -> list[torch.Tensor]:
+        """Every decoded tile of ``grid``, in grid order. ``window`` is the
+        grid's window index in the running ``decode_temporal`` call, or
+        ``None`` outside one."""
+        return vae._decode_tiles_per_window(grid)
+
+    def end(self, vae) -> None:
+        """After the call's last window, also when the decode raises."""
+
+
+@dataclass
+class _CrossWindowRun:
+    start_window: int
+    end_window: int
+    expected_window: int
+    tile_key: tuple[tuple[int, ...], torch.dtype, torch.device]
+    grid_sizes: list[int]
+    units: list[torch.Tensor | None]
+    cursor: int = 0
+    buffer: deque[torch.Tensor] = field(default_factory=deque)
+    decoded_spec: tuple[tuple[int, ...], torch.dtype] | None = None
+
+
+class CrossWindowTileDecodeSchedule(TileDecodeSchedule):
+    """Schedule equal-shaped tiles across adjacent temporal windows.
+
+    When a window's tile count is not divisible by the decode group size
+    (for example 28 tiles per window on 8 ranks), per-window scheduling
+    leaves the same ranks one tile short on every window. This schedule
+    flattens contiguous runs of equal-shaped window grids and decodes them
+    in balanced waves of multiples of ``tile_world_size``, buffering at most
+    ``tile_world_size - 1`` pre-decoded tiles for the next window while
+    preserving window assembly order, ``on_frames`` streaming, and
+    light-rank audio overlap hand-off.
+    """
+
+    def __init__(self) -> None:
+        self._runs: dict[int, _CrossWindowRun] = {}
+        self._tile_rank: int = 0
+        self._tile_world_size: int = 1
+
+    @staticmethod
+    def _uniform_grid_key(
+        grid: TileGrid,
+    ) -> tuple[tuple[int, ...], torch.dtype, torch.device] | None:
+        if not grid.tiles:
+            return None
+        first = grid.tiles[0]
+        key = (tuple(first.shape), first.dtype, first.device)
+        for tile in grid.tiles[1:]:
+            if (tuple(tile.shape), tile.dtype, tile.device) != key:
+                return None
+        return key
+
+    def begin(self, vae, grids: list[TileGrid]) -> None:
+        self.end(vae)
+        if not getattr(vae, "parallel_tiling", False) or getattr(
+            vae, "training", False
+        ):
+            return
+        tile_rank, tile_world_size = get_tile_parallel_state()
+        if tile_world_size <= 1:
+            return
+        _, window_batch = vae._batch_caps()
+        if window_batch != 1:
+            return
+
+        self._tile_rank = tile_rank
+        self._tile_world_size = tile_world_size
+
+        n = len(grids)
+        idx = 0
+        while idx < n:
+            key = self._uniform_grid_key(grids[idx])
+            if key is None:
+                idx += 1
+                continue
+            stop = idx + 1
+            while stop < n and self._uniform_grid_key(grids[stop]) == key:
+                stop += 1
+
+            run_grids = grids[idx:stop]
+            run_sizes = [len(g.tiles) for g in run_grids]
+            total_units = sum(run_sizes)
+            if (
+                stop - idx >= 2
+                and total_units >= tile_world_size
+                and any(size % tile_world_size != 0 for size in run_sizes)
+            ):
+                units: list[torch.Tensor | None] = [
+                    tile for g in run_grids for tile in g.tiles
+                ]
+                run = _CrossWindowRun(
+                    start_window=idx,
+                    end_window=stop,
+                    expected_window=idx,
+                    tile_key=key,
+                    grid_sizes=run_sizes,
+                    units=units,
+                )
+                for w in range(idx, stop):
+                    self._runs[w] = run
+            idx = stop
+
+    def decode(self, vae, grid: TileGrid, window: int | None) -> list[torch.Tensor]:
+        if window is None:
+            return vae._decode_tiles_per_window(grid)
+        run = self._runs.get(window)
+        if run is None:
+            return vae._decode_tiles_per_window(grid)
+        expected_size = run.grid_sizes[window - run.start_window]
+        if (
+            window != run.expected_window
+            or len(grid.tiles) != expected_size
+            or self._uniform_grid_key(grid) != run.tile_key
+        ):
+            self._drop_run(run)
+            return vae._decode_tiles_per_window(grid)
+
+        run.expected_window += 1
+        grid_len = len(grid.tiles)
+        need = grid_len - len(run.buffer)
+        if need > 0:
+            world = self._tile_world_size
+            remaining = len(run.units) - run.cursor
+            if vae.light_tile_budget > 0:
+                wave_len = need
+            else:
+                wave_len = min(remaining, ((need + world - 1) // world) * world)
+            wave_tiles = run.units[run.cursor : run.cursor + wave_len]
+            for i in range(run.cursor, run.cursor + wave_len):
+                run.units[i] = None
+            run.cursor += wave_len
+
+            owners = vae._decode_tile_owners(wave_len, world)
+            tile_batch, _ = vae._batch_caps()
+            if vae.training and vae.decoder.mask_enabled:
+                tile_batch = 1
+            decoded_tasks = vae._run_tile_tasks(
+                wave_tiles,
+                vae._local_tile_indices(owners, self._tile_rank),
+                vae.decode,
+                tile_batch=tile_batch,
+            )
+            if run.decoded_spec is not None:
+                spec_shape, spec_dtype = run.decoded_spec
+                template_ref = wave_tiles[0]
+
+                def like():
+                    return template_ref.new_empty(spec_shape, dtype=spec_dtype)
+
+            else:
+                like = functools.partial(vae._decoded_tile_like, wave_tiles[0])
+
+            wave_decoded = vae._all_gather_tiled_results(decoded_tasks, owners, like)
+            if run.decoded_spec is None and wave_decoded:
+                run.decoded_spec = (
+                    tuple(wave_decoded[0].shape),
+                    wave_decoded[0].dtype,
+                )
+            run.buffer.extend(wave_decoded)
+
+        result = [run.buffer.popleft() for _ in range(grid_len)]
+        if run.expected_window == run.end_window:
+            self._drop_run(run)
+        elif run.buffer:
+            # Copy carry-over tiles out of the full all-gather allocation so
+            # the consumed wave's buffer can be released before the next wave.
+            run.buffer = deque(tile.clone() for tile in run.buffer)
+        return result
+
+    def _drop_run(self, run: _CrossWindowRun) -> None:
+        for w in range(run.start_window, run.end_window):
+            if self._runs.get(w) is run:
+                del self._runs[w]
+        run.units.clear()
+        run.buffer.clear()
+
+    def end(self, vae) -> None:
+        for run in list(self._runs.values()):
+            run.units.clear()
+            run.buffer.clear()
+        self._runs.clear()
+
+
 class DiagonalGaussianDistribution(object):
     def __init__(self, parameters, upcast_fp32=True):
         if upcast_fp32:
@@ -178,6 +388,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
     # decode stage from the quality tier; None keeps one tile and one window
     # per decoder forward.
     _sgl_gate: VaeFastPathGate | None = None
+    # A backend may assign its own per instance (e.g. in Platform.optimize_vae).
+    decode_schedule: TileDecodeSchedule = TileDecodeSchedule()
     # Decode rank still busy with other work (the audio decode) when the tiled
     # decodes start, how many of its tiles they still hand to the others, and
     # how many each tiled decode leaves it until that budget is spent.
@@ -214,6 +426,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         self._blend_weight_cache = {}
         # (latent tile shape, dtype, autocast dtype) -> decoded tile (shape, dtype)
         self._decoded_tile_specs = {}
+        if "decode_schedule" not in self.__dict__:
+            self.decode_schedule = CrossWindowTileDecodeSchedule()
         self.latent_patch_size = kwargs.get("latent_patch_size", 1)
         self.crop_mode = kwargs.get("crop_mode", "top_left")
         self.pixel_norm_type = kwargs.get("pixel_norm_type", "imagenet")
@@ -399,10 +613,16 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         """An empty decoded ``tile``, for a rank that decodes no tile of a tiled
         decode but still joins its all-gather; the first one of each latent
         tile shape decodes the tile to learn the output's."""
+        device_type = tile.device.type
+        autocast_dtype = (
+            torch.get_autocast_dtype(device_type)
+            if device_type in ("cuda", "npu") and torch.is_autocast_enabled(device_type)
+            else False
+        )
         key = (
             tuple(tile.shape),
             tile.dtype,
-            torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda"),
+            autocast_dtype,
         )
         spec = self._decoded_tile_specs.get(key)
         if spec is None:
@@ -536,12 +756,8 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
 
         return z
 
-    def tiled_decode(self, z):
-        if self.parallel_tiling:  # Fast online decoding for large videos
-            tile_rank, tile_world_size = get_tile_parallel_state()
-        else:
-            tile_rank, tile_world_size = 0, 1
-
+    def decode_tile_grid(self, z) -> TileGrid:
+        """Split a latent clip into row-major decoder tiles and assembly layout."""
         height, width = (
             z.shape[-2] * self.vae_ratio,
             z.shape[-1] * self.vae_ratio,
@@ -549,23 +765,37 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         y_idx, y_len, y_overlap = self.split_tiles(height, True)
         x_idx, x_len, x_overlap = self.split_tiles(width, True)
 
-        i_max, j_max = len(y_idx), len(x_idx)
-        num_tiles = i_max * j_max
-        if tile_world_size > num_tiles:
-            # See tiled_encode: small canvases fall back to replicated local
-            # tiling so no decode rank is assigned an empty task list.
-            tile_rank, tile_world_size = 0, 1
-
         z_tiles = []
-        for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
+        for i_pos, i_len in zip(y_idx, y_len):
             i_pos, i_len = (
                 i_pos // self.vae_ratio,
                 i_len // self.vae_ratio,
             )
-            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
+            for j_pos, j_len in zip(x_idx, x_len):
                 j_pos, j_len = (j_pos // self.vae_ratio, j_len // self.vae_ratio)
                 tile = z[..., i_pos : i_pos + i_len, j_pos : j_pos + j_len]
                 z_tiles.append(tile)
+
+        return TileGrid(
+            tiles=z_tiles,
+            rows=len(y_idx),
+            cols=len(x_idx),
+            y_overlap=y_overlap,
+            x_overlap=x_overlap,
+        )
+
+    def _decode_tiles_per_window(self, grid: TileGrid) -> list[torch.Tensor]:
+        if self.parallel_tiling:  # Fast online decoding for large videos
+            tile_rank, tile_world_size = get_tile_parallel_state()
+        else:
+            tile_rank, tile_world_size = 0, 1
+
+        z_tiles = grid.tiles
+        num_tiles = len(z_tiles)
+        if tile_world_size > num_tiles:
+            # See tiled_encode: small canvases fall back to replicated local
+            # tiling so no decode rank is assigned an empty task list.
+            tile_rank, tile_world_size = 0, 1
 
         owners = self._decode_tile_owners(num_tiles, tile_world_size)
         tile_batch, _ = self._batch_caps()
@@ -579,20 +809,24 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         )
 
         if tile_world_size > 1:
-            all_decoded = self._all_gather_tiled_results(
+            return self._all_gather_tiled_results(
                 decoded_tasks,
                 owners,
                 functools.partial(self._decoded_tile_like, z_tiles[0]),
             )
-        else:
-            all_decoded = decoded_tasks
+        return decoded_tasks
 
-        rows = [[None for _ in range(j_max)] for _ in range(i_max)]
+    def tiled_decode(self, z, window: int | None = None):
+        grid = self.decode_tile_grid(z)
+        all_decoded = self.decode_schedule.decode(self, grid, window)
+
+        j_max = grid.cols
+        rows = [[None for _ in range(j_max)] for _ in range(grid.rows)]
         for idx, decoded in enumerate(all_decoded):
             i, j = idx // j_max, idx % j_max
             rows[i][j] = decoded.to(z.device)
 
-        dec = self._assemble_tiles(rows, y_overlap, x_overlap)
+        dec = self._assemble_tiles(rows, grid.y_overlap, grid.x_overlap)
         return dec
 
     def enable_tiling(self) -> None:
@@ -612,9 +846,9 @@ class AutoencoderKL(ModelMixin, ConfigMixin, FromOriginalModelMixin):
         else:
             return self.encode(x)
 
-    def _adaptive_decode(self, z):
+    def _adaptive_decode(self, z, *, window: int | None = None):
         if self.decoder_tiling:
-            return self.tiled_decode(z)
+            return self.tiled_decode(z, window=window)
         else:
             return self.decode(z)
 
