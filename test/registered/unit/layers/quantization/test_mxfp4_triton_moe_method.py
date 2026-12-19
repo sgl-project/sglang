@@ -38,8 +38,8 @@ def select(backend, is_fp4_experts=True):
         weight_block_size=[32, 32],
         is_fp4_experts=is_fp4_experts,
     )
-    layer = FusedMoE.__new__(FusedMoE)
-    torch.nn.Module.__init__(layer)
+    # get_quant_method only checks the layer's type on this path.
+    layer = Mock(spec=FusedMoE)
     with patch.object(fp8, "get_moe_runner_backend", return_value=backend):
         return config.get_quant_method(layer, "model.layers.0.ffn.experts")
 
