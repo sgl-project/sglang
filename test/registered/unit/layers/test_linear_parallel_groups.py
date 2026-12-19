@@ -18,6 +18,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.parameter import ModelWeightParameter
 from sglang.srt.runtime_context import (
     SpawnRanks,
+    get_forward,
     reset_context,
 )
 from sglang.srt.server_args import ServerArgs
@@ -493,6 +494,11 @@ class TestLinearParallelGroups(CustomTestCase):
                                     torch.testing.assert_close(
                                         layer(self.x)[0], expected
                                     )
+                                    # reduce_group() names the group forward reduces on.
+                                    self.assertIs(
+                                        layer.reduce_group(),
+                                        selected if reduces else None,
+                                    )
                                     if reduces:
                                         selected.all_reduce.assert_called_once()
                                         torch.testing.assert_close(
@@ -511,6 +517,88 @@ class TestLinearParallelGroups(CustomTestCase):
                                             or not symmetric,
                                         )
                                     self.assertEqual(rank_size(layer), (rank, size))
+
+    def test_reduce_group_names_the_reduction_forward_runs(self):
+        """reduce_group() is the group forward all-reduces over, or None when
+        an SP / MLP reduce-scatter, a quantized all-reduce or no reduction runs."""
+        from sglang.srt.layers import layernorm_sp
+
+        tp = SimpleNamespace(world_size=4, all_reduce=Mock(side_effect=lambda x: x))
+        attn = SimpleNamespace(world_size=2, all_reduce=Mock(side_effect=lambda x: x))
+        gbar = Mock(return_value=torch.zeros(2, 8))
+        quant_all_reduce = Mock(side_effect=lambda x: x)
+        extend = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode_or_idle=lambda: False)
+        )
+        decode = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode_or_idle=lambda: True)
+        )
+        sp, mlp_rs = {"sp_active": True}, {"mlp_reduce_scatter": True}
+        # (case, forward flags, quantized comms, forward_batch, into output,
+        #  use_decode_attn_tp, reduce_results, branch replacing the all-reduce)
+        for case, flags, quant, batch, into, decode_attn_tp, reduces, taken in (
+            ("sp", sp, False, None, False, False, True, gbar),
+            ("sp_into", sp, False, None, True, False, True, None),
+            ("mlp_rs", mlp_rs, False, None, False, False, True, None),
+            ("decode_attn_tp", {}, False, None, False, True, False, None),
+            ("quant_extend", {}, True, extend, False, False, True, quant_all_reduce),
+            ("quant_decode", {}, True, decode, False, False, True, None),
+        ):
+            for attention_reduce in (False, True):
+                with self.subTest(case=case, attention_reduce=attention_reduce):
+                    layer = RowParallelLinear(
+                        8,
+                        8,
+                        bias=False,
+                        reduce_results=reduces,
+                        use_dp_attention_reduce=attention_reduce,
+                    )
+                    layer.use_decode_attn_tp = decode_attn_tp
+                    shard = self.x[:, 6:]
+                    out = torch.empty(2, 8) if into else None
+                    for mock in (
+                        tp.all_reduce,
+                        attn.all_reduce,
+                        gbar,
+                        quant_all_reduce,
+                    ):
+                        mock.reset_mock()
+                    with (
+                        parallel_scope(tp_group=tp, attn_tp_group=attn),
+                        get_forward().scoped(**flags),
+                        patch.object(layernorm_sp, "row_parallel_gbar_matmul", gbar),
+                        patch(
+                            "sglang.srt.layers.linear.tensor_model_parallel_quant_all_reduce",
+                            quant_all_reduce,
+                        ),
+                        patch(
+                            "sglang.srt.layers.linear.get_exec",
+                            return_value=SimpleNamespace(
+                                comm=SimpleNamespace(enable_quant_communications=quant)
+                            ),
+                        ),
+                        patch.object(
+                            layer.quant_method,
+                            "apply_into",
+                            side_effect=lambda layer, x, output, bias: output,
+                        ),
+                        patch(
+                            "sglang.srt.layers.linear.use_symmetric_memory",
+                            return_value=nullcontext(),
+                        ),
+                    ):
+                        layer(shard, forward_batch=batch, output_tensor=out)
+                        selected = layer.reduce_group(
+                            forward_batch=batch, output_tensor=out
+                        )
+                    # The DP-attention all-reduce runs before the quantized one.
+                    if taken is not None and not (
+                        attention_reduce and taken is quant_all_reduce
+                    ):
+                        taken.assert_called_once()
+                    ran = [g for g in (tp, attn) if g.all_reduce.called]
+                    self.assertLessEqual(len(ran), 1)
+                    self.assertIs(selected, ran[0] if ran else None)
 
     def test_replicated_model_mlps_keep_weights_and_tp_output_allocation(self):
         from sglang.srt.models.exaone_moe import ExaoneMoEMLP

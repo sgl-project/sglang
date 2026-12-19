@@ -3,6 +3,12 @@
 import pytest
 import torch
 
+from sglang.kernels.fused_op import (
+    clear_fused_op_trace,
+    disable_fused_op_trace,
+    enable_fused_op_trace,
+    get_fused_op_trace,
+)
 from sglang.kernels.ops.attention.muse_spark_qk_norm_rope_store import FusedQKNorm
 from sglang.kernels.spec import KernelBackend
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -58,6 +64,33 @@ def test_qk_norm_matches_native(num_tokens, rope, cache_dtype):
     if cache_dtype is not None:
         for out, ref in zip(store[:2], ref_store[:2]):
             _assert_close(out, ref)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 700])
+def test_selected_backend_is_the_one_auto_dispatch_runs(num_tokens):
+    op = FusedQKNorm(
+        head_dim=_HEAD_DIM, num_q_heads=_NUM_Q, num_kv_heads=_NUM_KV, eps=1e-6
+    )
+    width = (_NUM_Q + 2 * _NUM_KV) * _HEAD_DIM
+    qkv = torch.randn(num_tokens, width, device="cuda", dtype=torch.bfloat16)
+    positions = torch.randint(0, _MAX_POS, (num_tokens,), device="cuda")
+    args = (positions, _cos_sin_cache())
+    selected = op.selected_backend(qkv, *args)
+    assert selected is not None
+    clear_fused_op_trace()
+    enable_fused_op_trace()
+    try:
+        op(qkv, *args)
+    finally:
+        disable_fused_op_trace()
+    assert [r.backend for r in get_fused_op_trace()] == [selected.value]
+    clear_fused_op_trace()
+
+    op.enter_torch_compile(num_tokens)
+    try:
+        assert op.selected_backend(qkv, *args) is None
+    finally:
+        op.leave_torch_compile()
 
 
 def _assert_close(out, ref):

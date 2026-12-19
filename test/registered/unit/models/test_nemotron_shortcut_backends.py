@@ -28,6 +28,7 @@ from sglang.srt.layers.quantization.mxfp8_cutedsl_moe import (  # noqa: E402
     Mxfp8CuteDslMoEMethod,
 )
 from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool  # noqa: E402
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
@@ -183,31 +184,50 @@ class TestCreateSdsaBackend(CustomTestCase):
             _create(hicache=True)
 
 
+def _sdsa_backend(runner):
+    def base_init(backend, model_runner):
+        backend.data_type = model_runner.kv_cache_dtype
+
+    with (
+        patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
+        patch(
+            f"{_MODULE}.get_parallel",
+            return_value=SimpleNamespace(attn_tp_size=1),
+        ),
+    ):
+        return sdsa_backend.SdsaAttnBackend(runner)
+
+
 class TestSdsaAttnBackendInit(CustomTestCase):
-    def _init(self, runner):
-        def base_init(backend, model_runner):
-            backend.data_type = model_runner.kv_cache_dtype
-
-        with (
-            patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
-            patch(
-                f"{_MODULE}.get_parallel",
-                return_value=SimpleNamespace(attn_tp_size=1),
-            ),
-        ):
-            sdsa_backend.SdsaAttnBackend(runner)
-
     def test_kv_cache_dtypes(self):
-        self._init(_runner(kv_dtype=torch.float8_e4m3fn))
+        _sdsa_backend(_runner(kv_dtype=torch.float8_e4m3fn))
         # The sparse path casts the query to E4M3 only.
         for kv_dtype in (torch.float8_e5m2, torch.uint8):
             with self.assertRaises(NotImplementedError):
-                self._init(_runner(kv_dtype=kv_dtype))
+                _sdsa_backend(_runner(kv_dtype=kv_dtype))
 
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
-            self._init(_runner(num_kv_heads=2))
+            _sdsa_backend(_runner(num_kv_heads=2))
+
+
+class TestSdsaVerifyView(CustomTestCase):
+    def test_target_verify_has_no_dense_verify_view(self):
+        """SDSA target verify runs top-k sparse attention, so it must not expose
+        the dense verify decode inputs its TRT-LLM base class describes."""
+        backend = _sdsa_backend(_runner())
+        dense_view = object()
+        with patch.object(TRTLLMHAAttnBackend, "verify_view", return_value=dense_view):
+            for mode, expected in (
+                (ForwardMode.TARGET_VERIFY, None),
+                (ForwardMode.DRAFT_EXTEND_V2, dense_view),
+            ):
+                with self.subTest(mode=mode):
+                    view = backend.verify_view(
+                        SimpleNamespace(), SimpleNamespace(forward_mode=mode)
+                    )
+                    self.assertIs(view, expected)
 
 
 _PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
