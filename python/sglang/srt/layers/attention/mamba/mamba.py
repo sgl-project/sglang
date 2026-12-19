@@ -452,6 +452,7 @@ class MambaMixer2(torch.nn.Module):
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
         intermediate_state_indices: Optional[torch.Tensor] = None,
+        conv_state_view: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -463,6 +464,8 @@ class MambaMixer2(torch.nn.Module):
         # stay the same and reused for all mamba layers in the same iteration
         state_indices_tensor = metadata.mamba_cache_indices
         conv_state = layer_cache.conv[0]
+        if conv_state_view is not None:
+            conv_state = conv_state_view(conv_state)
         ssm_state = layer_cache.temporal
         intermediate_states = None
         track_states = None
