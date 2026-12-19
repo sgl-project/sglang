@@ -254,3 +254,11 @@ register_op(
     target="sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
     "nvfp4_swiglu_quant_bf16_lowm",
 )
+for _fn in ("silu_clamp_and_mul", "apply_head_sigmoid_gate"):
+    register_op(
+        f"activation.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="silu_clamp_and_mul",
+    )
+del _fn
