@@ -164,6 +164,39 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
         resolver.cache_clear()
 
 
+@pytest.mark.parametrize(
+    ("deterministic", "expected_enabled"),
+    [(False, True), (True, False)],
+    ids=["default", "deterministic"],
+)
+def test_qsa_trtllm_sparse_decode_deterministic_gate(
+    monkeypatch, deterministic, expected_enabled
+):
+    """The trtllm decode splits the KV by batch size: not under the flag."""
+    resolver = qsa_backend_module._resolve_trtllm_sparse_decode
+    resolver.cache_clear()
+
+    trtllm_decode_func = object()
+    flashinfer_decode = ModuleType("flashinfer.decode")
+    flashinfer_decode.trtllm_batch_decode_with_kv_cache = trtllm_decode_func
+    context = SimpleNamespace(is_config_namespace_published=lambda name: True)
+    execution = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
+    )
+
+    monkeypatch.setattr(qsa_backend_module, "is_sm100_supported", lambda: False)
+    monkeypatch.setattr(qsa_backend_module, "is_sm120", lambda: True)
+    monkeypatch.setattr(qsa_backend_module, "get_context", lambda: context)
+    monkeypatch.setattr(qsa_backend_module, "get_exec", lambda: execution)
+    monkeypatch.setitem(sys.modules, flashinfer_decode.__name__, flashinfer_decode)
+
+    try:
+        expected = trtllm_decode_func if expected_enabled else None
+        assert resolver() is expected
+    finally:
+        resolver.cache_clear()
+
+
 def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
     import sglang.kernels.ops.attention as attn_ops
 
