@@ -92,6 +92,7 @@ from sglang.srt.disaggregation.utils import (
     get_dsv41_spec_layout,
     get_spec_kv_layout,
     is_abort_failure_reason,
+    pp_local_result_key,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -283,6 +284,7 @@ class CommonKVManager(BaseKVManager):
     # without teardown never flips it.
     _stopped: bool = False
     defer_decode_allocation: bool = False
+    is_hybrid_mla_backend: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
@@ -712,6 +714,12 @@ class CommonKVManager(BaseKVManager):
             if dst_item_len is None:
                 continue
             is_draft_entry = i >= num_entries - num_draft
+            if not is_draft_entry and (
+                self.kv_args.kv_item_lens[i] == 0 or dst_item_len == 0
+            ):
+                # Elided shared-KV consumer layer on either peer: move 0 bytes.
+                src_token_lens[i] = 0
+                continue
             dst_page_scale = page_size * (
                 dst_dcp_size if is_draft_entry and not draft_rows_collapsed else 1
             )
@@ -3221,6 +3229,9 @@ class CommonKVSender(BaseKVSender):
                     )
                     self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
+                    )
+                    self.kv_mgr.request_status.pop(
+                        pp_local_result_key(self.bootstrap_room), None
                     )
             else:
                 self.kv_mgr.request_status.pop(self.bootstrap_room, None)
