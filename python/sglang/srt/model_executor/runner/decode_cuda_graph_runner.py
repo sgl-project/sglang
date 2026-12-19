@@ -1391,7 +1391,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with freeze_gc(get_exec().graph.enable_cudagraph_gc):
             with (
                 graph_capture(
-                    stream=get_or_create_global_graph_capture_stream()
+                    stream=get_or_create_global_graph_capture_stream(),
+                    # Released again by release_decode_cuda_graph().
+                    owner=self,
                 ) as graph_capture_context,
                 profile_context as prof,
             ):

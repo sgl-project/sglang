@@ -16,6 +16,7 @@ from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     prealloc_symmetric_memory_pool,
 )
+from sglang.srt.distributed.parallel_state import release_graph_captures
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_graph_runner import XPUGraphRunner
@@ -436,6 +437,8 @@ def release_decode_cuda_graph(
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
+        # The graphs are gone; drop what collectives registered for them.
+        release_graph_captures(decode_runner)
         current_platform.synchronize()
 
 

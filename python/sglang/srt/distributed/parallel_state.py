@@ -69,6 +69,7 @@ from sglang.srt.runtime_context import (
     set_global_dwdp_manager,
 )
 from sglang.srt.utils import (
+    get_bool_env_var,
     get_current_device_stream_fast,
     get_int_env_var,
     is_cpu,
@@ -83,6 +84,7 @@ from sglang.srt.utils import (
     is_shm_available,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
@@ -92,6 +94,8 @@ _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
+# Same definition the layer boundary uses to gate the fused AR+quant path.
+_use_aiter = use_aiter()
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
@@ -359,6 +363,80 @@ def reg_all_to_all_single(
     group._all_to_all_single(output, input)
 
 
+def _create_gluon_tp_ar_state(
+    *,
+    world_size: int,
+    use_custom_allreduce: bool,
+    cpu_group: ProcessGroup,
+    device_group: ProcessGroup,
+    device: Optional[torch.device],
+):
+    """Set up the Gluon TP all-reduce + RMSNorm + FP8 quant kernel for the
+    group dispatch reduces over, or return None if that group cannot use it.
+
+    Collective when it gets as far as the node check; every rank of the group
+    must call it at the same point. All-or-nothing: a state on every rank, or
+    None on every rank with nothing left mapped.
+    """
+    # Only gfx950 with aiter can serve the kernel. Check before importing:
+    # graph capture brings every backend here, and the others must neither load
+    # the kernel module nor probe the device.
+    if not (_use_aiter and is_gfx95_supported()):
+        return None
+    if not use_custom_allreduce:
+        return None
+    # Nothing reaches the kernel while the fused AR+quant path is off.
+    if (
+        get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
+        or not get_exec().comm.enable_aiter_allreduce_fusion
+    ):
+        return None
+    try:
+        from sglang.srt.distributed.device_communicators import (
+            gluon_tp_ar_norm_quant as _gluon_ar,
+        )
+    except ImportError:
+        return None
+    if world_size != _gluon_ar.TP_SIZE:
+        return None
+    # The kernel reads its peers' memory directly over HIP IPC, which needs
+    # every rank on one node.
+    if not all(in_the_same_node_as(cpu_group, source_rank=0)):
+        return None
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _gluon_ar.GluonTpArNormQuantState.create(
+        device_group, device, max_rows=max(_gluon_ar.SUPPORTED_M)
+    )
+
+
+@contextmanager
+def _gluon_tp_ar_capture(state, owner):
+    """Bracket a CUDA-graph capture for the Gluon TP AR+norm kernel.
+
+    The kernel publishes each captured call site's activation buffer over IPC
+    rather than copying into a staging buffer. That pointer exchange is
+    collective and cannot run mid-capture, but it does not need to: the kernel
+    reads its peers out of a table *tensor*, and the captured launch bakes in
+    that table's address, not its contents. So sites are recorded during
+    capture and the tables are filled when it ends, before any replay.
+
+    ``owner`` holds the graphs captured inside; release_graph_captures() takes
+    it back when those graphs are freed. ``state`` is None for a group that
+    does not use the kernel.
+    """
+    if state is None:
+        yield
+        return
+    state.begin_capture(owner=owner)
+    try:
+        yield
+    except BaseException:
+        state.abort_capture()
+        raise
+    state.finish_capture()
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -399,6 +477,9 @@ class GroupCoordinator:
     ca_comm: Optional[Any]  # Custom allreduce communicator
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
+    # Gluon TP all-reduce + RMSNorm + FP8 quant state: None until first asked
+    # for, then the state, or False once the group has decided not to use it.
+    _gluon_tp_ar_state: Any = None
 
     def __init__(
         self,
@@ -731,11 +812,44 @@ class GroupCoordinator:
             )
         return pynccl_comm
 
+    def gluon_tp_ar_state(self, device: Optional[torch.device] = None):
+        """This group's state for the Gluon TP all-reduce + RMSNorm + FP8 quant
+        kernel, or None when the group does not use it.
+
+        The first call decides for the lifetime of the group, and is
+        collective: every rank of the group must reach it at the same point.
+        The verdict is shared, so either every rank gets a state or none does.
+        A rank that fell back on its own would leave its peers launching the
+        kernel and waiting on counters it never signals.
+        """
+        state = self._gluon_tp_ar_state
+        if state is None:
+            # Dispatch reduces over the TP group, so no other group needs a
+            # state. A pipeline group of the same size would otherwise set up
+            # shared memory it can never use, possibly across hosts. This is
+            # not cached: which group is the TP group can change, see
+            # patch_tensor_parallel_group().
+            if self is not getattr(get_parallel(), "tp_group", None):
+                return None
+            state = (
+                _create_gluon_tp_ar_state(
+                    world_size=self.world_size,
+                    use_custom_allreduce=self.use_custom_allreduce,
+                    cpu_group=self.cpu_group,
+                    device_group=self.device_group,
+                    device=device,
+                )
+                or False
+            )
+            self._gluon_tp_ar_state = state
+        return state or None
+
     @contextmanager
     def graph_capture(
         self,
         graph_capture_context: Optional[GraphCaptureContext] = None,
         stream=None,
+        owner=None,
     ):
         if graph_capture_context is None:
             if stream is None:
@@ -792,7 +906,12 @@ class GroupCoordinator:
             else:
                 maybe_pymscclpp_context = pymscclpp_comm.change_state(enable=True)
             with maybe_pynccl_context, maybe_pymscclpp_context:
-                yield graph_capture_context
+                # Ask for the Gluon TP AR+norm state before the capture starts:
+                # first use may itself be inside this capture, and a state
+                # created then would not have its capture bookkeeping armed,
+                # silently falling back to the staging copy for every site.
+                with _gluon_tp_ar_capture(self.gluon_tp_ar_state(), owner):
+                    yield graph_capture_context
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         """
@@ -2313,6 +2432,11 @@ class GroupCoordinator:
         if self.pcie_ipc_comm is not None:
             self.pcie_ipc_comm.destroy()
             self.pcie_ipc_comm = None
+        # The Gluon TP AR+norm state holds raw HIP IPC mappings of its peers'
+        # memory; dropping the reference would not close them.
+        gluon_ar, self._gluon_tp_ar_state = self._gluon_tp_ar_state, None
+        if gluon_ar:
+            gluon_ar.close()
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
@@ -2510,7 +2634,7 @@ def get_mooncake_transfer_engine():
 
 
 @contextmanager
-def graph_capture(stream=None):
+def graph_capture(stream=None, owner=None):
     """
     `graph_capture` is a context manager which should surround the code that
     is capturing the CUDA graph. Its main purpose is to ensure that the
@@ -2523,9 +2647,13 @@ def graph_capture(stream=None):
     the graph capture is running on a separate stream from the default stream,
     in order to explicitly distinguish the kernels to capture
     from other kernels possibly launched on background in the default stream.
+
+    ``owner`` is whoever holds the graphs captured inside the context. Pass it
+    to :func:`release_graph_captures` when those graphs are freed, so that what
+    collectives registered for them is released too.
     """
     with (
-        get_tp_group().graph_capture(stream=stream) as context,
+        get_tp_group().graph_capture(stream=stream, owner=owner) as context,
         get_pp_group().graph_capture(context),
     ):
         with contextlib.ExitStack() as stack:
@@ -2542,6 +2670,22 @@ def graph_capture(stream=None):
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
             yield context
+
+
+def release_graph_captures(owner) -> None:
+    """Release what collectives registered for the graphs ``owner`` captured.
+
+    Call it on every rank once those graphs are freed and can no longer be
+    replayed. The Gluon TP AR+norm collective keeps, for every captured call
+    site, a table row, the published activation buffer and the mappings of its
+    peers' buffers; without this they stay until the group is destroyed, and
+    replacing graphs repeatedly would run the table out of rows.
+    """
+    for ref in list(_groups.values()):
+        group = ref()
+        state = group._gluon_tp_ar_state if group is not None else None
+        if state:
+            state.release_captures(owner)
 
 
 logger = logging.getLogger(__name__)
