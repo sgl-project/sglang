@@ -1298,7 +1298,7 @@ def _minimax_h3_attention_core_impl(
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
     if attention._attention_backend_enum is AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
-        from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+        from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
             vsa_h3_fold_gate,
         )
 
@@ -1327,7 +1327,7 @@ def _minimax_h3_attention_core_impl(
         if ulysses_active:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
         if fold_after_exchange:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
                 vsa_h3_fold_gate,
             )
 

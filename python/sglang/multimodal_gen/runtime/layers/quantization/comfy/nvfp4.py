@@ -13,14 +13,14 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
     is_comfy_int8_embedding,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizeMethodBase,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     _swizzled_nvfp4_scales_to_linear,

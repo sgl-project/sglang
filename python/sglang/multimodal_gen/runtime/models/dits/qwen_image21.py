@@ -53,7 +53,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )

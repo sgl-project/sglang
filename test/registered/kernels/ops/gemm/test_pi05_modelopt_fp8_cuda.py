@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_policy import (
     Pi05PolicyModel,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
     finalize_fp8_weights,
     replace_projections,
 )

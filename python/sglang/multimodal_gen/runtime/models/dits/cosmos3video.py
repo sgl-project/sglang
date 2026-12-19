@@ -53,7 +53,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision import (
     MODELOPT_FP8_QUANT_CONFIGS,
     StepMixedPrecisionController,
     install_step_mixed_precision,

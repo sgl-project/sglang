@@ -13,7 +13,7 @@ from functools import cache
 import torch
 from torch import nn
 
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import get_projection_names
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import get_projection_names
 
 INT8_COMPONENTS = ("paligemma", "action_expert", "vision", "projector")
 

@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.models.vlas.pi05_core import (
     PiGemmaMLP,
     linear_forward,
 )
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
     DEFAULT_COMPONENTS,
     finalize_fp8_weights,
     get_projection_names,

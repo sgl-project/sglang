@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
+from sglang.multimodal_gen.runtime.vla.pi05.ragged import (
     VLARaggedPrefixCache,
     ragged_attention_available,
 )

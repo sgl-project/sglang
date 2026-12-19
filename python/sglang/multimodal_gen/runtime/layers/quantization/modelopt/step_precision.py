@@ -33,17 +33,17 @@ import torch.nn.functional as F
 
 import sglang.multimodal_gen.envs as envs
 from sglang.multimodal_gen.runtime.layers.linear import LinearBase, LinearMethodBase
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
-    ModelOptFp8Config as FlatModelOptFp8Config,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
-    ModelOptFp8LinearMethod as FlatModelOptFp8LinearMethod,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config as HfModelOptFp8Config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8LinearMethod as HfModelOptFp8LinearMethod,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8Config as FlatModelOptFp8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
+    ModelOptFp8LinearMethod as FlatModelOptFp8LinearMethod,
 )
 
 logger = logging.getLogger(__name__)

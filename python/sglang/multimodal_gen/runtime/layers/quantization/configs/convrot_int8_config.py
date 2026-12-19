@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
     is_comfy_int8_embedding,
 )
@@ -53,7 +53,7 @@ _SUPPORTED_GROUP_SIZES = tuple(
 
 
 def _jit_available() -> bool:
-    from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+    from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
         jit_convrot_unavailable_reason,
     )
 
@@ -74,7 +74,7 @@ def _log_jit_fallback(reason: str) -> None:
 
 
 def _comfy_kitchen_available() -> bool:
-    from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+    from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
         comfy_kitchen_available,
     )
 
@@ -250,14 +250,14 @@ class ConvRotInt8Config(QuantizationConfig):
         self.selected.append(prefix)
         self.selected_by_backend[backend].append(prefix)
         if backend == JIT:
-            from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+            from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
                 ConvRotInt8JitLinearMethod,
             )
 
             return ConvRotInt8JitLinearMethod(
                 self, group_size=group_size, is_checkpoint_serialized=serialized
             )
-        from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+        from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
             ConvRotInt8ComfyKitchenLinearMethod,
         )
 

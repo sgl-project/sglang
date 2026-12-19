@@ -14,7 +14,7 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
     comfy_legacy_fp8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (

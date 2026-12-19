@@ -22,7 +22,7 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.multimodal_gen.runtime.vla.praxis_geometry import (
+from sglang.multimodal_gen.runtime.vla.praxis.geometry import (
     ACTION_CHUNK,
     FPS,
     FRAMES_PER_TOKEN,
@@ -38,7 +38,7 @@ from sglang.multimodal_gen.runtime.vla.praxis_geometry import (
     text_encoder_prompt,
     unit_quat_wxyz_to_matrix,
 )
-from sglang.multimodal_gen.runtime.vla.praxis_rig import TILE_CHUNK_FRAMES
+from sglang.multimodal_gen.runtime.vla.praxis.rig import TILE_CHUNK_FRAMES
 
 VIEWS: tuple[str, ...] = ("top_left", "wrist_left", "wrist_right")
 SIDES: tuple[str, ...] = ("left", "right")

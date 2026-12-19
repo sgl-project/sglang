@@ -17,18 +17,18 @@ import msgspec
 import numpy as np
 import torch
 
-from sglang.multimodal_gen.runtime.vla import praxis_bimanual
-from sglang.multimodal_gen.runtime.vla.praxis_bimanual import (
+from sglang.multimodal_gen.runtime.vla.praxis import bimanual as praxis_bimanual
+from sglang.multimodal_gen.runtime.vla.praxis.bimanual import (
     BimanualChunkInputs,
     BimanualSession,
 )
-from sglang.multimodal_gen.runtime.vla.praxis_geometry import NormStats
-from sglang.multimodal_gen.runtime.vla.praxis_rig import (
+from sglang.multimodal_gen.runtime.vla.praxis.geometry import NormStats
+from sglang.multimodal_gen.runtime.vla.praxis.rig import (
     ChunkInputs,
     PraxisSession,
     q99_dims,
 )
-from sglang.multimodal_gen.runtime.vla.praxis_sampler import (
+from sglang.multimodal_gen.runtime.vla.praxis.sampler import (
     ACTION_SALT,
     VIDEO_SALT,
     CfgParallel,

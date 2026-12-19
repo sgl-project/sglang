@@ -112,7 +112,7 @@ def replace_projections(
     original fused forward already splits the result into Q/K/V or gate/up.
     Call after the core's BF16/FP32 precision policy, before loading weights.
     """
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
         ModelOptFp8Config,
     )
 

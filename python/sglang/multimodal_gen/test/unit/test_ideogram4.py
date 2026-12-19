@@ -38,7 +38,7 @@ from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     _maybe_shard_bitsandbytes_4bit_quant_state,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
 )
@@ -1166,7 +1166,7 @@ class TestIdeogram4(unittest.TestCase):
             )
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
                     return_value=DeviceCapability(10, 0),
                 ),
                 patch(
@@ -1233,7 +1233,7 @@ class TestIdeogram4(unittest.TestCase):
             )
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
                     return_value=DeviceCapability(10, 0),
                 ),
                 patch(

@@ -44,17 +44,17 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionMetadata,
     AttentionMetadataBuilder,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn import (
-    construct_variable_block_sizes,
-    get_non_pad_index,
-    get_tile_partition_indices,
-)
-from sglang.multimodal_gen.runtime.layers.attention.backends.vsa_h3_kernels import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.vsa_kernels import (
     vsa_h3_block_sparse_attn_forward,
     vsa_h3_gate_add,
     vsa_h3_pack_tiles,
     vsa_h3_topk_lists,
     vsa_h3_untile,
+)
+from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn import (
+    construct_variable_block_sizes,
+    get_non_pad_index,
+    get_tile_partition_indices,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
