@@ -1026,10 +1026,12 @@ def tool_call_structural_tag(
     arguments = []
     for tool in tools:
         function = tool["function"]
+        raw = function.get("parameters")
+        # The boolean schema `true` takes any arguments.
+        if raw is True:
+            raw = {"type": "object"}
         # Like the generic JSON schema, a tool without parameters takes none.
-        parameters = typed_parameters(
-            function.get("parameters") or {"type": "object", "properties": {}}
-        )
+        parameters = typed_parameters(raw or {"type": "object", "properties": {}})
         strict = bool(function.get("strict"))
         tool_arguments = None
         if strict or strict_arguments:
