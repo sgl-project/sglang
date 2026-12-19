@@ -3,10 +3,20 @@
 //! and `message` markers and a `tools` channel passed through raw.
 
 use crate::kimi_k3_format::{
-    MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN, THINK_CLOSE, THINK_OPEN, TOOLS_OPEN,
+    MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN, THINK_CLOSE, THINK_OPEN, TOOLS_CLOSE, TOOLS_OPEN,
     partial_suffix_len, strip_partial_marker_suffix, strip_response_wrappers,
 };
 use crate::think::ReasoningOptions;
+
+/// Channel markers whose partial suffixes `strip_partial_marker_suffix` strips.
+const HOLDBACK_MARKERS: &[&str] = &[
+    THINK_CLOSE,
+    TOOLS_OPEN,
+    TOOLS_CLOSE,
+    RESPONSE_OPEN,
+    RESPONSE_CLOSE,
+    MESSAGE_CLOSE,
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct KimiK3Detector {
@@ -148,17 +158,11 @@ impl KimiK3Detector {
         if !self.stream_reasoning {
             return Default::default();
         }
-        let mut markers = vec![
-            THINK_CLOSE,
-            TOOLS_OPEN,
-            RESPONSE_OPEN,
-            RESPONSE_CLOSE,
-            MESSAGE_CLOSE,
-        ];
-        if !self.stripped_think_start {
-            markers.push(THINK_OPEN);
-        }
-        let holdback = partial_suffix_len(&buf, &markers);
+        let holdback = if self.stripped_think_start {
+            partial_suffix_len(&buf, HOLDBACK_MARKERS)
+        } else {
+            partial_suffix_len(&buf, HOLDBACK_MARKERS).max(partial_suffix_len(&buf, &[THINK_OPEN]))
+        };
         let emit = strip_partial_marker_suffix(&buf[..buf.len() - holdback]).to_owned();
         self.buffer = buf[emit.len()..].to_owned();
         self.streamed_reasoning.push(emit.clone());
@@ -167,19 +171,20 @@ impl KimiK3Detector {
 
     /// `finish`.
     pub(crate) fn finish(&mut self) -> (String, String) {
+        // KimiK3Detector.finish removes incomplete framing outside tool output.
+        if !self.tools_passthrough {
+            self.buffer
+                .truncate(strip_partial_marker_suffix(&self.buffer).len());
+        }
         self.streamed_reasoning.clear();
-        if !self.force_nonempty_content {
-            return self.base_finish();
+        if self.force_nonempty_content {
+            let text = std::mem::take(&mut self.stream_text);
+            if self.in_reasoning && is_skipped_think_answer(&text) {
+                self.buffer.clear();
+                return (String::new(), clean_content(&text));
+            }
         }
-        let text = std::mem::take(&mut self.stream_text);
-        if self.in_reasoning && is_skipped_think_answer(&text) {
-            self.buffer.clear();
-            return (String::new(), clean_content(&text));
-        }
-        if self.in_reasoning && !self.stream_reasoning && !self.buffer.is_empty() {
-            return (std::mem::take(&mut self.buffer), String::new());
-        }
-        Default::default()
+        self.base_finish()
     }
 
     /// `BaseReasoningFormatDetector.finish` without `force_nonempty_content`.
@@ -188,7 +193,11 @@ impl KimiK3Detector {
         if !self.in_reasoning {
             return (String::new(), buffer);
         }
-        let buffer = buffer.strip_prefix(THINK_OPEN).unwrap_or(&buffer);
+        let buffer = if self.stripped_think_start {
+            buffer.as_str()
+        } else {
+            buffer.strip_prefix(THINK_OPEN).unwrap_or(&buffer)
+        };
         (buffer.to_owned(), String::new())
     }
 
@@ -219,11 +228,7 @@ impl KimiK3Detector {
             self.tools_passthrough = true;
             return head + &discard(tail);
         }
-        let mut markers = vec![RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE, TOOLS_OPEN];
-        if self.discard_delayed_think_close {
-            markers.push(THINK_CLOSE);
-        }
-        let (emit, held) = buf.split_at(buf.len() - partial_suffix_len(&buf, &markers));
+        let (emit, held) = buf.split_at(buf.len() - partial_suffix_len(&buf, HOLDBACK_MARKERS));
         self.buffer = held.to_owned();
         discard(&strip_markers(emit))
     }

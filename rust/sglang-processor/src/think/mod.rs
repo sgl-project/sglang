@@ -7,12 +7,15 @@ mod models;
 #[cfg(feature = "openai")]
 use serde_json::{Map, Value};
 
+pub use self::models::prompt_starts_in_reasoning;
 pub(crate) use self::models::think_config;
 use self::models::{BeamThinkDetector, KimiK3Detector};
 #[cfg(feature = "openai")]
 use crate::beam_format;
 #[cfg(feature = "openai")]
 use crate::kimi_k3_format;
+
+pub const GEMMA4_REASONING_START: &str = "<|channel>thought\n";
 
 /// The request settings Python passes its reasoning parser. Dynamo-backed
 /// names only honour `force_reasoning`; `None` keeps the parser's default.
@@ -225,16 +228,22 @@ impl TagDetector {
         while let Some(rest) = processed.strip_prefix(self.start) {
             processed = rest;
         }
-        if !processed.contains(self.end) && !self.previous_content.contains(self.end) {
-            if let Some(idx) = self.find_tool_start(processed, "") {
+        let end = processed.split_once(self.end);
+        // BaseReasoningFormatDetector.detect_and_parse stops at the first marker.
+        if !self.previous_content.contains(self.end) {
+            if let Some(idx) = self.find_tool_start(processed, "")
+                && end.is_none_or(|(reasoning, _)| idx < reasoning.len())
+            {
                 return (processed[..idx].to_owned(), processed[idx..].to_owned());
             }
-            return (
-                self.strip_partial_tool_start(processed, "").to_owned(),
-                String::new(),
-            );
+            if end.is_none() {
+                return (
+                    self.strip_partial_tool_start(processed, "").to_owned(),
+                    String::new(),
+                );
+            }
         }
-        match processed.split_once(self.end) {
+        match end {
             Some((reasoning, normal)) => (reasoning.to_owned(), normal.to_owned()),
             None => (String::new(), processed.to_owned()),
         }
@@ -269,19 +278,22 @@ impl TagDetector {
             self.stripped_think_start = true;
             self.in_reasoning = true;
         }
-        if self.in_reasoning
-            && let Some(end_idx) = current.find(self.end)
-        {
-            self.buffer.clear();
-            self.in_reasoning = false;
-            let normal = current[end_idx + self.end.len()..].to_owned();
-            return (current[..end_idx].to_owned(), normal);
-        }
         if self.in_reasoning {
-            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail) {
+            let end = current.find(self.end);
+            if let Some(idx) = self.find_tool_start(&current, &self.streamed_reasoning_tail)
+                && end.is_none_or(|end| idx < end)
+            {
                 self.buffer.clear();
                 self.in_reasoning = false;
                 return (current[..idx].to_owned(), current[idx..].to_owned());
+            }
+            if let Some(idx) = end {
+                self.buffer.clear();
+                self.in_reasoning = false;
+                return (
+                    current[..idx].to_owned(),
+                    current[idx + self.end.len()..].to_owned(),
+                );
             }
             if !self.stream_reasoning {
                 return Default::default();
@@ -380,4 +392,238 @@ fn ends_with_partial_token(buffer: &str, token: &str) -> usize {
         .map(|n| starts[starts.len() - n])
         .find(|&start| token.starts_with(&buffer[start..]))
         .map_or(0, |start| buffer.len() - start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+    }
+
+    fn char_boundaries(text: &str) -> Vec<usize> {
+        let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(text.len());
+        bounds
+    }
+
+    fn stream_detector<'a>(
+        config: ThinkConfig,
+        options: &ReasoningOptions,
+        chunks: impl IntoIterator<Item = &'a str>,
+    ) -> (String, String) {
+        let mut detector = ThinkDetector::new(config, options);
+        let (mut reasoning, mut normal) = (String::new(), String::new());
+        for chunk in chunks {
+            let (r, n) = detector.push(chunk);
+            reasoning.push_str(&r);
+            normal.push_str(&n);
+        }
+        let (r, n) = detector.finish();
+        reasoning.push_str(&r);
+        normal.push_str(&n);
+        (reasoning, normal)
+    }
+
+    fn one_char_chunks(text: &str) -> Vec<&str> {
+        let bounds = char_boundaries(text);
+        bounds.windows(2).map(|w| &text[w[0]..w[1]]).collect()
+    }
+
+    fn prng_chunks(text: &str, seed: u64) -> Vec<&str> {
+        let bounds = char_boundaries(text);
+        let mut rng = SplitMix64(seed);
+        let mut chunks = Vec::new();
+        let mut idx = 0usize;
+        while idx + 1 < bounds.len() {
+            if rng.next_u64().is_multiple_of(5) {
+                chunks.push("");
+            }
+            let remaining = bounds.len() - 1 - idx;
+            let step = (rng.next_u64() as usize % remaining.min(4)) + 1;
+            chunks.push(&text[bounds[idx]..bounds[idx + step]]);
+            idx += step;
+        }
+        if rng.next_u64().is_multiple_of(3) {
+            chunks.push("");
+        }
+        chunks
+    }
+
+    #[test]
+    fn chunk_split_property_across_tag_and_kimi_detectors() {
+        let tag_corpus = [
+            "",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "<think>αβγ🙂</think>café✓",
+            "<think>αβγ🙂δ🚀</think>café✓",
+            "<think>αβγ🙂δ🚀<tool_call>fn</think>café",
+            "<think>αβγ🙂δ🚀<tool_call>fn(\"αβγ\")</tool_call></think>tail",
+            "αβγ🙂<tool_call>fn()</tool_call>",
+            "mention <tool_call> inline</think>ans",
+            "reason\n<tool_call>call</think>",
+            "<think>naïve…<tool_call>{\"x\":\"αβγ\"}</think>tail",
+            "cut mid utf8 🧠</thi",
+            "cut mid tool 🚀<tool_",
+        ];
+        let kimi_corpus = [
+            "",
+            "<|open|>think<|sep|>αβγ🙂<|close|>think<|sep|><|open|>response<|sep|>café✓<|close|>response<|sep|><|close|>message<|sep|>",
+            "<|open|>think<|sep|>plan<|close|>think<|sep|><|open|>tools<|sep|><|open|>call tool=\"f\"<|sep|>raw<|close|>tools<|sep|>",
+            "<|open|>think<|sep|>r<|close|>think<|sep|><|open|>response<|sep|>a<|close|>think",
+            "<|open|>think<|sep|>r<|close|>think<|sep|><|open|>response<|sep|>a<|close|>tools",
+            "<|open|>think<|sep|>naïve<|close|>think",
+            "<|open|>think<|sep|>still going <|close|>tools",
+            "<|open|>think<|sep|><|open|>think<|sep|>hello",
+            "<|open|>think<|sep|>cut <",
+            "<|open|>think<|sep|>cut <|close|>",
+            "<|open|>think<|sep|>a<|open|>response<|sep|>b<|close|>response<|sep|><|close|>message<|sep|>",
+            "<|open|>think<|sep|>a<|open|>tools<|sep|>raw<|close|>",
+        ];
+
+        let corpora: [(&str, &[&str]); 3] = [
+            ("glm45", &tag_corpus),
+            ("qwen3", &tag_corpus),
+            ("kimi_k3", &kimi_corpus),
+        ];
+
+        for (parser, corpus) in corpora {
+            let config = think_config(parser).unwrap();
+            for &sample in corpus {
+                let chars = one_char_chunks(sample);
+                let mut with_empties = vec![""];
+                for c in &chars {
+                    with_empties.push(c);
+                    with_empties.push("");
+                }
+
+                for force in [false, true] {
+                    for stream in [false, true] {
+                        let options = ReasoningOptions {
+                            force_reasoning: Some(force),
+                            stream_reasoning: stream,
+                            ..Default::default()
+                        };
+                        let unary = ThinkDetector::new(config, &options).parse(sample);
+
+                        // 1-char splits (including multi-byte UTF-8) and interspersed empty chunks.
+                        assert_eq!(
+                            stream_detector(config, &options, chars.iter().copied()),
+                            unary,
+                            "{parser} 1-char force={force} stream={stream} sample={sample:?}"
+                        );
+                        assert_eq!(
+                            stream_detector(config, &options, with_empties.iter().copied()),
+                            unary,
+                            "{parser} empty-chunks force={force} stream={stream} sample={sample:?}"
+                        );
+
+                        // Seeded PRNG chunk partitions.
+                        for seed in 1..=12 {
+                            let chunks = prng_chunks(sample, seed);
+                            assert_eq!(
+                                stream_detector(config, &options, chunks),
+                                unary,
+                                "{parser} seed={seed} force={force} stream={stream} sample={sample:?}"
+                            );
+                        }
+                    }
+                }
+
+                // Premature EOF prefix sweep + force_nonempty_content panic-freedom.
+                let bounds = char_boundaries(sample);
+                for &end in &bounds {
+                    let prefix = &sample[..end];
+                    let p_chars = one_char_chunks(prefix);
+                    for force in [false, true] {
+                        for stream in [false, true] {
+                            let options = ReasoningOptions {
+                                force_reasoning: Some(force),
+                                stream_reasoning: stream,
+                                ..Default::default()
+                            };
+                            let unary = ThinkDetector::new(config, &options).parse(prefix);
+                            let streamed =
+                                stream_detector(config, &options, p_chars.iter().copied());
+                            // After `<|close|>response<|sep|>` closes the response channel, unary
+                            // `strip_response_wrappers` discards trailing partial `<|close|>message`
+                            // prefixes while streaming `finish()` only strips `PARTIAL_MARKER_SUFFIXES`
+                            // (matching Python `KimiK3Detector`).
+                            let post_response_partial = parser == "kimi_k3"
+                                && prefix.contains(crate::kimi_k3_format::RESPONSE_CLOSE)
+                                && prefix.len() < sample.len();
+                            if !post_response_partial {
+                                assert_eq!(
+                                    streamed, unary,
+                                    "{parser} eof@{end} force={force} stream={stream} sample={sample:?}"
+                                );
+                            }
+
+                            // force_nonempty_content=true must never panic and must preserve
+                            // single-shot output when stream_reasoning=false (except when
+                            // `</think>` closes with empty trailing text, where streaming
+                            // already emitted reasoning before seeing EOF, matching Python).
+                            let nonempty_opts = ReasoningOptions {
+                                force_reasoning: Some(force),
+                                stream_reasoning: stream,
+                                force_nonempty_content: true,
+                                ..Default::default()
+                            };
+                            let streamed_ne =
+                                stream_detector(config, &nonempty_opts, p_chars.iter().copied());
+                            if !stream && !post_response_partial && !prefix.ends_with("</think>") {
+                                let unary_ne =
+                                    ThinkDetector::new(config, &nonempty_opts).parse(prefix);
+                                assert_eq!(
+                                    streamed_ne, unary_ne,
+                                    "{parser} nonempty eof@{end} force={force} sample={sample:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1-byte splits across ASCII markers and partial suffixes.
+        for (parser, ascii_sample) in [
+            ("glm45", "<think>plan<tool_call>fn</think>ok"),
+            ("qwen3", "plan</think>answer"),
+            (
+                "kimi_k3",
+                "<|open|>think<|sep|>plan<|close|>think<|sep|><|open|>response<|sep|>ok<|close|>response<|sep|><|close|>message<|sep|>",
+            ),
+        ] {
+            let config = think_config(parser).unwrap();
+            let one_byte: Vec<&str> = (0..ascii_sample.len())
+                .map(|i| &ascii_sample[i..i + 1])
+                .collect();
+            for force in [false, true] {
+                for stream in [false, true] {
+                    let options = ReasoningOptions {
+                        force_reasoning: Some(force),
+                        stream_reasoning: stream,
+                        ..Default::default()
+                    };
+                    let unary = ThinkDetector::new(config, &options).parse(ascii_sample);
+                    assert_eq!(
+                        stream_detector(config, &options, one_byte.iter().copied()),
+                        unary,
+                        "{parser} 1-byte force={force} stream={stream}"
+                    );
+                }
+            }
+        }
+    }
 }
