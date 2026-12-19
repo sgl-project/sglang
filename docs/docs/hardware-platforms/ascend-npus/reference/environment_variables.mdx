@@ -92,6 +92,26 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE</code></td>
+      <td>Opt-in approximate cross-layer DSA top-k reuse stride during decode and <br/> target-verify on Ascend NPU (<code>&lt;= 1</code> disables; <code>2</code> skips every odd middle layer <br/> and reuses the preceding anchor layer's sparse top-k indices).</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_DECODE_SKIP_GUARD</code></td>
+      <td>Number of shallow (<code>0..guard-1</code>) and final readout (<code>last-guard+1..last</code>) <br/> layers protected from decode cross-layer DSA top-k reuse.</td>
+      <td><code>4</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE</code></td>
+      <td>Opt-in approximate cross-layer DSA top-k reuse stride during prefill (extend/mixed). <br/> Active only when equal to <code>SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE</code> (<code>&gt; 1</code>), <br/> enforcing <code>S_prefill &lt;= S_decode</code> so decode never reads uninitialized <code>index_k_buffer</code> rows.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_PREFILL_SKIP_GUARD</code></td>
+      <td>Number of shallow and final readout layers protected from prefill cross-layer <br/> DSA top-k reuse (clamped to at least <code>SGLANG_NPU_DECODE_SKIP_GUARD</code>).</td>
+      <td><code>8</code></td>
+    </tr>
   </tbody>
 </table>
 
