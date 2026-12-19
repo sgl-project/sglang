@@ -847,7 +847,13 @@ def _flash_attn_fwd(
         num_threads = arch_forward_config.num_threads
     elif tile_mn is None:
         if arch // 10 == 8:
-            fwd_cfg = FwdConfig(128, 64, True, True)  # SM80, should tune
+            # SM86/89 have 99 KiB opt-in shared memory per block. The SM80
+            # one-stage kernel holds Q, K and V concurrently, padded to 16.
+            d_qk = _round_up_to_tile(head_dim, 16)
+            d_v = _round_up_to_tile(head_dim_v, 16)
+            smem_bytes = 2 * (128 * d_qk + 64 * (d_qk + d_v))
+            tile_m = 64 if arch in (86, 89) and smem_bytes > 99 * 1024 else 128
+            fwd_cfg = FwdConfig(tile_m, 64, True, True)
         elif arch // 10 == 9:
             sparse_q = get_sparse_q_block_size(block_sparse_tensors, seqlen_q)
             sparse_block_size_kv = (
