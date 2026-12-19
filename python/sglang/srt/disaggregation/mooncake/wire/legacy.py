@@ -33,8 +33,9 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireError,
 )
-from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
+from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -78,34 +79,45 @@ def _int_or(msg: List[bytes], index: int, default):
 
 def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
     """The decode rank's own registration, as REGISTER frames."""
-    staging = info.staging_base_ptr != 0 or info.staging_total_size != 0
-    slot_layer_ids = info.staging.slot_layer_ids if info.staging is not None else []
+    layout = info.layout
+    if layout.staging_total_size < 0:
+        raise ValueError(
+            f"REGISTER has a negative staging size: {layout.staging_total_size}"
+        )
+    staging = info.has_staging
+    bases = info.desc.bases
+    if staging:
+        if not bases:
+            raise ValueError("Staging registration has no exported buffers")
+        kv, aux, state = info.keys.unflatten(bases[:-1])
+    else:
+        kv, aux, state = info.keys.unflatten(bases)
     return [
         _LEGACY_REGISTER_ROOM,
         info.endpoint.encode("ascii"),
         _ascii(info.dst_port),
-        info.mooncake_session_id.encode("ascii"),
-        _pack_u64s(info.dst_kv_ptrs),
-        _pack_u64s(info.dst_aux_ptrs),
+        info.session_id.encode("ascii"),
+        _pack_u64s(kv),
+        _pack_u64s(aux),
         # Always sent, empty unless the decode exchanges aux item lengths.
-        b"" if info.dst_aux_item_lens is None else _pack_u64s(info.dst_aux_item_lens),
-        pack_int_lists(info.dst_state_data_ptrs, "Q"),
-        _ascii(info.dst_tp_rank),
-        _ascii(info.dst_attn_tp_size),
-        _ascii(info.dst_kv_item_len),
-        pack_int_lists(info.dst_state_item_lens, "I"),
-        pack_int_lists(info.dst_state_dim_per_tensor, "I"),
-        struct.pack(f"{len(info.dst_kv_layer_ids)}I", *info.dst_kv_layer_ids),
-        pack_int_lists(info.dst_state_layer_ids, "I"),
-        struct.pack("Q", info.staging_base_ptr) if staging else b"",
-        _ascii(info.staging_total_size) if staging else b"",
-        _ascii(info.dst_dcp_size),
-        _ascii(info.dst_dcp_rank),
-        _pack_u64s(slot_layer_ids),
-        _pack_u64s(info.dst_kv_item_lens),
-        b"1" if info.dst_draft_rows_dcp_collapsed else b"0",
-        b"" if info.num_draft_entries is None else _ascii(info.num_draft_entries),
-        b"1" if info.dst_needs_full_draft_kv else b"0",
+        b"" if layout.aux_item_lens is None else _pack_u64s(layout.aux_item_lens),
+        pack_int_lists(state, "Q"),
+        _ascii(layout.tp_rank),
+        _ascii(layout.attn_tp_size),
+        _ascii(layout.kv_item_len),
+        pack_int_lists(layout.state_item_lens, "I"),
+        pack_int_lists(layout.state_dim_per_tensor, "I"),
+        struct.pack(f"{len(layout.kv_layer_ids)}I", *layout.kv_layer_ids),
+        pack_int_lists(layout.state_layer_ids, "I"),
+        struct.pack("Q", info.desc.bases[-1]) if staging else b"",
+        _ascii(layout.staging_total_size) if staging else b"",
+        _ascii(layout.dcp_size),
+        _ascii(layout.dcp_rank),
+        _pack_u64s(layout.staging_slot_layer_ids),
+        _pack_u64s(layout.kv_item_lens),
+        b"1" if layout.draft_rows_dcp_collapsed else b"0",
+        b"" if layout.num_draft_entries is None else _ascii(layout.num_draft_entries),
+        b"1" if layout.needs_full_draft_kv else b"0",
     ]
 
 
@@ -115,45 +127,49 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         struct.unpack("Q", msg[15])[0] if len(msg) > 15 and len(msg[15]) == 8 else 0
     )
     staging_total_size = _int_or(msg, 16, 0)
-    staging = None
-    if staging_base_ptr != 0 or staging_total_size != 0:
-        staging = StagingRegisterInfo(
-            base_ptr=staging_base_ptr,
-            total_size=staging_total_size,
-            slot_layer_ids=_unpack_u64s(msg[19]) if len(msg) > 19 and msg[19] else [],
-        )
+    kv, aux, state = (
+        _unpack_u64s(msg[4]),
+        _unpack_u64s(msg[5]),
+        unpack_int_lists(msg[7], "Q"),
+    )
+    bases = [*kv, *aux]
+    for ptrs in state:
+        bases.extend(ptrs)
+    if staging_total_size > 0:
+        bases.append(staging_base_ptr)
     return KVArgsRegisterInfo(
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
-        mooncake_session_id=msg[3].decode("ascii"),
-        dst_kv_ptrs=_unpack_u64s(msg[4]),
-        dst_aux_ptrs=_unpack_u64s(msg[5]),
-        dst_aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
-        dst_state_data_ptrs=unpack_int_lists(msg[7], "Q"),
-        dst_tp_rank=int(msg[8].decode("ascii")),
-        dst_attn_tp_size=int(msg[9].decode("ascii")),
-        dst_kv_item_len=int(msg[10].decode("ascii")),
-        dst_state_item_lens=unpack_int_lists(msg[11], "I") if len(msg) > 11 else [],
-        dst_state_dim_per_tensor=(
-            unpack_int_lists(msg[12], "I") if len(msg) > 12 else []
+        keys=BufferKeys.for_buffers(kv, aux, state),
+        desc=MooncakeBufferDesc(session_id=msg[3].decode("ascii"), bases=bases),
+        layout=PeerLayout(
+            aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
+            tp_rank=int(msg[8].decode("ascii")),
+            attn_tp_size=int(msg[9].decode("ascii")),
+            kv_item_len=int(msg[10].decode("ascii")),
+            state_item_lens=unpack_int_lists(msg[11], "I") if len(msg) > 11 else [],
+            state_dim_per_tensor=(
+                unpack_int_lists(msg[12], "I") if len(msg) > 12 else []
+            ),
+            kv_layer_ids=(
+                list(struct.unpack(f"{len(msg[13]) // 4}I", msg[13]))
+                if len(msg) > 13 and msg[13]
+                else []
+            ),
+            state_layer_ids=(
+                unpack_int_lists(msg[14], "I") if len(msg) > 14 and msg[14] else []
+            ),
+            staging_total_size=staging_total_size,
+            dcp_size=_int_or(msg, 17, 1),
+            dcp_rank=_int_or(msg, 18, 0),
+            kv_item_lens=_unpack_u64s(msg[20]) if len(msg) > 20 and msg[20] else [],
+            draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
+            num_draft_entries=_int_or(msg, 22, None),
+            needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+            staging_slot_layer_ids=_unpack_u64s(msg[19])
+            if len(msg) > 19 and msg[19]
+            else [],
         ),
-        dst_kv_layer_ids=(
-            list(struct.unpack(f"{len(msg[13]) // 4}I", msg[13]))
-            if len(msg) > 13 and msg[13]
-            else []
-        ),
-        dst_state_layer_ids=(
-            unpack_int_lists(msg[14], "I") if len(msg) > 14 and msg[14] else []
-        ),
-        staging_base_ptr=staging_base_ptr,
-        staging_total_size=staging_total_size,
-        dst_dcp_size=_int_or(msg, 17, 1),
-        dst_dcp_rank=_int_or(msg, 18, 0),
-        dst_kv_item_lens=_unpack_u64s(msg[20]) if len(msg) > 20 and msg[20] else [],
-        dst_draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
-        num_draft_entries=_int_or(msg, 22, None),
-        dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
-        staging=staging,
     )
 
 

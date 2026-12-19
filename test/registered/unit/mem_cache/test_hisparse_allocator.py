@@ -202,7 +202,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             ret = manager._send_kvcache_generic(
-                mooncake_session_id="session",
+                peer=manager._peers["session"],
                 item_lens=[100, 100, 100],
                 prefill_data_indices=np.array([1, 2], dtype=np.int32),
                 dst_data_indices=np.array([7, 8], dtype=np.int32),

@@ -41,6 +41,7 @@ STAGING_COPY_BUFFERS_ALIGNED_16_KEY = "staging_copy_buffers_aligned_16"
 STAGING_WATERMARK_WAIT_S = 0.001
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.peer import Peer
     from sglang.srt.disaggregation.decode import DecodeRequest
 
 
@@ -809,6 +810,29 @@ class PrefillStagingStrategy:
             raise RuntimeError(
                 f"[Staging] KV transfer via staging buffer failed: {e}. "
                 f"session={session_id}"
+            ) from e
+
+    def transfer_by_peer(
+        self,
+        peer: Peer,
+        prefill_kv_indices,
+        dst_staging_offset: int,
+        dst_staging_size: int,
+    ) -> int:
+        """transfer() for a backend keyed by Peer: writes at an offset in the
+        peer's staging ring instead of an absolute address."""
+        try:
+            return self.kv_manager.send_kvcache_staged(
+                peer,
+                prefill_kv_indices,
+                dst_staging_offset,
+                dst_staging_size,
+                staging_buffer=self.staging_buffer,
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"[Staging] KV transfer via staging buffer failed: {e}. "
+                f"decode={peer.addr}"
             ) from e
 
 
