@@ -824,6 +824,18 @@ def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> b
         raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
 
 
+def metadata_buffer_device(custom_mem_pool=None) -> str:
+    if is_npu():
+        # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
+        return "npu"
+    if custom_mem_pool:
+        # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
+        return "cpu"
+    if envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
+        return "cuda"
+    return "cpu"
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
@@ -870,18 +882,10 @@ class MetadataBuffers:
                 f"{customized_info_capacity_env.name} must be non-negative "
                 f"(got {customized_info_capacity})"
             )
-        bootstrap_room_dtype = torch.uint64
-        device = "cpu"
-        if is_npu():
-            # For ascend backend, output tokens are placed in the NPU and will be transferred by D2D channel.
-            device = "npu"
-            # TODO: Fix me when npu backend supports torch.uint64
-            bootstrap_room_dtype = torch.int64
-        elif self.custom_mem_pool:
-            # TODO(shangming): Fix me (use 'cuda') when nvlink_transport of Mooncake is bug-free
-            device = "cpu"
-        elif envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK":
-            device = "cuda"
+        device = metadata_buffer_device(self.custom_mem_pool)
+        self.on_device: bool = device != "cpu"
+        # TODO: Fix me when npu backend supports torch.uint64
+        bootstrap_room_dtype = torch.int64 if device == "npu" else torch.uint64
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool
