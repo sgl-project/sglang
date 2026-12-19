@@ -1794,6 +1794,62 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
 
+    def test_nemotron_nano_vl_v2_uses_mamba_extra_buffer(self):
+        """Nemotron Nano 2.0 VL wraps the NemotronH text stack, so with paging
+        (e.g. the NPU default page size of 128) it resolves to the extra_buffer
+        mamba radix cache like its Omni V3 siblings."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _mamba_radix_cache_resolution
+
+        hf_config = SimpleNamespace(architectures=["NemotronH_Nano_VL_V2"])
+
+        def _view(**kw):
+            defaults = dict(
+                disable_radix_cache=False,
+                mamba_radix_cache_strategy="auto",
+                disable_overlap_schedule=True,
+                page_size=128,
+                linear_attn_backend="triton",
+                linear_attn_prefill_backend=None,
+            )
+            defaults.update(kw)
+            return ResolvedView(
+                SimpleNamespace(
+                    _model_config=SimpleNamespace(hf_config=hf_config), **defaults
+                )
+            )
+
+        self.assertEqual(
+            _mamba_radix_cache_resolution(_view()),
+            {
+                "uses_mamba_radix_cache": True,
+                "mamba_radix_cache_strategy": "extra_buffer",
+            },
+        )
+        self.assertEqual(
+            _mamba_radix_cache_resolution(_view(disable_radix_cache=True)), {}
+        )
+        # Without paging, overlap scheduling alone decides the strategy.
+        self.assertEqual(
+            _mamba_radix_cache_resolution(
+                _view(page_size=1, disable_overlap_schedule=False)
+            ),
+            {
+                "uses_mamba_radix_cache": True,
+                "mamba_radix_cache_strategy": "extra_buffer",
+            },
+        )
+        self.assertEqual(
+            _mamba_radix_cache_resolution(
+                _view(page_size=1, disable_overlap_schedule=True)
+            ),
+            {
+                "uses_mamba_radix_cache": True,
+                "mamba_radix_cache_strategy": "no_buffer",
+                "disable_overlap_schedule": True,
+            },
+        )
+
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(
             architectures=["MistralLarge4ForCausalLM"],
