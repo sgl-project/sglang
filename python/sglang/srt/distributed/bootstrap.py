@@ -28,6 +28,7 @@ from sglang.srt.layers.attn_tp_push_comm import initialize_attn_tp_push_comm
 from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention,
+    lm_head_vp_spans_replicas,
 )
 from sglang.srt.layers.layernorm_sp import initialize_layernorm_sp
 from sglang.srt.platforms import current_platform
@@ -36,6 +37,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_serving,
+    should_use_elastic_mooncake_ep,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import (
@@ -56,12 +58,12 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu_arm64 = is_host_cpu_arm64()
 
 # A representative per-peer payload for materializing the PyNCCL P2P
-# connections used by TP LM-head all-to-all. The input/output tensors are
+# connections used by the LM-head all-to-all. The input/output tensors are
 # temporary; NCCL owns the transport resources retained after the warmup.
 # In dsv4-pro, assume bs per dp is 120 and the vocab_size is 129280.
 # Therefore, the chunk size that each peer sends is 120*129280/8=1.849MB.
 # The total warmup bytes per peer should be 1.849*2 = 4MB
-_TP_ALL_TO_ALL_WARMUP_BYTES_PER_PEER = 4 << 20
+_LM_HEAD_ALL_TO_ALL_WARMUP_BYTES_PER_PEER = 4 << 20
 
 
 #: Cleared by `destroy_model_parallel`.
@@ -182,7 +184,11 @@ def init_parallel_runtime(
         and parallel.enable_tp_lm_head_all_to_all
         and parallel.tp_size > 1
     ):
-        _prewarm_tp_lm_head_all_to_all()
+        _prewarm_lm_head_all_to_all(
+            get_tp_group(), flag="--enable-tp-lm-head-all-to-all"
+        )
+    if device == "cuda" and lm_head_vp_spans_replicas():
+        _prewarm_lm_head_all_to_all(parallel.lm_head_vp_group, flag="--lm-head-vp-size")
 
     # CUDA EPLB uses the default process group, not the TP/EP coordinators.
     # Limit warmup to static full-EP layouts for now.
@@ -350,6 +356,11 @@ def _init_parallel_groups(
     if is_offset_joiner and not is_scale_joiner:
         world_size = (server_args.elastic_ep_initial_size or tp_size) * pp_size
     rank = rank_offset + tp_size * pp_rank + tp_rank
+    elastic_mooncake_ep_enabled = should_use_elastic_mooncake_ep(
+        max_ep_size=parallel.max_ep_size,
+        elastic_ep_initial_size=parallel.elastic_ep_initial_size,
+        tp_size=tp_size,
+    )
 
     init_distributed_environment(
         backend=backend,
@@ -361,6 +372,7 @@ def _init_parallel_groups(
         moe_a2a_backend=get_exec().moe.moe_a2a_backend,
         recovered_rank=is_ep_joiner,
         max_world_size=get_parallel().max_ep_size,
+        elastic_mooncake_ep_enabled=elastic_mooncake_ep_enabled,
     )
     initialize_model_parallel(
         enable_symm_mem=get_exec().comm.enable_symm_mem,
@@ -441,19 +453,17 @@ def _prewarm_eplb_p2p() -> None:
     )
 
 
-def _prewarm_tp_lm_head_all_to_all() -> None:
+def _prewarm_lm_head_all_to_all(group, *, flag: str) -> None:
     """Materialize PyNCCL P2P resources before model-memory accounting."""
     warmup_start = time.perf_counter()
-    tp_group = get_tp_group()
-    pynccl_comm = tp_group.get_available_pynccl_comm()
+    pynccl_comm = group.get_available_pynccl_comm()
     if pynccl_comm is None:
         raise RuntimeError(
-            "--enable-tp-lm-head-all-to-all requires an available PyNCCL "
-            "communicator for CUDA graph capture."
+            f"{flag} requires an available PyNCCL communicator for CUDA graph capture."
         )
 
-    numel = tp_group.world_size * _TP_ALL_TO_ALL_WARMUP_BYTES_PER_PEER
-    warmup_input = torch.empty(numel, dtype=torch.uint8, device=tp_group.device)
+    numel = group.world_size * _LM_HEAD_ALL_TO_ALL_WARMUP_BYTES_PER_PEER
+    warmup_input = torch.empty(numel, dtype=torch.uint8, device=group.device)
     warmup_output = torch.empty_like(warmup_input)
 
     # PyNCCL is disabled outside graph-capture contexts by default. Enable it
@@ -467,11 +477,12 @@ def _prewarm_tp_lm_head_all_to_all() -> None:
     current_platform.empty_cache()
     warmup_elapsed = time.perf_counter() - warmup_start
     logger.info(
-        "TP LM-head PyNCCL all-to-all warmup completed in %.3fs "
-        "(tp_size=%d, bytes_per_peer=%d)",
+        "LM-head PyNCCL all-to-all warmup on %s completed in %.3fs "
+        "(world_size=%d, bytes_per_peer=%d)",
+        group.unique_name,
         warmup_elapsed,
-        tp_group.world_size,
-        _TP_ALL_TO_ALL_WARMUP_BYTES_PER_PEER,
+        group.world_size,
+        _LM_HEAD_ALL_TO_ALL_WARMUP_BYTES_PER_PEER,
     )
 
 

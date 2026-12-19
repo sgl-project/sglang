@@ -67,6 +67,28 @@ class TestBundledDraftRevision(CustomTestCase):
                     expected,
                 )
 
+    def test_mistral_large_4_eagle_requires_a_draft_path(self):
+        """Mistral Large 4 bundles only a DSpark head: EAGLE / EAGLE3 without a draft
+        path must fail at arg resolution, not load the target as the draft."""
+        for algorithm in ("EAGLE", "EAGLE3"):
+            for draft_path in (None, "mistralai/ml4-eagle"):
+                with self.subTest(algorithm=algorithm, draft_path=draft_path):
+                    server_args = _make_nextn_server_args(draft_revision=None)
+                    server_args.speculative_algorithm = algorithm
+                    server_args.speculative_draft_model_path = draft_path
+                    server_args._model_config = SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            architectures=["MistralLarge4ForCausalLM"]
+                        )
+                    )
+                    if draft_path is None:
+                        with self.assertRaisesRegex(
+                            ValueError, "requires --speculative-draft-model-path"
+                        ):
+                            _handle_eagle_family(server_args)
+                    else:
+                        _handle_eagle_family(server_args)
+
     def test_dspark_bundled_draft_keeps_an_explicit_draft_revision(self):
         for draft_revision, expected in ((None, "target"), ("draft", "draft")):
             with self.subTest(draft_revision=draft_revision):

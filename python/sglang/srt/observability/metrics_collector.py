@@ -148,6 +148,8 @@ class SchedulerStats:
     # PD disaggregation
     num_prefill_bootstrap_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_prefill_inflight_queue_reqs: QueueCount = field(default_factory=QueueCount)
+    # Bootstrap requests decode reserved KV for, waiting on a prefill metadata buffer.
+    num_prefill_bootstrap_reserved_reqs: int = 0
     num_decode_prealloc_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_transfer_queue_reqs: QueueCount = field(default_factory=QueueCount)
     num_decode_host_receive_queue_reqs: QueueCount = field(default_factory=QueueCount)
@@ -166,6 +168,7 @@ class SchedulerStats:
 
     # Utilization
     utilization: float = 0.0
+    max_running_requests: int = 0
     fwd_occupancy: float = float("nan")
 
     # Scheduler policy
@@ -645,6 +648,13 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+        self.num_prefill_bootstrap_reserved_reqs = Gauge(
+            name="sglang:num_prefill_bootstrap_reserved_reqs",
+            documentation="The number of prefill bootstrap requests decode has "
+            "reserved KV for, waiting on a prefill metadata buffer.",
+            labelnames=labels.keys(),
+            multiprocess_mode="mostrecent",
+        )
         self.scheduler_iterations = Counter(
             name="sglang:scheduler_iterations_total",
             documentation="Cumulative number of scheduler loop iterations.",
@@ -691,6 +701,20 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.decode_deferred_kv_release_total = Counter(
             name="sglang:decode_deferred_kv_release_total",
             documentation="Total deferred decode KV release resolution attempts.",
+            labelnames=list(labels.keys()) + ["outcome"],
+        )
+        self.prefill_release_drain_seconds = Histogram(
+            name="sglang:prefill_release_drain_seconds",
+            documentation=(
+                "Histogram of time the prefill scheduler waited for a failed or "
+                "aborted request's KV transfer to drain before freeing its rows."
+            ),
+            labelnames=labels.keys(),
+            buckets=(0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10),
+        )
+        self.prefill_release_drain_total = Counter(
+            name="sglang:prefill_release_drain_total",
+            documentation="Total prefill KV release waits for a transfer drain.",
             labelnames=list(labels.keys()) + ["outcome"],
         )
         self.kv_transfer_speed_gb_s = Histogram(
@@ -817,7 +841,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             )
             self.lora_pool_slots_total = Gauge(
                 name="sglang:lora_pool_slots_total",
-                documentation="Total number of LoRA adapter slots available (max_loras_per_batch).",
+                documentation="Total number of LoRA adapter slots available (max_device_loras).",
                 labelnames=labels.keys(),
                 multiprocess_mode="mostrecent",
             )
@@ -1104,6 +1128,15 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 "mode: prefill_compute, prefill_cache, decode."
             ),
             labelnames=list(labels.keys()) + ["mode"],
+        )
+        self.realtime_spec_verify_calls_total = Counter(
+            name="sglang:realtime_spec_verify_calls_total",
+            documentation=(
+                "Request rows verified by speculative decoding, counted on every "
+                "decode pass (sglang:spec_verify_calls_total counts them when a "
+                "request finishes)."
+            ),
+            labelnames=labels.keys(),
         )
         self.prefill_effective_tokens_total = Counter(
             name="sglang:prefill_effective_tokens_total",
@@ -1524,6 +1557,12 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             **self.labels, outcome=outcome
         ).inc(1)
 
+    def observe_prefill_release_drain(
+        self, duration_seconds: float, outcome: str
+    ) -> None:
+        self._log_histogram(self.prefill_release_drain_seconds, duration_seconds)
+        self.prefill_release_drain_total.labels(**self.labels, outcome=outcome).inc(1)
+
     def increment_prefill_retries(self, count: int) -> None:
         if count > 0:
             self.num_prefill_retries_total.labels(**self.labels).inc(count)
@@ -1659,6 +1698,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                     **dp_cooperation_info.to_labels(),
                 ).inc(delta)
 
+    def increment_realtime_spec_verify_calls(self, num_calls: int) -> None:
+        if num_calls:
+            self.realtime_spec_verify_calls_total.labels(**self.labels).inc(num_calls)
+
     def increment_effective_prefill_tokens(
         self,
         input_tokens: int,
@@ -1785,6 +1828,10 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self._log_gauge_queue_count(
             self.num_prefill_inflight_queue_reqs, stats.num_prefill_inflight_queue_reqs
         )
+        self._log_gauge(
+            self.num_prefill_bootstrap_reserved_reqs,
+            stats.num_prefill_bootstrap_reserved_reqs,
+        )
         self._log_gauge_queue_count(
             self.num_decode_prealloc_queue_reqs, stats.num_decode_prealloc_queue_reqs
         )
@@ -1810,6 +1857,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
 
         # Utilization
         self._log_gauge(self.utilization, stats.utilization)
+        self._log_gauge(self.max_running_requests_under_SLO, stats.max_running_requests)
         self._log_gauge(self.fwd_occupancy, stats.fwd_occupancy)
 
         # Scheduler policy
@@ -1872,7 +1920,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         weight_memory_usage_gb: float,
         kv_cache_memory_usage_gb: float,
         graph_memory_usage_gb: Mapping[str, float],
-        max_running_requests_under_SLO: Optional[int],
         page_size: int,
         num_pages: int,
         context_len: int,
@@ -1891,10 +1938,6 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
                 **self.labels,
                 phase=phase,
             ).set(memory_usage_gb)
-        if max_running_requests_under_SLO is not None:
-            self._log_gauge(
-                self.max_running_requests_under_SLO, max_running_requests_under_SLO
-            )
         self._log_gauge(self.page_size, page_size)
         self._log_gauge(self.num_pages, num_pages)
         self._log_gauge(self.context_len, context_len)
