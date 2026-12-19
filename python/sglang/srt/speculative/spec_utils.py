@@ -1327,6 +1327,27 @@ def commit_mamba_states_after_verify(
         )
 
 
+def _gdn_ring_flushes_every_commit(spec_state) -> bool:
+    """Whether the lazy cursor rule already empties the ring on every commit: with
+    a fixed draft width at least half the ring, each nonempty commit flushes."""
+    spec = get_spec()
+    num_draft = spec.speculative_num_draft_tokens
+    return (
+        not spec.speculative_adaptive
+        and num_draft is not None
+        and 2 * num_draft >= spec_state.replayssm_d.shape[-2]
+    )
+
+
+def gdn_ring_commit_leaves_history(spec_state) -> bool:
+    """Whether the circular GDN ring commit can leave accepted tokens in the ring,
+    so a forward that reads `temporal` alone must fold them first. Only an fp32
+    ring commits lazily."""
+    return spec_state.temporal.dtype == torch.float32 and not (
+        _gdn_ring_flushes_every_commit(spec_state)
+    )
+
+
 def relayed_commit_state_slots(
     target_worker: TpModelWorker, batch: ScheduleBatch
 ) -> Optional[ForwardStateSlots]:

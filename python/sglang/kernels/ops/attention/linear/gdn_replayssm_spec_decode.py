@@ -1771,6 +1771,39 @@ def commit_gdn_replayssm_circular(
     )
 
 
+def fold_gdn_replayssm_pending(
+    *,
+    spec_state,  # MambaPool.SpeculativeState (all layers)
+    write_pos: torch.Tensor,
+    cache_base: torch.Tensor,
+    is_flush: torch.Tensor,
+    state_batch_indices: torch.Tensor,  # [B] physical mamba slot
+    replay_indices: torch.Tensor,  # [B] ring row
+    null_block_id: int = -1,
+) -> None:
+    """Fold each row's committed ring history into ``temporal`` and reset its cursors,
+    without advancing them, so a non-verify forward reads the committed state."""
+    rows = replay_indices.to(torch.int64)
+    pending = (write_pos[rows] > 0) & (state_batch_indices > null_block_id)
+    is_flush[rows] = torch.where(pending, 1, is_flush[rows]).to(is_flush.dtype)
+    commit_gdn_replayssm_circular(
+        checkpoint_state=spec_state.temporal,
+        d_cache=spec_state.replayssm_d,
+        k_cache=spec_state.replayssm_k,
+        g_cache=spec_state.replayssm_g,
+        d_residual_cache=spec_state.replayssm_rawv,
+        k_residual_cache=spec_state.replayssm_rawk,
+        state_batch_indices=state_batch_indices,
+        replay_indices=replay_indices,
+        write_pos=write_pos,
+        cache_base=cache_base,
+        is_flush=is_flush,
+        # Read only by track rows, which this fold has none of.
+        accept_lens=replay_indices,
+        null_block_id=null_block_id,
+    )
+
+
 def commit_gdn_replayssm_after_verify(
     *,
     spec_state,  # MambaPool.SpeculativeState (all layers)

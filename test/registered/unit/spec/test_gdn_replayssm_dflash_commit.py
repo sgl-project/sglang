@@ -9,7 +9,7 @@ goes through the same ring commit as the generic spec commit.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -21,12 +21,15 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
+    MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import (
+    GDNAttnBackend,
     _validate_gdn_target_verify_layout,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -36,6 +39,7 @@ _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
 _GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_BACKEND = "sglang.srt.layers.attention.linear.gdn_backend"
 DRAFT_TOKENS = 8
 
 
@@ -206,6 +210,201 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["mamba_track_indices"].tolist(), [140, 141, 142])
         self.assertIs(kwargs["mamba_steps_to_track"], track_steps)
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
+
+
+class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
+    @staticmethod
+    def _backend(pool, is_draft_worker=False, dflash=False):
+        backend = GDNAttnBackend.__new__(GDNAttnBackend)
+        backend.is_draft_worker = is_draft_worker
+        backend._model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: dflash)
+        )
+        backend.state_pool = pool
+        backend.req_to_token_pool = SimpleNamespace(get_mamba_indices=lambda r: r + 100)
+        backend._state_ids = SimpleNamespace(ids=lambda ids: ids + 1000)
+        backend._request_ids = SimpleNamespace(ids=lambda rows: rows + 10)
+        return backend
+
+    @staticmethod
+    def _batch(mode=ForwardMode.MIXED, real_bs=None):
+        # Two prefill rows, then the two running requests mix_with_running appended.
+        return SimpleNamespace(
+            forward_mode=mode,
+            req_pool_indices=torch.tensor([2, 5, 3, 7]),
+            _original_batch_size=real_bs,
+        )
+
+    def _fold(
+        self,
+        pool,
+        batch=None,
+        *,
+        leaves_history=True,
+        is_draft_worker=False,
+        dflash=False,
+        speculative=True,
+        mixed_chunk=True,
+        streaming_session=False,
+        mlp_sync=False,
+    ):
+        state_type = MambaPool.SpeculativeState if speculative else MambaPool.State
+        pool.mamba_cache = state_type.__new__(state_type)
+        state = SimpleNamespace(temporal=torch.zeros(1, dtype=torch.float32))
+        pool.get_speculative_mamba2_params_all_layers = lambda: state
+        with (
+            patch(
+                "sglang.srt.speculative.spec_utils.gdn_ring_commit_leaves_history",
+                return_value=leaves_history,
+            ),
+            patch(
+                f"{_GDN_BACKEND}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=mixed_chunk),
+            ),
+            patch(
+                f"{_GDN_BACKEND}.get_serving",
+                return_value=SimpleNamespace(
+                    enable_streaming_session=streaming_session
+                ),
+            ),
+            patch(f"{_GDN_BACKEND}.require_mlp_sync", return_value=mlp_sync),
+            patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
+        ):
+            self._backend(pool, is_draft_worker, dflash)._fold_pending_spec_ring(
+                batch or self._batch()
+            )
+        return fold
+
+    def test_folds_every_extend_row_at_its_slot_and_ring_row(self):
+        # A mixed batch can replay a prefill graph under the EXTEND label.
+        for mode in (ForwardMode.MIXED, ForwardMode.EXTEND):
+            with self.subTest(mode=mode):
+                pool = _gdn_pool()
+                fold = self._fold(pool, self._batch(mode))
+                fold.assert_called_once()
+                kwargs = fold.call_args.kwargs
+                self.assertEqual(
+                    kwargs["state_batch_indices"].tolist(), [1102, 1105, 1103, 1107]
+                )
+                self.assertEqual(kwargs["replay_indices"].tolist(), [12, 15, 13, 17])
+                self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
+
+    def test_skips_only_where_no_extend_row_can_have_decoded(self):
+        """Mixed chunking and streaming sessions bring decoded rows into an
+        extend; without either, one rank extends only fresh prefills."""
+        off = dict(mixed_chunk=False, streaming_session=False)
+        self._fold(_gdn_pool(), **off).assert_not_called()
+        for name, overrides in (
+            ("mixed_chunk", dict(off, mixed_chunk=True)),
+            ("streaming_session", dict(off, streaming_session=True)),
+            # MLP-sync padding can relabel batches across ranks.
+            ("mlp_sync", dict(off, mlp_sync=True)),
+        ):
+            with self.subTest(enabled=name):
+                self._fold(_gdn_pool(), **overrides).assert_called_once()
+
+    def test_padding_rows_are_not_folded(self):
+        fold = self._fold(_gdn_pool(), self._batch(real_bs=2))
+        self.assertEqual(fold.call_args.kwargs["replay_indices"].tolist(), [12, 15])
+        # An idle DP rank has no real rows to launch the fold over.
+        self._fold(_gdn_pool(), self._batch(real_bs=0)).assert_not_called()
+
+    def test_rings_without_pending_history_are_left_alone(self):
+        # Verify reconstructs from the ring itself; decode never reads it unfolded.
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE, ForwardMode.IDLE):
+            with self.subTest(mode=mode):
+                self._fold(_gdn_pool(), self._batch(mode)).assert_not_called()
+        self._fold(_gdn_pool(), leaves_history=False).assert_not_called()
+        self._fold(_gdn_pool(), is_draft_worker=True).assert_not_called()
+        # DFlash and DSpark fold every commit; the spec-ring flag without spec
+        # decoding has no ring state.
+        self._fold(_gdn_pool(), dflash=True).assert_not_called()
+        self._fold(_gdn_pool(), speculative=False).assert_not_called()
+        # Fold-every-commit rings, KDA rings and pools without a compact ring
+        # keep `temporal` current already.
+        for name, value in (
+            ("replayssm_spec_fold", True),
+            ("replayssm_is_kda", True),
+            ("replayssm_cache_base", None),
+        ):
+            with self.subTest(name=name):
+                pool = _gdn_pool()
+                setattr(pool, name, value)
+                self._fold(pool).assert_not_called()
+
+    def test_every_extend_metadata_entry_folds_before_the_layers(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.MIXED,
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+            extend_seq_lens_cpu=[3, 1],
+            extend_prefix_lens=None,
+            multi_item_delimiter_indices=None,
+        )
+        metadata = SimpleNamespace(has_mamba_track_mask=False)
+
+        def eager(backend):
+            backend.kernel_dispatcher = SimpleNamespace(extend_kernel=None)
+            with (
+                patch.object(
+                    MambaAttnBackendBase,
+                    "init_forward_metadata",
+                    lambda self, fb: setattr(self, "forward_metadata", metadata),
+                ),
+                patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
+                patch.object(GDNAttnBackend, "_init_prefill_conv_block_table"),
+            ):
+                backend.init_forward_metadata(batch)
+
+        def graph(backend):
+            with patch.object(
+                GDNAttnBackend,
+                "_prefill_graph_cache_indices",
+                return_value=torch.tensor([0, 1]),
+            ):
+                backend.refresh_prefill_graph_metadata(MagicMock(), batch)
+
+        def full_graph(backend):
+            with (
+                patch.object(MambaAttnBackendBase, "init_forward_metadata_out_graph"),
+                patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
+            ):
+                backend.init_forward_metadata_out_graph(batch)
+
+        for name, entry in (
+            ("eager", eager),
+            ("graph", graph),
+            ("full_graph", full_graph),
+        ):
+            with (
+                self.subTest(entry=name),
+                patch.object(GDNAttnBackend, "_fold_pending_spec_ring") as fold,
+            ):
+                entry(GDNAttnBackend.__new__(GDNAttnBackend))
+                fold.assert_called_once_with(batch)
+
+
+class TestGDNReplaySSMRingFlushRule(CustomTestCase):
+    def test_fixed_draft_of_half_the_ring_flushes_every_commit(self):
+        """The cursor rule flushes when new_wp + 2 * draft > ring; with at least one
+        accepted token that holds on every commit once 2 * draft >= ring."""
+        from sglang.srt.speculative import spec_utils
+
+        ring = 16
+        state = SimpleNamespace(replayssm_d=torch.zeros(1, 1, 1, ring, 1))
+
+        def flushes(num_draft, adaptive=False):
+            spec = SimpleNamespace(
+                speculative_num_draft_tokens=num_draft, speculative_adaptive=adaptive
+            )
+            with patch.object(spec_utils, "get_spec", return_value=spec):
+                return spec_utils._gdn_ring_flushes_every_commit(state)
+
+        self.assertTrue(flushes(ring // 2))
+        self.assertFalse(flushes(ring // 2 - 1))
+        # An adaptive width can drop below half the ring between steps.
+        self.assertFalse(flushes(ring // 2, adaptive=True))
+        self.assertFalse(flushes(None))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
