@@ -75,6 +75,22 @@ def test_fused_hc_mix_no_less_accurate_than_eager():
     assert fused_err <= eager_err * 1.5 + 1e-6
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_tokens", [1, 4, _FUSED_MIX_MAX_ROWS])
+def test_fused_hc_mix_repeats_bitwise(dtype, num_tokens):
+    """The split-K partials are summed in K-chunk order, whichever CTA ends first.
+
+    A call on another input runs between repeats, so a partial left in the
+    reused scratch would not repeat.
+    """
+    x, w_down, w_up = _make_inputs(num_tokens, dtype)
+    other = -2 * x
+    out = fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    for _ in range(200):
+        fused_hc_mix(other, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+        assert torch.equal(fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE), out)
+
+
 def test_fused_hc_mix_gate_rejects_prefill_rows():
     x, w_down, w_up = _make_inputs(_FUSED_MIX_MAX_ROWS + 1, torch.bfloat16)
     assert not fused_hc_mix_supported(x, w_down, w_up)
