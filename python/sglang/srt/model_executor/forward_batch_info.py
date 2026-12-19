@@ -407,6 +407,20 @@ def prefill_graph_tolerates_sum_len() -> bool:
     return not (is_dsa_enable_prefill_cp() or is_mla_cp_enabled())
 
 
+def extend_scoring_positions(
+    positions: List[int],
+    *,
+    prefix_len: int,
+    extend_logprob_start_len: int,
+    extend_len: int,
+) -> List[int]:
+    """The scoring positions (prompt positions) this extend reads, relative to it:
+    those from its logprob start to its end, so each is read by exactly one chunk."""
+    start = prefix_len + extend_logprob_start_len
+    end = prefix_len + extend_len
+    return [p - prefix_len for p in positions if start <= p < end]
+
+
 @dataclass
 class DSV4OutCacheLoc:
     """Per-forward-pass KV cache allocation for DeepSeek-V4 on NPU.
@@ -1459,10 +1473,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if batch.reqs and all(
                 r.token_indices_to_pool is not None for r in batch.reqs
             ):
-                self.token_indices_to_pool = [
-                    torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
-                    for r in batch.reqs
-                ]
+                if batch.return_logprob:
+                    # Logprob anchors are prompt positions; slice to this extend.
+                    self.token_indices_to_pool = [
+                        torch.tensor(
+                            extend_scoring_positions(
+                                r.token_indices_to_pool,
+                                prefix_len=prefix_len,
+                                extend_logprob_start_len=start,
+                                extend_len=extend_len,
+                            ),
+                            dtype=torch.int64,
+                        )
+                        for r, prefix_len, start, extend_len in zip(
+                            batch.reqs,
+                            batch.prefix_lens,
+                            batch.extend_logprob_start_lens,
+                            batch.extend_lens,
+                            strict=True,
+                        )
+                    ]
+                else:
+                    # Embedding and classification requests have no logprob_start_len.
+                    self.token_indices_to_pool = [
+                        torch.tensor(r.token_indices_to_pool, dtype=torch.int64)
+                        for r in batch.reqs
+                    ]
 
             if any(r.decision_layout is not None for r in batch.reqs):
                 self.decision_layouts = [r.decision_layout for r in batch.reqs]
@@ -2494,9 +2530,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if self._original_num_tokens is not None
                 else self.seq_lens_sum
             )
-            logits_output.next_token_logits = logits_output.next_token_logits[
-                :num_tokens
-            ]
+            # A positions read returns only the requested input logprobs.
+            if logits_output.next_token_logits is not None:
+                logits_output.next_token_logits = logits_output.next_token_logits[
+                    :num_tokens
+                ]
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
             if logits_output.mm_input_embeds is not None:
