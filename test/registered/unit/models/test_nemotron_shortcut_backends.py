@@ -1,5 +1,6 @@
 """Nemotron Shortcut's serving setup on CPU: expert runner selection and
-routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, and launch defaults."""
+routing, MXFP8 CuTe-DSL expert gates, SDSA backend gates, the SDSA decode-select
+per-forward tables, and launch defaults."""
 
 import os
 import unittest
@@ -187,6 +188,8 @@ class TestSdsaAttnBackendInit(CustomTestCase):
     def _init(self, runner):
         def base_init(backend, model_runner):
             backend.data_type = model_runner.kv_cache_dtype
+            backend.is_draft_runner = False
+            backend.speculative_num_draft_tokens = None
 
         with (
             patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
@@ -316,6 +319,122 @@ class TestLaunchDefaults(CustomTestCase):
         self.assertEqual(self._apply(ckpt_quant="modelopt_fp4")[1], "True")
         self.assertIsNone(self._apply(ckpt_quant="mxfp8")[1])
         self.assertEqual(self._apply(env="0")[1], "0")
+
+
+try:
+    from sglang.srt.layers.attention import sdsa_decode_select as sds
+except ImportError:  # no triton
+    sds = None
+
+TOPK, INDEX_DIM, PAGE = 2048, 128, 64
+
+
+def _pool(num_pool_rows, width, lens, device):
+    """req_to_token rows made of whole shuffled pages; returns (req_to_token, num_slots)."""
+    num_pages = sum(-(-n // PAGE) for n in lens) + 1
+    pages = (torch.randperm(num_pages - 1) + 1).tolist()
+    r2t = torch.zeros(num_pool_rows, width, dtype=torch.int32)
+    for row, n in enumerate(lens):
+        own = torch.tensor([pages.pop() for _ in range(-(-n // PAGE))])
+        toks = (own[:, None] * PAGE + torch.arange(PAGE)).reshape(-1)[:n]
+        r2t[row, :n] = toks.to(torch.int32)
+    return r2t.to(device), num_pages * PAGE
+
+
+@unittest.skipIf(sds is None, "needs triton")
+class TestDecodeSelectPrep(CustomTestCase):
+    """The per-forward tables, on CPU."""
+
+    def test_prep(self):
+        lens = [3000, 5000, 70]
+        r2t, _ = _pool(4, 5120, lens, "cpu")
+        sel = sds.SdsaDecodeSelect(r2t, 5120, TOPK, "cpu", 1 << 30)
+        self.assertTrue(sel.ok)
+        rpi = torch.tensor([2, 0, 1])
+        # two rows per request; the second sees one more key. One value is out of range.
+        ctx = torch.tensor([3000, 3001, 5000, 9999, 70, 71], dtype=torch.int32)
+        page_table, group_lens, group_req, offsets, clamped = sel.prep(rpi, ctx, 2)
+        self.assertEqual(page_table.shape, (3, 5120 // PAGE))
+        self.assertEqual(page_table[0, 0].item(), r2t[2, 0].item() // PAGE)
+        self.assertEqual(page_table[1, 3].item(), r2t[0, 3 * PAGE].item() // PAGE)
+        self.assertEqual(group_lens.tolist(), [3001, 5120, 71])
+        self.assertEqual(group_req.tolist(), [0, 1, 2])
+        self.assertEqual(offsets.tolist(), [2 * 5120] * 2 + [0] * 2 + [5120] * 2)
+        self.assertEqual(clamped.tolist(), [3000, 3001, 5000, 5120, 70, 71])
+
+    def test_get_prep_is_cached_per_forward(self):
+        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
+        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
+        fb = SimpleNamespace(
+            req_pool_indices=torch.tensor([1, 0]),
+            seq_lens=torch.tensor([4000, 3000]),
+            positions=None,
+        )
+        rows = SimpleNamespace(
+            context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
+        )
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):  # CPU-only torch builds cannot query the CUDA stream
+            a = sel.get_prep(fb, rows, 1, None)
+            self.assertIs(sel.get_prep(fb, rows, 1, a), a)
+            fb.req_pool_indices.add_(0)  # in-place update bumps the tensor version
+            self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=True
+        ):  # a cache built eagerly is never reused by the graph capture
+            self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
+
+    def test_get_prep_with_inference_tensors(self):
+        # SGLANG_ENABLE_TORCH_INFERENCE_MODE: the scheduler's tensors keep no version
+        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
+        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
+        with torch.inference_mode():
+            fb = SimpleNamespace(
+                req_pool_indices=torch.tensor([1, 0]),
+                seq_lens=torch.tensor([4000, 3000]),
+                positions=torch.tensor([3999, 2999]),
+            )
+            rows = SimpleNamespace(
+                context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
+            )
+            self.assertTrue(fb.req_pool_indices.is_inference())
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ):
+                a = sel.get_prep(fb, rows, 1, None)
+                self.assertIs(sel.get_prep(fb, rows, 1, a), a)
+
+    def test_requests_per_chunk(self):
+        r2t = torch.zeros(2, 1024, dtype=torch.int32)
+        # 1 GiB of FP32 scores at a 1M-wide score row = 256 rows.
+        sel = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1 << 30)
+        self.assertEqual(sel.requests_per_chunk(1), 256)
+        self.assertEqual(sel.requests_per_chunk(4), 64)
+        self.assertEqual(sel.requests_per_chunk(8), 32)
+        tiny = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1)
+        self.assertEqual(tiny.requests_per_chunk(8), 1)  # never below one request
+
+    def _applicable(self, rows_per_req, capturing, batch=8):
+        r2t = torch.zeros(batch, 4096, dtype=torch.int32)
+        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
+        n = batch * rows_per_req
+        q = torch.zeros(n, INDEX_DIM, dtype=torch.bfloat16)
+        keys = torch.zeros(4, PAGE, INDEX_DIM, dtype=torch.bfloat16)
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=capturing
+        ):
+            return sel.applicable(q, keys, n, batch)
+
+    def test_applicable_is_the_same_in_capture_and_eager(self):
+        for r, want in ((0, False), (1, True), (8, True), (9, False)):
+            for capturing in (True, False):
+                self.assertEqual(self._applicable(r, capturing), want, (r, capturing))
+
+    def test_overflow_guard(self):
+        r2t = torch.zeros(2, 2**30, dtype=torch.int32, device="meta")
+        sel = sds.SdsaDecodeSelect(r2t, 2**30, TOPK, "cpu", 1 << 30)
+        self.assertFalse(sel.ok)
 
 
 if __name__ == "__main__":
