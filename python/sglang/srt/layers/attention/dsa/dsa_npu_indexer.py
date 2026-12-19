@@ -44,7 +44,9 @@ if is_npu():
     from sgl_kernel_npu.operators.quant import dynamic_quant
     from sgl_kernel_npu.operators.rope import rotary_mul
 
-    from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
+    from sglang.srt.hardware_backend.npu.stream_management import (
+        get_indexer_weight_stream,
+    )
 
     try:
         from sgl_kernel_npu.operators.indexer import (
