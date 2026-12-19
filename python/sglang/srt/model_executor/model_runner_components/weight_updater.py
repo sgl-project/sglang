@@ -18,6 +18,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
@@ -132,6 +133,20 @@ def _in_weight_scope(method):
     return wrapper
 
 
+def _combine_tp_results(success: bool, message: str) -> tuple[bool, str]:
+    """All-gather each TP rank's result; succeed only if every rank did."""
+    results = [(success, message)]
+    if torch.distributed.is_initialized():
+        group = get_parallel().tp_group.cpu_group
+        results = [None] * torch.distributed.get_world_size(group=group)
+        torch.distributed.all_gather_object(results, (success, message), group=group)
+    return all(ok for ok, _ in results), " | ".join(msg for _, msg in results if msg)
+
+
+class _ModelExpressClient(msgspec.Struct):
+    generator: Any = None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WeightUpdater:
     tp_rank: int
@@ -147,6 +162,102 @@ class WeightUpdater:
     # owning runner's model scope (its MoE choices included); none without one.
     weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
     _model_update_group: dict = field(default_factory=dict)
+    _modelexpress: _ModelExpressClient = field(default_factory=_ModelExpressClient)
+
+    @_in_weight_scope
+    def update_weights_from_modelexpress(self, weight_version: str) -> tuple[bool, str]:
+        """Stage one version on every TP rank, then install it only if all staged it."""
+        generator = staged = None
+        try:
+            assert_weight_cache_inactive("update_weights_from_modelexpress")
+            error = _unsupported_derived_weight_cache_error(self.get_model())
+            if error is not None:
+                raise RuntimeError(error)
+
+            from modelexpress_rl import WeightVersionRef
+            from modelexpress_rl.inference.engines.sglang import (
+                get_modelexpress_generator,
+            )
+
+            if self._modelexpress.generator is None:
+                self._modelexpress.generator = get_modelexpress_generator(
+                    self.get_model_runner()
+                )
+            generator = self._modelexpress.generator
+            staged = generator.stage_weight(version=WeightVersionRef(weight_version))
+            success, message = True, ""
+        except Exception as exc:
+            success, message = False, str(exc)
+
+        success, message = _combine_tp_results(success, message)
+        if not success:
+            if staged is not None:
+                try:
+                    staged.release()
+                except Exception:
+                    logger.exception(
+                        "Failed to release staged ModelExpress weight version %s",
+                        weight_version,
+                    )
+            return False, message
+
+        # An already-installed version is not written again, so it repairs nothing.
+        reloads = not staged.applied
+        try:
+            if reloads:
+                DefaultModelLoader.restore_weights_before_loading(
+                    self.get_model(), torch.device(self.device)
+                )
+            install_metrics = generator.apply_weight(staged)
+            logger.info(
+                "ModelExpress refit metrics version=%s: %s",
+                weight_version,
+                {**staged.metrics, **(install_metrics or {})},
+            )
+            success, message = True, ""
+        except Exception as exc:
+            message = f"Failed to install ModelExpress version {weight_version}: {exc}."
+            if reloads:
+                # ModelExpress does not report whether its installer started
+                # writing, so treat every failed reload as a partial write:
+                # forward raises until a later load replaces every weight.
+                message += " The weights may be partially updated."
+                self.get_model()._weights_invalid_error = message
+            success = False
+        finally:
+            try:
+                staged.release()
+            except Exception:
+                # The install is already committed; a lease cleanup error must
+                # not hide it from the scheduler, or the cache is never flushed.
+                logger.exception(
+                    "Failed to release ModelExpress weight version %s after install",
+                    weight_version,
+                )
+        if success and not reloads:
+            invalid = getattr(self.get_model(), "_weights_invalid_error", None)
+            if isinstance(invalid, str):
+                # Nothing was written, so the earlier failed load is still in place.
+                success, message = (
+                    False,
+                    (
+                        f"ModelExpress already serves version {weight_version}, so it "
+                        "reloaded nothing, and an earlier failed load left the weights "
+                        "invalid. Refit another version to reload them. "
+                        f"Earlier error: {invalid}"
+                    ),
+                )
+        success, message = _combine_tp_results(success, message)
+        if success and reloads:
+            # Every rank reloaded all weights, which repairs an earlier failed load.
+            self.get_model()._weights_invalid_error = None
+        return success, message
+
+    def close_modelexpress(self) -> None:
+        """Close the ModelExpress client if a refit created one."""
+        if self._modelexpress.generator is not None:
+            self._modelexpress.generator.close()
+            self._modelexpress.generator = None
 
     def init_weights_update_group(
         self,
