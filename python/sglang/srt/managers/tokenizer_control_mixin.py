@@ -639,9 +639,11 @@ class TokenizerControlMixin:
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
         # TODO: support DP
-        assert get_parallel().num_dp_ranks == 1, (
-            "init_weights_send_group_for_remote_instance requires a single DP rank"
-        )
+        if get_parallel().num_dp_ranks != 1:
+            return (
+                False,
+                "Remote weight group initialization requires a single DP rank.",
+            )
         result = (
             await self.init_weights_send_group_for_remote_instance_communicator(obj)
         )[0]

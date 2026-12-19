@@ -1,6 +1,4 @@
-"""A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
-bidirectional and input-embeds requests."""
+"""Prefill batches keep full embeddings separate from token IDs."""
 
 import unittest
 from types import SimpleNamespace
@@ -44,6 +42,7 @@ class _Req:
         bidir_prefix_len=-1,
     ):
         self.rid = rid
+        self.lora_id = rid
         self.origin_input_ids = [0] * input_len
         self.output_ids = []
         self.full_untruncated_fill_ids = self.origin_input_ids
@@ -153,39 +152,56 @@ class TestHeldRowAdmission(CustomTestCase):
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
 
-    def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
-        for first_embeds in (True, False):
-            with self.subTest(first_embeds=first_embeds):
+    def test_input_embeds_and_token_requests_use_separate_prefill_batches(self):
+        for first_embeds, resumed in (
+            (True, False),
+            (False, False),
+            (True, True),
+            (False, True),
+        ):
+            with self.subTest(first_embeds=first_embeds, resumed=resumed):
                 first = _Req(
-                    holds_row=False,
+                    holds_row=resumed,
                     rid="first",
-                    input_len=0 if first_embeds else 4,
+                    input_len=1 if first_embeds else 4,
                     input_embeds=[[0.1, 0.2]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
+                    bidir_prefix_len=2 if resumed and not first_embeds else -1,
                 )
                 second = _Req(
                     holds_row=False,
                     rid="second",
-                    input_len=4 if first_embeds else 0,
+                    input_len=4 if first_embeds else 1,
                     input_embeds=None if first_embeds else [[0.3, 0.4]],
-                    bidir_prefix_len=2 if first_embeds else -1,
                 )
                 third = _Req(
                     holds_row=False,
                     rid="third",
-                    input_len=0 if first_embeds else 4,
+                    input_len=1 if first_embeds else 4,
                     input_embeds=[[0.5, 0.6]] if first_embeds else None,
-                    bidir_prefix_len=-1 if first_embeds else 2,
+                    bidir_prefix_len=2 if not resumed and not first_embeds else -1,
                 )
                 s = self._scheduler(
                     running=[],
                     final_chunk=first,
                     waiting=[second, third],
                 )
-                move(items=[first], dst=s.waiting_queue, at=0)
+                s.enable_lora = True
+                s.lora_drainer = None
+                s.enable_lora_overlap_loading = True
+                adapter_loads = set()
 
-                def capture(can_run_list, *_args, **_kwargs):
-                    raise _BatchBuilt([r.rid for r in can_run_list])
+                def try_overlap_load_lora(lora_id, running_loras):
+                    adapter_loads.add(lora_id)
+                    return True
+
+                s.lora_overlap_loader = SimpleNamespace(
+                    try_overlap_load_lora=try_overlap_load_lora
+                )
+                if not resumed:
+                    move(items=[first], dst=s.waiting_queue, at=0)
+
+                def capture(can_run_list, *_args, has_bidir_reqs, **_kwargs):
+                    raise _BatchBuilt([r.rid for r in can_run_list], has_bidir_reqs)
 
                 with (
                     get_context().override_server_args(
@@ -199,7 +215,13 @@ class TestHeldRowAdmission(CustomTestCase):
                             prefill_delayer_single_pass=None,
                             running_batch=ScheduleBatch(reqs=[]),
                         )
-                self.assertEqual(built.exception.args[0], ["first", "third"])
+                self.assertEqual(
+                    built.exception.args, (["first", "third"], not first_embeds)
+                )
+                self.assertEqual(list(s.waiting_queue), [second])
+                self.assertEqual(
+                    adapter_loads, {"third"} if resumed else {"first", "third"}
+                )
 
 
 if __name__ == "__main__":

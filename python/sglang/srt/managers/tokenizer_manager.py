@@ -1646,6 +1646,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             isinstance(obj, EmbeddingReqInput) and obj.is_cross_encoder_request
         )
         if obj.input_embeds is not None:
+            if contains_mm_input:
+                raise ValueError(
+                    "input_embeds cannot be combined with multimodal inputs."
+                )
             if not get_memory().disable_radix_cache:
                 raise ValueError(
                     "input_embeds is provided while disable_radix_cache is False. "

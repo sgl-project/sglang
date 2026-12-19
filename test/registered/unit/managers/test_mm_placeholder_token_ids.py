@@ -284,6 +284,42 @@ def _case_later_pipeline_stage():
     assert bool((host_ids[mm_positions] >= MM_PAD_SHIFT_VALUE).all())
 
 
+def _case_embed_overrides_co_batched_with_images():
+    """A text request with token embedding overrides co-batched with an image
+    request: the runner cannot embed the image pad ids, so the overrides must be
+    applied on top of the multimodal embeddings or they are silently dropped."""
+    mm, image_ids, _ = _request(11, IMAGE_TOKEN_ID)
+    gen = torch.Generator().manual_seed(12)
+    text_ids = torch.randint(0, VOCAB, (SEQ_LEN,), generator=gen)
+    host_ids = torch.cat([image_ids, text_ids])
+    replace_positions = torch.tensor([SEQ_LEN + 2, SEQ_LEN + 9])
+    replace_embeds = torch.randn(2, HIDDEN, generator=gen)
+    forward_batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        contains_mm_inputs=lambda: True,
+        mm_inputs=[mm, None],
+        extend_prefix_lens_cpu=[0, 0],
+        extend_seq_lens_cpu=[SEQ_LEN, SEQ_LEN],
+        spec_algorithm=None,
+        input_embeds=None,
+        replace_embeds=replace_embeds,
+        replace_positions=replace_positions,
+    )
+    language_model = SimpleNamespace(get_input_embeddings=_embedding)
+
+    input_embeds = mm_utils.prepare_mm_inputs(
+        input_ids=host_ids.clone(),
+        forward_batch=forward_batch,
+        language_model=language_model,
+        kwargs={},
+        multimodal_model=_FakeVLM(),
+    )
+
+    expected = _expected_embeds([mm], host_ids, _embedding())
+    expected[replace_positions] = replace_embeds
+    torch.testing.assert_close(input_embeds, expected, rtol=0, atol=0)
+
+
 class TestMMPlaceholderTokenIds(CustomTestCase):
     def setUp(self):
         # The embedding path reads the config namespaces and the attention-TP rank.
@@ -321,6 +357,9 @@ class TestMMPlaceholderTokenIds(CustomTestCase):
 
     def test_later_pipeline_stage(self):
         _case_later_pipeline_stage()
+
+    def test_embed_overrides_co_batched_with_images(self):
+        _case_embed_overrides_co_batched_with_images()
 
 
 if __name__ == "__main__":
