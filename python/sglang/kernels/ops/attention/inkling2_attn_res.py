@@ -38,6 +38,7 @@ class AttnResFwdKernel:
         reload_X: bool,
         cluster_size: int,
         max_N: int,
+        fuse_rmsnorm: bool = False,
     ):
         assert cluster_size in (1, 2), f"cluster_size={cluster_size!r} must be 1 or 2"
         assert D % cluster_size == 0, (
@@ -77,6 +78,9 @@ class AttnResFwdKernel:
         self.HAS_PARTIAL_ADDEND = has_partial_addend
         self.reload_X = reload_X
         self.MAX_N = max_N
+        self.fuse_rmsnorm = fuse_rmsnorm
+        if fuse_rmsnorm:
+            assert cluster_size == 1, "fused RMSNorm epilogue requires cluster_size=1"
         self.xchg_floats = self.MAX_N * (self.N_Q + 1)
         self.xchg_vecs = self.xchg_floats // 4
         self.xchg_tx_bytes = self.xchg_floats * 4
@@ -289,7 +293,9 @@ class AttnResFwdKernel:
         mPartialAddend,
         mPseudoQuery,
         mMergedOutput,
+        mNormWeight,
         eps: Float32,
+        norm_eps: Float32,
         T: Int32,
         N: Int32,
         stream,
@@ -347,12 +353,14 @@ class AttnResFwdKernel:
             mPartialAddend,
             mPseudoQuery,
             mMergedOutput,
+            mNormWeight,
             self.X_smem_layout_staged,
             self.reduction_smem_layout,
             self.stat_smem_layout,
             self.inv_sum_smem_layout,
             self.exp_smem_layout,
             eps,
+            norm_eps,
             N,
         ).launch(
             grid=[T * self.cluster_size * 1, 1, 1],
@@ -371,12 +379,14 @@ class AttnResFwdKernel:
         mPartialAddend: Optional[cute.Tensor],
         mPseudoQuery: cute.Tensor,
         mMergedOutput: cute.Tensor,
+        mNormWeight: Optional[cute.Tensor],
         X_smem_layout_staged: cute.Layout,
         reduction_smem_layout: cute.Layout,
         stat_smem_layout: cute.Layout,
         inv_sum_smem_layout: cute.Layout,
         exp_smem_layout: cute.Layout,
         eps: Float32,
+        norm_eps: Float32,
         N: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -650,24 +660,91 @@ class AttnResFwdKernel:
                     N - 1,
                     True,
                 )
-            for q in range_constexpr(self.N_Q):
-                inv_sum = sInvSum[q]
-                gOut_row = self.local_row(mMergedOutputL[q, bid, None])
-                gOut_chunks = cute.flat_divide(
-                    gOut_row, (self.vec_size * self.num_compute_threads,)
+            if const_expr(self.fuse_rmsnorm):
+                rWVec = cute.make_rmem_tensor(self.vec_size, mNormWeight.element_type)
+                rOutNormVec = cute.make_rmem_tensor(
+                    self.vec_size, mMergedOutputL.element_type
                 )
-                gOut_vec = cute.flat_divide(gOut_chunks, (self.vec_size,))
-                gOut_unvec = cute.flat_divide(gOut_row, (self.num_compute_threads,))
-                for chunk in range_constexpr(self.vec_chunks):
-                    for v in range_constexpr(self.vec_size):
-                        idx = chunk * self.vec_size + v
+                for q in range_constexpr(self.N_Q):
+                    inv_sum = sInvSum[q]
+                    rNormSq = Float32(0.0)
+                    for chunk in range_constexpr(self.vec_chunks):
+                        for v in range_constexpr(self.vec_size):
+                            idx = chunk * self.vec_size + v
+                            out = fmul_rn_f32(rOut[q, idx], inv_sum)
+                            rOut[q, idx] = out
+                            rNormSq = fma_rn_f32(out, out, rNormSq)
+                    for t in range_constexpr(self.tail_elems):
+                        idx = self.tail_base + t
                         out = fmul_rn_f32(rOut[q, idx], inv_sum)
-                        rMergedVec[v] = out
-                    cute.autovec_copy(rMergedVec, gOut_vec[None, tidx, chunk])
-                for t in range_constexpr(self.tail_elems):
-                    idx = self.tail_base + t
-                    out = fmul_rn_f32(rOut[q, idx], inv_sum)
-                    gOut_unvec[tidx, self.tail_base + t] = out
+                        rOut[q, idx] = out
+                        rNormSq = fma_rn_f32(out, out, rNormSq)
+                    warp_norm_sq = warp_reduction(rNormSq, operator.add)
+                    if lane_idx == 0:
+                        sRed[warp_idx, 0, 0] = warp_norm_sq
+                    cute.arch.barrier(
+                        barrier_id=1, number_of_threads=self.num_compute_threads
+                    )
+                    if tidx == 0:
+                        norm_acc = Float32(0.0)
+                        for w in range_constexpr(self.num_compute_warps):
+                            norm_acc = fadd_rn_f32(norm_acc, sRed[w, 0, 0])
+                        sInvSum[q] = cute.math.rsqrt(
+                            norm_acc * Float32(self.D_rcp) + norm_eps
+                        )
+                    cute.arch.barrier(
+                        barrier_id=1, number_of_threads=self.num_compute_threads
+                    )
+                    rstd = sInvSum[q]
+                    gW_row = self.local_row(mNormWeight[q, None])
+                    gW_chunks = cute.flat_divide(
+                        gW_row, (self.vec_size * self.num_compute_threads,)
+                    )
+                    gW_vec = cute.flat_divide(gW_chunks, (self.vec_size,))
+                    gW_unvec = cute.flat_divide(gW_row, (self.num_compute_threads,))
+                    gOut_row = self.local_row(mMergedOutputL[q, bid, None])
+                    gOut_chunks = cute.flat_divide(
+                        gOut_row, (self.vec_size * self.num_compute_threads,)
+                    )
+                    gOut_vec = cute.flat_divide(gOut_chunks, (self.vec_size,))
+                    gOut_unvec = cute.flat_divide(
+                        gOut_row, (self.num_compute_threads,)
+                    )
+                    for chunk in range_constexpr(self.vec_chunks):
+                        cute.autovec_copy(gW_vec[None, tidx, chunk], rWVec)
+                        for v in range_constexpr(self.vec_size):
+                            idx = chunk * self.vec_size + v
+                            y_val = fmul_rn_f32(
+                                fmul_rn_f32(rOut[q, idx], rstd), Float32(rWVec[v])
+                            )
+                            rOutNormVec[v] = mMergedOutputL.element_type(y_val)
+                        cute.autovec_copy(rOutNormVec, gOut_vec[None, tidx, chunk])
+                    for t in range_constexpr(self.tail_elems):
+                        idx = self.tail_base + t
+                        y_val = fmul_rn_f32(
+                            fmul_rn_f32(rOut[q, idx], rstd),
+                            Float32(gW_unvec[tidx, idx]),
+                        )
+                        gOut_unvec[tidx, idx] = mMergedOutputL.element_type(y_val)
+            else:
+                for q in range_constexpr(self.N_Q):
+                    inv_sum = sInvSum[q]
+                    gOut_row = self.local_row(mMergedOutputL[q, bid, None])
+                    gOut_chunks = cute.flat_divide(
+                        gOut_row, (self.vec_size * self.num_compute_threads,)
+                    )
+                    gOut_vec = cute.flat_divide(gOut_chunks, (self.vec_size,))
+                    gOut_unvec = cute.flat_divide(gOut_row, (self.num_compute_threads,))
+                    for chunk in range_constexpr(self.vec_chunks):
+                        for v in range_constexpr(self.vec_size):
+                            idx = chunk * self.vec_size + v
+                            out = fmul_rn_f32(rOut[q, idx], inv_sum)
+                            rMergedVec[v] = out
+                        cute.autovec_copy(rMergedVec, gOut_vec[None, tidx, chunk])
+                    for t in range_constexpr(self.tail_elems):
+                        idx = self.tail_base + t
+                        out = fmul_rn_f32(rOut[q, idx], inv_sum)
+                        gOut_unvec[tidx, self.tail_base + t] = out
 
 
 _FWD_TUNED = {
@@ -745,10 +822,22 @@ def _attn_res_fwd_cutedsl_config(
 
 
 @cache
-def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_addend):
+def _compile_attn_res(
+    width,
+    queries,
+    sources,
+    dtype,
+    normalize_values,
+    has_addend,
+    norm_weight_dtype=None,
+    output_dtype=torch.float32,
+):
     threads, stages, vector, cluster = _attn_res_fwd_cutedsl_config(
         width, queries, has_addend, sources
     )
+    fuse_rmsnorm = norm_weight_dtype is not None
+    if fuse_rmsnorm and cluster > 1:
+        cluster = 1
     reload = not (stages == sources + has_addend and (queries == 1 or cluster == 2))
     kernel = AttnResFwdKernel(
         width,
@@ -762,6 +851,7 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
         reload_X=reload,
         cluster_size=cluster,
         max_N=(sources + 3) // 4 * 4,
+        fuse_rmsnorm=fuse_rmsnorm,
     )
     tokens = cute.sym_int64()
 
@@ -776,7 +866,12 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
     x = tensor(torch_to_cute_dtype[dtype], (tokens, width))
     offsets = tuple(Int64(0) for _ in range(sources))
     q = tensor(Float32, (queries, width))
-    y = tensor(Float32, (queries, tokens, width))
+    y = tensor(torch_to_cute_dtype[output_dtype], (queries, tokens, width))
+    nw = (
+        tensor(torch_to_cute_dtype[norm_weight_dtype], (queries, width))
+        if fuse_rmsnorm
+        else None
+    )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile(
         kernel,
@@ -785,6 +880,8 @@ def _compile_attn_res(width, queries, sources, dtype, normalize_values, has_adde
         x if has_addend else None,
         q,
         y,
+        nw,
+        Float32(0.0),
         Float32(0.0),
         Int32(0),
         Int32(0),
@@ -830,8 +927,68 @@ def attn_res(blocks, partial_addend, queries, *, normalize_values=False):
         partial_addend,
         queries,
         output,
+        None,
         1e-6,
+        0.0,
         tokens,
         sources,
     )
     return tuple(output.unbind(0))
+
+
+def attn_res_rmsnorm(
+    blocks,
+    partial_addend,
+    queries,
+    norm_weight,
+    *,
+    normalize_values=False,
+    norm_eps=1e-6,
+    output_dtype=torch.bfloat16,
+):
+    """Fused AttnRes + RMSNorm returning a contiguous (N_Q, T, D) tensor
+    without materializing the intermediate FP32 AttnRes output in HBM."""
+    base = blocks[0]
+    assert base.is_cuda and base.is_contiguous() and base.ndim == 2
+    if queries.ndim == 1:
+        queries = queries.unsqueeze(0)
+    if norm_weight.ndim == 1:
+        norm_weight = norm_weight.unsqueeze(0)
+    queries = queries.contiguous()
+    norm_weight = norm_weight.contiguous()
+    assert queries.dtype == torch.float32
+    assert base.dtype in (torch.bfloat16, torch.float32)
+    tokens, width = base.shape
+    n_queries = queries.shape[0]
+    assert queries.shape == (n_queries, width) and norm_weight.shape == (n_queries, width)
+    sources = len(blocks)
+    output = torch.empty(
+        (n_queries, tokens, width), dtype=output_dtype, device=base.device
+    )
+    if not tokens:
+        return output
+    base_ptr, element_size = base.data_ptr(), base.element_size()
+    offsets = tuple((block.data_ptr() - base_ptr) // element_size for block in blocks)
+    compiled = _compile_attn_res(
+        width,
+        n_queries,
+        sources,
+        base.dtype,
+        normalize_values,
+        partial_addend is not None,
+        norm_weight_dtype=norm_weight.dtype,
+        output_dtype=output_dtype,
+    )
+    compiled(
+        base,
+        offsets,
+        partial_addend,
+        queries,
+        output,
+        norm_weight,
+        1e-6,
+        float(norm_eps),
+        tokens,
+        sources,
+    )
+    return output
