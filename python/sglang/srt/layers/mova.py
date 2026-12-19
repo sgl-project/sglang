@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearParallelGroup
 
 _ROUTED_LINEAR_CHUNK_SIZE = 64 * 1024
+# The NPU chunk gathers every (token, expert) pair before the grouped matmul,
+# so it is sized to bound that gathered buffer instead of the tile cache.
+_ROUTED_LINEAR_NPU_CHUNK_TOKENS = 8192
 
 
 def _prepare_mova_moe_config(config: dict) -> dict:
@@ -61,7 +64,12 @@ def mova_router_topk(
         raise ValueError(
             f"top_k must be in [1, {router_logits.shape[-1]}], got {top_k}"
         )
-    if router_logits.is_cuda and (score_func == "sigmoid" or router_bias is None):
+    if (
+        # Dispatch on the device type rather than ``Tensor.is_cuda``: torch_npu's
+        # transfer_to_npu aliases that property to ``is_npu``.
+        router_logits.device.type == "cuda"
+        and (score_func == "sigmoid" or router_bias is None)
+    ):
         # Reuse SGLang's fused sigmoid/softmax top-k kernels. They implement
         # the same selection-only correction-bias contract and return fp32
         # mixture weights plus int32 expert ids.
@@ -206,18 +214,70 @@ def _routed_linear_cuda_chunk(
     return (projected * routing_weights.to(projected).unsqueeze(-1)).sum(dim=1)
 
 
+def _routed_linear_npu_chunk(
+    hidden_states: torch.Tensor,
+    expert_weights: torch.Tensor,
+    routing_weights: torch.Tensor,
+    selected_experts: torch.Tensor,
+) -> torch.Tensor:
+    num_tokens = hidden_states.shape[0]
+    top_k = selected_experts.shape[1]
+    num_experts, output_size, _ = expert_weights.shape
+
+    flat_experts = selected_experts.reshape(-1).to(torch.int64)
+    sorted_experts, sort_order = torch.sort(flat_experts)
+    # Cumulative row counts are the group-list form every CANN release
+    # accepts; the plain count form (group_list_type=1) is rejected by
+    # CANN 9.0. Experts with no rows are fine, an empty input is not.
+    group_list = torch.searchsorted(
+        sorted_experts,
+        torch.arange(num_experts, dtype=torch.int64, device=sorted_experts.device),
+        right=True,
+    )
+    gathered = hidden_states.index_select(0, sort_order // top_k)
+    projected = torch.ops.npu.npu_grouped_matmul(
+        x=[gathered],
+        weight=[expert_weights.transpose(1, 2)],
+        split_item=2,
+        group_list_type=0,
+        group_type=0,
+        group_list=group_list,
+        output_dtype=hidden_states.dtype,
+    )[0]
+    # Restore the [tokens, top_k] route order of ``routing_weights``. Every
+    # destination row is written exactly once because ``sort_order`` is a
+    # permutation of the flat routes.
+    restored = torch.empty(
+        projected.shape, dtype=projected.dtype, device=projected.device
+    )
+    restored.index_copy_(0, sort_order, projected)
+    projected = restored.view(num_tokens, top_k, output_size)
+    projected = F.silu(projected)
+    return (projected * routing_weights.to(projected).unsqueeze(-1)).sum(dim=1)
+
+
 def routed_linear(
     hidden_states: torch.Tensor,
     expert_weights: torch.Tensor,
     routing_weights: torch.Tensor,
     selected_experts: torch.Tensor,
 ) -> torch.Tensor:
-    """Run routed value projections using SGLang's fused-MoE first GEMM."""
+    """Run routed value projections with the device's grouped-MoE first GEMM."""
 
-    if not hidden_states.is_cuda:
+    device_type = hidden_states.device.type
+    if device_type == "npu":
+        chunk_fn = _routed_linear_npu_chunk
+        chunk_size = _ROUTED_LINEAR_NPU_CHUNK_TOKENS
+    elif device_type != "cuda":
+        # Dispatch on the device type rather than ``Tensor.is_cuda``: torch_npu's
+        # transfer_to_npu aliases that property to ``is_npu``, which would send
+        # NPU tensors into the CUDA chunk below.
         return routed_linear_reference(
             hidden_states, expert_weights, routing_weights, selected_experts
         )
+    else:
+        chunk_fn = _routed_linear_cuda_chunk
+        chunk_size = _ROUTED_LINEAR_CHUNK_SIZE
     if hidden_states.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("Fused MoVA routed linear supports fp16 and bf16 only")
     if hidden_states.shape[0] == 0:
@@ -226,10 +286,10 @@ def routed_linear(
         raise ValueError("Fused MoVA inputs and expert weights must be contiguous")
 
     outputs = []
-    for begin in range(0, hidden_states.shape[0], _ROUTED_LINEAR_CHUNK_SIZE):
-        end = min(begin + _ROUTED_LINEAR_CHUNK_SIZE, hidden_states.shape[0])
+    for begin in range(0, hidden_states.shape[0], chunk_size):
+        end = min(begin + chunk_size, hidden_states.shape[0])
         outputs.append(
-            _routed_linear_cuda_chunk(
+            chunk_fn(
                 hidden_states[begin:end],
                 expert_weights,
                 routing_weights[begin:end],
