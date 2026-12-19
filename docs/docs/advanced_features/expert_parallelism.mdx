@@ -250,6 +250,31 @@ To enable EPLB, use the flags `--enable-eplb`. For optimal performance, increase
 For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/#expert-parallelism-load-balancer) and the [EPLB Repository](https://github.com/deepseek-ai/eplb).
 
 
+## Live elastic EP scale-up
+
+Pass `--elastic-ep-live-scale` on the original ranks and all joiners to keep serving
+during scale-up preparation. Synchronous scale-up is the default. Live scale-up
+requires Mooncake PG, a NIXL EP CUDA wheel with live connect support (1.5.0 or
+later), and a `--max-ep-size` larger than the initial EP size. Start the full
+joining cohort before posting `/scale_elastic_ep`. Final admission pauses
+serving. Same-node CUDA IPC setup can also contend with serving for driver locks.
+
+With full decode CUDA graphs, also pass `--elastic-ep-reuse-cuda-graph`.
+Existing ranks keep their graphs and joiners capture locally. Eager live serving
+requires `--disable-overlap-schedule`. Live growth requires attention TP/CP,
+DCP, and PP all equal to 1. Two-batch overlap, graph-pool borrowing, skipping
+the scheduler all-gather, and speculative decoding are unsupported. Graph reuse
+also requires dense TP 1, DP LM head, and a dispatch algorithm other than LP.
+
+Use the same SGLang build, compatible NIXL wheels, and matching live-scale and
+graph-reuse flags on all ranks, including recovery joiners. A joiner running an
+older protocol can time out. If live preparation fails or times out after it
+starts, restart the deployment: a background NIXL connection may still be in
+flight. A timeout agreeing on the target before preparation starts fails the
+scale request and leaves the existing ranks serving. Recovery uses synchronous
+admission. In both synchronous and live serving, generation response metadata
+reports the global `dp_rank` used by the controller for routing.
+
 ## Ascend NPU Guidance
 ### Guidance on SGLang configuration in Ascend NPU
 - `--moe-a2a-backend` supports `deepep`, `ascend_fuseep`, and `ascend_ops` backends.
