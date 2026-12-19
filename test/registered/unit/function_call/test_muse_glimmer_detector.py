@@ -92,6 +92,24 @@ class TestMuseGlimmerDetector(CustomTestCase):
         self.assertEqual(normal, "Need weather.")
         self.assert_streaming_matches(text)
 
+    def test_escaped_parameter_names(self):
+        # Muse Glimmer 1.5 escapes only attributes, once, in render_atem.
+        wire = {
+            "a&amp;b": "one",
+            "a&amp;amp;b": "two",
+            "x&lt;y&gt;&quot;z&#39;": "&amp;",
+            "a&copy;": "untouched",
+        }
+        expected = {
+            "a&b": "one",
+            "a&amp;b": "two",
+            "x<y>\"z'": "&amp;",
+            "a&copy;": "untouched",
+        }
+        text = f" to={DOUBLED}<|message|>{atem(DOUBLED, **wire)}<|eot|>"
+        self.assertEqual(self.parse(text), ("", [("get_weather", expected)]))
+        self.assert_streaming_matches(text)
+
     def test_parallel_tool_calls(self):
         text = (
             f" to=self<|message|>Two cities.<|eom|>"
