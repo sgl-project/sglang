@@ -200,8 +200,8 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             decoded.unwrap_pickle_fields()
         return decoded
 
-    def _round_trip_mm_inputs(self, mm_inputs):
-        decoded = self._round_trip(
+    def _round_trip_generate(self, mm_inputs):
+        return self._round_trip(
             TokenizedGenerateReqInput(
                 input_text="",
                 input_ids=array("q", [1, 2]),
@@ -216,24 +216,12 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 stream=False,
             )
         )
-        return decoded.mm_inputs
+
+    def _round_trip_mm_inputs(self, mm_inputs):
+        return self._round_trip_generate(mm_inputs).mm_inputs
 
     def test_generate_mm_inputs_round_trip_without_pickle_wrapper(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(self._make_mm_inputs())
 
         self.assertIsInstance(decoded.mm_inputs, MultimodalProcessorOutput)
         item = decoded.mm_inputs.mm_items[0]
@@ -326,21 +314,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_generate_mm_inputs_round_trip_preserves_cuda_tensor_device(self):
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=self._make_mm_inputs(device="cuda:0"),
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(self._make_mm_inputs(device="cuda:0"))
 
         item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(item.feature.device.type, "cuda")
@@ -414,21 +388,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "pre_chunked_input_ids": [1, 2, 3],
             }
         )
-        decoded = self._round_trip(
-            TokenizedGenerateReqInput(
-                input_text="",
-                input_ids=array("q", [1, 2]),
-                input_embeds=None,
-                mm_inputs=mm_inputs,
-                token_type_ids=[0, 0],
-                sampling_params=SamplingParams(),
-                return_logprob=False,
-                logprob_start_len=0,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-            )
-        )
+        decoded = self._round_trip_generate(mm_inputs)
 
         decoded_item = decoded.mm_inputs.mm_items[0]
         self.assertEqual(decoded_item.thw_grids, [(2, 3, 4)])

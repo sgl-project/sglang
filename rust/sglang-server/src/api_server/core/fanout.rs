@@ -160,6 +160,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
     match lead {
         Some(CoreError::InvalidArgument(_)) => CoreError::InvalidArgument(message),
         Some(CoreError::Overloaded(_)) => CoreError::Overloaded(message),
+        Some(CoreError::Shed(_)) => CoreError::Shed(message),
         Some(CoreError::Cancelled(_)) => CoreError::Cancelled(message),
         Some(CoreError::DeadlineExceeded(_)) => CoreError::DeadlineExceeded(message),
         Some(CoreError::InvalidResponse(_)) => CoreError::InvalidResponse(message),
@@ -174,6 +175,7 @@ fn collapse(total: usize, mut failures: Vec<(RankId, CoreError)>) -> CoreError {
             // A control fan-out has no generation output to carry.
             output: Box::default(),
         },
+        Some(CoreError::Rejected(abort)) => CoreError::Rejected(abort),
         Some(CoreError::Internal(_)) => CoreError::Internal(message),
         // Every failure is bare: keep the category they all share, else
         // the mix has no single category to keep.
