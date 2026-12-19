@@ -1314,6 +1314,20 @@ class Scheduler(
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
 
+    def release_all_cuda_graphs(self) -> None:
+        """Free the graphs init_all_cuda_graphs() captured. Graceful shutdown calls
+        this while the communicators the graphs may use still exist."""
+        from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+            release_graph_runners,
+        )
+
+        runners = self.tp_worker.cuda_graph_runners()
+        if self.draft_worker is not None:
+            runners += self.draft_worker.cuda_graph_runners()
+        released = release_graph_runners(runners=runners)
+        if released and get_parallel().tp_rank == 0:
+            logger.info(f"Released the captured graphs of {released} graph runners")
+
     def init_model_execution_configs(self):
         model_configs = {ModelRole.TARGET: self.model_config}
         if ModelRole.DRAFT in roles_with_models(self.spec_algorithm):
@@ -8288,6 +8302,15 @@ def run_scheduler_process(
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
+                # Captured graphs can hold communicator state: free them first,
+                # while every communicator still exists (a platform may tear
+                # distributed state down in release_host_resources()). Not after
+                # an exception, since freeing synchronizes the device.
+                if not hit_exception:
+                    try:
+                        scheduler.release_all_cuda_graphs()
+                    except Exception:
+                        logger.exception("Failed to release captured graphs")
                 scheduler.release_host_resources()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.
