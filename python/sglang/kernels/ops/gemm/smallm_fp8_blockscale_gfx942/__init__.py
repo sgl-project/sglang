@@ -142,6 +142,35 @@ SHAPES_TILED = {
         ),
     ),
 }
+SHAPES_TILED_QUANTIZED = {
+    (2112, 7168): SHAPES_TILED[2112, 7168][:2]
+    + (
+        Tile(
+            65,
+            144,
+            "smallm_fp8_bs_gfx942_n2112_k7168_m144_xcm.co",
+            64,
+            256,
+            0,
+            False,
+            False,
+            "fmu_dsr1_a_x16k2c",
+            16,
+        ),
+        Tile(
+            145,
+            256,
+            "smallm_fp8_bs_gfx942_n2112_k7168_m256_xcm.co",
+            64,
+            256,
+            0,
+            False,
+            False,
+            "fmu_dsr1_a_x64k4c",
+            32,
+        ),
+    ),
+}
 _mods = {}
 _fns = {}
 logger = logging.getLogger(__name__)
@@ -208,16 +237,25 @@ def _kernel(key, co, name, device):
     return fn or None
 
 
-def try_smallm_fp8_bs_linear(x, WQ, w_scale):
+def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
     """Run the fused kernel on a preshuffled weight, or return None for fallback."""
     (M, K), N = x.shape, WQ.shape[0]
-    max_m, t = SHAPES.get((N, K), (0, 1))
-    tiles = SHAPES_TILED.get((N, K), ())
+    quantized = x_scale is not None
+    max_m, t = (0, 1) if quantized else SHAPES.get((N, K), (0, 1))
+    tiles = (SHAPES_TILED_QUANTIZED if quantized else SHAPES_TILED).get((N, K), ())
     tile = next((e for e in tiles if e.min_m <= M <= e.max_m), None)
     if not (
         (M <= max_m or tile is not None)
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
-        and x.dtype == torch.bfloat16
+        and x.dtype == (torch.float8_e4m3fnuz if quantized else torch.bfloat16)
+        and (
+            not quantized
+            or (
+                x_scale.dtype == torch.float32
+                and x_scale.shape == (M, K // 128)
+                and x_scale.stride() == (1, M)
+            )
+        )
         and x.stride(1) == 1
         and x.stride(0) == K
         and x.data_ptr() % 16 == 0
@@ -263,7 +301,7 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     if tile.quant_in_kernel:
         a, xs, xs_row, xs_col = x, None, 0, 0
     else:
-        a, xs = _per1x128_quant()(x)
+        a, xs = (x, x_scale) if quantized else _per1x128_quant()(x)
         xs_row, xs_col = xs.stride(0), xs.stride(1)
         xs = xs.data_ptr()
     args = TiledArgs(

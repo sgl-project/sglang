@@ -75,6 +75,23 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
                     if out is not None:
                         self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=} {kind}")
 
+    def test_prequantized_input_bit_identical(self):
+        (n, k), tiles = next(iter(B.SHAPES_TILED_QUANTIZED.items()))
+        wq, ws = _w(n, k)
+        for m in (16, 17, 32, 33, 64, 65, 144, 145, 256, 257):
+            for kind in ("randn", "range"):
+                q, s = B._per1x128_quant()(_x(m, k, kind))
+                xs = s.t().contiguous().t()
+                out = B.try_smallm_fp8_bs_linear(q, wq, ws, xs)
+                self.assertEqual(out is None, not 17 <= m <= 256, f"{m=}")
+                self.assertIsNone(B.try_smallm_fp8_bs_linear(q, wq, ws, s.clone()))
+                with mock.patch.dict(os.environ, OFF):
+                    ref = fp8_utils.aiter_w8a8_block_fp8_linear(
+                        q, wq, [128, 128], ws, xs, bpreshuffled=True
+                    )
+                if out is not None:
+                    self.assertTrue(torch.equal(out, ref), f"{m=} {kind}")
+
     def test_fallback(self):
         n, k = 4096, 4096
         wq, ws = _w(n, k)
