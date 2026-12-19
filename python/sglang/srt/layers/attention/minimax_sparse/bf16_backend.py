@@ -129,6 +129,10 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         self.indexer_cp = make_indexer_cp(self, runner, self._sparse_cfg)
 
+        self.use_flashinfer_index_topk = self._init_flashinfer_index_topk(runner)
+        # (owning ForwardBatch, IndexTopkPlan or None), one per prefill forward.
+        self._prefill_index_topk_plan: Optional[tuple] = None
+
         logger.info(
             f"[MiniMaxSparse] Backend initialized "
             f"(score_type={self.score_type!r}, "
@@ -139,6 +143,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             f"decode_cuda_graph={_decode_cuda_graph}, "
             f"fp8_attn_gemm={self.fp8_attn_gemm}, "
             f"hisparse={'enabled' if self._loc_mapping is not None else 'disabled'}, "
+            f"flashinfer_index_topk={self.use_flashinfer_index_topk}, "
             f"npu_native_attn=off, "
             f"disable_value_layers={sorted(self.disable_value_layer_ids)})"
         )
@@ -152,6 +157,54 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     def _init_platform_extensions(self, spec) -> None:
         del spec
 
+    def _init_flashinfer_index_topk(self, runner: ModelRunner) -> bool:
+        """Whether score-only prefill layers index through FlashInfer on SM107."""
+        device = self.req_to_token.device
+        if not (
+            self.score_type == "max"
+            and self.block_size_k == 128
+            and self.page_size == self.block_size_k
+            and self.topk_blocks == 16
+            and self.init_blocks == 0
+            and self.local_blocks == 1
+            and not self.fp8_attn_gemm
+            and self.hisparse_coordinator is None
+            # FlashInfer scores one index head; a rank holds several when the
+            # model's index heads outnumber the attention TP ranks.
+            and max(
+                self._sparse_cfg["sparse_num_index_heads"]
+                // get_parallel().attn_tp_size,
+                1,
+            )
+            == 1
+        ):
+            return False
+        # FlashInfer is optional (the ROCm backend inherits this constructor), so
+        # nothing below may raise: any failure keeps the Triton indexer.
+        try:
+            from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+                batch_invariant_prefill,
+            )
+            from sglang.kernels.ops.attention.minimax_sparse.prefill.index_topk_sm107 import (
+                index_topk_available,
+                warmup_index_topk,
+            )
+
+            # The plan declines every batch under deterministic inference.
+            if batch_invariant_prefill() or not index_topk_available(device):
+                return False
+            # FlashInfer keeps its unguarded score workspace for the first stream
+            # that calls it; every scheduler loop runs forwards on the forward stream.
+            with torch.get_device_module(device).stream(runner.forward_stream):
+                warmup_index_topk(device)
+        except Exception as err:
+            logger.warning(
+                "FlashInfer index top-k failed at start-up (%s); using the Triton indexer.",
+                err,
+            )
+            return False
+        return True
+
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
@@ -159,6 +212,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         self._msa_dec_meta = None
         # Per-forward cache of the layer-invariant prefill seqblock trio.
         self._prefill_seqblock_meta = None
+        self._prefill_index_topk_plan = None
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if extend_lens is not None:
             self._max_seqlen_q = int(max(extend_lens))
@@ -247,6 +301,37 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     ) -> bool:
         del save_kv_cache
         return self._is_sparse_kv_cached_by_fusion(forward_batch, layer_id)
+
+    def _get_index_topk_plan(
+        self,
+        forward_batch: ForwardBatch,
+        cu_seqlens: torch.Tensor,
+        seq_lens: torch.Tensor,
+        prefix_lens: torch.Tensor,
+    ):
+        cached = self._prefill_index_topk_plan
+        if cached is not None and cached[0] is forward_batch:
+            return cached[1]
+        plan = None
+        if (
+            forward_batch.extend_seq_lens_cpu is not None
+            and forward_batch.seq_lens_cpu is not None
+        ):
+            from sglang.kernels.ops.attention.minimax_sparse.prefill.index_topk_sm107 import (
+                build_index_topk_plan,
+            )
+
+            plan = build_index_topk_plan(
+                req_to_token=self.req_to_token,
+                slot_ids=forward_batch.req_pool_indices,
+                cu_seqlens=cu_seqlens,
+                seq_lens=seq_lens,
+                prefix_lens=prefix_lens,
+                q_lens_cpu=forward_batch.extend_seq_lens_cpu,
+                seq_lens_cpu=forward_batch.seq_lens_cpu.tolist(),
+            )
+        self._prefill_index_topk_plan = (forward_batch, plan)
+        return plan
 
     def _get_layer_caches(self, layer_id: int, disable_value: bool):
         k_cache, v_cache = self.kv_pool.layer_router.read(layer_id).kv()
@@ -372,6 +457,11 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
             forward_batch, layer.layer_id, disable_value
         )
+        index_topk_plan = None
+        if self.use_flashinfer_index_topk and disable_value and cached_topk_idx is None:
+            index_topk_plan = self._get_index_topk_plan(
+                forward_batch, cu_seqlens, seq_lens, prefix_lens
+            )
 
         result = minimax_sparse_prefill(
             q,
@@ -414,6 +504,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             loc_mapping=self._loc_mapping,
             # A quantized O cannot take the DP padding rows appended below.
             out_quant=(out_quant if actual_num_tokens == original_num_tokens else ""),
+            index_topk_plan=index_topk_plan,
         )
         if want_topk:
             idx_o, o, reduced_topk_idx = result
