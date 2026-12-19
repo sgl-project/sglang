@@ -1984,6 +1984,7 @@ class DFlashDraftModel(nn.Module):
             )
         self._last_loaded_params = loaded_params
         self.post_load_weights()
+        return loaded_params
 
     def _bind_prepacked_nvfp4_mlps(
         self, prepacked_nvfp4: dict[str, dict[str, torch.Tensor]]

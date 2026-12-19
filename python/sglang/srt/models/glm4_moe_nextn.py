@@ -160,7 +160,7 @@ class Glm4MoeForCausalLMNextN(Glm4MoeForCausalLM):
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        super().load_weights(weights, is_nextn=True)
+        return super().load_weights(weights, is_nextn=True)
 
 
 EntryClass = [Glm4MoeForCausalLMNextN]
