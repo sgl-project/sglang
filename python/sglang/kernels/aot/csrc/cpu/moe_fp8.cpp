@@ -122,6 +122,12 @@ void fused_experts_fp8_kernel_impl(
         gelu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       }
     });
+  } else if (act_func == CPUActMethod::silu_and_mul_clamp) {
+    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        silu_and_mul_clamp_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N, limit);
+      }
+    });
   } else if (act_func == CPUActMethod::swiglu) {
     at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
@@ -262,7 +268,9 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K) {
+    int64_t K,
+    bool has_limit,
+    float limit) {
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
@@ -312,11 +320,19 @@ void shared_expert_fp8_kernel_impl(
   });
 
   // stage 1.5: intermediate_cache1 = silu(intermediate_cache0)
-  at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t m = begin; m < end; ++m) {
-      silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
-    }
-  });
+  if (has_limit) {
+    at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        silu_and_mul_clamp_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N, limit);
+      }
+    });
+  } else {
+    at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      }
+    });
+  }
 
   // stage 2: intermediate_cache2 = intermediate_cache1 @ w2
   //   w2 : [K, N] as [OC, IC]
@@ -391,7 +407,9 @@ void shared_expert_fp8_kernel_impl(
       float routed_scaling_factor,                     \
       int64_t M,                                       \
       int64_t N,                                       \
-      int64_t K)
+      int64_t K,                                       \
+      bool has_limit,                                  \
+      float limit)
 
 INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(at::BFloat16);
 INSTANTIATE_SHARED_EXPERT_FP8_TEMPLATE(at::Half);

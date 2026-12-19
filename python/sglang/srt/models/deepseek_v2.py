@@ -1854,6 +1854,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             ),  # block_size
             True,  # is_vnni
+            self.shared_experts.swiglu_limit,  # limit
         )
         if self.reduce_results:
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
