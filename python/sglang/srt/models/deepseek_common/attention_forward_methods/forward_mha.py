@@ -201,6 +201,8 @@ class DeepseekMHAForwardMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        *,
+        read_cached_kv: bool = False,
     ):
         if self.q_lora_rank is not None:
             q, latent_cache = (
@@ -262,7 +264,7 @@ class DeepseekMHAForwardMixin:
         q[..., self.qk_nope_head_dim :] = q_pe
 
         self._set_mla_kv_buffer(latent_cache, kv_a, k_pe, forward_batch)
-        if (
+        if read_cached_kv or (
             forward_batch.mha_one_shot
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
         ):

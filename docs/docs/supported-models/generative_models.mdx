@@ -264,6 +264,11 @@ in the GitHub search bar.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Arcee's foundational MoE Trinity family of models, open weights under Apache 2.0.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>EKA-1</strong></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>soketlabs/EKA-1</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Hybrid Mamba2 and MoE decoder with multi-head latent attention (MLA). Supports BF16 inference on one NVIDIA GPU. See the <a href="#launch-eka-1">launch example</a>.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>LFM2</strong> (230M, 350M, 1.2B)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>LiquidAI/LFM2.5-1.2B-Instruct</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Liquid AI's hybrid language model combining gated short convolutions with a small number of grouped query attention (GQA) blocks.</td>
@@ -330,3 +335,21 @@ in the GitHub search bar.
     </tr>
 </tbody>
 </table>
+
+## Launch EKA-1
+
+Use one BF16-capable NVIDIA GPU with enough memory for the model weights, Mamba state, KV cache and CUDA graphs. SGLang loads the decoder natively and excludes the multi-token prediction head.
+
+EKA-1 requires BF16 weights, KV cache and both Mamba states. Leave `SGLANG_MAMBA_CONV_DTYPE` unset or set it to `bfloat16`. If your environment sets `SGLANG_MAMBA_SSM_DTYPE` to another dtype, add `--mamba-ssm-dtype bfloat16` to the command below. This flag only affects the recurrent state.
+
+```shell
+sglang serve --model-path soketlabs/EKA-1 --dtype bfloat16 --tp-size 1
+```
+
+Keep the default eager prefill and CUDA graph decode settings. EKA-1 does not support paged experts or online weight updates. Restart the server to load new weights.
+
+BF16 rounding can change close token choices across batch sizes. For repeatable greedy decoding on the same hardware and software configuration, add `--enable-deterministic-inference`. Results can differ across GPU types or CPU offload settings.
+
+In deterministic mode, EKA-1 uses fused experts and absorbed MLA even when a batch exceeds the CUDA graph limit. It reuses only BF16 prompt checkpoints. Leave `--enable-int8-mamba-checkpoint` off when reusing prefixes. With `--mamba-radix-cache-strategy no_buffer`, deterministic inference disables prefix caching.
+
+For comparisons with the Hugging Face eager implementation on short prompts, leave deterministic inference off, send one request at a time and add `--disable-decode-cuda-graph --disable-radix-cache` to the launch command.
