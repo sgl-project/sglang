@@ -1376,6 +1376,10 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # On gfx950, run a Qwen3.5-family GDN decode step (QKVZ/BA unpack, Conv1D
+    # update, gated delta rule and gated RMSNorm) as AITER's one fused Gluon
+    # launch. Layers and calls the kernel does not cover keep the unfused chain.
+    SGLANG_ENABLE_AITER_GDN_FUSED_DECODE = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
