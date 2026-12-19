@@ -151,6 +151,7 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    chunk_starts: Optional[range] = None
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -293,19 +294,48 @@ class AscendOpsDispatcher(BaseDispatcher):
             return self._combine_fused_op(combine_input.hidden_states, state)
         raise TypeError(f"unknown Ascend Ops forward state: {type(state)!r}")
 
+    def _can_chunk_fused_prefill(self, dp_rows) -> bool:
+        """Only use the shared DP counts when every EP rank owns one DP shard."""
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+        from sglang.srt.runtime_context import get_context, process_model_config
+
+        if dp_rows is None or len(dp_rows) != self.ep_size:
+            return False
+        parallel = get_parallel()
+        return (
+            self.ep_size == parallel.tp_size == parallel.attn_dp_size
+            and parallel.attn_cp_size == 1
+            and not is_in_prefill_graph_scope()
+            and is_npu_arch22()
+            and torch.npu.get_device_name().startswith("Ascend910_93")
+            and get_context().is_config_namespace_published("model")
+            and getattr(process_model_config().hf_text_config, "model_type", None)
+            == "deepseek_v41"
+        )
+
     def _dispatch_fused_op(self, hidden_states, topk_weights, topk_ids, is_prefill):
         capacity = (
             self._fused_prefill_capacity if is_prefill else self._fused_decode_capacity
         )
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
-        max_rows = max(num_tokens, max(dp_rows or (), default=0))
+        dp_max = max(dp_rows or (), default=0)
+        max_rows = max(num_tokens, dp_max)
+        chunk_starts = None
         if max_rows > capacity:
-            phase = "prefill" if is_prefill else "decode"
-            raise ValueError(
-                f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
-                f"per rank, exceeding the MegaMoE capacity of {capacity}"
-            )
+            if (
+                is_prefill
+                and capacity > 0
+                and num_tokens <= dp_max
+                and self._can_chunk_fused_prefill(dp_rows)
+            ):
+                chunk_starts = range(0, dp_max, capacity)
+            else:
+                phase = "prefill" if is_prefill else "decode"
+                raise ValueError(
+                    f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
+                    f"per rank, exceeding the MegaMoE capacity of {capacity}"
+                )
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,
@@ -319,6 +349,7 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                chunk_starts=chunk_starts,
             ),
         )
 
