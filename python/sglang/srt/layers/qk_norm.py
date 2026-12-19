@@ -255,31 +255,35 @@ def _fused_qk_gemma_rmsnorm_kernel(
     KW_ptr,
     q_stride,
     k_stride,
+    q_rows,
     k_rows,
     HEAD_DIM: tl.constexpr,
     BLOCK_HD: tl.constexpr,
     EPS: tl.constexpr,
-    FP16: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_HD)
     mask = cols < HEAD_DIM
-    out_dtype = tl.float16 if FP16 else tl.bfloat16
 
-    q_off = pid * q_stride + cols
-    q = tl.load(Q_ptr + q_off, mask=mask, other=0.0).to(tl.float32)
-    w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    q_var = tl.sum(q * q, axis=0) / HEAD_DIM
-    q_normed = (q * tl.rsqrt(q_var + EPS) * (w_q + 1.0)).to(out_dtype)
-    q_out_off = pid * HEAD_DIM + cols
-    tl.store(Q_out_ptr + q_out_off, q_normed, mask=mask)
+    if pid < q_rows:
+        q_off = pid * q_stride + cols
+        q = tl.load(Q_ptr + q_off, mask=mask, other=0.0).to(tl.float32)
+        w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        q_var = tl.sum(q * q, axis=0) / HEAD_DIM
+        q_normed = (q * tl.rsqrt(q_var + EPS) * (w_q + 1.0)).to(
+            Q_out_ptr.dtype.element_ty
+        )
+        q_out_off = pid * HEAD_DIM + cols
+        tl.store(Q_out_ptr + q_out_off, q_normed, mask=mask)
 
     if pid < k_rows:
         k_off = pid * k_stride + cols
         k = tl.load(K_ptr + k_off, mask=mask, other=0.0).to(tl.float32)
         w_k = tl.load(KW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         k_var = tl.sum(k * k, axis=0) / HEAD_DIM
-        k_normed = (k * tl.rsqrt(k_var + EPS) * (w_k + 1.0)).to(out_dtype)
+        k_normed = (k * tl.rsqrt(k_var + EPS) * (w_k + 1.0)).to(
+            K_out_ptr.dtype.element_ty
+        )
         k_out_off = pid * HEAD_DIM + cols
         tl.store(K_out_ptr + k_out_off, k_normed, mask=mask)
 
@@ -302,12 +306,13 @@ def fused_qk_gemma_rmsnorm(
     q_out = torch.empty(q_rows, head_dim, dtype=q.dtype, device=q.device)
     k_out = torch.empty(k_rows, head_dim, dtype=k.dtype, device=k.device)
 
-    if _is_hip and q_rows == 0:
+    max_rows = max(q_rows, k_rows)
+    if max_rows == 0:
         return q_out, k_out
 
     BLOCK_HD = triton.next_power_of_2(head_dim)
 
-    _fused_qk_gemma_rmsnorm_kernel[(q_rows,)](
+    _fused_qk_gemma_rmsnorm_kernel[(max_rows,)](
         q_flat,
         k_flat,
         q_out,
@@ -316,11 +321,11 @@ def fused_qk_gemma_rmsnorm(
         k_weight,
         q_flat.stride(0),
         k_flat.stride(0),
+        q_rows,
         k_rows,
         HEAD_DIM=head_dim,
         BLOCK_HD=BLOCK_HD,
         EPS=eps,
-        FP16=(q.dtype == torch.float16),
     )
 
     return q_out, k_out
@@ -341,31 +346,33 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
     k_head_stride,
     num_heads,
     num_kv_heads,
+    q_rows,
     k_rows,
     HEAD_DIM: tl.constexpr,
     BLOCK_HD: tl.constexpr,
     EPS: tl.constexpr,
-    FP16: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_HD)
     mask = cols < HEAD_DIM
-    out_dtype = tl.float16 if FP16 else tl.bfloat16
 
-    token_idx = pid // num_heads
-    head_idx = pid % num_heads
+    if pid < q_rows:
+        token_idx = pid // num_heads
+        head_idx = pid % num_heads
 
-    base = token_idx * qg_token_stride + head_idx * qg_head_stride
+        base = token_idx * qg_token_stride + head_idx * qg_head_stride
 
-    q = tl.load(QG_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
-    w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    q_var = tl.sum(q * q, axis=0) / HEAD_DIM
-    q_normed = (q * tl.rsqrt(q_var + EPS) * (w_q + 1.0)).to(out_dtype)
-    out_off = pid * HEAD_DIM + cols
-    tl.store(Q_out_ptr + out_off, q_normed, mask=mask)
+        q = tl.load(QG_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+        w_q = tl.load(QW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        q_var = tl.sum(q * q, axis=0) / HEAD_DIM
+        q_normed = (q * tl.rsqrt(q_var + EPS) * (w_q + 1.0)).to(
+            Q_out_ptr.dtype.element_ty
+        )
+        out_off = pid * HEAD_DIM + cols
+        tl.store(Q_out_ptr + out_off, q_normed, mask=mask)
 
-    gate = tl.load(QG_ptr + base + HEAD_DIM + cols, mask=mask, other=0.0)
-    tl.store(Gate_out_ptr + out_off, gate, mask=mask)
+        gate = tl.load(QG_ptr + base + HEAD_DIM + cols, mask=mask, other=0.0)
+        tl.store(Gate_out_ptr + out_off, gate, mask=mask)
 
     if pid < k_rows:
         token_idx_k = pid // num_kv_heads
@@ -374,7 +381,9 @@ def _fused_qk_gemma_rmsnorm_gate_kernel(
         k = tl.load(K_ptr + k_off, mask=mask, other=0.0).to(tl.float32)
         w_k = tl.load(KW_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         k_var = tl.sum(k * k, axis=0) / HEAD_DIM
-        k_normed = (k * tl.rsqrt(k_var + EPS) * (w_k + 1.0)).to(out_dtype)
+        k_normed = (k * tl.rsqrt(k_var + EPS) * (w_k + 1.0)).to(
+            K_out_ptr.dtype.element_ty
+        )
         k_out_off = pid * HEAD_DIM + cols
         tl.store(K_out_ptr + k_out_off, k_normed, mask=mask)
 
@@ -402,12 +411,13 @@ def fused_qk_gemma_rmsnorm_with_gate(
     k_out = torch.empty(k_rows, head_dim, dtype=k.dtype, device=k.device)
     gate_out = torch.empty(q_rows, head_dim, dtype=q_gate.dtype, device=q_gate.device)
 
-    if _is_hip and q_rows == 0:
+    max_rows = max(q_rows, k_rows)
+    if max_rows == 0:
         return q_out, k_out, gate_out
 
     BLOCK_HD = triton.next_power_of_2(head_dim)
 
-    _fused_qk_gemma_rmsnorm_gate_kernel[(q_rows,)](
+    _fused_qk_gemma_rmsnorm_gate_kernel[(max_rows,)](
         qg_3d,
         k_3d,
         q_out,
@@ -421,11 +431,11 @@ def fused_qk_gemma_rmsnorm_with_gate(
         k_3d.stride(1),
         num_heads,
         num_kv_heads,
+        q_rows,
         k_rows,
         HEAD_DIM=head_dim,
         BLOCK_HD=BLOCK_HD,
         EPS=eps,
-        FP16=(q_gate.dtype == torch.float16),
     )
 
     return q_out, k_out, gate_out

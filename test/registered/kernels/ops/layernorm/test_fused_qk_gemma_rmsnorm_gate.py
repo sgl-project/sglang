@@ -4,7 +4,10 @@ import sys
 import pytest
 import torch
 
-from sglang.srt.layers.qk_norm import fused_qk_gemma_rmsnorm_with_gate
+from sglang.srt.layers.qk_norm import (
+    fused_qk_gemma_rmsnorm,
+    fused_qk_gemma_rmsnorm_with_gate,
+)
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -83,6 +86,40 @@ def test_fused_qk_gemma_rmsnorm_with_gate(
     torch.testing.assert_close(q_out, q_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(k_out, k_ref, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(gate_out, gate_ref, atol=0, rtol=0)
+
+
+def test_fused_qk_gemma_rmsnorm_fp32_and_k_rows_gt_q_rows():
+    """FP32 inputs must preserve FP32 precision and k_rows > q_rows must not skip tail K rows."""
+    torch.manual_seed(0)
+    head_dim = 128
+    eps = 1e-6
+
+    q_fp32 = torch.randn(4, head_dim, device=DEVICE, dtype=torch.float32)
+    k_fp32 = torch.randn(8, head_dim, device=DEVICE, dtype=torch.float32)
+    qw = torch.randn(head_dim, device=DEVICE, dtype=torch.float32)
+    kw = torch.randn(head_dim, device=DEVICE, dtype=torch.float32)
+
+    q_out, k_out = fused_qk_gemma_rmsnorm(q_fp32, k_fp32, qw, kw, eps, head_dim)
+    q_ref = (
+        q_fp32 * (q_fp32.pow(2).mean(dim=-1, keepdim=True) + eps).rsqrt() * (qw + 1.0)
+    )
+    k_ref = (
+        k_fp32 * (k_fp32.pow(2).mean(dim=-1, keepdim=True) + eps).rsqrt() * (kw + 1.0)
+    )
+    torch.testing.assert_close(q_out, q_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(k_out, k_ref, atol=1e-5, rtol=1e-5)
+
+    qg_fp32 = torch.randn(2, 2 * 2 * head_dim, device=DEVICE, dtype=torch.float32)
+    k_gate_fp32 = torch.randn(2, 4 * head_dim, device=DEVICE, dtype=torch.float32)
+    q_ref_g, k_ref_g, gate_ref_g = reference_qk_gemma_rmsnorm_with_gate(
+        qg_fp32, k_gate_fp32, qw, kw, eps, head_dim, num_heads=2
+    )
+    q_out_g, k_out_g, gate_out_g = fused_qk_gemma_rmsnorm_with_gate(
+        qg_fp32, k_gate_fp32, qw, kw, eps, head_dim, num_heads=2
+    )
+    torch.testing.assert_close(q_out_g, q_ref_g, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(k_out_g, k_ref_g, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gate_out_g, gate_ref_g, atol=0, rtol=0)
 
 
 if __name__ == "__main__":
