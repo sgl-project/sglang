@@ -20,10 +20,10 @@ from PIL import Image
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     resolve_diffusers_pipeline_offload,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
@@ -42,10 +42,10 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
 from sglang.multimodal_gen.runtime.utils.vision import load_image as load_vision_image
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 logger = init_logger(__name__)
 

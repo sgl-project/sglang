@@ -13,7 +13,7 @@ from sglang.multimodal_gen.runtime.layers import quantization
     "module",
     [
         "runtime.layers.linear",
-        "runtime.utils.hf_diffusers_utils",
+        "runtime.weights.hub",
         "test.single_test_file.test_ar_models",
         "runtime.layers.quantization.configs.convrot_int8_config",
     ],

@@ -1284,11 +1284,11 @@ def test_integrated_h3_int8_loader_preserves_quantized_weights(
         ),
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen._load_comfy_kitchen",
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen._load_comfy_kitchen",
         lambda: None,
     )
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit._load_jit_kernel",
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot.jit._load_jit_kernel",
         lambda: None,
     )
     monkeypatch.setenv("SGLANG_DIFFUSION_CONVROT_INT8_BACKEND", backend)

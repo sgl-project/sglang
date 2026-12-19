@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     gather_seq,
     shard_like,
     shard_seq,
@@ -46,7 +46,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT

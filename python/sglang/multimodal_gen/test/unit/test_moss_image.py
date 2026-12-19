@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.moss_image import (
     MOSSImageArchConfig,
     MOSSImageDiTConfig,
@@ -19,7 +20,6 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     _map_tensors,
     _signature_kwargs,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.moss_image import (
     MOSSImageTransformer,
@@ -682,7 +682,7 @@ def test_prepared_conditioning_requires_matching_latents(small_model, shape):
 def test_denoising_stage_prepares_actual_cfg_branches(
     small_model, use_cfg, quality, monkeypatch
 ):
-    from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+    from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.moss_image import (
         MOSSImageDenoisingStage,
     )
@@ -1262,11 +1262,11 @@ def test_http_size_aligns_to_the_patch_grid(fields, expected):
 def test_warmup_resolution_aligns_to_the_patch_grid():
     from unittest.mock import patch
 
-    from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+    from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
     server_args = _size_server_args(MOSSImagePipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=MOSSImageSamplingParams(),
     ):
         reqs = build_warmup_reqs(

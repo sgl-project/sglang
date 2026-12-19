@@ -41,7 +41,7 @@ from sglang.multimodal_gen.runtime.distributed.communication_op import (
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -82,14 +82,14 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     NunchakuConfig,
     is_nunchaku_available,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_gelu_input,
     apply_convrot_int8_shared_input,
     apply_convrot_int8_shared_input_out,
     convrot_int8_fuses_gelu_input,
     convrot_int8_shares_input,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4LinearMethod,
     apply_nvfp4_gemm_prequantized,
     shared_modelopt_fp8_scale,
@@ -98,7 +98,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -1193,7 +1193,7 @@ class QwenImageCrossAttention(nn.Module):
         # The segmented pre-all-to-all emits Ulysses layout; K/V-gather takes
         # the join_seqs path and exchanges inside the attention instead.
         if sp_text_sharded and self.attn.sp_attention_mode == "ulysses":
-            from sglang.multimodal_gen.runtime.layers.usp import (
+            from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
                 _ipc_input_a2a_qkv_segmented,
             )
 

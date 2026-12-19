@@ -272,7 +272,7 @@ def _changed(case, live):
 
 
 def _offload(model, config):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         LayerwiseOffloadManager,
     )
 

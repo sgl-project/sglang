@@ -35,7 +35,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.j
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ltx_2.decoding_av import (
     LTX2AVDecodingStage,
 )
-from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
+from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
     save_video_ffmpeg,
 )
 from sglang.test.test_utils import CustomTestCase

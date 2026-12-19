@@ -15,12 +15,12 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     post_process_sample,
     save_materialized_output,
 )
-from sglang.multimodal_gen.runtime.postprocess import ffmpeg_video_encoder as x264
 from sglang.multimodal_gen.runtime.postprocess import png_encoder
 from sglang.multimodal_gen.runtime.postprocess.png_encoder import (
     encode_png_parallel,
     png_encoder_executor,
 )
+from sglang.multimodal_gen.runtime.postprocess.video import ffmpeg as x264
 
 
 def _rgb_frame() -> np.ndarray:
@@ -400,7 +400,7 @@ def test_video_direct_save_short_circuits_materialization(tmp_path, monkeypatch)
 
 
 def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
-    from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
         supports_nvenc,
     )
 
@@ -440,7 +440,7 @@ def test_nvenc_saves_cpu_tensor_with_audio(tmp_path, monkeypatch):
 def test_nvenc_unavailable_preserves_cuda_audio_encoder(tmp_path, monkeypatch):
     from unittest import mock
 
-    from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
         NvencVideoEncoder,
     )
 

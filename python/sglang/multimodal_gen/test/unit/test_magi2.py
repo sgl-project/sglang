@@ -26,7 +26,7 @@ from sglang.multimodal_gen.configs.sample.magi2 import (
 )
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -103,7 +103,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     build_timesteps,
 )
 from sglang.multimodal_gen.runtime.server_args import set_global_server_args
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
 
 class TestTurboVAEPadTimeReplicate(unittest.TestCase):

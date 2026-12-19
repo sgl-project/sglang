@@ -137,8 +137,8 @@ from sglang.multimodal_gen.runtime.loader.weight_utils import (
     compute_weights_checksum,
     safetensors_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 from sglang.multimodal_gen.test.server.test_server_utils import (
     ServerManager,
 )

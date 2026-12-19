@@ -38,7 +38,7 @@ from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
 from sglang.multimodal_gen.runtime.layers.quantization.bitsandbytes import (
     _maybe_shard_bitsandbytes_4bit_quant_state,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
 )
@@ -66,7 +66,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.ideogram import (
@@ -1166,7 +1166,7 @@ class TestIdeogram4(unittest.TestCase):
             )
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
                     return_value=DeviceCapability(10, 0),
                 ),
                 patch(
@@ -1233,7 +1233,7 @@ class TestIdeogram4(unittest.TestCase):
             )
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+                    "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
                     return_value=DeviceCapability(10, 0),
                 ),
                 patch(
@@ -1877,12 +1877,12 @@ class TestIdeogram4RequestSizeAlignment(unittest.TestCase):
             set_global_server_args(prev_args)
 
     def test_warmup_resolution_aligns_to_the_patch_grid(self):
-        from sglang.multimodal_gen.runtime.warmup_request_builder import (
+        from sglang.multimodal_gen.runtime.warmup.request_builder import (
             build_warmup_reqs,
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Ideogram4SamplingParams(),
         ):
             reqs = build_warmup_reqs(

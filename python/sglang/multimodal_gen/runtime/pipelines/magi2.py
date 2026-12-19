@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.magi2_loader import 
     Magi2TurboVAELoader,
     Magi2VideoVAELoader,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
@@ -34,7 +34,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     Magi2TimestepPreparationStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 # The checkpoint has no model_index.json and is not a diffusers tree: each
 # component sits in its own directory, named apart from its module.

@@ -20,7 +20,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.platforms import (
@@ -132,7 +132,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.release_metadata import (
             MiniMaxH3ReleaseMetadata,
         )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.weights.hub import (
             maybe_download_model_index,
         )
 
@@ -163,7 +163,7 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.time_request import (
             minimax_h3_image_pdd_grid,
         )
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.weights.hub import (
             maybe_download_model,
         )
 

@@ -32,8 +32,8 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import ComfyFp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyNvfp4Config,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -69,6 +69,13 @@ from sglang.multimodal_gen.runtime.loader.gguf_weights import (
     read_gguf_tensor_meta,
     remap_gguf_tensor_meta,
 )
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    get_quant_config,
+    get_quant_config_from_safetensors_metadata,
+    inspect_comfy_quant_markers,
+    process_model_weights_after_loading,
+    resolve_comfy_checkpoint_quantization,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     checkpoint_bytes,
     get_param_names_mapping,
@@ -79,7 +86,7 @@ from sglang.multimodal_gen.runtime.loader.utils import (
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import (
@@ -94,18 +101,11 @@ from sglang.multimodal_gen.runtime.models.encoders.gemma_4_unified import (
 from sglang.multimodal_gen.runtime.models.registry import ModelRegistry
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-    load_dict,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision_types import PRECISION_TO_TYPE
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    get_quant_config,
-    get_quant_config_from_safetensors_metadata,
-    inspect_comfy_quant_markers,
-    process_model_weights_after_loading,
-    resolve_comfy_checkpoint_quantization,
+from sglang.multimodal_gen.runtime.weights.hub import (
+    get_diffusers_component_config,
+    load_dict,
 )
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 from sglang.srt.layers.quantization.fp8 import Fp8Config as SrtFp8Config

@@ -21,8 +21,8 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     maybe_init_distributed_environment_and_model_parallel,
 )
-from sglang.multimodal_gen.runtime.layers import usp
 from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
     _minimax_h3_attention_core_impl,

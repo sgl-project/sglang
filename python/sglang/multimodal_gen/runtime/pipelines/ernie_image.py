@@ -17,11 +17,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.e
 from sglang.multimodal_gen.runtime.pipelines_core.stages.text_encoding import (
     TextEncodingStage,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.weights.hub import (
     maybe_download_model,
     maybe_download_model_index,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 

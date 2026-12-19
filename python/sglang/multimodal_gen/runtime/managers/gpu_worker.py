@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from setproctitle import setproctitle
 
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
     globally_suppress_loggers,
@@ -60,21 +60,21 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
     warm_image_writer,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    WarmupMemoryRecord,
-    estimate_default_workload_peak_bytes,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
     get_global_component_residency_manager,
     peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseUsageTracker,
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    WarmupMemoryRecord,
+    estimate_default_workload_peak_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
@@ -84,6 +84,17 @@ from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
     init_metrics,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    PerformanceLogger,
+    RequestMetrics,
+    capture_memory_snapshot,
+)
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    init_diffusion_tracing,
+    trace_slice,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import (
     ComposedPipelineBase,
@@ -119,18 +130,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
 )
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    PerformanceLogger,
-    RequestMetrics,
-    capture_memory_snapshot,
-)
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import (
-    DiffStage,
-    init_diffusion_tracing,
-    trace_slice,
-)
 from sglang.srt.environ import third_party_cache_defaults
 from sglang.srt.utils.network import NetworkAddress
 
@@ -1465,7 +1465,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            drop_a2a_staging_buffers,
+        )
 
         IPC_A2A.drop_staging()
         IPC_A2A_MULTI.drop_staging()
@@ -1986,7 +1988,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Start profiling in GPU Worker process.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         # Check if already profiling
         existing_profiler = SGLDiffusionProfiler.get_instance()
@@ -2016,7 +2020,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Stop profiling and save traces.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler is None:

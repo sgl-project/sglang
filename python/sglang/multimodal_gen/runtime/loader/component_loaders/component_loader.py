@@ -48,11 +48,11 @@ from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
@@ -62,15 +62,15 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-    get_hf_config,
-    prepare_diffusers_component_path_for_loading,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
     resolve_precision,
+)
+from sglang.multimodal_gen.runtime.weights.hub import (
+    get_diffusers_component_config,
+    get_hf_config,
+    prepare_diffusers_component_path_for_loading,
 )
 from sglang.multimodal_gen.runtime.weights.source import (
     materialize_weight,

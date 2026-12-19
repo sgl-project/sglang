@@ -29,11 +29,11 @@ from sglang.kernels.ops.diffusion.sites.bitexact_gate import BitExactFusionGate
 from sglang.kernels.ops.moe.shuffle_weighted_sum import shuffle_weighted_sum
 from sglang.kernels.ops.moe.vidu_s3_moe import ExpertRouting, dispatch
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
     load_weights,
     resolve_checkpoint,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.vidu_s3.layers import (

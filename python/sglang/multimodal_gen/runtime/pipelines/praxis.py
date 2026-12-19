@@ -38,11 +38,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     VLAActionPostprocessStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import resolve_component_precision
-from sglang.multimodal_gen.runtime.vla.praxis_policy import PolicyLayout, PraxisPolicy
-from sglang.multimodal_gen.runtime.vla.praxis_sampler import CfgParallel
+from sglang.multimodal_gen.runtime.vla.praxis.policy import PolicyLayout, PraxisPolicy
+from sglang.multimodal_gen.runtime.vla.praxis.sampler import CfgParallel
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 logger = init_logger(__name__)
 

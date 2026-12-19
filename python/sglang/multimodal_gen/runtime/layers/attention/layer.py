@@ -43,9 +43,6 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
-
-# a module import: it imports this package back, so its names resolve at call time
-from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -59,15 +56,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
     get_request_skip_softmax_params,
 )
-from sglang.multimodal_gen.runtime.layers.attention.selector import (
-    get_attn_backend,
-    get_component_attn_backend_context,
-    get_global_forced_attn_backend,
-)
-from sglang.multimodal_gen.runtime.layers.attention.turbo_layer import (
-    async_a2a_communicate,
-)
-from sglang.multimodal_gen.runtime.layers.usp import (
+
+# a module import: it imports this package back, so its names resolve at call time
+from sglang.multimodal_gen.runtime.layers.attention.parallel import ulysses_fp8_exchange
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _ipc_input_a2a_qkv,
     _merge_attention_partials,
     _ring_attention_varlen,
@@ -80,6 +72,14 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     ulysses_attention_in_format,
     ulysses_head_group_pipelined_attention,
     uncached_a2a_staging,
+)
+from sglang.multimodal_gen.runtime.layers.attention.selector import (
+    get_attn_backend,
+    get_component_attn_backend_context,
+    get_global_forced_attn_backend,
+)
+from sglang.multimodal_gen.runtime.layers.attention.turbo_layer import (
+    async_a2a_communicate,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     ForwardContext,

@@ -620,7 +620,7 @@ class BaseBreakableCudaGraphRunner:
         self._capture_stream.synchronize()
         self.device_module.synchronize()
 
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
             capture_layerwise_offload,
         )
 

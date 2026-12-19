@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MingImageEncodingStage,
     MingImageReferenceStage,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
+from sglang.multimodal_gen.runtime.weights.hub import maybe_download_model
 
 
 class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):

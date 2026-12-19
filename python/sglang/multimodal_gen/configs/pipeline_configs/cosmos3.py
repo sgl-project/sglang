@@ -30,7 +30,7 @@ COSMOS3_DEFAULT_KEEP_RESIDENT_MIN_AVAILABLE_GB = 120
 
 @functools.lru_cache(maxsize=None)
 def _transformer_config(model_path: str) -> dict:
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.weights.hub import (
         get_diffusers_component_config,
     )
 
@@ -74,7 +74,7 @@ def _distilled_sampler_config(model_path: str) -> dict | None:
     ``FlowMatchEulerDiscreteScheduler`` with an explicit fixed-step sigma
     schedule instead of the multi-step FlowUniPC the other variants use.
     """
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.weights.hub import (
         get_diffusers_component_config,
     )
 

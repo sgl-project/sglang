@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -626,7 +626,7 @@ class Magi2SinkAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        from sglang.multimodal_gen.runtime.layers.usp import (
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all_packed_qkv,
             _usp_output_all_to_all,
         )

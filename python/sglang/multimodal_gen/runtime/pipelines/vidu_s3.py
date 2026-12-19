@@ -8,17 +8,17 @@ from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
 )
 from sglang.multimodal_gen.configs.sample.vidu_s3 import ViduS3SamplingParams
 from sglang.multimodal_gen.runtime.distributed import get_replica_group
+from sglang.multimodal_gen.runtime.loader.checkpoints.vidu_s3 import (
+    ViduS3Checkpoint,
+    download_vidu_s3_snapshot,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders.vidu_s3_loader import (
     ViduS3AudioLoader,
     ViduS3TextLoader,
     ViduS3TransformerLoader,
     ViduS3VAELoader,
 )
-from sglang.multimodal_gen.runtime.loader.vidu_s3_weights import (
-    ViduS3Checkpoint,
-    download_vidu_s3_snapshot,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.v
     ViduS3TextEncodingStage,
     ViduS3VisualEncodingStage,
 )
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+from sglang.multimodal_gen.runtime.weights.hub import (
     prepare_diffusers_component_path_for_loading,
 )
 
@@ -129,7 +129,7 @@ class ViduS3Pipeline(ComposedPipelineBase):
             if module_name == "audio_encoder":
                 # The Hub repo also carries PyTorch and TensorFlow copies of
                 # the same weights; fetch only what Wav2Vec2Model loads.
-                from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                from sglang.multimodal_gen.runtime.weights.hub import (
                     maybe_download_model,
                 )
 

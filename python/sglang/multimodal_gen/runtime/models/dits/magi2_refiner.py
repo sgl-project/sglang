@@ -19,7 +19,7 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -589,7 +589,7 @@ class Magi2BlockGridAttention(nn.Module):
         from sglang.multimodal_gen.runtime.distributed.parallel_state import (
             get_ulysses_parallel_world_size,
         )
-        from sglang.multimodal_gen.runtime.layers.usp import (
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all,
             _usp_output_all_to_all,
         )

@@ -14,7 +14,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers.linear import MergedColumnParallelLinear
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config,
 )
 from sglang.multimodal_gen.runtime.loader import fsdp_load
@@ -105,7 +105,7 @@ class TestModelOptFp8LayerwiseOffloadLoad(unittest.TestCase):
 
                 with patch(
                     "sglang.multimodal_gen.runtime.layers.quantization."
-                    "modelopt_quant.cutlass_fp8_supported",
+                    "modelopt.config.cutlass_fp8_supported",
                     return_value=cutlass_supported,
                 ):
                     model = fsdp_load.maybe_load_fsdp_model(

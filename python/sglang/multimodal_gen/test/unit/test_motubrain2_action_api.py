@@ -1156,7 +1156,7 @@ class NativeOutputValidityTest(unittest.TestCase):
             self.assertEqual(cfg.temporal_stride, 4)
             self.assertEqual(cfg.resolved_wan_subfolder, "vae")
 
-            from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
+            from sglang.multimodal_gen.runtime.weights import hub as hf_diffusers_utils
 
             hub_cfg = Motubrain2PipelineConfig(
                 wan=str(wan_dir),

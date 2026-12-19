@@ -13,23 +13,14 @@ import torch.multiprocessing as mp
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import Fp8Config
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp8Config,
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _ModelOptFp8OffloadAdapter,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies as component_residency_strategies_mod,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_budget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    layerwise_offload as layerwise_offload_mod,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    component_runtime_weight_bytes,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
@@ -37,18 +28,16 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ResidencyState,
     build_component_residency_strategy,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
-    COMPONENT_OFFLOAD,
-    LAYERWISE_OFFLOAD,
-    RESIDENT,
-    ComponentResidencyError,
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    manager as layerwise_offload_mod,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    ComponentOffloadStrategy,
-    LayerwiseOffloadStrategy,
-    ResidentStrategy,
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
+    RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
+    RESIDENCY_POLICY_LEADING,
+    RESIDENCY_POLICY_STRIDED,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
     LayerwiseOffloadManager,
     LayerwiseUsageTracker,
@@ -59,11 +48,22 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     is_resident_layerwise_module,
     iter_materialized_weights,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_PERMANENT,
-    RESIDENCY_LIFETIME_STAGE,
-    RESIDENCY_POLICY_LEADING,
-    RESIDENCY_POLICY_STRIDED,
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as component_residency_strategies_mod,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    component_runtime_weight_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    LAYERWISE_OFFLOAD,
+    RESIDENT,
+    ComponentResidencyError,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    ComponentOffloadStrategy,
+    LayerwiseOffloadStrategy,
+    ResidentStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import LoRAPipeline
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -4111,7 +4111,7 @@ class _LoRAWrap(torch.nn.Module):
 
 
 def test_offload_param_name_aliases_cover_lora_wrap():
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         offload_param_name_aliases,
     )
 
@@ -4131,7 +4131,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
     for i, block in enumerate(list(model.blocks)):
         model.blocks[i] = _LoRAWrap(block)
 
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         refresh_layerwise_targets,
     )
 
@@ -4148,7 +4148,7 @@ def test_parking_does_not_steal_lora_wrapped_layer_weights(monkeypatch):
 
 
 def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         iter_materialized_weights,
         refresh_layerwise_targets,
     )
@@ -4169,7 +4169,7 @@ def test_iter_materialized_weights_skips_wrapped_placeholders(monkeypatch):
 
 
 def test_write_dense_weight_keeps_manager_parameter(monkeypatch):
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         write_dense_weight,
     )
 
@@ -4191,7 +4191,7 @@ def test_write_dense_weight_keeps_manager_parameter(monkeypatch):
 
 
 def test_finish_offload_writeback_is_noop_when_idle():
-    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
         finish_offload_writeback,
     )
 

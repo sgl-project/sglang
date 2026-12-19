@@ -20,7 +20,7 @@ import torch.nn as nn
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     torch_default_sdpa_backends,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.encoders.text_encoder_graphs import (

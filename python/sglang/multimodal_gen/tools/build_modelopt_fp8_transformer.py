@@ -34,7 +34,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+from sglang.multimodal_gen.runtime.loader.quantization import (
     normalize_flat_modelopt_quant_config,
 )
 from sglang.multimodal_gen.tools.modelopt_checkpoint import (

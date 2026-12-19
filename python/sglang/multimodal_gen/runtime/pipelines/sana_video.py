@@ -6,6 +6,7 @@ from dataclasses import replace
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SANA_VIDEO_COMPACT_PROMPT_LENGTH,
     SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
@@ -14,8 +15,7 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video
     pad_sana_video_prompt_to_default_width,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     RESIDENT,
 )
 from sglang.multimodal_gen.runtime.models.dits.sana_video import (

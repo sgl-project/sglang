@@ -36,7 +36,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     write_dense_weight,
 )
 from sglang.multimodal_gen.runtime.utils.precision import get_mixed_precision_state
@@ -594,7 +594,7 @@ class BaseLayerWithLoRA(nn.Module):
         """Layerwise CPU view, or the live GPU weight if it is not a (1,) placeholder."""
         packed = getattr(self.base_layer, "_packed_weight_cpu", None)
         if packed is None or packed.numel() <= 1:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
                 _refresh_packed_from_manager,
             )
 

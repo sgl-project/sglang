@@ -12,8 +12,21 @@ from sglang.multimodal_gen.configs.pipeline_configs.longlive2 import LongLive2T2
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers import auto_residency
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
+    RESIDENCY_LIFETIME_STAGE,
+    RESIDENCY_POLICY_LEADING,
+    RESIDENCY_POLICY_STRIDED,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    LayerwiseOffloadableModuleMixin,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    planner as auto_residency,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
     ACTIVATION_EXTRAPOLATION_MARGIN,
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
@@ -54,25 +67,14 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     resolve_measured_default_workload,
     rollback_residency_changes,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     RESIDENT,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadableModuleMixin,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_STAGE,
-    RESIDENCY_POLICY_LEADING,
-    RESIDENCY_POLICY_STRIDED,
-)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     SERVER_WARMUP_MAX_VIDEO_FRAMES,
     SERVER_WARMUP_VIDEO_STEPS,
     _resolve_auto_residency_warmup_shape,
@@ -3976,7 +3978,7 @@ def _handoff_managers(monkeypatch):
     events: list[str] = []
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "auto_residency.release_unused_pinned_memory",
+        "residency.planner.release_unused_pinned_memory",
         lambda: events.append("flush"),
     )
     # One worker, one pinned-host ledger: the two components share it.
@@ -4485,7 +4487,7 @@ class TestWarmupFrameAdjustment:
 class TestAutoResidencyWarmupShape:
     def _patch_gate(self, monkeypatch, reason: str | None = None) -> None:
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.auto_residency_args_skip_reason",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.auto_residency_args_skip_reason",
             lambda _args: reason,
         )
 
@@ -4605,7 +4607,7 @@ class TestAutoResidencySkipReason:
         return args
 
     def _skip_reason(self, args):
-        from sglang.multimodal_gen.runtime.server_warmup import (
+        from sglang.multimodal_gen.runtime.warmup.server import (
             auto_residency_skip_reason,
         )
 
@@ -4750,7 +4752,7 @@ class TestAutoResidencySkipReason:
             is_arg_explicitly_set=lambda _name: False,
         )
         monkeypatch.setattr(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             lambda _args: SamplingParams(
                 width=1280,
                 height=720,

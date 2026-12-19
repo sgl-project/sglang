@@ -17,10 +17,10 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_int8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.int8 import (
     ComfyInt8EmbeddingMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_nvfp4 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.nvfp4 import (
     ComfyFullPrecisionNvfp4LinearMethod,
     ComfyNvfp4Config,
     ComfyNvfp4LinearMethod,
@@ -54,6 +54,10 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader 
     _resolve_and_configure_encoder_quantization,
 )
 from sglang.multimodal_gen.runtime.loader.gguf_weights import GGUFTensorMeta
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    inspect_comfy_quant_markers,
+    process_model_weights_after_loading,
+)
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
@@ -67,10 +71,6 @@ from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
 )
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLTextModel
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    inspect_comfy_quant_markers,
-    process_model_weights_after_loading,
-)
 from sglang.srt.layers.linear import LinearBase as SrtLinearBase
 
 

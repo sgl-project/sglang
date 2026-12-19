@@ -32,9 +32,13 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.cube_sparse_attn im
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     is_fsdp_managed_module,
 )
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.preview import LatentPreviewer
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
@@ -61,8 +65,6 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 
 logger = init_logger(__name__)
 
@@ -1531,7 +1533,7 @@ def _maybe_prepare_vsa_h3_step_metadata(
         _ref2va_vsa_segments(packed, latent_shape, patch_size) if is_ref2va else None
     )
 
-    from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+    from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
         VideoSparseAttentionH3MetadataBuilder,
     )
 

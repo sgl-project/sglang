@@ -93,6 +93,14 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
     supports_pipelined_attention,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    uncached_a2a_staging,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
     claim_deferred_component_attn_backend,
@@ -119,20 +127,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _ring_attention_varlen,
-    _usp_all_gather,
-    _usp_input_all_to_all_packed_qkv,
-    _usp_output_all_to_all,
-    ulysses_head_group_pipelined_attention,
-    uncached_a2a_staging,
-)
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
 )
@@ -1298,7 +1298,7 @@ def _minimax_h3_attention_core_impl(
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
     if attention._attention_backend_enum is AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
-        from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+        from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
             vsa_h3_fold_gate,
         )
 
@@ -1327,7 +1327,7 @@ def _minimax_h3_attention_core_impl(
         if ulysses_active:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
         if fold_after_exchange:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
                 vsa_h3_fold_gate,
             )
 

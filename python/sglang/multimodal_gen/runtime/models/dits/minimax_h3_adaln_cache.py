@@ -31,7 +31,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.loader.weight_readers.safetensors_mmap import (
     on_device_or_cpu,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HOST_RESERVE_FRACTION,
     MIN_HOST_RESERVE_BYTES,
     host_memory_available_bytes,

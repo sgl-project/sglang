@@ -172,7 +172,7 @@ class EncodeWhileDecoding:
             x264_preset=self._batch.x264_preset,
         )
         if self._use_nvenc:
-            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
                 NvencVideoEncoder,
             )
 

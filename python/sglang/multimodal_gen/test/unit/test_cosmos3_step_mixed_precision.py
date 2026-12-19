@@ -9,11 +9,14 @@ from unittest import mock
 import torch
 
 from sglang.multimodal_gen.runtime.layers.linear import ReplicatedLinear
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
+    ModelOptFp8Config as HfModelOptFp8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     ModelOptFp8Config,
     ModelOptFp8LinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision import (
     GENERATION_PATH,
     REASONER_PATH,
     StepMixedPrecisionController,
@@ -22,9 +25,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precisi
     install_step_mixed_precision,
     read_checkpoint_step_policy,
     resolve_step_policy,
-)
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
-    ModelOptFp8Config as HfModelOptFp8Config,
 )
 
 # The published checkpoint schema (transformer/config.json,

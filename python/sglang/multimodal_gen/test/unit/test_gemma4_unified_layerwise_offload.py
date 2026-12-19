@@ -9,8 +9,10 @@ transformers = pytest.importorskip("transformers")
 gemma4_unified = pytest.importorskip("transformers.models.gemma4_unified")
 
 from sglang.multimodal_gen.configs.models.encoders import Gemma4UnifiedConfig
-from sglang.multimodal_gen.runtime.managers.memory_managers import layerwise_offload
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+    manager as layerwise_offload,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
     _host_resident_tables,
     detach_host_resident_tables,

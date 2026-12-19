@@ -46,7 +46,7 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbeddin
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -1740,7 +1740,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         sp_world_size = get_sp_world_size()
         joint_sp = self.shard_joint_sequence and sp_world_size > 1
         if joint_sp:
-            from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+            from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
                 gather_seq,
             )
             from sglang.multimodal_gen.runtime.models.dits.zimage_joint_sp import (

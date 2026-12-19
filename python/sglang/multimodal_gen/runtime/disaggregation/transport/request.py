@@ -23,12 +23,12 @@ from sglang.multimodal_gen.configs.sample.wan import (
     _wan_1_3b_coefficients,
     _wan_14b_coefficients,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.utils.serialization import SafeUnpickler
 

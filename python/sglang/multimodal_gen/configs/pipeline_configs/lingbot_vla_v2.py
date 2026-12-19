@@ -142,7 +142,7 @@ class LingBotVLA2PipelineConfig(PipelineConfig):
                 )
             recipe = None
             if model_path == ROBOTWIN_REPO:
-                from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                from sglang.multimodal_gen.runtime.weights.hub import (
                     hf_hub_download,
                 )
 

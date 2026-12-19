@@ -32,12 +32,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.quanto_int8 import (
     QuantoInt8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
-from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     NomasInt8Config,
     configure_nomas_int8,
     resolve_nomas_checkpoint_quantization,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT

@@ -91,7 +91,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_guardrails import (
     is_cosmos_guardrail_available,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 from sglang.srt.environ import envs
 from sglang.test.test_utils import CustomTestCase
 
@@ -707,7 +707,7 @@ class TestCosmos3RequestSizeAlignment(unittest.TestCase):
     def test_warmup_resolution_aligns_to_the_latent_grid(self):
         server_args = _cosmos3_size_server_args()
         with mock.patch(
-            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
             return_value=Cosmos3SamplingParams(),
         ):
             reqs = build_warmup_reqs(
@@ -1516,8 +1516,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
                 return_value="/tmp/cosmos3_audio.mp4",
             ),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=False,
             ) as supports,
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
@@ -1549,8 +1548,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
-                "supports_nvenc",
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc.supports_nvenc",
                 return_value=True,
             ),
             mock.patch(
@@ -1614,7 +1612,7 @@ class TestCosmos3EncodeWhileDecoding(unittest.TestCase):
         with (
             mock.patch.dict("os.environ", {"SGLANG_USE_NVENC": "1"}),
             mock.patch(
-                "sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder."
+                "sglang.multimodal_gen.runtime.postprocess.video.nvenc."
                 "NvencVideoEncoder.open"
             ) as nvenc_open,
             mock.patch(

@@ -9,11 +9,6 @@ from typing import Any, Callable, Optional
 import zmq
 import zmq.asyncio
 
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
-    materialize_cuda_refs,
-    release_retained_producer_tensors,
-    spill_cuda_tensors,
-)
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     ListLorasReq,
     MergeLoraWeightsReq,
@@ -32,10 +27,18 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     array_ipc_request,
     is_local_endpoint,
     materialize_file_refs,
+)
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    materialize_cuda_refs,
+    release_retained_producer_tensors,
+    spill_cuda_tensors,
+)
+from sglang.multimodal_gen.runtime.observability.request_logger import (
+    DiffusionRequestLogger,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
@@ -47,9 +50,6 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_unrecoverable_device_error,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.request_logger import (
-    DiffusionRequestLogger,
-)
 
 logger = init_logger(__name__)
 
