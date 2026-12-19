@@ -559,7 +559,24 @@ impl Proxy {
                 }
                 BreakerOutcome::Success => {
                     let breaker_for_hook = Arc::clone(breaker);
+                    let worker_for_log = worker.to_owned();
+                    let rid_for_log = abort_rid.map(str::to_owned);
+                    let idle_timeout = self.stream_idle_timeout;
                     Some(Box::new(move |end| {
+                        match end.reason {
+                            sse::StreamEndReason::IdleTimeout => tracing::warn!(
+                                worker = %worker_for_log,
+                                engine_rid = rid_for_log.as_deref().unwrap_or("-"),
+                                idle_timeout_secs = idle_timeout.map(|d| d.as_secs()),
+                                "stream cut: no upstream bytes within --stream-idle-timeout-secs",
+                            ),
+                            sse::StreamEndReason::UpstreamError => tracing::warn!(
+                                worker = %worker_for_log,
+                                engine_rid = rid_for_log.as_deref().unwrap_or("-"),
+                                "upstream stream failed mid-body",
+                            ),
+                            _ => {}
+                        }
                         if end.reason == sse::StreamEndReason::Completed {
                             abort.disarm();
                         }
