@@ -23,8 +23,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, served_chat_model,
-    starts_in_reasoning, unary_chat_response,
+    ChatSamplingExtensions, OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt,
+    served_chat_model, starts_in_reasoning, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, unix_seconds_u32};
@@ -1158,6 +1158,7 @@ impl Responses<'_> {
         let tools = (!chat_tools.is_empty()).then_some(chat_tools);
         let mut sampling = chat_sampling(
             &chat_request,
+            &ChatSamplingExtensions::default(),
             SamplingDefaults::RESPONSES,
             parser.as_deref(),
             &dynamo_choice,
