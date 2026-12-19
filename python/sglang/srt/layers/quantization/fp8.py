@@ -79,6 +79,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     get_fp8_gemm_runner_backend,
     gfx1250_mxfp8_prepare_weight,
     input_to_float8,
+    load_sm107_specialized_mxfp8,
     mxfp8_group_quantize,
     normalize_e4m3fn_to_e4m3fnuz,
     pack_mxfp8_weight_scale_for_deepgemm,
@@ -1250,6 +1251,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 "weight_scale_inv_swizzled",
                 block_scale_interleave(scale_u8.contiguous()).contiguous(),
             )
+            if backend.is_flashinfer_cutedsl():
+                # CUDA graph capture cannot build the kernel, so load it here.
+                load_sm107_specialized_mxfp8()
         elif backend.is_xpu_scaled_mm():
             # torch scaled_mm reads the canonical [N, K // 32] ue8m0 bytes in
             # weight_scale_inv directly; no backend-specific layout to prepare.

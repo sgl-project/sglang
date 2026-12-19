@@ -2598,6 +2598,115 @@ def _cudnn_mxfp8_reuses_graphs() -> bool:
     return getattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)()
 
 
+# SGLang's own list, not a copy of FlashInfer's: the (M, N, K) whose decode CUDA graph
+# replayed no slower with FlashInfer's SM107 small-M kernel than with CuTe-DSL.
+_SM107_SPECIALIZED_MXFP8_MNK = frozenset(
+    [(m, 5120, 576) for m in (1, 2, 4, 8)]
+    + [(m, 5120, 2048) for m in (1, 2, 4, 8)]
+    + [(m, 1152, 5120) for m in (1, 2, 4, 8, 16)]
+    + [(m, 1792, 5120) for m in (1, 2, 4, 8)]
+    + [(m, 768, 6144) for m in (4, 8, 12, 24)]
+    + [(m, 1536, 6144) for m in (4, 8, 24, 32)]
+    + [(m, 6144, 384) for m in (4, 8, 12)]
+    + [(m, 6144, 1024) for m in (8, 12)]
+)
+
+
+@lru_cache(maxsize=1)
+def load_sm107_specialized_mxfp8() -> bool:
+    """Build and load FlashInfer's SM107 small-M MXFP8 kernel. The route is optional:
+    any failure returns False and leaves the CuTe-DSL path as it is."""
+    if get_platform().device_sm != 107:
+        return False
+    try:
+        from flashinfer.gemm.mxfp8_smallm_sm107 import pdl_launch_enabled
+
+        # Use the kernel only with a PDL launch; a plain launch stalls the PDL
+        # chain in the decode graph.
+        usable = pdl_launch_enabled()
+    except ImportError:
+        return False
+    except Exception as e:
+        logger.warning("FlashInfer SM107 small-M MXFP8 kernel is not used: %r", e)
+        return False
+    if not usable:
+        logger.info(
+            "FlashInfer SM107 small-M MXFP8 kernel is not used: this FlashInfer "
+            "does not launch it with PDL"
+        )
+        return False
+    m, n, k = min(_SM107_SPECIALIZED_MXFP8_MNK)
+
+    def swizzled_scale(rows: int) -> torch.Tensor:
+        numel = ((rows + 127) // 128 * 128) * ((k // 32 + 3) // 4 * 4)
+        return torch.full((numel,), 127, dtype=torch.uint8, device="cuda")
+
+    try:
+        _raw_flashinfer_mm_mxfp8(
+            torch.zeros((m, k), dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.zeros((n, k), dtype=torch.float8_e4m3fn, device="cuda").t(),
+            swizzled_scale(m),
+            swizzled_scale(n),
+            out_dtype=torch.bfloat16,
+            use_8x4_sf_layout=False,
+            backend="specialized",
+        )
+    except NotImplementedError as e:
+        # FlashInfer's own refusal (kill switch, unsupported device or build).
+        logger.info("FlashInfer SM107 small-M MXFP8 kernel is not used: %s", e)
+        return False
+    except Exception as e:
+        logger.warning("FlashInfer SM107 small-M MXFP8 kernel is not used: %r", e)
+        return False
+    logger.info(
+        "FlashInfer SM107 small-M MXFP8 kernel is loaded for %d (M, N, K) shapes",
+        len(_SM107_SPECIALIZED_MXFP8_MNK),
+    )
+    return True
+
+
+def _sm107_specialized_mxfp8(
+    q_input: torch.Tensor,
+    weight_t: torch.Tensor,
+    x_scale_u8: torch.Tensor,
+    weight_scale_t: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> bool:
+    """Whether a CuTe-DSL dense MXFP8 GEMM runs FlashInfer's SM107 small-M kernel
+    instead."""
+    if (
+        q_input.shape[0],
+        weight_t.shape[1],
+        q_input.shape[1],
+    ) not in _SM107_SPECIALIZED_MXFP8_MNK:
+        return False
+    # A CUDA graph capture cannot build the kernel; this was run at weight load.
+    if not load_sm107_specialized_mxfp8():
+        return False
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm.mxfp8_smallm_sm107 import specialized_mm_mxfp8_eligible
+
+    # A tuning call must reach CuTe-DSL: FlashInfer tunes every M bucket of this
+    # (N, K) from it, and the specialized kernel returns before the tuner.
+    if AutoTuner.get().is_tuning_mode:
+        return False
+
+    # FlashInfer raises on an explicit "specialized" call it cannot serve, so ask
+    # first; this also reads FLASHINFER_SPECIALIZED_KERNEL_DISABLE at call time.
+    return (
+        specialized_mm_mxfp8_eligible(
+            a=q_input,
+            b=weight_t,
+            a_descale=x_scale_u8,
+            b_descale=weight_scale_t,
+            out=None,
+            out_dtype=output_dtype,
+            use_8x4_sf_layout=False,
+        )
+        is None
+    )
+
+
 def flashinfer_mxfp8_blockscaled_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -2670,6 +2779,23 @@ def flashinfer_mxfp8_blockscaled_linear(
         weight_scale_t = weight_scale.view(-1)
     else:
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
+
+    if (
+        backend == "cute-dsl"
+        # The specialized kernel sums in a different order than CuTe-DSL, so a row's
+        # bits would depend on M under the deterministic mode.
+        and not mode_on
+        # A pinned tactic keeps a row's bits independent of M; the route would not.
+        and not pin_tactic
+        and _sm107_specialized_mxfp8(
+            q_input=q_input,
+            weight_t=weight.t(),
+            x_scale_u8=x_scale_u8,
+            weight_scale_t=weight_scale_t,
+            output_dtype=output_dtype,
+        )
+    ):
+        backend = "specialized"
 
     if batch_invariant:
         # FlashInfer's batch-invariant GEMM replaces the backends and the tuner.
