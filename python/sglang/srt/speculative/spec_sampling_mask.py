@@ -13,6 +13,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
     is_dflash_sampling_verify_available,
 )
+from sglang.srt.speculative.eagle_utils import is_eagle_sampling_verify_available
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -53,6 +54,14 @@ def validate_spec_sampling_mask_request(
             return (
                 "return_sampling_mask with non-greedy DFlash decoding requires "
                 "sampling verification support."
+            )
+
+    if is_eagle:
+        # On CPU/XPU (and HIP without rejection sampling) EAGLE forces greedy verify.
+        if req.sampling_params.top_k > 1 and not is_eagle_sampling_verify_available():
+            return (
+                f"return_sampling_mask with non-greedy {spec_algorithm.name} decoding "
+                "requires sampling verification support."
             )
 
     return None

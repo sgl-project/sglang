@@ -16,6 +16,7 @@ from sglang.srt.layers.logits_processor import SamplingMaskStatus
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec, publish, reset_context
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
     capture_eagle_sampling_mask,
@@ -43,6 +44,9 @@ class TestEagleSamplingMaskValidation(CustomTestCase):
             algo = SpeculativeAlgorithm.from_string(algo_name)
             with (
                 self.subTest(algorithm=algo_name),
+                patch.object(eagle_utils, "_is_cpu", False),
+                patch.object(eagle_utils, "_is_hip", False),
+                patch.object(eagle_utils, "_is_xpu", False),
                 get_spec().override(
                     speculative_accept_threshold_single=1.0,
                     speculative_accept_threshold_acc=1.0,
@@ -52,6 +56,51 @@ class TestEagleSamplingMaskValidation(CustomTestCase):
                 self.assertIsNone(
                     validate_spec_sampling_mask_request(_make_req(), algo)
                 )
+
+    def test_rejects_non_greedy_when_eagle_verify_forces_greedy(self):
+        algo = SpeculativeAlgorithm.from_string("EAGLE3")
+        forced_greedy_cases = [
+            ("cpu", True, False, False, False),
+            ("xpu", False, False, True, False),
+            ("hip_no_rejection_sampling", False, True, False, False),
+        ]
+        for label, cpu, hip, xpu, use_rs in forced_greedy_cases:
+            with (
+                self.subTest(case=label),
+                patch.object(eagle_utils, "_is_cpu", cpu),
+                patch.object(eagle_utils, "_is_hip", hip),
+                patch.object(eagle_utils, "_is_xpu", xpu),
+                get_spec().override(
+                    speculative_accept_threshold_single=1.0,
+                    speculative_accept_threshold_acc=1.0,
+                    speculative_use_rejection_sampling=use_rs,
+                ),
+                envs.SGLANG_SIMULATE_ACC_LEN.override(0),
+            ):
+                err = validate_spec_sampling_mask_request(_make_req(top_k=8), algo)
+                self.assertIsNotNone(err)
+                self.assertIn("sampling verification support", err)
+                # Greedy requests (top_k == 1) still match greedy verification.
+                self.assertIsNone(
+                    validate_spec_sampling_mask_request(_make_req(top_k=1), algo)
+                )
+
+        # HIP with rejection sampling routes through the Triton sampler and allows non-greedy.
+        with (
+            self.subTest(case="hip_with_rejection_sampling"),
+            patch.object(eagle_utils, "_is_cpu", False),
+            patch.object(eagle_utils, "_is_hip", True),
+            patch.object(eagle_utils, "_is_xpu", False),
+            get_spec().override(
+                speculative_accept_threshold_single=1.0,
+                speculative_accept_threshold_acc=1.0,
+                speculative_use_rejection_sampling=True,
+            ),
+            envs.SGLANG_SIMULATE_ACC_LEN.override(0),
+        ):
+            self.assertIsNone(
+                validate_spec_sampling_mask_request(_make_req(top_k=8), algo)
+            )
 
     def test_rejects_relaxed_thresholds_min_p_simulated_acc_and_unsupported_algos(self):
         for algo_name in ("EAGLE", "EAGLE3", "NEXTN"):
