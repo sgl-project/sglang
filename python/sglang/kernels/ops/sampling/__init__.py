@@ -20,12 +20,7 @@ if TYPE_CHECKING:
 register_op(
     "sampling.softmax",
     KernelBackend.CAKE,
-    capabilities=frozenset(
-        {
-            CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
-            CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
-        }
-    ),
+    spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.cake_kernels.sampling:softmax",
 )
 
@@ -200,30 +195,18 @@ register_op(
     spec.CUDA_ONLY,
     module="beam_selection",
 )
-register_op(
-    "sampling.synthid_tournament",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_tournament_triton",
-)
-register_op(
-    "sampling.synthid_sample",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_sample_triton",
-)
-register_op(
-    "sampling.synthid_project_state",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_project_state_triton",
-)
-register_op(
-    "sampling.synthid_commit_state",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.sampling.synthid_triton:synthid_commit_state_triton",
-)
+for _op in (
+    "synthid_tournament",
+    "synthid_sample",
+    "synthid_project_state",
+    "synthid_commit_state",
+):
+    register_op(
+        f"sampling.{_op}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.sampling.synthid_triton:{_op}_triton",
+    )
 for _op in ("sampling.gather_logit_bias", "sampling.add_logit_bias"):
     register_op(_op, KernelBackend.TRITON, spec.CUDA_OR_HIP, module="logit_bias")
 del _op

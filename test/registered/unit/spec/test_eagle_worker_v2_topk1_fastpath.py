@@ -25,7 +25,7 @@ from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorker
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")

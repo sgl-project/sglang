@@ -43,7 +43,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -93,7 +93,7 @@ The table describes the published B060 images. Each CANN version requires its ow
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/`</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Triton</td>
@@ -384,7 +384,7 @@ newer glibc than the host provides. See
 | Handled automatically by the runtime | Still set by the `docker run` command |
 |---|---|
 | NPU device nodes (`/dev/davinci*`, `/dev/davinci_manager`, `/dev/hisi_hdc`) for the ids in `ASCEND_VISIBLE_DEVICES` | The image tag |
-| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids are DIE-level, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
+| Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids identify dies, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
 | `/usr/local/dcmi`, `/usr/local/bin/npu-smi`, `/var/queue_schedule` | Extra mounts such as `/usr/local/Ascend/driver`, `/usr/local/Ascend/firmware`, `/etc/ascend_install.info`, `/usr/local/sbin`, model weights, and the HF cache |
 
 `ASCEND_VISIBLE_DEVICES` accepts a single ID (`0`), a comma-separated list (`0,1`), an inclusive range (`0-15`),
@@ -476,7 +476,7 @@ weights path — see [How do I provide model weights?](#how-do-i-provide-model-w
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 DIE devices of a full A3 Series node
+# ASCEND_VISIBLE_DEVICES=0-15 selects all 16 dies of a full A3 Series node
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_VISIBLE_DEVICES=0-15 \
     --volume /usr/local/sbin:/usr/local/sbin --volume /usr/local/Ascend/driver:/usr/local/Ascend/driver \
@@ -501,7 +501,7 @@ drun --env "HF_TOKEN=<secret>" \
 # ============================================================
 
 # Create a shortcut 'drun' to launch a privileged Docker container
-# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 devices of a full 950PR/DT Series node
+# ASCEND_VISIBLE_DEVICES=0-7 selects all 8 dies of a full 950PR/DT Series node
 # ASCEND_USE_FIA=1 is required on the 950PR/DT Series
 alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
     --env ASCEND_USE_FIA=1 \
@@ -787,7 +787,7 @@ python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -807,7 +807,7 @@ python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-VL-30B-A3B-Instruct \
     --host 127.0.0.1 \
     --port 30000 \
-    --tp 4 \
+    --tp-size 4 \
     --device npu \
     --attention-backend ascend \
     --mm-attention-backend ascend_attn \
@@ -898,7 +898,7 @@ The image URL in the example below references an external resource (`raw.githubu
 curl http://127.0.0.1:30000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen3-VL-30B-A3B-Instruct",
+    "model": "Qwen/Qwen3-VL-30B-A3B-Instruct",
     "messages": [{
       "role": "user",
       "content": [
