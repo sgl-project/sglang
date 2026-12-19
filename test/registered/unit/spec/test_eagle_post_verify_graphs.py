@@ -1,4 +1,4 @@
-"""SGLang's post-verify graphs (SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH).
+"""SGLang's post-verify graphs (SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH).
 
 On CPU: the switch alone turns them on for every verify of a setup they can run,
 only batches a graph can reproduce take them, a KV pool with c128 draft states never
@@ -67,7 +67,7 @@ def _target_worker():
 
 def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
     """An EAGLE worker after init_attention_backends, with
-    SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH set to switch, on a CUDA host with a
+    SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH set to switch, on a CUDA host with a
     chain draft and no DP attention unless the arguments say otherwise."""
     worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
     worker.__dict__.update(
@@ -84,7 +84,7 @@ def _worker(*, switch, cuda=True, topk=1, dp_attention=False):
     )
     parallel = SimpleNamespace(attn_dp_enabled=dp_attention)
     with (
-        envs.SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.override(switch),
+        envs.SGLANG_ENABLE_SPEC_POST_VERIFY_CUDA_GRAPH.override(switch),
         patch.object(eagle_worker_v2, "_is_cuda", cuda),
         patch.object(eagle_worker_v2, "get_parallel", return_value=parallel),
     ):

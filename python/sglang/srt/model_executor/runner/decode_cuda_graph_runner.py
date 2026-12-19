@@ -68,6 +68,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import (
+    VERIFY_DFLASH_GREEDY,
     VERIFY_FULL_LOGITS,
     VERIFY_LOGITS_VARIANTS,
     VERIFY_VOCAB_SHARDS,
@@ -291,6 +292,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
     _verify_logits_processor: Optional[LogitsProcessor] = None
+    _dflash_epilogue = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _metadata_glue: Optional[MetadataGlueGraph] = None
     _draft_metadata_glue = False
@@ -462,6 +464,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and (self.capture_forward_mode == ForwardMode.TARGET_VERIFY)
             and not self.model_runner.is_draft_worker
         )
+        epilogue = getattr(model_runner, "dflash_verify_epilogue", None)
+        if (
+            epilogue is not None
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
+            and not model_runner.is_draft_worker
+            and not self.ragged_verify_mode
+            and not get_foundry_adapter().enabled
+            and epilogue.supports_runner(self)
+        ):
+            self._dflash_epilogue = epilogue
+            self.logits_graph_variants += (VERIFY_DFLASH_GREEDY,)
         self.capture_num_tokens: Optional[list[int]] = (
             self._build_ragged_verify_token_buckets()
             if self.ragged_verify_mode
@@ -794,6 +807,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self, forward_batch: ForwardBatch, *, padded: bool = False
     ) -> Optional[str]:
         processor = self._verify_logits_processor
+        # Select the whole tail before replay. A device flag inside the accept
+        # kernel would still run the argmax and any TP collective on sampled rows.
+        if (
+            self._dflash_epilogue is not None
+            and self._dflash_epilogue.can_replay(forward_batch, padded=padded)
+            and (
+                processor is None
+                or padded
+                or processor.verify_uses_vocab_shards(forward_batch)
+            )
+        ):
+            return VERIFY_DFLASH_GREEDY
         if processor is None:
             return None
         # The full-logits graph gathers the vocabulary of every padding row too;
@@ -2149,6 +2174,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self._publish_read_done(in_graph=False)
 
             output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self._replay_graph_key.logits_variant == VERIFY_DFLASH_GREEDY:
+                forward_batch.spec_info.replayed_greedy_accept = True
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)
