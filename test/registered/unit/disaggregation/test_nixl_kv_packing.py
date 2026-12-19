@@ -3,17 +3,30 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import torch
 
 from sglang.srt.disaggregation.nixl.buffers import BufferKind, NixlBufferKey
 from sglang.srt.disaggregation.nixl.packed import (
     PackedKVSender,
+    _gather_is_aligned_16,
     packed_page_indices,
 )
 from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.srt.runtime_context import get_context
+from sglang.test.ci.ci_register import (
+    register_cpu_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
+
+_DEVICE = (
+    "cuda" if torch.cuda.is_available() else "xpu" if torch.xpu.is_available() else None
+)
 
 
 def _gather(src_pools, pages, page_size, src_token_bytes, dst_token_bytes, head_off):
@@ -209,6 +222,71 @@ class TestPackedKVSender(CustomTestCase):
             _send(packer, remote, num_pages=2)
         self.assertIs(packer.inflight, stale)
         packer._gather.assert_not_called()
+
+
+@unittest.skipUnless(_DEVICE is not None, "needs a CUDA or XPU device")
+class TestPackedKVSenderGatherOnDevice(CustomTestCase):
+    def test_gather_packs_each_tensors_head_slice_from_device_pointers(self):
+        """The fused gather reads each source pool through a device pointer table;
+        it must pack the same bytes as the numpy reference, including on XPU,
+        whose addresses set bit 63, on both the 16B-aligned and generic kernels."""
+        num_tensors, num_pages, page_size = 3, 8, 4
+        rng = np.random.default_rng(0)
+        for src_token_bytes, dst_token_bytes, aligned in (
+            (64, 32, True),
+            (48, 24, False),
+        ):
+            host_pools = [
+                rng.integers(
+                    0, 256, num_pages * page_size * src_token_bytes, dtype=np.uint8
+                )
+                for _ in range(num_tensors)
+            ]
+            pools = [torch.from_numpy(pool).to(_DEVICE) for pool in host_pools]
+            pages = [5, 1, 6]
+            with get_context().override_server_args(device=_DEVICE):
+                sender = PackedKVSender(
+                    transport=Mock(),
+                    layout="gather",
+                    gpu_id=0,
+                    size_bytes=1 << 20,
+                    register_memory=Mock(return_value="key"),
+                    await_handles=Mock(),
+                )
+            src_ptrs = [pool.data_ptr() for pool in pools]
+            # Both halves of the source heads: a prefill rank feeding two decode ranks.
+            for head_offset_bytes in (0, dst_token_bytes):
+                with self.subTest(
+                    dst_token_bytes=dst_token_bytes, head_offset_bytes=head_offset_bytes
+                ):
+                    self.assertEqual(
+                        _gather_is_aligned_16(
+                            src_ptrs=src_ptrs,
+                            staging_ptr=sender.buffer.get_ptr(),
+                            src_token_bytes=src_token_bytes,
+                            dst_token_bytes=dst_token_bytes,
+                            head_offset_bytes=head_offset_bytes,
+                        ),
+                        aligned,
+                    )
+                    sender._gather(
+                        src_ptrs=src_ptrs,
+                        pages=pages,
+                        page_size=page_size,
+                        src_token_bytes=src_token_bytes,
+                        dst_token_bytes=dst_token_bytes,
+                        head_offset_bytes=head_offset_bytes,
+                    )
+                    expected = _gather(
+                        host_pools,
+                        pages,
+                        page_size,
+                        src_token_bytes,
+                        dst_token_bytes,
+                        head_offset_bytes,
+                    )
+                    packed = sender.buffer.buffer[: expected.size].cpu().numpy()
+                    np.testing.assert_array_equal(packed, expected)
 
 
 if __name__ == "__main__":
