@@ -1281,6 +1281,8 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        if self._maybe_custom_reduce_scatter(output, input):
+            return output
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
@@ -1315,6 +1317,24 @@ class GroupCoordinator:
             return
         else:
             reg_reduce_scatter_tensor(output, input, group_name=self.unique_name)
+
+    def _maybe_custom_reduce_scatter(
+        self, output: torch.Tensor, input: torch.Tensor
+    ) -> bool:
+        if _is_cpu or is_hip() or not envs.SGLANG_ENABLE_CUSTOM_REDUCE_SCATTER.get():
+            return False
+        ca_comm = self.ca_comm
+        if (
+            ca_comm is None
+            or getattr(ca_comm, "disabled", True)
+            or not hasattr(ca_comm, "should_custom_rs")
+            or not hasattr(ca_comm, "custom_reduce_scatter")
+        ):
+            return False
+        if not ca_comm.should_custom_rs(input, output):
+            return False
+        ca_comm.custom_reduce_scatter(input, output)
+        return True
 
     def _has_aiter_custom_reduce_scatter(self) -> bool:
         ca_comm = self.ca_comm
