@@ -201,5 +201,59 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
 
 
+# -------------------------------------------------------------------------
+# Z-Image -- packed-stride QK RMSNorm+RoPE in one launch
+# -------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_zimage_qknorm_rope_fuses_the_packed_stride_bit_exactly():
+    """Fold the native norm and the FlashInfer rotation into one pass over the
+    packed projection views without changing a single bit."""
+    from sglang.kernels.ops.diffusion import (
+        can_use_zimage_strided_qknorm_rope,
+        zimage_strided_qknorm_rope,
+    )
+    from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
+    from sglang.multimodal_gen.runtime.models.dits.zimage import (
+        ZImageRMSNorm,
+        zimage_native_qk_rmsnorm,
+    )
+
+    heads, head_dim, seq = 30, 128, 512
+    torch.manual_seed(7)
+    packed = torch.randn(1, seq, 3 * heads * head_dim, device="cuda").to(torch.bfloat16)
+    query = packed[:, :, : heads * head_dim].view(1, seq, heads, head_dim)
+    key = packed[:, :, heads * head_dim : 2 * heads * head_dim].view(
+        1, seq, heads, head_dim
+    )
+    norm_q = ZImageRMSNorm(head_dim, eps=1e-5).to(device="cuda", dtype=torch.bfloat16)
+    norm_k = ZImageRMSNorm(head_dim, eps=1e-5).to(device="cuda", dtype=torch.bfloat16)
+    norm_q.weight.copy_(torch.randn_like(norm_q.weight))
+    norm_k.weight.copy_(torch.randn_like(norm_k.weight))
+    angles = torch.randn(seq, head_dim // 2, device="cuda")
+    cache = torch.cat([angles.cos(), angles.sin()], dim=-1).contiguous()
+
+    if not can_use_zimage_strided_qknorm_rope(
+        query, key, norm_q.weight, norm_k.weight, cache
+    ):
+        pytest.skip("fused Z-Image QK norm+RoPE not available on this device")
+    got_q, got_k = zimage_strided_qknorm_rope(
+        query, key, norm_q.weight, norm_k.weight, cache, norm_q.variance_epsilon
+    )
+
+    rotary = RotaryEmbedding(
+        head_size=head_dim,
+        rotary_dim=head_dim,
+        is_neox_style=False,
+        use_precomputed_cache=False,
+    ).cuda()
+    normed_q, normed_k = zimage_native_qk_rmsnorm(query, key, norm_q, norm_k, head_dim)
+    expected_q, expected_k = rotary(query=normed_q, key=normed_k, cos_sin_cache=cache)
+    assert torch.equal(got_q, expected_q)
+    assert torch.equal(got_k, expected_k)
+    assert got_q.is_contiguous() and got_k.is_contiguous()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
