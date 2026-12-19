@@ -29,6 +29,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (  # n
     _build_cycle_state_block_table,
     _loc_pad_value,
 )
+from sglang.srt.hardware_backend.npu.dsv4 import fused_ops
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (  # noqa: E402
     NPUDSV4KVLayout,
 )
@@ -497,7 +498,132 @@ class TestIsDsparkDraftBlock(CustomTestCase):
         )
 
 
+class TestDsv41FusedOp(CustomTestCase):
+    def test_generation_and_optional_wheel(self):
+        resolve = fused_ops.get_dsv41_fused_op
+        self.addCleanup(resolve.cache_clear)
+        operator = MagicMock()
+        cases = [
+            ("cpu", False, "", operator, True, None),
+            ("npu", False, "Ascend910B2", operator, True, None),
+            ("npu", False, "Ascend910_9362", operator, True, operator),
+            ("npu", True, "Ascend950", operator, True, operator),
+            ("npu", True, "Ascend950", operator, False, None),
+            ("npu", True, "Ascend950", None, True, None),
+        ]
+        for device, arch35, soc, exported, supported, expected in cases:
+            resolve.cache_clear()
+            module = SimpleNamespace()
+            if exported is not None:
+                module.build_draft_window = exported
+            with (
+                self.subTest(device=device, soc=soc, supported=supported),
+                patch.object(fused_ops, "is_npu_arch35", return_value=arch35),
+                patch.object(fused_ops, "is_npu_arch22", return_value=not arch35),
+                patch.object(torch, "npu", create=True) as npu,
+                patch.object(fused_ops, "import_module", return_value=module),
+                patch.object(fused_ops, "is_npu_op_supported", return_value=supported),
+            ):
+                npu.get_device_name.return_value = soc
+                self.assertIs(
+                    resolve(device, "speculative", "build_draft_window"), expected
+                )
+
+    def test_missing_dependency_is_not_an_old_wheel(self):
+        resolve = fused_ops.get_dsv41_fused_op
+        resolve.cache_clear()
+        self.addCleanup(resolve.cache_clear)
+        with (
+            patch.object(fused_ops, "is_npu_arch35", return_value=True),
+            patch.object(fused_ops, "import_module") as load,
+        ):
+            load.side_effect = ModuleNotFoundError(name="triton")
+            with self.assertRaises(ModuleNotFoundError):
+                resolve("npu", "speculative", "build_draft_window")
+            load.side_effect = ModuleNotFoundError(
+                name="sgl_kernel_npu.operators.speculative"
+            )
+            self.assertIsNone(resolve("npu", "speculative", "build_draft_window"))
+
+
 class TestInitDsparkSparseMetadata(CustomTestCase):
+    def test_fused_window_is_shared_by_eager_and_replay(self):
+        backend = _methods_backend(
+            _is_dspark_draft_worker=True, _dsv4_is_v41_model=True
+        )
+        prefix = torch.tensor([0, 5], dtype=torch.int64)
+        with patch.object(dsv4, "get_dsv41_fused_op", return_value=None):
+            expected = backend._build_dspark_sparse_metadata(
+                seq_lens=prefix, block_size=2
+            )
+        window = MagicMock(return_value=expected)
+        batch = _fb(
+            spec_info=SimpleNamespace(draft_token_num=2),
+            seq_lens=prefix,
+            out_cache_loc=torch.zeros(6, dtype=torch.int64),
+        )
+        backend._is_dspark_draft_block = MagicMock(return_value=True)
+        with patch.object(dsv4, "get_dsv41_fused_op", return_value=window):
+            backend._init_dspark_sparse_metadata(batch)
+            window.assert_called_once_with(prefix, 4, 2)
+            fm = _fm(backend)
+            indices = fm.ori_sparse_indices
+            lengths = fm.ori_topk_length
+            self.assertEqual(lengths[:, 0].tolist(), [0, 0, 6, 6, 0, 0])
+            self.assertTrue(indices[4:].eq(-1).all())
+            ctx = SimpleNamespace(
+                fm=fm,
+                graph_mode=ForwardMode.TARGET_VERIFY,
+                is_idle_replay=False,
+                live_seq_lens=prefix,
+                raw_bs=2,
+                tokens_per_bs=2,
+            )
+            backend._refresh_graph_dspark_sparse_metadata(ctx)
+            self.assertEqual(window.call_count, 2)
+            self.assertIs(indices, fm.ori_sparse_indices)
+            self.assertIs(lengths, fm.ori_topk_length)
+            torch.testing.assert_close(indices[:4, 0], expected[0])
+            self.assertTrue(indices[4:, :, 0].eq(0).all())
+            self.assertTrue(indices[4:, :, 1:].eq(-1).all())
+            ctx.is_idle_replay = True
+            backend._refresh_graph_dspark_sparse_metadata(ctx)
+            self.assertEqual(window.call_count, 2)
+            self.assertTrue(lengths.eq(0).all())
+
+    def test_window_falls_back_before_resolving_the_op(self):
+        prefix = torch.tensor([0, 5], dtype=torch.int32)
+        for worker, v41, size, lengths in (
+            (False, True, 4, prefix),
+            (True, False, 4, prefix),
+            (True, True, 511, prefix),
+            (True, True, 4, prefix.float()),
+            (True, True, 4, torch.tensor([0, 7, 5, 7])[::2]),
+        ):
+            backend = _methods_backend(
+                _is_dspark_draft_worker=worker,
+                _dsv4_is_v41_model=v41,
+                _dsv4_sliding_window_size=size,
+            )
+            with patch.object(dsv4, "get_dsv41_fused_op") as resolve:
+                positions, actual = backend._build_dspark_sparse_metadata(
+                    seq_lens=lengths, block_size=2
+                )
+            resolve.assert_not_called()
+            self.assertEqual(positions[0, :3].tolist(), [0, 1, -1])
+            self.assertEqual(
+                actual.tolist(), [0, 0, min(size, 5) + 2, min(size, 5) + 2]
+            )
+
+    def test_fused_window_failure_is_not_silently_retried(self):
+        backend = _methods_backend(
+            _is_dspark_draft_worker=True, _dsv4_is_v41_model=True
+        )
+        with patch.object(dsv4, "get_dsv41_fused_op") as resolve:
+            resolve.return_value.side_effect = RuntimeError("draft kernel failure")
+            with self.assertRaisesRegex(RuntimeError, "draft kernel failure"):
+                backend._build_dspark_sparse_metadata(seq_lens=_i32([3]), block_size=2)
+
     def test_non_dspark_sets_defaults(self):
         backend = _methods_backend()
         backend._is_dspark_draft_block = MagicMock(return_value=False)
