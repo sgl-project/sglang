@@ -499,6 +499,9 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
     supports_media_prefix = False
+    # Whether every write into a newly allocated KV slot is ordered behind the
+    # forward stream; release then frees a slot the in-flight forward still writes.
+    fences_loads_behind_forward = True
 
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache

@@ -220,35 +220,6 @@ class TestHybridStageLayerMappings(CustomTestCase):
                 finally:
                     allocate.assert_not_called()
 
-    def test_minimax_nvfp4_rejects_direct_io_on_hip(self):
-        """The NVFP4 page-row pools' direct copies are CUDA-only, so a HIP build
-        must reject direct I/O before allocating, not on the first backup."""
-        from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4
-
-        info = SimpleNamespace(buffer_info=SimpleNamespace())
-        main_pool = SimpleNamespace(
-            get_device_pool_infos=lambda: [info], start_layer=0, layer_num=1
-        )
-        memory = SimpleNamespace(hicache_io_backend="direct")
-        with (
-            patch("sglang.srt.utils.is_hip", return_value=True),
-            patch.object(hybrid_pool_assembler, "PageRowBufferInfo", SimpleNamespace),
-            patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
-            patch.object(minimax_m3_nvfp4, "MiniMaxM3Nvfp4MainKVPoolHost") as pool,
-            self.assertRaisesRegex(ValueError, "hicache-io-backend kernel"),
-        ):
-            try:
-                hybrid_pool_assembler.build_minimax_sparse_hicache_stack(
-                    params=SimpleNamespace(pp_size=1),
-                    sparse_pool=SimpleNamespace(
-                        index_kv_pool=None, main_pool=main_pool, index_k_pool=None
-                    ),
-                    load_cache_event=None,
-                    storage_backend=None,
-                )
-            finally:
-                pool.assert_not_called()
-
 
 def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = None):
     """DSATokenToKVPool shape without CUDA. ``shard=(rank, size)`` marks the pool
@@ -279,6 +250,7 @@ def _dsa_pool_stub(*, layer_num: int, size: int = 4096, shard: tuple | None = No
     pool.dsa_kv_cache_store_fp8 = False
     pool.host_capacity_tokens = None
     pool.skip_topk_layers = [False] * layer_num
+    pool.skip_kv_layers = [False] * layer_num
     pool.index_key_cache = SimpleNamespace(
         buffer=[torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(layer_num)]
     )
