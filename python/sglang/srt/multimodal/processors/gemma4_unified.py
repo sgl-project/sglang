@@ -27,6 +27,10 @@ class Gemma4UnifiedSGLangProcessor(Gemma4SGLangProcessor):
     """
 
     models = [Gemma4UnifiedForConditionalGeneration]
+    # The encoder-free image path has not been checked against full
+    # preprocessing with model-dtype pixels or preprocess-cache artifacts.
+    pixel_values_in_model_dtype = False
+    supports_image_artifacts = False
 
     def _get_audio_pad_multiple(self) -> int:
         fe = getattr(self._processor, "feature_extractor", None)

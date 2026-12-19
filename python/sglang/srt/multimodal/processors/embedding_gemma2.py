@@ -97,6 +97,9 @@ class EmbeddingGemma2SGLangProcessor(Gemma4SGLangProcessor):
     gpu_image_decode = "nvjpeg_fancy"
     # nvImageCodec decoding ignores EXIF orientation; the PIL path must match.
     apply_exif_orientation = False
+    # Its prompt checks (_resolve_prompt) run in load_mm_data, which the
+    # preprocess-cache image path of Gemma4SGLangProcessor never reaches.
+    supports_image_artifacts = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
