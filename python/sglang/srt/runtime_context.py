@@ -2147,6 +2147,14 @@ def process_model_config():
     return model_config_of(get_server_args())
 
 
+def requested_model_path(*, is_draft_model: bool) -> str:
+    """Return the launch path before ModelScope or GGUF resolution localizes it."""
+    args = get_server_args()
+    if is_draft_model and args.speculative_draft_model_path is not None:
+        return args.speculative_draft_model_path
+    return args.model_path
+
+
 def published_quantization() -> Optional[str]:
     """The launch's resolved quantization method, independent of model scope.
     Unlike ``get_model().quantization``, this never answers for a draft."""
