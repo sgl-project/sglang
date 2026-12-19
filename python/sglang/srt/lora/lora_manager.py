@@ -1083,7 +1083,7 @@ class LoRAManager:
         for layer_id, layer in enumerate(lora_adapter.layers):
             if not self.shared_experts.for_layer(layer_id).num_fused_shared_experts:
                 continue
-            if any(".shared_experts." in name for name in layer.weights):
+            if any(re.search(r"\.shared_experts?\.", name) for name in layer.weights):
                 raise ValueError(
                     f"LoRA adapter '{lora_ref.lora_name}' targets shared experts "
                     f"fused with routed experts in layer {layer_id}. "

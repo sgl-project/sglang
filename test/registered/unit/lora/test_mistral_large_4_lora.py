@@ -427,8 +427,8 @@ class TestMistralLarge4LoRA(CustomTestCase):
             target_modules=r"^model\.layers\.\d+\.mlp\.[^.]+\.down_proj$",
         )
 
-        def load(layer):
-            prefix = f"model.layers.{layer}.mlp.shared_experts.down_proj."
+        def load(layer, module):
+            prefix = f"model.layers.{layer}.mlp.{module}.down_proj."
             return mgr.load_lora_adapter_from_tensors(
                 ref,
                 {
@@ -438,13 +438,15 @@ class TestMistralLarge4LoRA(CustomTestCase):
                 config,
             )
 
-        result = load(1)
-        self.assertFalse(result.success)
-        self.assertIn("--disable-shared-experts-fusion", result.error_message)
-        self.assertFalse(mgr.configs)
-        self.assertFalse(mgr.loras)
-        self.assertFalse(mgr.lora_refs)
-        self.assertTrue(load(2).success)
+        for module in ("shared_experts", "shared_expert"):
+            with self.subTest(module=module):
+                result = load(1, module)
+                self.assertFalse(result.success)
+                self.assertIn("--disable-shared-experts-fusion", result.error_message)
+                self.assertFalse(mgr.configs)
+                self.assertFalse(mgr.loras)
+                self.assertFalse(mgr.lora_refs)
+        self.assertTrue(load(2, "shared_experts").success)
 
     def test_failed_adapter_initialization_drops_config_on_retry(self):
         mgr = _manager()
