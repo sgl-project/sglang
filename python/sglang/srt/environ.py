@@ -1500,6 +1500,17 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Expert offload (paged experts) on Ascend NPU; requires --enable-paged-experts.
+    # Expert predictor: next_layer (router lookahead), route_history, or none (on-demand).
+    SGLANG_NPU_OFFLOAD_PREDICTOR = EnvStr("next_layer")
+    # Staging device slots per MoE layer; 0 sizes it to max(2, top_k).
+    SGLANG_NPU_OFFLOAD_STAGING_SLOTS = EnvInt(0)
+    # Cap on prefetched expert pages per layer per step; 0 means the staging slot count.
+    SGLANG_NPU_OFFLOAD_PREFETCH_MAX = EnvInt(0)
+    # Sample every N compute waits for the exposed-wait timing; no sync outside samples.
+    SGLANG_NPU_OFFLOAD_WAIT_SAMPLE = EnvInt(64)
+    # Hard device-memory budget (GiB) for all MoE layers' paged tables; 0 disables the cap.
+    SGLANG_NPU_OFFLOAD_DEVICE_BUDGET_GB = EnvFloat(0.0)
 
     # ===================================================================
     # MUSA

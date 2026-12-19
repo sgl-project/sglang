@@ -402,6 +402,107 @@ K = 63 of 128 experts (208 tok/s), `--context-length 16384` K = 86 (231 tok/s) a
 `--max-total-tokens 10240` K = 92 (233 tok/s). Decode speed on this model is flat from K ≈ 88 up
 and falls below it.
 
+## Ascend NPU
+
+On Ascend NPU (Atlas 800T A2/A3, `torch_npu`), Paged Experts uses the expert-offload
+implementation in `python/sglang/srt/layers/moe/expert_offload/` instead of the GPU one.
+The same `--enable-paged-experts` flag enables it. Expert weights stay in pinned host memory;
+each MoE layer owns a fixed device slot table with `K` resident slots and `S` staging slots,
+so the layer's device footprint never exceeds `(K + S) × per-expert bytes`.
+
+Platform: Ascend NPU, unquantized BF16/FP16 experts without expert bias, matching the
+`sgl-kernel-npu` version the SGLang checkout requires.
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-30B-A3B \
+  --enable-paged-experts \
+  --paged-experts-num-resident 16
+```
+
+### How a step runs
+
+1. The distinct experts a step routes to are sorted and split into waves of at most
+   `min(K, S)` experts, independent of what the cache currently holds; warm pages are
+   protected from eviction until their wave. Outputs are therefore bitwise identical
+   across prefetch settings. The limit keeps every miss of a wave inside the staging slots.
+2. Each wave pins its experts, evicts least-recently-used residents outside the wave, copies
+   missing pages host-to-device (H2D) into staging slots, and promotes them to resident slots
+   with device-to-device (D2D) copies. Transfers run on dedicated H2D and D2D streams.
+3. Routing is remapped to the wave's device slots and the grouped matmul runs over the slot
+   table. The compute stream waits on each slot's transfer event (no host sync); the routing
+   kernel is enqueued before the wait so it overlaps the transfer.
+4. Before the wave's transfers are planned, the next MoE layer's router gate is projected
+   on the current hidden states and its logits are copied to pinned host memory; softmax,
+   top-k and ranking run on the host once the routed ids arrive. After the wave finishes,
+   the next layer's cache prefetches up to `SGLANG_NPU_OFFLOAD_PREFETCH_MAX` predicted
+   experts into its staging slots. Prefetch never evicts a resident slot and reuses only
+   staging slots, so a wrong prediction cannot disturb current compute; prefetched pages
+   that a demand miss evicts count as useless prefetches.
+
+Events are pooled per slot and reused only after `query()` reports completion; a stream that
+writes a slot first waits on the slot's previous event, and `close()` releases the streams.
+The compute stream waits only on transfer events; the host reads routed ids and predicted
+ids once per layer.
+
+Loading a model moves no expert weights to the device. A fresh cache counts experts `0..K-1`
+as resident and copies their pages at each layer's first step, once the checkpoint has filled
+host memory. A weight reload runs the post-load hook again without staging the expert weights
+on the device.
+
+### Configuration
+
+- **`--paged-experts-num-resident K|auto`**: resident experts per MoE layer. On NPU, `auto`
+  (the default) uses the router's `top_k`, unless a device budget is set.
+- **`SGLANG_NPU_OFFLOAD_DEVICE_BUDGET_GB`**: hard device-memory budget in GiB for all MoE
+  layers' paged tables; `0` (default) disables the cap. With a budget, layers are sized
+  through the device-budget policy (equal share by default); the staging slots are deducted
+  from the budget first.
+- **`SGLANG_NPU_OFFLOAD_STAGING_SLOTS`**: staging slots per layer; `0` (default) uses
+  `max(2, top_k)`.
+- **`SGLANG_NPU_OFFLOAD_PREFETCH_MAX`**: maximum prefetched pages per layer per step; `0`
+  (default) uses the staging slot count.
+- **`SGLANG_NPU_OFFLOAD_PREDICTOR`**: `next_layer` (default, router lookahead),
+  `route_history` (predict the next layer uses this layer's experts), or `none` (pure
+  on-demand paging, the baseline).
+- **`SGLANG_NPU_OFFLOAD_WAIT_SAMPLE`**: record timing for every Nth compute wait (default
+  `64`); timing reads happen once the event completes and never synchronize the device.
+
+NPU graph capture is skipped when expert offload is enabled: slot plans and predictions are
+planned on the host every step, so captured graphs cannot replay them.
+
+The process-wide `ExpertOffloadManager` (`get_offload_manager()`) owns the layers, gate
+weights, predictor and aggregated metrics. `snapshot()` reports per layer and totals:
+cache hit rate, prefetch accuracy, demand/prefetch H2D bytes, D2D bytes, useless prefetches,
+sampled exposed wait time (sum and mean per sampled wait), wait calls, and device bytes.
+
+### Multi-device budget extension
+
+`budget.py` defines the extension interface for coordinating cache budgets across devices by
+expert heat and device load:
+
+- `BudgetRequest` carries a device's layer count, per-page bytes, staging slots, total budget,
+  layer heat and load;
+- `DeviceBudgetPolicy.allocate(request)` returns per-layer resident slot counts; `EqualShareBudget`
+  and `HeatWeightedBudget` ship as implementations;
+- `MultiDeviceCoordinator.register(device, callback)` and
+  `rebalance(requests, heat_by_device, load_by_device)` recompute allocations and invoke
+  callbacks only for devices whose allocation changed.
+
+`ExpertOffloadManager.allocate_budget()` and `rebalance_budgets()` expose the coordinator.
+Sizing at model load is static; dynamic rebalancing is opt-in, and a deployment that changes
+slot counts of a materialized layer implements the callback.
+
+### Measurements
+
+On a 2-layer MoE stack (16 experts, top-2, K = 2, S = 2, BF16/FP16, Atlas 800T A2), all
+outputs match the dense reference and the pure on-demand baseline (`predictor=none`) within
+FP16 rounding; the `next_layer` predictor reaches the next layer's routing exactly on this
+stack (prefetch accuracy 1.0), turns those demand misses into staged hits, and lowers the
+next layer's demand H2D traffic at equal capacity. The unit tests cover LRU eviction,
+staging-slot reuse, wave splitting, prefetch accounting, budget policies and event/stream
+ordering without a device.
+
 ## Correctness
 
 Prompt and greedy decode logprobs are compared with the unpaged server under

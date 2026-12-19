@@ -555,6 +555,16 @@ def capture_prefill_graph(
             capture_time=capture_time,
         )
 
+    # Offloaded experts plan slots and transfer events on the host each step, so a
+    # captured graph cannot replay them.
+    if get_exec().moe.enable_paged_experts and current_platform.is_npu():
+        logger.info(
+            "Disable prefill NPU graph because paged expert offload is enabled."
+        )
+        if not model_runner.is_draft_worker:
+            return result(eager_runner)
+        return result(None)
+
     # CPU prefill graph capture is owned by CPUGraphRunner; keep the shared
     # setup path eager for unsupported CPU configurations.
     if getattr(model_runner, "device", None) == "cpu":
@@ -823,6 +833,12 @@ def capture_decode_graph(
         memory_usage_gb=0,
         capture_time=0,
     )
+
+    # Offloaded experts plan slots and transfer events on the host each step, so a
+    # captured graph cannot replay them.
+    if get_exec().moe.enable_paged_experts and current_platform.is_npu():
+        logger.info("Disable decode NPU graph because paged expert offload is enabled.")
+        return no_capture
 
     # A PD prefill server never replays the target-verify graph, and its pool
     # is built without the spec-verify scratch the capture would need.

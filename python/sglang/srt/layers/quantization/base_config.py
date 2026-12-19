@@ -24,6 +24,10 @@ if TYPE_CHECKING:
 class QuantizeMethodBase(ABC):
     """Base class for different quantized methods."""
 
+    # Whether the loader stages the module on the target device around its post-load
+    # hooks (process_weights_after_loading, restore_weights_before_loading).
+    post_load_device_staging: bool = True
+
     def create_weights(
         self, layer: torch.nn.Module, *weight_args, **extra_weight_attrs
     ):

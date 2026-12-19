@@ -169,6 +169,16 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
         yield module
         return
 
+    quant_method = getattr(module, "quant_method", None)
+    if (
+        isinstance(quant_method, QuantizeMethodBase)
+        and not quant_method.post_load_device_staging
+    ):
+        # The method opted out: its hooks read the weights where they live, and staging
+        # the module on the device and back would only cost bandwidth.
+        yield module
+        return
+
     with stage_module_for_post_load(
         module,
         target_device,

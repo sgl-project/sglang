@@ -610,11 +610,20 @@ class FusedMoE(torch.nn.Module):
                     self.use_deep_gemm,
                 )
             if get_exec().moe.enable_paged_experts:
-                from sglang.srt.layers.moe.paged_experts import make_for_layer
+                if _is_npu:
+                    from sglang.srt.layers.moe.expert_offload.npu_method import (
+                        make_for_layer,
+                    )
 
-                self.quant_method = make_for_layer(
-                    layer=self, base_method=self.quant_method
-                )
+                    self.quant_method = make_for_layer(
+                        layer=self, base_method=self.quant_method
+                    )
+                else:
+                    from sglang.srt.layers.moe.paged_experts import make_for_layer
+
+                    self.quant_method = make_for_layer(
+                        layer=self, base_method=self.quant_method
+                    )
         # flashinfer_trtllm pads intermediate_size to a multiple of 128 here, except
         # NVFP4 which aligns it in create_weights
         if (
