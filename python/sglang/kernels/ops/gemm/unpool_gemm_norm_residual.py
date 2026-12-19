@@ -13,7 +13,9 @@ import triton.language as tl
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import bf16_splitk_gemm_partials
 
 
-@triton.jit
+# Prefill meets every row count: M is a run-time argument,
+# and Triton does not key variants on it (a plain int is keyed on 1 and on multiples of 16).
+@triton.jit(do_not_specialize=["M"])
 def _unpool_reduce_boundary(
     PARTIAL,
     STREAM,
@@ -23,7 +25,7 @@ def _unpool_reduce_boundary(
     PRE_WEIGHT,
     ALPHA,
     BETA,
-    M: tl.constexpr,
+    M,
     H: tl.constexpr,
     SK: tl.constexpr,
     POST_EPS: tl.constexpr,

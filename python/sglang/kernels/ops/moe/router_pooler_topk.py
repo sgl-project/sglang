@@ -49,7 +49,7 @@ def _reduce_route(
     BIAS,
     SCORES,
     IDS,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     SK: tl.constexpr,
     MULT: tl.constexpr,
@@ -86,7 +86,9 @@ def _reduce_route(
     tl.store(IDS + m * 8 + ks, selected_ids)
 
 
-@triton.jit
+# Prefill meets every row count: M is a run-time argument,
+# and Triton does not key variants on it (a plain int is keyed on 1 and on multiples of 16).
+@triton.jit(do_not_specialize=["M"])
 def _route_preproject_epilogue(
     RP,
     DP,
@@ -97,7 +99,7 @@ def _route_preproject_epilogue(
     Y,
     Q,
     QS,
-    M: tl.constexpr,
+    M,
     DN: tl.constexpr,
     DS: tl.constexpr,
     RS: tl.constexpr,
@@ -135,7 +137,8 @@ def _route_preproject_epilogue(
             )
 
 
-@triton.jit
+# M as in _route_preproject_epilogue: a run-time argument Triton does not key variants on.
+@triton.jit(do_not_specialize=["M"])
 def _joint_epilogue(
     P,
     BIAS,
@@ -147,7 +150,7 @@ def _joint_epilogue(
     QS,
     XS,
     WS,
-    M: tl.constexpr,
+    M,
     SK: tl.constexpr,
     MULT: tl.constexpr,
     SCALE: tl.constexpr,
