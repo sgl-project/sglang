@@ -113,6 +113,14 @@ class BatchStreamRecorder:
             i for i, curve in enumerate(self.curves) if curve.first_token_time is None
         ]
 
+    def unfinished_indices(self) -> List[int]:
+        """Requests that started but never sent a terminal finish_reason."""
+        return [
+            i
+            for i, curve in enumerate(self.curves)
+            if curve.first_token_time is not None and curve.finish_type is None
+        ]
+
     @property
     def all_started_time(self) -> Optional[float]:
         """When the last request produced its first token; None before then."""
