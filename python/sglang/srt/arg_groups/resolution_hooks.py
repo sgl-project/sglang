@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, FrozenSet, List
 _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
     {
         "validate_removed_options",
+        "normalize_speculative_algorithm",
         "handle_mega_moe",
         "validate_rust_server_unsupported_args",
         "handle_admin_api_key_env",
