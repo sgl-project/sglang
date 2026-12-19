@@ -1368,6 +1368,51 @@ class TestPrepareServerArgs(CustomTestCase):
                 False,
             )
 
+    def test_joined_config_loads_local_settings(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as config:
+            config.write("model-path: dummy\nmax-running-requests: 7\n")
+            config.flush()
+            for cli in (["--config", config.name], [f"--config={config.name}"]):
+                with self.subTest(cli=cli):
+                    result = server_args_module.prepare_server_args(
+                        [*cli, "--model-path", "dummy"]
+                    )
+                    self.assertEqual(result.model_path, "dummy")
+                    self.assertEqual(result.max_running_requests, 7)
+
+    def test_joined_config_cli_precedence(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as config:
+            config.write("model-path: dummy\nmax-running-requests: 7\n")
+            config.flush()
+            for override in (
+                ["--max-running-requests", "9"],
+                ["--max-running-requests=9"],
+            ):
+                for before in (False, True):
+                    config_args = [f"--config={config.name}"]
+                    args = override + config_args if before else config_args + override
+                    with self.subTest(args=args):
+                        result = server_args_module.prepare_server_args(
+                            [*args, "--model-path", "dummy"]
+                        )
+                        self.assertEqual(result.max_running_requests, 9)
+
+    def test_joined_config_rejects_duplicate_and_empty_paths(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as config:
+            config.write("model-path: dummy\n")
+            config.flush()
+            joined = [f"--config={config.name}"]
+            separated = ["--config", config.name]
+            parser = server_args_module.argparse.ArgumentParser()
+            ServerArgs.add_cli_args(parser)
+            merger = ConfigArgumentMerger(parser)
+            for flags in (joined + joined, separated + joined, joined + separated):
+                with self.subTest(flags=flags):
+                    with self.assertRaisesRegex(ValueError, "Multiple config files"):
+                        merger.merge_config_with_args(flags)
+            with self.assertRaisesRegex(ValueError, "No config file"):
+                merger.merge_config_with_args(["--config="])
+
     def test_config_nested_dict_args_are_json(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
             f.write("mm-process-config:\n  image:\n    resize: 128\n")
