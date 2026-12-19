@@ -1709,6 +1709,16 @@ class EmbeddingResponse(BaseModel):
     usage: Optional[UsageInfo] = None
 
 
+def _validate_label_token_id(value: Any) -> Any:
+    # Reject booleans before int coercion makes them indistinguishable from IDs 0 and 1.
+    if isinstance(value, bool):
+        raise ValueError("label_token_ids must not contain booleans")
+    return value
+
+
+LabelTokenId = Annotated[int, BeforeValidator(_validate_label_token_id)]
+
+
 class ScoringRequest(BaseModel):
     query: Optional[Union[str, List[int]]] = (
         None  # Query text or pre-tokenized token IDs
@@ -1726,7 +1736,7 @@ class ScoringRequest(BaseModel):
     item_embed_overrides: Optional[List[Optional[List[List[float]]]]] = (
         None  # [num_items][num_item_embed_overrides][hidden_size]
     )
-    label_token_ids: Optional[Union[List[int], List[List[int]]]] = (
+    label_token_ids: Optional[Union[List[LabelTokenId], List[List[LabelTokenId]]]] = (
         None  # shared candidates or one candidate list per item
     )
     apply_softmax: bool = False
