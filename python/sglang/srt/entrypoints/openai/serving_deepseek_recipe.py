@@ -423,6 +423,17 @@ class DeepSeekRecipeChatEncodingAdapter:
             if request.continue_final_message
             else None
         )
+        parse_tool_calls = (
+            request.task is None and self._hooks.tool_call_parsing_active(request)
+        )
+        callable_names = None
+        if parse_tool_calls:
+            tools = (
+                (request.tools or [])
+                if request._drops_unlisted_tool_calls
+                else self._hooks.effective_tools(request)
+            )
+            callable_names = _callable_names(tools, request.tool_choice)
         return DeepSeekRecipeOutputParser(
             self.deepseek_recipe,
             thinking_stage=self.deepseek_recipe.parse_start(
@@ -430,18 +441,13 @@ class DeepSeekRecipeChatEncodingAdapter:
                 task=request.task,
                 continued=continued,
             ),
-            parse_tool_calls=request.task is None
-            and self._hooks.tool_call_parsing_active(request),
+            parse_tool_calls=parse_tool_calls,
             parse_json_output=response_format is not None
             and response_format.type in JSON_RESPONSE_FORMATS,
             separate_reasoning=self._separate_reasoning and request.separate_reasoning,
             stream_reasoning=request.stream_reasoning,
             stop=_stop_strings(request.stop),
-            callable_names=(
-                _native_callable_names(request.tools or [], request.tool_choice)
-                if request._drops_unlisted_tool_calls
-                else None
-            ),
+            callable_names=callable_names,
         )
 
     def _new_responses_parser(
@@ -462,9 +468,7 @@ class DeepSeekRecipeChatEncodingAdapter:
             separate_reasoning=separate_reasoning,
             stop=_stop_strings(request.stop),
             callable_names=(
-                _native_callable_names(
-                    request._tool_state.chat_tools, request.tool_choice
-                )
+                _callable_names(request._tool_state.chat_tools, request.tool_choice)
                 if native
                 else None
             ),
@@ -532,12 +536,9 @@ def _stop_strings(stop: Union[str, list[str], None]) -> list[str]:
     return [stop] if isinstance(stop, str) else stop or []
 
 
-def _native_callable_names(
-    tools: list[Tool], tool_choice: Any
-) -> Optional[frozenset[str]]:
-    """The names of `tools`, all that a natively rendered prompt shows the model;
-    None when calls to other tools are returned. `none`, which a request with no
-    loaded tool resolves to, allows no call at all."""
+def _callable_names(tools: list[Tool], tool_choice: Any) -> Optional[frozenset[str]]:
+    """The names the parser may return, or None to forward unknown calls.
+    `none`, which a request with no loaded tool resolves to, allows no call."""
     if tool_choice == "none" or not tools:
         return frozenset()
     if envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
