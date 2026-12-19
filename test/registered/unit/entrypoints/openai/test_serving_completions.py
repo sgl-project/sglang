@@ -378,6 +378,75 @@ class ServingCompletionTestCase(unittest.TestCase):
                 for choice in choices[1:]:
                     self.assertNotIn("prompt_token_ids", choice)
 
+    def test_streaming_token_ids_bounds_aliased_cumulative_list_by_completion_tokens(
+        self,
+    ):
+        req = CompletionRequest(
+            model="x",
+            prompt="Hi",
+            max_tokens=10,
+            stream=True,
+            return_token_ids=True,
+        )
+        adapted_request, _ = self.sc._convert_to_internal_request(req)
+        shared_output_ids = [5, 6, 7]
+        chunks = [
+            {
+                "text": "a",
+                "output_ids": shared_output_ids,
+                "prompt_token_ids": [1, 2],
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 2,
+                    "completion_tokens": 1,
+                    "finish_reason": None,
+                },
+                "index": 0,
+            },
+            {
+                "text": "abc",
+                "output_ids": shared_output_ids,
+                "prompt_token_ids": [1, 2],
+                "meta_info": {
+                    "id": "cmpl-test",
+                    "prompt_tokens": 2,
+                    "completion_tokens": 3,
+                    "finish_reason": {"type": "stop"},
+                },
+                "index": 0,
+            },
+        ]
+
+        async def _mock_generate(*args, **kwargs):
+            for chunk in chunks:
+                yield chunk
+
+        self.sc.tokenizer_manager.generate_request = _mock_generate
+
+        async def run_stream():
+            return [
+                chunk
+                async for chunk in self.sc._generate_completion_stream(
+                    adapted_request, req, self.fastapi_request
+                )
+            ]
+
+        with get_context().override_server_args(
+            stream_response_default_include_usage=False,
+            incremental_streaming_output=False,
+        ):
+            raw_chunks = get_or_create_event_loop().run_until_complete(run_stream())
+
+        choices = []
+        for raw in raw_chunks:
+            if not raw.startswith("data: ") or raw.strip() == "data: [DONE]":
+                continue
+            data = json.loads(raw[len("data: ") :])
+            choices.extend(data.get("choices", []))
+
+        self.assertEqual([c["text"] for c in choices], ["a", "bc"])
+        self.assertEqual([c["token_ids"] for c in choices], [[5], [6, 7]])
+
     def test_non_streaming_cached_tokens_details_emits_sglext(self):
         """Test that non-streaming completion responses emit cached token details in sglext."""
 
