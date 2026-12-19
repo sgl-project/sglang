@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.moe import MoeRunnerConfig
+from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4_moe
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
@@ -66,6 +67,26 @@ def test_apply_weights_forwards_swiglu_limit_when_clamped(monkeypatch):
 
     assert result == "ran"
     assert store["quant_info"].swiglu_limit == 7.0
+
+
+@pytest.mark.parametrize("a8w4", [None, "1"])
+def test_situ_is_refused_at_load_on_gfx942(monkeypatch, a8w4):
+    # gfx942 runs Quark MXFP4 MoE as W4A16, whose activation is plain SwiGLU.
+    monkeypatch.setattr(quark_w4a4_mxfp4_moe, "_use_triton_w4a16", True)
+    if a8w4 is None:
+        monkeypatch.delenv("AITER_SITUV2_A8W4", raising=False)
+    else:
+        monkeypatch.setenv("AITER_SITUV2_A8W4", a8w4)
+    monkeypatch.setitem(
+        sys.modules,
+        "triton_kernels.matmul",
+        SimpleNamespace(FlexCtx=None, PrecisionConfig=None),
+    )
+    scheme = _make_scheme()
+    scheme.moe_runner_config = MoeRunnerConfig(activation="situ")
+
+    with pytest.raises(AssertionError, match="only supports silu, got situ"):
+        scheme.process_weights_after_loading(_fake_layer())
 
 
 class TestOnlineWeightLoader(CustomTestCase):
