@@ -1001,35 +1001,209 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_queue.put((expanded, tokens, ready, session_id))
         return True
 
-    def offload_thread_func(self) -> None:
+    def _take_offload_batch(self):
+        first = getattr(self, "_next_offload_task", None)
+        if first is not None:
+            self._next_offload_task = None
+        else:
+            first = self.offload_queue.get()
+        if first is None:
+            return [], True
+
+        try:
+            task = self.offload_queue.get_nowait()
+        except Empty:
+            return [first], False
+        if task is None:
+            return [first], True
+
+        pools = getattr(self, "pools", None) or {}
+
+        def task_slices(item) -> int:
+            return sum(
+                len(t.keys) * (len(getattr(pools.get(t.name), "kv_buffer", ())) or 1)
+                for t in item[0]
+                if t.keys
+            )
+
+        session_id = first[3]
+        tasks = [first]
+        slices = task_slices(first)
         while True:
-            task = self.offload_queue.get()
+            next_slices = task_slices(task)
+            if task[3] != session_id or (
+                next_slices and slices + next_slices > MAX_RANGES_PER_READ
+            ):
+                self._next_offload_task = task
+                return tasks, False
+            tasks.append(task)
+            slices += next_slices
             try:
-                if task is None:
-                    return
-                expanded, tokens, ready, session_id = task
+                task = self.offload_queue.get_nowait()
+            except Empty:
+                return tasks, False
+            if task is None:
+                return tasks, True
+
+    def _run_offload_batch(self, tasks) -> list[bool]:
+        if len(tasks) == 1:
+            expanded, _, ready, session_id = tasks[0]
+            try:
                 ready.synchronize()
+                active = [t for t in expanded if t.keys]
+                if not active:
+                    return [True]
                 extra_info = (
                     HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
                     if session_id
                     else None
                 )
-                # A shard rank may own none of the pages; it still ACKs in order.
-                expanded = [transfer for transfer in expanded if transfer.keys]
-                results = (
-                    self.storage.batch_set_v2(expanded, extra_info) if expanded else {}
-                )
-                success = all(all(pool_results) for pool_results in results.values())
-                if success:
-                    self.stats["offload"] += 1
-                    if self.stats["offload"] == 1:
-                        logger.info("Mooncake direct linker offload: tokens=%d", tokens)
-                self.offload_results.put(success)
+                results = self.storage.batch_set_v2(active, extra_info)
             except BaseException:
                 logger.exception("Mooncake offload failed")
-                self.offload_results.put(False)
+                return [False]
+            return [
+                all(
+                    len(results.get(t.name) or ()) == len(t.keys)
+                    and all(results[t.name])
+                    for t in active
+                )
+            ]
+
+        outcomes = [True] * len(tasks)
+        for task_idx in (len(tasks) - 1, *range(len(tasks) - 1)):
+            try:
+                tasks[task_idx][2].synchronize()
+            except BaseException:
+                logger.exception("Mooncake offload failed")
+                outcomes[task_idx] = False
+
+        active_per_task: list[list[PoolTransfer]] = []
+        by_pool: dict[object, list[tuple[int, int, PoolTransfer]]] = {}
+        for task_idx, (expanded, _, _, _) in enumerate(tasks):
+            if not outcomes[task_idx]:
+                active_per_task.append([])
+                continue
+            active = [t for t in expanded if t.keys]
+            active_per_task.append(active)
+            for tr_idx, transfer in enumerate(active):
+                by_pool.setdefault(transfer.name, []).append(
+                    (task_idx, tr_idx, transfer)
+                )
+
+        if not by_pool:
+            return outcomes
+
+        coalesced: list[PoolTransfer] = []
+        expected_len: dict[object, int] = {}
+        slot_map: dict[tuple[int, int], Sequence[int]] = {}
+        for name, items in by_pool.items():
+            all_keys = [k for _, _, t in items for k in t.keys]
+            unique_all = len(set(all_keys)) == len(all_keys)
+            if len(items) == 1 and unique_all:
+                task_idx, tr_idx, transfer = items[0]
+                coalesced.append(transfer)
+                expected_len[name] = len(all_keys)
+                slot_map[(task_idx, tr_idx)] = range(len(all_keys))
+            elif unique_all:
+                has_indices = all(t.host_indices is not None for _, _, t in items)
+                merged = (
+                    torch.cat([t.host_indices for _, _, t in items])
+                    if has_indices
+                    else None
+                )
+                coalesced.append(
+                    PoolTransfer(
+                        name,
+                        merged,
+                        keys=all_keys,
+                        hit_policy=items[0][2].hit_policy,
+                    )
+                )
+                expected_len[name] = len(all_keys)
+                offset = 0
+                for task_idx, tr_idx, t in items:
+                    end = offset + len(t.keys)
+                    slot_map[(task_idx, tr_idx)] = range(offset, end)
+                    offset = end
+            else:
+                key_to_slot: dict[str, int] = {}
+                unique_keys: list[str] = []
+                index_chunks: list[torch.Tensor] = []
+                has_indices = all(t.host_indices is not None for _, _, t in items)
+                for task_idx, tr_idx, t in items:
+                    span = len(t.host_indices) // len(t.keys) if has_indices else 0
+                    slots: list[int] = []
+                    for idx, key in enumerate(t.keys):
+                        slot = key_to_slot.get(key)
+                        if slot is None:
+                            slot = len(unique_keys)
+                            key_to_slot[key] = slot
+                            unique_keys.append(key)
+                            if has_indices:
+                                index_chunks.append(
+                                    t.host_indices[idx * span : (idx + 1) * span]
+                                )
+                        slots.append(slot)
+                    slot_map[(task_idx, tr_idx)] = slots
+                merged = torch.cat(index_chunks) if has_indices else None
+                coalesced.append(
+                    PoolTransfer(
+                        name,
+                        merged,
+                        keys=unique_keys,
+                        hit_policy=items[0][2].hit_policy,
+                    )
+                )
+                expected_len[name] = len(unique_keys)
+
+        session_id = tasks[0][3]
+        extra_info = (
+            HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
+            if session_id
+            else None
+        )
+        try:
+            results = self.storage.batch_set_v2(coalesced, extra_info)
+        except BaseException:
+            logger.exception("Mooncake offload failed")
+            for task_idx, active in enumerate(active_per_task):
+                if active:
+                    outcomes[task_idx] = False
+            return outcomes
+        for task_idx, active in enumerate(active_per_task):
+            if outcomes[task_idx] and active:
+                outcomes[task_idx] = all(
+                    len(results.get(t.name) or ()) == expected_len[t.name]
+                    and all(results[t.name][s] for s in slot_map[(task_idx, tr_idx)])
+                    for tr_idx, t in enumerate(active)
+                )
+        return outcomes
+
+    def offload_thread_func(self) -> None:
+        while True:
+            tasks, stopping = self._take_offload_batch()
+            try:
+                if tasks:
+                    try:
+                        outcomes = self._run_offload_batch(tasks)
+                    except BaseException:
+                        logger.exception("Mooncake offload failed")
+                        outcomes = [False] * len(tasks)
+                    for (_, tokens, _, _), success in zip(tasks, outcomes):
+                        if success:
+                            self.stats["offload"] += 1
+                            if self.stats["offload"] == 1:
+                                logger.info(
+                                    "Mooncake direct linker offload: tokens=%d",
+                                    tokens,
+                                )
+                        self.offload_results.put(success)
             finally:
-                self.offload_queue.task_done()
+                for _ in range(len(tasks) + int(stopping)):
+                    self.offload_queue.task_done()
+            if stopping:
+                return
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()
