@@ -223,6 +223,11 @@ def is_mistral_large_4(config) -> bool:
     )
 
 
+def uses_dsa_fp8_cast_on_write(config) -> bool:
+    """Raw-fp8 DSA KV cast on write; the trtllm fused-q path builds fp8 q to match."""
+    return is_kimi_k31(config) or is_mistral_large_4(config)
+
+
 def get_dsa_config(config):
     # Multimodal wrappers (Pixtral) keep the DSA fields on their text config.
     if _hf_attr(config, "index_topk") is None:
@@ -924,6 +929,16 @@ class ModelConfig:
             if self.pointer_head is not None:
                 # A Kev backbone without an LM head, served by the text-only class.
                 self.hf_config.architectures = ["Qwen3_5ForCausalLM"]
+        if (
+            self.hf_config.architectures
+            and "BeamForTokenClassification" in self.hf_config.architectures
+            and "BeamForCausalLM" in self.hf_config.architectures
+        ):
+            self.hf_config.architectures = [
+                arch
+                for arch in self.hf_config.architectures
+                if arch != "BeamForTokenClassification"
+            ]
         self.requires_mm_token_modalities = requires_mm_token_modalities(
             self.hf_config.architectures, self.hf_text_config
         )
@@ -1487,6 +1502,11 @@ class ModelConfig:
             "GlmOcrForConditionalGeneration",
         ]:
             self.hf_config.architectures[0] = "GlmOcrForConditionalGenerationNextN"
+
+        if is_draft_model and self.hf_config.architectures[0] == "JinaOCRForCausalLM":
+            self.hf_config.architectures[0] = "JinaOCRForCausalLMNextN"
+            # The FastMTP draft has one attention layer; size its KV pool for it.
+            self.hf_text_config.num_hidden_layers = 1
 
         if (
             is_draft_model
@@ -2995,6 +3015,7 @@ def is_generation_model(model_architectures: List[str], is_embedding: bool = Fal
         or "Qwen2ForRewardModel" in model_architectures
         or "Qwen3ForRewardModel" in model_architectures
         or "Qwen2ForSequenceClassification" in model_architectures
+        or set(model_architectures) == {"BeamForTokenClassification"}
         or "Qwen3ForSequenceClassification" in model_architectures
         or "Qwen3Model" in model_architectures
         or "CLIPModel" in model_architectures
@@ -3019,6 +3040,7 @@ multimodal_model_archs = [
     "CLIPModel",
     "Cohere2VisionForConditionalGeneration",
     "Cosmos3EdgeForConditionalGeneration",
+    "Cosmos3ForConditionalGeneration",
     "DeepseekVL2ForCausalLM",
     "Ernie4_5_VLMoeForConditionalGeneration",
     "MiniMaxM3SparseForConditionalGeneration",
@@ -3106,6 +3128,7 @@ multimodal_model_archs = [
     "BailingMMNativeForConditionalGeneration",
     "BailingMM2NativeForConditionalGeneration",
     "BailingMoeV3VLForConditionalGeneration",
+    "JinaOCRForCausalLM",
 ]
 
 piecewise_cuda_graph_disabled_model_archs = [
@@ -3355,6 +3378,7 @@ def _is_listed_hybrid_swa_model(
 ):
     hybrid_swa_archs = {
         "BeamForCausalLM",
+        "BeamForTokenClassification",
         "Llama4ForConditionalGeneration",
         "ErgoForCausalLM",
         "DeepseekV4ForCausalLM",
@@ -3380,7 +3404,9 @@ def _is_listed_hybrid_swa_model(
         "UnlimitedOCRForCausalLM",
     }
     if any(arch in hybrid_swa_archs for arch in model_architectures):
-        if "BeamForCausalLM" in model_architectures and hf_text_config is not None:
+        if {"BeamForCausalLM", "BeamForTokenClassification"} & set(
+            model_architectures
+        ) and hf_text_config is not None:
             # A schedule without sliding layers uses the ordinary KV pool; the
             # SWA pool also serves all-sliding schedules.
             return "sliding_attention" in hf_text_config.layer_types
@@ -3459,15 +3485,9 @@ def get_hybrid_layer_ids(
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
-    elif "Step5MTP" in model_architectures:
-        swa_attention_layer_ids = list(hf_text_config.mtp_local_layer_ids)
-        full_attention_layer_ids = [
-            depth
-            for depth in range(hf_text_config.num_nextn_predict_layers)
-            if depth not in swa_attention_layer_ids
-        ]
     elif (
         "BeamForCausalLM" in model_architectures
+        or "BeamForTokenClassification" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
         or "Gemma4ForConditionalGeneration" in model_architectures
         or "EmbeddingGemma2Model" in model_architectures
@@ -3485,7 +3505,10 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i, x in enumerate(layer_types) if x == "full_attention"
         ]
-    elif "InklingForConditionalGenerationMTP" in model_architectures:
+    elif (
+        "InklingForConditionalGenerationMTP" in model_architectures
+        or "Step5MTP" in model_architectures
+    ):
         # Runner-local layer setup selects one depth from these shared lists,
         # including when every draft depth uses full attention.
         local_set = set(hf_text_config.mtp_local_layer_ids)

@@ -302,6 +302,27 @@ def get_default_config(
     return config
 
 
+@functools.lru_cache
+def _get_down_max_block_m(
+    E: int,
+    N: int,
+    dtype: Optional[str],
+    block_n: int,
+    block_k: int,
+    per_channel_quant: bool,
+) -> int:
+    down_configs = get_moe_configs(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        per_channel_quant=per_channel_quant,
+        down_moe=True,
+    )
+    return max(cfg["BLOCK_SIZE_M"] for cfg in down_configs.values())
+
+
 def try_get_optimal_moe_config(
     w1_shape: Tuple[int, ...],
     w2_shape: Tuple[int, ...],
@@ -367,12 +388,16 @@ def try_get_optimal_moe_config(
                 down_moe=True,
             )
             if down_configs:
-                down_config = down_configs[
-                    min(down_configs.keys(), key=lambda x: abs(x - M))
-                ]
-                down_config = dict(**down_config)
-                max_block_m = max(
-                    [cfg["BLOCK_SIZE_M"] for cfg in down_configs.values()]
+                if down_configs is configs:
+                    # No `_down` table: get_moe_configs returned the cached up
+                    # table, so the down pick is the up pick.
+                    down_config = dict(config)
+                else:
+                    down_config = dict(
+                        down_configs[min(down_configs.keys(), key=lambda x: abs(x - M))]
+                    )
+                max_block_m = _get_down_max_block_m(
+                    E, N, dtype, block_n, block_k, per_channel_quant
                 )
     if return_down_config:
         if (

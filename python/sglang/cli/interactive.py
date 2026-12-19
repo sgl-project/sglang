@@ -12,6 +12,7 @@ from importlib import resources
 from pathlib import Path
 from typing import NoReturn
 
+from sglang.cli.main import COOKBOOK_URL
 from sglang.srt.utils.device import get_device_count, get_device_name, is_hip
 
 # The Guide launches the first of these the Cookbook has for the machine.
@@ -21,7 +22,8 @@ NO_MODE_MESSAGE = (
     "using the recommended default configuration."
 )
 NO_RECIPE_MESSAGE = (
-    "The Cookbook has no command for {model} yet; launching it with the default flags."
+    "Using default flags for {model}. Your SGLang version may be out of date, "
+    f"or the Cookbook may not have a recipe yet. Check {COOKBOOK_URL}"
 )
 NO_MATCH_MESSAGE = (
     "The Cookbook has no command for {model} on {machine} (it has {available}); "

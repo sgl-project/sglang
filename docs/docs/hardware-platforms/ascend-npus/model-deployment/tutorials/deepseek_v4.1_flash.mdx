@@ -149,8 +149,8 @@ or an online acceptance estimator supported by the runtime.
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_IPS</code></td>
-      <td>List the node's communication IP, for example <code>NODE_IPS=("192.168.25.209")</code>.</td>
-      <td>List all node communication IPs in the same order on every node, for example <code>NODE_IPS=("192.168.25.209" "192.168.25.212")</code>. Do not include port numbers.</td>
+      <td>List the node's communication IP, for example <code>{"NODE_IPS=(\"192.168.25.209\")"}</code>.</td>
+      <td>List all node communication IPs in the same order on every node, for example <code>{"NODE_IPS=(\"192.168.25.209\" \"192.168.25.212\")"}</code>. Do not include port numbers.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>NODE_RANK</code></td>
@@ -159,13 +159,13 @@ or an online acceptance estimator supported by the runtime.
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>HCCL_IF</code></td>
-      <td>The single-node example uses <code>HCCL_IF="lo"</code>. To inspect available interfaces, run <code>ip -br addr</code>. To check the route to a peer, run <code>ip route get &lt;peer-node-ip&gt;</code>; use the interface shown after <code>dev</code> as <code>HCCL_IF</code>.</td>
+      <td>The single-node example uses <code>{"HCCL_IF=\"lo\""}</code>. To inspect available interfaces, run <code>ip -br addr</code>. To check the route to a peer, run <code>ip route get &lt;peer-node-ip&gt;</code>; use the interface shown after <code>dev</code> as <code>HCCL_IF</code>.</td>
       <td>Set <code>HCCL_IF</code> separately on each node to its local interface for HCCL communication. For example, configure the interface on <code>192.168.25.209</code> on that node, and the interface on <code>192.168.25.212</code> on the other node. Interface names may be the same or different, depending on the cluster configuration.</td>
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>GLOO_SOCKET_IFNAME</code></td>
-      <td>The script defaults to <code>lo</code>. For multi-node deployments, set this to an available interface for GLOO communication, for example <code>export GLOO_SOCKET_IFNAME="&lt;interface&gt;"</code>.</td>
-      <td>Set this separately on each node to that node's local interface for GLOO communication. Run <code>ip route get &lt;peer-node-ip&gt;</code> and use the interface shown after <code>dev</code>; set it with <code>export GLOO_SOCKET_IFNAME="&lt;interface&gt;"</code>. The interface can differ between nodes.</td>
+      <td>The script defaults to <code>lo</code>. For multi-node deployments, set this to an available interface for GLOO communication, for example <code>{"export GLOO_SOCKET_IFNAME=\"<interface>\""}</code>.</td>
+      <td>Set this separately on each node to that node's local interface for GLOO communication. Run <code>ip route get &lt;peer-node-ip&gt;</code> and use the interface shown after <code>dev</code>; set it with <code>{"export GLOO_SOCKET_IFNAME=\"<interface>\""}</code>. The interface can differ between nodes.</td>
     </tr>
   </tbody>
 </table>
@@ -730,7 +730,7 @@ exit 1
 ```
 
   </Tab>
-  <Tab title="950PR/DT Series (A5)">
+  <Tab title="950PR/DT Series">
 
 ```bash
 # Host setup

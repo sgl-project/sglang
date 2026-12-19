@@ -48,16 +48,33 @@ class TestAuthLevel(CustomTestCase):
             _unique_keys([("/x", "normal"), ("/x", "admin_force")])
 
 
+def _decide(
+    *,
+    method="POST",
+    path="/v1/chat/completions",
+    authorization_header=None,
+    api_key=None,
+    admin_api_key=None,
+    auth_level=AuthLevel.NORMAL,
+):
+    return decide_request_auth(
+        method=method,
+        path=path,
+        authorization_header=authorization_header,
+        api_key=api_key,
+        admin_api_key=admin_api_key,
+        auth_level=auth_level,
+    )
+
+
 class TestDecideRequestAuth(CustomTestCase):
     """Tests for the pure decide_request_auth function."""
 
     # ==================== Always-Allowed Paths ====================
 
     def test_options_method_always_allowed(self):
-        decision = decide_request_auth(
+        decision = _decide(
             method="OPTIONS",
-            path="/v1/chat/completions",
-            authorization_header=None,
             api_key="secret",
             admin_api_key="admin-secret",
             auth_level=AuthLevel.ADMIN_FORCE,
@@ -65,125 +82,63 @@ class TestDecideRequestAuth(CustomTestCase):
         self.assertTrue(decision.allowed)
 
     def test_health_path_always_allowed(self):
-        decision = decide_request_auth(
-            method="GET",
-            path="/health",
-            authorization_header=None,
-            api_key="secret",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(method="GET", path="/health", api_key="secret")
         self.assertTrue(decision.allowed)
 
     def test_health_subpath_always_allowed(self):
-        decision = decide_request_auth(
-            method="GET",
-            path="/health_generate",
-            authorization_header=None,
-            api_key="secret",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(method="GET", path="/health_generate", api_key="secret")
         self.assertTrue(decision.allowed)
 
     def test_ready_path_always_allowed(self):
-        decision = decide_request_auth(
-            method="GET",
-            path="/ready",
-            authorization_header=None,
-            api_key="secret",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(method="GET", path="/ready", api_key="secret")
         self.assertTrue(decision.allowed)
 
     def test_metrics_path_always_allowed(self):
-        decision = decide_request_auth(
-            method="GET",
-            path="/metrics",
-            authorization_header=None,
-            api_key="secret",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(method="GET", path="/metrics", api_key="secret")
         self.assertTrue(decision.allowed)
 
     # ==================== NORMAL Auth Level ====================
 
     def test_normal_no_keys_configured(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header=None,
-            api_key=None,
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide()
         self.assertTrue(decision.allowed)
 
     def test_normal_with_api_key_correct(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header="Bearer my-api-key",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
+        decision = _decide(
+            authorization_header="Bearer my-api-key", api_key="my-api-key"
         )
         self.assertTrue(decision.allowed)
 
     def test_normal_with_api_key_wrong(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header="Bearer wrong-key",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
+        decision = _decide(
+            authorization_header="Bearer wrong-key", api_key="my-api-key"
         )
         self.assertFalse(decision.allowed)
 
     def test_normal_with_api_key_missing_header(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header=None,
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(api_key="my-api-key")
         self.assertFalse(decision.allowed)
 
     def test_normal_only_admin_key_configured(self):
         """When only admin_api_key is configured, normal endpoints allow all."""
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header=None,
-            api_key=None,
-            admin_api_key="admin-secret",
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(admin_api_key="admin-secret")
         self.assertTrue(decision.allowed)
 
     # ==================== ADMIN_FORCE Auth Level ====================
 
     def test_admin_force_no_admin_key_configured(self):
         """ADMIN_FORCE without admin_api_key configured returns 403."""
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/endpoint",
             authorization_header="Bearer my-api-key",
             api_key="my-api-key",
-            admin_api_key=None,
             auth_level=AuthLevel.ADMIN_FORCE,
         )
         self.assertFalse(decision.allowed)
         self.assertEqual(decision.error_status_code, 403)
 
     def test_admin_force_correct_admin_key(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/endpoint",
             authorization_header="Bearer admin-secret",
             api_key="my-api-key",
@@ -193,8 +148,7 @@ class TestDecideRequestAuth(CustomTestCase):
         self.assertTrue(decision.allowed)
 
     def test_admin_force_wrong_admin_key(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/endpoint",
             authorization_header="Bearer wrong-key",
             api_key="my-api-key",
@@ -206,8 +160,7 @@ class TestDecideRequestAuth(CustomTestCase):
 
     def test_admin_force_api_key_not_accepted(self):
         """ADMIN_FORCE rejects api_key, only accepts admin_api_key."""
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/endpoint",
             authorization_header="Bearer my-api-key",
             api_key="my-api-key",
@@ -219,44 +172,31 @@ class TestDecideRequestAuth(CustomTestCase):
     # ==================== ADMIN_OPTIONAL Auth Level ====================
 
     def test_admin_optional_no_keys_configured(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/admin/optional",
-            authorization_header=None,
-            api_key=None,
-            admin_api_key=None,
-            auth_level=AuthLevel.ADMIN_OPTIONAL,
-        )
+        decision = _decide(path="/admin/optional", auth_level=AuthLevel.ADMIN_OPTIONAL)
         self.assertTrue(decision.allowed)
 
     def test_admin_optional_only_api_key_correct(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/optional",
             authorization_header="Bearer my-api-key",
             api_key="my-api-key",
-            admin_api_key=None,
             auth_level=AuthLevel.ADMIN_OPTIONAL,
         )
         self.assertTrue(decision.allowed)
 
     def test_admin_optional_only_api_key_wrong(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/optional",
             authorization_header="Bearer wrong-key",
             api_key="my-api-key",
-            admin_api_key=None,
             auth_level=AuthLevel.ADMIN_OPTIONAL,
         )
         self.assertFalse(decision.allowed)
 
     def test_admin_optional_only_admin_key_correct(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/optional",
             authorization_header="Bearer admin-secret",
-            api_key=None,
             admin_api_key="admin-secret",
             auth_level=AuthLevel.ADMIN_OPTIONAL,
         )
@@ -264,8 +204,7 @@ class TestDecideRequestAuth(CustomTestCase):
 
     def test_admin_optional_both_keys_requires_admin(self):
         """When both keys configured, ADMIN_OPTIONAL requires admin_api_key."""
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/optional",
             authorization_header="Bearer my-api-key",
             api_key="my-api-key",
@@ -275,8 +214,7 @@ class TestDecideRequestAuth(CustomTestCase):
         self.assertFalse(decision.allowed)
 
     def test_admin_optional_both_keys_admin_accepted(self):
-        decision = decide_request_auth(
-            method="POST",
+        decision = _decide(
             path="/admin/optional",
             authorization_header="Bearer admin-secret",
             api_key="my-api-key",
@@ -288,35 +226,18 @@ class TestDecideRequestAuth(CustomTestCase):
     # ==================== Bearer Token Edge Cases ====================
 
     def test_malformed_authorization_header(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header="NotBearer my-api-key",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
+        decision = _decide(
+            authorization_header="NotBearer my-api-key", api_key="my-api-key"
         )
         self.assertFalse(decision.allowed)
 
     def test_empty_authorization_header(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header="",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
-        )
+        decision = _decide(authorization_header="", api_key="my-api-key")
         self.assertFalse(decision.allowed)
 
     def test_bearer_case_insensitive(self):
-        decision = decide_request_auth(
-            method="POST",
-            path="/v1/chat/completions",
-            authorization_header="BEARER my-api-key",
-            api_key="my-api-key",
-            admin_api_key=None,
-            auth_level=AuthLevel.NORMAL,
+        decision = _decide(
+            authorization_header="BEARER my-api-key", api_key="my-api-key"
         )
         self.assertTrue(decision.allowed)
 

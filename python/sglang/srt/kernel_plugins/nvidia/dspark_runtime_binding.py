@@ -23,12 +23,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.nvidia.spec import FLAG, SupportsDSparkRuntime
+from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDSparkRuntime
 from sglang.srt.kernel_plugins.nvidia.binding import (
     built_megakernel,
     megakernel_agree,
     megakernel_enabled,
 )
+from sglang.srt.kernel_plugins.nvidia.settings import FLAG
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:

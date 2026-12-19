@@ -669,6 +669,9 @@ class KimiK3MoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
 
+        # The layer's resolved runner: under --moe-runner-backend auto the global
+        # flag stays "auto" while NVFP4 layers resolve to flashinfer_trtllm.
+        runner_backend = self.experts.runner_backend
         self.topk = TopK(
             top_k=config.num_experts_per_token,
             layer_id=self.layer_idx,
@@ -688,9 +691,10 @@ class KimiK3MoE(nn.Module):
                 if quant_config is None
                 or (
                     config.hidden_act == "situ"
+                    and runner_backend is not None
                     and (
-                        get_moe_runner_backend().is_flashinfer_mxfp4()
-                        or get_moe_runner_backend().is_flashinfer_trtllm()
+                        runner_backend.is_flashinfer_mxfp4()
+                        or runner_backend.is_flashinfer_trtllm()
                     )
                 )
                 # mega pre-dispatch consumes raw topk_ids/topk_weights
@@ -700,7 +704,7 @@ class KimiK3MoE(nn.Module):
             ),
         )
         self.topk.bind_runner_backend(
-            self.experts.runner_backend,
+            runner_backend,
             routing_method_type=self.experts.routing_method_type,
         )
 

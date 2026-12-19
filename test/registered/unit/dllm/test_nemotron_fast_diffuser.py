@@ -27,6 +27,20 @@ from sglang.srt.runtime_context import get_context, override_platform
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+def _nemotron_config(
+    *, mask_id, block_size=4, max_running_requests=1, algorithm_config=None
+):
+    return DllmConfig(
+        algorithm="NemotronFastDiffuser",
+        algorithm_config={} if algorithm_config is None else algorithm_config,
+        block_size=block_size,
+        mask_id=mask_id,
+        max_running_requests=max_running_requests,
+        first_done_first_out_mode=True,
+        requires_separate_context_encoding=True,
+    )
+
+
 def _measure_visible_output_ids_peak_bytes(num_tokens: int = 8192) -> tuple[int, int]:
     import tracemalloc
     from array import array
@@ -278,15 +292,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, err_pattern):
                             DllmConfig.from_server_args(args)
-        nemotron_cfg = DllmConfig(
-            algorithm="NemotronFastDiffuser",
-            algorithm_config={},
-            block_size=32,
-            mask_id=100,
-            max_running_requests=1,
-            first_done_first_out_mode=True,
-            requires_separate_context_encoding=True,
-        )
+        nemotron_cfg = _nemotron_config(block_size=32, mask_id=100)
         other_dllm_cfg = DllmConfig(
             algorithm="LowConfidence",
             algorithm_config={},
@@ -338,17 +344,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
         for bad_mask_id in (-1, True):
             with self.subTest(direct_mask_id=bad_mask_id):
                 with self.assertRaisesRegex(ValueError, "mask_id"):
-                    NemotronFastDiffuser(
-                        DllmConfig(
-                            algorithm="NemotronFastDiffuser",
-                            algorithm_config={},
-                            block_size=4,
-                            mask_id=bad_mask_id,
-                            max_running_requests=1,
-                            first_done_first_out_mode=True,
-                            requires_separate_context_encoding=True,
-                        )
-                    )
+                    NemotronFastDiffuser(_nemotron_config(mask_id=bad_mask_id))
         for bad_opts, err_pattern in (
             ({"threshold": 10**400}, "threshold must be between 0 and 1"),
             ({3: 1, "extra": 2}, "Unknown NemotronFastDiffuser options"),
@@ -356,15 +352,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
             with self.subTest(bad_opts=repr(bad_opts)):
                 with self.assertRaisesRegex(ValueError, err_pattern):
                     NemotronFastDiffuser(
-                        DllmConfig(
-                            algorithm="NemotronFastDiffuser",
-                            algorithm_config=bad_opts,
-                            block_size=4,
-                            mask_id=0,
-                            max_running_requests=1,
-                            first_done_first_out_mode=True,
-                            requires_separate_context_encoding=True,
-                        )
+                        _nemotron_config(mask_id=0, algorithm_config=bad_opts)
                     )
 
     def test_launch_rejects_attention_dp(self):
@@ -491,15 +479,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
         from sglang.srt.sampling.sampling_params import SamplingParams
         from sglang.srt.session.session_controller import Session
 
-        dllm_cfg = DllmConfig(
-            algorithm="NemotronFastDiffuser",
-            algorithm_config={},
-            block_size=4,
-            mask_id=3,
-            max_running_requests=1,
-            first_done_first_out_mode=True,
-            requires_separate_context_encoding=True,
-        )
+        dllm_cfg = _nemotron_config(mask_id=3)
         for field, value in (
             (None, None),
             ("token_indices_to_pool", [0]),
@@ -645,6 +625,31 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             stream_output=noop,
                         )
 
+                    def _send_request(
+                        scheduler,
+                        rid,
+                        input_ids,
+                        *,
+                        session_id="s-sched",
+                        parent_rid=None,
+                        **overrides,
+                    ):
+                        with ExitStack() as stack:
+                            Scheduler._handle_generate_request(
+                                scheduler,
+                                msgspec.structs.replace(
+                                    tok_req,
+                                    rid=rid,
+                                    input_ids=input_ids,
+                                    bootstrap_port=0,
+                                    session_params=SessionParams(
+                                        id=session_id, rid=parent_rid
+                                    ),
+                                    **overrides,
+                                ),
+                                stack,
+                            )
+
                     sched_stub = SimpleNamespace(
                         enable_session_radix_cache=False,
                         session_controller={"s-sched": sched_session},
@@ -718,19 +723,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             ("sched-bad-lp", {"return_logprob": True}),
                         ):
                             prev_aborted = len(aborted)
-                            with ExitStack() as stack:
-                                Scheduler._handle_generate_request(
-                                    sched_stub,
-                                    msgspec.structs.replace(
-                                        tok_req,
-                                        rid=bad_rid,
-                                        input_ids=[6, 7],
-                                        bootstrap_port=0,
-                                        session_params=SessionParams(id="s-sched"),
-                                        **bad_kwargs,
-                                    ),
-                                    stack,
-                                )
+                            _send_request(sched_stub, bad_rid, [6, 7], **bad_kwargs)
                             self.assertNotIn(bad_rid, sched_session.turns)
                             self.assertEqual(queued, [])
                             self.assertEqual(len(aborted), prev_aborted + 1)
@@ -738,20 +731,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 aborted[-1][1].finished_reason["status_code"], 400
                             )
                             prev_aborted = len(aborted)
-                            with ExitStack() as stack:
-                                Scheduler._handle_generate_request(
-                                    sched_stub,
-                                    msgspec.structs.replace(
-                                        tok_req,
-                                        rid=f"{bad_rid}-child",
-                                        input_ids=[8],
-                                        bootstrap_port=0,
-                                        session_params=SessionParams(
-                                            id="s-sched", rid=bad_rid
-                                        ),
-                                    ),
-                                    stack,
-                                )
+                            _send_request(
+                                sched_stub, f"{bad_rid}-child", [8], parent_rid=bad_rid
+                            )
                             self.assertEqual(queued, [])
                             self.assertEqual(len(aborted), prev_aborted + 1)
                             self.assertIn(
@@ -759,18 +741,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 aborted[-1][1].finished_reason["message"],
                             )
 
-                        with ExitStack() as stack:
-                            Scheduler._handle_generate_request(
-                                sched_stub,
-                                msgspec.structs.replace(
-                                    tok_req,
-                                    rid="sched-valid-first",
-                                    input_ids=array("q", [1, 2, 3, 4, 5]),
-                                    bootstrap_port=0,
-                                    session_params=SessionParams(id="s-sched"),
-                                ),
-                                stack,
-                            )
+                        _send_request(
+                            sched_stub, "sched-valid-first", array("q", [1, 2, 3, 4, 5])
+                        )
                         first_req = queued.pop()
                         first_req.finish_outside_step(FINISH_LENGTH(1))
                         for bad_rid, bad_ids, bad_extra in (
@@ -788,39 +761,23 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 },
                             ),
                         ):
-                            with ExitStack() as stack:
-                                Scheduler._handle_generate_request(
-                                    sched_stub,
-                                    msgspec.structs.replace(
-                                        tok_req,
-                                        rid=bad_rid,
-                                        input_ids=bad_ids,
-                                        bootstrap_port=0,
-                                        session_params=SessionParams(
-                                            id="s-sched", rid="sched-valid-first"
-                                        ),
-                                        **bad_extra,
-                                    ),
-                                    stack,
-                                )
+                            _send_request(
+                                sched_stub,
+                                bad_rid,
+                                bad_ids,
+                                parent_rid="sched-valid-first",
+                                **bad_extra,
+                            )
                             refused_req = queued.pop()
                             self.assertIsInstance(refused_req.to_finish, FINISH_ABORT)
                             self.assertNotIn(bad_rid, sched_session.turns)
                             prev_aborted = len(aborted)
-                            with ExitStack() as stack:
-                                Scheduler._handle_generate_request(
-                                    sched_stub,
-                                    msgspec.structs.replace(
-                                        tok_req,
-                                        rid=f"{bad_rid}-child",
-                                        input_ids=array("q", [11]),
-                                        bootstrap_port=0,
-                                        session_params=SessionParams(
-                                            id="s-sched", rid=bad_rid
-                                        ),
-                                    ),
-                                    stack,
-                                )
+                            _send_request(
+                                sched_stub,
+                                f"{bad_rid}-child",
+                                array("q", [11]),
+                                parent_rid=bad_rid,
+                            )
                             self.assertEqual(queued, [])
                             self.assertEqual(len(aborted), prev_aborted + 1)
                             self.assertIn(
@@ -859,40 +816,24 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             )
                         )
                         prev_aborted = len(aborted)
-                        with ExitStack() as stack:
-                            Scheduler._handle_generate_request(
-                                queue_sched,
-                                msgspec.structs.replace(
-                                    tok_req,
-                                    rid="sched-queue-full",
-                                    input_ids=array("q", [11]),
-                                    bootstrap_port=0,
-                                    session_params=SessionParams(
-                                        id="s-sched", rid="sched-valid-first"
-                                    ),
-                                ),
-                                stack,
-                            )
+                        _send_request(
+                            queue_sched,
+                            "sched-queue-full",
+                            array("q", [11]),
+                            parent_rid="sched-valid-first",
+                        )
                         self.assertEqual(len(aborted), prev_aborted + 1)
                         self.assertEqual(
                             aborted[-1][1].finished_reason["status_code"], 503
                         )
                         self.assertNotIn("sched-queue-full", sched_session.turns)
                         prev_aborted = len(aborted)
-                        with ExitStack() as stack:
-                            Scheduler._handle_generate_request(
-                                sched_stub,
-                                msgspec.structs.replace(
-                                    tok_req,
-                                    rid="sched-queue-full-child",
-                                    input_ids=array("q", [12]),
-                                    bootstrap_port=0,
-                                    session_params=SessionParams(
-                                        id="s-sched", rid="sched-queue-full"
-                                    ),
-                                ),
-                                stack,
-                            )
+                        _send_request(
+                            sched_stub,
+                            "sched-queue-full-child",
+                            array("q", [12]),
+                            parent_rid="sched-queue-full",
+                        )
                         self.assertEqual(queued, [])
                         self.assertEqual(len(aborted), prev_aborted + 1)
                         self.assertIn(
@@ -900,20 +841,12 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             aborted[-1][1].finished_reason["message"],
                         )
 
-                        with ExitStack() as stack:
-                            Scheduler._handle_generate_request(
-                                sched_stub,
-                                msgspec.structs.replace(
-                                    tok_req,
-                                    rid="sched-valid-child",
-                                    input_ids=array("q", [11]),
-                                    bootstrap_port=0,
-                                    session_params=SessionParams(
-                                        id="s-sched", rid="sched-valid-first"
-                                    ),
-                                ),
-                                stack,
-                            )
+                        _send_request(
+                            sched_stub,
+                            "sched-valid-child",
+                            array("q", [11]),
+                            parent_rid="sched-valid-first",
+                        )
                         self.assertEqual([r.rid for r in queued], ["sched-valid-child"])
                         queued.clear()
 
@@ -944,18 +877,12 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             Scheduler._finish_generate_request(lc_sched, r)
                         )
                         for lc_rid in ("lc-a", "lc-b", "lc-c"):
-                            with ExitStack() as stack:
-                                Scheduler._handle_generate_request(
-                                    lc_sched,
-                                    msgspec.structs.replace(
-                                        tok_req,
-                                        rid=lc_rid,
-                                        input_ids=array("q", [1, 2]),
-                                        bootstrap_port=0,
-                                        session_params=SessionParams(id="s-stream-lc"),
-                                    ),
-                                    stack,
-                                )
+                            _send_request(
+                                lc_sched,
+                                lc_rid,
+                                array("q", [1, 2]),
+                                session_id="s-stream-lc",
+                            )
                         self.assertTrue(stream_session._inflight)
                         self.assertEqual([r.rid for r in lc_queued], ["lc-a"])
                         self.assertEqual([r.rid for r in lc_aborted], ["lc-b", "lc-c"])
@@ -973,18 +900,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
 
                         sched_session.create_req = _late_grammar
                         prev_aborted = len(aborted)
-                        with ExitStack() as stack:
-                            Scheduler._handle_generate_request(
-                                sched_stub,
-                                msgspec.structs.replace(
-                                    tok_req,
-                                    rid="sched-late-grammar",
-                                    input_ids=[6, 7],
-                                    bootstrap_port=0,
-                                    session_params=SessionParams(id="s-sched"),
-                                ),
-                                stack,
-                            )
+                        _send_request(sched_stub, "sched-late-grammar", [6, 7])
                         self.assertNotIn("sched-late-grammar", sched_session.turns)
                         self.assertEqual(queued, [])
                         self.assertEqual(len(aborted), prev_aborted + 1)
@@ -1077,6 +993,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     self.assertLess(delta_peak, 2 * 8192 * itemsize)
                 from sglang.srt.managers.io_struct import GenerateReqInput
 
+                manager = SimpleNamespace(mm_processor=None)
                 tok_obj = GenerateReqInput(
                     input_ids=[1, 2, 3],
                     session_params={"id": "s1"},
@@ -1091,7 +1008,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 if field is not None:
                     with self.assertRaisesRegex(ValueError, "sessions"):
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                     for null_sp in (
                         {"id": None},
@@ -1099,23 +1016,13 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     ):
                         tok_obj.session_params = null_sp
                         TokenizerManager._validate_token_indices_to_pool(
-                            None, tok_obj, [1, 2, 3]
+                            manager, tok_obj, [1, 2, 3]
                         )
                 else:
                     TokenizerManager._validate_token_indices_to_pool(
-                        None, tok_obj, [1, 2, 3]
+                        manager, tok_obj, [1, 2, 3]
                     )
-        algo = NemotronFastDiffuser(
-            DllmConfig(
-                algorithm="NemotronFastDiffuser",
-                algorithm_config={},
-                block_size=4,
-                mask_id=3,
-                max_running_requests=1,
-                first_done_first_out_mode=True,
-                requires_separate_context_encoding=True,
-            )
-        )
+        algo = NemotronFastDiffuser(_nemotron_config(mask_id=3))
         runner = SimpleNamespace(
             forward=lambda batch, pp_proxy_tensors=None: SimpleNamespace(
                 logits_output=LogitsProcessorOutput(next_token_logits=None),
@@ -1173,17 +1080,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
             (4, 0, 3, 120.0, 2.0),
         ):
             with self.subTest(mask_id=mask_id, best_id=best_id):
-                algorithm = NemotronFastDiffuser(
-                    DllmConfig(
-                        algorithm="NemotronFastDiffuser",
-                        algorithm_config={},
-                        block_size=4,
-                        mask_id=mask_id,
-                        max_running_requests=1,
-                        first_done_first_out_mode=True,
-                        requires_separate_context_encoding=True,
-                    )
-                )
+                algorithm = NemotronFastDiffuser(_nemotron_config(mask_id=mask_id))
                 batch = SimpleNamespace(
                     input_ids=torch.tensor([seed_id, mask_id, mask_id, mask_id])
                 )
@@ -1198,17 +1095,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     batch.input_ids.tolist(), [seed_id, best_id, best_id, best_id]
                 )
 
-        algorithm = NemotronFastDiffuser(
-            DllmConfig(
-                algorithm="NemotronFastDiffuser",
-                algorithm_config={},
-                block_size=3,
-                mask_id=0,
-                max_running_requests=1,
-                first_done_first_out_mode=True,
-                requires_separate_context_encoding=True,
-            )
-        )
+        algorithm = NemotronFastDiffuser(_nemotron_config(block_size=3, mask_id=0))
         near_tie_logits = torch.full((3, 5), -100.0, dtype=torch.float32)
         near_tie_logits[:, 1] = 0.0
         near_tie_logits[:, 2] = 2**-25
@@ -1415,14 +1302,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
         ):
             with self.subTest(threshold=threshold):
                 thr_algo = NemotronFastDiffuser(
-                    DllmConfig(
-                        algorithm="NemotronFastDiffuser",
-                        algorithm_config={"threshold": threshold},
+                    _nemotron_config(
                         block_size=3,
                         mask_id=mask_id,
-                        max_running_requests=1,
-                        first_done_first_out_mode=True,
-                        requires_separate_context_encoding=True,
+                        algorithm_config={"threshold": threshold},
                     )
                 )
                 batch = SimpleNamespace(
@@ -1433,15 +1316,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 self.assertEqual(batch.input_ids.tolist(), expected_ids)
 
         nf_algo = NemotronFastDiffuser(
-            DllmConfig(
-                algorithm="NemotronFastDiffuser",
-                algorithm_config={"threshold": 0.9},
-                block_size=4,
-                mask_id=0,
-                max_running_requests=1,
-                first_done_first_out_mode=True,
-                requires_separate_context_encoding=True,
-            )
+            _nemotron_config(mask_id=0, algorithm_config={"threshold": 0.9})
         )
         for bad_tok, bad_val, first_expected in (
             (3, float("nan"), 3),
@@ -1503,14 +1378,8 @@ class TestNemotronFastDiffuser(CustomTestCase):
                 ):
                     with self.subTest(perm_thr=perm_thr, num_threads=num_threads):
                         perm_algo = NemotronFastDiffuser(
-                            DllmConfig(
-                                algorithm="NemotronFastDiffuser",
-                                algorithm_config={"threshold": perm_thr},
-                                block_size=4,
-                                mask_id=0,
-                                max_running_requests=1,
-                                first_done_first_out_mode=True,
-                                requires_separate_context_encoding=True,
+                            _nemotron_config(
+                                mask_id=0, algorithm_config={"threshold": perm_thr}
                             )
                         )
                         batch = SimpleNamespace(input_ids=torch.tensor(init_ids))
@@ -1557,14 +1426,8 @@ class TestNemotronFastDiffuser(CustomTestCase):
 
     def test_context_seeds_survive_scheduler_handoff_and_batched_denoising(self):
         algorithm = NemotronFastDiffuser(
-            DllmConfig(
-                algorithm="NemotronFastDiffuser",
-                algorithm_config={"threshold": 0.9},
-                block_size=4,
-                mask_id=3,
-                max_running_requests=2,
-                first_done_first_out_mode=True,
-                requires_separate_context_encoding=True,
+            _nemotron_config(
+                mask_id=3, max_running_requests=2, algorithm_config={"threshold": 0.9}
             )
         )
         context_logits = torch.tensor([[0.0, 0.0, 5.0, -5.0], [5.0, 0.0, 0.0, -5.0]])

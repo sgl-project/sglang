@@ -13,11 +13,11 @@ use sglang_api_types::api::v1::{
     token_ids_or_list,
 };
 
-use super::kimi_k3_tag::auto_tool_call_tag;
 use super::request::{
     OneOrList, ResponseFormat, StreamOptions, custom_labels, default_model, format_json_schema,
     lora_path, one, usage_flags, yes,
 };
+use super::tag::kimi_k3::auto_tool_call_tag;
 use super::wire::{
     Reply, StreamState, abort_event, client_abort_reply, finish_fields, logprob_slice,
     logprobs_length, now, unary_reply,
@@ -29,7 +29,7 @@ use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetecto
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
 mod tools;
 
-use tools::RequestTools;
+use tools::{Parsers, RequestTools, ToolConstraint};
 
 #[cfg(feature = "render")]
 mod deepseek;
@@ -462,11 +462,13 @@ pub fn lower_chat(
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
     let tools = RequestTools::parse(&raw)?;
-    if let Some(tools) = &tools
-        && (tools.choice.forces_call() || tools.strict())
-        && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
-    {
-        return Err(Unsupported("tool_choice"));
+    let parsers = Parsers {
+        tool_call: tool_call_parser,
+        reasoning: reasoning_parser,
+        chat_encoding_spec: model.chat_encoding_spec.as_deref(),
+    };
+    if let Some(tools) = &tools {
+        tools.check_parsers(&parsers)?;
     }
     // recipe parses DeepSeek output from its token ids in place of both parsers.
     let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
@@ -601,9 +603,7 @@ pub fn lower_chat(
             sampling.structural_tag = Some(python_json(&tag, true));
         }
     }
-    if let Some(tools) = &tools
-        && let Some(schema) = tools.json_schema_constraint(parallel_tool_calls)?
-    {
+    if let Some(tools) = &tools {
         let constrained = [
             &sampling.regex,
             &sampling.ebnf,
@@ -612,11 +612,15 @@ pub fn lower_chat(
         ]
         .iter()
         .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()));
-        // `to_sampling_params` refuses a forced call next to another constraint.
-        if constrained {
-            return Err(Unsupported("invalid_request"));
+        match tools.constraint(&parsers, parallel_tool_calls, constrained)? {
+            Some(ToolConstraint::JsonSchema(schema)) => {
+                sampling.json_schema = Some(python_json(&schema, true));
+            }
+            Some(ToolConstraint::StructuralTag(tag)) => {
+                sampling.structural_tag = Some(python_json(&tag, true));
+            }
+            None => {}
         }
-        sampling.json_schema = Some(python_json(&schema, true));
     }
     if let Some(stop) = tool_call_stop {
         let mut stops = match sampling.stop.take().and_then(|s| s.value) {

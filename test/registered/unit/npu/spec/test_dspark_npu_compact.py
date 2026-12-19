@@ -372,7 +372,7 @@ class TestNpuCompactMetadata(CustomTestCase):
     def test_noncompact_metadata_preserves_target_branch_host_lengths(self):
         # Keep the merged release's DFlash-family host-length behavior for
         # batches without a ragged layout, including page-boundary sizing.
-        method = _backend_method()
+        method = _backend_method(_is_ngram_verify=lambda _: False)
         backend = SimpleNamespace(
             supports_ragged_verify_graph=False,
             req_to_token_pool=SimpleNamespace(

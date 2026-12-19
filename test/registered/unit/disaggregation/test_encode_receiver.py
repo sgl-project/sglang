@@ -287,6 +287,7 @@ def _make_rdma_waiting_req(
         rid=req.rid,
         input_text="",
         input_ids=[],
+        token_indices_to_pool=None,
         mm_inputs=None,
         mm_routing_labels=None,
     )
@@ -406,6 +407,7 @@ class TestEmbeddingPoolSlotLifetime(CustomTestCase):
             rid="zmq_1",
             input_text="",
             input_ids=[],
+            token_indices_to_pool=None,
             mm_inputs=None,
             mm_routing_labels=None,
         )

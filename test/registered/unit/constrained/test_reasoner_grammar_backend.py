@@ -417,6 +417,12 @@ class TestReasonerGrammarBackend(CustomTestCase):
             self.assertEqual(_allowed_token_ids(mask, [token_id]), [token_id])
             grammar.accept_token(token_id)
 
+    @staticmethod
+    def _inkling_reasoner(backend, tokenizer, **options):
+        return ReasonerGrammarBackend(
+            backend, SimpleNamespace(detector=InklingDetector()), tokenizer, **options
+        )
+
     def test_inkling_tool_masks_cover_the_whole_stream(self):
         """Incomplete tool JSON must not terminate, even without a thinking block."""
         backend, tokenizer = self._make_xgrammar_backend()
@@ -429,9 +435,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
             model_generation_config={},
             tool_call_constraint=("structural_tag", tag),
         )
-        reasoner = ReasonerGrammarBackend(
-            backend, SimpleNamespace(detector=InklingDetector()), tokenizer
-        )
+        reasoner = self._inkling_reasoner(backend, tokenizer)
         ids = INKLING_SPECIAL_TOKEN_IDS
         prefixes = [
             [],
@@ -475,9 +479,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
         """Printed marker strings must remain text rather than opening a tool payload."""
         backend, tokenizer = self._make_xgrammar_backend()
         tag = InklingToolDetector().get_auto_tool_call_structural_tag()
-        reasoner = ReasonerGrammarBackend(
-            backend, SimpleNamespace(detector=InklingDetector()), tokenizer
-        )
+        reasoner = self._inkling_reasoner(backend, tokenizer)
         ids = INKLING_SPECIAL_TOKEN_IDS
         for thinking in (False, True):
             with self.subTest(thinking=thinking):
@@ -559,11 +561,8 @@ class TestReasonerGrammarBackend(CustomTestCase):
                     backend = _DummyGrammarBackend()
                     inner_grammar = MagicMock()
                     backend._dispatch_result = inner_grammar
-                    reasoner = ReasonerGrammarBackend(
-                        backend,
-                        SimpleNamespace(detector=InklingDetector()),
-                        tokenizer,
-                        enable_strict_thinking=strict,
+                    reasoner = self._inkling_reasoner(
+                        backend, tokenizer, enable_strict_thinking=strict
                     )
                     grammar = reasoner._init_value_dispatch(
                         (
@@ -601,11 +600,8 @@ class TestReasonerGrammarBackend(CustomTestCase):
             with self.subTest(
                 key=key, reasoning=reasoning, prefix=bool(prefix), strict=strict
             ):
-                reasoner = ReasonerGrammarBackend(
-                    backend,
-                    SimpleNamespace(detector=InklingDetector()),
-                    tokenizer,
-                    enable_strict_thinking=strict,
+                reasoner = self._inkling_reasoner(
+                    backend, tokenizer, enable_strict_thinking=strict
                 )
                 grammar = reasoner._init_value_dispatch(key, reasoning=reasoning)
                 self._accept_allowed_tokens(grammar, prefix, backend.vocab_size)
@@ -646,9 +642,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
         also after an ordinary framed grammar compiled on the same backend."""
         backend, tokenizer = self._make_xgrammar_backend()
         ids = INKLING_SPECIAL_TOKEN_IDS
-        reasoner = ReasonerGrammarBackend(
-            backend, SimpleNamespace(detector=InklingDetector()), tokenizer
-        )
+        reasoner = self._inkling_reasoner(backend, tokenizer)
         user_turn = [ids[MESSAGE_MODEL], *tokenizer.encode("hi"), ids[END_MESSAGE]]
         open_block = [*user_turn, ids[MESSAGE_MODEL], ids[CONTENT_TEXT]]
         key = ("regex", "yes")
@@ -715,9 +709,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
         """Required and named tool tags spell Inkling's markers as strings; the native
         marker tokens must still match them while payload framing is enabled."""
         backend, tokenizer = self._make_xgrammar_backend()
-        ReasonerGrammarBackend(
-            backend, SimpleNamespace(detector=InklingDetector()), tokenizer
-        )
+        self._inkling_reasoner(backend, tokenizer)
         tools = [Tool(type="function", function={"name": "f", "parameters": {}})]
         request = ChatCompletionRequest(
             model="inkling", messages=[], tools=tools, tool_choice="required"
@@ -745,11 +737,8 @@ class TestReasonerGrammarBackend(CustomTestCase):
         backend, tokenizer = self._make_xgrammar_backend()
         ids = INKLING_SPECIAL_TOKEN_IDS
         with patch.dict(os.environ, {"SGLANG_MAX_THINK_TOKENS": "3"}):
-            reasoner = ReasonerGrammarBackend(
-                backend,
-                SimpleNamespace(detector=InklingDetector()),
-                tokenizer,
-                enable_strict_thinking=True,
+            reasoner = self._inkling_reasoner(
+                backend, tokenizer, enable_strict_thinking=True
             )
         grammar = reasoner._init_value_dispatch(("regex", "yes"), reasoning=True)
         self._accept_allowed_tokens(
@@ -782,11 +771,8 @@ class TestReasonerGrammarBackend(CustomTestCase):
         tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
         for strict in (False, True):
             with self.subTest(strict=strict):
-                reasoner = ReasonerGrammarBackend(
-                    _DummyGrammarBackend(),
-                    SimpleNamespace(detector=InklingDetector()),
-                    tokenizer,
-                    enable_strict_thinking=strict,
+                reasoner = self._inkling_reasoner(
+                    _DummyGrammarBackend(), tokenizer, enable_strict_thinking=strict
                 )
                 self.assertEqual(
                     reasoner.think_end_ids, [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]]
@@ -1315,35 +1301,37 @@ class TestImplicitToolStartOnRealBackends(CustomTestCase):
                     )
 
 
+def _filtered_grammar(inner_grammar):
+    return ReasonerGrammarObject(
+        grammar=inner_grammar,
+        think_end_ids=[7],
+        think_excluded_token_ids=[3, 5],
+        max_think_tokens=-1,
+        enable_token_filter=True,
+        token_filter_fn=set_token_filter_torch,
+        allocate_vocab_mask_fn=lambda vs, bs, d: torch.zeros(
+            (bs, (vs + 31) // 32), dtype=torch.int32
+        ),
+        move_vocab_mask_fn=lambda vm, d: vm,
+        apply_vocab_mask_fn=lambda l, vm: None,
+    )
+
+
 class TestReasonerGrammarObjectRollback(CustomTestCase):
     """Tests for rollback correctness at the THINKING→GENERATION boundary."""
 
-    def _make_object_with_mock_grammar(self):
+    @staticmethod
+    def _after_tokens(*tokens):
         inner_grammar = MagicMock()
         inner_grammar.is_terminated.return_value = False
-        obj = ReasonerGrammarObject(
-            grammar=inner_grammar,
-            think_end_ids=[7],
-            think_excluded_token_ids=[3, 5],
-            max_think_tokens=-1,
-            enable_token_filter=True,
-            token_filter_fn=set_token_filter_torch,
-            allocate_vocab_mask_fn=lambda vs, bs, d: torch.zeros(
-                (bs, (vs + 31) // 32), dtype=torch.int32
-            ),
-            move_vocab_mask_fn=lambda vm, d: vm,
-            apply_vocab_mask_fn=lambda l, vm: None,
-        )
+        obj = _filtered_grammar(inner_grammar)
+        obj.maybe_init_reasoning(True)
+        for token in tokens:
+            obj.accept_token(token)
         return obj, inner_grammar
 
     def test_rollback_at_generation_boundary_returns_to_thinking(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
-        obj.accept_token(10)
-        obj.accept_token(11)
-        obj.accept_token(12)
-        obj.accept_token(7)
+        obj, inner_grammar = self._after_tokens(10, 11, 12, 7)
 
         self.assertTrue(obj._is_generation())
         self.assertEqual(obj.tokens_after_end, 0)
@@ -1357,16 +1345,8 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         inner_grammar.rollback.assert_not_called()
 
     def test_rollback_spanning_both_phases(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
         # 2 thinking tokens + think_end + 3 generation tokens
-        obj.accept_token(10)  # think
-        obj.accept_token(11)  # think
-        obj.accept_token(7)
-        obj.accept_token(20)  # gen 1
-        obj.accept_token(21)  # gen 2
-        obj.accept_token(22)  # gen 3
+        obj, inner_grammar = self._after_tokens(10, 11, 7, 20, 21, 22)
 
         self.assertEqual(obj.tokens_after_end, 3)
 
@@ -1378,13 +1358,7 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         inner_grammar.rollback.assert_called_once_with(3)
 
     def test_rollback_generation_tokens_only(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
-        obj.accept_token(10)  # think
-        obj.accept_token(7)
-        obj.accept_token(20)  # gen 1
-        obj.accept_token(21)  # gen 2
+        obj, inner_grammar = self._after_tokens(10, 7, 20, 21)
 
         # Rollback 1: should only roll back 1 generation token
         obj.rollback(1)
@@ -1393,12 +1367,7 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         inner_grammar.rollback.assert_called_once_with(1)
 
     def test_rollback_thinking_tokens_does_not_touch_grammar(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
-        obj.accept_token(10)
-        obj.accept_token(11)
-        obj.accept_token(12)
+        obj, inner_grammar = self._after_tokens(10, 11, 12)
 
         obj.rollback(2)
         self.assertTrue(obj._is_thinking())
@@ -1407,12 +1376,7 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         inner_grammar.accept_token.assert_not_called()
 
     def test_copy_preserves_state(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
-        obj.accept_token(10)
-        obj.accept_token(7)
-        obj.accept_token(20)
+        obj, inner_grammar = self._after_tokens(10, 7, 20)
 
         self.assertEqual(obj.tokens_in_think, 1)
         self.assertEqual(obj.tokens_after_end, 1)
@@ -1426,11 +1390,7 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
         inner_grammar.copy.assert_called_once()
 
     def test_copy_preserves_thinking_state(self):
-        obj, inner_grammar = self._make_object_with_mock_grammar()
-        obj.maybe_init_reasoning(True)
-
-        obj.accept_token(10)
-        obj.accept_token(11)
+        obj, inner_grammar = self._after_tokens(10, 11)
 
         copy = obj.copy()
         self.assertEqual(copy.tokens_in_think, 2)
@@ -1461,26 +1421,19 @@ class TestReasonerGrammarObjectRollback(CustomTestCase):
 class TestReasonerGrammarObjectFillVocabMask(CustomTestCase):
     """Tests for fill_vocab_mask behavior in different states."""
 
-    def test_thinking_phase_does_not_consult_inner_grammar(self):
+    @staticmethod
+    def _make_masked_object():
         inner_grammar = MagicMock()
         # Must return a real tensor for allocate_vocab_mask since fill_vocab_mask
         # delegates to allocate_vocab_mask via self.grammar when grammar is not None
         inner_grammar.allocate_vocab_mask.side_effect = lambda vs, bs, d: torch.zeros(
             (bs, (vs + 31) // 32), dtype=torch.int32
         )
-        obj = ReasonerGrammarObject(
-            grammar=inner_grammar,
-            think_end_ids=[7],
-            think_excluded_token_ids=[3, 5],
-            max_think_tokens=-1,
-            enable_token_filter=True,
-            token_filter_fn=set_token_filter_torch,
-            allocate_vocab_mask_fn=lambda vs, bs, d: torch.zeros(
-                (bs, (vs + 31) // 32), dtype=torch.int32
-            ),
-            move_vocab_mask_fn=lambda vm, d: vm,
-            apply_vocab_mask_fn=lambda l, vm: None,
-        )
+        obj = _filtered_grammar(inner_grammar)
+        return obj, inner_grammar
+
+    def test_thinking_phase_does_not_consult_inner_grammar(self):
+        obj, inner_grammar = self._make_masked_object()
         obj.maybe_init_reasoning(True)
         mask = obj.allocate_vocab_mask(64, 1, "cpu")
 
@@ -1492,23 +1445,7 @@ class TestReasonerGrammarObjectFillVocabMask(CustomTestCase):
         self.assertEqual(allowed, [0, 1, 7, 8])
 
     def test_generation_phase_consults_inner_grammar(self):
-        inner_grammar = MagicMock()
-        inner_grammar.allocate_vocab_mask.side_effect = lambda vs, bs, d: torch.zeros(
-            (bs, (vs + 31) // 32), dtype=torch.int32
-        )
-        obj = ReasonerGrammarObject(
-            grammar=inner_grammar,
-            think_end_ids=[7],
-            think_excluded_token_ids=[3, 5],
-            max_think_tokens=-1,
-            enable_token_filter=True,
-            token_filter_fn=set_token_filter_torch,
-            allocate_vocab_mask_fn=lambda vs, bs, d: torch.zeros(
-                (bs, (vs + 31) // 32), dtype=torch.int32
-            ),
-            move_vocab_mask_fn=lambda vm, d: vm,
-            apply_vocab_mask_fn=lambda l, vm: None,
-        )
+        obj, inner_grammar = self._make_masked_object()
         obj.maybe_init_reasoning(True)
         obj.accept_token(10)
         obj.accept_token(7)

@@ -36,6 +36,7 @@ class FakeReq(SimpleNamespace):
 
     owner_list = None
     media_prefix_identity = EMPTY_MEDIA_PREFIX
+    spec_target_only_ct = 0
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None

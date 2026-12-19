@@ -1,12 +1,13 @@
 //! A request's tools and `tool_choice` as `serving_chat` reads them, and the
-//! JSON-schema constraint `get_json_schema_constraint` builds for a forced call
-//! without a tool parser.
+//! constraint they put on the output: DeepSeek's model tag under its parsers,
+//! else the JSON schema `get_json_schema_constraint` builds for a forced call.
 
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
 use super::{Unsupported, schema_is_standard};
+use crate::openai::tag::deepseek::{Calls, Dsml, deepseek_dsml, deepseek_tool_tag};
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
@@ -49,12 +50,20 @@ impl Tool {
         serde_json::from_value(tool.clone()).ok()
     }
 
-    fn reproduced(&self, forced: bool) -> bool {
+    /// A schema a constraint embeds must not have definitions
+    /// `hoist_json_schema_defs` would move.
+    fn reproduced(&self, constrained: bool) -> bool {
         let parameters = &self.function.parameters;
         self.defer_loading.is_none()
             && self.function.defer_loading.is_none()
             && (parameters.is_null() || schema_is_standard(parameters))
-            && !(forced && has_nested_definitions(parameters))
+            && !(constrained && has_nested_definitions(parameters))
+    }
+
+    /// Recipe's conversion: no parameters, or an object schema.
+    fn takes_object(&self) -> bool {
+        let parameters = &self.function.parameters;
+        parameters.is_null() || parameters["type"] == "object"
     }
 
     fn is_named(&self, name: &str) -> bool {
@@ -135,8 +144,26 @@ impl ToolChoice {
 }
 
 pub(super) struct RequestTools {
-    pub(super) choice: ToolChoice,
+    choice: ToolChoice,
     tools: Vec<Tool>,
+}
+
+/// The parsers a server runs with, which decide how tool calls are constrained.
+pub(super) struct Parsers<'a> {
+    pub(super) tool_call: Option<&'a str>,
+    pub(super) reasoning: Option<&'a str>,
+    pub(super) chat_encoding_spec: Option<&'a str>,
+}
+
+impl Parsers<'_> {
+    fn deepseek_dsml(&self) -> Option<&'static Dsml> {
+        deepseek_dsml(self.tool_call, self.chat_encoding_spec, self.reasoning)
+    }
+}
+
+pub(super) enum ToolConstraint {
+    JsonSchema(Value),
+    StructuralTag(Value),
 }
 
 impl RequestTools {
@@ -159,21 +186,93 @@ impl RequestTools {
             Some(_) => return Err(Unsupported("invalid_request")),
         };
         choice.validate(&tools)?;
-        let forced = choice.forces_call();
-        if !tools.iter().all(|tool| tool.reproduced(forced)) {
+        let strict = tools.iter().any(|tool| tool.function.strict == Some(true));
+        let constrained = choice != ToolChoice::None && (choice.forces_call() || strict);
+        if !tools.iter().all(|tool| tool.reproduced(constrained)) {
             return Err(Unsupported("tool_definition"));
         }
         let callable = !tools.is_empty() && choice != ToolChoice::None;
         Ok(callable.then_some(Self { choice, tools }))
     }
 
-    pub(super) fn strict(&self) -> bool {
+    /// # Errors
+    /// A forced call or strict tools under a parser or encoding spec whose
+    /// constraint is not reproduced, and a tool schema DeepSeek's recipe rejects.
+    pub(super) fn check_parsers(&self, parsers: &Parsers<'_>) -> Result<(), Unsupported> {
+        let deepseek_encoding = matches!(parsers.chat_encoding_spec, Some("dsv4" | "dsv41"));
+        if deepseek_encoding && !self.rendered().all(Tool::takes_object) {
+            return Err(Unsupported("invalid_request"));
+        }
+        let parser_constrains = self.choice.forces_call() || self.strict();
+        let parsed = parsers.tool_call.is_some() || parsers.chat_encoding_spec.is_some();
+        match parser_constrains && parsed && parsers.deepseek_dsml().is_none() {
+            true => Err(Unsupported("tool_choice")),
+            false => Ok(()),
+        }
+    }
+
+    /// The output's constraint, given whether the request is `constrained` already.
+    ///
+    /// # Errors
+    /// A forced call next to another constraint, which `to_sampling_params`
+    /// refuses, a DeepSeek tag next to one, and what the tags do not reproduce.
+    pub(super) fn constraint(
+        &self,
+        parsers: &Parsers<'_>,
+        parallel_tool_calls: bool,
+        constrained: bool,
+    ) -> Result<Option<ToolConstraint>, Unsupported> {
+        let Some(dsml) = parsers.deepseek_dsml() else {
+            let Some(schema) = self.json_schema_constraint(parallel_tool_calls)? else {
+                return Ok(None);
+            };
+            return match constrained {
+                true => Err(Unsupported("invalid_request")),
+                false => Ok(Some(ToolConstraint::JsonSchema(schema))),
+            };
+        };
+        let calls = match &self.choice {
+            ToolChoice::Required => Calls::Required,
+            ToolChoice::Named(name) => Calls::Named(name),
+            ToolChoice::Auto => Calls::Auto,
+            ToolChoice::None => return Ok(None),
+        };
+        let functions: Vec<_> = self.functions().collect();
+        let Some(tag) = deepseek_tool_tag(dsml, calls, &functions, parallel_tool_calls)? else {
+            return Ok(None);
+        };
+        match constrained {
+            true => Err(Unsupported("tool_choice")),
+            false => Ok(Some(ToolConstraint::StructuralTag(tag))),
+        }
+    }
+
+    /// The tools recipe receives: a named choice's alone.
+    fn rendered(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.iter().filter(|tool| match &self.choice {
+            ToolChoice::Named(name) => tool.is_named(name),
+            _ => true,
+        })
+    }
+
+    fn functions(&self) -> impl Iterator<Item = (&str, &Value, Option<bool>)> {
+        self.rendered().map(|tool| {
+            let function = &tool.function;
+            (
+                function.name.as_str(),
+                &function.parameters,
+                function.strict,
+            )
+        })
+    }
+
+    fn strict(&self) -> bool {
         self.tools
             .iter()
             .any(|tool| tool.function.strict == Some(true))
     }
 
-    pub(super) fn json_schema_constraint(
+    fn json_schema_constraint(
         &self,
         parallel_tool_calls: bool,
     ) -> Result<Option<Value>, Unsupported> {
@@ -472,5 +571,14 @@ mod tests {
             request(&[nested], json!("required")).err(),
             Some(Unsupported("tool_definition"))
         );
+    }
+
+    #[test]
+    fn strict_definitions_to_hoist_are_refused_unless_tools_are_off() {
+        let nested = json!({"function": {"name": "f", "strict": true, "parameters":
+            {"type": "object", "properties": {"x": {"$defs": {}}}}}});
+        let parse = |choice: &str| request(slice::from_ref(&nested), json!(choice));
+        assert_eq!(parse("auto").err(), Some(Unsupported("tool_definition")));
+        assert!(parse("none").unwrap().is_none());
     }
 }

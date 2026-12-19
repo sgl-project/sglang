@@ -151,7 +151,14 @@ def test_replicated_video_tower_matches_native_tp1(published_server_args) -> Non
             expected = native(patches, grid)
 
         for size, rank in [(1, 0), (2, 0), (2, 1)]:
-            with _tensor_parallel_scope(size, rank):
+            with (
+                _tensor_parallel_scope(size, rank),
+                patch.object(
+                    qwen_vl_vision,
+                    "_measures_vision_backends",
+                    side_effect=AssertionError("H3 video must keep native vision math"),
+                ),
+            ):
                 select_backend.reset_mock()
                 tower = Qwen3VLVisionTransformer(config, replicated=True)
                 assert select_backend.call_args.kwargs["allow_fa3"] is False
