@@ -54,6 +54,8 @@ class BaseFormatDetector(ABC):
         # Critical for serving layer to calculate remaining content when streaming ends.
         # Each index corresponds to a tool_id. Example: ['{"location": "San Francisco"', '{"temp": 72']
         self.streamed_args_for_tool: List[str] = []
+        # Consumed input, key and unsent JSON for an open string argument.
+        self._open_string: Optional[tuple[str, str, str]] = None
 
         # Token configuration (override in subclasses)
         self.bot_token = ""
@@ -126,6 +128,66 @@ class BaseFormatDetector(ABC):
                 return i
         return 0
 
+    def _remember_open_string(self, text: str, args: Any, args_json: str) -> None:
+        if not isinstance(args, dict) or not args:
+            return
+        key = next(reversed(args))
+        if not isinstance(args[key], str):
+            return
+        # The partial parser supplied the closing quote and brace. A
+        # repeated key can replace a value that was already streamed.
+        open_args = args_json[:-2]
+        sent = self.streamed_args_for_tool[self.current_tool_id]
+        if not open_args.startswith(sent):
+            return
+
+        # A partial parse can also end inside a key or a nested object.
+        # Check the actual last pair in the input, including duplicate keys.
+        text = text.rstrip()
+        try:
+            field, pairs = json.loads(text + '"}}', object_pairs_hook=tuple)[-1]
+        except json.JSONDecodeError:
+            return
+        if field in ("arguments", "parameters") and pairs[-1] == (key, args[key]):
+            self._open_string = (text, key, open_args[len(sent) :])
+
+    def _extend_open_string(self, text: str) -> Optional[StreamingParseResult]:
+        # A subclass can finish a call without going through the base parser.
+        if self._open_string is None or not self.current_tool_name_sent:
+            return None
+        prefix, key, pending = self._open_string
+
+        # Match partial_json_parser: trailing whitespace and an unfinished
+        # escape stay in the buffer until another chunk resolves them.
+        text = text.rstrip()
+        if text.endswith("\\") and (len(text) - len(text.rstrip("\\"))) % 2:
+            text = text[:-1]
+        # Some detectors rewrite their buffer before delegating to us.
+        if not text.startswith(prefix):
+            return None
+        if text == prefix:
+            return StreamingParseResult()
+
+        tail = text[len(prefix) :]
+        if "\\u" in tail:  # A surrogate pair can span two chunks.
+            return None
+        try:
+            suffix = json.loads('"' + tail + '"')
+        except json.JSONDecodeError:
+            # The string closed or the escape is incomplete. Let the full
+            # parser handle structure, remaining calls and malformed input.
+            return None
+
+        # The old and new serialized objects agree up to the old closing
+        # quote. As in the full path, only stream this common prefix.
+        index = self.current_tool_id
+        self.prev_tool_call_arr[index]["arguments"][key] += suffix
+        self.streamed_args_for_tool[index] += pending
+        self._open_string = (text, key, json.dumps(suffix, ensure_ascii=False)[1:-1])
+        return StreamingParseResult(
+            calls=[ToolCallItem(tool_index=index, parameters=pending)]
+        )
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
@@ -197,8 +259,14 @@ class BaseFormatDetector(ABC):
                 if start_idx >= len(current_text):
                     return StreamingParseResult()
 
+                json_text = current_text[start_idx:]
+                result = self._extend_open_string(json_text)
+                if result is not None:
+                    return result
+                self._open_string = None
+
                 try:
-                    obj, end_idx = _partial_json_loads(current_text[start_idx:], flags)
+                    obj, end_idx = _partial_json_loads(json_text, flags)
                 except (MalformedJSON, json.JSONDecodeError):
                     # Separator landed on non-JSON markup; fall back to
                     # bot_token which skips past all inter-object markup.
@@ -209,9 +277,8 @@ class BaseFormatDetector(ABC):
                         )
                         if start_idx >= len(current_text):
                             return StreamingParseResult()
-                        obj, end_idx = _partial_json_loads(
-                            current_text[start_idx:], flags
-                        )
+                        json_text = current_text[start_idx:]
+                        obj, end_idx = _partial_json_loads(json_text, flags)
                     else:
                         raise
 
@@ -340,6 +407,11 @@ class BaseFormatDetector(ABC):
                             ],
                         )
                         self.streamed_args_for_tool[tool_index_to_use] += argument_diff
+
+                    if not is_current_complete:
+                        self._remember_open_string(
+                            json_text, cur_arguments, cur_args_json
+                        )
 
             return res
 
