@@ -114,3 +114,13 @@ class PageInterleaveHostPool:
         mask = self.placement.local_mask(host_indices, self.shard_rank)
         positions = torch.nonzero(mask[:: self.page_size]).squeeze(1).tolist()
         return positions, self.placement.local_index(host_indices[mask])
+
+    def owned_storage_page_count(self, host_indices: torch.Tensor) -> int:
+        """Count this rank's pages of a storage batch without gathering their
+        rows. Ownership is elementwise, so reading it at each page's first
+        token index keeps the count equal to
+        len(owned_storage_pages(host_indices)[0]) for every input."""
+        mask = self.placement.local_mask(
+            host_indices[:: self.page_size], self.shard_rank
+        )
+        return int(mask.sum())

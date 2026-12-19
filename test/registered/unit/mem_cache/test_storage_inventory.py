@@ -259,8 +259,10 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
                 controller.storage_backend = backend
                 controller.storage_stop_event = threading.Event()
                 controller.page_size = 2
-                controller.page_set_func = lambda keys, indices, extra: all(
-                    backend.batch_set_v1(keys, indices, extra)
+                # page_set_func reports the number of pages written (the int
+                # contract), not a bool; a full write returns len(keys).
+                controller.page_set_func = lambda keys, indices, extra: sum(
+                    map(bool, backend.batch_set_v1(keys, indices, extra))
                 )
                 metadata = {"p0": stored(17), "p1": stored(18, parent=17)}
                 operation = StorageOperation(
@@ -509,6 +511,8 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
         cache.ongoing_backup = {}
         cache._backup_requested_tokens = {}
         cache.page_size = 2
+        cache.enable_storage_metrics = False
+        cache.storage_metrics_collector = None
         return cache
 
     def test_backup_carries_metadata_only_for_a_publishing_shard(self):
@@ -644,6 +648,7 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
             prefetch_stop_policy="best_effort",
             write_through_threshold=1,
             storage_kv_events_enabled=False,
+            clear_hicache_gauges=lambda: None,
         )
         attachment = module.StorageAttachment(cache)
         attachment.apply_runtime_config = MagicMock()

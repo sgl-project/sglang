@@ -643,6 +643,12 @@ class HiCacheStorage(ABC):
         """
         pass
 
+    def batch_set_counted(self, keys: List[str], values: Optional[Any] = None) -> int:
+        """Pages stored before the first failure. The default is all-or-nothing;
+        a backend that commits pages incrementally (e.g. HiCacheFile) overrides
+        this to report the pages that landed before a rejection."""
+        return len(keys) if self.batch_set(keys, values) else 0
+
     @abstractmethod
     def exists(self, key: str) -> bool:
         """
@@ -1345,6 +1351,14 @@ class HiCacheFile(HiCacheStorage):
                 self.metadata_cache.remove(suffixed)
             return False
 
+    def batch_set_counted(self, keys: List[str], values: List[Any]) -> int:
+        """Pages written before the first failure. The loop commits one page
+        at a time, so the pages before a failed one are already on disk."""
+        for i, (key, value) in enumerate(zip(keys, values)):
+            if not self.set(key, value):
+                return i
+        return len(keys)
+
     def batch_set(
         self,
         keys: List[str],
@@ -1352,10 +1366,7 @@ class HiCacheFile(HiCacheStorage):
         target_locations: Optional[Any] = None,
         target_sizes: Optional[Any] = None,
     ) -> bool:
-        for key, value in zip(keys, values):
-            if not self.set(key, value):
-                return False
-        return True
+        return self.batch_set_counted(keys, values) == len(keys)
 
     def exists(self, key: str) -> bool:
         return all(self._file_exists(stem) for stem in self._get_component_keys(key))
