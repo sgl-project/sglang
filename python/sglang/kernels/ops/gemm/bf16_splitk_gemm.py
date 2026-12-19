@@ -11,12 +11,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# Prefill meets every row count: M is a run-time argument,
+# and Triton does not key variants on it (a plain int is keyed on 1 and on multiples of 16).
+@triton.jit(do_not_specialize=["M"])
 def _dense_partial(
     X,
     W,
     P,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
