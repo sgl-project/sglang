@@ -1841,6 +1841,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
 
+    def glue_draft_metadata(self) -> str:
+        # Check the linear side first so a rejection leaves the full-attn child untouched.
+        for backend in (self.linear_attn_backend, self.full_attn_backend):
+            why = backend.glue_draft_metadata()
+            if why:
+                return why
+        return ""
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
