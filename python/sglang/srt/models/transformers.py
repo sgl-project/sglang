@@ -51,7 +51,12 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
-from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
+from sglang.srt.layers.pooler import (
+    EmbeddingPoolerOutput,
+    Pooler,
+    PoolingType,
+    score_and_pool,
+)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer
@@ -537,6 +542,7 @@ _MULTIMODAL_DYNAMIC_ARG_DIMS: dict[str, int] = {
 
 class TransformersBase(nn.Module):
     torch_compile_dynamic_arg_dims: dict[str, int] = _BASE_DYNAMIC_ARG_DIMS
+    _is_sequence_classifier = False
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -609,6 +615,18 @@ class TransformersBase(nn.Module):
 
         # Resolve model class for _supports_attention_backend check
         model_cls = _resolve_attention_backend_model_cls(config)
+        if self._is_sequence_classifier:
+            from transformers.modeling_layers import GenericForSequenceClassification
+
+            # A linear weight alone doesn't tell us how to pool (e.g. CLS vs LAST).
+            if (
+                getattr(model_cls, "forward", None)
+                is not GenericForSequenceClassification.forward
+            ):
+                raise ValueError(
+                    f"Unsupported sequence classification head for {model_cls}. "
+                    "The Transformers backend supports the generic last-token classifier."
+                )
 
         supports_backend = (
             getattr(model_cls, "_supports_attention_backend", True)
@@ -1083,6 +1101,14 @@ class TransformersBase(nn.Module):
             assert self.pooler is not None, (
                 "pooling is not enabled for this model class"
             )
+            if self._is_sequence_classifier:
+                return score_and_pool(
+                    self.classifier,
+                    self.pooler,
+                    hidden_states,
+                    forward_batch,
+                    input_ids,
+                )
             return self.pooler(hidden_states, forward_batch)
 
         assert self.logits_processor is not None and self.lm_head is not None
@@ -1139,6 +1165,52 @@ class EmbeddingMixin:
         pooling_type = PoolingType.CLS if pooling_name == "CLS" else PoolingType.LAST
         normalize = bool(getattr(self.config, "normalize", True))
         self.pooler = Pooler(pooling_type=pooling_type, normalize=normalize)
+
+
+class _SequenceClassificationHead(nn.Linear):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # The backbone loader can ignore unexpected biases, but dropping one
+        # from the score head would change every logit.
+        loaded = set()
+        for name, weight in weights:
+            if name != "weight":
+                raise ValueError(
+                    f"Unsupported sequence classification weight: classifier.{name}"
+                )
+            default_weight_loader(self.weight, weight)
+            loaded.add(name)
+        return loaded
+
+
+class SequenceClassificationMixin:
+    _is_sequence_classifier = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ignore_unexpected_prefixes.append("lm_head.")
+        if not self.pp_group.is_last_rank:
+            self._register_missing_prefix("classifier")
+            return
+        self.classifier = _SequenceClassificationHead(
+            self.text_config.hidden_size, self.config.num_labels, bias=False
+        )
+        self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=False)
+        self._classifier_loaded = False
+
+    def begin_full_weight_load(self) -> None:
+        self._classifier_loaded = False
+
+    def validate_loaded_weights(self) -> None:
+        if self.pp_group.is_last_rank and not self._classifier_loaded:
+            raise ValueError(
+                "Missing sequence classification weight: classifier.weight"
+            )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = super().load_weights(weights)
+        if "classifier.weight" in loaded:
+            self._classifier_loaded = True
+        return loaded
 
 
 class MoEMixin:
@@ -1653,24 +1725,26 @@ class TransformersMultiModalMoEEmbeddingModel(
     pass
 
 
-class TransformersForSequenceClassification(EmbeddingMixin, TransformersBase):
+class TransformersForSequenceClassification(
+    SequenceClassificationMixin, TransformersBase
+):
     pass
 
 
 class TransformersMoEForSequenceClassification(
-    MoEMixin, EmbeddingMixin, TransformersBase
+    MoEMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
 
 class TransformersMultiModalForSequenceClassification(
-    MultiModalMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
 
 class TransformersMultiModalMoEForSequenceClassification(
-    MultiModalMixin, MoEMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, MoEMixin, SequenceClassificationMixin, TransformersBase
 ):
     pass
 
