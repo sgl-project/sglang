@@ -859,7 +859,13 @@ async def execute_web_tool_calls(
 # (``/report(2)``, Wikipedia's ``(disambiguation)``), so a result is cited by
 # its whole URL and not as the prefix of a deeper page the answer links instead.
 _URL_CHAR = r"[^\s<>\"'`\[\]()\\{}]"
-_ANSWER_URL = re.compile(rf"https?://(?:{_URL_CHAR}|\({_URL_CHAR}*\))+")
+# An apostrophe is valid inside a path segment (``/wiki/King's_College``) but
+# also delimits a quoted URL, so it only joins the match when a URL character
+# follows it; a trailing quote stays outside the span.
+_ANSWER_URL = re.compile(
+    rf"https?://(?:{_URL_CHAR}|'(?={_URL_CHAR})"
+    rf"|\((?:{_URL_CHAR}|'(?={_URL_CHAR}))*\))+"
+)
 _URL_SENTENCE_PUNCTUATION = ".,;:!?"
 
 

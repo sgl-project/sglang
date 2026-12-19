@@ -161,6 +161,48 @@ class TestWebToolContract(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((tool.role, tool.content), ("tool", "Invalid"))
 
 
+    def test_citation_keeps_an_apostrophe_inside_the_url(self):
+        """Cutting at ``'`` cited the prefix page, or nothing at all.
+
+        The apostrophe in ``King's_College_London`` belongs to the URL; the
+        pair quoting a plain URL does not.
+        """
+        short = "https://example.org/wiki/King"
+        target = short + "'s_College_London"
+        answer = f"[University]({target})"
+        for results, cited in (
+            (
+                [
+                    {"url": short, "title": "King"},
+                    {"url": target, "title": "University"},
+                ],
+                (target, "University"),
+            ),
+            ([{"url": target, "title": "University"}], (target, "University")),
+            ([{"url": short, "title": "King"}], None),
+        ):
+            execution = web_tools.WebToolExecution(
+                call_id="c1", formatted_output="", results=results
+            )
+            citations = web_tools.build_url_citations([execution], answer)
+            if cited is None:
+                self.assertEqual(citations, [])
+            else:
+                (citation,) = citations
+                span = citation["url_citation"]
+                self.assertEqual((span["url"], span["title"]), cited)
+                self.assertEqual(answer[span["start_index"] : span["end_index"]], target)
+
+        execution = web_tools.WebToolExecution(
+            call_id="c1",
+            formatted_output="",
+            results=[{"url": short, "title": "King"}],
+        )
+        (citation,) = web_tools.build_url_citations([execution], f"'{short}'")
+        span = citation["url_citation"]
+        self.assertEqual((span["url"], span["title"]), (short, "King"))
+
+
 class TestChatWebSearch(unittest.IsolatedAsyncioTestCase):
     """/v1/chat/completions requests that run the web tool loop.
 
