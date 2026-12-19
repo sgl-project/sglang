@@ -4,6 +4,7 @@ import sys
 
 import pytest
 import torch
+from triton.runtime.autotuner import Autotuner
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill import topk_sparse
 from sglang.srt.utils import is_gfx942_supported
@@ -99,6 +100,40 @@ def test_subk_tiled_prefill_matches_untiled(monkeypatch, fp8_kv):
     # SUB_K is not in the autotune key, so both runs share one config; check it too.
     ref = _reference(q, k, v, meta)
     torch.testing.assert_close(tiled.float(), ref, atol=2e-2, rtol=2e-2)
+
+
+def _autotuner():
+    fn = topk_sparse._gqa_share_sparse_fwd_kernel
+    while not isinstance(fn, Autotuner):
+        fn = fn.fn
+    return fn
+
+
+_MFMA_CONFIGS = [c for c in _autotuner().configs if "matrix_instr_nonkdim" in c.kwargs]
+
+
+def test_mfma_configs_are_enabled():
+    assert {c.num_warps for c in _MFMA_CONFIGS} == {1, 2}
+
+
+@pytest.mark.parametrize("fp8_kv", [False, True])
+@pytest.mark.parametrize(
+    "config", _MFMA_CONFIGS, ids=lambda c: f"mfma16-kpack2-w{c.num_warps}"
+)
+def test_each_mfma_config_matches_reference(monkeypatch, config, fp8_kv):
+    # A single-config list makes the autotuner launch it without benchmarking, so
+    # every MFMA config is checked whichever one would win the tuning.
+    tuner = _autotuner()
+    monkeypatch.setattr(tuner, "configs", [config])
+    monkeypatch.setattr(tuner, "cache", {})
+    torch.manual_seed(0)
+    q, k, v, meta = _inputs()
+    if fp8_kv:
+        k, v = k.to(_fp8_kv_dtype()), v.to(_fp8_kv_dtype())
+    out = _run(q, k, v, meta)
+    torch.testing.assert_close(
+        out.float(), _reference(q, k, v, meta), atol=2e-2, rtol=2e-2
+    )
 
 
 if __name__ == "__main__":
