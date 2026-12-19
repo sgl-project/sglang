@@ -20,6 +20,10 @@ from sglang.srt.parser.glm53_chat_template import (
     render_glm53_flash_segments,
     render_glm53_segments,
 )
+from sglang.srt.parser.minimax_m3_chat_template import (
+    is_minimax_m31_template,
+    render_minimax_m31_segments,
+)
 from sglang.srt.parser.muse_spark_chat_template import (
     is_muse_spark_template,
     render_muse_spark_segments,
@@ -94,9 +98,20 @@ MUSE_SPARK = PythonChatTemplate(
     supports_inline_system=False,
 )
 
+MINIMAX_M31 = PythonChatTemplate(
+    name="minimax-m3.1",
+    render_segments=render_minimax_m31_segments,
+    content_format="openai",
+    reasoning_config=None,
+    may_reorder_tool_results=False,
+    supports_inline_system=True,
+    reasoning_parser="minimax-m3",
+    tool_call_parser="minimax-m3",
+)
+
 PYTHON_CHAT_TEMPLATES: Dict[str, PythonChatTemplate] = {
     template.name: template
-    for template in (GLM53, GLM53_FLASH, NEMOTRON_PARSE, MUSE_SPARK)
+    for template in (GLM53, GLM53_FLASH, NEMOTRON_PARSE, MUSE_SPARK, MINIMAX_M31)
 }
 
 _GLM53_TEMPLATES_BY_ARCH = {
@@ -104,6 +119,7 @@ _GLM53_TEMPLATES_BY_ARCH = {
     "Glm5NextForConditionalGeneration": GLM53_FLASH,
 }
 _MUSE_SPARK_ARCH = "MuseSparkForConditionalGeneration"
+_MINIMAX_M3_ARCH = "MiniMaxM3SparseForConditionalGeneration"
 
 
 def get_python_chat_template(name: str) -> Optional[PythonChatTemplate]:
@@ -150,13 +166,17 @@ def resolve_python_chat_template(
 def resolve_exact_python_chat_template(
     hf_config: Any, chat_template: Optional[str]
 ) -> Optional[PythonChatTemplate]:
-    # Matched on the template text, so a --chat-template file counts too:
-    # Muse Spark's launch default is the checkpoint's own chat_template.jinja.
-    if not is_muse_spark_template(chat_template):
+    # Matched on the template text,
+    # so a --chat-template file with the same text counts too.
+    if is_muse_spark_template(chat_template):
+        architecture, template = _MUSE_SPARK_ARCH, MUSE_SPARK
+    elif is_minimax_m31_template(chat_template):
+        architecture, template = _MINIMAX_M3_ARCH, MINIMAX_M31
+    else:
         return None
     architectures = hf_config.architectures or []
-    if architectures and architectures[0] == _MUSE_SPARK_ARCH:
-        return MUSE_SPARK
+    if architectures and architectures[0] == architecture:
+        return template
     return None
 
 
