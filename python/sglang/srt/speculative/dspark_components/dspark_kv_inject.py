@@ -16,6 +16,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     compute_position,
     compute_spec_mrope_positions,
 )
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.utils import is_pin_memory_available
 
@@ -58,6 +59,7 @@ class TargetHiddenKvInjector:
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.model_runner = model_runner
         self.device = device
         self.verify_num_draft_tokens = verify_num_draft_tokens
@@ -118,9 +120,18 @@ class TargetHiddenKvInjector:
                 repeats,
                 output_size=num_tokens,
             )
-        # The draft KV goes to the slots the target prefill writes.
+        # The draft KV goes to the slots the target prefill writes,
+        # or to the ROCm draft KV ring's rows.
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
-        cache_loc = self.ids_for(iteration_ids)
+        if self.draft_kv_ring is None:
+            cache_loc = self.ids_for(iteration_ids)
+        else:
+            cache_loc = self.draft_kv_ring.extend_locs(
+                req_pool_indices=batch.req_pool_indices,
+                positions=positions,
+                extend_lens=ctx_lens.to(torch.int64),
+                seq_ends=(draft_seq_lens + ctx_lens).to(torch.int64),
+            )
         pool = self.draft_model_runner.token_to_kv_pool
         swa_loc = None
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):

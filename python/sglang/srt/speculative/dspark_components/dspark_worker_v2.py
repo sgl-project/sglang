@@ -36,7 +36,8 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
+from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import dspark_split_accept_group
 from sglang.srt.speculative.dp_spec_prefill_coordination import (
@@ -60,6 +61,9 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     make_next_draft_input,
+)
+from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
+    maybe_build_dspark_draft_kv_ring,
 )
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
@@ -207,6 +211,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
+        self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         pp = get_parallel().pp_group
         if pp.world_size > 1 and "LingV3ForCausalLMDSparkMLA" in (
             self.model_runner.spec_aux_config.draft_model_config.hf_config.architectures
@@ -717,6 +722,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        self.draft_kv_ring = maybe_build_dspark_draft_kv_ring(
+            draft_hf_config=self.draft_model_runner.model_config.hf_config,
+            draft_pool=self.draft_model_runner.token_to_kv_pool,
+            req_to_token_rows=self.model_runner.req_to_token_pool.req_to_token.shape[0],
+            device=self.device,
+            log_rank_zero=self._target_tp_rank == 0,
+        )
+        self._kv_injector.draft_kv_ring = self.draft_kv_ring
+        self._proposer.draft_kv_ring = self.draft_kv_ring
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -724,6 +738,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{type(self.draft_model).__name__} folds the static verify commit, "
                 "but its FULL KV slots are not the target's unremapped slots"
             )
+
+    def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
+        # The ring's draft KV lives outside the HiCache pools.
+        if self.draft_kv_ring is not None:
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
 
     def init_attention_backends(self):
         if not self._hosts_draft:
@@ -744,6 +764,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None:
+            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
@@ -1014,6 +1036,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_pool.set_swa_valid_from(
                     batch.req_pool_indices.index_select(0, placed_rows), valid_from
                 )
+        if self.draft_kv_ring is not None:
+            self.draft_kv_ring.record_floors(
+                batch.reqs,
+                batch.prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+            )
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(
