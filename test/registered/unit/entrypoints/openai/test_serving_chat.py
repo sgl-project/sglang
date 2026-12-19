@@ -4716,6 +4716,89 @@ class ServingChatTestCase(CustomTestCase):
                     "".join(reasoning_parts), "Let me think." if enabled else ""
                 )
 
+    def test_qwen4_spelled_think_end_uses_output_ids(self):
+        """Serving chat feeds output_ids into Qwen4ReasoningDetector in both
+        non-streaming and streaming paths so a spelled </think> stays in reasoning."""
+        id_to_piece = {
+            248069: "</think>",
+            10: "Check ",
+            11: "</",
+            12: "think",
+            13: ">",
+            14: " first.",
+            15: "Answer.",
+        }
+        self.tm.tokenizer.convert_tokens_to_ids.side_effect = lambda tok: (
+            248069 if tok == "</think>" else None
+        )
+        self.tm.tokenizer.convert_ids_to_tokens.side_effect = id_to_piece.get
+        self.tm.tokenizer.decode.side_effect = lambda ids, **_: "".join(
+            id_to_piece[i] for i in ids
+        )
+        self.chat.reasoning_parser = "qwen4"
+        self.template_manager.force_reasoning = True
+
+        token_ids = [10, 11, 12, 13, 14, 248069, 15]
+        full_text = "".join(id_to_piece[i] for i in token_ids)
+
+        # Non-streaming path
+        req = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+        ret_item = {
+            "text": full_text,
+            "output_ids": token_ids,
+            "meta_info": {
+                "id": "chatcmpl-qwen4",
+                "prompt_tokens": 5,
+                "completion_tokens": len(token_ids),
+                "cached_tokens": 0,
+                "finish_reason": {"type": "stop"},
+            },
+            "index": 0,
+        }
+        choice = self.chat._build_chat_response(req, [ret_item], 0).choices[0]
+        self.assertEqual(choice.message.reasoning_content, "Check </think> first.")
+        self.assertEqual(choice.message.content, "Answer.")
+
+        # Streaming path (incremental and cumulative output_ids)
+        for incremental in (True, False):
+            with (
+                self.subTest(incremental=incremental),
+                get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ),
+            ):
+                stream_req = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": "user", "content": "Hi"}],
+                    stream=True,
+                    stream_reasoning=True,
+                )
+                parsers = {}
+                reasoning_parts, content_parts = [], []
+                seen_ids = []
+                for idx, tid in enumerate(token_ids):
+                    seen_ids.append(tid)
+                    chunk = {
+                        "output_ids": [tid] if incremental else list(seen_ids),
+                    }
+                    reasoning, content = self.chat._process_reasoning_stream(
+                        0,
+                        id_to_piece[tid],
+                        parsers,
+                        chunk,
+                        stream_req,
+                        finish_reason_type=(
+                            "stop" if idx == len(token_ids) - 1 else None
+                        ),
+                    )
+                    reasoning_parts.append(reasoning or "")
+                    content_parts.append(content or "")
+                self.assertEqual("".join(reasoning_parts), "Check </think> first.")
+                self.assertEqual("".join(content_parts), "Answer.")
+
     def _setup_mistral_reasoning(self):
         self.tm.server_args.reasoning_parser = "mistral"
         self.chat.reasoning_parser = "mistral"

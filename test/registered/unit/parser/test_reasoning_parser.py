@@ -801,6 +801,316 @@ class TestQwen4ReasoningParser(CustomTestCase):
             ("step one, step two", "done"),
         )
 
+    class _FakeQwen4Tokenizer:
+        """Minimal tokenizer mirroring Qwen4's special vs ordinary BPE tokens."""
+
+        THINK_START_ID = 248068
+        THINK_END_ID = 248069
+
+        def __init__(self):
+            self._id_to_piece = {
+                self.THINK_START_ID: "<think>",
+                self.THINK_END_ID: "</think>",
+                10: "Let me mention ",
+                11: "</",
+                12: "think",
+                13: ">",
+                14: " inside thought.",
+                15: "Final answer.",
+                16: "<",
+                17: "</th",
+                18: "ink>",
+                19: "a",
+                20: b"\xe4\xb8",  # first 2 bytes of UTF-8 '中'
+                21: b"\xad",  # final byte of UTF-8 '中'
+                22: "b",
+                23: "Still thinking ",
+            }
+            self._special = {
+                "<think>": self.THINK_START_ID,
+                "</think>": self.THINK_END_ID,
+            }
+
+        def convert_tokens_to_ids(self, token):
+            return self._special.get(token)
+
+        def convert_ids_to_tokens(self, token_id):
+            piece = self._id_to_piece.get(token_id)
+            return piece if isinstance(piece, str) else None
+
+        def decode(
+            self,
+            token_ids,
+            skip_special_tokens=False,
+            spaces_between_special_tokens=False,
+        ):
+            del spaces_between_special_tokens
+            buf = bytearray()
+            for tid in token_ids:
+                if skip_special_tokens and tid in (
+                    self.THINK_START_ID,
+                    self.THINK_END_ID,
+                ):
+                    continue
+                piece = self._id_to_piece[tid]
+                if isinstance(piece, bytes):
+                    buf.extend(piece)
+                else:
+                    buf.extend(piece.encode("utf-8"))
+            return buf.decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _stream_with_ids(
+        parser, tokenizer, token_ids, cuts, *, cumulative=False, skip_special=False
+    ):
+        reasoning, content = "", ""
+        seen = []
+        emitted_text = ""
+        for a, b in zip([0, *cuts], [*cuts, len(token_ids)]):
+            chunk_ids = token_ids[a:b]
+            seen.extend(chunk_ids)
+            full_text = tokenizer.decode(seen, skip_special_tokens=skip_special)
+            # Mimic incremental detokenizer holding back trailing replacement chars.
+            if full_text.endswith("\ufffd"):
+                delta = ""
+            else:
+                delta = full_text[len(emitted_text) :]
+                emitted_text = full_text
+            r, c = parser.parse_stream_chunk(
+                delta,
+                output_ids=list(seen) if cumulative else chunk_ids,
+                cumulative_output_ids=cumulative,
+            )
+            reasoning += r or ""
+            content += c or ""
+        end_r, end_c = parser.parse_stream_end()
+        reasoning += end_r or ""
+        content += end_c or ""
+        return reasoning, content
+
+    def test_spelled_think_end_ignored_when_output_ids_provided(self):
+        """Ordinary tokens spelling </think> stay in reasoning; only the
+        special </think> token ID closes the block, across all chunkings."""
+        tok = self._FakeQwen4Tokenizer()
+        cases = (
+            # Spelled </think> followed by real </think> token ID.
+            (
+                [10, 11, 12, 13, 14, tok.THINK_END_ID, 15],
+                "Let me mention </think> inside thought.",
+                "Final answer.",
+            ),
+            # Spelled </think> immediately adjacent to real </think>.
+            (
+                [11, 12, 13, tok.THINK_END_ID, 11, 12, 13, 15],
+                "</think>",
+                "</think>Final answer.",
+            ),
+            # Spelled </think> split across two pieces before real </think>.
+            (
+                [10, 17, 18, tok.THINK_END_ID, 15],
+                "Let me mention </think>",
+                "Final answer.",
+            ),
+            # Echoed special <think> opener is stripped; spelled </think> stays.
+            (
+                [tok.THINK_START_ID, 11, 12, 13, tok.THINK_END_ID, 15],
+                "</think>",
+                "Final answer.",
+            ),
+            # Ordinary spelled <think> at output start is preserved as reasoning.
+            (
+                [16, 12, 13, 11, 12, 13, tok.THINK_END_ID, 15],
+                "<think></think>",
+                "Final answer.",
+            ),
+            # Truncated reasoning containing spelled </think> but no special close.
+            (
+                [23, 11, 12, 13, 14],
+                "Still thinking </think> inside thought.",
+                "",
+            ),
+            # Multi-byte UTF-8 character straddling chunk boundary before </think>.
+            (
+                [19, 20, 21, tok.THINK_END_ID, 22],
+                "a中",
+                "b",
+            ),
+            # Multi-byte UTF-8 + spelled </think> + real </think>.
+            (
+                [19, 20, 21, 11, 12, 13, tok.THINK_END_ID, 22],
+                "a中</think>",
+                "b",
+            ),
+            # Spelled </think> followed by held-back UTF-8 + real </think> + UTF-8.
+            (
+                [11, 12, 13, 20, 21, tok.THINK_END_ID, 20, 21, 15],
+                "</think>中",
+                "中Final answer.",
+            ),
+            # Spelled </think> before real </think> + held-back UTF-8 in answer.
+            (
+                [11, 12, 13, tok.THINK_END_ID, 20, 21, 15],
+                "</think>",
+                "中Final answer.",
+            ),
+            # Echoed <think> opener + split UTF-8 + spelled </think>.
+            (
+                [tok.THINK_START_ID, 20, 21, 11, 12, 13, tok.THINK_END_ID, 15],
+                "中</think>",
+                "Final answer.",
+            ),
+        )
+        for token_ids, expected_reasoning, expected_content in cases:
+            full_text = tok.decode(token_ids, skip_special_tokens=False)
+            chunkings = [
+                [],
+                list(range(1, len(token_ids))),
+                list(range(2, len(token_ids), 2)),
+                *([cut] for cut in range(1, len(token_ids))),
+            ]
+            for stream_reasoning in (True, False):
+                with self.subTest(
+                    token_ids=token_ids, stream_reasoning=stream_reasoning
+                ):
+                    parser = ReasoningParser(
+                        "qwen4",
+                        stream_reasoning=stream_reasoning,
+                        force_reasoning=True,
+                        tokenizer=tok,
+                    )
+                    self.assertEqual(
+                        parser.parse_non_stream(full_text, output_ids=token_ids),
+                        (expected_reasoning, expected_content),
+                    )
+                    for cumulative in (False, True):
+                        for cuts in chunkings:
+                            parser = ReasoningParser(
+                                "qwen4",
+                                stream_reasoning=stream_reasoning,
+                                force_reasoning=True,
+                                tokenizer=tok,
+                            )
+                            self.assertEqual(
+                                self._stream_with_ids(
+                                    parser,
+                                    tok,
+                                    token_ids,
+                                    cuts,
+                                    cumulative=cumulative,
+                                ),
+                                (expected_reasoning, expected_content),
+                                (cumulative, cuts),
+                            )
+
+    def test_token_id_split_survives_skip_special_tokens(self):
+        """Even if skip_special_tokens=True omitted </think> from text, token IDs
+        still locate the reasoning boundary."""
+        tok = self._FakeQwen4Tokenizer()
+        token_ids = [19, 20, 21, 11, 12, 13, tok.THINK_END_ID, 22]
+        text = tok.decode(token_ids, skip_special_tokens=True)
+        self.assertEqual(text, "a中</think>b")
+        parser = ReasoningParser("qwen4", force_reasoning=True, tokenizer=tok)
+        self.assertEqual(
+            parser.parse_non_stream(text, output_ids=token_ids),
+            ("a中</think>", "b"),
+        )
+        for cuts in ([], [2], [3], [6], list(range(1, len(token_ids)))):
+            parser = ReasoningParser("qwen4", force_reasoning=True, tokenizer=tok)
+            self.assertEqual(
+                self._stream_with_ids(
+                    parser, tok, token_ids, cuts, skip_special=True
+                ),
+                ("a中</think>", "b"),
+                cuts,
+            )
+
+    def test_spelled_think_end_streams_without_holdback(self):
+        """With token IDs, ordinary </think> pieces emit immediately as reasoning."""
+        tok = self._FakeQwen4Tokenizer()
+        parser = ReasoningParser(
+            "qwen4", stream_reasoning=True, force_reasoning=True, tokenizer=tok
+        )
+        self.assertEqual(parser.parse_stream_chunk("</", output_ids=[11]), ("</", ""))
+        self.assertEqual(
+            parser.parse_stream_chunk("think", output_ids=[12]), ("think", "")
+        )
+        self.assertEqual(parser.parse_stream_chunk(">", output_ids=[13]), (">", ""))
+        self.assertEqual(
+            parser.parse_stream_chunk("</think>", output_ids=[tok.THINK_END_ID]),
+            ("", ""),
+        )
+        self.assertEqual(
+            parser.parse_stream_chunk("Final answer.", output_ids=[15]),
+            ("", "Final answer."),
+        )
+
+    def test_spelled_think_end_waits_when_output_ids_lead_text(self):
+        """When output_ids run ahead of text (detokenizer holds back an
+        incomplete UTF-8 character), a spelled </think> just before the real
+        delimiter must wait until the real tag's text arrives."""
+        tok = self._FakeQwen4Tokenizer()
+        for stream_reasoning in (True, False):
+            with self.subTest(
+                case="id_ahead_spelled_then_real", stream=stream_reasoning
+            ):
+                parser = ReasoningParser(
+                    "qwen4",
+                    stream_reasoning=stream_reasoning,
+                    force_reasoning=True,
+                    tokenizer=tok,
+                )
+                # Chunk 1: detokenizer holds back split UTF-8 + spelled </think>.
+                self.assertEqual(
+                    parser.parse_stream_chunk("", output_ids=[20, 21, 11, 12, 13]),
+                    ("", ""),
+                )
+                # Chunk 2: real </think> token ID arrives, but text only flushed through
+                # the spelled </think> so far — it must wait for the real </think> text.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "中</think>", output_ids=[tok.THINK_END_ID]
+                    ),
+                    ("", ""),
+                )
+                # Chunk 3: real </think> text and answer arrive.
+                self.assertEqual(
+                    parser.parse_stream_chunk("</think>Final answer.", output_ids=[15]),
+                    ("中</think>", "Final answer."),
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+            with self.subTest(
+                case="empty_delta_across_think_end", stream=stream_reasoning
+            ):
+                parser = ReasoningParser(
+                    "qwen4",
+                    stream_reasoning=stream_reasoning,
+                    force_reasoning=True,
+                    tokenizer=tok,
+                )
+                # Chunk 1: spelled </think> + incomplete UTF-8 held back completely.
+                self.assertEqual(
+                    parser.parse_stream_chunk("", output_ids=[11, 12, 13, 20]),
+                    ("", ""),
+                )
+                # Chunk 2: UTF-8 completes + real </think> + trailing split UTF-8 in
+                # the answer, so detokenizer still emits empty text.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "", output_ids=[21, tok.THINK_END_ID, 20]
+                    ),
+                    ("", ""),
+                )
+                # Chunk 3: trailing UTF-8 completes and full text flushes at once.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "</think>中</think>中Final answer.", output_ids=[21, 15]
+                    ),
+                    ("</think>中", "中Final answer."),
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+
 
 class TestReasoningParser(CustomTestCase):
     def test_parse_non_stream(self):

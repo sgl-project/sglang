@@ -1374,6 +1374,72 @@ class OutputItemsTestCase(CustomTestCase):
         self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
         self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
 
+    def test_qwen4_spelled_think_end_uses_output_ids(self):
+        id_to_piece = {
+            248069: "</think>",
+            10: "Mention ",
+            11: "</",
+            12: "think",
+            13: ">",
+            14: " here.",
+            15: "Done.",
+        }
+        tok = Mock()
+        tok.convert_tokens_to_ids.side_effect = lambda t: (
+            248069 if t == "</think>" else None
+        )
+        tok.convert_ids_to_tokens.side_effect = id_to_piece.get
+        tok.decode.side_effect = lambda ids, **_: "".join(id_to_piece[i] for i in ids)
+
+        srv = self.serving
+        srv.reasoning_parser = "qwen4"
+        srv.template_manager.force_reasoning = True
+        srv.tokenizer_manager.tokenizer = tok
+
+        token_ids = [10, 11, 12, 13, 14, 248069, 15]
+        full_text = "".join(id_to_piece[i] for i in token_ids)
+        req = ResponsesRequest(model="m", input="hi")
+        items = srv._make_response_output_items(
+            req, full_text, tok, require_reasoning=True, output_ids=token_ids
+        )
+        self.assertEqual(items[0].content[0].text, "Mention </think> here.")
+        self.assertEqual(items[1].content[0].text, "Done.")
+
+        stream_req = ResponsesRequest(
+            model="m", input="hi", stream=True, reasoning={"effort": "high"}
+        )
+        for incremental in (False, True):
+            with (
+                self.subTest(incremental=incremental),
+                get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ),
+            ):
+                chunks = []
+                acc_text = ""
+                acc_ids = []
+                for idx, tid in enumerate(token_ids):
+                    piece = id_to_piece[tid]
+                    acc_text += piece
+                    acc_ids.append(tid)
+                    chunks.append(
+                        {
+                            **engine_chunk(
+                                piece if incremental else acc_text,
+                                completion_tokens=idx + 1,
+                                finish=(idx == len(token_ids) - 1),
+                            ),
+                            "output_ids": [tid] if incremental else list(acc_ids),
+                        }
+                    )
+                final = event_payloads(StreamFixture(srv, stream_req).run(chunks))[-1][
+                    "response"
+                ]
+                self.assertEqual(
+                    final["output"][0]["content"][0]["text"], "Mention </think> here."
+                )
+                self.assertEqual(final["output"][1]["content"][0]["text"], "Done.")
+
 
 STORE_DISABLED_MESSAGE = (
     "Response store is disabled. Stateful Responses require "

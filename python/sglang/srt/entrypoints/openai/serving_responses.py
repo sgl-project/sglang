@@ -1432,6 +1432,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     final_output,
                     chat_tools,
                     require_reasoning=require_reasoning,
+                    output_ids=output_ids,
                     finish_reason=finish_reason,
                 )
             )
@@ -1451,6 +1452,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         chat_tools: list[Tool],
         *,
         require_reasoning: bool,
+        output_ids: Optional[list[int]] = None,
         finish_reason: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[str], Any, list[ToolCallItem], set[int]]:
         """The reasoning, content and calls, and the indices of calls the
@@ -1470,7 +1472,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=bool(self.tool_call_parser and tool_parsing),
             )
-            reasoning_content, content = reasoning_parser.parse_non_stream(final_output)
+            reasoning_content, content = reasoning_parser.parse_non_stream(
+                final_output, output_ids=output_ids
+            )
             tool_parsing = tool_parsing and not self._answer_started(reasoning_parser)
         else:
             reasoning_content = None
@@ -3425,6 +3429,10 @@ class OpenAIServingResponses(OpenAIServingChat):
                         generated = "".join(generated_parts) if incremental else text
                         delta = self._settle_response_template_stop(
                             delta, finish_reason, request, generated
+                        )
+                    if reasoning_parser_obj is not None:
+                        reasoning_parser_obj.observe_stream_output_ids(
+                            chunk.get("output_ids"), cumulative=not incremental
                         )
                     if not delta and finish_reason is None:
                         continue

@@ -127,6 +127,9 @@ class BaseReasoningFormatDetector:
     def in_reasoning(self) -> bool:
         return self._in_reasoning
 
+    def observe_output_ids(self, token_ids: Optional[List[int]]) -> None:
+        """Record newly generated output token IDs before parsing their text."""
+
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
 
@@ -650,6 +653,7 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        tokenizer: Optional[PreTrainedTokenizerBase] = None,
     ):
         super().__init__(
             "<think>",
@@ -674,10 +678,230 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         )
         # An echoed opening token is dropped only at the very start of the output.
         self._at_output_start = not self.previous_content
+        self._tokenizer = tokenizer
+        self._think_start_token_id = (
+            _single_token_id(tokenizer, self.think_start_token)
+            if tokenizer is not None
+            else None
+        )
+        self._think_end_token_id = (
+            _single_token_id(tokenizer, self.think_end_token)
+            if tokenizer is not None
+            else None
+        )
+        self._has_observed_ids = False
+        self._pending_ids: List[int] = []
+        self._reasoning_ids: List[int] = []
+        self._after_think_end_ids: List[int] = []
+        self._awaiting_think_end_text = False
+        self._expected_spelled_before_end = 0
+        self._emitted_reasoning_len = 0
+        self._emitted_reasoning_tail = ""
+        self._emitted_spelled_end_count = 0
+        self._strip_pending_think_start = False
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        token_id = _single_token_id(tokenizer, self.think_end_token)
+        if token_id is None:
+            return super().get_think_end_token_ids(tokenizer)
+        return [token_id]
+
+    def observe_output_ids(self, token_ids: Optional[List[int]]) -> None:
+        if token_ids:
+            self._has_observed_ids = True
+            self._pending_ids.extend(token_ids)
+
+    def _use_token_ids(self) -> bool:
+        return self._think_end_token_id is not None and self._has_observed_ids
+
+    def _decode_ids(
+        self, token_ids: List[int], *, skip_special_tokens: bool = False
+    ) -> str:
+        if not token_ids or self._tokenizer is None:
+            return ""
+        try:
+            return self._tokenizer.decode(
+                token_ids,
+                skip_special_tokens=skip_special_tokens,
+                spaces_between_special_tokens=False,
+            )
+        except TypeError:
+            return self._tokenizer.decode(
+                token_ids,
+                skip_special_tokens=skip_special_tokens,
+            )
+
+    def _record_emitted_reasoning(self, text: str) -> None:
+        if not text:
+            return
+        tail_len = len(self.think_end_token) - 1
+        window = self._emitted_reasoning_tail + text
+        self._emitted_spelled_end_count += window.count(self.think_end_token)
+        self._emitted_reasoning_len += len(text)
+        self._emitted_reasoning_tail = window[-tail_len:] if tail_len > 0 else ""
+
+    def _clear_token_id_buffers(self) -> None:
+        self._reasoning_ids.clear()
+        self._after_think_end_ids.clear()
+        self._awaiting_think_end_text = False
+        self._strip_pending_think_start = False
+
+    def _consume_pending_think_start(self, text: str) -> Optional[str]:
+        buf = self._buffer + text
+        if not buf:
+            return None
+        if buf.startswith(self.think_start_token):
+            self._strip_pending_think_start = False
+            self._buffer = ""
+            return buf[len(self.think_start_token) :]
+        if self.think_start_token.startswith(buf):
+            self._buffer = buf
+            return None
+        # Special start token was omitted from text (e.g. skip_special_tokens=True).
+        self._strip_pending_think_start = False
+        self._buffer = ""
+        return buf
+
+    def _record_token_ids_for_reasoning(self, ids: List[int]) -> None:
+        if not ids:
+            return
+        if self._awaiting_think_end_text:
+            self._after_think_end_ids.extend(ids)
+            return
+        try:
+            end_idx = ids.index(self._think_end_token_id)
+        except ValueError:
+            self._reasoning_ids.extend(ids)
+            return
+        self._reasoning_ids.extend(ids[:end_idx])
+        self._after_think_end_ids.extend(ids[end_idx + 1 :])
+        self._expected_spelled_before_end = self._decode_ids(self._reasoning_ids).count(
+            self.think_end_token
+        )
+        self._awaiting_think_end_text = True
+
+    def _split_buffered_at_omitted_think_end(self, buf: str) -> Tuple[str, str]:
+        if not self._reasoning_ids:
+            return "", buf
+        before_text = self._decode_ids(self._reasoning_ids, skip_special_tokens=True)
+        rem_reasoning = before_text[self._emitted_reasoning_len :]
+        if rem_reasoning and buf.startswith(rem_reasoning):
+            return rem_reasoning, buf[len(rem_reasoning) :]
+        if not rem_reasoning:
+            return "", buf
+        if not self._after_think_end_ids:
+            return buf, ""
+        after_text = self._decode_ids(
+            self._after_think_end_ids, skip_special_tokens=True
+        )
+        if after_text and buf.endswith(after_text):
+            return buf[: len(buf) - len(after_text)], after_text
+        split_at = min(len(rem_reasoning), len(buf))
+        return buf[:split_at], buf[split_at:]
+
+    def _try_resolve_pending_think_end(self) -> Optional[StreamingParseResult]:
+        buf = self._buffer
+        tail = self._emitted_reasoning_tail
+        remaining_spelled = max(
+            0, self._expected_spelled_before_end - self._emitted_spelled_end_count
+        )
+        search_text = tail + buf
+        pos = -1
+        search_from = 0
+        for _ in range(remaining_spelled + 1):
+            pos = search_text.find(self.think_end_token, search_from)
+            if pos == -1:
+                break
+            search_from = pos + len(self.think_end_token)
+        if pos != -1 and pos >= len(tail):
+            split_pos = pos - len(tail)
+            chunk_reasoning = buf[:split_pos]
+            normal_text = buf[split_pos + len(self.think_end_token) :]
+            self._buffer = ""
+            self._in_reasoning = False
+            self._clear_token_id_buffers()
+            return StreamingParseResult(
+                reasoning_text=chunk_reasoning, normal_text=normal_text
+            )
+
+        # Real </think> text has not arrived yet. When output_ids run ahead of
+        # text (e.g. detokenizer holding back an incomplete UTF-8 character),
+        # keep buffering any spelled </think> until the real delimiter arrives.
+        # Only fall back to skip_special_tokens splitting once text strictly
+        # past the reasoning prefix diverges from </think>.
+        if not buf:
+            return None
+        before_skip = self._decode_ids(self._reasoning_ids, skip_special_tokens=True)
+        rem_reasoning = before_skip[self._emitted_reasoning_len :]
+        if len(buf) <= len(rem_reasoning):
+            return None
+        if rem_reasoning and not buf.startswith(rem_reasoning):
+            return None
+        suffix = buf[len(rem_reasoning) :]
+        if self.think_end_token.startswith(suffix):
+            return None
+        chunk_reasoning, normal_text = self._split_buffered_at_omitted_think_end(buf)
+        self._buffer = ""
+        self._in_reasoning = False
+        self._clear_token_id_buffers()
+        return StreamingParseResult(
+            reasoning_text=chunk_reasoning, normal_text=normal_text
+        )
+
+    def _split_at_think_end(
+        self, text: str, before_ids: List[int], after_ids: List[int]
+    ) -> Tuple[str, str]:
+        spelled_before = (
+            self._decode_ids(before_ids).count(self.think_end_token)
+            if before_ids
+            else 0
+        )
+        pos = -1
+        search_from = 0
+        for _ in range(spelled_before + 1):
+            pos = text.find(self.think_end_token, search_from)
+            if pos == -1:
+                break
+            search_from = pos + len(self.think_end_token)
+        if pos != -1:
+            return text[:pos], text[pos + len(self.think_end_token) :]
+        # The special token was omitted from `text` (e.g. skip_special_tokens=True).
+        if not before_ids:
+            return "", text
+        if not after_ids:
+            return text, ""
+        before_text = self._decode_ids(before_ids, skip_special_tokens=True)
+        if text.startswith(before_text):
+            return before_text, text[len(before_text) :]
+        after_text = self._decode_ids(after_ids, skip_special_tokens=True)
+        if text.endswith(after_text):
+            return text[: len(text) - len(after_text)], after_text
+        return before_text, after_text
 
     def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        ids = self._pending_ids
+        self._pending_ids = []
         if not self._in_reasoning:
             return StreamingParseResult(normal_text=text)
+        if self._use_token_ids():
+            if self._at_output_start and ids:
+                if (
+                    self._think_start_token_id is not None
+                    and ids[0] == self._think_start_token_id
+                ):
+                    ids = ids[1:]
+                    text = text.removeprefix(self.think_start_token)
+                self._at_output_start = False
+            try:
+                end_idx = ids.index(self._think_end_token_id)
+            except ValueError:
+                return StreamingParseResult(reasoning_text=text)
+            reasoning_text, normal_text = self._split_at_think_end(
+                text, ids[:end_idx], ids[end_idx + 1 :]
+            )
+            return StreamingParseResult(
+                reasoning_text=reasoning_text, normal_text=normal_text
+            )
         if self._at_output_start:
             text = text.removeprefix(self.think_start_token)
         reasoning_text, _, normal_text = text.partition(self.think_end_token)
@@ -689,8 +913,35 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         return text
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        ids = self._pending_ids
+        self._pending_ids = []
         if not self._in_reasoning:
             return StreamingParseResult(normal_text=new_text)
+        if self._use_token_ids():
+            if self._at_output_start and (ids or new_text):
+                if (
+                    ids
+                    and self._think_start_token_id is not None
+                    and ids[0] == self._think_start_token_id
+                ):
+                    ids = ids[1:]
+                    self._strip_pending_think_start = True
+                self._at_output_start = False
+            self._record_token_ids_for_reasoning(ids)
+            if self._strip_pending_think_start:
+                stripped = self._consume_pending_think_start(new_text)
+                if stripped is None:
+                    return StreamingParseResult()
+                new_text = stripped
+            if self._awaiting_think_end_text:
+                self._buffer += new_text
+                resolved = self._try_resolve_pending_think_end()
+                return resolved if resolved is not None else StreamingParseResult()
+            if not self.stream_reasoning:
+                self._buffer += new_text
+                return StreamingParseResult()
+            self._record_emitted_reasoning(new_text)
+            return StreamingParseResult(reasoning_text=new_text)
         current_text = self._buffer + new_text
         if self._at_output_start:
             if (
@@ -719,6 +970,30 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(
             reasoning_text=current_text[: len(current_text) - holdback]
         )
+
+    def finish(self) -> StreamingParseResult:
+        if self._strip_pending_think_start:
+            self._strip_pending_think_start = False
+            if self._buffer.startswith(self.think_start_token):
+                self._buffer = self._buffer[len(self.think_start_token) :]
+        if self._awaiting_think_end_text:
+            resolved = self._try_resolve_pending_think_end()
+            if resolved is not None:
+                self._accumulated_reasoning = ""
+                return resolved
+            buf = self._buffer
+            chunk_reasoning, normal_text = self._split_buffered_at_omitted_think_end(
+                buf
+            )
+            self._buffer = ""
+            self._in_reasoning = False
+            self._accumulated_reasoning = ""
+            self._clear_token_id_buffers()
+            return StreamingParseResult(
+                reasoning_text=chunk_reasoning, normal_text=normal_text
+            )
+        self._clear_token_id_buffers()
+        return super().finish()
 
 
 class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
@@ -1536,10 +1811,15 @@ class MiniMaxM3Detector(BaseReasoningFormatDetector):
 def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optional[int]:
     # mistral-common encodes marker text as plain pieces ([/THINK] -> "[/", "TH",
     # "INK", "]"), while the model emits the marker as one control token.
-    token_id = tokenizer.convert_tokens_to_ids(marker)
+    convert_tokens_to_ids = getattr(tokenizer, "convert_tokens_to_ids", None)
+    convert_ids_to_tokens = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if convert_tokens_to_ids is None or convert_ids_to_tokens is None:
+        return None
+    token_id = convert_tokens_to_ids(marker)
     if (
         isinstance(token_id, int)
-        and tokenizer.convert_ids_to_tokens(token_id) == marker
+        and not isinstance(token_id, bool)
+        and convert_ids_to_tokens(token_id) == marker
     ):
         return token_id
     return None
@@ -2941,14 +3221,43 @@ class ReasoningParser:
                 )
 
         self.detector = detector_class(**kwargs)
+        self._seen_output_ids = 0
 
-    def parse_non_stream(self, full_text: str) -> Tuple[Optional[str], Optional[str]]:
+    def observe_stream_output_ids(
+        self,
+        output_ids: Optional[List[int]],
+        *,
+        cumulative: bool = False,
+    ) -> None:
+        """Feed output token IDs for the next streaming chunk."""
+        if not output_ids:
+            return
+        if cumulative:
+            new_ids = output_ids[self._seen_output_ids :]
+            self._seen_output_ids = len(output_ids)
+        else:
+            new_ids = output_ids
+        self.detector.observe_output_ids(new_ids)
+
+    def parse_non_stream(
+        self,
+        full_text: str,
+        output_ids: Optional[List[int]] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
         """Non-streaming call: one-time parsing"""
+        if output_ids is not None:
+            self.detector.observe_output_ids(output_ids)
         ret = self.detector.detect_and_parse(full_text)
         return ret.reasoning_text, ret.normal_text
 
-    def parse_non_stream_blocks(self, full_text: str) -> list[dict]:
+    def parse_non_stream_blocks(
+        self,
+        full_text: str,
+        output_ids: Optional[List[int]] = None,
+    ) -> list[dict]:
         """Non-streaming call: return an ordered sequence of reasoning/text blocks"""
+        if output_ids is not None:
+            self.detector.observe_output_ids(output_ids)
         if hasattr(self.detector, "detect_and_parse_block_sequence"):
             seq = self.detector.detect_and_parse_block_sequence(full_text)
             return [{"type": k, "text": t} for k, t in seq]
@@ -2961,9 +3270,17 @@ class ReasoningParser:
         return blocks
 
     def parse_stream_chunk(
-        self, chunk_text: str
+        self,
+        chunk_text: str,
+        output_ids: Optional[List[int]] = None,
+        *,
+        cumulative_output_ids: bool = False,
     ) -> Tuple[Optional[str], Optional[str]]:
         """Streaming call: incremental parsing"""
+        if output_ids is not None:
+            self.observe_stream_output_ids(
+                output_ids, cumulative=cumulative_output_ids
+            )
         ret = self.detector.parse_streaming_increment(chunk_text)
         return ret.reasoning_text, ret.normal_text
 
