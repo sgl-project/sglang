@@ -96,7 +96,8 @@ class TestQwenVLTokenIdRetokenize(CustomTestCase):
         "--trust-remote-code",
         "--mem-fraction-static",
         "0.7",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--disable-prefill-cuda-graph",
     ]
 
     def test_flag_off_drifts_flag_on_does_not(self):

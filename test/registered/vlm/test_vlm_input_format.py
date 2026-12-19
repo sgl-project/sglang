@@ -3,7 +3,9 @@
 Smaller (<20 GiB) models live in test_vlm_input_format_small.py (1-gpu-small).
 """
 
+import sys
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -15,7 +17,11 @@ from transformers import AutoModel
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang.test.vlm_input_format_utils import VLMInputTestBase
+
+_VLM_TEST_DIR = str(Path(__file__).resolve().parent)
+if _VLM_TEST_DIR not in sys.path:
+    sys.path.insert(0, _VLM_TEST_DIR)
+from _vlm_input_format_utils import VLMInputTestBase  # noqa: E402
 
 if not hasattr(_hf_activations, "PytorchGELUTanh"):
 

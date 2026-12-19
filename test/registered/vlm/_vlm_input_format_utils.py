@@ -16,8 +16,16 @@ from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.hf_transformers import _fix_added_tokens_encoding
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.utils.device import is_cuda, is_xpu
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import empty_gpu_cache
 from sglang.test.vlm_utils import IMAGE_MAN_IRONING_URL, IMAGE_SGL_LOGO_URL
+
+register_cuda_ci(
+    est_time=0,
+    stage="extra-a",
+    runner_config="1-gpu-small",
+    disabled="Shared base fixture for VLM input-format tests",
+)
 
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
