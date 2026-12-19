@@ -47,7 +47,7 @@ def _strip_gha_wrapper(text):
 
 
 _TOKEN_RE = re.compile(
-    r"\s*(?:(&&|\|\||==|!=|[!()])|'([^']*)'|([A-Za-z_][A-Za-z0-9_.\-]*\([^()]*\)|[A-Za-z_][A-Za-z0-9_.\-]*))"
+    r"\s*(?:(&&|\|\||==|!=|[!()])|'([^']*)'|(\d+)|([A-Za-z_][A-Za-z0-9_.\-]*\([^()]*\)(?:\.[A-Za-z_][A-Za-z0-9_.\-]*)?|[A-Za-z_][A-Za-z0-9_.\-]*))"
 )
 
 
@@ -67,11 +67,13 @@ def _eval_gha_expr(expr, env):
         match = _TOKEN_RE.match(src, pos)
         if not match:
             raise ValueError(f"Unsupported GHA token at {pos}: {src[pos:]!r}")
-        op, quoted, ident = match.groups()
+        op, quoted, number, ident = match.groups()
         if op is not None:
             tokens.append(("OP", op))
         elif quoted is not None:
             tokens.append(("STR", quoted))
+        elif number is not None:
+            tokens.append(("INT", int(number)))
         else:
             tokens.append(("ID", ident))
         pos = match.end()
@@ -126,7 +128,7 @@ def _eval_gha_expr(expr, env):
             return val
         kind, value = peek()
         index += 1
-        if kind == "STR":
+        if kind in ("STR", "INT"):
             return value
         if kind == "ID":
             if value == "true":
@@ -453,28 +455,43 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
         stage = _workflow("_diffusion-pr-test-stage.yml")
         steps = stage["jobs"]["run"]["steps"]
         prefetch_step = next(s for s in steps if s.get("id") == "prefetch_scripts")
+        self.assertNotIn("if", prefetch_step)
+        trusted_health = next(
+            s
+            for s in steps
+            if s.get("uses") == "./.ci-prefetch/.github/actions/check-pr-test-health"
+        )
+        trusted_maint = next(
+            s
+            for s in steps
+            if s.get("uses") == "./.ci-prefetch/.github/actions/check-maintenance"
+        )
+        download_step = next(
+            s for s in steps if s.get("name") == "Prefetch Hugging Face models"
+        )
+        self.assertLess(steps.index(trusted_health), steps.index(download_step))
+        self.assertLess(steps.index(trusted_maint), steps.index(download_step))
         self.assertTrue(
             _eval_gha_expr(
-                prefetch_step["if"],
+                download_step["if"],
                 {
                     "inputs.partition_plan": "",
                     "inputs.prefetch_suite_models": False,
                     "inputs.run_llada_metrics": True,
+                    "steps.prefetch_scripts.outcome": "success",
                 },
             )
         )
         self.assertFalse(
             _eval_gha_expr(
-                prefetch_step["if"],
+                download_step["if"],
                 {
                     "inputs.partition_plan": "",
                     "inputs.prefetch_suite_models": False,
                     "inputs.run_llada_metrics": False,
+                    "steps.prefetch_scripts.outcome": "success",
                 },
             )
-        )
-        download_step = next(
-            s for s in steps if s.get("name") == "Prefetch Hugging Face models"
         )
         self.assertIn("inclusionAI/LLaDA-Image", download_step["with"]["repo-ids"])
 
@@ -607,6 +624,96 @@ class TestDiffusionSmokeAndRetryWiring(unittest.TestCase):
                     )
         # 1-GPU server + 1-GPU unit + 2-GPU server.
         self.assertEqual(checked_steps, 3)
+
+    def test_early_failure_observers_are_independent_per_boundary(self):
+        pr_test = _workflow("pr-test.yml")
+        jobs = pr_test["jobs"]
+        expected = {
+            "cancel-on-base-a-failure": ["wait-for-base-a"],
+            "cancel-on-base-a-cpu-failure": ["base-a-test-cpu"],
+            "cancel-on-base-b-failure": ["wait-for-base-b"],
+            "cancel-on-diffusion-cpu-failure": ["diffusion-test-cpu"],
+        }
+        actual_observers = {
+            name: job for name, job in jobs.items() if name.startswith("cancel-on-")
+        }
+        self.assertEqual(set(actual_observers), set(expected))
+        finish_needs = set(jobs["pr-test-finish"]["needs"])
+        for name, expected_needs in expected.items():
+            job = actual_observers[name]
+            with self.subTest(observer=name):
+                self.assertEqual(job["needs"], expected_needs)
+                self.assertIn(
+                    f"needs.{expected_needs[0]}.result == 'failure'", job["if"]
+                )
+                self.assertNotIn("base-b-test", job["needs"])
+                self.assertNotIn(name, finish_needs)
+                self.assertEqual(job["permissions"]["actions"], "write")
+                checkout = next(
+                    s for s in job["steps"] if s.get("uses") == "actions/checkout@v4"
+                )
+                self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+                self.assertNotIn("allow-unsafe-pr-checkout", checkout["with"])
+        self.assertEqual(pr_test["permissions"]["actions"], "read")
+
+    def test_diffusion_h100_max_parallel_honors_max_concurrency_and_schedule(self):
+        check = _workflow("_pr-test-check-changes.yml")
+        self.assertIn("max_concurrency", _call_outputs(check))
+        self.assertIn("max_concurrency", check["jobs"]["run"]["outputs"])
+
+        pr_test_jobs = _workflow("pr-test.yml")["jobs"]
+        self.assertEqual(
+            pr_test_jobs["call-multimodal-gen-tests"]["with"]["max_concurrency"],
+            "${{ needs.check-changes.outputs.max_concurrency == 'true' }}",
+        )
+
+        mm_wf = _workflow("pr-test-multimodal-gen.yml")
+        self.assertIn("max_concurrency", mm_wf[True]["workflow_call"]["inputs"])
+        expr = mm_wf["jobs"]["multimodal-gen-test-1-gpu"]["with"]["max_parallel"]
+        for label, env, expected in (
+            (
+                "ordinary_pr",
+                {
+                    "inputs.max_concurrency": False,
+                    "fromJson(needs.compute-diffusion-partitions.outputs.plan-1gpu).partition_count": 4,
+                    "github.event_name": "pull_request_target",
+                    "inputs.test_parallel_dispatch": "false",
+                },
+                2,
+            ),
+            (
+                "max_concurrency_or_highest_priority_pr",
+                {
+                    "inputs.max_concurrency": True,
+                    "fromJson(needs.compute-diffusion-partitions.outputs.plan-1gpu).partition_count": 4,
+                    "github.event_name": "pull_request_target",
+                    "inputs.test_parallel_dispatch": "false",
+                },
+                4,
+            ),
+            (
+                "scheduled_run",
+                {
+                    "inputs.max_concurrency": False,
+                    "fromJson(needs.compute-diffusion-partitions.outputs.plan-1gpu).partition_count": 4,
+                    "github.event_name": "schedule",
+                    "inputs.test_parallel_dispatch": "false",
+                },
+                1,
+            ),
+            (
+                "scheduled_parallel_dispatch",
+                {
+                    "inputs.max_concurrency": False,
+                    "fromJson(needs.compute-diffusion-partitions.outputs.plan-1gpu).partition_count": 4,
+                    "github.event_name": "schedule",
+                    "inputs.test_parallel_dispatch": "true",
+                },
+                2,
+            ),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(_eval_gha_expr(expr, env), expected)
 
 
 if __name__ == "__main__":
