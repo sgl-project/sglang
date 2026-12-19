@@ -49,9 +49,12 @@ def test_message_controllers_any_rank(tokens, rank):
     _check(tokens, "views", rank)
 
 
-def _check(tokens, layout, rank):
+def test_message_controllers_single_controller_multi_tile():
+    _check(8192, "views", RANK, num=1)
+
+
+def _check(tokens, layout, rank, num=3):
     torch.manual_seed(tokens)
-    num = 3
     down = torch.randn(num, rank, 2 * WIDTH, device="cuda").mul(0.02).bfloat16()
     gain = torch.randn(num, WIDTH, rank, device="cuda").mul(0.2).bfloat16()
     forget = torch.randn(num, WIDTH, rank, device="cuda").mul(0.2).bfloat16()
