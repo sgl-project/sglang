@@ -1566,6 +1566,8 @@ class Fp8LinearMethod(LinearMethodBase):
             mxfp8_view = False
         if mxfp8_view:
             backend = self.mxfp8_dense_backend
+            if backend.is_gfx95_mxfp8_aiter_1x32():
+                return fp8_hip.apply_dense(self, layer, x, bias)
             extra_kwargs = {}
             if self.mxfp8_prefill_autotune_min_tokens is not None:
                 input_tensor = x[0] if isinstance(x, tuple) else x

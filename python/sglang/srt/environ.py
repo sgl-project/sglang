@@ -2479,8 +2479,10 @@ class Envs:
     # DSpark draft block on the HIP radix backend: build the attention metadata inside the
     # draft CUDA graph from the raw inputs instead of eagerly before every replay.
     SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA = EnvBool(_default_hip)
-    # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
-    # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
+    # gfx950 aiter MXFP8 dense routes: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL
+    # MXFP8 GEMM instead of the Triton group32 GEMM on the plain weight. Covers native MXFP8 (1x32
+    # scales, ROCm/aiter#6060, on when unset) and 32x32-block checkpoints (ROCm/aiter#5896, off when
+    # unset); a set value applies to both.
     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
     # V4.1 low-ratio decode / target-verify indexer: score with aiter's schedule-free row-group
     # FP4 MQA logits kernel, a request's verify rows sharing each key load.

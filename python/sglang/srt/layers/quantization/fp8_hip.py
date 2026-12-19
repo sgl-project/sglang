@@ -4,7 +4,8 @@ kernels on a lane-ordered weight, or aiter's MXFP8 GEMM on the plain one. The ai
 hands its large-M (prefill) calls to the FlyDSL kernel of mxfp8_flydsl_gfx95 on the same
 weight when FlyDSL is installed. The fused gfx950 producers hand these
 routes their operand as an Fp8GridActivation (bf16 already on the fp8 grid) or an
-Mxfp8Activation."""
+Mxfp8Activation. Native MXFP8 checkpoints share the weight preparation: dot_scaled
+keeps the checkpoint tensors, aiter's MXFP8 GEMM preshuffles the weight."""
 
 from __future__ import annotations
 
@@ -44,6 +45,23 @@ def process_dense_weights(method, layer: torch.nn.Module, scale_u8) -> None:
         if scale_u8 is not None:
             copy_or_rebind_param(layer, "weight_scale_inv_mx", scale_u8.contiguous())
         return
+    if backend.is_gfx95_mxfp8_aiter_1x32():
+        # native MXFP8: aiter reads the [N, K // 32] ue8m0 scale bytes as loaded
+        from aiter.ops.shuffle import shuffle_weight
+
+        from sglang.kernels.ops.gemm.mxfp8_aiter_gfx95 import (
+            aiter_preshuffle_supported,
+        )
+
+        n, k = layer.weight.shape
+        layer.mxfp8_aiter_preshuffled = aiter_preshuffle_supported(n, k, "1x32")
+        if layer.mxfp8_aiter_preshuffled:
+            copy_or_rebind_param(
+                layer, "weight", shuffle_weight(layer.weight.data, (16, 16))
+            )
+            layer.aiter_bpreshuffled = True
+            layer.weight.is_shuffled = True
+        return
     if backend.is_gfx95_mxfp8_aiter():
         # the weight stays [N, K]; aiter reads the block scales compact, one row per 32 output rows
         copy_or_rebind_param(
@@ -62,7 +80,7 @@ def process_dense_weights(method, layer: torch.nn.Module, scale_u8) -> None:
         )
 
         n, k = layer.weight.shape
-        layer.mxfp8_aiter_preshuffled = aiter_preshuffle_supported(n, k)
+        layer.mxfp8_aiter_preshuffled = aiter_preshuffle_supported(n, k, "32x32")
         if layer.mxfp8_aiter_preshuffled:
             # same bytes in aiter's (16, 16) tile order; the scales stay compact row-major
             copy_or_rebind_param(
@@ -103,6 +121,16 @@ def apply_dense(
     """Fp8LinearMethod.apply on a gfx950 route. x is a bf16 tensor, an (fp8, scale)
     tuple from a fused quant kernel, or one of the wrappers the fused producers emit."""
     backend = method.mxfp8_dense_backend
+    if backend.is_gfx95_mxfp8_aiter_1x32():
+        input_value, input_scale = x if isinstance(x, tuple) else (x, None)
+        return method.w8a8_mxfp8_linear(
+            input=input_value,
+            weight=layer.weight,
+            weight_scale_ue8m0=layer.weight_scale_inv,
+            input_scale=input_scale,
+            bias=bias,
+            weight_preshuffled=getattr(layer, "mxfp8_aiter_preshuffled", False),
+        )
     mxfp8_ready = layer.block_fp8_mxfp8_ready
     native_route = mxfp8_ready and backend.is_gfx95_mxfp8_native()
     aiter_route = mxfp8_ready and backend.is_gfx95_mxfp8_aiter()
