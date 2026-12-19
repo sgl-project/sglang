@@ -46,7 +46,7 @@ PY
         "git+https://github.com/triton-lang/triton.git@c69c3a9544a8d3d4061848fed4e94e43770f9b10#subdirectory=python/triton_kernels"
     python3 -m pip wheel --index-url https://pypi.org/simple --no-deps --no-build-isolation \
         --wheel-dir "$wheel_dir" \
-        'blake3>=1.0.0' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
+        'blake3>=1.0.0' 'meteorjson>=3.13.0,<4' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
         antlr4-python3-runtime==4.9.3 editdistance==0.8.1
     python3 -m pip wheel --index-url https://pypi.org/simple --no-build-isolation \
         --wheel-dir "$wheel_dir" pytest
@@ -130,6 +130,7 @@ python3 - <<'PY'
 import blake3
 import flashinfer.sampling as sampling
 import flashinfer.topk as topk
+import meteorjson
 import pytest
 import sailify
 import sgl_kernel
@@ -137,9 +138,10 @@ import torch
 import triton_kernels
 from sgl_eval.registry import get
 from sglang.srt.platforms import current_platform
+from sglang.srt.utils import is_sail
 
 assert torch.cuda.device_count() == 1, "Expected a single visible PPU"
-assert current_platform.is_sail(), "Expected SAIL"
+assert current_platform.is_sail() and is_sail(), "Expected SAIL"
 print(
     "Runtime device:",
     torch.cuda.get_device_name(0),
@@ -151,6 +153,7 @@ print(
     getattr(torch.version, "ppu", None),
 )
 _ = blake3.blake3
+_ = meteorjson.dumps({"ok": True})
 _ = pytest.__version__
 _ = sgl_kernel.common_ops
 assert get("mmlu").name == "mmlu"

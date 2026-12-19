@@ -325,7 +325,7 @@ jobs:
           printf 'log_dir=%s\n' "$log_dir" >> "$GITHUB_OUTPUT"
 
       - name: Run the PPU model sanity suite on K8s cluster
-        uses: t-head/ci-infra/cluster-run@c93404fa493348de83747ea95e4eef76811cacca # main
+        uses: t-head/ci-infra/cluster-run@e9f63d4942691682155ce94f04345f0096e2c774 # t-head/ci-infra#66
         with:
           namespace: ppu-sglang
           image: ${{ steps.runtime.outputs.image }}
@@ -334,6 +334,7 @@ jobs:
           node_selector: board-type=${{ matrix.board }}
           timeout_minutes: 165
           log_dir: ${{ steps.runtime.outputs.log_dir }}
+          archive_logs_subpath: sglang/logs/sglang
           artifact_paths: ${{ runner.temp }}/ppu-wheels
           command: |
             set -euo pipefail
