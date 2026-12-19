@@ -211,7 +211,9 @@ def enc_hook(obj: object) -> object:
         )
     if isinstance(obj, torch.Tensor):
         tensor_dtype = _torch_dtype_name(obj.dtype)
-        tensor = obj.cpu().contiguous()
+        # A contiguous view can still carry lazy conjugation or negation.
+        # The wire format stores values without these PyTorch view flags.
+        tensor = obj.cpu().resolve_conj().resolve_neg().contiguous()
         raw_data = tensor.reshape(-1).view(torch.uint8).numpy().data
         return _pack_buffer_ext(
             _MSGPACK_EXT_TORCH_TENSOR,
