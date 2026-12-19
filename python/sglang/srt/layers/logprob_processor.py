@@ -24,6 +24,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.device import async_d2h, async_h2d, is_pin_memory_available
 
 if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -99,6 +100,42 @@ def compute_row_log_normalizer(
     row_log_sum = torch.logsumexp(x - row_max[:, None], dim=-1)
     row_log_sum = torch.where(row_max.isinf(), 0.0, row_log_sum)
     return row_max, row_log_sum
+
+
+def get_sharded_score_logprobs(
+    logits: torch.Tensor,
+    *,
+    label_ids: List[int],
+    start: int,
+    valid: int,
+    tp_group: GroupCoordinator,
+) -> torch.Tensor:
+    """Score shared labels against the entire vocabulary in one TP exchange."""
+    rows = logits.shape[0]
+    if valid:
+        local = logits[:, :valid]
+        maxima, log_sums = compute_row_log_normalizer(local)
+        ids = torch.tensor(
+            [i - start for i in label_ids],
+            dtype=torch.long,
+            pin_memory=is_pin_memory_available(logits.device),
+        ).to(logits.device, non_blocking=True)
+        labels = local.index_select(1, ids.clamp(0, valid - 1)).float()
+        labels.masked_fill_((ids < 0) | (ids >= valid), -torch.inf)
+        packed = torch.cat((maxima[:, None], log_sums[:, None], labels), dim=1)
+    else:
+        # A shard consisting entirely of padding still joins the collective.
+        packed = logits.new_full(
+            (rows, len(label_ids) + 2), -torch.inf, dtype=torch.float32
+        )
+
+    shards = tp_group.all_gather(packed, dim=0).view(tp_group.world_size, rows, -1)
+    maxima = shards[:, :, 0]
+    row_max = maxima.amax(dim=0)
+    # Shift before adding each shard's log-sum to retain small terms at large offsets.
+    log_sum = torch.logsumexp((maxima - row_max) + shards[:, :, 1], dim=0)
+    selected = shards[:, :, 2:].amax(dim=0)
+    return (selected - row_max[:, None]) - log_sum[:, None]
 
 
 def get_top_logprobs_raw(

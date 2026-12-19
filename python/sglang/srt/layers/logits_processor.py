@@ -68,6 +68,7 @@ from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
+    get_sharded_score_logprobs,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
 )
@@ -2164,69 +2165,11 @@ class LogitsProcessor(nn.Module):
             all_tensors.append(multi_item_delimiter_indices[0] - 1)
         multi_item_indices = torch.cat(all_tensors).to(device, non_blocking=True)
 
-        # Extract hidden states at delimiter positions for multi-item scoring
-        sliced_hidden = hidden_states[multi_item_indices]
-
-        sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
-
-        # Initialize return values
-        input_token_ids_logprobs_val = []
-        input_token_ids_logprobs_idx = []
-        input_top_logprobs_val = None
-        input_top_logprobs_idx = None
-
-        # Recalculate extend_logprob_pruned_lens_cpu to match delimiter counts per request
-        if (
-            logits_metadata.token_ids_logprobs
-            or logits_metadata.extend_return_top_logprob
-        ):
-            logits_metadata.extend_logprob_pruned_lens_cpu = [
-                len(t) for t in multi_item_delimiter_indices
-            ]
-
-        # Get the logprobs of specified token ids
-        if logits_metadata.extend_token_ids_logprob:
-            (
-                input_token_ids_logprobs_val,
-                input_token_ids_logprobs_idx,
-            ) = get_token_ids_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.token_ids_logprobs,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-                no_copy_to_cpu=True,
-            )
-
-        # Get the logprob of top-k tokens
-        if logits_metadata.extend_return_top_logprob:
-            (
-                input_top_logprobs_val,
-                input_top_logprobs_idx,
-            ) = get_top_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.top_logprobs_nums,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-            )
-
-        # MIS scores come from input_token_ids_logprobs_val (label-token logprobs),
-        # not from per-position input_token_logprobs. However, the shared logprob
-        # pipeline (add_input_logprob_return_values) asserts input_token_logprobs is
-        # non-None, converts it to a tuple, slices it, and validates its length —
-        # all before score_request() ever sees the result. We can't set it to None
-        # without changing those shared asserts, so we fill with zeros to satisfy
-        # the pipeline. score_request() ignores this field entirely.
-        input_token_logprobs = torch.zeros(multi_item_indices.shape[0], device=device)
-
-        return LogitsProcessorOutput(
-            next_token_logits=None,
-            input_token_logprobs=input_token_logprobs,
-            input_top_logprobs_val=input_top_logprobs_val,
-            input_top_logprobs_idx=input_top_logprobs_idx,
-            input_token_ids_logprobs_val=input_token_ids_logprobs_val,
-            input_token_ids_logprobs_idx=input_token_ids_logprobs_idx,
-            mm_input_embeds=logits_metadata.mm_input_embeds,
+        return self._score_positions(
+            hidden_states[multi_item_indices],
+            lm_head,
+            logits_metadata,
+            multi_item_delimiter_indices,
         )
 
     def compute_logprobs_at_positions(
@@ -2258,50 +2201,122 @@ class LogitsProcessor(nn.Module):
             all_tensors.append(token_indices_to_pool[0])
         pooled_indices = torch.cat(all_tensors).to(device, non_blocking=True)
 
-        sliced_hidden = hidden_states[pooled_indices]
-        sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
-        sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
+        return self._score_positions(
+            hidden_states[pooled_indices],
+            lm_head,
+            logits_metadata,
+            token_indices_to_pool,
+        )
 
-        input_token_ids_logprobs_val = []
-        input_token_ids_logprobs_idx = []
-        input_top_logprobs_val = None
-        input_top_logprobs_idx = None
+    def _can_shard_score(
+        self,
+        sliced_hidden: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        metadata: LogitsMetadata,
+    ) -> bool:
+        # Only plain TP guarantees identical rows. Even a padding-only rank
+        # must choose the same collective, so check global vocabulary sizes.
+        if not (
+            self.do_tensor_parallel_all_gather
+            and self.input_logprob_processor.enable_fast_input_logprobs
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_attn_tp_group
+            and not self.use_tp_lm_head_all_to_all
+            and self._lm_head_vp_group is None
+            and self.final_logit_softcapping is None
+            and self.rl_on_policy_target is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and metadata.extend_token_ids_logprob
+            and not metadata.extend_return_top_logprob
+        ):
+            return False
+        # For small CUDA inputs the extra reductions cost more than the gather.
+        # Keep the dense path below 4 MiB per rank for a 16-bit projection.
+        width = lm_head.num_embeddings_per_partition
+        if sliced_hidden.is_cuda and sliced_hidden.shape[0] * width < 2**21:
+            return False
+        labels = metadata.token_ids_logprobs
+        if not labels or not isinstance(labels[0], list) or not labels[0]:
+            return False
+        ids = labels[0]
+        # Even for a 16-bit LM head the FP32 packet must be smaller than a shard.
+        return (
+            2 * (len(ids) + 2) < width
+            and lm_head.tp_group is get_parallel().tp_group
+            and lm_head.org_vocab_size == lm_head.num_embeddings == self.vocab_size
+            and all(0 <= i < self.vocab_size for i in ids)
+            and all(other == ids for other in labels[1:])
+        )
 
+    def _score_positions(
+        self,
+        sliced_hidden: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        positions: List[torch.Tensor],
+    ) -> LogitsProcessorOutput:
+        lengths = [len(t) for t in positions]
         if (
             logits_metadata.token_ids_logprobs
             or logits_metadata.extend_return_top_logprob
         ):
-            logits_metadata.extend_logprob_pruned_lens_cpu = [
-                len(t) for t in token_indices_to_pool
+            logits_metadata.extend_logprob_pruned_lens_cpu = lengths
+
+        input_top_logprobs_val = None
+        input_top_logprobs_idx = None
+        if all(lengths) and self._can_shard_score(
+            sliced_hidden, lm_head, logits_metadata
+        ):
+            shard = lm_head.shard_indices
+            start = shard.org_vocab_start_index
+            logits = self._get_shard_logits(sliced_hidden, lm_head, logits_metadata)
+            scores = get_sharded_score_logprobs(
+                logits,
+                label_ids=logits_metadata.token_ids_logprobs[0],
+                start=start,
+                valid=self._shard_valid_width(start, shard.num_org_elements),
+                tp_group=lm_head.tp_group,
+            )
+            input_token_ids_logprobs_val = list(scores.split(lengths))
+            input_token_ids_logprobs_idx = [
+                [request_ids] * n
+                for request_ids, n in zip(logits_metadata.token_ids_logprobs, lengths)
             ]
+        else:
+            sliced_logits = self._get_logits(sliced_hidden, lm_head, logits_metadata)
+            sliced_logprobs = torch.nn.functional.log_softmax(sliced_logits, dim=-1)
 
-        if logits_metadata.extend_token_ids_logprob:
-            (
-                input_token_ids_logprobs_val,
-                input_token_ids_logprobs_idx,
-            ) = get_token_ids_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.token_ids_logprobs,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-                no_copy_to_cpu=True,
-            )
+            input_token_ids_logprobs_val = []
+            input_token_ids_logprobs_idx = []
 
-        if logits_metadata.extend_return_top_logprob:
-            (
-                input_top_logprobs_val,
-                input_top_logprobs_idx,
-            ) = get_top_logprobs_raw(
-                sliced_logprobs,
-                logits_metadata.top_logprobs_nums,
-                stage=LogprobStage.PREFILL,
-                extend_logprob_pruned_lens_cpu=logits_metadata.extend_logprob_pruned_lens_cpu,
-            )
+            if logits_metadata.extend_token_ids_logprob:
+                (
+                    input_token_ids_logprobs_val,
+                    input_token_ids_logprobs_idx,
+                ) = get_token_ids_logprobs_raw(
+                    sliced_logprobs,
+                    logits_metadata.token_ids_logprobs,
+                    stage=LogprobStage.PREFILL,
+                    extend_logprob_pruned_lens_cpu=lengths,
+                    no_copy_to_cpu=True,
+                )
 
-        # Zeros to satisfy the shared logprob pipeline's non-None / length asserts;
-        # score_request() reads only input_token_ids_logprobs_val (see the MIS path).
-        input_token_logprobs = torch.zeros(pooled_indices.shape[0], device=device)
+            if logits_metadata.extend_return_top_logprob:
+                (
+                    input_top_logprobs_val,
+                    input_top_logprobs_idx,
+                ) = get_top_logprobs_raw(
+                    sliced_logprobs,
+                    logits_metadata.top_logprobs_nums,
+                    stage=LogprobStage.PREFILL,
+                    extend_logprob_pruned_lens_cpu=lengths,
+                )
 
+        # The shared input-logprob pipeline requires one placeholder per row.
+        # score_request reads only the requested label logprobs.
+        input_token_logprobs = torch.zeros(
+            sliced_hidden.shape[0], device=sliced_hidden.device
+        )
         return LogitsProcessorOutput(
             next_token_logits=None,
             input_token_logprobs=input_token_logprobs,
