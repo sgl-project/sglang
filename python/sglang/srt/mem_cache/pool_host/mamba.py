@@ -384,19 +384,29 @@ class MambaPoolHost(HostKVCache):
         self.num_release_slots += len(indices_cpu)
         return len(indices)
 
-    def get_size_per_token(self):
-        conv_total_size = sum(
-            conv_elem_size * self.conv_dtype.itemsize
-            for conv_elem_size in self.conv_state_elem_sizes
+    @staticmethod
+    def slot_bytes(buffer_infos: Sequence[MambaStateBufferInfo]) -> int:
+        """Bytes one host slot stores for the target info and its MTP draft
+        infos: the conv and temporal rows of every layer, plus each registered
+        side-state row. Device-only buffers (speculative scratch) are not
+        mirrored and do not count."""
+        target = buffer_infos[0]
+        per_layer = sum(
+            int(np.prod(state.shape[2:])) * state.element_size()
+            for state in (*target.conv, target.temporal)
         )
-        temporal_size = self.temporal_state_elem_size * self.temporal_dtype.itemsize
+        num_layers = sum(info.temporal.shape[0] for info in buffer_infos)
         # Side-state rows are per-slot, not per-layer: each entry is already a
         # single layer's view, so its own row size is added once.
         side_size = sum(
             state[0].numel() * state.element_size()
-            for state in self.slot_state_device_tensors
+            for info in buffer_infos
+            for state in info.extra_checkpoint_buffers
         )
-        return (conv_total_size + temporal_size) * self.num_mamba_layers + side_size
+        return per_layer * num_layers + side_size
+
+    def get_size_per_token(self):
+        return self.slot_bytes((self.buffer_info, *self.mtp_draft_buffer_infos))
 
     def get_ksize_per_token(self):
         return self.get_size_per_token()

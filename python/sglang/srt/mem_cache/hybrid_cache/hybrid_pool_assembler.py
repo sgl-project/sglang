@@ -225,22 +225,36 @@ def build_kv_host_pool(
     return host_pool
 
 
+def _host_mirror_bytes(pool) -> int:
+    size_bytes = pool.host_capacity_bytes
+    if size_bytes is None:
+        size_bytes = pool.get_kv_size_bytes()
+    return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
+
+
+def _split_hicache_bytes(
+    hicache_size: float, pool_bytes: tuple[int, ...]
+) -> tuple[float, ...]:
+    total = sum(pool_bytes)
+    return tuple(hicache_size * size / total for size in pool_bytes)
+
+
 def _split_hicache_size(
     hicache_size: int, kv_pools: tuple[Any, ...]
 ) -> tuple[float, ...]:
-    device_pool_sizes = []
-    for kv_pool in kv_pools:
-        size_bytes = kv_pool.host_capacity_bytes
-        if size_bytes is None:
-            size_bytes = kv_pool.get_kv_size_bytes()
-        device_pool_sizes.append(
-            sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
-        )
-    total_device_pool_size = sum(device_pool_sizes)
-    return tuple(
-        hicache_size * size_bytes / total_device_pool_size
-        for size_bytes in device_pool_sizes
+    return _split_hicache_bytes(
+        hicache_size, tuple(_host_mirror_bytes(pool) for pool in kv_pools)
     )
+
+
+def _mamba_host_mirror_bytes(mamba_pool, draft_pools=()) -> int:
+    """Bytes the Mamba host pool stores at a 1x ratio. The device footprint
+    also counts speculative scratch the host never mirrors, which would pull a
+    fixed --hicache-size away from the KV host pool."""
+    if mamba_pool.host_capacity_bytes is not None:
+        return mamba_pool.host_capacity_bytes
+    infos = tuple(_mamba_info(pool).buffer_info for pool in (mamba_pool, *draft_pools))
+    return MambaPoolHost.slot_bytes(infos) * _device_capacity_tokens(mamba_pool)
 
 
 def build_pool_entry(
@@ -1547,8 +1561,12 @@ def build_hybrid_mamba_stack(
     kv_pool = config.root
     kv_host_size, mamba_host_size = None, 0
     if get_memory().hicache_size > 0:
-        kv_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (kv_pool, mamba_pool)
+        kv_host_size, mamba_host_size = _split_hicache_bytes(
+            get_memory().hicache_size,
+            (
+                _host_mirror_bytes(kv_pool),
+                _mamba_host_mirror_bytes(mamba_pool, params.mtp_draft_mamba_pools),
+            ),
         )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
@@ -1620,8 +1638,13 @@ def build_hybrid_mamba_swa_stack(
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
     if get_memory().hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_bytes(
+            get_memory().hicache_size,
+            (
+                _host_mirror_bytes(full_kv_pool),
+                _host_mirror_bytes(swa_kv_pool),
+                _mamba_host_mirror_bytes(mamba_pool, params.mtp_draft_mamba_pools),
+            ),
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
