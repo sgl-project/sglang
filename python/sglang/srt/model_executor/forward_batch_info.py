@@ -273,6 +273,41 @@ def _elastic_should_preserve_local_token_counts(
     return uneven_token_count
 
 
+def _fixed_block_alignment(
+    batch: ForwardBatch,
+    model_runner: ModelRunner,
+    attn_tp_size: int,
+    sync_group_size: int,
+) -> Optional[int]:
+    if batch.spec_algorithm is not None and batch.spec_algorithm.is_dspark():
+        return _dspark_fixed_block_alignment(
+            batch, model_runner, attn_tp_size, sync_group_size
+        )
+    if batch.is_extend_in_batch and not batch.dp_spec_prefill_coordination_applied:
+        return None
+    if batch.spec_info is not None:
+        if not (
+            batch.forward_mode.is_decode()
+            or batch.forward_mode.is_target_verify()
+            or batch.forward_mode.is_draft_extend_v2()
+            or batch.forward_mode.is_idle()
+        ):
+            return None
+        width = batch.spec_info.num_tokens_per_req
+    elif (
+        batch.spec_algorithm is not None
+        and batch.spec_algorithm.is_speculative()
+        and not getattr(model_runner, "is_draft_worker", False)
+    ):
+        decode_width_fn = getattr(model_runner, "decode_num_tokens_per_req", None)
+        width = decode_width_fn() if callable(decode_width_fn) else None
+    else:
+        return None
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 1:
+        return None
+    return lcm(attn_tp_size, width)
+
+
 def _dspark_fixed_block_alignment(
     batch: ForwardBatch,
     model_runner: ModelRunner,
@@ -1917,7 +1952,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         attn_tp_size = get_parallel().attn_tp_size
 
         # Every DP rank must preserve the same complete draft/verify blocks.
-        dspark_block_alignment = _dspark_fixed_block_alignment(
+        fixed_block_alignment = _fixed_block_alignment(
             self, model_runner, attn_tp_size, sync_group_size
         )
         prefill_mask = (
@@ -1930,13 +1965,13 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
             slot_alignment = (
                 attn_tp_size
-                if dspark_block_alignment is None
+                if fixed_block_alignment is None
                 or (
                     prefill_mask is not None
                     and len(prefill_mask) == sync_group_size
                     and prefill_mask[i]
                 )
-                else dspark_block_alignment
+                else fixed_block_alignment
             )
             global_num_tokens[i] = ceil_align(global_num_tokens[i], slot_alignment)
 

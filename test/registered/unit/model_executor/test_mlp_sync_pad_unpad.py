@@ -462,6 +462,50 @@ class TestDraftScopeMlpSync(CustomTestCase):
         self._assert_token_rows(fb, rows=9)
         torch.testing.assert_close(fb.mm_input_embeds[6:], torch.zeros(3, self.HIDDEN))
 
+    def test_target_verify_aligns_to_lcm_of_attn_tp_and_verify_width(self):
+        spec_info = MagicMock()
+        spec_info.num_tokens_per_req = 3
+        spec_info.is_draft_input.return_value = False
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=1,
+            input_ids=torch.arange(3),
+            req_pool_indices=torch.tensor([1]),
+            seq_lens=torch.tensor([10]),
+            out_cache_loc=torch.arange(3),
+            seq_lens_sum=10,
+            positions=torch.tensor([7, 8, 9]),
+            seq_lens_cpu=torch.tensor([10]),
+            spec_info=spec_info,
+            is_extend_in_batch=False,
+            global_num_tokens_cpu=[3],
+            global_num_tokens_for_logprob_cpu=[3],
+            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
+        )
+        runner = _mock_model_runner()
+        runner.attn_backend.get_cpu_graph_seq_len_fill_value.return_value = 1
+        runner.is_draft_worker = False
+        runner.attn_tp_sequence_sharded.return_value = False
+        with (
+            get_parallel().override(
+                tp_size=8,
+                attn_tp_size=8,
+                attn_dp_size=1,
+                moe_tp_size=8,
+                tp_rank=0,
+                attn_tp_rank=0,
+                attn_dp_rank=0,
+            ),
+            patch("sglang.srt.model_executor.forward_batch_info._is_cpu", True),
+        ):
+            fb.prepare_mlp_sync_batch(runner)
+
+        self.assertEqual(fb.global_num_tokens_cpu, [24])
+        self.assertEqual(fb.batch_size, 8)
+        self.assertEqual(fb.req_pool_indices.shape[0], 8)
+        self.assertEqual(fb.positions.shape[0], 24)
+        self.assertEqual(fb.positions.view(fb.batch_size, 3).shape, (8, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
