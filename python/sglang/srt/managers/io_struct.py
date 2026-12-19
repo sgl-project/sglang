@@ -331,6 +331,12 @@ class GenerateReqInput:
     return_flat_raw_sampling_mask: bool = False
     # Base64-encode those arrays. Requires return_flat_raw_sampling_mask.
     return_flat_raw_sampling_mask_b64: bool = False
+    # Return the final meta_info.finish_reason as an OpenAI-style string
+    # ("stop" / "length" / "abort"), matching what the /v1/* endpoints report.
+    # The default keeps the native serialized object form, e.g.
+    # {"type": "length", "length": 16, "ignored_stop": null}; when set, the
+    # native object is preserved verbatim under meta_info.finish_reason_detail.
+    finish_reason_str: bool = False
     # Whether to stream output.
     stream: bool = False
     # Whether to log metrics for this request (e.g. health_generate calls do not log metrics)

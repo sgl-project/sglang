@@ -1017,6 +1017,37 @@ async def generate_request(obj: GenerateReqInput, request: Request):
     return await serve_generate_request(obj, request)
 
 
+def _project_finish_reason_str(
+    output: Union[Dict[str, Any], List[Any]],
+) -> Union[Dict[str, Any], List[Any]]:
+    """Return `output` with meta_info.finish_reason projected to the OpenAI-style
+    "type" string, the native object preserved under finish_reason_detail.
+
+    Built on shallow copies (cf. dump_requests) so the source dict is untouched:
+    the tokenizer manager schedules write_record(obj, out) on the same `out` it
+    yields, so an in-place rewrite would leak the projected shape into the
+    metrics export. Null/string finish_reasons and non-dict rows pass through.
+    """
+    if isinstance(output, list):
+        return [_project_finish_reason_str(item) for item in output]
+    if not isinstance(output, dict):
+        return output
+    meta_info = output.get("meta_info")
+    if not isinstance(meta_info, dict):
+        return output
+    finish_reason = meta_info.get("finish_reason")
+    if not isinstance(finish_reason, dict):
+        return output
+    return {
+        **output,
+        "meta_info": {
+            **meta_info,
+            "finish_reason": finish_reason.get("type"),
+            "finish_reason_detail": finish_reason,
+        },
+    }
+
+
 async def serve_generate_request(obj: GenerateReqInput, request: Request):
     """Serve an admitted generate request: `generate_request` after its
     contract check. A route that admits requests with its own parser calls
@@ -1038,6 +1069,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
                 async for out in _global_state.tokenizer_manager.generate_request(
                     obj, request
                 ):
+                    if obj.finish_reason_str:
+                        out = _project_finish_reason_str(out)
                     event = b"data: " + dumps_json(out) + b"\n\n"
                     if (
                         getattr(obj, "is_single", False)
@@ -1079,6 +1112,8 @@ async def serve_generate_request(obj: GenerateReqInput, request: Request):
             ret = await _global_state.tokenizer_manager.generate_request(
                 obj, request
             ).__anext__()
+            if obj.finish_reason_str:
+                ret = _project_finish_reason_str(ret)
             return orjson_response(ret)
         except ValueError as e:
             logger.error(f"[http_server] Error: {e}")
