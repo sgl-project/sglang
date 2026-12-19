@@ -4,7 +4,7 @@
 
 
 import math
-from functools import partial
+from functools import lru_cache, partial
 from typing import Tuple, Type
 
 import cuda.bindings.driver as cuda
@@ -3554,7 +3554,22 @@ class FlashAttentionDecodeSm100Bias:
         return
 
 
+from sglang.kernels.jit.cute_aot_cache import get_jit_cache
+
 _PAGED_DECODE_CACHE: dict = {}
+
+
+@lru_cache(maxsize=None)
+def _get_paged_decode_aot_cache():
+    from sglang.kernels.ops.attention.flash_attn.cute import (
+        cute_dsl_utils as _cute_dsl_utils,
+    )
+
+    return get_jit_cache(
+        "inkling2_paged_bias_decode",
+        source_paths=(__file__, _cute_dsl_utils.__file__),
+        enable_tvm_ffi=True,
+    )
 
 
 def paged_rel_bias_decode(
@@ -3582,7 +3597,6 @@ def paged_rel_bias_decode(
     (splits, tokens, 1, heads_q[, d]); out is then unused. With num_sms, the
     split count is the largest power of two up to 16 whose CTAs fit one wave of
     num_sms SMs, instead of a 64-CTA budget."""
-    from sglang.kernels.jit.utils import is_arch_support_pdl
     from sglang.kernels.ops.attention.flash_attn.cute.cute_dsl_utils import (
         to_cute_tensor,
     )
@@ -3639,37 +3653,58 @@ def paged_rel_bias_decode(
     )
     compiled = _PAGED_DECODE_CACHE.get(key)
     if compiled is None:
-        decode = FlashAttentionDecodeSm100Bias(
+        from sglang.kernels.jit.utils import is_arch_support_pdl
+
+        use_pdl = is_arch_support_pdl()
+        aot_cache = _get_paged_decode_aot_cache()
+        disk_key = (
             head_dim,
             grouped_head_tile,
-            prediction_tile=prediction_tile,
-            sequence_tile=sequence_tile,
-            reduction_mode="kernel",
-            bias_smem_extent=bias_smem_extent,
-            window_size_left=window_size_left,
-            page_size=page_size,
-            use_pdl=is_arch_support_pdl(),
-            launch_reduction=reduce,
+            prediction_tile,
+            sequence_tile,
+            window_size_left,
+            page_size,
+            bias_smem_extent,
+            str(out.dtype),
+            reduce,
+            use_pdl,
         )
-        compiled = _PAGED_DECODE_CACHE[key] = cute.compile(
-            decode.paged_bf16_bias,
-            splits,
-            to_cute_tensor(seqused_k, assumed_align=4),
-            None,
-            to_cute_tensor(page_table, assumed_align=4),
-            to_cute_tensor(k_cache),
-            to_cute_tensor(v_cache),
-            to_cute_tensor(q4),
-            to_cute_tensor(out4),
-            to_cute_tensor(bias4),
-            to_cute_tensor(o_partial),
-            to_cute_tensor(m_partial),
-            to_cute_tensor(l_partial),
-            softmax_scale,
-            to_cute_tensor(lse_bsh, assumed_align=4),
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
-        )
+        if disk_key in aot_cache:
+            compiled = aot_cache[disk_key]
+        else:
+            decode = FlashAttentionDecodeSm100Bias(
+                head_dim,
+                grouped_head_tile,
+                prediction_tile=prediction_tile,
+                sequence_tile=sequence_tile,
+                reduction_mode="kernel",
+                bias_smem_extent=bias_smem_extent,
+                window_size_left=window_size_left,
+                page_size=page_size,
+                use_pdl=use_pdl,
+                launch_reduction=reduce,
+            )
+            compiled = cute.compile(
+                decode.paged_bf16_bias,
+                splits,
+                to_cute_tensor(seqused_k, assumed_align=4),
+                None,
+                to_cute_tensor(page_table, assumed_align=4),
+                to_cute_tensor(k_cache),
+                to_cute_tensor(v_cache),
+                to_cute_tensor(q4),
+                to_cute_tensor(out4),
+                to_cute_tensor(bias4),
+                to_cute_tensor(o_partial),
+                to_cute_tensor(m_partial),
+                to_cute_tensor(l_partial),
+                softmax_scale,
+                to_cute_tensor(lse_bsh, assumed_align=4),
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--enable-tvm-ffi",
+            )
+            aot_cache[disk_key] = compiled
+        _PAGED_DECODE_CACHE[key] = compiled
     compiled(
         splits,
         seqused_k,
