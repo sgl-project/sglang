@@ -9,6 +9,7 @@ import asyncio
 import re
 import threading
 import unittest
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -187,6 +188,45 @@ class TestChunkedRun(CustomTestCase):
                 self._processor(), self._entries(2), {}, "cuda:0"
             )
         self.assertEqual([d for _, d in calls], ["cuda:0"])
+
+    def test_single_chunk_releases_raw_features_before_cuda_pool_exits(self):
+        """The single-chunk GPU fast path must offload and drop the raw
+        processor output before _temporary_fast_processor_cuda_pool exits,
+        otherwise PyTorch retains the temporary MemPool's 20 MiB segment."""
+        proc, _ = self._make()
+        events = []
+        raw_refs = []
+        alive_at_exit = []
+
+        def fake_run(processor, entries, kwargs, device):
+            n = len(entries)
+            raw = torch.arange(n, dtype=torch.float32).repeat_interleave(4).view(-1, 1)
+            raw_refs.append(weakref.ref(raw))
+            return raw, torch.tensor([[1, 2, 2]] * n)
+
+        proc._run_image_processor = fake_run
+        proc._maybe_offload_features = lambda t: (
+            events.append("offload"),
+            t.clone(),
+        )[1]
+
+        class TrackingPool:
+            def __enter__(self):
+                events.append("enter")
+
+            def __exit__(self, *args):
+                alive_at_exit.append([ref() is not None for ref in raw_refs])
+                events.append("exit")
+
+        proc._temporary_fast_processor_cuda_pool = lambda d: TrackingPool()
+
+        features, grid = proc._run_image_processor_chunked(
+            self._processor(), self._entries(2), {}, "cuda:0"
+        )
+        self.assertEqual(events, ["enter", "offload", "offload", "exit"])
+        self.assertEqual(alive_at_exit, [[False]])
+        self.assertEqual(len(features), 2)
+        self.assertEqual(grid.shape, (2, 3))
 
 
 class TestPixelValuesTransportDtype(CustomTestCase):
