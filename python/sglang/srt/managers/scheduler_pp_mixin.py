@@ -251,6 +251,12 @@ class SchedulerPPMixin:
         ====================================================================
         """
         self.init_pp_loop_state()
+        last_stage_comm_stream = None
+        if (
+            envs.SGLANG_PP_LAST_STAGE_STREAM_ORDERING.get()
+            and self.pp_group.is_last_rank
+        ):
+            last_stage_comm_stream = self.pp_comm_stream or self.schedule_stream
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -338,6 +344,10 @@ class SchedulerPPMixin:
 
                 self.pp_outputs = next_pp_outputs
                 if cur_batch:
+                    # Other stages already wait on this forward before sending the
+                    # proxy. Keep the next slot's TP gather behind its collectives.
+                    if last_stage_comm_stream is not None:
+                        last_stage_comm_stream.wait_event(self.launch_event)
                     self._pp_apply_war_barrier()
 
                 # `self.last_batch` is the one reloaded for this micro-batch, so

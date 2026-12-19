@@ -853,6 +853,8 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # Order the last PP stage's next-slot communication after forward.
+    SGLANG_PP_LAST_STAGE_STREAM_ORDERING = EnvBool(False)
     # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
     # host on the copy stream, before the result event. False copies them synchronously
     # in result processing, which waits for the forward just launched. Only the last
