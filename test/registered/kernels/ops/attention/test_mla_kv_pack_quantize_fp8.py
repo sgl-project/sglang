@@ -1,4 +1,5 @@
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -101,6 +102,92 @@ def test_kpe_2d_accepted():
     k_ref, v_ref = _ref(k_nope, k_pe.unsqueeze(1), v, 1.0, 1.0, torch.float8_e4m3fn)
     torch.testing.assert_close(k_fp8.float(), k_ref.float(), rtol=1e-2, atol=0.5)
     torch.testing.assert_close(v_fp8.float(), v_ref.float(), rtol=1e-2, atol=0.5)
+
+
+@pytest.fixture
+def no_dispatch():
+    # A zero-sized grid can succeed even if the wrapper tries to launch it.
+    with patch(
+        f"{mla_kv_pack_quantize_fp8.__module__}._pick_kernel",
+        side_effect=AssertionError("unexpected kernel dispatch"),
+    ):
+        yield
+
+
+@pytest.mark.parametrize("s,h", [(0, 4), (17, 0)])
+@pytest.mark.parametrize("preallocate", [False, True])
+def test_empty_inputs(s, h, preallocate, no_dispatch):
+    fp8 = torch.float8_e5m2
+    k_nope = torch.empty((s, h, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.empty((s, 1, 64), dtype=k_nope.dtype, device=DEVICE)
+    v = torch.empty_like(k_nope)
+    k_shape = (s, h, 192)
+    k_out = torch.empty(k_shape, dtype=fp8, device=DEVICE) if preallocate else None
+    v_out = torch.empty_like(v, dtype=fp8) if preallocate else None
+
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(
+        k_nope, k_pe, v, k_out=k_out, v_out=v_out, fp8_dtype=fp8
+    )
+    assert k_fp8.shape == k_shape and v_fp8.shape == v.shape
+    assert k_fp8.dtype == v_fp8.dtype == fp8
+    assert k_fp8.device == v_fp8.device == k_nope.device
+    if preallocate:
+        assert k_fp8 is k_out and v_fp8 is v_out
+
+
+@pytest.mark.parametrize("name,width", [("k_out", 192), ("v_out", 128)])
+@pytest.mark.parametrize("error", ["shape", "dtype", "stride", "device"])
+def test_invalid_output(name, width, error, no_dispatch):
+    k_nope = torch.empty((4, 2, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.empty((4, 64), dtype=k_nope.dtype, device=DEVICE)
+    v = torch.empty_like(k_nope)
+    shape = (4, 2, width)
+    fp8 = torch.float8_e4m3fn
+    if error == "shape":
+        out = torch.empty((4, 2, width + 1), device=DEVICE, dtype=fp8)
+    elif error == "dtype":
+        out = torch.empty(shape, device=DEVICE, dtype=torch.float8_e5m2)
+    elif error == "stride":
+        out = torch.empty((4, 2, width * 2), device=DEVICE, dtype=fp8)[..., ::2]
+    else:
+        out = torch.empty(shape, device="cpu", dtype=fp8)
+
+    with pytest.raises(ValueError, match=f"{name}.*{error}"):
+        mla_kv_pack_quantize_fp8(k_nope, k_pe, v, **{name: out})
+
+
+@pytest.mark.parametrize("s", [0, 17])
+def test_invalid_v_out_before_k_allocation(s, no_dispatch):
+    k_nope = torch.empty((s, 2, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.empty((s, 64), dtype=k_nope.dtype, device=DEVICE)
+    v = torch.empty_like(k_nope)
+    v_out = torch.empty((s, 2, 127), dtype=torch.float8_e4m3fn, device=DEVICE)
+    with (
+        patch.object(
+            torch, "empty", side_effect=AssertionError("unexpected allocation")
+        ),
+        pytest.raises(ValueError, match="v_out.*shape"),
+    ):
+        mla_kv_pack_quantize_fp8(k_nope, k_pe, v, v_out=v_out)
+
+
+@pytest.mark.parametrize("s", [4, 17])
+def test_padded_outputs(s):
+    k_nope = torch.randn((s, 2, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.randn((s, 64), dtype=k_nope.dtype, device=DEVICE)
+    v = torch.randn_like(k_nope)
+    fp8 = torch.float8_e4m3fn
+    k_buf = torch.ones((s, 2, 208), device=DEVICE).to(fp8)
+    v_buf = torch.ones((s, 2, 144), device=DEVICE).to(fp8)
+    k_out, v_out = k_buf[..., :192], v_buf[..., :128]
+
+    k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(k_nope, k_pe, v, k_out=k_out, v_out=v_out)
+    assert k_fp8 is k_out and v_fp8 is v_out
+    k_ref, v_ref = _ref(k_nope, k_pe, v, 1.0, 1.0, fp8)
+    for buf, ref in [(k_buf, k_ref), (v_buf, v_ref)]:
+        torch.testing.assert_close(
+            buf.float(), torch.nn.functional.pad(ref.float(), (0, 16), value=1.0)
+        )
 
 
 if __name__ == "__main__":

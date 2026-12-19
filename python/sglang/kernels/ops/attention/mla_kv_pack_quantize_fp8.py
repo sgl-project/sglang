@@ -168,6 +168,23 @@ _FP8_DTYPE_MAP = {
 }
 
 
+def _validate_output(
+    name: str,
+    out: torch.Tensor,
+    shape: Tuple[int, int, int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> None:
+    if out.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {tuple(out.shape)}")
+    if out.dtype != dtype:
+        raise ValueError(f"{name} must have dtype {dtype}, got {out.dtype}")
+    if out.device != device:
+        raise ValueError(f"{name} must be on device {device}, got {out.device}")
+    if out.stride(-1) != 1:
+        raise ValueError(f"{name} must have stride 1 in the last dimension")
+
+
 def mla_kv_pack_quantize_fp8(
     k_nope: torch.Tensor,
     k_pe: torch.Tensor,
@@ -183,7 +200,10 @@ def mla_kv_pack_quantize_fp8(
 
     Shapes: ``k_nope [s, h, qk_nope]``, ``k_pe [s, 1, qk_rope]`` or ``[s, qk_rope]``,
     ``v [s, h, v_head]``. Returns ``(k_fp8 [s, h, qk_nope + qk_rope], v_fp8 [s, h, v_head])``.
-    Strided views are supported as long as the inner dim is contiguous.
+    Preallocated outputs must match these shapes, ``fp8_dtype`` and the corresponding
+    input device. Padded or transposed outer dimensions are supported. The caller
+    must provide writable, non-overlapping rows with a contiguous inner dimension.
+    Outputs must not overlap each other or the inputs.
     """
     assert k_nope.dtype in (
         torch.bfloat16,
@@ -214,12 +234,19 @@ def mla_kv_pack_quantize_fp8(
     else:
         k_pe_2d = k_pe
 
+    k_shape = (s, num_heads, qk_nope + qk_rope)
+    v_shape = (s, num_heads, v_head)
+    if k_out is not None:
+        _validate_output("k_out", k_out, k_shape, fp8_dtype, k_nope.device)
+    if v_out is not None:
+        _validate_output("v_out", v_out, v_shape, fp8_dtype, v.device)
     if k_out is None:
-        k_out = torch.empty(
-            (s, num_heads, qk_nope + qk_rope), dtype=fp8_dtype, device=k_nope.device
-        )
+        k_out = torch.empty(k_shape, dtype=fp8_dtype, device=k_nope.device)
     if v_out is None:
-        v_out = torch.empty((s, num_heads, v_head), dtype=fp8_dtype, device=v.device)
+        v_out = torch.empty(v_shape, dtype=fp8_dtype, device=v.device)
+
+    if s == 0 or num_heads == 0:
+        return k_out, v_out
 
     if enable_pdl is None:
         enable_pdl = is_arch_support_pdl()
