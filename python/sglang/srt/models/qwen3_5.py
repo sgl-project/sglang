@@ -366,6 +366,26 @@ if _is_npu:
     )
 
 
+def _resolved_prefill_is_intel_xpu(backend) -> bool:
+    # The runner's resolved prefill backend, not the base
+    # --linear-attn-backend leaf: --linear-attn-prefill-backend overrides
+    # win either way. Only intel_xpu was validated on XPU against the views.
+    return backend.linear_attn_backends.prefill.is_intel_xpu()
+
+
+def _resolved_phase_is_intel_xpu(backend, forward_batch: ForwardBatch) -> bool:
+    # Match each forward phase to its resolved linear-attention kernel backend
+    # so per-phase --linear-attn-{prefill,decode,verify}-backend overrides
+    # govern whether zero-copy strided views are enabled.
+    if forward_batch.forward_mode.is_target_verify():
+        return backend.linear_attn_backends.verify.is_intel_xpu()
+    if forward_batch.logical_forward_mode.is_extend_without_speculative():
+        return _resolved_prefill_is_intel_xpu(backend)
+    if forward_batch.forward_mode.is_decode():
+        return backend.linear_attn_backends.decode.is_intel_xpu()
+    return False
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     def __init__(
         self,
@@ -1028,14 +1048,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             hidden_states
         )
 
-        use_strided_prefill_z = False
+        use_xpu_strided_views = False
+        use_strided_z = False
         packed_verify = False
-        if forward_batch.forward_mode.is_target_verify():
+        if forward_batch.forward_mode.is_target_verify() or _is_xpu:
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
-            packed_verify = getattr(backend, "supports_packed_verify", False)
+            if forward_batch.forward_mode.is_target_verify():
+                packed_verify = getattr(backend, "supports_packed_verify", False)
+            if _is_xpu:
+                use_xpu_strided_views = _resolved_phase_is_intel_xpu(
+                    backend, forward_batch
+                )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and (forward_batch.forward_mode.is_decode() or packed_verify)
@@ -1052,21 +1078,23 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             z = None
             b = projected_states_ba
             a = projected_states_ba
-        elif use_fused_contiguous_unpack:
+        elif use_fused_contiguous_unpack or use_xpu_strided_views:
             if _is_cpu:
                 num_k_heads_tp = self.num_k_heads // self.attn_tp_size
                 num_v_heads_tp = self.num_v_heads // self.attn_tp_size
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # The strided views feed only prefill GDN; DP-relabeled decode rows
-            # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            # On XPU with intel_xpu kernels, prefill/decode/verify all consume
+            # strided projection views directly. On CUDA/HIP, strided views
+            # feed only prefill GDN; DP-relabeled decode rows run decode kernels.
+            use_strided_z = use_xpu_strided_views or (
+                (_is_cuda or _is_hip)
+                and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
-                if use_strided_prefill_z
+                if use_strided_z
                 else fused_qkvzba_split_reshape_cat_contiguous
             )
             mixed_qkv, z, b, a = split_fn(
@@ -1108,7 +1136,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         z_shape_og = z.shape
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        if use_strided_prefill_z:
+        if use_strided_z:
             z_flat_shape = (z.numel() // z.shape[-1], z.shape[-1])
         else:
             z = z.reshape(-1, z.shape[-1])
@@ -1121,7 +1149,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
+        if not use_strided_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,
