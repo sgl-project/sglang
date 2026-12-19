@@ -10,7 +10,6 @@ from functools import partial
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.silu_clamp_and_mul import (

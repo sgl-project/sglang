@@ -21,8 +21,14 @@ def _silu_clamp_and_mul_kernel(
     row_base = x_ptr + row * x_stride_row
     gate = tl.load(row_base + offs, mask=mask, other=0.0).to(tl.float32)
     up = tl.load(row_base + d + offs, mask=mask, other=0.0).to(tl.float32)
-    silu_g = tl.minimum(gate * tl.sigmoid(gate), limit)
-    clamped_u = tl.maximum(tl.minimum(up, limit), -limit)
+    silu_g = tl.minimum(
+        gate * tl.sigmoid(gate), limit, propagate_nan=tl.PropagateNan.ALL
+    )
+    clamped_u = tl.maximum(
+        tl.minimum(up, limit, propagate_nan=tl.PropagateNan.ALL),
+        -limit,
+        propagate_nan=tl.PropagateNan.ALL,
+    )
     res = (silu_g * clamped_u).to(out_ptr.dtype.element_ty)
     tl.store(out_ptr + row * out_stride_row + offs, res, mask=mask)
 
@@ -30,14 +36,26 @@ def _silu_clamp_and_mul_kernel(
 def silu_clamp_and_mul(
     x: torch.Tensor, limit: float, out: torch.Tensor | None = None
 ) -> torch.Tensor:
-    assert x.ndim == 2 and x.shape[1] % 2 == 0
+    if x.ndim != 2 or x.shape[1] % 2 != 0:
+        raise ValueError(f"Expected 2D input with even last dim, got {tuple(x.shape)}")
+    if x.stride(-1) != 1:
+        raise ValueError(f"Expected x.stride(-1) == 1, got {x.stride(-1)}")
     rows, two_d = x.shape
     d = two_d // 2
-    out = (
-        out.reshape(rows, d)
-        if out is not None
-        else torch.empty((rows, d), dtype=x.dtype, device=x.device)
-    )
+    if out is not None:
+        if out.ndim != 2 or out.shape != (rows, d):
+            raise ValueError(
+                f"Expected out shape {(rows, d)}, got {tuple(out.shape)}"
+            )
+        if out.stride(-1) != 1:
+            raise ValueError(f"Expected out.stride(-1) == 1, got {out.stride(-1)}")
+        if out.dtype != x.dtype or out.device != x.device:
+            raise ValueError(
+                f"Expected out dtype/device {(x.dtype, x.device)}, "
+                f"got {(out.dtype, out.device)}"
+            )
+    else:
+        out = torch.empty((rows, d), dtype=x.dtype, device=x.device)
     if rows == 0:
         return out
     block_d = min(1024, triton.next_power_of_2(d))
@@ -72,7 +90,7 @@ def _head_sigmoid_gate_kernel(
     offs = tl.arange(0, BLOCK_D)
     mask = offs < D
     g = tl.load(gate_ptr + row * gate_stride_row + head).to(tl.float32)
-    scale = tl.sigmoid(g)
+    scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
     x = tl.load(x_ptr + row * x_stride_row + head * D + offs, mask=mask, other=0.0).to(
         tl.float32
     )
@@ -102,7 +120,7 @@ def _head_sigmoid_gate_row_kernel(
     g = tl.load(gate_ptr + row * gate_stride_row + h, mask=h_mask, other=0.0).to(
         tl.float32
     )
-    scale = tl.sigmoid(g)
+    scale = tl.sigmoid(g).to(gate_ptr.dtype.element_ty).to(tl.float32)
     offs = h[:, None] * D + d[None, :]
     x = tl.load(x_ptr + row * x_stride_row + offs, mask=mask, other=0.0).to(tl.float32)
     out = (x * scale[:, None]).to(out_ptr.dtype.element_ty)
@@ -112,9 +130,38 @@ def _head_sigmoid_gate_row_kernel(
 def apply_head_sigmoid_gate(
     x: torch.Tensor, gate: torch.Tensor, *, num_heads: int, head_dim: int
 ) -> torch.Tensor:
-    rows = x.shape[0]
-    x_2d = x.reshape(rows, num_heads * head_dim)
-    out = torch.empty_like(x_2d)
+    if x.ndim == 2:
+        if x.shape[1] != num_heads * head_dim:
+            raise ValueError(
+                f"Expected x shape (*, {num_heads * head_dim}), got {tuple(x.shape)}"
+            )
+        if x.stride(-1) != 1:
+            raise ValueError(f"Expected x.stride(-1) == 1, got {x.stride(-1)}")
+        x_2d = x
+    elif x.ndim == 3:
+        if x.shape[1:] != (num_heads, head_dim):
+            raise ValueError(
+                f"Expected x shape (*, {num_heads}, {head_dim}), got {tuple(x.shape)}"
+            )
+        if x.stride(2) != 1 or x.stride(1) != head_dim:
+            raise ValueError(
+                f"Expected contiguous head layout for x, got strides {x.stride()}"
+            )
+        x_2d = x.as_strided((x.shape[0], num_heads * head_dim), (x.stride(0), 1))
+    else:
+        raise ValueError(f"Expected 2D or 3D x, got {tuple(x.shape)}")
+    rows = x_2d.shape[0]
+    if gate.ndim != 2 or gate.shape != (rows, num_heads):
+        raise ValueError(
+            f"Expected gate shape {(rows, num_heads)}, got {tuple(gate.shape)}"
+        )
+    if gate.stride(-1) != 1:
+        raise ValueError(f"Expected gate.stride(-1) == 1, got {gate.stride(-1)}")
+    if gate.device != x_2d.device:
+        raise ValueError(
+            f"Expected gate device {x_2d.device}, got {gate.device}"
+        )
+    out = torch.empty((rows, num_heads * head_dim), dtype=x_2d.dtype, device=x_2d.device)
     if rows == 0:
         return out
     block_d = triton.next_power_of_2(head_dim)

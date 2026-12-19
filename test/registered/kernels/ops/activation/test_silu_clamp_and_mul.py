@@ -29,18 +29,51 @@ def test_silu_clamp_and_mul_matches_reference(rows, dim):
     torch.testing.assert_close(out_buf, ref, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("rows", [0, 1, 32, 128, 2048])
+def test_silu_clamp_and_mul_propagates_nan_and_neg_inf():
+    x = torch.tensor(
+        [
+            [float("nan"), 1.0],
+            [1.0, float("nan")],
+            [float("-inf"), 1.0],
+        ],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    out = silu_clamp_and_mul(x, 7.0)
+    assert torch.isnan(out).all()
+
+
+@pytest.mark.parametrize("rows", [0, 1, 32, 128, 512, 2048])
 def test_apply_head_sigmoid_gate_matches_reference(rows):
     torch.manual_seed(0)
-    x = torch.randn((rows, 8 * 192), device="cuda", dtype=torch.bfloat16)
-    gate = torch.randn((rows, 1928), device="cuda", dtype=torch.bfloat16)[:, 1920:]
-    out = apply_head_sigmoid_gate(x, gate, num_heads=8, head_dim=192)
-    ref = (
-        (x.float().view(-1, 8, 192) * gate.float().sigmoid().unsqueeze(-1))
-        .to(torch.bfloat16)
-        .flatten(1)
-    )
-    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+    x = torch.randn((rows, 16 * 192), device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn((rows, 1936), device="cuda", dtype=torch.bfloat16)[:, 1920:]
+    out = apply_head_sigmoid_gate(x, gate, num_heads=16, head_dim=192)
+    ref = (x.view(-1, 16, 192) * gate.sigmoid().unsqueeze(-1)).flatten(1)
+    assert torch.equal(out, ref)
+
+
+def test_non_contiguous_inputs_are_rejected():
+    x = torch.randn((4, 16), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="stride"):
+        silu_clamp_and_mul(x[:, ::2], 7.0)
+
+    buf = torch.full((4, 16), 3.0, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="stride"):
+        silu_clamp_and_mul(x, 7.0, out=buf[:, ::2])
+    assert torch.all(buf[:, 1::2] == 3.0)
+
+    attn_out = torch.randn((4, 8 * 192), device="cuda", dtype=torch.bfloat16)
+    gate = torch.randn((4, 16), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="stride"):
+        apply_head_sigmoid_gate(attn_out, gate[:, ::2], num_heads=8, head_dim=192)
+    with pytest.raises(ValueError, match="stride"):
+        apply_head_sigmoid_gate(
+            torch.randn((4, 8 * 384), device="cuda", dtype=torch.bfloat16)[:, ::2],
+            gate[:, :8],
+            num_heads=8,
+            head_dim=192,
+        )
 
 
 if __name__ == "__main__":
