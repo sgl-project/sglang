@@ -49,20 +49,8 @@ def test_nvfp4_marlin_support_and_scale_transforms_sm80_sm90_sm120(dtype):
         assert actual_global_scale.item() == 2.0**119
 
 
-@pytest.mark.skipif(
-    not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
-    reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
-)
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
-    torch.manual_seed(0)
-
-    size_m = 17
-    size_k = 256
-    size_n = 192
+def _make_marlin_layer(size_n, size_k, dtype):
     group_size = 16
-
-    a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda") / 10
     fp4_weight, scales, global_scale, weight_ref = make_nvfp4_weight_and_ref(
         size_n, size_k, dtype, group_size=group_size
     )
@@ -78,22 +66,81 @@ def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
         global_scale.reshape(1), requires_grad=False
     )
     prepare_nvfp4_layer_for_marlin(layer)
+    return layer, weight_ref
 
-    output = apply_fp4_marlin_linear(
-        a_input,
+
+def _apply_marlin(layer, x, *, batch_invariant=False):
+    return apply_fp4_marlin_linear(
+        x,
         layer.weight,
         layer.weight_scale,
         layer.weight_global_scale,
         layer.workspace,
-        size_n,
-        size_k,
+        layer.output_size_per_partition,
+        layer.input_size_per_partition,
         use_fp32_reduce=True,
+        batch_invariant=batch_invariant,
     )
+
+
+@pytest.mark.skipif(
+    not (is_sm80_supported() or is_sm90_supported() or is_sm120_supported()),
+    reason="NVFP4 Marlin dense numeric test requires CUDA SM80, SM86, SM90 or SM120",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_nvfp4_marlin_dense_matches_dequant_reference(dtype):
+    torch.manual_seed(0)
+    size_m, size_n, size_k = 17, 192, 256
+    a_input = torch.randn((size_m, size_k), dtype=dtype, device="cuda") / 10
+    layer, weight_ref = _make_marlin_layer(size_n, size_k, dtype)
+    output = _apply_marlin(layer, a_input)
 
     output_ref = torch.matmul(a_input, weight_ref.T)
     torch.cuda.synchronize()
 
     torch.testing.assert_close(output, output_ref, rtol=0.04, atol=0.04)
+    if is_sm90_supported():
+        fixed = _apply_marlin(layer, a_input, batch_invariant=True)
+        torch.testing.assert_close(fixed, output_ref, rtol=0.04, atol=0.04)
+
+
+@pytest.mark.skipif(
+    not is_sm90_supported(), reason="Deterministic NVFP4 Marlin is exercised on Hopper"
+)
+def test_nvfp4_marlin_batch_invariant_rows():
+    """The same input rows must give identical outputs at any batch size or offset."""
+    torch.manual_seed(42)
+    size_n, size_k = 3072, 4096
+    layer, _ = _make_marlin_layer(size_n, size_k, torch.bfloat16)
+    inputs = torch.randn((890, size_k), dtype=torch.bfloat16, device="cuda") / 10
+    target = inputs[:17].clone()
+    reference = _apply_marlin(layer, target, batch_invariant=True)
+
+    for rows, offset in ((65, 48), (234, 0), (890, 194), (890, 873)):
+        batch = inputs[:rows].clone()
+        batch[offset : offset + len(target)] = target
+        output = _apply_marlin(layer, batch, batch_invariant=True)
+        torch.testing.assert_close(
+            output[offset : offset + len(target)], reference, rtol=0, atol=0
+        )
+
+
+@pytest.mark.skipif(
+    not is_sm90_supported(), reason="Deterministic NVFP4 Marlin is exercised on Hopper"
+)
+def test_nvfp4_marlin_batch_invariant_across_launches():
+    """Check output across the row limit for a wide projection."""
+    torch.manual_seed(42)
+    # With N > 4096, one launch can cover at most 1024 rows.
+    size_m, size_n, size_k = 1041, 4352, 256
+    layer, weight_ref = _make_marlin_layer(size_n, size_k, torch.bfloat16)
+    inputs = torch.randn((size_m, size_k), dtype=torch.bfloat16, device="cuda") / 10
+
+    output = _apply_marlin(layer, inputs, batch_invariant=True)
+    torch.testing.assert_close(output, inputs @ weight_ref.T, rtol=0.04, atol=0.04)
+
+    tail = _apply_marlin(layer, inputs[1024:], batch_invariant=True)
+    torch.testing.assert_close(output[1024:], tail, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

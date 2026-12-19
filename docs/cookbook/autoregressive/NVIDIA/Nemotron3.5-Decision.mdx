@@ -20,7 +20,7 @@ Install SGLang from a [nightly build](/docs/get-started/install#nightly-builds) 
 
 ### NVFP4
 
-The [NVFP4 checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4) uses mixed NVFP4/FP8 projections on Blackwell GPUs. SGLang reads the quantization layout and scales directly from the checkpoint.
+The [NVFP4 checkpoint](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4) uses mixed NVFP4/FP8 projections. SGLang reads the quantization layout and scales directly from the checkpoint.
 
 ```bash Command
 sglang serve \
@@ -28,6 +28,8 @@ sglang serve \
 ```
 
 Set `model` to `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` in the request examples below when serving this checkpoint.
+
+For this checkpoint, `--enable-deterministic-inference` was validated on Blackwell and Hopper. Add the flag to the launch command when you need the same score for a question sent alone or with other questions using the packed layout.
 
 ## Playground
 
@@ -79,7 +81,7 @@ Nemotron Decision uses bidirectional prefill without text generation, so it supp
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Hardware and quantization</td>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>NVIDIA GPUs in BF16 and Blackwell GPUs in mixed NVFP4/FP8. AMD ROCm fails at startup with <code>Nemotron Decision is not supported on ROCm.</code> because its default attention backend is causal.</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>NVIDIA GPUs in BF16. Mixed NVFP4/FP8 with <code>--enable-deterministic-inference</code> was validated on Blackwell and Hopper. AMD ROCm fails at startup with <code>Nemotron Decision is not supported on ROCm.</code> because its default attention backend is causal.</td>
     </tr>
   </tbody>
 </table>

@@ -12,6 +12,7 @@ from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_tok
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp4LinearMethod,
     ModelOptFp8LinearMethod,
     ModelOptMixedPrecisionConfig,
 )
@@ -308,15 +309,17 @@ class NemotronForDecision(Ministral3ForCausalLM):
 class NemotronDecisionModel(Ministral3Model):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
-        use_sm120_packed_fp8 = (
-            isinstance(quant_config, ModelOptMixedPrecisionConfig)
-            and get_device_sm() == 120
-            and {"NVFP4", "FP8"}.issubset(
-                layer_config.get("quant_algo", "").upper()
-                for layer_config in quant_config.quantized_layers.values()
-            )
+        device_sm = get_device_sm()
+        has_mixed_nvfp4_fp8 = isinstance(
+            quant_config, ModelOptMixedPrecisionConfig
+        ) and {"NVFP4", "FP8"}.issubset(
+            layer_config.get("quant_algo", "").upper()
+            for layer_config in quant_config.quantized_layers.values()
         )
+        use_sm120_packed_fp8 = has_mixed_nvfp4_fp8 and device_sm == 120
         deterministic = get_exec().deterministic.enable_deterministic_inference
+        use_batch_invariant_marlin = deterministic and device_sm == 90
+        use_batch_invariant_fp8 = use_batch_invariant_marlin and has_mixed_nvfp4_fp8
         # The loader sets the model dtype during construction.
         self.packed_attention = packed_attention = PackedDecisionAttention(
             deterministic=deterministic,
@@ -348,15 +351,24 @@ class NemotronDecisionModel(Ministral3Model):
                 quant_config=quant_config,
                 prefix=add_prefix(f"layers.{old.layer_id}.self_attn.attn", prefix),
             )
-            if use_sm120_packed_fp8:
+            if use_sm120_packed_fp8 or use_batch_invariant_marlin:
                 for module in layer.modules():
-                    if isinstance(module, LinearBase) and isinstance(
-                        module.quant_method, ModelOptFp8LinearMethod
+                    if not isinstance(module, LinearBase):
+                        continue
+                    method = module.quant_method
+                    if use_sm120_packed_fp8 and isinstance(
+                        method, ModelOptFp8LinearMethod
                     ):
                         # FlashInfer can change the FP8 reduction as packed rows grow.
-                        module.quant_method.should_use_torch_scaled_mm = (
-                            packed_read_active
-                        )
+                        method.should_use_torch_scaled_mm = packed_read_active
+                    if use_batch_invariant_marlin and isinstance(
+                        method, ModelOptFp4LinearMethod
+                    ):
+                        method.batch_invariant_marlin = True
+                    if use_batch_invariant_fp8 and isinstance(
+                        method, ModelOptFp8LinearMethod
+                    ):
+                        method.batch_invariant_fp8 = True
 
     def forward(
         self,
