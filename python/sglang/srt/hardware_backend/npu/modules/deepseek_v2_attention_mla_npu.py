@@ -41,6 +41,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -49,6 +50,75 @@ if TYPE_CHECKING:
     from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
     from sglang.srt.utils import BumpAllocator
 _use_ag_after_qlora = envs.SGLANG_USE_AG_AFTER_QLORA.get()
+
+
+def _npu_mla_layer_bounds() -> Optional[Tuple[int, int]]:
+    """Return ``(start_layer, last_layer)`` inclusive for the active KV pool."""
+    try:
+        pool = get_token_to_kv_pool()
+    except Exception:
+        return None
+    if pool is None:
+        return None
+    start_layer = int(getattr(pool, "start_layer", 0) or 0)
+    end_layer = getattr(pool, "end_layer", None)
+    if end_layer is not None:
+        return start_layer, int(end_layer)
+    layer_num = getattr(pool, "layer_num", None)
+    if layer_num is not None and layer_num > 0:
+        return start_layer, start_layer + int(layer_num) - 1
+    return None
+
+
+def _is_npu_skip_topk_layer(
+    layer_id: int,
+    is_nextn: bool,
+    forward_batch: "ForwardBatch",
+) -> bool:
+    """Return True if ``layer_id`` should reuse the previous layer's DSA top-k
+    indices on Ascend NPU.
+
+    Enforces the strict subset safety invariant ``S_prefill <= S_decode``:
+    prefill skipping is enabled only when decode skips at least the exact same
+    layers (matching stride and ``pguard >= dguard``), preventing decode or
+    target-verify steps from ever reading uninitialized ``index_k_buffer`` rows.
+    """
+    if is_nextn:
+        return False
+    dstride = envs.SGLANG_NPU_DECODE_SKIP_TOPK_STRIDE.get()
+    if dstride <= 1:
+        return False
+    bounds = _npu_mla_layer_bounds()
+    if bounds is None:
+        return False
+    start_layer, last_layer = bounds
+    if layer_id <= start_layer:
+        return False
+    dguard = max(0, envs.SGLANG_NPU_DECODE_SKIP_GUARD.get())
+    if last_layer < 2 * dguard:
+        return False
+
+    fm = forward_batch.forward_mode
+    if fm in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+        return (
+            dguard <= layer_id <= (last_layer - dguard)
+            and (layer_id - dguard) % dstride != 0
+        )
+
+    is_extend_fn = getattr(fm, "is_extend_or_draft_extend_or_mixed", None)
+    if is_extend_fn is not None and is_extend_fn():
+        pstride = envs.SGLANG_NPU_PREFILL_SKIP_TOPK_STRIDE.get()
+        if pstride <= 1 or pstride != dstride:
+            return False
+        pguard = max(dguard, envs.SGLANG_NPU_PREFILL_SKIP_GUARD.get())
+        if last_layer < 2 * pguard:
+            return False
+        return (
+            pguard <= layer_id <= (last_layer - pguard)
+            and (layer_id - dguard) % pstride != 0
+        )
+
+    return False
 
 
 def _dsa_dcp_extend_gathers_kv(forward_batch: "ForwardBatch") -> bool:
@@ -538,7 +608,12 @@ def forward_dsa_prepare_npu(
             )
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+    dyn_skip_topk = prev_topk_indices is not None and _is_npu_skip_topk_layer(
+        m.layer_id, m.is_nextn, forward_batch
+    )
+    if (not m.skip_topk and not dyn_skip_topk) or (
+        m.is_nextn and prev_topk_indices is None
+    ):
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -827,7 +902,8 @@ def forward_dsa_core_npu(
     if gate is not None:
         attn_bmm_output = m._apply_gated(attn_bmm_output, gate)
     output, _ = m.o_proj(attn_bmm_output)
-    if not m.next_skip_topk:
+    dyn_next_skip = _is_npu_skip_topk_layer(m.layer_id + 1, m.is_nextn, forward_batch)
+    if not m.next_skip_topk and not dyn_next_skip:
         return output, None
     else:
         return output, topk_indices
